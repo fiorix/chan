@@ -111,8 +111,8 @@ function configure() {
   opened = process.env.SURVEY_LINKS_OPENED;
   bin = process.env.CHAN_BIN;
   windowId = process.env.CHAN_WINDOW_ID;
-  if (!opened || !bin || !windowId) {
-    console.error("SURVEY_LINKS_OPENED, CHAN_BIN and CHAN_WINDOW_ID must be set");
+  if (!opened || !bin || !windowId || !process.env.CHAN_CONTROL_SOCKET) {
+    console.error("SURVEY_LINKS_OPENED, CHAN_BIN, CHAN_WINDOW_ID and CHAN_CONTROL_SOCKET must be set");
     process.exit(2);
   }
   process.env.CHAN_NO_DEVSERVER_HANDOFF = "1";

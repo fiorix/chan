@@ -85,13 +85,21 @@ obs_wait 60 "the workspace page to answer the inspector" page_answers
 CHAN_WINDOW_ID="$(page_eval "new URLSearchParams(location.search).get('w') || ''" | tr -d '"')"
 export CHAN_WINDOW_ID
 [ -n "$CHAN_WINDOW_ID" ] || obs_refuse "the workspace page names no window id"
-for socket in $(obs_control_sockets); do
-  CHAN_CONTROL_SOCKET="$socket"
-  export CHAN_CONTROL_SOCKET
-  if cs pane list --window "$CHAN_WINDOW_ID" --json > "$OBS_WORK/panes.out" 2>&1; then break; fi
-  CHAN_CONTROL_SOCKET=""
-done
-[ -n "${CHAN_CONTROL_SOCKET:-}" ] || obs_refuse "no private control socket addresses the workspace window"
+# The page can answer before it has connected its window's session, and a
+# socket addresses the window only once it has.
+CHAN_CONTROL_SOCKET=""
+find_socket() {
+  local socket
+  for socket in $(obs_control_sockets); do
+    if CHAN_CONTROL_SOCKET="$socket" cs pane list --window "$CHAN_WINDOW_ID" --json > "$OBS_WORK/panes.out" 2>&1; then
+      CHAN_CONTROL_SOCKET="$socket"
+      return 0
+    fi
+  done
+  return 1
+}
+obs_wait 60 "a control socket that addresses the window" find_socket
+export CHAN_CONTROL_SOCKET
 {
   printf 'source=%s\n' "$OBS_SHA"
   pkg-config --modversion webkit2gtk-4.1 2>/dev/null || dpkg-query -W libwebkit2gtk-4.1-0 2>/dev/null || echo "webkit2gtk version unknown"

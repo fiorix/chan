@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { WebKitPage, plantProbe, readLeg } from "./survey-links-native.mjs";
 import { URL_TARGET, judgeLeg } from "./survey-links-verdict.mjs";
 
@@ -261,4 +266,21 @@ test("the probe reads the app's decision before the opener plugin and the plugin
     { prevented: true, windowPrevented: true, ctrl: true, shift: false, meta: false, button: 0 },
     { prevented: true, windowPrevented: true, ctrl: false, shift: true, meta: false, button: 0 },
   ]);
+});
+
+test("the driver refuses without its window's control socket before it writes anything", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "survey-links-native-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, "ws");
+  const output = join(dir, "out");
+  mkdirSync(workspace);
+  mkdirSync(output);
+  const env = { PATH: process.env.PATH, SURVEY_LINKS_OPENED: join(dir, "opened.log"), CHAN_BIN: "/nonexistent/chan", CHAN_WINDOW_ID: "w1" };
+  const run = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "survey-links-native.mjs"),
+    "--inspector", "127.0.0.1:9", "--xid", "1", "--workspace", workspace, "--output", output], { env, encoding: "utf8", timeout: 30_000 });
+  assert.equal(run.status, 2, `${run.stdout}${run.stderr}`);
+  assert.match(run.stderr, /CHAN_CONTROL_SOCKET must be set/);
+  assert.deepEqual(readdirSync(workspace), []);
+  assert.deepEqual(readdirSync(output), []);
+  assert.deepEqual(readdirSync(dir).sort(), ["out", "ws"]);
 });
