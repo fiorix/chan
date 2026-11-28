@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EXIT, LEGS, judge } from "./tab-order-verdict.mjs";
+import { EXIT, LEGS, POSITION, judge, relationOf } from "./tab-order-verdict.mjs";
 
 // Offline verdict test for tab-order-native.mjs: made readings of every leg
 // judged with no desktop. tipLegs() is a page where only the active pane's
@@ -125,6 +125,35 @@ test("a setup that was not observed, or a run with a leg missing, is never a pas
   assert.deepEqual(unread.incomplete, ["control: not observed"]);
 });
 
+test("a run is the eight legs in their order over two distinct panes, or it is never a pass", () => {
+  const forward = tipLegs()[0];
+  const copies = judge(runOf(LEGS.map(() => ({ ...forward }))));
+  assert.equal(copies.status, "inconclusive");
+  assert.deepEqual(copies.failures, []);
+  assert.match(copies.incomplete[0], /the legs ran as forward, forward, .*, not in their order/);
+  const swapped = tipLegs();
+  [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+  assert.equal(judge(runOf(swapped)).status, "inconclusive");
+  for (const two of [{ target: A, away: A }, { target: A }, undefined]) {
+    const verdict = judge(runOf(tipLegs(), { panes: two }));
+    assert.equal(verdict.status, "inconclusive", JSON.stringify(two));
+    assert.deepEqual(verdict.failures, []);
+    assert.match(verdict.incomplete[0], /no two panes/);
+  }
+});
+
+test("a walk that recorded no step, or a survey leg whose survey was not read after it, is unread", () => {
+  const empty = judge(runOf(withLeg(tipLegs(), "forward", { walk: [] })));
+  assert.equal(statusOf(empty, "forward"), "inconclusive");
+  assert.deepEqual(empty.incomplete, ["forward: Tab from pane B's tab label: the walk recorded no step"]);
+  const none = judge(runOf(withLeg(tipLegs(), "backward", { walk: undefined })));
+  assert.equal(statusOf(none, "backward"), "inconclusive");
+  assert.deepEqual(none.failures, []);
+  const unread = judge(runOf(withLeg(tipLegs(), "survey-backward", { afterWalk: undefined })));
+  assert.equal(statusOf(unread, "survey-backward"), "inconclusive");
+  assert.deepEqual(unread.incomplete, ["survey-backward: the survey over pane A was not read after the walk and the typed \"zq\""]);
+});
+
 test("a walk toward A that ends before it passes A's place is a fault, unless a press was lost", () => {
   const stalled = withLeg(tipLegs(), "backward", { walk: [at(1, "DIV.divider", null, "after", { shift: true, hasFocus: false })], ended: "left the page" });
   const verdict = judge(runOf(stalled));
@@ -137,11 +166,33 @@ test("a walk toward A that ends before it passes A's place is a fault, unless a 
   assert.equal(statusOf(landedThenLost, "backward"), "fault");
 });
 
-test("a key the page saw as the other key leaves the walk unread", () => {
-  const unshifted = withLeg(tipLegs(), "backward", { walk: backwardTip().map((step) => ({ ...step, shift: false })) });
-  const verdict = judge(runOf(unshifted));
-  assert.equal(statusOf(verdict, "backward"), "inconclusive");
-  assert.match(verdict.incomplete[0], /unshifted at step 1, step 2/);
+test("a key the page saw as the other key ends the walk unread and judges none of its directions", () => {
+  // The driver stops on the wrong step: unshifted from B's label is a step
+  // toward B, shifted is a step toward A, and shifted from A's label leaves
+  // the page.
+  const unshifted = judge(runOf(withLeg(tipLegs(), "backward", { walk: [at(1, "close", B, "after")], ended: "wrong key", awayBytes: [] })));
+  assert.equal(statusOf(unshifted, "backward"), "inconclusive");
+  assert.deepEqual(unshifted.failures, []);
+  assert.match(unshifted.incomplete[0], /unshifted at step 1/);
+  const shifted = judge(runOf(withLeg(tipLegs(), "forward", { walk: [at(1, "DIV.divider", null, "after", { shift: true })], ended: "wrong key", awayBytes: [] })));
+  assert.equal(statusOf(shifted, "forward"), "inconclusive");
+  assert.deepEqual(shifted.failures, []);
+  const control = judge(runOf(withLeg(tipLegs(), "control", {
+    walk: [at(1, "BODY.", null, "none", { focusedPane: A, shift: true, hasFocus: false })], ended: "wrong key", targetBytes: [],
+  })));
+  assert.equal(statusOf(control, "control"), "inconclusive");
+  assert.deepEqual(control.failures, []);
+  // A walk that went on past the wrong key is unread all the same.
+  const walkedOn = judge(runOf(withLeg(tipLegs(), "backward", { walk: towardB(), ended: "B's terminal", awayBytes: TYPED })));
+  assert.equal(statusOf(walkedOn, "backward"), "inconclusive");
+  assert.deepEqual(walkedOn.failures, []);
+  assert.match(walkedOn.incomplete[0], /unshifted at step 1, step 2, step 3, step 4/);
+  const forwardOn = judge(runOf(withLeg(tipLegs(), "forward", {
+    walk: [...towardB().slice(0, 2), at(3, "close", B, "after", { shift: true }), at(4, "flip", B, "after"), at(5, "menu", B, "after"), at(6, "Terminal input", B, "after")],
+    ended: "B's terminal", awayBytes: [],
+  })));
+  assert.equal(statusOf(forwardOn, "forward"), "inconclusive");
+  assert.deepEqual(forwardOn.failures, []);
 });
 
 test("a tip that took every terminal out of the Tab order fails the control and the walks toward B", () => {
@@ -173,7 +224,7 @@ test("the active pane moving during a walk, or the survey going, is a fault", ()
   assert.equal(statusOf(moved, "forward-from-a"), "fault");
   assert.match(moved.failures[0], /moved the active pane at step 2: pane A/);
   const gone = judge(runOf(withLeg(tipLegs(), "survey-backward", { afterWalk: { surveyOpen: false } })));
-  assert.deepEqual(gone.failures, ["survey-backward: the survey over pane A was gone after the walk"]);
+  assert.deepEqual(gone.failures, ["survey-backward: the survey over pane A was gone after the walk and the typed \"zq\""]);
 });
 
 test("a press across panes that does not take is a fault and ends its leg", () => {
@@ -198,4 +249,40 @@ test("Tab inside a terminal that holds the keyboard must reach its program", () 
   ]);
   const unseen = judge(runOf(withLeg(tipLegs(), "program-tab", { backtab: { ...program.backtab, keyReached: false, awayBytes: [] } })));
   assert.equal(statusOf(unseen, "program-tab"), "inconclusive");
+});
+
+test("Tab inside B's terminal must leave the active pane and A's PTY alone, and a key seen as the other key is unread", () => {
+  const program = tipLegs().find((entry) => entry.kind === "program-tab");
+  const moved = judge(runOf(withLeg(tipLegs(), "program-tab", { tab: { ...program.tab, after: { inAwayHost: true, focusedPane: A } } })));
+  assert.deepEqual(moved.failures, ["program-tab: Tab inside pane B's terminal moved the active pane to pane A"]);
+  const leaked = judge(runOf(withLeg(tipLegs(), "program-tab", { backtab: { ...program.backtab, targetBytes: ["1b", "5b", "5a"] } })));
+  assert.deepEqual(leaked.failures, ["program-tab: Shift+Tab inside pane B's terminal put [\"1b\",\"5b\",\"5a\"] on pane A's PTY"]);
+  // A Tab the page saw shifted reaches the program as ESC [ Z.
+  const shifted = judge(runOf(withLeg(tipLegs(), "program-tab", { tab: { ...program.tab, shift: true, awayBytes: ["1b", "5b", "5a"] } })));
+  assert.equal(statusOf(shifted, "program-tab"), "inconclusive");
+  assert.deepEqual(shifted.failures, []);
+  assert.deepEqual(shifted.incomplete, ["program-tab: Tab inside pane B's terminal reached the page shifted"]);
+});
+
+test("Tab from A's tab label that stops before it passes A's place is faulted for that, apart from where it ended", () => {
+  const stalled = judge(runOf(withLeg(tipLegs(), "forward-from-a", {
+    walk: [...fromATip().slice(0, 3), at(4, "BODY.", null, "none", { hasFocus: false })], ended: "left the page", awayBytes: [],
+  })));
+  assert.equal(statusOf(stalled, "forward-from-a"), "fault");
+  assert.match(stalled.failures[0], /^forward-from-a: Tab from pane A's tab label did not pass the place of pane A's terminal/);
+  assert.match(stalled.failures[1], /did not end in pane B's terminal/);
+});
+
+test("the control's typed keys must reach only A's PTY", () => {
+  const leaked = judge(runOf(withLeg(tipLegs(), "control", { awayBytes: TYPED })));
+  assert.deepEqual(leaked.failures, ["control: pane B's PTY read [\"7a\",\"71\"] after the control's walk"]);
+});
+
+test("focus on an element that holds A's terminal host, as the document element does, lies on neither side of it", () => {
+  assert.equal(relationOf(0), "inside");
+  assert.equal(relationOf(POSITION.containedBy | POSITION.following), "inside");
+  assert.equal(relationOf(POSITION.preceding), "before");
+  assert.equal(relationOf(POSITION.following), "after");
+  assert.equal(relationOf(null), "none");
+  assert.equal(relationOf(POSITION.contains | POSITION.preceding), "none");
 });

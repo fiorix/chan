@@ -12,8 +12,9 @@
 // it lands on with that element's pane and the active pane. It ends back at
 // its start, in a terminal, where Tab and Shift+Tab are the program's keys,
 // on a step after which the page no longer holds the focus (WebKitGTK can
-// hand it to the window past the page's last stop), or at a step limit.
-// Then `zq` is typed and both recorders are read.
+// hand it to the window past the page's last stop), on a press the page saw
+// as the other key, or at a step limit. Then `zq` is typed and both
+// recorders are read.
 //
 // - forward, backward: Tab and Shift+Tab from B's tab label. Tab meets B's
 //   terminal before A's place; Shift+Tab crosses A's place.
@@ -51,7 +52,7 @@ import { parseArgs, promisify } from "node:util";
 import { recordedSince } from "../browser-smoke/lib/pty-recorder.mjs";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 import { maskTokens } from "../browser-smoke/lib/token-mask.mjs";
-import { BACKTAB_BYTES, LEGS, TAB_BYTES, judge } from "./tab-order-verdict.mjs";
+import { BACKTAB_BYTES, LEGS, TAB_BYTES, judge, relationOf } from "./tab-order-verdict.mjs";
 
 const exec = promisify(execFile);
 const now = () => Number(process.hrtime.bigint()) / 1e6;
@@ -360,38 +361,34 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /// the walk's start: the element, its pane, the active pane, where the
 /// element lies against A's terminal host in document order, and whether
 /// the page holds the focus at all.
-function where(targetTab, awayTab, start = null) {
-  return page.evaluate((args) => {
+async function where(targetTab, awayTab, start = null) {
+  const at = await page.evaluate((args) => {
     const terminal = (tab) => document.querySelector(`.terminal-tab[data-terminal-tab-id="${tab}"]`);
     const target = terminal(args.targetTab);
     const away = terminal(args.awayTab);
     const targetHost = target?.querySelector(".terminal-host") ?? null;
     const awayHost = away?.querySelector(".terminal-host") ?? null;
     const active = document.activeElement;
-    const onBody = !active || active === document.body;
-    const name = onBody ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
+    // With no element focused the page reports the body, or the document
+    // element; neither is a place in the Tab order.
+    const onDocument = !active || active === document.body || active === document.documentElement;
+    const name = onDocument ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
       active.textContent?.trim() || "").slice(0, 32);
     const tabIndex = (element) => element?.getAttribute("tabindex") ?? null;
-    let relation = "none";
-    if (targetHost && !onBody) {
-      relation = targetHost.contains(active) ? "inside"
-        : targetHost.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING ? "before" : "after";
-    }
     return {
       element: `${active?.tagName ?? "none"}.${active?.getAttribute?.("class") ?? ""}`,
       name,
-      pane: onBody ? null : active.closest(".pane")?.getAttribute("data-pane-id") ?? null,
+      pane: onDocument ? null : active.closest(".pane")?.getAttribute("data-pane-id") ?? null,
       focusedPane: document.querySelector(".pane.focused")?.getAttribute("data-pane-id") ?? null,
       targetPane: target?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
       awayPane: away?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
-      inTargetHost: relation === "inside",
-      inAwayHost: Boolean(awayHost && !onBody && awayHost.contains(active)),
+      inAwayHost: Boolean(awayHost && !onDocument && awayHost.contains(active)),
       // A terminal is attached while its widget's input is in its host.
       targetAttached: Boolean(targetHost?.querySelector("textarea")),
       awayAttached: Boolean(awayHost?.querySelector("textarea")),
-      inTargetTab: Boolean(target && !onBody && target.contains(active)),
-      relation,
-      atStart: Boolean(args.start) && !onBody && active === document.querySelector(args.start),
+      inTargetTab: Boolean(target && !onDocument && target.contains(active)),
+      position: targetHost && !onDocument ? targetHost.compareDocumentPosition(active) : null,
+      atStart: Boolean(args.start) && !onDocument && active === document.querySelector(args.start),
       surveyOpen: Boolean(target?.querySelector(".survey-card")),
       hasFocus: document.hasFocus(),
       tabIndexes: {
@@ -402,12 +399,11 @@ function where(targetTab, awayTab, start = null) {
       },
     };
   }, { targetTab, awayTab, start });
+  const relation = relationOf(at.position);
+  return { ...at, relation, inTargetHost: relation === "inside" };
 }
 
 async function main() {
-  page = await WebKitPage.open(values.inspector);
-  await installRecorder();
-  await calibrate();
   const suffix = Date.now().toString(36);
   const names = { target: `TabOrderNativeA-${suffix}`, away: `TabOrderNativeB-${suffix}` };
   const files = { target: join(out, "pty", "a.bytes"), away: join(out, "pty", "b.bytes") };
@@ -518,7 +514,8 @@ async function main() {
   /// Walk from `pane`'s tab label with `key` while `activePane` is the
   /// active pane, recording every landing. The walk stops back at its
   /// start, in either terminal, once the page no longer holds the focus,
-  /// on a press the page never saw, or at the limit.
+  /// on a press the page never saw or saw as the other key, or at the
+  /// limit: past a wrong key the walk is no longer the leg's.
   async function walk(result, pane, activePane, key) {
     const start = labelSelector(pane);
     await placeFocus(start);
@@ -539,6 +536,10 @@ async function main() {
         step, keyReached: reached, shift, element: at.element, name: at.name, pane: at.pane,
         focusedPane: at.focusedPane, relation: at.relation, hasFocus: at.hasFocus, inTargetTab: at.inTargetTab,
       });
+      if (shift !== (key === "Shift+Tab")) {
+        result.ended = "wrong key";
+        break;
+      }
       if (at.inTargetHost) {
         result.ended = "A's terminal";
         break;
@@ -589,8 +590,10 @@ async function main() {
     }
     const offsets = offsetsNow();
     await walk(result, run.panes[leg.from], run.panes.away, leg.key);
-    if (leg.survey) result.afterWalk = await read();
     await typeAfterWalk(result, offsets);
+    // Read once the typed keys are in, so keys that closed or answered the
+    // survey are seen.
+    if (leg.survey) result.afterWalk = await read();
     result.screenshot = await shot(leg.kind);
   }
 
@@ -673,6 +676,9 @@ async function main() {
   }
 
   try {
+    page = await WebKitPage.open(values.inspector);
+    await installRecorder();
+    await calibrate();
     const first = await paneIds();
     if (first.length !== 1 || first[0].terminals !== 0) throw new Error(`the window does not start with one empty pane: ${JSON.stringify(first)}`);
     target = await openTerminal(names.target, first[0].id, files.target);
@@ -733,8 +739,12 @@ async function main() {
       }
     }
     run.finalBytes = { target: bytes(files.target), away: bytes(files.away) };
-    run.pageErrors = await page.evaluate(() => window.__tabOrderNative?.errors ?? null).catch((error) => [`unread: ${describe(error)}`]);
-    page.close();
+    try {
+      run.pageErrors = page ? await page.evaluate(() => window.__tabOrderNative?.errors ?? null) : null;
+    } catch (error) {
+      run.pageErrors = [`unread: ${describe(error)}`];
+    }
+    page?.close();
     save();
   }
 }
@@ -742,9 +752,8 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  // Before the run's own try: the inspector or the calibration.
-  run.setupErrors.push(describe(error));
-  run.setup = "incomplete";
+  // Past the run's own catch: its cleanup or the last save.
+  run.cleanupErrors.push(describe(error));
 }
 const verdict = judge(report);
 report.verdict = verdict;
