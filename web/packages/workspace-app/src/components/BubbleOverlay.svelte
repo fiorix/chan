@@ -256,7 +256,7 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
   const openPath: OpenPath = (target) => void openLinkTarget(target);
-  let linkMenu: { link: Element; handle: BubbleHandle } | null = null;
+  let linkMenu: { link: Element; anchor: Element; handle: BubbleHandle } | null = null;
 
   function isLink(el: Element): boolean {
     switch (el.namespaceURI) {
@@ -331,19 +331,21 @@
       return;
     }
     // A second click on the link keeps its drop-down, as the editor's
-    // caret staying in the link does.
-    if (linkMenu?.link === link) return;
+    // caret staying in the link does; an area's second click in another
+    // image that uses its map moves the drop-down there.
+    const anchor = anchorOf(link, e);
+    if (linkMenu?.link === link && linkMenu.anchor === anchor) return;
     closeLinkMenu();
     const handle = openLinkBubble({
       host: link,
-      anchor: anchorOf(link, e),
+      anchor,
       url: href,
       onOpenLink: opensPaths ? openPath : undefined,
       onDismiss: () => {
         if (linkMenu?.handle === handle) linkMenu = null;
       },
     });
-    if (handle) linkMenu = { link, handle };
+    if (handle) linkMenu = { link, anchor, handle };
   }
 
   function onBodyAuxclick(e: MouseEvent): void {

@@ -1178,6 +1178,32 @@ describe("a link in a survey's body", () => {
       expect(dropDownAt(), "8px under the second image, at its left edge").toEqual({ top: "368px", left: "400px" });
     });
 
+    // A press on the other area closes the drop-down as a press outside its
+    // link before the click arrives; a click with no press before it, as
+    // assistive technology activates an area, reaches the overlay with the
+    // drop-down still open.
+    test.each([
+      ["a press in it", (area: Element) => clickOn(area, { clientX: 110, clientY: 110 })],
+      ["a click with no press before it", async (area: Element) => {
+        area.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail: 0 }));
+        await settle();
+      }],
+    ])("two areas of one map in one image: %s on the other shows its own target under the image", async (_, click) => {
+      const other = "https://example.com/other";
+      const card = await linkedSurvey(
+        `One: ${mapImage("a")}<map name="m"><area href="${URL}" shape="rect" coords="0,0,60,60"><area href="${other}" shape="rect" coords="60,0,120,60"></map>`,
+      );
+      const images = mapImages(card);
+      const areas = card.querySelectorAll(".survey-body area");
+      expect({ images: images.length, areas: areas.length }, "the body renders the image and both areas").toEqual({ images: 1, areas: 2 });
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      await clickOn(areas[0], { clientX: 50, clientY: 110 });
+      expect(dropDowns(), "precondition: the first area's target").toEqual([[["OPEN", URL]]]);
+      await click(areas[1]);
+      expect(dropDowns(), "the second area's target, in one drop-down").toEqual([[["OPEN", other]]]);
+      expect(dropDownAt(), "8px under the image, at its left edge").toEqual({ top: "168px", left: "40px" });
+    });
+
     test("a click with no point in an image sits under the first image in the body that uses the map, never an image that uses none", async () => {
       const earlier = document.createElement("img");
       earlier.getBoundingClientRect = boxAt(600, 500);
