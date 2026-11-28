@@ -1309,5 +1309,53 @@ describe("a link in a survey's body", () => {
       await clickOn(card.querySelector(".survey-body area")!, { clientX: x, clientY: 120 });
       expect(dropDownAt(), "8px under the image that holds most of the pixel").toEqual({ top: "168px", left: `${boxes[pressed === "first" ? 0 : 1]().left}px` });
     });
+
+    test.each([
+      ["side by side", boxAt(40, 100), boxAt(200, 100)],
+      ["one above the other", boxAt(40, 100), boxAt(40, 200)],
+    ])("two images %s: a press in each sits under that image", async (_, first, second) => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = first;
+      images[1].getBoundingClientRect = second;
+      const area = card.querySelector(".survey-body area")!;
+      for (const box of [first(), second(), first()]) {
+        await clickOn(area, { clientX: box.left + 10, clientY: box.top + 10 });
+        expect(dropDownAt(), `8px under the image at ${box.left}, ${box.top}`).toEqual({ top: `${box.bottom + 8}px`, left: `${box.left}px` });
+      }
+    });
+
+    test("a link inside the map that is no area sits under itself, not under the image", async () => {
+      const card = await linkedSurvey(
+        `A map: ${mapImage("a")}<map name="m"><area href="${URL}" shape="rect" coords="0,0,9,9"><a href="${URL}">the notes</a></map>`,
+      );
+      const images = mapImages(card);
+      const link = card.querySelector<HTMLAnchorElement>(".survey-body map a[href]");
+      expect({ images: images.length, link: Boolean(link) }, "the body renders the image and the link inside its map").toEqual({ images: 1, link: true });
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      link!.getBoundingClientRect = () =>
+        ({ x: 80, y: 220, left: 80, top: 220, right: 140, bottom: 240, width: 60, height: 20, toJSON: () => ({}) }) as DOMRect;
+      await clickOn(link!, { clientX: 90, clientY: 230 });
+      expect(dropDownAt(), "8px under the link, at its left edge").toEqual({ top: "248px", left: "80px" });
+    });
+
+    // An engine draws the area in the first image in the document whose
+    // usemap names its map, which may be outside the body.
+    test("a map no image in the body uses: the drop-down sits at the area's own box", async () => {
+      const elsewhere = document.createElement("img");
+      elsewhere.setAttribute("usemap", "#m");
+      elsewhere.getBoundingClientRect = boxAt(600, 500);
+      document.body.append(elsewhere);
+      const card = await linkedSurvey(`Plain: <img src="https://example.com/p.png" width="120" height="60">${MAP}`);
+      const plain = card.querySelector<HTMLImageElement>(".survey-body img");
+      const surveyBody = card.querySelector<HTMLElement>(".survey-body");
+      expect({ plain: plain?.hasAttribute("usemap"), area: Boolean(card.querySelector(".survey-body area")) }, "the body renders a plain image and the map").toEqual({ plain: false, area: true });
+      plain!.getBoundingClientRect = boxAt(300, 200);
+      surveyBody!.getBoundingClientRect = boxAt(120, 100);
+      const click = await clickOn(card.querySelector(".survey-body area")!, { clientX: 650, clientY: 530 });
+      expect(click.defaultPrevented, "the click never navigates the app").toBe(true);
+      expect(dropDownAt(), "at the area's own box, which has no size or place").toEqual({ top: "8px", left: "24px" });
+    });
   });
 });
