@@ -30,26 +30,32 @@ test("only the pill's index section is waited for", () => {
   assert.equal(indexPillCovers({ control: null, pill: PILL }), false);
 });
 
-function stubPage(readings) {
+// A test's timeout cancels it but cannot stop the wait's poll loop, whose
+// timer keeps the process alive; the page refuses reads once the test is
+// cancelled, so a wait that lost its bound ends red instead of hanging.
+function stubPage(readings, signal) {
   let reads = 0;
   return {
     get reads() { return reads; },
-    async evaluate() { return readings[Math.min(reads++, readings.length - 1)]; },
+    async evaluate() {
+      signal?.throwIfAborted();
+      return readings[Math.min(reads++, readings.length - 1)];
+    },
   };
 }
 
-test("the wait reads again until the index pill leaves the control", async () => {
+test("the wait reads again until the index pill leaves the control", { timeout: 5_000 }, async (t) => {
   const clear = { control: CLOSE, pill: null };
-  const page = stubPage([{ control: CLOSE, pill: PILL }, { control: CLOSE, pill: PILL }, clear]);
+  const page = stubPage([{ control: CLOSE, pill: PILL }, { control: CLOSE, pill: PILL }, clear], t.signal);
   assert.deepEqual(await waitIndexPillClear(page, "[aria-label=\"Close Details\"]", { interval: 1 }), clear);
   assert.equal(page.reads, 3);
-  const already = stubPage([clear]);
+  const already = stubPage([clear], t.signal);
   await waitIndexPillClear(already, "[aria-label=\"Close Details\"]", { interval: 1 });
   assert.equal(already.reads, 1);
 });
 
-test("a pill still over the control at the bound is an environment error naming it", async () => {
-  const page = stubPage([{ control: CLOSE, pill: PILL }]);
+test("a pill still over the control at the bound is an environment error naming it", { timeout: 5_000 }, async (t) => {
+  const page = stubPage([{ control: CLOSE, pill: PILL }], t.signal);
   await assert.rejects(
     waitIndexPillClear(page, "[aria-label=\"Close Details\"]", { timeout: 20, interval: 1 }),
     (error) => {
