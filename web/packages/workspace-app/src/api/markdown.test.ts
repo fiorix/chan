@@ -201,6 +201,11 @@ describe("strict wikilink labels", () => {
     ["Open [[note]] or run [[ -f a ]]", "Open note or run [[ -f a ]]"],
     ["Padded [[ my note]] and [[note]] here", "Padded [[ my note]] and note here"],
     ["Open [[Re: note]] now", "Open Re: note now"],
+    // A shell test ends at its first ` ]]`, not the line's last.
+    [
+      "Run [[ -f a ]] first, then read [[setup]], then check [[ -d b ]]",
+      "Run [[ -f a ]] first, then read setup, then check [[ -d b ]]",
+    ],
   ])("labels a plain link beside a shell test or with a colon: %s", (source, label) => {
     expect(strict(source).textContent?.trim()).toBe(label);
   });

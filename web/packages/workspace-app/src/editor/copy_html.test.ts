@@ -122,6 +122,16 @@ test("copy body keeps an inline style element's text as typed and labels the lin
   expect([...root.querySelectorAll("span")].map((el) => el.textContent)).toEqual(["a", "b"]);
 });
 
+test("copy body keeps an inline style element with attributes as typed", () => {
+  const md = 'See [[a]] <style type="text/css">a::after{content:"[[x]]"}</style> then [[b]] ![](./a.png)';
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(md, "notes/doc.md", "/ws");
+  const style = root.querySelector("[data-chan-doc] style");
+  expect(style?.getAttribute("type")).toBe("text/css");
+  expect(style?.textContent).toBe("a::after{content:&quot;[[x]]&quot;}");
+  expect([...root.querySelectorAll("span")].map((el) => el.textContent)).toEqual(["a", "b"]);
+});
+
 test("copy body keeps an inline SVG's style element whole", () => {
   const md = 'Text <svg><style>a{content:"[[x]]"}</style></svg> after ![](./a.png)';
   const root = document.createElement("div");
