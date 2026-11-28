@@ -369,8 +369,8 @@ async function where(targetTab, awayTab, start = null) {
     const targetHost = target?.querySelector(".terminal-host") ?? null;
     const awayHost = away?.querySelector(".terminal-host") ?? null;
     const active = document.activeElement;
-    // Focus that leaves every element rests on the body or, in some
-    // engines, on the document element.
+    // With no element focused the page reports the body, or the document
+    // element; neither is a place in the Tab order.
     const onDocument = !active || active === document.body || active === document.documentElement;
     const name = onDocument ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
       active.textContent?.trim() || "").slice(0, 32);
