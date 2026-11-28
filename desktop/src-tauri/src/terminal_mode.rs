@@ -285,9 +285,9 @@ fn spawn_exit_watcher(app: tauri::AppHandle, state: Arc<AppState>, mode: Arc<Ter
 /// groups the windows under one class; without one it is a shell launch, which
 /// opens in the running chan-desktop, or starts it.
 pub(crate) fn spawn_sibling(mode: &TerminalMode) {
-    let (exe, appimage) = sibling_executable();
+    let exe = sibling_executable();
     let args = sibling_args(&mode.cwd, mode.launch.app_id.as_deref());
-    match sibling_command(&exe, &args, appimage, std::env::vars_os()).spawn() {
+    match sibling_command(&exe, &args, std::env::vars_os()).spawn() {
         Ok(mut child) => {
             // Reap what was spawned so it never lingers as a zombie.
             std::thread::spawn(move || {
@@ -300,59 +300,51 @@ pub(crate) fn spawn_sibling(mode: &TerminalMode) {
     }
 }
 
-/// On unix the sibling starts through `sh -c '"$0" "$@" &'`, so it is
-/// reparented away from this process: Omarchy's Super+Return reads the cwd of
-/// the focused window's newest child and expects a shell there, not another
-/// chan-desktop. The argv rides as positional parameters, never as text a
-/// shell re-parses. The sibling must run as `chan-term`: the dispatch reads
-/// `$ARGV0` first, which the sibling drops once it has dispatched, and an
-/// AppImage's runtime sets `$ARGV0` from the `argv[0]` it is run with, which
-/// bash's `exec -a` chooses (the shim wrappers' route). An AppImage sibling
-/// is the AppImage again, so it is handed the environment the user had
-/// rather than `parent`, this process's, whose search paths name this
-/// process's mount ([`chan_server::hand_appimage_host_env`]).
+/// On unix the sibling starts through `bash -c 'exec -a chan-term "$0" "$@"
+/// &'`, so it is reparented away from this process: Omarchy's Super+Return
+/// reads the cwd of the focused window's newest child and expects a shell
+/// there, not another chan-desktop. The argv rides as positional parameters,
+/// never as text a shell re-parses. The sibling must run as `chan-term`, and
+/// off Windows its `argv[0]` names it: bash's `exec -a` sets it, and an
+/// AppImage's runtime exports the `argv[0]` it is run with as the `$ARGV0` its
+/// own process reads. An AppImage sibling is the AppImage again,
+/// so it is handed the environment the user had rather than `parent`, this
+/// process's, whose search paths name this process's mount
+/// ([`chan_server::hand_appimage_host_env`]). Windows has no `exec -a`, so
+/// there `$ARGV0` names the sibling, as it names the `chan` and `cs` shims.
 fn sibling_command(
     exe: &Path,
     args: &[OsString],
-    appimage: bool,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> std::process::Command {
     #[cfg(unix)]
     {
-        let mut command = if appimage {
-            let mut bash = std::process::Command::new("bash");
-            bash.arg("-c")
-                .arg(format!("exec -a {} \"$0\" \"$@\" &", chan::term::NAME));
-            bash
-        } else {
-            let mut sh = std::process::Command::new("/bin/sh");
-            sh.arg("-c").arg("\"$0\" \"$@\" &");
-            sh
-        };
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg("-c")
+            .arg(format!("exec -a {} \"$0\" \"$@\" &", chan::term::NAME));
         chan_server::hand_appimage_host_env(&mut command, parent);
-        command.arg(exe).args(args).env("ARGV0", chan::term::NAME);
+        command.arg(exe).args(args);
         command
     }
     #[cfg(not(unix))]
     {
-        let _ = (appimage, parent.into_iter());
+        let _ = parent.into_iter();
         let mut command = std::process::Command::new(exe);
         command.args(args).env("ARGV0", chan::term::NAME);
         command
     }
 }
 
-/// The executable a sibling starts, and whether it is an AppImage: its inner
-/// binary lives on a mount that ends with this process.
-fn sibling_executable() -> (PathBuf, bool) {
+/// The executable a sibling starts: this process's own AppImage when it runs
+/// from one, since its inner binary lives on a mount that ends with this
+/// process, else this executable.
+fn sibling_executable() -> PathBuf {
     #[cfg(unix)]
     if let Some(appimage) = crate::cs_install::appimage_path() {
-        return (appimage, true);
+        return appimage;
     }
-    (
-        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("chan-desktop")),
-        false,
-    )
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("chan-desktop"))
 }
 
 /// Make `app_id` the GLib program name before GTK initialises. tauri passes
@@ -451,10 +443,9 @@ mod tests {
         assert_eq!(sibling.title, None);
     }
 
-    /// The sibling runs as `chan-term`, reparented: `$ARGV0` names it for the
-    /// dispatch, and an AppImage, whose runtime sets `$ARGV0` from its own
-    /// `argv[0]`, is run under that name by bash's `exec -a`. The argv rides
-    /// as positional parameters.
+    /// The sibling runs as `chan-term`, reparented: bash's `exec -a` gives it
+    /// that `argv[0]`, a plain binary and an AppImage alike, whose runtime
+    /// exports it as `$ARGV0`. The argv rides as positional parameters.
     #[cfg(unix)]
     #[test]
     fn a_sibling_starts_reparented_as_chan_term() {
@@ -464,45 +455,27 @@ mod tests {
             all.extend(command.get_args().map(OsStr::to_os_string));
             all
         };
-        let argv0 = |command: &std::process::Command| {
-            command
-                .get_envs()
-                .find(|(key, _)| *key == "ARGV0")
-                .and_then(|(_, value)| value.map(OsStr::to_os_string))
-        };
-        let plain = sibling_command(Path::new("/usr/bin/chan-desktop"), &argv, false, Vec::new());
-        assert_eq!(
-            program(&plain),
-            args(&[
-                "/bin/sh",
-                "-c",
-                "\"$0\" \"$@\" &",
-                "/usr/bin/chan-desktop",
-                "--dir=/w x",
-                "--app-id=org.x"
-            ])
-        );
-        assert_eq!(argv0(&plain), Some(OsString::from("chan-term")));
-        let appimage = sibling_command(Path::new("/opt/Chan.AppImage"), &argv, true, Vec::new());
-        assert_eq!(
-            program(&appimage),
-            args(&[
-                "bash",
-                "-c",
-                "exec -a chan-term \"$0\" \"$@\" &",
-                "/opt/Chan.AppImage",
-                "--dir=/w x",
-                "--app-id=org.x"
-            ])
-        );
-        assert_eq!(argv0(&appimage), Some(OsString::from("chan-term")));
+        for exe in ["/usr/bin/chan-desktop", "/opt/Chan.AppImage"] {
+            let command = sibling_command(Path::new(exe), &argv, Vec::new());
+            assert_eq!(
+                program(&command),
+                args(&[
+                    "bash",
+                    "-c",
+                    "exec -a chan-term \"$0\" \"$@\" &",
+                    exe,
+                    "--dir=/w x",
+                    "--app-id=org.x"
+                ])
+            );
+        }
     }
 
     /// An AppImage sibling is the AppImage again: it gets the user's search
     /// paths and none of this process's mount, after the parent's own re-exec
-    /// directory too, with and without a user `LD_LIBRARY_PATH`, and still
-    /// runs as `chan-term`. A sibling of a desktop that is no AppImage keeps
-    /// the parent's environment but `ARGV0`.
+    /// directory too, with and without a user `LD_LIBRARY_PATH`, and no
+    /// `$ARGV0` of this process, since its runtime sets its own. A sibling of
+    /// a desktop that is no AppImage keeps the parent's environment whole.
     #[cfg(unix)]
     #[test]
     fn an_appimage_sibling_gets_the_users_environment_not_this_mount() {
@@ -544,12 +517,7 @@ mod tests {
             ("", None),
             ("/opt/a/lib", Some(OsString::from("/opt/a/lib"))),
         ] {
-            let command = sibling_command(
-                Path::new("/opt/Chan.AppImage"),
-                &argv,
-                true,
-                parent(user_ld),
-            );
+            let command = sibling_command(Path::new("/opt/Chan.AppImage"), &argv, parent(user_ld));
             let env = |key: &str| {
                 command
                     .get_envs()
@@ -563,11 +531,10 @@ mod tests {
             );
             assert_eq!(env("APPDIR"), Some(None));
             assert_eq!(env("APPIMAGE"), Some(None));
-            assert_eq!(env("ARGV0"), Some(Some(OsString::from("chan-term"))));
+            assert_eq!(env("ARGV0"), Some(None));
         }
-        let plain = sibling_command(Path::new("/usr/bin/chan-desktop"), &argv, false, Vec::new());
-        let keys: Vec<&OsStr> = plain.get_envs().map(|(key, _)| key).collect();
-        assert_eq!(keys, [OsStr::new("ARGV0")]);
+        let plain = sibling_command(Path::new("/usr/bin/chan-desktop"), &argv, Vec::new());
+        assert_eq!(plain.get_envs().count(), 0);
     }
 
     #[test]
