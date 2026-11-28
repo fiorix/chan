@@ -539,6 +539,67 @@ mod tests {
         assert_eq!(plain.get_envs().count(), 0);
     }
 
+    /// A started sibling: named `chan-term`, started by a `PATH` that holds
+    /// no shell, and no child of this process, whose newest child a cwd
+    /// lookup expects to be the window's shell. On Linux also: it leads a
+    /// process group of its own and its input is `/dev/null`, so a terminal
+    /// this process was started from reaches it with neither its interrupt
+    /// keys nor its input. `/bin/sh -c` stands in for the desktop: with no
+    /// operand after the script, `$0` is the shell's `argv[0]`, and the
+    /// script runs builtins only.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_sibling_is_chan_term_outside_this_process_with_no_shell() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).expect("an empty PATH directory");
+        let report = dir.path().join("report");
+        let script = r#"stat=
+[ -r /proc/self/stat ] && read -r stat < /proc/self/stat
+if [ /dev/stdin -ef /dev/null ]; then input=null; else input=other; fi
+echo "$0 $PPID $input $stat" > "$REPORT""#;
+        let mut command = sibling_command(Path::new("/bin/sh"), &args(&["-c", script]), Vec::new());
+        command.env("PATH", &empty).env("REPORT", &report);
+        let mut started = command
+            .spawn()
+            .expect("the sibling starts with no shell on PATH");
+        assert!(started.wait().expect("wait for what started").success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let line = loop {
+            match std::fs::read_to_string(&report) {
+                Ok(line) if line.ends_with('\n') => break line,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => panic!("the sibling wrote no report: {other:?}"),
+            }
+        };
+        let mut fields = line.trim_end().splitn(4, ' ');
+        assert_eq!(fields.next(), Some("chan-term"), "argv[0]: {line}");
+        let parent: u32 = fields
+            .next()
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("a parent pid: {line}"));
+        assert_ne!(
+            parent,
+            std::process::id(),
+            "no child of this process: {line}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(fields.next(), Some("null"), "input: {line}");
+            // The process group is the third field after the command name.
+            let group = |stat: &str| {
+                let (_, rest) = stat.rsplit_once(')')?;
+                rest.split_whitespace().nth(2).map(str::to_owned)
+            };
+            let own = std::fs::read_to_string("/proc/self/stat").expect("this process's stat");
+            let sibling = fields.next().and_then(group);
+            assert!(sibling.is_some(), "a process group: {line}");
+            assert_ne!(sibling, group(&own), "a process group of its own: {line}");
+        }
+    }
+
     #[test]
     fn preflight_searches_path_for_a_bare_name_and_uses_a_path_as_given() {
         let path = std::env::join_paths([Path::new("/a"), Path::new("/b")]).unwrap();
