@@ -41,6 +41,9 @@
 // - area: a click on an image map's area, over its loaded image, is
 //   cancelled and shows the drop-down under the image, not at the
 //   window's corner, since the area has no box of its own.
+// - area-two-images: with two images in the body that both name one map,
+//   a click in the second image's area shows the drop-down under the
+//   second image, not under the first.
 // - path: a click on a link to a seeded note shows its OPEN row with the
 //   path as written and no copy button; Enter opens the note as pane A's
 //   active tab while pane B keeps its terminal, the survey stays pending,
@@ -72,13 +75,18 @@ const PATH_BODY = `Pane B keeps the keyboard; read [the note](${NOTE}) first.`;
 // hit-tests its area.
 const MAP_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const AREA_BODY = `Pane B keeps the keyboard; the map: <img src="${MAP_IMAGE}" usemap="#m354" width="120" height="60" alt="map"><map name="m354"><area href="${LINK_URL}" shape="rect" coords="0,0,120,60" alt="the notes"></map>`;
+// Two images on one map, side by side, told apart by their alt text.
+const PAIR_MAP = "m354pair";
+const PAIR_ALTS = ["map one", "map two"];
+const pairImage = (alt) => `<img src="${MAP_IMAGE}" usemap="#${PAIR_MAP}" width="120" height="60" alt="${alt}">`;
+const AREA_TWO_IMAGES_BODY = `Pane B keeps the keyboard; two maps: ${pairImage(PAIR_ALTS[0])} and ${pairImage(PAIR_ALTS[1])}<map name="${PAIR_MAP}"><area href="${LINK_URL}" shape="rect" coords="0,0,120,60" alt="the notes"></map>`;
 const OPENED = [[LINK_URL, "_blank", "noopener,noreferrer"]];
-const LEG_BODY = { area: AREA_BODY, path: PATH_BODY };
-const LEG_COUNT = 14;
+const LEG_BODY = { area: AREA_BODY, "area-two-images": AREA_TWO_IMAGES_BODY, path: PATH_BODY };
+const LEG_COUNT = 15;
 const SEARCH_INPUT = ".search .head input";
 // The popover's gap between a drop-down and the element it sits under
-// (positionPopover in the app's editor/extensions/popover.ts). The runner's
-// 1600px wide viewport leaves room for it at the element's left edge.
+// (positionPopover in the app's editor/extensions/popover.ts). The check's
+// 1280px wide viewport leaves room for it at the element's left edge.
 const DROP_DOWN_GAP = 8;
 
 async function settle(page) {
@@ -590,6 +598,57 @@ async function runSurvey(ctx, directory, save) {
       await expectPageStays(result, "the click on the area");
       await expectSurveyUp(result, handle, "the click on the area");
       result.screenshot = basename(await ctx.shot("354-area", page));
+    },
+
+    async "area-two-images"(result, handle) {
+      const images = `${terminalSelector(target.tab)} .survey-body img[usemap="#${PAIR_MAP}"]`;
+      const [first, second] = PAIR_ALTS.map((alt) => `${images}[alt="${alt}"]`);
+      result.counts = await page.evaluate(({ tab, map }) => {
+        const body = document.querySelector(`.terminal-tab[data-terminal-tab-id="${tab}"] .survey-body`);
+        return {
+          areas: body?.querySelectorAll(`map[name="${map}"] area[href]`).length ?? 0,
+          bodyImages: body?.querySelectorAll(`img[usemap="#${map}"]`).length ?? 0,
+          pageImages: document.querySelectorAll(`img[usemap="#${map}"]`).length,
+        };
+      }, { tab: target.tab, map: PAIR_MAP });
+      if (!same(result.counts, { areas: 1, bodyImages: 2, pageImages: 2 })) {
+        throw new Error(`precondition: the map's area and images read ${JSON.stringify(result.counts)}, expected one area and two images, both in the body`);
+      }
+      result.images = await until("both of the map's images load", () => page.evaluate((queries) => {
+        const boxes = queries.map((query) => {
+          const img = document.querySelector(query);
+          if (!img?.complete || !img.naturalWidth) return null;
+          const box = img.getBoundingClientRect();
+          return { top: box.top, bottom: box.bottom, left: box.left, right: box.right };
+        });
+        return boxes.every(Boolean) ? boxes : null;
+      }, [first, second]));
+      const [one, two] = result.images;
+      result.press = { x: (two.left + two.right) / 2, y: (two.top + two.bottom) / 2 };
+      // The press lands in the second image alone, and a drop-down under
+      // the first cannot read as under the second.
+      const inOne = result.press.x >= one.left && result.press.x < one.right && result.press.y >= one.top && result.press.y < one.bottom;
+      if (inOne) throw new Error(`precondition: the press ${JSON.stringify(result.press)} lies in the first image ${JSON.stringify(one)}`);
+      if (Math.abs(one.left - two.left) <= 1 && Math.abs(one.bottom - two.bottom) <= 1) {
+        throw new Error(`precondition: the two images sit at one place: ${JSON.stringify(result.images)}`);
+      }
+      await page.mouse.click(result.press.x, result.press.y);
+      await settle(page);
+      result.shown = await waitDropDowns(3_000, second);
+      result.clickProbe = await takeProbe(page);
+      expectClicks(result, result.clickProbe.clicks, "the click on the second image's area");
+      if (result.clickProbe.opened.length) result.failures.push(`the click on the second image's area opened ${JSON.stringify(result.clickProbe.opened)}`);
+      // The same drop-down read against the first image, for the reading.
+      result.underFirst = (await dropDowns(page, first)).map((d) => ({ place: d.place, underLink: d.underLink }));
+      // expectRow's "under the link" reads the drop-down against the second
+      // image.
+      expectRow(result, result.shown, LINK_URL, true);
+      if (!result.shown[0]?.underLink && result.underFirst[0]?.underLink) {
+        result.failures.push(`the drop-down sits under the first image: ${JSON.stringify(result.underFirst[0].place)}`);
+      }
+      await expectPageStays(result, "the click on the second image's area");
+      await expectSurveyUp(result, handle, "the click on the second image's area");
+      result.screenshot = basename(await ctx.shot("354-area-two-images", page));
     },
 
     async path(result, handle) {
