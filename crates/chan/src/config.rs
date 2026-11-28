@@ -358,8 +358,6 @@ fn config_command(action: ConfigAction, out: &mut impl std::io::Write) -> Result
         }
         ConfigAction::Set { key, value } => {
             let (key, raw_value) = split_assignment(&key, value.as_deref())?;
-            let key = canonical_config_key(&key);
-            config_key_spec(&key)?;
             if key.starts_with("server.") {
                 let mut cfg = ServerConfig::load().context("loading server config")?;
                 write_server_config_key(&mut cfg, &key, &raw_value)?;
@@ -376,14 +374,17 @@ fn config_command(action: ConfigAction, out: &mut impl std::io::Write) -> Result
 }
 
 /// Accept both `chan config set k=v` and `chan config set k v`.
-/// Returns `(key, value)`. Bails with a clear message on empty values
-/// so a typo doesn't silently wipe a preference.
+/// Returns `(canonical key, value)`. The key is checked before the value,
+/// so an unknown key is refused as unknown whatever value, or none, came
+/// with it, rather than with a hint to supply a value. Bails with a clear
+/// message on empty values so a typo doesn't silently wipe a preference.
 fn split_assignment(key: &str, value: Option<&str>) -> Result<(String, String)> {
     if let Some(v) = value {
+        let canonical = known_config_key(key)?;
         if v.is_empty() {
             anyhow::bail!("value must not be empty (got `{key}=`)");
         }
-        return Ok((key.to_owned(), v.to_owned()));
+        return Ok((canonical, v.to_owned()));
     }
     if let Some((k, v)) = key.split_once('=') {
         let k = k.trim();
@@ -391,11 +392,13 @@ fn split_assignment(key: &str, value: Option<&str>) -> Result<(String, String)> 
         if k.is_empty() {
             anyhow::bail!("key must not be empty");
         }
+        let canonical = known_config_key(k)?;
         if v.is_empty() {
             anyhow::bail!("value must not be empty (got `{key}`)");
         }
-        return Ok((k.to_owned(), v.to_owned()));
+        return Ok((canonical, v.to_owned()));
     }
+    known_config_key(key)?;
     anyhow::bail!("missing value: use `{key}=VALUE` or `{key} VALUE`")
 }
 
@@ -482,6 +485,14 @@ fn canonical_config_key(key: &str) -> String {
     key.strip_prefix("terminal.")
         .map(|suffix| format!("server.terminal.{suffix}"))
         .unwrap_or_else(|| key.to_owned())
+}
+
+/// The canonical spelling of a key `chan config set` takes, or the
+/// unknown-key refusal.
+fn known_config_key(key: &str) -> Result<String> {
+    let key = canonical_config_key(key);
+    config_key_spec(&key)?;
+    Ok(key)
 }
 
 fn config_key_spec(key: &str) -> Result<ConfigKeySpec> {
@@ -964,6 +975,11 @@ mod tests {
                 ("terminal.ghostty", Some("false")),
                 ("terminal.ghostty", Some("maybe")),
                 ("terminal.ghostty=true", None),
+                // With no value, or an empty one, the key is still what the
+                // command gets wrong.
+                ("terminal.ghostty", None),
+                ("terminal.ghostty=", None),
+                ("server.terminal.ghostty", Some("")),
             ] {
                 actions.push(ConfigAction::Set {
                     key: key.into(),
