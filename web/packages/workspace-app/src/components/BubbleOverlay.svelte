@@ -418,6 +418,16 @@
     closeLinkMenu();
   }
 
+  // The keyboard leaving the card (Shift+Tab from the body's first link to
+  // the pane's tab strip) takes it where no key reaches the drop-down, so
+  // the drop-down closes too. A focus loss that names no element to go to,
+  // the window's own, leaves the link focused for the window's return and
+  // keeps it.
+  function onCardFocusout(e: FocusEvent): void {
+    const to = e.relatedTarget as Node | null;
+    if (to && !card?.contains(to)) closeLinkMenu();
+  }
+
   // Number keys 1..N pick an option; F follows up; X or Escape dismisses. F
   // and X/Escape are standard on every survey. Scoped to the focused
   // card (NOT the window) so each terminal's survey handles its own keys, a
@@ -482,6 +492,7 @@
       bind:this={card}
       onkeydown={onCardKeydown}
       onfocusin={onCardFocusin}
+      onfocusout={onCardFocusout}
       onscrollcapture={closeLinkMenu}
     >
       {#if active.title}

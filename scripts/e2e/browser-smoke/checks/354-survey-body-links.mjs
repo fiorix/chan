@@ -38,6 +38,11 @@
 // - tab-answer: with the drop-down open, Tab moves the keyboard to the
 //   first answer and the drop-down closes; Enter there presses the answer,
 //   which answers Alpha, and opens nothing.
+// - shift-tab: with the drop-down open, Shift+Tab from the link moves the
+//   keyboard out of the card, to an element before it in the page, and the
+//   drop-down closes; nothing opens and the survey stays up, unanswered. If
+//   the engine moves the keyboard to no element, or to one in the card, the
+//   leg is unavailable.
 // - area: a click on an image map's area, over its loaded image, is
 //   cancelled and shows the drop-down under the image, not at the
 //   window's corner, since the area has no box of its own.
@@ -111,7 +116,7 @@ const LEG_BODY = {
   area: AREA_BODY, "area-two-images": AREA_TWO_IMAGES_BODY, "area-prefixed-map": AREA_PREFIXED_BODY,
   "area-subpixel-press": AREA_SUBPIXEL_BODY, path: PATH_BODY,
 };
-const LEG_COUNT = 17;
+const LEG_COUNT = 18;
 const SEARCH_INPUT = ".search .head input";
 // The popover's gap between a drop-down and the element it sits under
 // (positionPopover in the app's editor/extensions/popover.ts). The check's
@@ -651,6 +656,45 @@ async function runSurvey(ctx, directory, save) {
       result.probe = await takeProbe(page);
       if (result.probe.opened.length) result.failures.push(`Enter on the first answer opened ${JSON.stringify(result.probe.opened)}`);
       await expectPageStays(result, "Enter on the first answer");
+    },
+
+    async "shift-tab"(result, handle, offsets) {
+      const shown = await clickLink(result);
+      expectRow(result, shown, LINK_URL, true);
+      result.beforeKey = await read();
+      if (result.beforeKey.keyboard !== "link" && result.beforeKey.keyboard !== "survey") {
+        throw new Error(`precondition: after the click the keyboard is at ${result.beforeKey.keyboard}, not in A's survey`);
+      }
+      // The element the keyboard first moves to, read as it moves, before
+      // anything the app does after.
+      await page.evaluate((cardQuery) => {
+        window.__survey354focus = null;
+        window.addEventListener("focusin", (event) => {
+          const to = event.target instanceof Element ? event.target : null;
+          window.__survey354focus = {
+            to: to ? `${to.tagName}.${to.className?.toString?.() ?? ""}` : String(event.target),
+            inCard: Boolean(to && document.querySelector(cardQuery)?.contains(to)),
+          };
+        }, { capture: true, once: true });
+      }, `${terminalSelector(target.tab)} .survey-card`);
+      await chord(page, ["Shift"], "Tab");
+      await settle(page);
+      result.moved = await page.evaluate(() => window.__survey354focus);
+      if (!result.moved) {
+        result.unavailable = "Shift+Tab from the link moved the keyboard to no element in the page";
+        return;
+      }
+      if (result.moved.inCard) {
+        result.unavailable = `Shift+Tab from the link moved the keyboard to ${result.moved.to}, in the card`;
+        return;
+      }
+      result.afterKey = await read();
+      await noDropDown(result, "with the keyboard out of the card the page");
+      result.probe = await takeProbe(page);
+      if (result.probe.opened.length) result.failures.push(`Shift+Tab out of the card opened ${JSON.stringify(result.probe.opened)}`);
+      await expectPageStays(result, "Shift+Tab out of the card");
+      await expectSurveyUp(result, handle, "Shift+Tab out of the card");
+      expectNoBytes(result, "Shift+Tab out of the card", bytes(files.target, offsets.target), bytes(files.away, offsets.away));
     },
 
     async area(result, handle) {

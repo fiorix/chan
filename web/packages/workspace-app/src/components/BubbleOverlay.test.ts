@@ -1084,6 +1084,44 @@ describe("a link in a survey's body", () => {
     ).toEqual({ opened: 0, enterTaken: false });
   });
 
+  // Shift+Tab from the body's first link takes the keyboard out of the card,
+  // to the pane's tab strip, where no key reaches the drop-down; it closes
+  // there, and the keyboard stays where it moved.
+  test("the drop-down closes when the keyboard leaves the card, which keeps it there", async () => {
+    const open = opener();
+    const reply = vi.spyOn(api, "surveyReply").mockResolvedValue(undefined);
+    const card = await linkedSurvey(`Read [the notes](${URL}) first.`);
+    await clickOn(bodyLink(card));
+    expect(dropDowns(), "the click shows the drop-down").toEqual([[["OPEN", URL]]]);
+    const strip = document.createElement("button");
+    strip.textContent = "a tab";
+    document.body.prepend(strip);
+    strip.focus();
+    expect(document.activeElement, "precondition: the keyboard left the card, as Shift+Tab moves it").toBe(strip);
+    await settle();
+    expect(dropDowns(), "the drop-down closes").toEqual([]);
+    expect(document.activeElement, "the keyboard stays where it moved").toBe(strip);
+    expect(surveyState.byTab.t1?.spec.surveyId, "the survey stays up").toBe("survey-1");
+    expect(reply, "and unanswered").not.toHaveBeenCalled();
+    expect(open, "nothing opens").not.toHaveBeenCalled();
+  });
+
+  // A window losing focus fires the link's focusout with no element to go to
+  // and leaves the link focused for the window's return.
+  test("the drop-down stays when the window loses focus, and Enter on its return opens the URL once", async () => {
+    const open = opener();
+    const card = await linkedSurvey(`Read [the notes](${URL}) first.`);
+    const link = bodyLink(card);
+    await clickOn(link);
+    expect(document.activeElement, "precondition: the press focused the link, as Chrome's does").toBe(link);
+    link.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    await settle();
+    expect(dropDowns(), "the drop-down stays").toEqual([[["OPEN", URL]]]);
+    keyAt(link, "Enter");
+    await settle();
+    expect(open.mock.calls, "Enter opens the URL once").toEqual([[URL, "_blank", "noopener,noreferrer"]]);
+  });
+
   test.each(["the card", "the drop-down's own link"])("the keyboard moving onto %s keeps the drop-down", async (onto) => {
     const card = await linkedSurvey(`Read [the notes](${URL}) first.`);
     await clickOn(bodyLink(card));
