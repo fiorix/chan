@@ -114,9 +114,32 @@ fn invoked_as(arg0: &std::ffi::OsStr, name: &str) -> bool {
 /// (clap ignores the program-name slot).
 #[cfg(feature = "client")]
 pub fn invoked_arg0() -> std::ffi::OsString {
-    resolve_arg0(std::env::var_os("ARGV0"), || {
+    resolve_arg0(shim_argv0(), || {
         std::env::args_os().next().unwrap_or_default()
     })
+}
+
+/// The `$ARGV0` that names this process, read from the process for the pure
+/// `shim_argv0_of`.
+#[cfg(feature = "client")]
+pub fn shim_argv0() -> Option<std::ffi::OsString> {
+    shim_argv0_of(
+        std::env::var_os("ARGV0"),
+        std::env::var_os("APPDIR"),
+        std::env::current_exe().ok(),
+    )
+}
+
+/// The `$ARGV0` value that names a process, from the value, the `$APPDIR`
+/// beside it and the process's executable: any non-empty value.
+#[cfg(feature = "client")]
+fn shim_argv0_of(
+    argv0: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+    exe: Option<std::path::PathBuf>,
+) -> Option<std::ffi::OsString> {
+    let _ = (appdir, exe);
+    argv0.filter(|value| !value.is_empty())
 }
 
 /// Resolve the effective invocation name from an optional `$ARGV0` value and a
