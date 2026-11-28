@@ -164,7 +164,8 @@ async function pathRow(page, path, scope) {
 
 /// Select `path`'s row and, with `details`, show its Details. With
 /// `waitIndexPill`, a click on the Details toggle first waits until the
-/// status pill's index section no longer covers it (`index-pill.mjs`).
+/// status pill, while it holds its index section, no longer covers it
+/// (`index-pill.mjs`).
 export async function selectFile(page, path, { details = false, scope = "", waitIndexPill = false } = {}) {
   const row = await pathRow(page, path, scope);
   await row.click();
