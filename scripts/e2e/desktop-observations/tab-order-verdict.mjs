@@ -91,8 +91,10 @@ function walkReading(result, panes, { key, from, active, crossing, endIn }) {
   }
   if (result.ended === "no key") {
     incomplete.push(`${label}: the page never saw press ${walk.length + 1} while it held the focus`);
+  } else if (!walk.length) {
+    incomplete.push(`${label}: the walk recorded no step`);
   }
-  const complete = result.ended !== "no key" && !wrong.length;
+  const complete = result.ended !== "no key" && walk.length > 0 && !wrong.length;
   const moved = walk.filter((at) => at.focusedPane !== active);
   if (moved.length) {
     failures.push(`${label} moved the active pane at ${moved.map((at) => `step ${at.step}: ${paneName(panes, at.focusedPane)}`).join(", ")}`);
@@ -172,8 +174,9 @@ export function legReading(result, panes) {
   });
   failures.push(...walked.failures);
   incomplete.push(...walked.incomplete);
-  if (leg.survey && result.afterWalk && !result.afterWalk.surveyOpen) {
-    failures.push("the survey over pane A was gone after the walk");
+  if (leg.survey) {
+    if (!result.afterWalk) incomplete.push("the survey over pane A was not read after the walk and the typed \"zq\"");
+    else if (!result.afterWalk.surveyOpen) failures.push("the survey over pane A was gone after the walk and the typed \"zq\"");
   }
   if (result.ended !== "no key" && result.targetBytes?.length) {
     failures.push(`pane A's PTY read ${JSON.stringify(result.targetBytes)} after the walk (ended: ${result.ended}) and the typed "zq"`);
@@ -186,20 +189,28 @@ export function legReading(result, panes) {
 
 /// The run's verdict: a fault outranks an incomplete reading, and an
 /// incomplete reading with no fault is inconclusive, never a pass. A run
-/// holds only with its setup observed and every leg read with no fault.
+/// holds only with its setup observed, the eight legs read in their order
+/// and none of them faulted. Each leg is judged against the run's two
+/// panes, so a run that does not name two distinct ones judges no leg.
 export function judge(report) {
   const run = report?.run ?? null;
   const failures = [];
   const incomplete = (report?.cleanupErrors ?? []).map((error) => `cleanup: ${String(error).split("\n")[0]}`);
   const legs = [];
+  const results = run?.legs ?? [];
+  const panes = run?.panes;
+  const twoPanes = Boolean(panes?.target && panes?.away && panes.target !== panes.away);
   if (!run || run.setup !== "observed") {
     incomplete.push(...(run?.setupErrors ?? []).map((error) => `setup: ${String(error).split("\n")[0]}`));
     if (!run?.setupErrors?.length) incomplete.push("setup incomplete");
-  } else if ((run.legs ?? []).length !== LEGS.length) {
-    incomplete.push(`${(run.legs ?? []).length} of ${LEGS.length} legs ran`);
+  } else {
+    const kinds = results.map((result) => result.kind);
+    if (kinds.length !== LEGS.length) incomplete.push(`${kinds.length} of ${LEGS.length} legs ran`);
+    else if (!same(kinds, LEGS.map((leg) => leg.kind))) incomplete.push(`the legs ran as ${kinds.join(", ")}, not in their order`);
+    if (!twoPanes) incomplete.push(`the run names no two panes to judge its legs by: ${JSON.stringify(panes ?? null)}`);
   }
-  for (const result of run?.legs ?? []) {
-    const reading = legReading(result, run.panes);
+  for (const result of twoPanes ? results : []) {
+    const reading = legReading(result, panes);
     const status = reading.failures.length ? "fault" : reading.incomplete.length ? "inconclusive" : "held";
     legs.push({ kind: result.kind, status, ...reading });
     failures.push(...reading.failures.map((reason) => `${result.kind}: ${reason}`));

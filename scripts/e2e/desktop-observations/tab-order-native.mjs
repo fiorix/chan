@@ -593,8 +593,10 @@ async function main() {
     }
     const offsets = offsetsNow();
     await walk(result, run.panes[leg.from], run.panes.away, leg.key);
-    if (leg.survey) result.afterWalk = await read();
     await typeAfterWalk(result, offsets);
+    // Read once the typed keys are in, so keys that closed or answered the
+    // survey are seen.
+    if (leg.survey) result.afterWalk = await read();
     result.screenshot = await shot(leg.kind);
   }
 

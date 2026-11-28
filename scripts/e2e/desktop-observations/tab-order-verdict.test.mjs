@@ -125,6 +125,35 @@ test("a setup that was not observed, or a run with a leg missing, is never a pas
   assert.deepEqual(unread.incomplete, ["control: not observed"]);
 });
 
+test("a run is the eight legs in their order over two distinct panes, or it is never a pass", () => {
+  const forward = tipLegs()[0];
+  const copies = judge(runOf(LEGS.map(() => ({ ...forward }))));
+  assert.equal(copies.status, "inconclusive");
+  assert.deepEqual(copies.failures, []);
+  assert.match(copies.incomplete[0], /the legs ran as forward, forward, .*, not in their order/);
+  const swapped = tipLegs();
+  [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+  assert.equal(judge(runOf(swapped)).status, "inconclusive");
+  for (const two of [{ target: A, away: A }, { target: A }, undefined]) {
+    const verdict = judge(runOf(tipLegs(), { panes: two }));
+    assert.equal(verdict.status, "inconclusive", JSON.stringify(two));
+    assert.deepEqual(verdict.failures, []);
+    assert.match(verdict.incomplete[0], /no two panes/);
+  }
+});
+
+test("a walk that recorded no step, or a survey leg whose survey was not read after it, is unread", () => {
+  const empty = judge(runOf(withLeg(tipLegs(), "forward", { walk: [] })));
+  assert.equal(statusOf(empty, "forward"), "inconclusive");
+  assert.deepEqual(empty.incomplete, ["forward: Tab from pane B's tab label: the walk recorded no step"]);
+  const none = judge(runOf(withLeg(tipLegs(), "backward", { walk: undefined })));
+  assert.equal(statusOf(none, "backward"), "inconclusive");
+  assert.deepEqual(none.failures, []);
+  const unread = judge(runOf(withLeg(tipLegs(), "survey-backward", { afterWalk: undefined })));
+  assert.equal(statusOf(unread, "survey-backward"), "inconclusive");
+  assert.deepEqual(unread.incomplete, ["survey-backward: the survey over pane A was not read after the walk and the typed \"zq\""]);
+});
+
 test("a walk toward A that ends before it passes A's place is a fault, unless a press was lost", () => {
   const stalled = withLeg(tipLegs(), "backward", { walk: [at(1, "DIV.divider", null, "after", { shift: true, hasFocus: false })], ended: "left the page" });
   const verdict = judge(runOf(stalled));
@@ -195,7 +224,7 @@ test("the active pane moving during a walk, or the survey going, is a fault", ()
   assert.equal(statusOf(moved, "forward-from-a"), "fault");
   assert.match(moved.failures[0], /moved the active pane at step 2: pane A/);
   const gone = judge(runOf(withLeg(tipLegs(), "survey-backward", { afterWalk: { surveyOpen: false } })));
-  assert.deepEqual(gone.failures, ["survey-backward: the survey over pane A was gone after the walk"]);
+  assert.deepEqual(gone.failures, ["survey-backward: the survey over pane A was gone after the walk and the typed \"zq\""]);
 });
 
 test("a press across panes that does not take is a fault and ends its leg", () => {
