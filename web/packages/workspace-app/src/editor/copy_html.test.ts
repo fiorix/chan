@@ -292,24 +292,28 @@ describe("buildBaselineHtml (wrapper + resolution + tagging)", () => {
     expect(html).toContain("/api/fs/notes/a.png");
   });
 
-  test("YouTube frames carry the player API's parameter once", () => {
+  test("YouTube frames carry the player API's parameter once", async () => {
     // The image syntax's frame copies with the src the embed builder wrote,
     // and an author's raw frame as written plus the sanitizer's parameter.
-    // Exact srcs, so a second writer of the parameter anywhere on the copy
-    // path shows here.
+    // Both builders are held to the exact srcs: a rich copy's event writes
+    // the baseline, the inlined HTML then replaces it on the clipboard, and
+    // the context-menu copy writes only the inlined HTML. A second writer of
+    // the parameter in the rendering they share or in either builder's own
+    // body shows here.
     const embed = "https://www.youtube-nocookie.com/embed";
     const md =
       "![](https://youtu.be/dQw4w9WgXcQ)\n\n" +
       `<iframe src="${embed}/M7lc1UVf-VE?autoplay=1&mute=1#t=30"></iframe>`;
-    const html = buildBaselineHtml(md, "notes/foo.md", "/ws");
-    const doc = new DOMParser().parseFromString(html, "text/html");
-    const srcs = Array.from(doc.querySelectorAll("iframe")).map((frame) =>
-      frame.getAttribute("src"),
-    );
-    expect(srcs).toEqual([
+    const frameSrcs = (html: string) =>
+      Array.from(
+        new DOMParser().parseFromString(html, "text/html").querySelectorAll("iframe"),
+      ).map((frame) => frame.getAttribute("src"));
+    const expected = [
       `${embed}/dQw4w9WgXcQ?enablejsapi=1`,
       `${embed}/M7lc1UVf-VE?autoplay=1&mute=1&enablejsapi=1#t=30`,
-    ]);
+    ];
+    expect(frameSrcs(buildBaselineHtml(md, "notes/foo.md", "/ws"))).toEqual(expected);
+    expect(frameSrcs(await buildInlinedHtml(md, "notes/foo.md", "/ws"))).toEqual(expected);
   });
 });
 
