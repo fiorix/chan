@@ -30,6 +30,12 @@ export interface BubbleShellOpts {
   /// The editor's bubbles pass the caret-anchor shim so the wrap sits
   /// under the cursor.
   host: Element;
+  /// The element whose box the wrap sits under in place of the host's,
+  /// for a host drawn in another element's box: an image map's area has
+  /// no box of its own and is drawn in an image. Containment still reads
+  /// the host alone: a press that lands on the anchor and not on the host
+  /// is a press outside.
+  anchor?: Element;
   /// Type-specific class applied to the wrap so each adapter can
   /// own its layout / colors (e.g. `md-wiki-bubble`,
   /// `md-tag-bubble`). The base `md-bubble` class is also applied
@@ -61,8 +67,9 @@ export function openBubbleShell(opts: BubbleShellOpts): BubbleShell {
   wrap.style.position = "absolute";
   wrap.style.zIndex = Z_INDEX;
   document.body.appendChild(wrap);
-  positionPopover(opts.host, wrap);
-  const stopWatch = watchViewport(opts.host, wrap);
+  const anchor = opts.anchor ?? opts.host;
+  positionPopover(anchor, wrap);
+  const stopWatch = watchViewport(anchor, wrap);
   let alive = true;
 
   // Outside-mousedown dismiss. Without this, the bubble stays open
@@ -95,7 +102,7 @@ export function openBubbleShell(opts: BubbleShellOpts): BubbleShell {
   return {
     wrap,
     reposition(): void {
-      if (alive && wrap.isConnected) positionPopover(opts.host, wrap);
+      if (alive && wrap.isConnected) positionPopover(anchor, wrap);
     },
     dismiss: dismissSelf,
   };

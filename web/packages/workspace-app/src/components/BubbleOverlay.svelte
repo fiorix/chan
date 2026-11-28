@@ -285,6 +285,23 @@
     return null;
   }
 
+  // An image map's area has no box of its own (an engine lays out none for
+  // it, so its rect is all zeros): it is drawn in every image whose usemap
+  // names its map. Its drop-down sits under the body's image the click
+  // landed in, or, for a click with no point in one (an engine's click for
+  // Enter on a focused area), under the first such image in the body.
+  function anchorOf(link: Element, e: MouseEvent): Element {
+    if (!(link instanceof HTMLAreaElement) || !body) return link;
+    const map = link.closest("map");
+    const names = [map?.name, map?.id].filter(Boolean).map((name) => `#${name}`);
+    const images = [...body.querySelectorAll("img")].filter((img) => names.includes(img.getAttribute("usemap") ?? ""));
+    const pressed = images.find((img) => {
+      const box = img.getBoundingClientRect();
+      return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom;
+    });
+    return pressed ?? images[0] ?? link;
+  }
+
   // The survey holds the keyboard where the keyboard's owner lets its card
   // take it: its pane is the focused one and nothing above holds it (a
   // window-wide survey over a terminal's, a dialog, an overlay such as
@@ -319,6 +336,7 @@
     closeLinkMenu();
     const handle = openLinkBubble({
       host: link,
+      anchor: anchorOf(link, e),
       url: href,
       onOpenLink: opensPaths ? openPath : undefined,
       onDismiss: () => {

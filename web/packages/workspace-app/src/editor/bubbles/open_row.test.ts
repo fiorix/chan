@@ -219,6 +219,28 @@ describe("the read-only drop-down", () => {
     expect(onDismiss).toHaveBeenCalledOnce();
   });
 
+  test("with an anchor it sits under the anchor and follows it on a resize, and only the link keeps it on a press", async () => {
+    const anchor = document.createElement("img");
+    document.body.append(anchor);
+    let at = { left: 40, top: 100 };
+    anchor.getBoundingClientRect = () =>
+      ({ x: at.left, y: at.top, left: at.left, top: at.top, right: at.left + 120, bottom: at.top + 60, width: 120, height: 60, toJSON: () => ({}) }) as DOMRect;
+    const { host, onDismiss } = show("https://chan.app", { anchor });
+    const place = () => ({ top: shown()!.style.top, left: shown()!.style.left });
+    expect(place(), "8px under the anchor, at its left edge").toEqual({ top: "168px", left: "40px" });
+
+    at = { left: 400, top: 300 };
+    window.dispatchEvent(new Event("resize"));
+    expect(place(), "placed again under the anchor on a resize").toEqual({ top: "368px", left: "400px" });
+
+    await nextTick();
+    press(host);
+    expect(shown(), "a press on the link keeps it").not.toBeNull();
+    press(anchor);
+    expect(shown(), "a press on the anchor and not the link closes it").toBeNull();
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   test("dismiss closes it once", () => {
     const { handle, onDismiss } = show("https://chan.app");
     handle!.dismiss();
