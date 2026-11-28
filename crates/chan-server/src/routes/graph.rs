@@ -2868,12 +2868,12 @@ where
     // one. So the SQL backlinks(dst=?) query would miss links. Every
     // link of every indexed file is resolved as a graph load under the
     // cap resolves it, against the indexed files and every file the
-    // whole-tree listing lists, and kept when it lands on `path`. Neither set is
-    // built: a link none of whose spellings is `path` is skipped
-    // unread, and for the others each spelling up to `path` is looked
-    // up, in the index first and then on the disk, once per call. The
-    // answer is the one a complete listing gives, under the listing cap
-    // or over it.
+    // whole-tree listing lists, and kept when it lands on `path`.
+    // Neither set is built: a link none of whose spellings is `path` is
+    // skipped unread, and for the others each spelling up to `path` is
+    // looked up, in the index first and then on the disk, once per
+    // call. The answer is the one a complete listing gives, under the
+    // listing cap or over it.
     let files = graph.files()?;
     let indexed: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
     let mut listed = workspace.listed_files();
