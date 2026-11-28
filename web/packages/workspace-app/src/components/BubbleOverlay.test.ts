@@ -1323,6 +1323,19 @@ describe("a link in a survey's body", () => {
       expect(dropDownAt(), "8px under the image whose usemap names the map").toEqual({ top: "368px", left: "400px" });
     });
 
+    test.each([
+      ["no \"#\"", "m"],
+      ["\"m\" after a later \"#\" than its first", "a#b#m"],
+    ])("an image whose usemap has %s does not use the map", async (_, usemap) => {
+      const card = await linkedSurvey(`Two: <img src="https://example.com/a.png" usemap="${usemap}" width="120" height="60"> ${mapImage("b")}${MAP}`);
+      const images = [...card.querySelectorAll<HTMLImageElement>(".survey-body img")];
+      expect(images.map((img) => img.getAttribute("usemap")), "the body renders both images").toEqual([usemap, "#m"]);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(card.querySelector(".survey-body area")!);
+      expect(dropDownAt(), "8px under the image whose usemap names the map").toEqual({ top: "368px", left: "400px" });
+    });
+
     test("two images that use the map overlap: a press where they overlap sits under the later one, which paints over the other", async () => {
       const card = await linkedSurvey(`Two: ${mapImage("a")}${mapImage("b")}${MAP}`);
       const images = mapImages(card);
@@ -1367,6 +1380,22 @@ describe("a link in a survey's body", () => {
       images[1].getBoundingClientRect = boxes[1];
       await clickOn(card.querySelector(".survey-body area")!, { clientX: x, clientY: 120 });
       expect(dropDownAt(), "8px under the image that holds most of the pixel").toEqual({ top: "168px", left: `${boxes[pressed === "first" ? 0 : 1]().left}px` });
+    });
+
+    test.each([
+      [220.34375, 219, "first"],
+      [220.34375, 220, "second"],
+      [220.625, 220, "first"],
+      [220.625, 221, "second"],
+    ])("two images, one above the other, touch at %s: a press on pixel row %s sits under the %s", async (edge, y, pressed) => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")}<br>${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      const boxes = [boxAt(40, edge - 60), boxAt(40, edge)];
+      images[0].getBoundingClientRect = boxes[0];
+      images[1].getBoundingClientRect = boxes[1];
+      await clickOn(card.querySelector(".survey-body area")!, { clientX: 60, clientY: y });
+      expect(dropDownAt(), "8px under the image that holds most of the pixel").toEqual({ top: `${boxes[pressed === "first" ? 0 : 1]().bottom + 8}px`, left: "40px" });
     });
 
     test.each([
