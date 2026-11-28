@@ -187,49 +187,110 @@ function* inOrder(node) {
 
 const PANE = '.pane[data-pane-id="p1"]';
 
+// A Details inspector and its close, which the steps name by `id` and by
+// `${id}-close`.
 function detailsAside(id) {
   return element("aside", {
-    attrs: { "aria-label": "Details" }, classes: ["inspector", "right", "floating"],
-    children: [element("button", { attrs: { "aria-label": "Close Details" }, classes: ["close"], id })],
+    attrs: { "aria-label": "Details" }, classes: ["inspector", "right", "floating"], id,
+    children: [element("button", { attrs: { "aria-label": "Close Details" }, classes: ["close"], id: `${id}-close` })],
   });
 }
 
-// A pane as Pane renders it with its Files tab active, listing the row
-// `a.md`: the Files surface, with its Details open or closed, then a file
-// tab kept mounted and hidden whose Details is open.
-function detailsPage({ filesDetails }) {
-  const root = element("body", {
+// A pane's Files surface, its tab active, listing the directory with its
+// Details open or closed.
+function filesSurface(details) {
+  return element("div", {
+    attrs: { role: "presentation" }, classes: ["browser"],
+    children: [
+      element("ul", { attrs: { role: "listbox", "aria-label": "Directory contents" }, classes: ["tree", "directory-list"] }),
+      ...(details ? [details] : []),
+    ],
+  });
+}
+
+function pane(id, focused, children) {
+  return element("div", {
+    attrs: { role: "region", "aria-label": "editor pane", "data-pane-id": id },
+    classes: focused ? ["pane", "focused"] : ["pane"], children,
+  });
+}
+
+// The left dock's Files surface as App renders it ahead of the panes: a
+// dock draws no Details.
+function leftDock() {
+  return element("aside", {
+    attrs: { "aria-label": "left file browser" }, classes: ["browser-side-pane", "left"],
     children: [element("div", {
-      attrs: { role: "region", "aria-label": "editor pane", "data-pane-id": "p1" }, classes: ["pane", "focused"],
-      children: [
-        element("div", {
-          attrs: { role: "presentation" }, classes: ["browser"],
-          children: filesDetails ? [detailsAside("files")] : [],
-        }),
-        element("div", { classes: ["editor-tab"], children: [detailsAside("editor")] }),
-      ],
+      classes: ["surface"],
+      children: [element("div", {
+        attrs: { role: "presentation" }, classes: ["browser", "dock"],
+        children: [element("ul", { attrs: { role: "tree", "aria-label": "Files" }, classes: ["tree"] })],
+      })],
     })],
   });
+}
+
+// A window as App and Pane render it, in document order, whose focused
+// pane p1 has its Files tab active, listing the row `a.md`: the Files
+// surface, with its Details open or closed, then a file tab kept mounted
+// and hidden whose Details is open. With `siblingPane`, the left dock and
+// a pane p0 whose Files tab shows its Details come first.
+//
+// `steps` logs, in order, what `openFile` does to the page: the index pill
+// wait's reading of a control (`wait:`), a press (`press:`), a wait for a
+// selector to match nothing (`hidden:`, with the ids of every node it
+// names, present or closed) and the row's double click (`open`).
+// `selectorWaits` keeps every `waitForSelector` call's selector and options.
+function detailsPage({ filesDetails, siblingPane = false }) {
+  const panes = [pane("p1", true, [
+    filesSurface(filesDetails && detailsAside("files")),
+    element("div", { classes: ["editor-tab"], children: [detailsAside("editor")] }),
+  ])];
+  if (siblingPane) panes.unshift(pane("p0", false, [filesSurface(detailsAside("other-pane"))]));
+  const root = element("body", {
+    children: [...(siblingPane ? [leftDock()] : []), element("main", { children: panes })],
+  });
+  const rendered = [...inOrder(root)];
   const first = (selector) => [...inOrder(root)].find((node) => matches(node, selector));
-  // The controls the index pill wait measured and the controls pressed, by id.
-  const page = { waits: [], pressed: [], opened: 0 };
+  const named = (selector) => rendered.filter((node) => node.id && matches(node, selector)).map((node) => node.id);
+  const page = { steps: [], selectorWaits: [], named };
   const tab = {
     evaluate: async () => ({ title: "File Browser", active: true, focused: true }),
     click: async () => {},
     dispose: async () => {},
   };
-  const row = { click: async (options) => { assert.deepEqual(options, { count: 2 }); page.opened++; } };
+  const row = { click: async (options) => { assert.deepEqual(options, { count: 2 }); page.steps.push("open"); } };
   return Object.assign(page, {
     bringToFront: async () => {},
     $$: async () => [tab],
     $: async (selector) => {
       const node = first(selector);
-      return node && { click: async () => page.pressed.push(node.id), dispose: async () => {} };
+      return node ? {
+        click: async () => {
+          page.steps.push(`press:${node.id}`);
+          // A Details close takes its inspector out of the page.
+          if (node.attrs["aria-label"] === "Close Details") {
+            const siblings = node.parent.parent.children;
+            siblings.splice(siblings.indexOf(node.parent), 1);
+          }
+        },
+        dispose: async () => {},
+      } : null;
     },
-    waitForSelector: async () => ({}),
+    // Presence stands for visibility, since the stub lays nothing out; a
+    // wait that cannot be met fails as a timed-out one does.
+    waitForSelector: async (selector, options = {}) => {
+      page.selectorWaits.push({ selector, options });
+      if (options.hidden) page.steps.push(`hidden:${named(selector).join(",")}`);
+      const node = first(selector);
+      if (Boolean(node) === Boolean(options.hidden)) {
+        throw new Error(`Waiting for selector \`${selector}\` failed: Waiting failed: ${options.timeout}ms exceeded`);
+      }
+      return node ? {} : null;
+    },
     evaluate: async (_fn, arg) => {
       if (arg?.pillSelector) {
-        page.waits.push(first(arg.selector)?.id ?? null);
+        page.steps.push(`wait:${first(arg.selector)?.id ?? "none"}`);
         return { control: { left: 0, top: 0, right: 24, bottom: 24 }, pill: null };
       }
       return {
@@ -244,15 +305,24 @@ function detailsPage({ filesDetails }) {
 test("with the Files Details closed, a hidden editor's open Details is neither waited on nor pressed", async () => {
   const page = detailsPage({ filesDetails: false });
   await openFile(page, "a.md", PANE, { waitIndexPill: true });
-  assert.deepEqual(page.waits, []);
-  assert.deepEqual(page.pressed, []);
-  assert.equal(page.opened, 1);
+  assert.deepEqual(page.steps, ["open"]);
 });
 
-test("with the Files Details open, its own close is waited on and pressed before the row opens", async () => {
+test("with the Files Details open, its own close is waited on, pressed and gone before the row opens", async () => {
   const page = detailsPage({ filesDetails: true });
   await openFile(page, "a.md", PANE, { waitIndexPill: true });
-  assert.deepEqual(page.waits, ["files"]);
-  assert.deepEqual(page.pressed, ["files"]);
-  assert.equal(page.opened, 1);
+  assert.deepEqual(page.steps, ["wait:files-close", "press:files-close", "hidden:files", "open"]);
+});
+
+test("the close waits for the Files surface's own Details to go, not the hidden editor's", async () => {
+  const page = detailsPage({ filesDetails: true });
+  await openFile(page, "a.md", PANE);
+  const hidden = page.selectorWaits.filter(({ options }) => options.hidden);
+  assert.deepEqual(hidden.map(({ selector }) => page.named(selector)), [["files"]]);
+});
+
+test("beside a dock and a pane whose Files Details is open, only the target pane's Files close is pressed", async () => {
+  const page = detailsPage({ filesDetails: true, siblingPane: true });
+  await openFile(page, "a.md", PANE);
+  assert.deepEqual(page.steps, ["press:files-close", "hidden:files", "open"]);
 });
