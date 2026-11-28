@@ -656,6 +656,8 @@ final class ChanSmokeUITests: XCTestCase {
             detail: "tmux_request_immediate_refresh=\(tmuxOk) w_tmux_4_seed0_client_name=\(tmuxNavOk)"
         )
 
+        _ = setClientSessionName(chanHome: chanHome, value: "")
+
         if abandonNeeded {
             let abandonBtn = webview.buttons["Abandon devserver for window"]
             if !abandonBtn.waitForExistence(timeout: 3) {
@@ -667,11 +669,12 @@ final class ChanSmokeUITests: XCTestCase {
             }
             if abandonBtn.waitForExistence(timeout: 6) {
                 abandonBtn.tap()
-                abandonOk = showGatewaysBtn.waitForExistence(timeout: 6) &&
-                    webview.buttons["Connect e2e-box"].waitForExistence(timeout: 6)
+                if showGatewaysBtn.waitForExistence(timeout: 6) {
+                    ensureE2eBoxCardFront(app: app, webview: webview)
+                    abandonOk = webview.buttons["Connect e2e-box"].waitForExistence(timeout: 6)
+                }
             }
         }
-        _ = setClientSessionName(chanHome: chanHome, value: "")
 
         let allCommandsOk = commandsOk && abandonOk
         recordVerdict(
