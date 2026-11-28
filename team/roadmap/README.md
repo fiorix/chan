@@ -83,7 +83,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [four places show wikilinks as typed][wikiplaces] | partly built | review |
 | [the retired key is still accepted][rejectkey] | built | GA |
 | [backlinks walk the tree, miss over cap][backlinkcap] | built | GA |
-| [the AppImage is unread in FUSE mode][fusemode] | not started | measure |
+| [the AppImage is unread in FUSE mode][fusemode] | read in part | owner |
 | [the Windows claim's installed readings][winclaimread] | kit ready | measure |
 | [the TLS rows' Windows readings][tlswin] | read | closed |
 | [the wake fix unread on macOS][wakemac] | read | closed |
@@ -127,7 +127,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [host-programs-started-from-the-appimage-get-the-bundles-environment-and-its-cli-searches-the-current-directory-for-libraries](done/host-programs-started-from-the-appimage-get-the-bundles-environment-and-its-cli-searches-the-current-directory-for-libraries.md) - Host programs started from the AppImage get the bundle's environment and its CLI searches the current directory for libraries (closed by the owner at the GA on 2026-11-27; built on `v0132/appenv` and never merged, it did not ship).
 - [over-the-listing-cap-a-graph-tab-opened-on-a-file-the-answer-does-not-hold-selects-nothing](v0.136.0/over-the-listing-cap-a-graph-tab-opened-on-a-file-the-answer-does-not-hold-selects-nothing.md) - Over the listing cap a graph tab opened on a file the answer does not hold selects nothing (accepted on 2026-11-26; moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-app-terminal-keeps-write-scaffolding-built-for-xterm-js-and-spreads-its-redial-decision-over-six-sites](v0.137.0/the-app-terminal-keeps-write-scaffolding-built-for-xterm-js-and-spreads-its-redial-decision-over-six-sites.md) - The app terminal keeps write scaffolding built for xterm.js and spreads its redial decision over six sites (accepted on 2026-11-26 as a next-version cleanup; moved to v0.136.0 at the GA, not started).
-- [the-appimages-environment-fixes-are-unread-in-fuse-mode](v0.136.0/the-appimages-environment-fixes-are-unread-in-fuse-mode.md) - The AppImage's environment fixes are unread in FUSE mode (moved to v0.136.0 at the GA, not started).
+- [the-appimages-environment-fixes-are-unread-in-fuse-mode](v0.136.0/the-appimages-environment-fixes-are-unread-in-fuse-mode.md) - The AppImage's environment fixes are unread in FUSE mode (read in part on 2026-11-28; one defect carried to the owner).
 - [the-graph-walks-a-workspace-over-the-listing-cap-three-times-per-load-and-shows-no-folder-layer](done/the-graph-walks-a-workspace-over-the-listing-cap-three-times-per-load-and-shows-no-folder-layer.md) - The graph walks a workspace over the listing cap three times per load and shows no folder layer (shipped; read on the owner's Mac and on WebKitGTK, a case-folding volume unread).
 - [the-half-scale-wake-fix-is-unread-on-macos](v0.136.0/the-half-scale-wake-fix-is-unread-on-macos.md) - The half-scale wake fix is unread on macOS (moved to v0.136.0 at the GA, not started).
 - [the-index-status-pill-covers-a-terminal-notices-dismiss-button](done/the-index-status-pill-covers-a-terminal-notices-dismiss-button.md) - The index status pill covers a terminal notice's Dismiss button (closed by the owner at the GA on 2026-11-27; built on `v0132/pillcover` and never merged, it did not ship).
