@@ -43,9 +43,32 @@ export function legStatus(lines, error = null) {
   return "pass";
 }
 
-/// The window's reading of a click the app cancels, as the bubble-phase
-/// probe records it after the app's own listeners.
+/// The probe's reading of a click the app cancels. The probe reads each
+/// click on a body link twice: `prevented` on the document, past the app's
+/// own listeners, which is the app's decision, and `windowPrevented` on the
+/// window, past tauri-plugin-opener's listener there, which cancels a Ctrl
+/// or Shift click on a link that nothing cancelled and hands the link to
+/// the system opener.
 const cancelled = (mods = {}) => [{ prevented: true, ctrl: Boolean(mods.ctrl), meta: false, button: 0 }];
+
+/// The clicks the app left alone that reached the window cancelled. On the
+/// desktop's workspace page only the opener plugin cancels a click on the
+/// window, so each of them went to the system opener, and an open that
+/// followed is the plugin's, not the app's.
+const handedOn = (clicks) => (Array.isArray(clicks)
+  ? clicks.filter((c) => c.prevented === false && c.windowPrevented === true).length
+  : undefined);
+
+/// Whether the probe's clicks are the clicks `expected` in each field it
+/// names, so the order a reading names its fields in decides nothing.
+const CLICK_FIELDS = ["prevented", "ctrl", "meta", "button"];
+const sameClicks = (clicks, expected) => Array.isArray(clicks) && clicks.length === expected.length
+  && clicks.every((c, i) => CLICK_FIELDS.every((field) => c?.[field] === expected[i][field]));
+
+function clickLines(lines, name, clicks, mods) {
+  lines.push(prop(name, cancelled(mods), clicks, sameClicks(clicks, cancelled(mods))));
+  lines.push(prop("no click the app left alone goes to the system opener", 0, handedOn(clicks), handedOn(clicks) === 0));
+}
 const rowsOf = (dropDowns) => dropDowns?.map((d) => d.rows);
 const at = (obj, key) => (obj === undefined || obj === null ? undefined : obj[key]);
 const nothingOpened = (opened) => opened === undefined ? undefined : opened.xdg.length === 0 && opened.window.length === 0;
@@ -79,7 +102,7 @@ function appeared(lines, obs) {
 /// survey up and unanswered.
 function plainClick(lines, obs, href, copy) {
   lines.push(need("the link's centre hit-tests to the link", true, at(obs.linkPoint, "ok"), obs.linkPoint?.ok === true));
-  lines.push(prop("the app cancels the click", cancelled(), obs.clicks, same(obs.clicks, cancelled())));
+  clickLines(lines, "the app cancels the click", obs.clicks);
   lines.push(prop("the click makes pane A the focused one", "pane A", at(obs.afterClick, "focusedPane"),
     focusedOn(obs.afterClick, "targetPane")));
   lines.push(prop("one drop-down shows with the row OPEN and the href as written", [[["OPEN", href]]], rowsOf(obs.dropDowns),
@@ -153,8 +176,7 @@ const JUDGES = {
   "tab-enter"(lines, obs) {
     appeared(lines, obs);
     tabToLink(lines, obs);
-    lines.push(prop("Enter on the focused link makes one click, which the app cancels", cancelled(), obs.clicks,
-      same(obs.clicks, cancelled())));
+    clickLines(lines, "Enter on the focused link makes one click, which the app cancels", obs.clicks);
     lines.push(prop("the first Enter shows the drop-down with the row OPEN and the URL", [[["OPEN", URL_TARGET]]],
       rowsOf(obs.dropDowns), same(rowsOf(obs.dropDowns), [[["OPEN", URL_TARGET]]])));
     lines.push(prop("the first Enter opens nothing", { xdg: [], window: [] }, obs.openedByFirst, nothingOpened(obs.openedByFirst)));
@@ -168,8 +190,7 @@ const JUDGES = {
   "tab-mod-enter"(lines, obs) {
     appeared(lines, obs);
     tabToLink(lines, obs);
-    lines.push(prop("Ctrl+Enter on the focused link makes one Ctrl click, which the app cancels", cancelled({ ctrl: true }),
-      obs.clicks, same(obs.clicks, cancelled({ ctrl: true }))));
+    clickLines(lines, "Ctrl+Enter on the focused link makes one Ctrl click, which the app cancels", obs.clicks, { ctrl: true });
     lines.push(prop("Ctrl+Enter opens the URL once through the system opener", { xdg: [URL_TARGET], window: [] },
       obs.opened, openedOnce(obs.opened)));
     lines.push(prop("Ctrl+Enter shows no drop-down", 0, obs.dropDownsAfter, obs.dropDownsAfter === 0));

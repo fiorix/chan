@@ -19,8 +19,14 @@ const stay = { where: { at: START, probed: true }, ptyBytes: { target: [], away:
 const nothing = { xdg: [], window: [] };
 const once = { xdg: [URL_TARGET], window: [] };
 const dropDown = (href, copy) => [{ rows: [["OPEN", href]], copy, underLink: true }];
-const cancelled = (ctrl = false) => [{ prevented: true, ctrl, meta: false, button: 0 }];
-const leftAlone = (ctrl = false) => [{ prevented: false, ctrl, meta: false, button: 0 }];
+// A click on a body link as the probe reads it on the document, past the
+// app's listeners, and on the window, past the opener plugin's.
+const click = (prevented, windowPrevented, ctrl = false) => [{ prevented, windowPrevented, ctrl, shift: false, meta: false, button: 0 }];
+const cancelled = (ctrl = false) => click(true, true, ctrl);
+const leftAlone = (ctrl = false) => click(false, false, ctrl);
+// A Ctrl click the app left alone, which the opener plugin cancelled on
+// the window and handed to the system opener.
+const handedOn = () => click(false, true, true);
 const up = { reply: null, surveyOpen: true };
 const alpha = { code: 0, stdout: "Alpha", stderr: "" };
 const beside = { x: 400, y: 80, hit: "DIV.survey-overlay per-terminal", onOverlay: true, inTerminal: true };
@@ -102,12 +108,63 @@ test("the link legs at the links range's base: the app leaves the click its defa
     "the first Enter shows the drop-down with the row OPEN and the URL",
     "the second Enter opens the URL once through the system opener",
   ]);
-  const mod = judgeLeg("tab-mod-enter", { ...TIP["tab-mod-enter"], clicks: leftAlone(true), opened: nothing });
+  // The opener plugin takes the Ctrl click the app left alone to the
+  // system opener, which opens the URL once: the open is not the app's.
+  const mod = judgeLeg("tab-mod-enter", { ...TIP["tab-mod-enter"], clicks: handedOn(), opened: once });
   assert.equal(mod.status, "fail");
   assert.deepEqual(failedNames(mod), [
     "Ctrl+Enter on the focused link makes one Ctrl click, which the app cancels",
-    "Ctrl+Enter opens the URL once through the system opener",
+    "no click the app left alone goes to the system opener",
   ]);
+});
+
+// The Ctrl+Enter leg's record at the links range's base, as the driver
+// read it when its probe listened on the window only, behind the opener
+// plugin's listener: the click came to the probe cancelled and the URL
+// reached the system opener once, the record the tip made too.
+const LINKS_BASE_MOD_ENTER = {
+  startAt: "http://127.0.0.1:37621/workspace-abc3c6d994dd4872/index.html",
+  appeared: {
+    targetPane: "pane-1", awayPane: "pane-3", focusedPane: "pane-3", keyboard: "away",
+    surveyOpen: true, targetTabActive: true, awayTabActive: true, dropDowns: 0,
+  },
+  point: { x: 297, y: 164, hit: "DIV.survey-overlay svelte-1cph9s6 per-terminal", onOverlay: true, inTerminal: true },
+  onCard: {
+    targetPane: "pane-1", awayPane: "pane-3", focusedPane: "pane-1", keyboard: "survey",
+    surveyOpen: true, targetTabActive: true, awayTabActive: true, dropDowns: 0,
+  },
+  onLink: `link:${URL_TARGET}`,
+  clicks: [{ prevented: true, ctrl: true, meta: false, button: 0 }],
+  opened: { xdg: [URL_TARGET], window: [] },
+  dropDownsAfter: 0,
+  afterWait: { reply: null, surveyOpen: true },
+  ptyBytes: { target: [], away: [] },
+  where: { at: "http://127.0.0.1:37621/workspace-abc3c6d994dd4872/index.html", probed: true },
+};
+
+test("the links range's base Ctrl+Enter record fails once its click is read before the opener plugin", () => {
+  // The survey body has no click listener at that base, so the click
+  // reaches the document as the engine made it, and the plugin is what
+  // cancels it on the window, where the old probe read it.
+  const [made] = LINKS_BASE_MOD_ENTER.clicks;
+  const reread = (prevented) => ({ ...LINKS_BASE_MOD_ENTER, clicks: [{ ...made, prevented, windowPrevented: made.prevented, shift: false }] });
+  const base = judgeLeg("tab-mod-enter", reread(false));
+  assert.equal(base.status, "fail");
+  assert.deepEqual(failedNames(base), [
+    "Ctrl+Enter on the focused link makes one Ctrl click, which the app cancels",
+    "no click the app left alone goes to the system opener",
+  ]);
+  // The tip's record differs only there: the app cancels the click first.
+  assert.equal(judgeLeg("tab-mod-enter", reread(true)).status, "pass");
+});
+
+test("a plain click handed on to the system opener is a fault in every leg that clicks a link", () => {
+  const plain = click(false, true);
+  for (const leg of ["click", "row-url", "tab-enter", "footer", "tab-answer", "row-path"]) {
+    const judged = judgeLeg(leg, { ...TIP[leg], clicks: plain });
+    assert.equal(judged.status, "fail", leg);
+    assert.ok(failedNames(judged).includes("no click the app left alone goes to the system opener"), leg);
+  }
 });
 
 test("an engine that makes no click from Enter on a focused link is a fault, not a pass", () => {

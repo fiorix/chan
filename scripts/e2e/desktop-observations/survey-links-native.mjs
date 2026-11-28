@@ -19,7 +19,7 @@
 //   URL link, Enter makes the engine's click, which is cancelled and shows
 //   the drop-down, and a second Enter opens the URL once.
 // - tab-mod-enter: Tab to the link and Ctrl+Enter make the engine's Ctrl
-//   click, which is cancelled and opens the URL once with no drop-down.
+//   click, which the app cancels and opens the URL once with no drop-down.
 // - footer: a press on the drop-down's footer leaves the keyboard where the
 //   click on the link left it and the drop-down open, and 1 answers Alpha.
 // - tab-answer: with the drop-down open, Tab to the first answer closes it,
@@ -30,12 +30,16 @@
 //
 // Every input is real: pointer presses, Tab, Enter, Ctrl+Enter and typed
 // keys go through XTEST. The inspector reads the page and plants one
-// probe: a bubble-phase click listener on the window, after the app's own,
-// records whether the app cancelled each click on a body link and cancels
-// one the app left alone, only so that a red run stays on the page. The
-// desktop opens a URL through tauri-plugin-opener, whose xdg-open is the
-// private recorder first on PATH. A leg that cannot put its question is
-// inconclusive and prints no PASS.
+// probe, which reads each click on a body link twice. A bubble-phase
+// listener on the document, past the app's own on the survey body, reads
+// whether the app cancelled it; tauri-plugin-opener's listener on the
+// window comes next and hands a Ctrl or Shift click on a link that nothing
+// cancelled to the system opener; and a listener on the window after the
+// plugin's reads whether the click came there cancelled, so a hand-off is
+// told from the app's own open, and cancels one left alone, only so that
+// a red run stays on the page. The desktop opens a URL through the same
+// plugin, whose xdg-open is the private recorder first on PATH. A leg that
+// cannot put its question is inconclusive and prints no PASS.
 //
 // Exit 0 every leg held; 10 a leg observed a fault (the wrapper turns it
 // into 1); 2 the setup did not run (no page, no terminal, no recorder, or X
@@ -291,12 +295,18 @@ async function calibrate() {
   verdict.offset = offset;
 }
 
-/// The probe: the window's bubble-phase click and auxclick on a body link,
-/// read after the app's own listeners, and `window.open`, which the desktop
-/// never calls for a link, recorded instead of opening. A default the app
-/// left alone is cancelled here so a red run stays on the page. Two
-/// capture-phase counters of trusted releases, a mouseup and a keyup, tell
-/// the driver when an XTEST input has reached the page.
+/// The probe: each click and auxclick on a body link, read in the bubble
+/// phase on the document and again on the window, and `window.open`, which
+/// the desktop never calls for a link, recorded instead of opening. The
+/// document is past the app's listeners on the survey body and before
+/// tauri-plugin-opener's on the window, which the desktop adds before the
+/// page's own scripts run, so it runs before any the probe adds there: the
+/// document reads the app's decision (`prevented`), and the window, past
+/// the plugin, reads whether the plugin took the click to the system
+/// opener (`windowPrevented`). A default still left alone is cancelled on
+/// the window so a red run stays on the page. Two capture-phase counters of
+/// trusted releases, a mouseup and a keyup, tell the driver when an XTEST
+/// input has reached the page.
 function plantProbe() {
   if (window.__surveyNative) return "present";
   const probe = { clicks: [], auxclicks: [], opened: [], errors: [], ups: 0, keyups: 0 };
@@ -305,14 +315,27 @@ function plantProbe() {
     probe.opened.push([String(url), String(target ?? ""), String(features ?? "")]);
     return null;
   };
-  const record = (list) => (event) => {
+  const read = new WeakMap();
+  const onDocument = (list) => (event) => {
     const link = event.target instanceof Element ? event.target.closest(".survey-body [href]") : null;
     if (!link) return;
-    list.push({ prevented: event.defaultPrevented, ctrl: event.ctrlKey, meta: event.metaKey, button: event.button });
+    const click = {
+      prevented: event.defaultPrevented, windowPrevented: null,
+      ctrl: event.ctrlKey, shift: event.shiftKey, meta: event.metaKey, button: event.button,
+    };
+    list.push(click);
+    read.set(event, click);
+  };
+  const onWindow = (event) => {
+    const click = read.get(event);
+    if (!click) return;
+    click.windowPrevented = event.defaultPrevented;
     if (!event.defaultPrevented) event.preventDefault();
   };
-  addEventListener("click", record(probe.clicks));
-  addEventListener("auxclick", record(probe.auxclicks));
+  document.addEventListener("click", onDocument(probe.clicks));
+  document.addEventListener("auxclick", onDocument(probe.auxclicks));
+  addEventListener("click", onWindow);
+  addEventListener("auxclick", onWindow);
   addEventListener("error", (event) => probe.errors.push(String(event.message).slice(0, 300)));
   addEventListener("mouseup", (event) => { if (event.isTrusted) probe.ups += 1; }, true);
   addEventListener("keyup", (event) => { if (event.isTrusted) probe.keyups += 1; }, true);
