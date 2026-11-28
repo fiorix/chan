@@ -21,7 +21,7 @@ const BEFORE_REACH = 1024;
 const CHUNK = 256;
 const EMPTY: TerminalSearchState = Object.freeze({ index: 0, total: 0, partial: false });
 type Direction = 'older' | 'newer';
-type Waiting = { direction: Direction; at: number; newest?: boolean };
+type Waiting = { direction: Direction; at: number };
 // A window of the list placed before a write, in the rows of the moment it
 // was read: `ranges[0]` is entry `offset` of `total`, `index` the active
 // match's entry, `history` the history rows then, and `anchor` a cell
@@ -142,7 +142,7 @@ export class SearchOwner {
     if (this.#disposed) return;
     if (!query) return this.close();
     if (this.#prepare(query)) {
-      this.#waiting.push({ direction: 'older', at: performance.now(), newest: true });
+      this.#waiting.push({ direction: 'older', at: performance.now() });
       this.#askedOver = this.#selection();
     }
     this.#schedule();
