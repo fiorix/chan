@@ -72,7 +72,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 
 | Item | State | Next |
 | --- | --- | --- |
-| [Tab lands in another pane's terminal][tabpanes] | not started | build |
+| [Tab lands in another pane's terminal][tabpanes] | built | GA |
 | [the mode tracker misses a reset][trackris] | not started | build |
 | [a kept style element restyles the app][stylereach] | built | GA |
 | [a survey's overlay press and body links][surveypress] | not started | build |
@@ -117,7 +117,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [a-queued-message-waits-behind-a-stopped-view-of-an-idle-program-on-macos-and-windows](done/a-queued-message-waits-behind-a-stopped-view-of-an-idle-program-on-macos-and-windows.md) - A queued message waits behind a stopped view of an idle program on macOS and Windows (shipped; acceptance 3 read on the owner's Mac with a real agent, and on Windows by the native test with a real PTY).
 - [a-redialed-terminal-keeps-a-dead-programs-modes-and-a-short-ack-wedges-a-view](done/a-redialed-terminal-keeps-a-dead-programs-modes-and-a-short-ack-wedges-a-view.md) - A redialed terminal keeps a dead program's modes, and a short ack wedges a view (shipped: both server halves, the app half and the lost tail's fix; its recorded limits not built).
 - [a-survey-over-an-unfocused-pane-takes-tab-and-its-keys](done/a-survey-over-an-unfocused-pane-takes-tab-and-its-keys.md) - A survey over an unfocused pane takes Tab and its keys (shipped; read in WKWebView on the owner's Mac and on WebKitGTK, Tab past media or the embed frame unread).
-- [a-tab-walk-lands-in-another-panes-terminal-and-types-into-it-without-making-that-pane-active](v0.136.0/a-tab-walk-lands-in-another-panes-terminal-and-types-into-it-without-making-that-pane-active.md) - A Tab walk lands in another pane's terminal and types into it without making that pane active (accepted on 2026-11-26; moved to v0.136.0 at the GA, not started).
+- [a-tab-walk-lands-in-another-panes-terminal-and-types-into-it-without-making-that-pane-active](v0.136.0/a-tab-walk-lands-in-another-panes-terminal-and-types-into-it-without-making-that-pane-active.md) - A Tab walk lands in another pane's terminal and types into it without making that pane active (accepted on 2026-11-26; moved to v0.136.0 at the GA; built 2026-11-28).
 - [a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen](v0.137.0/a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen.md) - A terminal across a restart keeps a dead program's keyboard protocol, and a lossy restore draws its ring over the kept screen (accepted on 2026-11-26 and widened on 2026-11-27; moved to v0.136.0 at the GA, not started).
 - [a-youtube-embed-keeps-playing-under-the-screen-lock](v0.136.0/a-youtube-embed-keeps-playing-under-the-screen-lock.md) - A YouTube embed keeps playing under the screen lock (moved to v0.136.0 at the GA; built 2026-11-28).
 - [backlinks-list-the-whole-tree-per-call-and-miss-links-to-unindexed-files-over-the-listing-cap](v0.136.0/backlinks-list-the-whole-tree-per-call-and-miss-links-to-unindexed-files-over-the-listing-cap.md) - Backlinks list the whole tree per call and miss links to unindexed files over the listing cap (accepted on 2026-11-26; moved to v0.136.0 at the GA, not started).
