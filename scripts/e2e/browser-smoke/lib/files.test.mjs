@@ -40,19 +40,21 @@ const SCOPE = '[role="region"][data-pane-id="p1"]';
 const ACTIVE_TAB = `${SCOPE} .tabs .tab.active`;
 const NO_BOX = "Node is either not clickable or not an Element";
 const NO_TAB = "no tab";
+const BROWSER = "File Browser";
 
 // A page whose Files tab shows a ready root listing with the row `a.md`, as
 // `openFile` reads it. Each double click on the row takes the next of
 // `outcomes`: an error it throws, null for a click that is delivered and
 // opens the file's tab, or NO_TAB for one that is delivered and opens none.
-// The pane's active tab is the file's only after a click that opens it. A
-// wait runs its predicate over that pane, as puppeteer runs it in the page,
-// and records the arguments it was given: the loop reads any failed wait as
-// no tab, so an assertion inside the wait would not reach the case.
+// The pane's active tab is the File Browser tab, which `showFiles` activates
+// before the row is clicked, until a click opens the file's. A wait runs its
+// predicate over that pane, as puppeteer runs it in the page, and records
+// the arguments it was given: the loop reads any failed wait as no tab, so
+// an assertion inside the wait would not reach the case.
 function filesPage(outcomes) {
-  const page = { clicks: 0, activeTitle: null, waits: [] };
+  const page = { clicks: 0, activeTitle: BROWSER, waits: [] };
   const tab = {
-    evaluate: async () => ({ title: "File Browser", active: true, focused: true }),
+    evaluate: async () => ({ title: BROWSER, active: true, focused: true }),
     click: async () => {},
     dispose: async () => {},
   };
@@ -60,7 +62,7 @@ function filesPage(outcomes) {
     click: async (options) => {
       assert.deepEqual(options, { count: 2 });
       const outcome = outcomes[page.clicks++];
-      if (outcome === undefined) throw new Error("the stub has no outcome for this click");
+      if (outcome === undefined) throw new Error(`the stub has no outcome for this click; waits ${JSON.stringify(page.waits)}`);
       if (outcome instanceof Error) throw outcome;
       if (outcome !== NO_TAB) page.activeTitle = "a.md";
     },
@@ -78,7 +80,7 @@ function filesPage(outcomes) {
     waitForFunction: async (predicate, options, ...args) => {
       page.waits.push(args);
       const document = {
-        querySelector: (selector) => (selector === ACTIVE_TAB && page.activeTitle !== null
+        querySelector: (selector) => (selector === ACTIVE_TAB
           ? { getAttribute: (name) => (name === "title" ? page.activeTitle : null) }
           : null),
       };
