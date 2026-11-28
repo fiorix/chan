@@ -20,9 +20,10 @@ import { Frontmatter } from "../editor/markdown/frontmatter";
 import { RefAwareLink } from "../editor/markdown/refAwareLink";
 import { WikiLink } from "../editor/markdown/wikilink";
 
-// Defaults are fine for previews: GFM (tables, strikethrough),
-// auto-linking off (we don't want to silently rewrite text), no
-// breaks (preserve authored paragraph boundaries).
+// GFM: tables, strikethrough, and autolinks, so a bare URL, `www.`
+// host or email address in the text renders as a link. No breaks:
+// authored paragraph boundaries are kept (renderMarkdownWithBreaks
+// turns breaks on for its call).
 marked.setOptions({
   gfm: true,
   breaks: false,
