@@ -587,15 +587,25 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     id: &str,
     stop_wireguard_page: bool,
 ) {
-    if state.devservers.remove(id).is_some_and(|conn| {
+    let removed_wireguard = state.devservers.remove(id).is_some_and(|conn| {
         conn.gateway
             .as_ref()
             .is_some_and(|gateway| gateway.access.is_some())
-    }) {
+    });
+    // Reconnect leaves `selected_wireguard` set after dropping `state.devservers[id]`;
+    // a subsequent full teardown must still stop `"main"` on the remote page.
+    let selected_wireguard = stop_wireguard_page
+        && state
+            .selected_wireguard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|selected| selected.id == id);
+    if removed_wireguard || selected_wireguard {
         state.bump_native_policy_generation(id);
-        if stop_wireguard_page {
-            wireguard::stop_selected(app, state, id);
-        }
+    }
+    if stop_wireguard_page {
+        wireguard::stop_selected(app, state, id);
     }
     // A full teardown reaps the control terminal, so the reconnect
     // block must not outlive it: the block's invariant is that a kept
@@ -1178,8 +1188,8 @@ async fn grant_devserver_native_trust(
 /// Withdraw native trust from a shared gateway devserver, bump its policy
 /// generation, and tear down its live connection, which was admitted under the
 /// trust being withdrawn.
-async fn revoke_devserver_native_trust(
-    app: &tauri::AppHandle,
+async fn revoke_devserver_native_trust<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
     id: &str,
 ) -> Result<(), String> {
@@ -4462,6 +4472,308 @@ mod tests {
         );
         assert!(vis_hits.lock().unwrap().is_empty());
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_then_teardown_and_trust_revoke_clears_selected_wireguard_and_returns_home(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject_entry = Arc::new(AtomicBool::new(false));
+        let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
+        let ds64 = "c".repeat(64);
+        let owner_user_id = uuid::Uuid::from_u128(19);
+
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post({
+                    let reject_entry = Arc::clone(&reject_entry);
+                    let peer_port_cell = Arc::clone(&peer_port_cell);
+                    let ds64 = ds64.clone();
+                    move || {
+                        let reject_entry = Arc::clone(&reject_entry);
+                        let peer_port_cell = Arc::clone(&peer_port_cell);
+                        let ds64 = ds64.clone();
+                        async move {
+                            if reject_entry.load(Ordering::Acquire) {
+                                return axum::response::Response::builder()
+                                    .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(axum::body::Body::empty())
+                                    .unwrap();
+                            }
+                            let port = *peer_port_cell.get().expect("peer port set");
+                            let proxy_origin =
+                                format!("http://bob--cccccccccccc.p1.localtest.me:{port}");
+                            let body = serde_json::json!({
+                                "owner_user_id": owner_user_id,
+                                "username": "bob",
+                                "devserver_id": ds64,
+                                "proxy_origin": proxy_origin,
+                                "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                                "entry_credential": "entry-cred-teardown",
+                            });
+                            axum::response::Response::builder()
+                                .status(axum::http::StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(body.to_string()))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-td; Path=/; HttpOnly; Max-Age=120",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-td; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|| async {
+                    let mut rec = sample_remote_record(
+                        "lib-td",
+                        "w-td",
+                        chan_server::WindowKind::Workspace,
+                    );
+                    rec.prefix = "/notes".into();
+                    axum::Json(vec![rec])
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "color": "#445566" })) }),
+            )
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    r#"<!doctype html><html><head><meta name="chan-launcher-host-os" content="linux"></head></html>"#
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let axum_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(Arc::clone(&store)));
+        let fabric = wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let gateway_id = "gw-td";
+        let client_key = wireguard_keys::generate(dir.path(), gateway_id).unwrap();
+        let peer =
+            wireguard::tests::start_loopback_peer_forwarder(&client_key.public_key, axum_addr)
+                .await;
+        peer_port_cell.set(peer.http_port).unwrap();
+
+        let identity_origin = format!("http://{axum_addr}");
+        let proxy_apex = format!("http://localtest.me:{}", peer.http_port);
+        let proxy_origin = format!(
+            "http://bob--cccccccccccc.p1.localtest.me:{}",
+            peer.http_port
+        );
+
+        let mut gw_cfg: config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": gateway_id,
+            "url": identity_origin,
+        }))
+        .unwrap();
+        gw_cfg.wireguard_public_key = Some(client_key.public_key.clone());
+        gw_cfg.wireguard_enrolled_key = Some(client_key.public_key);
+        gw_cfg.wireguard_key_file = Some(client_key.path.clone());
+        gw_cfg.wireguard_enrollment = Some(config::WireguardEnrollment {
+            key_file: client_key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![config::WireguardIngress {
+                id: "p1".into(),
+                endpoint: peer.endpoint.clone(),
+                public_key: peer.public_key.clone(),
+                hosts: vec![config::WireguardHost {
+                    name: "*.p1.localtest.me".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                }],
+            }],
+        });
+        let prepared = wireguard::prepare(&gw_cfg);
+        gw_cfg.wireguard_protection = prepared.protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_cfg);
+            guard.save(&cfg).unwrap();
+        }
+        config::set_native_trust(&state.store, gateway_id, owner_user_id, "bob", &ds64, true)
+            .unwrap();
+        wireguard::reconcile_saved(&state, gateway_id).unwrap();
+        fabric.settled_gateway(gateway_id).await.unwrap();
+
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id,
+                owner: "bob".into(),
+                devserver_id: ds64.clone(),
+                label: "shared-box".into(),
+                online: true,
+                shared: true,
+                proxy_origin: None,
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-td".into(),
+                secret: "secret-td".into(),
+                label: "td".into(),
+                expires_at: String::new(),
+            },
+        );
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        app.manage(Arc::clone(&state));
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(home.clone()),
+        )
+        .build()
+        .unwrap();
+        let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
+
+        devserver::with_test_wireguard_http(fabric.address(), async {
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("initial rostered connect over WireGuard");
+            let rec = state
+                .devserver_feed
+                .record_for_window_id("w-td")
+                .expect("w-td in feed")
+                .1;
+            mobile_auth::mobile_open_existing_window_with_app(
+                app.handle(),
+                &state,
+                &synth_id,
+                &rec,
+            )
+            .await
+            .expect("open existing window over WireGuard");
+            assert_eq!(
+                main.url().unwrap().origin().ascii_serialization(),
+                proxy_origin
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+
+            // Non-401 failure during reconnect removes state.devservers[synth_id] while keeping
+            // selected_wireguard set so main stays on DisconnectOverlay.
+            reject_entry.store(true, Ordering::Release);
+            let err = reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .expect_err("503 entry must fail reconnect");
+            assert!(!err.contains("sign-in is no longer valid"), "{err}");
+            assert!(!state.devservers.is_connected(&synth_id));
+            assert_eq!(
+                main.url().unwrap().origin().ascii_serialization(),
+                proxy_origin
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+
+            // Tearing down an unrelated devserver must leave synth_id selected on main.
+            teardown_devserver_connection(app.handle(), &state, "gw-other:alice:deadbeef").await;
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+            assert_eq!(
+                main.url().unwrap().origin().ascii_serialization(),
+                proxy_origin
+            );
+
+            // Revoking trust calls teardown_devserver_connection while state.devservers lacks synth_id;
+            // stop_selected must still clear selected_wireguard and return main home.
+            revoke_devserver_native_trust(app.handle(), &state, &synth_id)
+                .await
+                .expect("revoke_devserver_native_trust succeeds after failed reconnect");
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let cleared = state.selected_wireguard.lock().unwrap().is_none();
+                let at_home = main.url().is_ok_and(|u| same_page(&u, &home));
+                if cleared && at_home {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "trust revocation after failed reconnect did not clear selected_wireguard ({cleared}) and return home ({at_home})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+
+            // Direct teardown_devserver_connection without a prior trust-revocation generation bump
+            // must also stop a selected WireGuard page when state.devservers no longer holds id.
+            let direct_url = format!("{proxy_origin}/notes/index.html?w=w-td&lib=lib-td");
+            main.navigate(direct_url.parse().unwrap()).unwrap();
+            wireguard::select_for_test(&state, &synth_id, &proxy_origin);
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+            teardown_devserver_connection(app.handle(), &state, &synth_id).await;
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let cleared = state.selected_wireguard.lock().unwrap().is_none();
+                let at_home = main.url().is_ok_and(|u| same_page(&u, &home));
+                if cleared && at_home {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "direct teardown after empty devservers did not clear selected_wireguard ({cleared}) and return home ({at_home})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
         server.abort();
     }
 }

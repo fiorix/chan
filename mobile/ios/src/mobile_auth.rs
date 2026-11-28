@@ -2311,4 +2311,152 @@ mod tests {
             "WireGuard: waiting for foreground recovery"
         );
     }
+
+    #[tokio::test]
+    async fn complete_foreground_resume_parked_gateway_recovers_on_reconcile_and_after_deny() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let repair_conf = dir.path().join("repair.conf");
+        let deny_conf = dir.path().join("deny.conf");
+        let priv_key = base64::engine::general_purpose::STANDARD.encode([8u8; 32]);
+        let peer_pub = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        for path in [&repair_conf, &deny_conf] {
+            std::fs::write(
+                path,
+                format!(
+                    "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer_pub}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut gw_repair: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-repair",
+            "url": "https://repair.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        gw_repair.wireguard = Some(repair_conf);
+        gw_repair.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        let valid_repair_protection = crate::wireguard::prepare(&gw_repair).protection;
+        gw_repair.wireguard_protection = valid_repair_protection.clone();
+
+        let mut gw_deny: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-deny",
+            "url": "https://deny.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        gw_deny.wireguard = Some(deny_conf);
+        gw_deny.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p2.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        let valid_deny_protection = crate::wireguard::prepare(&gw_deny).protection;
+        gw_deny.wireguard_protection = valid_deny_protection.clone();
+
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_repair);
+            cfg.gateways.push(gw_deny);
+            guard.save(&cfg).unwrap();
+        }
+
+        crate::wireguard::reconcile_saved(&state, "gw-repair").unwrap();
+        crate::wireguard::reconcile_saved(&state, "gw-deny").unwrap();
+        fabric.settled().await.unwrap();
+
+        // Corrupt both gateways' saved protection so foreground reconcile_saved fails transiently.
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            for gw in &mut cfg.gateways {
+                gw.wireguard_protection.networks.push("not-a-cidr".into());
+            }
+            guard.save(&cfg).unwrap();
+        }
+
+        fabric.suspend();
+        // While globally suspended (lifecycle & 1 != 0), deny and reconcile must keep rows parked.
+        fabric.deny("gw-deny").unwrap();
+        assert_eq!(
+            fabric
+                .require_destination("gw-deny", "https://box.p2.localtest.me:8080")
+                .unwrap_err(),
+            "WireGuard: waiting for foreground recovery"
+        );
+
+        let ticket = fabric.resume_ticket();
+        let app = tauri::test::mock_app();
+        complete_foreground_resume(app.handle(), &state, Some(ticket)).await;
+        assert_eq!(fabric.resume_ticket() & 1, 0);
+        for (gw_id, origin) in [
+            ("gw-repair", "https://box.p1.localtest.me:8080"),
+            ("gw-deny", "https://box.p2.localtest.me:8080"),
+        ] {
+            assert_eq!(
+                fabric.require_destination(gw_id, origin).unwrap_err(),
+                "WireGuard: waiting for foreground recovery",
+                "{gw_id} should be parked after failed foreground reconcile_saved"
+            );
+        }
+
+        // Repair saved protection for both gateways.
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways
+                .iter_mut()
+                .find(|g| g.id == "gw-repair")
+                .unwrap()
+                .wireguard_protection = valid_repair_protection;
+            cfg.gateways
+                .iter_mut()
+                .find(|g| g.id == "gw-deny")
+                .unwrap()
+                .wireguard_protection = valid_deny_protection;
+            guard.save(&cfg).unwrap();
+        }
+
+        // Path 1: direct reconcile_saved unparks gw-repair when fabric is not globally suspended.
+        crate::wireguard::reconcile_saved(&state, "gw-repair").unwrap();
+        fabric.settled_gateway("gw-repair").await.unwrap();
+        fabric
+            .require_destination("gw-repair", "https://box.p1.localtest.me:8080")
+            .expect("repaired gateway must unpark on foreground reconcile_saved");
+
+        // Path 2: fabric.deny clears row.suspended when not globally suspended, and subsequent
+        // reconcile_saved unparks gw-deny cleanly.
+        fabric.deny("gw-deny").unwrap();
+        fabric.settled_gateway("gw-deny").await.unwrap();
+        assert_eq!(
+            fabric
+                .require_destination("gw-deny", "https://box.p2.localtest.me:8080")
+                .unwrap_err(),
+            "WireGuard: disconnected"
+        );
+        crate::wireguard::reconcile_saved(&state, "gw-deny").unwrap();
+        fabric.settled_gateway("gw-deny").await.unwrap();
+        fabric
+            .require_destination("gw-deny", "https://box.p2.localtest.me:8080")
+            .expect("denied then reconciled gateway must unpark");
+    }
 }

@@ -385,12 +385,13 @@ impl Fabric {
         let mut current = self.policy.lock().unwrap();
         let mut policy = current.clone();
         policy.retained.retain(&prepared.protection);
+        let globally_suspended = self.lifecycle.load(Ordering::Acquire) & 1 != 0;
         let previous = policy.rows.remove(&gateway.id).unwrap_or_else(|| {
             let order = policy.next_order;
             policy.next_order += 1;
             Row {
                 order,
-                suspended: self.lifecycle.load(Ordering::Acquire) & 1 != 0,
+                suspended: globally_suspended,
                 ..Row::default()
             }
         });
@@ -445,6 +446,10 @@ impl Fabric {
                 }
             }
         }
+        // Unpark once the fabric is back in the foreground and this gateway reconciles cleanly.
+        if !globally_suspended && gateway.enabled && row.refusal.is_none() {
+            row.suspended = false;
+        }
         policy.rows.insert(gateway.id.clone(), row);
         self.publish(&mut policy, &gateway.id)?;
         *current = policy;
@@ -455,8 +460,12 @@ impl Fabric {
     pub(crate) fn deny(&self, id: &str) -> Result<(), String> {
         let mut current = self.policy.lock().unwrap();
         let mut policy = current.clone();
+        let globally_suspended = self.lifecycle.load(Ordering::Acquire) & 1 != 0;
         if let Some(row) = policy.rows.get_mut(id) {
             row.routes.clear();
+            if !globally_suspended {
+                row.suspended = false;
+            }
             row.refusal = Some("WireGuard: disconnected".into());
         }
         self.publish(&mut policy, id)?;
