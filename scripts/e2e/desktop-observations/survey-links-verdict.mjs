@@ -6,9 +6,10 @@
 // field is unread. Each judge returns its lines in that order: a
 // precondition (`need`) says whether the leg could put its question, a
 // property (`prop`) is the answer. A property that failed before any
-// precondition failed is an observed fault; a precondition that failed
-// first leaves the leg inconclusive, whatever was read after it; an unread
-// line or an instrument error leaves it inconclusive too.
+// precondition failed or went unread is an observed fault; a precondition
+// that failed or went unread first leaves the leg inconclusive, whatever
+// was read after it; an unread line or an instrument error leaves it
+// inconclusive too.
 
 /// The legs, in the order a run reads them. The path leg is last because
 /// it moves pane A to a note tab and its cleanup moves it back.
@@ -35,7 +36,7 @@ const prop = lineOf("property");
 /// A leg's status from its lines in reading order and the instrument's
 /// error, if one ended the leg early.
 export function legStatus(lines, error = null) {
-  const blocked = lines.findIndex((l) => l.kind === "precondition" && l.pass === false);
+  const blocked = lines.findIndex((l) => l.kind === "precondition" && l.pass !== true);
   const read = blocked < 0 ? lines : lines.slice(0, blocked);
   if (read.some((l) => l.kind === "property" && l.pass === false)) return "fail";
   if (blocked >= 0 || error || lines.some((l) => l.pass === null)) return "inconclusive";
@@ -51,13 +52,26 @@ const nothingOpened = (opened) => opened === undefined ? undefined : opened.xdg.
 const openedOnce = (opened) => opened === undefined ? undefined : same(opened.xdg, [URL_TARGET]) && opened.window.length === 0;
 const inCard = (keyboard) => keyboard === "survey" || (typeof keyboard === "string" && keyboard.startsWith("link:"));
 
+/// Whether the reading `s` shows the pane its field `side` names as the
+/// focused one. A reading that names no such pane never matches, so two
+/// panes the page did not find are not one pane.
+export const focusedOn = (s, side) => Boolean(s?.[side]) && s.focusedPane === s[side];
+
+function appearedLines(s) {
+  return [
+    need("the survey shows over A's terminal", true, at(s, "surveyOpen"), s?.surveyOpen === true),
+    need("pane B is focused with the keyboard on its terminal when the survey shows",
+      "pane B, away", s && { focusedPane: s.focusedPane, keyboard: s.keyboard },
+      focusedOn(s, "awayPane") && s.keyboard === "away"),
+    need("no drop-down shows when the survey shows", 0, at(s, "dropDowns"), s?.dropDowns === 0),
+  ];
+}
+
+/// Whether a survey that appeared as `s` lets a leg put its question.
+export const surveyAppeared = (s) => appearedLines(s).every((l) => l.pass === true);
+
 function appeared(lines, obs) {
-  const s = obs.appeared;
-  lines.push(need("the survey shows over A's terminal", true, at(s, "surveyOpen"), s?.surveyOpen === true));
-  lines.push(need("pane B is focused with the keyboard on its terminal when the survey shows",
-    "pane B, away", s && { focusedPane: s.focusedPane, keyboard: s.keyboard },
-    s && s.focusedPane === s.awayPane && s.keyboard === "away"));
-  lines.push(need("no drop-down shows when the survey shows", 0, at(s, "dropDowns"), s?.dropDowns === 0));
+  lines.push(...appearedLines(obs.appeared));
 }
 
 /// A plain click on the body link `href`: cancelled, pane A focused, the
@@ -67,10 +81,10 @@ function plainClick(lines, obs, href, copy) {
   lines.push(need("the link's centre hit-tests to the link", true, at(obs.linkPoint, "ok"), obs.linkPoint?.ok === true));
   lines.push(prop("the app cancels the click", cancelled(), obs.clicks, same(obs.clicks, cancelled())));
   lines.push(prop("the click makes pane A the focused one", "pane A", at(obs.afterClick, "focusedPane"),
-    obs.afterClick && obs.afterClick.focusedPane === obs.afterClick.targetPane));
+    focusedOn(obs.afterClick, "targetPane")));
   lines.push(prop("one drop-down shows with the row OPEN and the href as written", [[["OPEN", href]]], rowsOf(obs.dropDowns),
     same(rowsOf(obs.dropDowns), [[["OPEN", href]]])));
-  lines.push(prop(`the drop-down ${copy ? "carries" : "carries no"} copy button`, copy, at(obs.dropDowns?.[0], "copy"),
+  lines.push(prop(`the drop-down ${copy ? "carries a" : "carries no"} copy button`, copy, at(obs.dropDowns?.[0], "copy"),
     obs.dropDowns?.[0]?.copy === copy));
   lines.push(prop("the drop-down sits under the link", true, at(obs.dropDowns?.[0], "underLink"), obs.dropDowns?.[0]?.underLink === true));
   lines.push(prop("the click opens nothing", { xdg: [], window: [] }, obs.openedByClick, nothingOpened(obs.openedByClick)));
@@ -100,7 +114,7 @@ function tabToLink(lines, obs) {
   besideCard(lines, obs);
   lines.push(need("after the press beside the card pane A is focused with the keyboard on the card", "pane A, survey",
     obs.onCard && { focusedPane: obs.onCard.focusedPane, keyboard: obs.onCard.keyboard },
-    obs.onCard && obs.onCard.focusedPane === obs.onCard.targetPane && obs.onCard.keyboard === "survey"));
+    focusedOn(obs.onCard, "targetPane") && obs.onCard.keyboard === "survey"));
   lines.push(need("Tab from the card reaches the URL link", `link:${URL_TARGET}`, obs.onLink, obs.onLink === `link:${URL_TARGET}`));
 }
 
@@ -111,7 +125,7 @@ const JUDGES = {
     const after = obs.afterPress;
     lines.push(prop("the survey stays up after the press", true, at(after, "surveyOpen"), after?.surveyOpen === true));
     lines.push(prop("the press makes pane A the focused one", "pane A", at(after, "focusedPane"),
-      after && after.focusedPane === after.targetPane));
+      focusedOn(after, "targetPane")));
     lines.push(prop("the keyboard is on the card after the press", "survey", at(after, "keyboard"), after?.keyboard === "survey"));
     lines.push(prop("the 2 answers the survey with Beta", { code: 0, stdout: "Beta" }, obs.reply,
       obs.reply && obs.reply.code === 0 && obs.reply.stdout === "Beta"));
@@ -218,14 +232,25 @@ export function judgeLeg(name, obs) {
   return { status: legStatus(lines, obs.error ?? null), lines };
 }
 
-/// The run's exit status from its judged legs and the recorders' control
-/// after the last leg: 10 when a leg observed a fault, 3 when a leg is
-/// inconclusive, when no leg ran, or when a recorder did not answer after
-/// the legs (a silent PTY then proves nothing, so no leg can pass), and 0
-/// when every leg held.
-export function runVerdict(legs, afterLegs) {
+const STATUSES = new Set(["pass", "fail", "inconclusive"]);
+
+/// The run's exit status from its judged legs, the recorders' control
+/// after the last leg and the legs selected, in their order: 3 when the
+/// legs judged are not the legs selected or a leg carries a status no
+/// judge gives, since such a record does not describe the run asked for;
+/// otherwise 10 when a leg observed a fault, 3 when a leg is inconclusive,
+/// when no leg ran, or when a recorder did not answer after the legs (a
+/// silent PTY then proves nothing, so no leg can pass), and 0 when every
+/// leg held.
+export function runVerdict(legs, afterLegs, selected) {
   const faults = legs.filter((leg) => leg.status === "fail").map((leg) => leg.name);
   const inconclusive = legs.filter((leg) => leg.status === "inconclusive").map((leg) => leg.name);
+  const names = legs.map((leg) => leg.name);
+  if (!same(names, selected)) {
+    return { code: 3, faults, inconclusive, reason: `the legs judged ${JSON.stringify(names)} are not the legs selected ${JSON.stringify(selected)}` };
+  }
+  const odd = legs.filter((leg) => !STATUSES.has(leg.status)).map((leg) => leg.name);
+  if (odd.length) return { code: 3, faults, inconclusive, reason: `no judge gives the status of ${JSON.stringify(odd)}` };
   if (faults.length) return { code: 10, faults, inconclusive };
   if (!afterLegs) {
     return { code: 3, faults, inconclusive: legs.map((leg) => leg.name), reason: "a recorder did not answer after the legs" };

@@ -48,7 +48,7 @@ import { parseArgs, promisify } from "node:util";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 import { recordedSince } from "../browser-smoke/lib/pty-recorder.mjs";
 import { maskTokens } from "../browser-smoke/lib/token-mask.mjs";
-import { BODY, LEGS, NOTE, NOTE_TEXT, URL_TARGET, judgeLeg, runVerdict } from "./survey-links-verdict.mjs";
+import { BODY, LEGS, NOTE, NOTE_TEXT, URL_TARGET, focusedOn, judgeLeg, runVerdict, surveyAppeared } from "./survey-links-verdict.mjs";
 
 const exec = promisify(execFile);
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -643,7 +643,7 @@ async function tabToLink(obs) {
   obs.point = await page.evaluate(besidePoint, target.tab);
   if (!obs.point.onOverlay || !obs.point.inTerminal) return false;
   await clickClient(obs.point);
-  const onCard = await waitFor(state, (s) => s.focusedPane === s.targetPane && s.keyboard === "survey", 3000);
+  const onCard = await waitFor(state, (s) => focusedOn(s, "targetPane") && s.keyboard === "survey", 3000);
   obs.onCard = onCard.value;
   if (!onCard.ok) return false;
   await key("Tab");
@@ -660,7 +660,7 @@ const LEG_STEPS = {
     await clickClient(obs.point);
     // The card takes the keyboard a microtask after the pane's own handler;
     // a press that drops it to the page leaves it there.
-    obs.afterPress = (await waitFor(state, (s) => s.focusedPane === s.targetPane && s.keyboard === "survey", 2000)).value;
+    obs.afterPress = (await waitFor(state, (s) => focusedOn(s, "targetPane") && s.keyboard === "survey", 2000)).value;
     await shot("press-after");
     await typeText("2");
     obs.reply = await replyWithin(handle, 5000);
@@ -772,7 +772,7 @@ async function cleanupLeg(name, record, handle) {
   try {
     if (name === "row-path") {
       const s = await state();
-      if (!s.targetTabActive && s.focusedPane === s.targetPane) {
+      if (!s.targetTabActive && focusedOn(s, "targetPane")) {
         await page.evaluate(dispatchCommand, "app.tab.close");
         record.afterNoteClosed = (await waitFor(state, (v) => v.targetTabActive, 5000)).value;
       } else if (!s.targetTabActive) {
@@ -804,8 +804,7 @@ async function runLeg(name) {
     const offsets = { target: bytes(FILES.target).length, away: bytes(FILES.away).length };
     handle = await raiseSurvey(name);
     obs.appeared = await state();
-    const s = obs.appeared;
-    if (s.surveyOpen && s.focusedPane === s.awayPane && s.keyboard === "away" && s.dropDowns === 0) {
+    if (surveyAppeared(obs.appeared)) {
       await LEG_STEPS[name](obs, handle);
       // A byte a key sent to a PTY lands well inside this wait.
       await delay(500);
@@ -862,9 +861,10 @@ try {
     throw error;
   }
   const results = [];
-  for (const name of LEGS.filter((leg) => selected.includes(leg))) results.push(await runLeg(name));
+  const order = LEGS.filter((leg) => selected.includes(leg));
+  for (const name of order) results.push(await runLeg(name));
   const afterLegs = await controlAfterLegs();
-  const run = runVerdict(results, afterLegs);
+  const run = runVerdict(results, afterLegs, order);
   Object.assign(verdict, { faults: run.faults, inconclusive: run.inconclusive, reason: run.reason ?? null });
   save();
   if (run.code === 10) console.log(`FAULTS survey-links ${JSON.stringify(run.faults)}`);

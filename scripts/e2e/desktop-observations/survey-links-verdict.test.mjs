@@ -168,15 +168,98 @@ test("an unread line or an instrument error never passes", () => {
   assert.equal(legStatus([], "the driver failed"), "inconclusive");
 });
 
+test("an unread precondition stops the reading, so a property read after it is no fault", () => {
+  // The driver threw before it read how the survey appeared, and a later
+  // field was read anyway: the leg never put its question.
+  assert.equal(judgeLeg("press", { startAt: START, reply: null }).status, "inconclusive");
+  assert.equal(judgeLeg("click", { startAt: START, clicks: [] }).status, "inconclusive");
+  const { linkPoint: _point, ...noPoint } = TIP.click;
+  assert.equal(judgeLeg("click", { ...noPoint, clicks: leftAlone() }).status, "inconclusive");
+  const { onLink: _link, ...noLink } = TIP["tab-enter"];
+  assert.equal(judgeLeg("tab-enter", { ...noLink, clicks: leftAlone(), dropDowns: [] }).status, "inconclusive");
+});
+
+test("a pane check never holds on two missing panes", () => {
+  const nowhere = { ...appeared, targetPane: null, awayPane: null, focusedPane: null };
+  const lost = (over) => onA({ targetPane: null, focusedPane: null, ...over });
+  assert.equal(judgeLeg("press", { ...TIP.press, appeared: nowhere, afterPress: lost({ keyboard: "survey" }) }).status, "inconclusive");
+  for (const leg of LEGS) assert.equal(judgeLeg(leg, { ...TIP[leg], appeared: nowhere }).status, "inconclusive", leg);
+  assert.deepEqual(failedNames(judgeLeg("press", { ...TIP.press, afterPress: lost({ keyboard: "survey" }) })),
+    ["the press makes pane A the focused one"]);
+  assert.deepEqual(failedNames(judgeLeg("click", { ...TIP.click, afterClick: lost({ keyboard: `link:${URL_TARGET}`, dropDowns: 1 }) })),
+    ["the click makes pane A the focused one"]);
+  assert.equal(judgeLeg("tab-enter", { ...TIP["tab-enter"], onCard: lost({ keyboard: "survey" }) }).status, "inconclusive");
+});
+
+test("a drop-down already showing when the survey shows leaves every leg inconclusive", () => {
+  for (const leg of LEGS) {
+    const judged = judgeLeg(leg, { ...TIP[leg], appeared: { ...appeared, dropDowns: 1 } });
+    assert.equal(judged.status, "inconclusive", leg);
+    assert.deepEqual(failedNames(judged), ["no drop-down shows when the survey shows"], leg);
+  }
+});
+
+test("the drop-down's copy button and its place under the link each decide a click", () => {
+  const url = judgeLeg("click", { ...TIP.click, dropDowns: [{ rows: [["OPEN", URL_TARGET]], copy: false, underLink: true }] });
+  assert.deepEqual(failedNames(url), ["the drop-down carries a copy button"]);
+  const path = judgeLeg("row-path", { ...TIP["row-path"], dropDowns: dropDown(NOTE, true) });
+  assert.deepEqual(failedNames(path), ["the drop-down carries no copy button"]);
+  const above = judgeLeg("click", { ...TIP.click, dropDowns: [{ rows: [["OPEN", URL_TARGET]], copy: true, underLink: false }] });
+  assert.deepEqual(failedNames(above), ["the drop-down sits under the link"]);
+});
+
+test("each reading the press on the note's row makes decides that leg", () => {
+  const after = TIP["row-path"].afterOpen;
+  const cases = [
+    ["the press on the row opens the note as pane A's active tab", { note: false }],
+    ["pane A no longer shows the survey's terminal tab", { afterOpen: { ...after, targetTabActive: true } }],
+    ["pane B keeps its terminal", { afterOpen: { ...after, awayTabActive: false } }],
+    ["the survey is hidden with its tab", { afterOpen: { ...after, surveyOpen: true } }],
+    ["the drop-down closes", { afterOpen: { ...after, dropDowns: 1 } }],
+    ["the press on the row opens nothing outside the app", { openedByRow: { xdg: [`${START}${NOTE}`], window: [] } }],
+    ["opening the note answers nothing", { replyAfterOpen: alpha }],
+  ];
+  for (const [line, over] of cases) {
+    const judged = judgeLeg("row-path", { ...TIP["row-path"], ...over });
+    assert.equal(judged.status, "fail", line);
+    assert.deepEqual(failedNames(judged), [line]);
+  }
+});
+
 test("the run's status: a fault wins, then an inconclusive leg, and a silent recorder blocks every pass", () => {
   const pass = { name: "press", status: "pass" };
   const fail = { name: "click", status: "fail" };
   const unsure = { name: "footer", status: "inconclusive" };
-  assert.equal(runVerdict([pass, pass], true).code, 0);
-  assert.equal(runVerdict([pass, fail], true).code, 10);
-  assert.deepEqual(runVerdict([pass, fail, unsure], true), { code: 10, faults: ["click"], inconclusive: ["footer"] });
-  assert.equal(runVerdict([pass, unsure], true).code, 3);
-  assert.equal(runVerdict([pass], false).code, 3);
-  assert.equal(runVerdict([fail], false).code, 10);
-  assert.equal(runVerdict([], true).code, 3);
+  assert.equal(runVerdict([pass], true, ["press"]).code, 0);
+  assert.equal(runVerdict([pass, fail], true, ["press", "click"]).code, 10);
+  assert.deepEqual(runVerdict([pass, fail, unsure], true, ["press", "click", "footer"]),
+    { code: 10, faults: ["click"], inconclusive: ["footer"] });
+  assert.equal(runVerdict([pass, unsure], true, ["press", "footer"]).code, 3);
+  assert.equal(runVerdict([pass], false, ["press"]).code, 3);
+  assert.equal(runVerdict([fail], false, ["click"]).code, 10);
+  assert.equal(runVerdict([], true, []).code, 3);
+});
+
+test("the run's status refuses a leg list or a leg status that no run of the selection gives", () => {
+  const ran = (...names) => names.map((name) => ({ name, status: "pass" }));
+  assert.equal(runVerdict(ran("press", "click"), true, ["press", "click"]).code, 0);
+  for (const status of [undefined, null, "held", "PASS"]) {
+    const run = runVerdict([{ name: "press", status }, { name: "click", status: "fail" }], true, ["press", "click"]);
+    assert.equal(run.code, 3, String(status));
+    assert.match(run.reason, /status/);
+  }
+  for (const [legs, selected] of [
+    [ran("press", "press"), ["press"]],
+    [ran("press"), ["press", "click"]],
+    [ran("press", "click"), ["press"]],
+    [ran("click", "press"), ["press", "click"]],
+    [ran("press"), []],
+  ]) {
+    const run = runVerdict(legs, true, selected);
+    assert.equal(run.code, 3, JSON.stringify({ legs, selected }));
+    assert.match(run.reason, /legs/);
+  }
+  // A list that is not the selection is refused even beside a fault: the
+  // record does not describe the run that was asked for.
+  assert.equal(runVerdict([{ name: "click", status: "fail" }, { name: "click", status: "fail" }], true, ["click"]).code, 3);
 });
