@@ -153,11 +153,20 @@ test("a YouTube embed that arrives while the lock is up is sent the pause as it 
   expect(raw.posts.mock.calls).toEqual([[PAUSE, EMBED_ORIGIN]]);
 });
 
-test("a YouTube embed that reloads under the lock is sent the pause again", () => {
-  const youtube = frame(YOUTUBE);
+test("a YouTube embed that loads again under the lock is sent the pause at each load", () => {
+  const present = frame(YOUTUBE);
   lock();
-  load(youtube.element);
-  expect(youtube.posts.mock.calls).toEqual([
+  const inserted = frame(YOUTUBE);
+  for (let round = 0; round < 2; round++) {
+    load(present.element);
+    load(inserted.element);
+  }
+  expect(present.posts.mock.calls).toEqual([
+    [PAUSE, EMBED_ORIGIN],
+    [PAUSE, EMBED_ORIGIN],
+    [PAUSE, EMBED_ORIGIN],
+  ]);
+  expect(inserted.posts.mock.calls).toEqual([
     [PAUSE, EMBED_ORIGIN],
     [PAUSE, EMBED_ORIGIN],
   ]);
