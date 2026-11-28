@@ -105,30 +105,45 @@ const SHELL_TEST = /\[\[[ \t].*?[ \t]\]\]/g;
 /// grammar refuses a `[[` whose body holds another, so the `[[...]]` inside
 /// a shell test (a regex's POSIX class, a pattern) reaches here alone: a
 /// POSIX class anywhere and any span inside a shell test are shell text too.
-function isPlainLink(input: string, span: WikiSpan): boolean {
-  const body = input.slice(span.from + 2, span.to - 2);
-  if (/^\s/.test(body) || /[[\]]/.test(body) || POSIX_CLASS.test(body)) return false;
-  const start = input.lastIndexOf("\n", span.from) + 1;
-  const newline = input.indexOf("\n", span.to);
-  const line = input.slice(start, newline < 0 ? input.length : newline);
-  for (const test of line.matchAll(SHELL_TEST)) {
-    const from = start + test.index;
-    if (from <= span.from && span.to <= from + test[0].length) return false;
-  }
-  return true;
+///
+/// The test is built over one `input` and answers for its spans. A line's
+/// shell tests are found once, at its first span, and every span on it is
+/// checked against them, since scanning the line again per span costs a
+/// line holding many links and unclosed `[[ ` the cube of its length.
+function plainLinkTest(input: string): (span: WikiSpan) => boolean {
+  const testsByLine = new Map<number, WikiSpan[]>();
+  const shellTests = (start: number): WikiSpan[] => {
+    let tests = testsByLine.get(start);
+    if (!tests) {
+      const newline = input.indexOf("\n", start);
+      const line = input.slice(start, newline < 0 ? input.length : newline);
+      tests = Array.from(line.matchAll(SHELL_TEST), (test) => ({
+        from: start + test.index,
+        to: start + test.index + test[0].length,
+      }));
+      testsByLine.set(start, tests);
+    }
+    return tests;
+  };
+  return (span) => {
+    const body = input.slice(span.from + 2, span.to - 2);
+    if (/^\s/.test(body) || /[[\]]/.test(body) || POSIX_CLASS.test(body)) return false;
+    const start = input.lastIndexOf("\n", span.from) + 1;
+    return !shellTests(start).some((test) => test.from <= span.from && span.to <= test.to);
+  };
 }
 
 function renderWikiLabels(
   input: string,
   inline: boolean,
   frontmatter: boolean,
-  isLink: (input: string, span: WikiSpan) => boolean = () => true,
+  isLink: (span: WikiSpan) => boolean = () => true,
 ): string {
   let output = "";
   let end = 0;
   for (const span of wikiLinkSpans(input, inline, frontmatter)) {
     // A span left out stays in the source as typed, up to the next label.
-    if (!isLink(input, span)) continue;
+    if (!isLink(span)) continue;
     const { label } = parseWikiBody(input.slice(span.from + 2, span.to - 2));
     // Character references keep every label literal to marked, including
     // emphasis and URL syntax. The span preserves the inline boundary
@@ -224,7 +239,7 @@ export function renderMarkdown(
 export function renderMarkdownWithBreaks(input: string, opts: { wikilinks?: boolean | "strict" } = {}): string {
   const source = input ?? "";
   const labelled = opts.wikilinks
-    ? renderWikiLabels(source, false, false, opts.wikilinks === "strict" ? isPlainLink : undefined)
+    ? renderWikiLabels(source, false, false, opts.wikilinks === "strict" ? plainLinkTest(source) : undefined)
     : source;
   const raw = marked.parse(labelled, {
     async: false,
