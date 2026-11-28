@@ -113,9 +113,20 @@ test("a grid that never drew, or is not the fixture's, is inconclusive even over
   }
 });
 
+// The driver keeps the inspector's last error beside the reading of the
+// wait it ended.
 test("an instrument error leaves a held reading inconclusive", () => {
-  const judged = judge({ ...HELD, error: "inspector did not answer in 8s" });
+  for (const field of ["openedError", "gridError"]) {
+    const judged = judge({ ...HELD, [field]: "inspector did not answer in 8s" });
+    assert.equal(judged.status, "inconclusive", field);
+    assert.equal(exitCode(judged), 3);
+  }
+});
+
+test("an instrument error leaves a fault's reading inconclusive", () => {
+  const judged = judge({ ...AS_TYPED, gridError: "inspector did not answer in 8s" });
   assert.equal(judged.status, "inconclusive");
+  assert.equal(status([{ kind: "property", name: "q", pass: false }], "inspector did not answer in 8s"), "inconclusive");
 });
 
 test("an unread property never passes, and an unread line is named as unread", () => {
@@ -133,6 +144,15 @@ test("a failed property before a failed precondition is a fault; after one it is
   const precondition = { kind: "precondition", name: "p", pass: false };
   assert.equal(status([property, precondition]), "fail");
   assert.equal(status([precondition, property]), "inconclusive");
+});
+
+test("a failed property after an unread precondition is not a fault", () => {
+  const unreadPrecondition = { kind: "precondition", name: "p", pass: null, actual: "unread" };
+  assert.equal(status([unreadPrecondition, { kind: "property", name: "q", pass: false }]), "inconclusive");
+  // A grid read with a fault's cells, from a window the run never read.
+  const judged = judge({ window: W, grid: AS_TYPED.grid });
+  assert.equal(judged.status, "inconclusive");
+  assert.deepEqual(failed(judged), ["the link cell shows the link's label"]);
 });
 
 test("the link cell's reading names the label, the link as typed, and anything else", () => {
