@@ -190,12 +190,16 @@ export async function openFile(page, path, scope = "", { waitIndexPill = false }
   if (!row) throw new Error(`row ${JSON.stringify(path)} went before it could be clicked`);
   scope = await paneScope(page, scope);
   // Details can cover the listing in a narrow pane; expose the row before the pointer opens it.
-  const closeSelector = within(scope, 'aside[aria-label="Details"] button[aria-label="Close Details"]');
+  // Only the Files surface's own: the pane keeps its file tabs mounted after
+  // that surface, hidden, so a pane-wide lookup finds a hidden editor's open
+  // Details first.
+  const details = within(scope, '.browser:not(.dock) aside[aria-label="Details"]');
+  const closeSelector = `${details} button[aria-label="Close Details"]`;
   const closeDetails = await page.$(closeSelector);
   if (closeDetails) {
     if (waitIndexPill) await waitIndexPillClear(page, closeSelector);
     await closeDetails.click();
-    await page.waitForSelector(within(scope, 'aside[aria-label="Details"]'), { hidden: true, timeout: 10_000 });
+    await page.waitForSelector(details, { hidden: true, timeout: 10_000 });
     await closeDetails.dispose();
   }
   await row.click({ count: 2 });
