@@ -37,14 +37,20 @@ test("a row click that a re-rendered listing took the row from is retried, and o
 });
 
 const SCOPE = '[role="region"][data-pane-id="p1"]';
+const ACTIVE_TAB = `${SCOPE} .tabs .tab.active`;
 const NO_BOX = "Node is either not clickable or not an Element";
+const NO_TAB = "no tab";
 
 // A page whose Files tab shows a ready root listing with the row `a.md`, as
 // `openFile` reads it. Each double click on the row takes the next of
-// `outcomes`: an error it throws, or null for a click that is delivered and
-// opens the file's tab. The tab is active only after a delivered click.
+// `outcomes`: an error it throws, null for a click that is delivered and
+// opens the file's tab, or NO_TAB for one that is delivered and opens none.
+// The pane's active tab is the file's only after a click that opens it. A
+// wait runs its predicate over that pane, as puppeteer runs it in the page,
+// and records the arguments it was given: the loop reads any failed wait as
+// no tab, so an assertion inside the wait would not reach the case.
 function filesPage(outcomes) {
-  const page = { clicks: 0, opened: false };
+  const page = { clicks: 0, activeTitle: null, waits: [] };
   const tab = {
     evaluate: async () => ({ title: "File Browser", active: true, focused: true }),
     click: async () => {},
@@ -55,8 +61,8 @@ function filesPage(outcomes) {
       assert.deepEqual(options, { count: 2 });
       const outcome = outcomes[page.clicks++];
       if (outcome === undefined) throw new Error("the stub has no outcome for this click");
-      if (outcome) throw outcome;
-      page.opened = true;
+      if (outcome instanceof Error) throw outcome;
+      if (outcome !== NO_TAB) page.activeTitle = "a.md";
     },
   };
   return Object.assign(page, {
@@ -69,8 +75,16 @@ function filesPage(outcomes) {
       rows: [{ name: "a.md", path: "a.md", selected: false, directory: false }],
     }),
     evaluateHandle: async () => ({ asElement: () => row, dispose: async () => {} }),
-    waitForFunction: async () => {
-      if (!page.opened) throw new Error("Waiting failed: 5000ms exceeded");
+    waitForFunction: async (predicate, options, ...args) => {
+      page.waits.push(args);
+      const document = {
+        querySelector: (selector) => (selector === ACTIVE_TAB && page.activeTitle !== null
+          ? { getAttribute: (name) => (name === "title" ? page.activeTitle : null) }
+          : null),
+      };
+      if (!new Function("document", `return (${predicate});`)(document)(...args)) {
+        throw new Error("Waiting failed: 5000ms exceeded");
+      }
     },
   });
 }
@@ -79,12 +93,14 @@ test("a try whose row the listing left with no box is retried, and the open answ
   const page = filesPage([new Error(NO_BOX), null]);
   assert.equal(await openFileTab(page, "a.md", SCOPE), 2);
   assert.equal(page.clicks, 2);
+  assert.deepEqual(page.waits, [[ACTIVE_TAB, "a.md"]]);
 });
 
 test("an error that is not a re-rendered row is rethrown at its first try", async () => {
   const page = filesPage([new Error("the Files tab has no Details toggle"), null]);
   await assert.rejects(openFileTab(page, "a.md", SCOPE), { message: "the Files tab has no Details toggle" });
   assert.equal(page.clicks, 1);
+  assert.deepEqual(page.waits, []);
 });
 
 test("a row with no box in every try fails after the tries, naming the last reason", async () => {
@@ -93,4 +109,21 @@ test("a row with no box in every try fails after the tries, naming the last reas
     message: `a.md did not open from the Files tab in 3 tries; the last: ${NO_BOX}`,
   });
   assert.equal(page.clicks, 3);
+  assert.deepEqual(page.waits, []);
+});
+
+test("a delivered click that opens no tab is retried, and the open answers the try that opened", async () => {
+  const page = filesPage([NO_TAB, null]);
+  assert.equal(await openFileTab(page, "a.md", SCOPE), 2);
+  assert.equal(page.clicks, 2);
+  assert.deepEqual(page.waits, [[ACTIVE_TAB, "a.md"], [ACTIVE_TAB, "a.md"]]);
+});
+
+test("delivered clicks that open no tab in every try fail after the tries, naming no tab as the last reason", async () => {
+  const page = filesPage([NO_TAB, NO_TAB, NO_TAB]);
+  await assert.rejects(openFileTab(page, "a.md", SCOPE, 3), {
+    message: "a.md did not open from the Files tab in 3 tries; the last: no tab opened",
+  });
+  assert.equal(page.clicks, 3);
+  assert.deepEqual(page.waits, [[ACTIVE_TAB, "a.md"], [ACTIVE_TAB, "a.md"], [ACTIVE_TAB, "a.md"]]);
 });
