@@ -206,6 +206,10 @@ struct GatewayState {
     /// while set, and the foreground transition resyncs immediately. Never
     /// set on desktop, where the flag reads false always.
     suspended: bool,
+    /// Monotonic counter bumped each time polling suspends, so an in-flight
+    /// devserver poll that started before backgrounding can tell a suspend
+    /// happened even if foreground resume completed before the call failed.
+    suspend_generation: u64,
 }
 
 #[derive(Default)]
@@ -528,7 +532,6 @@ impl GatewayManager {
             })
     }
 
-    #[cfg(test)]
     pub(crate) fn is_roster_poll_suspended(&self) -> bool {
         self.state.lock().unwrap().suspended
     }
@@ -1811,7 +1814,26 @@ pub(super) fn fail_gateway_signin<R: tauri::Runtime>(
 /// Pause or resume roster polling on mobile. Ticks skip their fetch while
 /// suspended; the loop itself keeps sleeping, so resume needs no restart.
 pub(super) fn set_roster_poll_suspended(state: &Arc<AppState>, suspended: bool) {
-    state.gateway_manager.state.lock().unwrap().suspended = suspended;
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    if suspended {
+        live.suspend_generation = live.suspend_generation.wrapping_add(1);
+    }
+    live.suspended = suspended;
+}
+
+/// Whether mobile background suspension currently pauses background polling.
+pub(crate) fn is_roster_poll_suspended(state: &AppState) -> bool {
+    state.gateway_manager.is_roster_poll_suspended()
+}
+
+/// Monotonic generation bumped on every mobile background suspend transition.
+pub(crate) fn roster_poll_suspend_generation(state: &AppState) -> u64 {
+    state
+        .gateway_manager
+        .state
+        .lock()
+        .unwrap()
+        .suspend_generation
 }
 
 /// Run one immediate roster tick per polled gateway: the foreground resync.

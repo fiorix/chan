@@ -870,6 +870,36 @@ pub(crate) async fn refresh_devserver_windows(
     Ok(())
 }
 
+/// Wake every connected rostered-devserver poll loop immediately after mobile
+/// foreground resume so cached workspaces, windows, and tmux connections
+/// refresh without waiting out the poll interval.
+pub(crate) fn resync_rostered_devserver_polls(state: &AppState) {
+    state.devserver_poll_resync.notify_waiters();
+}
+
+/// Whether mobile lifecycle suspension is active on either the roster poll
+/// flag or the WireGuard fabric epoch, so connected-devserver polls do not
+/// issue doomed background requests or mark cached rows down during sleep.
+fn is_rostered_devserver_poll_suspended(state: &AppState) -> bool {
+    gateway::is_roster_poll_suspended(state)
+        || state
+            .gateway_manager
+            .fabric
+            .get()
+            .is_some_and(|fabric| fabric.resume_ticket() & 1 != 0)
+}
+
+fn rostered_devserver_poll_suspend_generation(state: &AppState) -> (u64, Option<u64>) {
+    (
+        gateway::roster_poll_suspend_generation(state),
+        state
+            .gateway_manager
+            .fabric
+            .get()
+            .map(|fabric| fabric.resume_ticket() & !1),
+    )
+}
+
 /// Periodically refresh a connected rostered devserver's workspace and window
 /// lists in [`DevserverFeed`], stopping cleanly once `id` is disconnected or
 /// replaced by another connection in `state.devservers`.
@@ -884,11 +914,22 @@ fn spawn_rostered_devserver_poll(
     tauri::async_runtime::spawn(async move {
         let initial_lib = state.devserver_feed.library_id_of(&id);
         let mut last_ws = Some((initial_ws, initial_lib));
+        let mut resync = std::pin::pin!(state.devserver_poll_resync.notified());
+        resync.as_mut().enable();
         loop {
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(POLL) => {}
+                _ = &mut resync => {}
+            }
+            resync.set(state.devserver_poll_resync.notified());
+            resync.as_mut().enable();
             if !state.devservers.is_same_gateway_conn(&id, &conn) {
                 return;
             }
+            if is_rostered_devserver_poll_suspended(&state) {
+                continue;
+            }
+            let suspend_gen = rostered_devserver_poll_suspend_generation(&state);
             let ws_res = devserver::fetch_workspaces(&conn).await;
             let (win_res, tmux_res) = if ws_res.is_ok() {
                 (
@@ -952,6 +993,16 @@ fn spawn_rostered_devserver_poll(
                     }
                 }
                 Err(e) => {
+                    if is_rostered_devserver_poll_suspended(&state)
+                        || rostered_devserver_poll_suspend_generation(&state) != suspend_gen
+                    {
+                        tracing::debug!(
+                            devserver = %id,
+                            error = %e,
+                            "ignoring devserver workspace poll failure across background suspension"
+                        );
+                        continue;
+                    }
                     tracing::debug!(
                         devserver = %id,
                         error = %e,
@@ -5087,6 +5138,360 @@ mod tests {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+        })
+        .await;
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn suspended_rostered_poll_preserves_cached_rows_and_foreground_resume_resyncs_immediately(
+    ) {
+        use chan_server::{DevserverFeedSource, DevserverRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fail_workspaces = Arc::new(AtomicBool::new(false));
+        let hold_workspaces = Arc::new(AtomicBool::new(false));
+        let entered_workspaces = Arc::new(tokio::sync::Notify::new());
+        let release_workspaces = Arc::new(tokio::sync::Notify::new());
+        let workspace_hits = Arc::new(AtomicUsize::new(0));
+
+        let workspaces_store = Arc::new(Mutex::new(vec![chan_server::LauncherWorkspace {
+            workspace_id: "notes-1a2b".into(),
+            path: "/srv/notes".into(),
+            status: chan_server::WorkspaceStatus::Running,
+            error: None,
+            label: "notes".into(),
+            on: true,
+            library_id: Some("lib-sleep".into()),
+            devserver_id: None,
+            prefix: "notes-1a2b".into(),
+        }]));
+        let windows_store = Arc::new(Mutex::new(vec![sample_remote_record(
+            "lib-sleep",
+            "w-1",
+            chan_server::WindowKind::Workspace,
+        )]));
+        let tmux_store = Arc::new(Mutex::new(Vec::<chan_server::TmuxConnectionRecord>::new()));
+
+        let ds64 = "e".repeat(64);
+        let owner_user_id = uuid::Uuid::from_u128(11);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let identity_origin = format!("http://127.0.0.1:{}", addr.port());
+        let proxy_apex = format!("http://localtest.me:{}", addr.port());
+        let proxy_origin = format!("http://alice--eeeeeeeeeeee.p1.localtest.me:{}", addr.port());
+
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post({
+                    let ds64 = ds64.clone();
+                    let proxy_origin = proxy_origin.clone();
+                    move || {
+                        let ds64 = ds64.clone();
+                        let proxy_origin = proxy_origin.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "owner_user_id": owner_user_id,
+                                "username": "alice",
+                                "devserver_id": ds64,
+                                "proxy_origin": proxy_origin,
+                                "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                                "entry_credential": "cred-sleep",
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-sleep; Path=/; HttpOnly; Max-Age=120",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-sleep; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get({
+                    let fail = Arc::clone(&fail_workspaces);
+                    let hold = Arc::clone(&hold_workspaces);
+                    let entered = Arc::clone(&entered_workspaces);
+                    let release = Arc::clone(&release_workspaces);
+                    let hits = Arc::clone(&workspace_hits);
+                    let store = Arc::clone(&workspaces_store);
+                    move || {
+                        let fail = Arc::clone(&fail);
+                        let hold = Arc::clone(&hold);
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        let hits = Arc::clone(&hits);
+                        let store = Arc::clone(&store);
+                        async move {
+                            hits.fetch_add(1, Ordering::AcqRel);
+                            if hold.load(Ordering::Acquire) {
+                                let wait_release = release.notified();
+                                tokio::pin!(wait_release);
+                                wait_release.as_mut().enable();
+                                entered.notify_waiters();
+                                wait_release.await;
+                            }
+                            if fail.load(Ordering::Acquire) {
+                                axum::response::Response::builder()
+                                    .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(axum::body::Body::from("suspended upstream"))
+                                    .unwrap()
+                            } else {
+                                axum::response::IntoResponse::into_response(axum::Json(
+                                    store.lock().unwrap().clone(),
+                                ))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get({
+                    let store = Arc::clone(&windows_store);
+                    move || {
+                        let store = Arc::clone(&store);
+                        async move { axum::Json(store.lock().unwrap().clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/api/library/tmux",
+                axum::routing::get({
+                    let store = Arc::clone(&tmux_store);
+                    move || {
+                        let store = Arc::clone(&store);
+                        async move { axum::Json(store.lock().unwrap().clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "color": null })) }),
+            )
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    r#"<!doctype html><html><head><meta name="chan-launcher-host-os" content="linux"></head></html>"#
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let (_lib_home, notify) = install_test_embedded(&state).await;
+        let gateway_id = "gw-sleep123";
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.gateways.push(config::Gateway {
+                id: gateway_id.into(),
+                url: identity_origin.clone(),
+                label: "Sleep Gateway".into(),
+                enabled: true,
+                added_at: 0,
+                native_trust: Vec::new(),
+                wireguard: None,
+                wireguard_public_key: None,
+                wireguard_key_file: None,
+                wireguard_pending_enrollment: None,
+                wireguard_enrolled_key: None,
+                wireguard_enrollment: None,
+                wireguard_cleanup: None,
+                wireguard_protection: Default::default(),
+                wireguard_hosts: Vec::new(),
+            });
+            store.save(&cfg).unwrap();
+        }
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id,
+                owner: "alice".into(),
+                devserver_id: ds64.clone(),
+                label: "box".into(),
+                online: true,
+                shared: false,
+                proxy_origin: Some(proxy_origin.clone()),
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-sleep".into(),
+                secret: "secret-sleep".into(),
+                label: "sleep".into(),
+                expires_at: String::new(),
+            },
+        );
+        let reg = config::DevserverConfigRegistry::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.devserver_remove_hook),
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.devserver_connecting),
+            Arc::clone(&state.devserver_feed),
+            Arc::clone(&state.gateway_manager),
+        );
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
+        let loopback_fabric = wireguard::tests::fabric().await;
+        devserver::with_test_wireguard_http(loopback_fabric.address(), async {
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("connect rostered devserver");
+            tokio::task::yield_now().await;
+
+            assert!(!state.devserver_feed.is_down(&synth_id));
+            assert!(!reg.list()[0].rows_hidden);
+            assert_eq!(state.devserver_feed.workspaces().len(), 1);
+            assert_eq!(state.devserver_feed.windows().len(), 1);
+
+            // 1. Pre-fetch suspension skips HTTP fetching and preserves cached rows.
+            let hits_before_suspend = workspace_hits.load(Ordering::Acquire);
+            fail_workspaces.store(true, Ordering::Release);
+            gateway::set_roster_poll_suspended(&state, true);
+            resync_rostered_devserver_polls(&state);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(60), notify.notified())
+                    .await
+                    .is_err(),
+                "suspended poll wakeup must not flip down or signal library change"
+            );
+            assert_eq!(
+                workspace_hits.load(Ordering::Acquire),
+                hits_before_suspend,
+                "suspended poll must skip fetch_workspaces"
+            );
+            assert!(!state.devserver_feed.is_down(&synth_id));
+            assert!(!reg.list()[0].rows_hidden);
+            assert_eq!(state.devserver_feed.workspaces().len(), 1);
+            assert_eq!(state.devserver_feed.windows().len(), 1);
+
+            // 2. Mid-flight background transition ignores failure and keeps cached rows visible.
+            gateway::set_roster_poll_suspended(&state, false);
+            hold_workspaces.store(true, Ordering::Release);
+            let wait_entered = entered_workspaces.notified();
+            tokio::pin!(wait_entered);
+            wait_entered.as_mut().enable();
+            resync_rostered_devserver_polls(&state);
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait_entered)
+                .await
+                .expect("poll enters fetch_workspaces immediately on resync");
+            gateway::set_roster_poll_suspended(&state, true);
+            hold_workspaces.store(false, Ordering::Release);
+            release_workspaces.notify_waiters();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(80), notify.notified())
+                    .await
+                    .is_err(),
+                "mid-flight background failure must not mark devserver down"
+            );
+            assert!(!state.devserver_feed.is_down(&synth_id));
+            assert!(!reg.list()[0].rows_hidden);
+            assert_eq!(state.devserver_feed.workspaces().len(), 1);
+            assert_eq!(state.devserver_feed.windows().len(), 1);
+
+            // 3. Genuine foreground outage marks down and sets rows_hidden.
+            gateway::set_roster_poll_suspended(&state, false);
+            let wait_down = notify.notified();
+            tokio::pin!(wait_down);
+            wait_down.as_mut().enable();
+            resync_rostered_devserver_polls(&state);
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait_down)
+                .await
+                .expect("foreground outage notifies library change immediately");
+            assert!(state.devserver_feed.is_down(&synth_id));
+            assert!(reg.list()[0].rows_hidden);
+            assert!(state.devserver_feed.workspaces().is_empty());
+
+            // 4. complete_foreground_resume wakes poll immediately (< 1s vs 5s POLL),
+            // clears is_down / rows_hidden, and refreshes workspaces, windows, and tmux.
+            gateway::set_roster_poll_suspended(&state, true);
+            fail_workspaces.store(false, Ordering::Release);
+            workspaces_store
+                .lock()
+                .unwrap()
+                .push(chan_server::LauncherWorkspace {
+                    workspace_id: "docs-3c4d".into(),
+                    path: "/srv/docs".into(),
+                    status: chan_server::WorkspaceStatus::Running,
+                    error: None,
+                    label: "docs".into(),
+                    on: true,
+                    library_id: Some("lib-sleep".into()),
+                    devserver_id: None,
+                    prefix: "docs-3c4d".into(),
+                });
+            windows_store.lock().unwrap().push(sample_remote_record(
+                "lib-sleep",
+                "w-2",
+                chan_server::WindowKind::Terminal,
+            ));
+            tmux_store
+                .lock()
+                .unwrap()
+                .push(chan_server::TmuxConnectionRecord {
+                    connection: "term/wake".into(),
+                    library_id: "lib-sleep".into(),
+                    origin: chan_server::TmuxOrigin {
+                        program: "tmux".into(),
+                        command: Some("tmux -CC".into()),
+                        local: true,
+                    },
+                    version: "3.4".into(),
+                    session: None,
+                    windows: Vec::new(),
+                    window_cap: 8,
+                    errors: Vec::new(),
+                    control_window: "w-ctrl".into(),
+                });
+
+            let wait_recovered = notify.notified();
+            tokio::pin!(wait_recovered);
+            wait_recovered.as_mut().enable();
+            mobile_auth::complete_foreground_resume(app.handle(), &state, None).await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait_recovered)
+                .await
+                .expect("complete_foreground_resume must resync devserver poll without waiting 5s");
+
+            assert!(!state.devserver_feed.is_down(&synth_id));
+            assert!(!reg.list()[0].rows_hidden);
+            assert_eq!(state.devserver_feed.workspaces().len(), 2);
+            assert_eq!(state.devserver_feed.windows().len(), 2);
+            assert_eq!(state.devserver_feed.tmux_connections().len(), 1);
+
+            teardown_devserver_connection(app.handle(), &state, &synth_id).await;
         })
         .await;
 

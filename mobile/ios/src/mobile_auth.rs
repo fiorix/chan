@@ -424,7 +424,7 @@ pub(crate) async fn resume_wireguard(
 
 /// Complete the foreground lifecycle transition: reconcile WireGuard gateways,
 /// release the global suspend epoch if still current, and immediately resync
-/// roster polls.
+/// gateway roster and connected-devserver polls.
 pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
@@ -445,6 +445,7 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     // Public identity polling also serves gateways without WireGuard.
     crate::gateway::set_roster_poll_suspended(state, false);
     crate::gateway::resync_roster_polls(app, state);
+    crate::resync_rostered_devserver_polls(state);
 }
 
 #[cfg(target_os = "ios")]

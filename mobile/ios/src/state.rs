@@ -128,6 +128,10 @@ pub struct AppState {
     /// recovery commands working if the feed forgets the row before the user
     /// taps Reconnect, Abandon, or Show in Computers.
     pub(crate) last_remote_origin: Mutex<Option<(String, String)>>,
+    /// Immediate wake signal for connected rostered-devserver poll loops on
+    /// foreground resume, so workspace, window, and tmux caches refresh as
+    /// soon as mobile polling unpauses instead of waiting out the poll timer.
+    pub(crate) devserver_poll_resync: tokio::sync::Notify,
 }
 
 impl AppState {
@@ -159,6 +163,7 @@ impl AppState {
             terminal_background_opacity: Mutex::new(None),
             pending_show_card: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
+            devserver_poll_resync: tokio::sync::Notify::new(),
         }
     }
 
@@ -520,6 +525,12 @@ impl DevserverFeed {
         }
     }
 
+    /// Whether this devserver is marked down, so `windows()`,
+    /// `workspaces()` and `tmux_connections()` serve none of its rows.
+    pub(crate) fn is_down(&self, id: &str) -> bool {
+        self.down.lock().unwrap().contains(id)
+    }
+
     /// Flip a devserver's UNREACHABLE state (its window/color feed
     /// sockets are down while the connection record still exists).
     /// Returns whether it changed. No production caller sets it on
@@ -788,10 +799,13 @@ mod tests {
         );
 
         // Down hides windows and workspaces without dropping cached rows.
+        assert!(!feed.is_down("gw:1"));
         assert!(feed.set_down("gw:1", true));
+        assert!(feed.is_down("gw:1"));
         assert!(feed.windows().is_empty());
         assert!(feed.workspaces().is_empty());
         assert!(feed.set_down("gw:1", false));
+        assert!(!feed.is_down("gw:1"));
         assert_eq!(feed.windows().len(), 1);
         assert_eq!(feed.workspaces().len(), 1);
 
