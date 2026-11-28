@@ -341,7 +341,20 @@ export default {
       assert.equal(faults.length, 0, faults.join("\n"));
       return evidence;
     } catch (error) {
-      error.smokeDetails = { ...evidence, faults };
+      const details = { ...evidence, faults };
+      // The stopping error's own details, such as the index pill's and the
+      // control's boxes, keep a key of their own beside the evidence.
+      if (error?.smokeDetails) details.errorDetails = error.smokeDetails;
+      // Faults recorded before an environment error stopped the check were
+      // read in full, so the check reads as failed with them listed, and the
+      // error that stopped it is named after them.
+      if (error?.smokeEnvironment && faults.length) {
+        throw Object.assign(
+          new Error(`${faults.join("\n")}\n\nthen stopped by the environment: ${error.message}`),
+          { smokeDetails: details },
+        );
+      }
+      error.smokeDetails = details;
       throw error;
     } finally {
       writeFileSync(join(ctx.outDir, "wikirender.json"),
