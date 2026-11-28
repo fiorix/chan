@@ -140,6 +140,24 @@ test("copy body keeps an inline SVG's style element whole", () => {
   expect(root.querySelector("p")?.textContent).toBe('Text a{content:"[[x]]"} after ');
 });
 
+// The HTML parser opens a style element at "<style/>" as at "<style>",
+// with rules up to its closing tag, except inside an inline SVG, where a
+// tag ending in "/>" closes at once.
+test.each([
+  ["See [[a]] <svg><style/></svg> then [[b]]", [""], ["a", "b"]],
+  ["See </svg> <svg><style/></svg> then [[b]]", [""], ["b"]],
+  ['See [[a]] <style/>a{content:"[[x]]"}</style> then [[b]]', ["a{content:&quot;[[x]]&quot;}"], ["a", "b"]],
+  ['See <svg/> <style/>a{content:"[[x]]"}</style> then [[b]]', ["a{content:&quot;[[x]]&quot;}"], ["b"]],
+  ['See <svg></svg> <style/>a{content:"[[x]]"}</style> then [[b]]', ["a{content:&quot;[[x]]&quot;}"], ["b"]],
+  // Tags inside a style's rules are text, an "<svg>" among them.
+  ['See <style>a{}<svg></style> <style/>a{content:"[[x]]"}</style> then [[b]]', ["a{content:&quot;[[x]]&quot;}"], ["b"]],
+])("copy body reads a self-closing style tag as the HTML parser does: %s", (md, styles, labels) => {
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(md, "notes/doc.md", "/ws");
+  expect([...root.querySelectorAll("[data-chan-doc] style")].map((el) => el.textContent)).toEqual(styles);
+  expect([...root.querySelectorAll("span")].map((el) => el.textContent)).toEqual(labels);
+});
+
 test("copy body gives a markup-carrying label no element", () => {
   const label = '<img src=x onerror="alert(1)">';
   const root = document.createElement("div");
