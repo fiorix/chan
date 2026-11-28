@@ -289,7 +289,8 @@ pub(crate) fn spawn_sibling(mode: &TerminalMode) {
     let args = sibling_args(&mode.cwd, mode.launch.app_id.as_deref());
     match sibling_command(&exe, &args, std::env::vars_os()).spawn() {
         Ok(mut child) => {
-            // Reap what was spawned so it never lingers as a zombie.
+            // Reap what was spawned so it never lingers as a zombie: on unix
+            // the first child, which exits once it has forked the sibling.
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
@@ -300,20 +301,22 @@ pub(crate) fn spawn_sibling(mode: &TerminalMode) {
     }
 }
 
-/// On unix the sibling starts through `bash -c 'exec -a chan-term "$0" "$@"
-/// &'`, so it is reparented away from this process: Omarchy's Super+Return
-/// reads the cwd of the focused window's newest child and expects a shell
-/// there, not another chan-desktop. The argv rides as positional parameters,
-/// never as text a shell re-parses. The sibling must run as `chan-term`, and
-/// off Windows its `argv[0]` names it: bash's `exec -a` sets it, and an
+/// On unix the sibling is the executable itself, with no shell between, so
+/// starting it needs nothing a desktop may lack. It must run as `chan-term`,
+/// and off Windows its `argv[0]` names it, which the command sets; an
 /// AppImage's runtime exports the `argv[0]` it is run with as the `$ARGV0` its
 /// own process reads. An `$ARGV0` set here would name neither, since off
 /// Windows one names a process only from the mount of the AppImage that set
-/// it ([`chan_shell::shim_argv0`]). An AppImage sibling is the AppImage again,
+/// it ([`chan_shell::shim_argv0`]). It is no child of this process
+/// ([`leave_this_process`]): Omarchy's Super+Return reads the cwd of the
+/// focused window's newest child and expects a shell there, not another
+/// chan-desktop. It leads a process group of its own and reads `/dev/null`,
+/// so a terminal this process was started from reaches it with neither its
+/// interrupt keys nor its input. An AppImage sibling is the AppImage again,
 /// so it is handed the environment the user had rather than `parent`, this
 /// process's, whose search paths name this process's mount
-/// ([`chan_server::hand_appimage_host_env`]). Windows has no `exec -a`, so
-/// there `$ARGV0` names the sibling, as it names the `chan` and `cs` shims.
+/// ([`chan_server::hand_appimage_host_env`]). Windows has no `arg0`, so there
+/// `$ARGV0` names the sibling, as it names the `chan` and `cs` shims.
 fn sibling_command(
     exe: &Path,
     args: &[OsString],
@@ -321,12 +324,16 @@ fn sibling_command(
 ) -> std::process::Command {
     #[cfg(unix)]
     {
-        let mut command = std::process::Command::new("bash");
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(exe);
         command
-            .arg("-c")
-            .arg(format!("exec -a {} \"$0\" \"$@\" &", chan::term::NAME));
+            .arg0(chan::term::NAME)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .process_group(0);
         chan_server::hand_appimage_host_env(&mut command, parent);
-        command.arg(exe).args(args);
+        // SAFETY: the hook forks and exits only; see `leave_this_process`.
+        unsafe { command.pre_exec(leave_this_process) };
         command
     }
     #[cfg(not(unix))]
@@ -335,6 +342,28 @@ fn sibling_command(
         let mut command = std::process::Command::new(exe);
         command.args(args).env("ARGV0", chan::term::NAME);
         command
+    }
+}
+
+/// The sibling's hook between fork and exec: fork once more and end the first
+/// child, so what goes on to exec is a process whose parent has exited, which
+/// the system hands to init or the nearest subreaper, as a shell's `cmd &`
+/// that exits at once did. The spawn still reports an exec failure: the pipe
+/// it reads closes only at the second child's exec, or carries its error.
+#[cfg(unix)]
+fn leave_this_process() -> std::io::Result<()> {
+    unsafe extern "C" {
+        // `pid_t` is a 32-bit int on every unix chan builds for.
+        fn fork() -> i32;
+        fn _exit(status: std::os::raw::c_int) -> !;
+    }
+    // SAFETY: this runs in the child the spawn forked, which has one thread.
+    // The at-fork handlers this `fork` runs take only locks the spawn's own
+    // fork left released, and `_exit` runs no handler at all.
+    match unsafe { fork() } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => Ok(()),
+        _ => unsafe { _exit(0) },
     }
 }
 
@@ -445,30 +474,23 @@ mod tests {
         assert_eq!(sibling.title, None);
     }
 
-    /// The sibling runs as `chan-term`, reparented: bash's `exec -a` gives it
-    /// that `argv[0]`, a plain binary and an AppImage alike, whose runtime
-    /// exports it as `$ARGV0`. The argv rides as positional parameters.
+    /// The sibling runs the executable itself, a plain binary and an AppImage
+    /// alike, with the argv as given and no shell between; its `argv[0]`,
+    /// which the command sets apart from the program, is read by the started
+    /// sibling's test below.
     #[cfg(unix)]
     #[test]
-    fn a_sibling_starts_reparented_as_chan_term() {
+    fn a_sibling_runs_the_executable_itself() {
         let argv = args(&["--dir=/w x", "--app-id=org.x"]);
-        let program = |command: &std::process::Command| {
-            let mut all = vec![command.get_program().to_os_string()];
-            all.extend(command.get_args().map(OsStr::to_os_string));
-            all
-        };
         for exe in ["/usr/bin/chan-desktop", "/opt/Chan.AppImage"] {
             let command = sibling_command(Path::new(exe), &argv, Vec::new());
+            assert_eq!(command.get_program(), exe);
             assert_eq!(
-                program(&command),
-                args(&[
-                    "bash",
-                    "-c",
-                    "exec -a chan-term \"$0\" \"$@\" &",
-                    exe,
-                    "--dir=/w x",
-                    "--app-id=org.x"
-                ])
+                command
+                    .get_args()
+                    .map(OsStr::to_os_string)
+                    .collect::<Vec<_>>(),
+                argv
             );
         }
     }
