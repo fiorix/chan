@@ -17411,6 +17411,37 @@ mod tests {
             }
         }
 
+        // A read that sets or resets a tracked mode and selects no screen
+        // writes the state it leaves too, as a shell's bracketed paste at each
+        // prompt does. A file left naming the set before it would bring back
+        // after a restore a mode the program turned off, or lose one it turned
+        // on.
+        #[test]
+        fn a_mode_change_alone_leaves_its_state_in_the_ring_file() {
+            let store = StoreSim::default();
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            store.serve(&registry);
+            let id = "bracketed-paste";
+            let (session, _pair) = parked_session_without_a_child(&registry, id);
+            let ring = fdstore_ring_fd_name(id, None);
+            let reads: [(&[u8], BTreeSet<u16>); 2] = [
+                (b"\x1b[?2004h", [BRACKETED_PASTE_MODE].into()),
+                (b"\x1b[?2004l", BTreeSet::new()),
+            ];
+            for (read, modes) in reads {
+                session.record_output(read);
+                assert_eq!(
+                    store.stored_ring(&ring).0.terminal_state(),
+                    Some(TerminalState {
+                        alt_screen: false,
+                        private_modes: modes,
+                    }),
+                    "the file names the modes the read {:?} leaves on",
+                    String::from_utf8_lossy(read)
+                );
+            }
+        }
+
         // A generation minted for a restore that may end behind the previous
         // process is never minted again by another process. B restores a
         // session with no ring file from a crash manifest, serves a client,
