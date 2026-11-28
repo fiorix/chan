@@ -144,25 +144,28 @@ pub fn shim_argv0() -> Option<std::ffi::OsString> {
         std::env::var_os("ARGV0"),
         std::env::var_os("APPDIR"),
         std::env::current_exe().ok(),
+        cfg!(windows),
     )
 }
 
 /// [`shim_argv0`] over the values it reads: `argv0`, the `$APPDIR` beside it,
-/// and the process's executable. Both paths are canonicalised before the
-/// executable is matched under `appdir` by path component, so neither a link
-/// nor a `..` in either spelling decides (the runtime names its mount under
-/// `$TMPDIR` as given, so through a link when `$TMPDIR` is one), and a mount
-/// whose name merely starts with `appdir`'s is another mount. When either
-/// path cannot be canonicalised the value names nothing: the mount a running
-/// executable lies under always can be.
+/// the process's executable, and whether the process runs on Windows, an
+/// argument so each platform's rule is tested on every host. Both paths are
+/// canonicalised before the executable is matched under `appdir` by path
+/// component, so neither a link nor a `..` in either spelling decides (the
+/// runtime names its mount under `$TMPDIR` as given, so through a link when
+/// `$TMPDIR` is one), and a mount whose name merely starts with `appdir`'s is
+/// another mount. When either path cannot be canonicalised the value names
+/// nothing: the mount a running executable lies under always can be.
 #[cfg(feature = "client")]
 fn shim_argv0_of(
     argv0: Option<std::ffi::OsString>,
     appdir: Option<std::ffi::OsString>,
     exe: Option<std::path::PathBuf>,
+    windows: bool,
 ) -> Option<std::ffi::OsString> {
     let argv0 = argv0.filter(|value| !value.is_empty())?;
-    if cfg!(windows) {
+    if windows {
         return Some(argv0);
     }
     let appdir = appdir.filter(|value| !value.is_empty())?;
@@ -233,14 +236,26 @@ mod arg0_tests {
         }
     }
 
-    /// The name [`super::invoked_arg0`] resolves for a process with this
-    /// `ARGV0`, this `APPDIR`, this executable and this `argv[0]`.
+    /// The name [`super::invoked_arg0`] resolves off Windows for a process
+    /// with this `ARGV0`, this `APPDIR`, this executable and this `argv[0]`.
     fn resolved(argv0: &str, appdir: Option<&Path>, exe: &Path, fallback: &str) -> OsString {
+        resolved_on(false, argv0, appdir, exe, fallback)
+    }
+
+    /// [`resolved`] on Windows (`windows`) or off it.
+    fn resolved_on(
+        windows: bool,
+        argv0: &str,
+        appdir: Option<&Path>,
+        exe: &Path,
+        fallback: &str,
+    ) -> OsString {
         resolve_arg0(
             shim_argv0_of(
                 Some(OsString::from(argv0)),
                 appdir.map(|dir| dir.as_os_str().to_os_string()),
                 Some(exe.to_path_buf()),
+                windows,
             ),
             || OsString::from(fallback),
         )
@@ -343,17 +358,26 @@ mod arg0_tests {
         }
     }
 
-    /// An absent or empty `ARGV0` names nothing, even from the mount.
+    /// An absent or empty `ARGV0` names nothing on either platform, even from
+    /// the mount.
     #[test]
     fn an_absent_or_empty_argv0_names_nothing() {
         let tree = Tree::new("empty");
         let appdir = tree.dir("tmp/.mount_ChanXYZ");
         let exe = tree.file("tmp/.mount_ChanXYZ/usr/bin/chan-desktop");
         for argv0 in [None, Some(OsString::new())] {
-            assert_eq!(
-                shim_argv0_of(argv0, Some(appdir.clone().into()), Some(exe.clone())),
-                None
-            );
+            for windows in [false, true] {
+                assert_eq!(
+                    shim_argv0_of(
+                        argv0.clone(),
+                        Some(appdir.clone().into()),
+                        Some(exe.clone()),
+                        windows
+                    ),
+                    None,
+                    "windows {windows}"
+                );
+            }
         }
     }
 
@@ -361,13 +385,15 @@ mod arg0_tests {
     /// since Windows has no `exec -a` and no symlink a shim could name it
     /// by, and no AppImage exists there to export one; any `APPDIR` and the
     /// executable's place are not consulted.
-    #[cfg(windows)]
     #[test]
     fn a_windows_shims_argv0_names_the_process() {
         let exe = Path::new(r"C:\Program Files\Chan\chan-desktop.exe");
         let elsewhere = Path::new(r"C:\Users\u\AppData\Local\Temp\.mount_OtherXYZ");
         for appdir in [None, Some(elsewhere)] {
-            assert_eq!(resolved("cs", appdir, exe, r"C:\x\chan-desktop.exe"), "cs");
+            assert_eq!(
+                resolved_on(true, "cs", appdir, exe, r"C:\x\chan-desktop.exe"),
+                "cs"
+            );
         }
     }
 
