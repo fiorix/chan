@@ -149,6 +149,17 @@
   import { KeyboardProtocolObserver } from "../terminal/keyboardProtocolStream";
   import { installGhosttyKeyParity } from "../terminal/ghosttyKeys";
   import {
+    consumeLatchMode,
+    cycleLatchMode,
+    encodeMobileBarKey,
+    installMobileLatchCapture,
+    isMobileTouchHost,
+    type EncodedTerminalInput,
+    type LatchMode,
+    type MobileBarKeyId,
+  } from "../terminal/mobileKeyboard";
+  import MobileTerminalBar from "./MobileTerminalBar.svelte";
+  import {
     handleTerminalClipboardChord,
     isTerminalCopyChord,
     isTerminalPasteChord,
@@ -669,6 +680,11 @@
   // Removes the key listener (ghosttyKeys.ts). Non-null while a terminal is
   // open.
   let ghosttyKeyParity: (() => void) | null = null;
+  let mobileLatchCleanup: (() => void) | null = null;
+  let mobileTouchHost = $state(isMobileTouchHost());
+  let terminalInputFocused = $state(false);
+  let ctrlMode = $state<LatchMode>("off");
+  let altMode = $state<LatchMode>("off");
   let ghosttyReportedFocus: boolean | null = null;
   // Owns the calibrated macOS pixel-scroll path and hands PTY output and
   // writeChanLine to the terminal's write unchanged. Non-null while a
@@ -1488,6 +1504,11 @@
     // focused pane is focused once start() has wired it, below.
     term.open(host);
     host.addEventListener("keydown", noteInterruptKey, true);
+    mobileLatchCleanup = installMobileLatchCapture(host, {
+      getLatches: () => ({ ctrl: ctrlMode !== "off", alt: altMode !== "off" }),
+      consumeOneshot: consumeMobileOneshotLatches,
+      onEncoded: dispatchMobileEncodedInput,
+    });
     ghosttyKeyParity = installGhosttyKeyParity(host, {
       terminal: ghosttyTerm,
       platform: () => ({ isMac: currentOS() === "mac", isWindows: currentOS() === "windows" }),
@@ -1501,6 +1522,8 @@
         terminalMetaKeyBytes(e, tab.keyboardProtocol),
       send: sendTypedInput,
     });
+    mobileTouchHost = isMobileTouchHost();
+    terminalInputFocused = Boolean(document.activeElement && host.contains(document.activeElement));
     host.addEventListener("focusin", onGhosttyFocusChange);
     host.addEventListener("focusout", onGhosttyFocusChange);
     primarySelectionCleanup = installTerminalPrimarySelection(host, ghosttyTerm, onTerminalContextMenu, focusFromMiddlePress);
@@ -2504,6 +2527,79 @@
     routeTerminalData(data, ptyWrites, sendInput, sendUserInput);
   }
 
+  function staysWithinTerminalInput(target: EventTarget | null): boolean {
+    if (!(target instanceof Node)) return false;
+    if (host?.contains(target)) return true;
+    return (
+      target instanceof Element &&
+      Boolean(tabEl?.querySelector(".mobile-terminal-bar")?.contains(target))
+    );
+  }
+
+  function consumeMobileOneshotLatches(): void {
+    ctrlMode = consumeLatchMode(ctrlMode);
+    altMode = consumeLatchMode(altMode);
+  }
+
+  function sendMobileTypedInput(data: string, interrupt: boolean): void {
+    const previousInterrupt = interruptKeyPress;
+    interruptKeyPress = previousInterrupt || interrupt;
+    try {
+      sendTypedInput(data);
+    } finally {
+      interruptKeyPress = previousInterrupt;
+    }
+  }
+
+  function dispatchMobileEncodedInput(encoded: EncodedTerminalInput): void {
+    if (encoded.closeIfExited && status === "exited") {
+      void closeTab(paneId, tab.id, { force: true });
+      return;
+    }
+    term?.clearSelection();
+    sendMobileTypedInput(encoded.data, encoded.interrupt);
+  }
+
+  function ensureMobileTerminalFocus(): void {
+    if (!terminalInputFocused || !host) return;
+    if (!document.activeElement || !host.contains(document.activeElement)) {
+      const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
+      if (textarea) textarea.focus({ preventScroll: true });
+      else term?.focus();
+    }
+  }
+
+  function toggleMobileCtrl(): void {
+    ctrlMode = cycleLatchMode(ctrlMode);
+    ensureMobileTerminalFocus();
+  }
+
+  function toggleMobileAlt(): void {
+    altMode = cycleLatchMode(altMode);
+    ensureMobileTerminalFocus();
+  }
+
+  function handleMobileBarKey(key: MobileBarKeyId): void {
+    const encoded = encodeMobileBarKey(key, {
+      ctrl: ctrlMode !== "off",
+      alt: altMode !== "off",
+      applicationCursorMode: term?.getMode(1) ?? false,
+      protocol: tab.keyboardProtocol,
+    });
+    consumeMobileOneshotLatches();
+    dispatchMobileEncodedInput(encoded);
+    if (!(encoded.closeIfExited && status === "exited")) {
+      ensureMobileTerminalFocus();
+    }
+  }
+
+  function hideMobileKeyboard(): void {
+    ctrlMode = "off";
+    altMode = "off";
+    terminalInputFocused = false;
+    term?.blur();
+  }
+
   /// Focus reporting (DECSET 1004). xterm.js sends CSI I and
   /// CSI O itself when its input gains and loses focus; ghostty-web tracks
   /// the mode and sends nothing, so the report is made here, at the element
@@ -2511,7 +2607,15 @@
   /// not a change of focus for the program. The report is this terminal's
   /// answer to its own program, so it goes to this PTY alone.
   function onGhosttyFocusChange(e: FocusEvent): void {
-    if (e.relatedTarget instanceof Node && host?.contains(e.relatedTarget)) {
+    const hasFocus = e.type === "focusin";
+    if (hasFocus) {
+      mobileTouchHost = isMobileTouchHost();
+      terminalInputFocused = true;
+    } else if (!staysWithinTerminalInput(e.relatedTarget)) {
+      terminalInputFocused = false;
+      consumeMobileOneshotLatches();
+    }
+    if (staysWithinTerminalInput(e.relatedTarget)) {
       return;
     }
     const t = term;
@@ -2522,7 +2626,6 @@
       ghosttyReportedFocus = null;
       return;
     }
-    const hasFocus = e.type === "focusin";
     // A resume's blur/refocus and the browser's retained focus events can
     // report the same transition twice.
     if (hasFocus === ghosttyReportedFocus) return;
@@ -2747,8 +2850,13 @@
     stopPixelRatioWatch = null;
     primarySelectionCleanup?.();
     primarySelectionCleanup = null;
+    mobileLatchCleanup?.();
+    mobileLatchCleanup = null;
     ghosttyKeyParity?.();
     ghosttyKeyParity = null;
+    terminalInputFocused = false;
+    ctrlMode = "off";
+    altMode = "off";
     ghosttyReportedFocus = null;
     host?.removeEventListener("keydown", noteInterruptKey, true);
     host?.removeEventListener("focusin", onGhosttyFocusChange);
@@ -3863,6 +3971,16 @@
       </Inspector>
     {/if}
   </div>
+  {#if mobileTouchHost && terminalInputFocused && loadFailure === null}
+    <MobileTerminalBar
+      {ctrlMode}
+      {altMode}
+      onToggleCtrl={toggleMobileCtrl}
+      onToggleAlt={toggleMobileAlt}
+      onKey={handleMobileBarKey}
+      onHideKeyboard={hideMobileKeyboard}
+    />
+  {/if}
   <!-- Rich Prompt bubble floats over this terminal's bottom (the
        .terminal-tab is the position:absolute context). PER-TERMINAL: mounts
        when THIS terminal's bubble is toggled on, so each terminal shows its

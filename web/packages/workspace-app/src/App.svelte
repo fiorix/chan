@@ -32,6 +32,7 @@
     startDesktopTerminalOpacity,
   } from "./terminal/desktopTerminalOpacity.svelte";
   import { installSeeThroughBackdrop } from "./terminal/seeThroughBackdrop";
+  import { installVisualViewportInset } from "./terminal/mobileKeyboard";
   import { installFileDropGuard } from "./state/fileDropGuard";
   import { refreshDrafts } from "./state/drafts.svelte";
   import { reportUncertainOutcome } from "./state/mutationReport";
@@ -532,6 +533,7 @@
     // `enabled=true`.
     stopTrackers.push(installScreensaverTracker());
     stopTrackers.push(installLockMediaPause());
+    stopTrackers.push(installVisualViewportInset());
     // Hook pagehide BEFORE bootstrap so a fast reload during the
     // initial load still flushes any in-flight session changes.
     installSessionFlushHook();
@@ -2247,7 +2249,7 @@
   :global(#app) {
     box-sizing: border-box;
     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
-      env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+      max(env(safe-area-inset-bottom, 0px), var(--vv-keyboard-inset, 0px)) env(safe-area-inset-left, 0px);
   }
   :global(body) {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
