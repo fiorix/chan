@@ -93,7 +93,14 @@ function appearedLines(s) {
 /// Whether a survey that appeared as `s` lets a leg put its question.
 export const surveyAppeared = (s) => appearedLines(s).every((l) => l.pass === true);
 
+/// Whether the leg starts on the page the run started on, with the probe
+/// in it. A leg that starts on a page an earlier leg loaded again or took
+/// away reads where that leg left it, and is not this leg's to judge.
+export const startsOnRunPage = (obs) => obs.startWhere?.at === obs.startAt && obs.startWhere?.probed === true;
+
 function appeared(lines, obs) {
+  lines.push(need("the leg starts on the run's page, its probe in place", { at: obs.startAt, probed: true }, obs.startWhere,
+    startsOnRunPage(obs)));
   lines.push(...appearedLines(obs.appeared));
 }
 

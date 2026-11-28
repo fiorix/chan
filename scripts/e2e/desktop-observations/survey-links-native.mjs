@@ -43,61 +43,85 @@
 //
 // Exit 0 every leg held; 10 a leg observed a fault (the wrapper turns it
 // into 1); 2 the setup did not run (no page, no terminal, no recorder, or X
-// input cannot be placed on the page); 3 inconclusive.
+// input cannot be placed on the page); 3 inconclusive. Imported, it runs
+// nothing: survey-links-native.test.mjs reads its leg order, its inspector
+// session and its probe offline.
 
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 import { recordedSince } from "../browser-smoke/lib/pty-recorder.mjs";
 import { maskTokens } from "../browser-smoke/lib/token-mask.mjs";
-import { BODY, LEGS, NOTE, NOTE_TEXT, URL_TARGET, focusedOn, judgeLeg, runVerdict, surveyAppeared } from "./survey-links-verdict.mjs";
+import {
+  BODY, LEGS, NOTE, NOTE_TEXT, URL_TARGET, focusedOn, judgeLeg, runVerdict, startsOnRunPage, surveyAppeared,
+} from "./survey-links-verdict.mjs";
 
 const exec = promisify(execFile);
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
-const { values } = parseArgs({
-  options: {
-    inspector: { type: "string" },
-    xid: { type: "string" },
-    workspace: { type: "string" },
-    output: { type: "string" },
-    legs: { type: "string" },
-  },
-});
-if (!values.inspector || !values.xid || !values.workspace || !values.output) {
-  console.error("usage: survey-links-native.mjs --inspector HOST:PORT --xid XID --workspace DIR --output DIR [--legs LEG,...]");
-  process.exit(2);
-}
-const selected = values.legs ? values.legs.split(",").map((leg) => leg.trim()).filter(Boolean) : LEGS;
-const unknown = selected.filter((leg) => !LEGS.includes(leg));
-if (unknown.length || !selected.length) {
-  console.error(`unknown legs ${JSON.stringify(unknown)}; the legs are ${LEGS.join(",")}`);
-  process.exit(2);
-}
-const out = resolve(values.output);
-const xid = values.xid;
-const opened = process.env.SURVEY_LINKS_OPENED;
-const bin = process.env.CHAN_BIN;
-const windowId = process.env.CHAN_WINDOW_ID;
-if (!opened || !bin || !windowId) {
-  console.error("SURVEY_LINKS_OPENED, CHAN_BIN and CHAN_WINDOW_ID must be set");
-  process.exit(2);
-}
-process.env.CHAN_NO_DEVSERVER_HANDOFF = "1";
-
 const NAMES = { target: "SurveyLinksA", away: "SurveyLinksB" };
-const recorders = join(out, "recorders");
-const FILES = { target: join(recorders, "a.bytes"), away: join(recorders, "b.bytes") };
+
+// The run's arguments and environment, which `configure` reads when the
+// driver runs as a program.
+let values;
+let selected;
+let out;
+let xid;
+let opened;
+let bin;
+let windowId;
+let recorders;
+let FILES;
 const verdict = {
   engine: "webkitgtk",
-  sha: process.env.OBS_SHA ?? null,
-  selected,
+  sha: null,
+  selected: null,
   setup: "pending",
   legs: {},
   faults: [],
   inconclusive: [],
 };
+
+/// Read the arguments and the environment, or exit 2 before anything is
+/// written.
+function configure() {
+  ({ values } = parseArgs({
+    options: {
+      inspector: { type: "string" },
+      xid: { type: "string" },
+      workspace: { type: "string" },
+      output: { type: "string" },
+      legs: { type: "string" },
+    },
+  }));
+  if (!values.inspector || !values.xid || !values.workspace || !values.output) {
+    console.error("usage: survey-links-native.mjs --inspector HOST:PORT --xid XID --workspace DIR --output DIR [--legs LEG,...]");
+    process.exit(2);
+  }
+  selected = values.legs ? values.legs.split(",").map((leg) => leg.trim()).filter(Boolean) : LEGS;
+  const unknown = selected.filter((leg) => !LEGS.includes(leg));
+  if (unknown.length || !selected.length) {
+    console.error(`unknown legs ${JSON.stringify(unknown)}; the legs are ${LEGS.join(",")}`);
+    process.exit(2);
+  }
+  out = resolve(values.output);
+  xid = values.xid;
+  opened = process.env.SURVEY_LINKS_OPENED;
+  bin = process.env.CHAN_BIN;
+  windowId = process.env.CHAN_WINDOW_ID;
+  if (!opened || !bin || !windowId) {
+    console.error("SURVEY_LINKS_OPENED, CHAN_BIN and CHAN_WINDOW_ID must be set");
+    process.exit(2);
+  }
+  process.env.CHAN_NO_DEVSERVER_HANDOFF = "1";
+  recorders = join(out, "recorders");
+  FILES = { target: join(recorders, "a.bytes"), away: join(recorders, "b.bytes") };
+  verdict.sha = process.env.OBS_SHA ?? null;
+  verdict.selected = selected;
+}
+
 const save = () => writeFileSync(join(out, "survey-links.json"), `${JSON.stringify(verdict, null, 2)}\n`, { mode: 0o600 });
 const describe = (error) => maskTokens(error?.message ?? String(error)).slice(0, 600);
 
@@ -116,8 +140,11 @@ async function cs(...args) {
 
 /// One inspector session on the workspace page, the protocol inspect.mjs
 /// speaks, kept open for the run. Page functions are synchronous: the
-/// engine's inspector evaluates with no promise to wait on.
-class WebKitPage {
+/// engine's inspector evaluates with no promise to wait on. A navigation
+/// that moves the page to another web process commits a new target in
+/// place of the old one, and the session follows it, so the page is read
+/// wherever a navigation took it.
+export class WebKitPage {
   constructor(socket) {
     this.socket = socket;
     this.pending = new Map();
@@ -125,9 +152,12 @@ class WebKitPage {
     this.target = null;
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(data.toString());
-      if (message.method === "Target.targetCreated" && message.params.targetInfo.type === "page" && !this.target) {
-        this.target = message.params.targetInfo.targetId;
+      const info = message.params?.targetInfo;
+      if (message.method === "Target.targetCreated" && info.type === "page" && !info.isProvisional && !this.target) {
+        this.target = info.targetId;
         this.ready?.();
+      } else if (message.method === "Target.didCommitProvisionalTarget") {
+        if (this.target && message.params.oldTargetId === this.target) this.target = message.params.newTargetId;
       } else if (message.method === "Target.dispatchMessageFromTarget") {
         const inner = JSON.parse(message.params.message);
         const call = this.pending.get(inner.id);
@@ -307,7 +337,7 @@ async function calibrate() {
 /// the window so a red run stays on the page. Two capture-phase counters of
 /// trusted releases, a mouseup and a keyup, tell the driver when an XTEST
 /// input has reached the page.
-function plantProbe() {
+export function plantProbe() {
   if (window.__surveyNative) return "present";
   const probe = { clicks: [], auxclicks: [], opened: [], errors: [], ups: 0, keyups: 0 };
   window.__surveyNative = probe;
@@ -817,35 +847,75 @@ async function cleanupLeg(name, record, handle) {
   }
 }
 
+/// One leg's reading into `obs`, in its order. `io` is the desktop as a
+/// leg reads it: `where` reads where the page is, `raise` gives B's
+/// terminal the keyboard, raises the leg's survey and returns the PTYs'
+/// offsets, `state` reads how the survey appeared, `ask` puts the leg's
+/// question, `settle` waits for a byte a key sent to land, `ptyBytes`
+/// reads what each PTY got past the offsets, and `failed` and `describe`
+/// keep an error. A leg that starts where an earlier leg took the page
+/// reads nothing more. Once the survey appeared, the end is read even when
+/// a step threw: an action that loads the page again or takes it away
+/// throws at the next read of the page's probe, and where the page then
+/// is answers the leg.
+export async function readLeg(obs, io) {
+  let offsets;
+  try {
+    obs.startWhere = await io.where();
+    if (!startsOnRunPage(obs)) return;
+    offsets = await io.raise();
+    obs.appeared = await io.state();
+    if (surveyAppeared(obs.appeared)) await io.ask(obs);
+  } catch (error) {
+    obs.error = io.describe(error);
+    await io.failed();
+  }
+  if (obs.appeared === undefined) return;
+  try {
+    await io.settle();
+    obs.ptyBytes = io.ptyBytes(offsets);
+  } catch (error) {
+    obs.error ??= io.describe(error);
+  }
+  try {
+    obs.where = await io.where();
+  } catch (error) {
+    obs.whereError = io.describe(error);
+  }
+}
+
 async function runLeg(name) {
   const obs = { startAt: verdict.startAt };
   const record = { obs, cleanupErrors: [] };
   verdict.legs[name] = record;
   let handle = null;
   try {
-    record.awayFocused = await focusTerminal(away.tab);
-    const offsets = { target: bytes(FILES.target).length, away: bytes(FILES.away).length };
-    handle = await raiseSurvey(name);
-    obs.appeared = await state();
-    if (surveyAppeared(obs.appeared)) {
-      await LEG_STEPS[name](obs, handle);
+    await readLeg(obs, {
+      where: () => page.evaluate(pageWhere),
+      raise: async () => {
+        record.awayFocused = await focusTerminal(away.tab);
+        const offsets = { target: bytes(FILES.target).length, away: bytes(FILES.away).length };
+        handle = await raiseSurvey(name);
+        return offsets;
+      },
+      state,
+      ask: (o) => LEG_STEPS[name](o, handle),
       // A byte a key sent to a PTY lands well inside this wait.
-      await delay(500);
-      obs.ptyBytes = { target: bytes(FILES.target, offsets.target), away: bytes(FILES.away, offsets.away) };
-      obs.where = await page.evaluate(pageWhere);
-    }
-  } catch (error) {
-    obs.error = describe(error);
-    await shot(`${name}-error`);
+      settle: () => delay(500),
+      ptyBytes: (offsets) => ({ target: bytes(FILES.target, offsets.target), away: bytes(FILES.away, offsets.away) }),
+      failed: () => shot(`${name}-error`),
+      describe,
+    });
   } finally {
     await cleanupLeg(name, record, handle);
   }
   Object.assign(record, judgeLeg(name, obs));
   const failed = record.lines.filter((l) => l.pass === false).map((l) => l.name);
   const unread = record.lines.filter((l) => l.pass === null).map((l) => `unread: ${l.name}`);
+  const errors = [obs.error, obs.whereError && `where: ${obs.whereError}`].filter(Boolean);
   if (record.status === "pass") console.log(`PASS survey-links ${name}`);
   else if (record.status === "fail") console.log(`FAIL survey-links ${name}: ${failed.join("; ")}`);
-  else console.log(`INCONCLUSIVE survey-links ${name}: ${[...failed, ...(obs.error ? [obs.error] : []), ...unread].join("; ")}`);
+  else console.log(`INCONCLUSIVE survey-links ${name}: ${[...failed, ...errors, ...unread].join("; ")}`);
   save();
   return { name, status: record.status };
 }
@@ -871,48 +941,53 @@ async function controlAfterLegs() {
   return control.observed;
 }
 
-let status = 3;
-try {
+async function main() {
+  configure();
+  let status = 3;
   try {
-    await setup();
+    try {
+      await setup();
+    } catch (error) {
+      verdict.setup = "not run";
+      verdict.setupError = describe(error);
+      save();
+      console.log(`SETUP survey-links ${verdict.setupError}`);
+      status = error instanceof SetupError ? 2 : 3;
+      throw error;
+    }
+    const results = [];
+    const order = LEGS.filter((leg) => selected.includes(leg));
+    for (const name of order) results.push(await runLeg(name));
+    const afterLegs = await controlAfterLegs();
+    const run = runVerdict(results, afterLegs, order);
+    Object.assign(verdict, { faults: run.faults, inconclusive: run.inconclusive, reason: run.reason ?? null });
+    save();
+    if (run.code === 10) console.log(`FAULTS survey-links ${JSON.stringify(run.faults)}`);
+    else if (run.code === 3) console.log(`INCONCLUSIVE survey-links ${run.reason}: ${JSON.stringify(run.inconclusive)}`);
+    else console.log(`PASS survey-links all ${results.length} selected legs held`);
+    status = run.code;
   } catch (error) {
-    verdict.setup = "not run";
-    verdict.setupError = describe(error);
-    save();
-    console.log(`SETUP survey-links ${verdict.setupError}`);
-    status = error instanceof SetupError ? 2 : 3;
-    throw error;
+    if (verdict.setup !== "not run") {
+      verdict.error = describe(error);
+      console.log(`INCONCLUSIVE survey-links the driver failed: ${verdict.error}`);
+      status = 3;
+    }
+  } finally {
+    for (const name of [NAMES.target, NAMES.away]) {
+      await cs("terminal", "close", "--tab-name", name).catch(() => {});
+    }
+    for (const handle of surveys) {
+      if (!handle.result) await waitFor(async () => handle.result, Boolean, 15_000).catch(() => null);
+    }
+    verdict.surveys = surveys.map((handle) => ({ label: handle.label, result: handle.result }));
+    try {
+      save();
+    } catch {
+      /* The output dir is gone; the lines above are the record. */
+    }
+    page?.close();
   }
-  const results = [];
-  const order = LEGS.filter((leg) => selected.includes(leg));
-  for (const name of order) results.push(await runLeg(name));
-  const afterLegs = await controlAfterLegs();
-  const run = runVerdict(results, afterLegs, order);
-  Object.assign(verdict, { faults: run.faults, inconclusive: run.inconclusive, reason: run.reason ?? null });
-  save();
-  if (run.code === 10) console.log(`FAULTS survey-links ${JSON.stringify(run.faults)}`);
-  else if (run.code === 3) console.log(`INCONCLUSIVE survey-links ${run.reason}: ${JSON.stringify(run.inconclusive)}`);
-  else console.log(`PASS survey-links all ${results.length} selected legs held`);
-  status = run.code;
-} catch (error) {
-  if (verdict.setup !== "not run") {
-    verdict.error = describe(error);
-    console.log(`INCONCLUSIVE survey-links the driver failed: ${verdict.error}`);
-    status = 3;
-  }
-} finally {
-  for (const name of [NAMES.target, NAMES.away]) {
-    await cs("terminal", "close", "--tab-name", name).catch(() => {});
-  }
-  for (const handle of surveys) {
-    if (!handle.result) await waitFor(async () => handle.result, Boolean, 15_000).catch(() => null);
-  }
-  verdict.surveys = surveys.map((handle) => ({ label: handle.label, result: handle.result }));
-  try {
-    save();
-  } catch {
-    /* The output dir is gone; the lines above are the record. */
-  }
-  page?.close();
+  process.exit(status);
 }
-process.exit(status);
+
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();

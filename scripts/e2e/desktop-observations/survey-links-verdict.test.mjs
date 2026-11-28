@@ -37,7 +37,7 @@ const clicked = (href = URL_TARGET, copy = true) => ({
   dropDowns: dropDown(href, copy),
   openedByClick: nothing,
 });
-const base = (over) => ({ startAt: START, appeared, ...over });
+const base = (over) => ({ startAt: START, startWhere: { at: START, probed: true }, appeared, ...over });
 
 // The readings each leg makes where the contract holds.
 const TIP = {
@@ -118,12 +118,15 @@ test("the link legs at the links range's base: the app leaves the click its defa
   ]);
 });
 
-// The Ctrl+Enter leg's record at the links range's base, as the driver
-// read it when its probe listened on the window only, behind the opener
-// plugin's listener: the click came to the probe cancelled and the URL
-// reached the system opener once, the record the tip made too.
+// The Ctrl+Enter leg's record at the links range's base from a probe that
+// listened on the window only, behind the opener plugin's listener: the
+// click came to the probe cancelled and the URL reached the system opener
+// once, the record the tip made too. The record has no reading of where
+// the leg started; its own end read the run's page with the probe in it,
+// so the leg started there.
 const LINKS_BASE_MOD_ENTER = {
   startAt: "http://127.0.0.1:37621/workspace-abc3c6d994dd4872/index.html",
+  startWhere: { at: "http://127.0.0.1:37621/workspace-abc3c6d994dd4872/index.html", probed: true },
   appeared: {
     targetPane: "pane-1", awayPane: "pane-3", focusedPane: "pane-3", keyboard: "away",
     surveyOpen: true, targetTabActive: true, awayTabActive: true, dropDowns: 0,
@@ -207,6 +210,15 @@ test("a leg that cannot put its question is inconclusive, whatever it reads afte
   // A failed precondition outranks a property read after it.
   assert.equal(judgeLeg("footer", { ...TIP.footer, footerPoint: { ok: false }, afterPress: onA({ keyboard: "BODY." }) }).status, "inconclusive");
   assert.equal(judgeLeg("tab-answer", { ...TIP["tab-answer"], tabStops: [`link:${NOTE}`, "BUTTON.survey-followup"] }).status, "inconclusive");
+});
+
+test("a leg that starts where an earlier leg took the page is inconclusive, whatever it reads after", () => {
+  for (const startWhere of [{ at: START, probed: false }, { at: "https://example.com/notes/survey-native", probed: false }, undefined]) {
+    for (const leg of LEGS) {
+      const judged = judgeLeg(leg, { ...TIP[leg], startWhere, where: startWhere ?? { at: START, probed: false } });
+      assert.equal(judged.status, "inconclusive", `${leg} ${JSON.stringify(startWhere)}`);
+    }
+  }
 });
 
 test("a property that failed before a later precondition failed stays a fault", () => {
