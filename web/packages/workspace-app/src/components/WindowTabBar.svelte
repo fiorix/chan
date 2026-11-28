@@ -38,7 +38,7 @@
     paneTree,
     togglePaneTree,
   } from "../state/paneTree.svelte";
-  import { chordFor } from "../state/shortcuts";
+  import { chordFor, currentIsIOS } from "../state/shortcuts";
   import { ui } from "../state/store.svelte";
   import { activeLayout, paneShowsTmux } from "../state/tabs.svelte";
   import {
@@ -64,8 +64,9 @@
   let { restored = true }: { restored?: boolean } = $props();
 
   // Tauri's drag script starts a window drag on a direct press on an element
-  // carrying the attribute, and zooms the window on a double click there.
-  const drag = isTauriDesktop() ? "" : undefined;
+  // carrying the attribute, and zooms the window on a double click there; the
+  // single-webview iOS app has no movable OS window.
+  const drag = isTauriDesktop() && !currentIsIOS() ? "" : undefined;
 
   const viewLayout = $derived(activeLayout());
   const rects = $derived(Object.entries(paneRects(viewLayout)));
@@ -93,18 +94,19 @@
   // generated name alone. Display only.
   const title = $derived(windowName());
   // The naming fields behind the privacy form, and behind the name of a
-  // window no title has reached, are read once they are needed: when privacy
-  // mode is on, and at a pane tree open. A read fails while the window has no
-  // live presence, as at boot, and leaves no title, so it is tried again when
-  // the window's socket changes state, a bounded number of times after that
-  // (the socket opens a moment before the server counts the presence), and
-  // at the next pane tree open.
+  // window no desktop title has reached, are read once they are needed: in
+  // plain top bar mode (where no desktop sends a title), when privacy mode is
+  // on, and at a pane tree open. A read fails while the window has no live
+  // presence, as at boot, and leaves no title, so it is tried again when the
+  // window's socket changes state, a bounded number of times after that (the
+  // socket opens a moment before the server counts the presence), and at the
+  // next pane tree open.
   let titleReadTick = $state(0);
   let titleReadsLeft = WINDOW_TITLE_READ_RETRIES;
   let titleReadSocket: string | null = null;
   $effect(() => {
     if (title !== null) return;
-    if (!(privacy.enabled || paneTree.open)) return;
+    if (!(!windowTabBar.available || privacy.enabled || paneTree.open)) return;
     void titleReadTick;
     if (ui.ws !== titleReadSocket) {
       titleReadSocket = ui.ws;

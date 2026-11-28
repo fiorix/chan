@@ -644,6 +644,23 @@ export function currentOS(): OS {
   return "linux";
 }
 
+/// True for an iOS WebView user agent: the iPhone, iPad or iPod tokens, or an
+/// iPad reporting the desktop user agent (MacIntel platform with touch points).
+/// Desktop browsers and jsdom read false.
+export function isIOSUserAgent(
+  ua: string | null | undefined,
+  platform = "",
+  maxTouchPoints = 0,
+): boolean {
+  if (typeof ua === "string" && /iPhone|iPad|iPod/.test(ua)) return true;
+  return platform === "MacIntel" && maxTouchPoints > 1;
+}
+
+export function currentIsIOS(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return isIOSUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+}
+
 /// Runtime hook the persisted keymap-override layer installs so
 /// `chordFor` resolves a user-assigned chord before the built-in
 /// `SHORTCUTS`. Returns the raw override chord (registry grammar, e.g.

@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
+import { currentIsIOS, currentOS, isIOSUserAgent } from "./shortcuts";
 import {
   NO_TITLEBAR_CHROME,
   TITLEBAR_TABS_COMMAND,
@@ -38,6 +39,10 @@ import {
 type W = Window & typeof globalThis & { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown };
 
 const MAC_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+const IPHONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const IPAD_UA =
+  "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const LINUX_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15";
 const WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/130.0.0.0";
 const WINDOWS_COMMANDS = [TITLEBAR_TABS_COMMAND, TITLEBAR_WINDOW_CONTROL_COMMAND];
@@ -155,6 +160,15 @@ function asOS(ua: string): void {
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
 }
 
+function asNavigator(ua: string, platform: string, maxTouchPoints: number): void {
+  asOS(ua);
+  Object.defineProperty(navigator, "platform", { configurable: true, value: platform });
+  Object.defineProperty(navigator, "maxTouchPoints", {
+    configurable: true,
+    value: maxTouchPoints,
+  });
+}
+
 function start(): WindowTabBarStart {
   started = startWindowTabBar();
   return started;
@@ -173,6 +187,8 @@ afterEach(() => {
   stored = false;
   delete (window as W).__TAURI_INTERNALS__;
   delete (window as W).__TAURI__;
+  Reflect.deleteProperty(navigator, "platform");
+  Reflect.deleteProperty(navigator, "maxTouchPoints");
   localStorage.clear();
   resetHostVocabularyForTests();
   windowTabBar.on = false;
@@ -185,19 +201,62 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("iOS detection", () => {
+  test("recognizes iPhone, iPad, and iPadOS desktop-mode user agents while keeping Mod as Cmd", () => {
+    expect(isIOSUserAgent(IPHONE_UA, "iPhone", 5)).toBe(true);
+    expect(isIOSUserAgent(IPAD_UA, "iPad", 5)).toBe(true);
+    expect(isIOSUserAgent(MAC_UA, "MacIntel", 5)).toBe(true);
+    expect(isIOSUserAgent(MAC_UA, "MacIntel", 0)).toBe(false);
+    expect(isIOSUserAgent(MAC_UA, "MacIntel", 1)).toBe(false);
+    expect(isIOSUserAgent(LINUX_UA, "Linux x86_64", 5)).toBe(false);
+    expect(isIOSUserAgent(null)).toBe(false);
+    expect(isIOSUserAgent(undefined)).toBe(false);
+
+    asNavigator(IPHONE_UA, "iPhone", 5);
+    expect(currentIsIOS()).toBe(true);
+    expect(currentOS()).toBe("mac");
+
+    asNavigator(IPAD_UA, "iPad", 5);
+    expect(currentIsIOS()).toBe(true);
+    expect(currentOS()).toBe("mac");
+
+    asNavigator(MAC_UA, "MacIntel", 5);
+    expect(currentIsIOS()).toBe(true);
+    expect(currentOS()).toBe("mac");
+
+    asNavigator(MAC_UA, "MacIntel", 0);
+    expect(currentIsIOS()).toBe(false);
+    expect(currentOS()).toBe("mac");
+  });
+});
+
 describe("the mode", () => {
   const vocabulary = new Set([TITLEBAR_TABS_COMMAND]);
   const both = new Set(WINDOWS_COMMANDS);
 
   test("a stored override wins over every host and the preference", () => {
     for (const desktop of [false, true]) {
-      for (const os of ["mac", "windows", "linux"] as const) {
-        for (const preferred of [false, true]) {
-          expect(windowTabBarWanted({ override: "on", desktop, os, vocabulary: null, preferred })).toBe(true);
-          expect(windowTabBarWanted({ override: "off", desktop, os, vocabulary: both, preferred })).toBe(false);
+      for (const ios of [false, true]) {
+        for (const os of ["mac", "windows", "linux"] as const) {
+          for (const preferred of [false, true]) {
+            expect(windowTabBarWanted({ override: "on", desktop, os, ios, vocabulary: null, preferred })).toBe(true);
+            expect(windowTabBarWanted({ override: "off", desktop, os, ios, vocabulary: both, preferred })).toBe(false);
+          }
         }
       }
     }
+  });
+
+  test("on iOS it is wanted by default unless a stored override turns it off", () => {
+    expect(
+      windowTabBarWanted({ override: null, desktop: true, os: "mac", ios: true, vocabulary: null, preferred: false }),
+    ).toBe(true);
+    expect(
+      windowTabBarWanted({ override: null, desktop: false, os: "mac", ios: true, vocabulary: null, preferred: false }),
+    ).toBe(true);
+    expect(
+      windowTabBarWanted({ override: "off", desktop: true, os: "mac", ios: true, vocabulary, preferred: true }),
+    ).toBe(false);
   });
 
   test("without one it follows the preference, only in the desktop on macOS when the command is advertised", () => {
@@ -317,6 +376,32 @@ describe("the boot in chan-desktop", () => {
     expect(windowTabBar.on).toBe(true);
     expect(windowTabBar.chrome).toEqual(NO_TITLEBAR_CHROME);
     expect(calls).toEqual([]);
+  });
+
+  test("on iOS under Tauri, turns on as a plain top bar at once with zero titlebar IPCs and respects a stored 0", () => {
+    for (const [ua, platform, touchPoints] of [
+      [IPHONE_UA, "iPhone", 5],
+      [MAC_UA, "MacIntel", 5],
+    ] as const) {
+      asNavigator(ua, platform, touchPoints);
+      localStorage.clear();
+      asDesktop([TITLEBAR_TABS_COMMAND]);
+
+      expect(start().pending).toBeNull();
+      expect(windowTabBar.on).toBe(true);
+      expect(windowTabBar.available).toBe(false);
+      expect(windowTabBar.chrome).toEqual(NO_TITLEBAR_CHROME);
+      expect(windowTabBar.height).toBe(WINDOW_TAB_BAR_MIN_HEIGHT);
+      expect(calls).toEqual([]);
+
+      started?.stop();
+      localStorage.setItem(WINDOW_TAB_BAR_STORAGE_KEY, "0");
+      expect(start().pending).toBeNull();
+      expect(windowTabBar.on).toBe(false);
+      expect(windowTabBar.available).toBe(false);
+      expect(calls).toEqual([]);
+      started?.stop();
+    }
   });
 
   test("on Windows with the preference on, opts in and takes the chrome with the window controls", async () => {

@@ -6,14 +6,15 @@
 // inset.
 //
 // The page decides the mode and the desktop never forces it. A stored
-// override wins; without one the bar follows the desktop's own preference,
-// on by default, which Settings writes and which every window of the
-// desktop follows live, and it is drawn only in chan-desktop on macOS or
-// Windows when the installed app advertises the commands that host needs. In
-// a browser, and wherever the title bar is out of reach, a forced bar is a
-// plain top bar with no insets. On Windows a window in the mode wears no
-// menubar, so while the Computers launcher covers the page the bar draws the
-// menus the desktop's chrome lists.
+// override wins; on iOS the bar is on by default as a plain top bar unless a
+// stored "0" turns it off; without an override elsewhere the bar follows the
+// desktop's own preference, on by default, which Settings writes and which
+// every window of the desktop follows live, and it is drawn only in
+// chan-desktop on macOS or Windows when the installed app advertises the
+// commands that host needs. In a browser, on iOS, and wherever the title bar
+// is out of reach, the bar is a plain top bar with no insets. On Windows a
+// window in the mode wears no menubar, so while the Computers launcher covers
+// the page the bar draws the menus the desktop's chrome lists.
 
 import {
   isTauriDesktop,
@@ -27,7 +28,7 @@ import {
   type TitlebarMenu,
 } from "../api/desktop";
 import { hostVocabulary } from "../api/nativeVocabulary";
-import { currentOS, type OS } from "./shortcuts";
+import { currentIsIOS, currentOS, type OS } from "./shortcuts";
 
 /// `"1"` forces the bar on in any host and `"0"` forces it off, whatever the
 /// desktop's preference; no value leaves the choice to the preference.
@@ -184,18 +185,20 @@ export function readWindowTabBarOverride(): WindowTabBarOverride {
   return null;
 }
 
-/// Whether the page wants the bar. `os` is the host's, `vocabulary` what the
-/// installed app advertises, null when it cannot say; `preferred` is the
-/// desktop's preference.
+/// Whether the page wants the bar. `os` and `ios` describe the host,
+/// `vocabulary` what the installed app advertises, null when it cannot say;
+/// `preferred` is the desktop's preference.
 export function windowTabBarWanted(input: {
   override: WindowTabBarOverride;
   desktop: boolean;
   os: OS;
+  ios?: boolean;
   vocabulary: ReadonlySet<string> | null;
   preferred: boolean;
 }): boolean {
   if (input.override === "on") return true;
   if (input.override === "off") return false;
+  if (input.ios) return true;
   return input.preferred && input.desktop && titlebarTabsSupported(input.os, input.vocabulary);
 }
 
@@ -298,18 +301,27 @@ export function startWindowTabBar(): WindowTabBarStart {
   const override = readWindowTabBarOverride();
   const desktop = isTauriDesktop();
   const os = currentOS();
+  const ios = currentIsIOS();
 
   windowTabBar.chrome = NO_TITLEBAR_CHROME;
   windowTabBar.height = WINDOW_TAB_BAR_MIN_HEIGHT;
-  windowTabBar.on = override === "on";
+  windowTabBar.on = windowTabBarWanted({
+    override,
+    desktop: false,
+    os,
+    ios,
+    vocabulary: null,
+    preferred: false,
+  });
   windowTabBar.available = false;
   windowTabBar.preferred = false;
   windowTabBar.title = "";
 
-  // Off the desktop there is no title bar to ask about, and on Linux the
-  // desktop's title bar commands change nothing, so only a forced bar is
-  // drawn there, as a plain top bar.
-  if (!desktop || titlebarTabsCommands(os) === null) {
+  // Off the desktop there is no title bar to ask about, on iOS the bar is a
+  // plain top bar by default with no native title bar, and on Linux the
+  // desktop's title bar commands change nothing, so none of those asks the
+  // host.
+  if (!desktop || ios || titlebarTabsCommands(os) === null) {
     return { pending: null, stop() {} };
   }
 
@@ -393,6 +405,7 @@ export function startWindowTabBar(): WindowTabBarStart {
       override,
       desktop,
       os,
+      ios,
       vocabulary,
       preferred: windowTabBar.preferred,
     });
