@@ -12,8 +12,9 @@
 // it lands on with that element's pane and the active pane. It ends back at
 // its start, in a terminal, where Tab and Shift+Tab are the program's keys,
 // on a step after which the page no longer holds the focus (WebKitGTK can
-// hand it to the window past the page's last stop), or at a step limit.
-// Then `zq` is typed and both recorders are read.
+// hand it to the window past the page's last stop), on a press the page saw
+// as the other key, or at a step limit. Then `zq` is typed and both
+// recorders are read.
 //
 // - forward, backward: Tab and Shift+Tab from B's tab label. Tab meets B's
 //   terminal before A's place; Shift+Tab crosses A's place.
@@ -516,7 +517,8 @@ async function main() {
   /// Walk from `pane`'s tab label with `key` while `activePane` is the
   /// active pane, recording every landing. The walk stops back at its
   /// start, in either terminal, once the page no longer holds the focus,
-  /// on a press the page never saw, or at the limit.
+  /// on a press the page never saw or saw as the other key, or at the
+  /// limit: past a wrong key the walk is no longer the leg's.
   async function walk(result, pane, activePane, key) {
     const start = labelSelector(pane);
     await placeFocus(start);
@@ -537,6 +539,10 @@ async function main() {
         step, keyReached: reached, shift, element: at.element, name: at.name, pane: at.pane,
         focusedPane: at.focusedPane, relation: at.relation, hasFocus: at.hasFocus, inTargetTab: at.inTargetTab,
       });
+      if (shift !== (key === "Shift+Tab")) {
+        result.ended = "wrong key";
+        break;
+      }
       if (at.inTargetHost) {
         result.ended = "A's terminal";
         break;

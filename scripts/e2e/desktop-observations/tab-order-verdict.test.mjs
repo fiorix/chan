@@ -137,11 +137,33 @@ test("a walk toward A that ends before it passes A's place is a fault, unless a 
   assert.equal(statusOf(landedThenLost, "backward"), "fault");
 });
 
-test("a key the page saw as the other key leaves the walk unread", () => {
-  const unshifted = withLeg(tipLegs(), "backward", { walk: backwardTip().map((step) => ({ ...step, shift: false })) });
-  const verdict = judge(runOf(unshifted));
-  assert.equal(statusOf(verdict, "backward"), "inconclusive");
-  assert.match(verdict.incomplete[0], /unshifted at step 1, step 2/);
+test("a key the page saw as the other key ends the walk unread and judges none of its directions", () => {
+  // The driver stops on the wrong step: unshifted from B's label is a step
+  // toward B, shifted is a step toward A, and shifted from A's label leaves
+  // the page.
+  const unshifted = judge(runOf(withLeg(tipLegs(), "backward", { walk: [at(1, "close", B, "after")], ended: "wrong key", awayBytes: [] })));
+  assert.equal(statusOf(unshifted, "backward"), "inconclusive");
+  assert.deepEqual(unshifted.failures, []);
+  assert.match(unshifted.incomplete[0], /unshifted at step 1/);
+  const shifted = judge(runOf(withLeg(tipLegs(), "forward", { walk: [at(1, "DIV.divider", null, "after", { shift: true })], ended: "wrong key", awayBytes: [] })));
+  assert.equal(statusOf(shifted, "forward"), "inconclusive");
+  assert.deepEqual(shifted.failures, []);
+  const control = judge(runOf(withLeg(tipLegs(), "control", {
+    walk: [at(1, "BODY.", null, "none", { focusedPane: A, shift: true, hasFocus: false })], ended: "wrong key", targetBytes: [],
+  })));
+  assert.equal(statusOf(control, "control"), "inconclusive");
+  assert.deepEqual(control.failures, []);
+  // A walk that went on past the wrong key is unread all the same.
+  const walkedOn = judge(runOf(withLeg(tipLegs(), "backward", { walk: towardB(), ended: "B's terminal", awayBytes: TYPED })));
+  assert.equal(statusOf(walkedOn, "backward"), "inconclusive");
+  assert.deepEqual(walkedOn.failures, []);
+  assert.match(walkedOn.incomplete[0], /unshifted at step 1, step 2, step 3, step 4/);
+  const forwardOn = judge(runOf(withLeg(tipLegs(), "forward", {
+    walk: [...towardB().slice(0, 2), at(3, "close", B, "after", { shift: true }), at(4, "flip", B, "after"), at(5, "menu", B, "after"), at(6, "Terminal input", B, "after")],
+    ended: "B's terminal", awayBytes: [],
+  })));
+  assert.equal(statusOf(forwardOn, "forward"), "inconclusive");
+  assert.deepEqual(forwardOn.failures, []);
 });
 
 test("a tip that took every terminal out of the Tab order fails the control and the walks toward B", () => {

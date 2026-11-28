@@ -63,7 +63,8 @@ function pressFailure(press, panes) {
 }
 
 /// The steps of a walk whose key arrived as the other key: the instrument
-/// sent what the leg did not ask for, so the walk says nothing of the leg.
+/// sent what the leg did not ask for, so the walk says nothing of where the
+/// leg's key leads.
 function wrongKey(result, key) {
   return (result.walk ?? []).filter((at) => at.keyReached && at.shift !== (key === "Shift+Tab"));
 }
@@ -74,6 +75,11 @@ function wrongKey(result, key) {
 /// walk must pass A's place from ("before" or "after"), or null for a walk
 /// that meets B's terminal first; `endIn` the terminal a Tab walk must end
 /// in ("away" or "target"), or null.
+///
+/// A landing in A's terminal and a move of the active pane are faults
+/// whichever key made them. Where the walk ended and where the typed keys
+/// went are judged only on a complete walk, one whose every press the page
+/// saw as the leg's key: `complete` says whether the leg may judge them.
 function walkReading(result, panes, { key, from, active, crossing, endIn }) {
   const failures = [];
   const incomplete = [];
@@ -86,6 +92,7 @@ function walkReading(result, panes, { key, from, active, crossing, endIn }) {
   if (result.ended === "no key") {
     incomplete.push(`${label}: the page never saw press ${walk.length + 1} while it held the focus`);
   }
+  const complete = result.ended !== "no key" && !wrong.length;
   const moved = walk.filter((at) => at.focusedPane !== active);
   if (moved.length) {
     failures.push(`${label} moved the active pane at ${moved.map((at) => `step ${at.step}: ${paneName(panes, at.focusedPane)}`).join(", ")}`);
@@ -94,7 +101,7 @@ function walkReading(result, panes, { key, from, active, crossing, endIn }) {
   if (landed.length) {
     failures.push(`${label} landed in pane A's terminal at ${landed.map((at) => `step ${at.step} (${at.element})`).join(", ")}`);
   }
-  if (!landed.length && result.ended !== "no key") {
+  if (!landed.length && complete) {
     if (crossing && !walk.some((at) => at.relation === crossing)) {
       failures.push(`${label} did not pass the place of pane A's terminal (ended: ${result.ended}): ${walkLine(walk)}`);
     }
@@ -103,7 +110,7 @@ function walkReading(result, panes, { key, from, active, crossing, endIn }) {
       failures.push(`${label} did not end in pane ${endIn === "away" ? "B" : "A"}'s terminal (ended: ${result.ended}): ${walkLine(walk)}`);
     }
   }
-  return { failures, incomplete };
+  return { failures, incomplete, complete };
 }
 
 /// The verdict of one leg's observations. Errors the driver met while it
@@ -149,12 +156,10 @@ export function legReading(result, panes) {
     const walked = walkReading(result, panes, { key: "Tab", from: "target", active: panes?.target, crossing: null, endIn: "target" });
     failures.push(...walked.failures);
     incomplete.push(...walked.incomplete);
-    if (result.ended !== "no key") {
-      if (!same(result.targetBytes, TYPED_BYTES)) {
-        failures.push(`pane A's PTY read ${JSON.stringify(result.targetBytes ?? [])} after the typed "zq", expected ${JSON.stringify(TYPED_BYTES)}`);
-      }
-      if (result.awayBytes?.length) failures.push(`pane B's PTY read ${JSON.stringify(result.awayBytes)} after the control's walk`);
+    if (walked.complete && !same(result.targetBytes, TYPED_BYTES)) {
+      failures.push(`pane A's PTY read ${JSON.stringify(result.targetBytes ?? [])} after the typed "zq", expected ${JSON.stringify(TYPED_BYTES)}`);
     }
+    if (result.ended !== "no key" && result.awayBytes?.length) failures.push(`pane B's PTY read ${JSON.stringify(result.awayBytes)} after the control's walk`);
     return { failures, incomplete };
   }
 
@@ -170,13 +175,11 @@ export function legReading(result, panes) {
   if (leg.survey && result.afterWalk && !result.afterWalk.surveyOpen) {
     failures.push("the survey over pane A was gone after the walk");
   }
-  if (result.ended !== "no key") {
-    if (result.targetBytes?.length) {
-      failures.push(`pane A's PTY read ${JSON.stringify(result.targetBytes)} after the walk (ended: ${result.ended}) and the typed "zq"`);
-    }
-    if (leg.key === "Tab" && result.ended === "B's terminal" && !same(result.awayBytes, TYPED_BYTES)) {
-      failures.push(`pane B's PTY read ${JSON.stringify(result.awayBytes ?? [])} after the walk and the typed "zq", expected ${JSON.stringify(TYPED_BYTES)}`);
-    }
+  if (result.ended !== "no key" && result.targetBytes?.length) {
+    failures.push(`pane A's PTY read ${JSON.stringify(result.targetBytes)} after the walk (ended: ${result.ended}) and the typed "zq"`);
+  }
+  if (walked.complete && leg.key === "Tab" && result.ended === "B's terminal" && !same(result.awayBytes, TYPED_BYTES)) {
+    failures.push(`pane B's PTY read ${JSON.stringify(result.awayBytes ?? [])} after the walk and the typed "zq", expected ${JSON.stringify(TYPED_BYTES)}`);
   }
   return { failures, incomplete };
 }
