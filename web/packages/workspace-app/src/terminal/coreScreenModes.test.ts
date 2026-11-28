@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { env } from "node:process";
 import { beforeAll, describe, expect, test } from "vitest";
-import { ABI, GhosttyVt } from "@chan/ghostty-web-ng/vt";
+import { GhosttyVt } from "@chan/ghostty-web-ng/vt";
 
 import { FRESH_SHELL_RESET_MODES } from "./freshShellReset";
 
@@ -40,6 +40,7 @@ import { FRESH_SHELL_RESET_MODES } from "./freshShellReset";
 // Relative to the package directory vitest runs from.
 const FIXTURE = "../../../crates/chan-library/tests/fixtures/core-screen-modes.json";
 const WASM = "../ghostty-web-ng/vendor/ghostty-vt/ghostty-vt.wasm";
+const README = "../ghostty-web-ng/vendor/ghostty-vt/README.md";
 const RECORD = env.CHAN_RECORD_CORE_MODES === "1";
 const RECORD_COMMAND =
   "CHAN_RECORD_CORE_MODES=1 npm --prefix web run test -w @chan/workspace-app -- src/terminal/coreScreenModes.test.ts";
@@ -118,41 +119,22 @@ const wasm = readFileSync(WASM);
 const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture;
 
 let vendored: WebAssembly.Module;
-let core: { version: string; sha256: string };
+let coreSha256: string;
 
 beforeAll(async () => {
   vendored = await WebAssembly.compile(wasm);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", wasm));
-  core = {
-    version: buildVersion(await WebAssembly.instantiate(vendored, {})),
-    sha256: Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join(""),
-  };
+  coreSha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 });
 
-/// The core's own version string, asked through `ghostty_build_info` with
-/// the selector and the string layout its `ghostty_type_json()` gives.
-function buildVersion(instance: WebAssembly.Instance): string {
-  const exports = instance.exports as Record<string, unknown>;
-  const call = (name: string, ...args: number[]) => (exports[name] as (...a: number[]) => number)(...args);
-  const memory = exports.memory as WebAssembly.Memory;
-  const start = call("ghostty_type_json");
-  const bytes = new Uint8Array(memory.buffer);
-  const types = (
-    JSON.parse(new TextDecoder().decode(bytes.subarray(start, bytes.indexOf(0, start)))) as {
-      types: Record<string, { values?: Record<string, number>; fields?: Record<string, { offset: number }> }>;
-    }
-  ).types;
-  const selector = types.GhosttyBuildInfo?.values?.VERSION_STRING;
-  const field = types.GhosttyString?.fields;
-  if (selector === undefined || field?.ptr === undefined || field.len === undefined) {
-    throw new Error("the core names no version string");
-  }
-  const out = call("ghostty_wasm_alloc", 16);
-  if (call("ghostty_build_info", selector, out) !== ABI.GhosttyResult.SUCCESS) throw new Error("the core gave no version string");
-  const view = new DataView(memory.buffer);
-  const ptr = view.getUint32(out + field.ptr.offset, true);
-  const len = view.getUint32(out + field.len.offset, true);
-  return new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+/// The vendored core's version as its README's Tag row records it: the
+/// header's label only, since the SHA-256 is what ties the fixture to the
+/// core. `ghosttyVt.vendored.test.ts` holds that row to the build's own
+/// version string.
+function vendoredVersion(): string {
+  const version = /^\| Tag +\| `vt-([^`]+)`/m.exec(readFileSync(README, "utf8"))?.[1];
+  if (version === undefined) throw new Error(`${README}: no Tag row naming vt-<version>`);
+  return version;
 }
 
 /// A chunk's bytes: each character is one byte.
@@ -241,8 +223,7 @@ function serialize(f: Fixture): string {
 
 describe.skipIf(RECORD)("the recorded readings are the vendored core's", () => {
   test("the fixture was recorded from the vendored core over the tracked modes", () => {
-    expect(fixture.recorded.sha256, "the recorded core's SHA-256").toBe(core.sha256);
-    expect(fixture.recorded.version, "the recorded core's version").toBe(core.version);
+    expect(fixture.recorded.sha256, "the recorded core's SHA-256").toBe(coreSha256);
     expect(fixture.tracked, "the modes read").toEqual(TRACKED);
     expect(new Set(fixture.cases.map((c) => c.name)).size, "case names are unique").toBe(fixture.cases.length);
     expect(new Set(fixture.families.map((f) => f.name)).size, "family names are unique").toBe(fixture.families.length);
@@ -293,8 +274,8 @@ describe.runIf(RECORD)("recording the core's readings", () => {
     fixture.families = families;
     fixture.recorded = {
       wasm: "web/packages/ghostty-web-ng/vendor/ghostty-vt/ghostty-vt.wasm",
-      version: core.version,
-      sha256: core.sha256,
+      version: vendoredVersion(),
+      sha256: coreSha256,
       command: RECORD_COMMAND,
       date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
     };
