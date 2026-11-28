@@ -56,9 +56,6 @@ interface WikiSpan {
 /// An inline `<style>` tag and its closing tag, in any case.
 const STYLE_OPEN = /^<style[\s/>]/i;
 const STYLE_CLOSE = /^<\/style[\s>]/i;
-/// An inline `<svg>` tag and its closing tag, in any case.
-const SVG_OPEN = /^<svg[\s/>]/i;
-const SVG_CLOSE = /^<\/svg[\s>]/i;
 
 /// The `[[...]]` spans to label. The block parse handles emphasis and
 /// the document structure; for the inline renderer the source is read
@@ -71,12 +68,6 @@ const SVG_CLOSE = /^<\/svg[\s>]/i;
 /// as typed: the HTML parser reads that text as the element's rules, so a
 /// label span would become part of them, and DOMPurify drops a style
 /// element whose text holds markup, which Copy as HTML would otherwise keep.
-/// The scan follows the parser: a style's rules are text up to its closing
-/// tag, other tags with them, and `<style/>` opens a style as `<style>`
-/// does, except inside an inline `<svg>`, where a tag ending in `/>` closes
-/// at once. An HTML integration point inside the SVG (`desc`, `title`,
-/// `foreignObject`) is read as SVG too: the sanitizer drops a style element
-/// there, rules and all, so its links never reach the page or the copy.
 function wikiLinkSpans(input: string, inline: boolean, frontmatter: boolean): WikiSpan[] {
   if (!input.includes("[[")) return [];
   const source = inline ? `| ${input}` : input;
@@ -84,18 +75,14 @@ function wikiLinkSpans(input: string, inline: boolean, frontmatter: boolean): Wi
   const finder = !inline && frontmatter ? wikiFrontmatterParser : wikiParser;
   const spans: WikiSpan[] = [];
   let inStyle = false;
-  let svgDepth = 0;
   // Parse the original source so code, URLs and HTML cannot manufacture
   // wikilinks by hiding delimiters from a later Markdown pass.
   finder.parse(source).iterate({
     enter(node) {
       if (node.name === "HTMLTag") {
         const tag = source.slice(node.from, node.to);
-        const selfClosing = tag.endsWith("/>");
-        if (inStyle) inStyle = !STYLE_CLOSE.test(tag);
-        else if (STYLE_OPEN.test(tag)) inStyle = !(selfClosing && svgDepth > 0);
-        else if (SVG_OPEN.test(tag) && !selfClosing) svgDepth++;
-        else if (SVG_CLOSE.test(tag)) svgDepth = Math.max(0, svgDepth - 1);
+        if (STYLE_OPEN.test(tag)) inStyle = true;
+        else if (STYLE_CLOSE.test(tag)) inStyle = false;
         return false;
       }
       if (node.name === "Image") return false; // Alt text becomes an attribute; keep span markup out of it.
