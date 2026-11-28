@@ -251,6 +251,33 @@ test("Tab inside a terminal that holds the keyboard must reach its program", () 
   assert.equal(statusOf(unseen, "program-tab"), "inconclusive");
 });
 
+test("Tab inside B's terminal must leave the active pane and A's PTY alone, and a key seen as the other key is unread", () => {
+  const program = tipLegs().find((entry) => entry.kind === "program-tab");
+  const moved = judge(runOf(withLeg(tipLegs(), "program-tab", { tab: { ...program.tab, after: { inAwayHost: true, focusedPane: A } } })));
+  assert.deepEqual(moved.failures, ["program-tab: Tab inside pane B's terminal moved the active pane to pane A"]);
+  const leaked = judge(runOf(withLeg(tipLegs(), "program-tab", { backtab: { ...program.backtab, targetBytes: ["1b", "5b", "5a"] } })));
+  assert.deepEqual(leaked.failures, ["program-tab: Shift+Tab inside pane B's terminal put [\"1b\",\"5b\",\"5a\"] on pane A's PTY"]);
+  // A Tab the page saw shifted reaches the program as ESC [ Z.
+  const shifted = judge(runOf(withLeg(tipLegs(), "program-tab", { tab: { ...program.tab, shift: true, awayBytes: ["1b", "5b", "5a"] } })));
+  assert.equal(statusOf(shifted, "program-tab"), "inconclusive");
+  assert.deepEqual(shifted.failures, []);
+  assert.deepEqual(shifted.incomplete, ["program-tab: Tab inside pane B's terminal reached the page shifted"]);
+});
+
+test("Tab from A's tab label that stops before it passes A's place is faulted for that, apart from where it ended", () => {
+  const stalled = judge(runOf(withLeg(tipLegs(), "forward-from-a", {
+    walk: [...fromATip().slice(0, 3), at(4, "BODY.", null, "none", { hasFocus: false })], ended: "left the page", awayBytes: [],
+  })));
+  assert.equal(statusOf(stalled, "forward-from-a"), "fault");
+  assert.match(stalled.failures[0], /^forward-from-a: Tab from pane A's tab label did not pass the place of pane A's terminal/);
+  assert.match(stalled.failures[1], /did not end in pane B's terminal/);
+});
+
+test("the control's typed keys must reach only A's PTY", () => {
+  const leaked = judge(runOf(withLeg(tipLegs(), "control", { awayBytes: TYPED })));
+  assert.deepEqual(leaked.failures, ["control: pane B's PTY read [\"7a\",\"71\"] after the control's walk"]);
+});
+
 test("focus on an element that holds A's terminal host, as the document element does, lies on neither side of it", () => {
   assert.equal(relationOf(0), "inside");
   assert.equal(relationOf(POSITION.containedBy | POSITION.following), "inside");
