@@ -8309,7 +8309,10 @@ mod tests {
     /// their text out of this module's string literals: a line-start
     /// definition form (leading `\n`) can never match a literal, because a
     /// literal spells the newline as a two-character escape, and a mid-line
-    /// needle gets the same property from `concat!`-split parts.
+    /// needle gets the same property from `concat!`-split parts. A mid-line
+    /// needle also names what only its production line holds, such as a
+    /// call's argument, because this module's tests build mock apps with the
+    /// production builder's own methods.
     fn source_region<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
         for bound in [start, end] {
             assert_eq!(
@@ -9939,7 +9942,7 @@ mod tests {
         let setup = source_region(
             MAIN_RS,
             concat!(".setup(move |app|", " {"),
-            concat!(".invoke_", "handler"),
+            concat!(".invoke_handler(", "app_invoke_handler())"),
         );
         assert!(setup.contains("tauri::async_runtime::spawn_blocking"));
         assert!(setup.contains("download::reap_orphaned_download_temps("));
