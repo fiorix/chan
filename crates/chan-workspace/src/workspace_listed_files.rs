@@ -37,9 +37,6 @@ use crate::fs_ops::{self, IndexScopePolicy};
 /// file whose name is not UTF-8 is listed under a lossy spelling that no
 /// lookup finds.
 pub struct ListedFiles {
-    /// The key the test hooks count this workspace's reads under.
-    #[cfg(any(test, feature = "test-hooks"))]
-    hooks_key: std::path::PathBuf,
     dir: Arc<cap_std::fs::Dir>,
     policy: Arc<IndexScopePolicy>,
     /// The root's device, which every directory the walk enters is on;
@@ -62,8 +59,6 @@ impl ListedFiles {
             dir.dir_metadata().ok().map(|metadata| metadata.dev())
         };
         Self {
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks_key: workspace.paths.graph_dir.clone(),
             names: ListedNames {
                 #[cfg(any(test, feature = "test-hooks"))]
                 hooks_key: Some(workspace.paths.graph_dir.clone()),
@@ -100,7 +95,9 @@ impl ListedFiles {
             return false;
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        super::listing_limit_test_hooks::record_listed_file_read(&self.hooks_key, rel);
+        if let Some(key) = &self.names.hooks_key {
+            super::listing_limit_test_hooks::record_listed_file_read(key, rel);
+        }
         // An lstat, so a symlink is neither a file nor a directory.
         let Ok(metadata) = self.dir.symlink_metadata(&validated) else {
             return false;
@@ -125,7 +122,9 @@ impl ListedFiles {
             return entered;
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        super::listing_limit_test_hooks::record_listed_file_read(&self.hooks_key, dir);
+        if let Some(key) = &self.names.hooks_key {
+            super::listing_limit_test_hooks::record_listed_file_read(key, dir);
+        }
         let entered = self.dir.symlink_metadata(dir).is_ok_and(|metadata| {
             metadata.is_dir() && self.on_root_device(&metadata) && self.policy.includes(dir, true)
         });
