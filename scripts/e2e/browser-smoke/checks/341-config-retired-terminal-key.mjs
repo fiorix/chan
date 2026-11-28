@@ -147,7 +147,10 @@ export default {
           "equals-empty": ["set", "terminal.ghostty="],
           "empty-value": ["set", "server.terminal.ghostty", ""],
         };
-        for (const [form, args] of Object.entries(forms)) await cli(row[form] = {}, args);
+        for (const [form, args] of Object.entries(forms)) {
+          const leg = row[form] = {};
+          await cli(leg, args);
+        }
         const failures = [];
         for (const form of Object.keys(forms)) {
           try { assertRefused(row[form]); }
