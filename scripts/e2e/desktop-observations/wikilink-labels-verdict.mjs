@@ -6,10 +6,11 @@
 // the driver never reached is absent, and a line over an absent field is
 // unread. The judge returns its lines in that order: a precondition (`need`)
 // says whether the run could put its question, a property (`prop`) is the
-// answer. A property that failed before any precondition failed is an
-// observed fault; a precondition that failed first leaves the run
-// inconclusive, whatever was read after it; an unread line or an instrument
-// error leaves it inconclusive too.
+// answer. A property that failed before any precondition failed or went
+// unread is an observed fault; a precondition that failed or went unread
+// first leaves the run inconclusive, whatever was read after it; an unread
+// line leaves it inconclusive too, and an instrument error does whatever
+// was read.
 
 export const NOTE = "note.md";
 export const NOTE_TEXT = "# Note\n";
@@ -40,10 +41,11 @@ const at = (obj, key) => (obj === undefined || obj === null ? undefined : obj[ke
 /// The run's status from its lines in reading order and the instrument's
 /// error, if one ended the reading early.
 export function status(lines, error = null) {
-  const blocked = lines.findIndex((l) => l.kind === "precondition" && l.pass === false);
+  if (error) return "inconclusive";
+  const blocked = lines.findIndex((l) => l.kind === "precondition" && l.pass !== true);
   const read = blocked < 0 ? lines : lines.slice(0, blocked);
   if (read.some((l) => l.kind === "property" && l.pass === false)) return "fail";
-  if (blocked >= 0 || error || lines.some((l) => l.pass === null)) return "inconclusive";
+  if (blocked >= 0 || lines.some((l) => l.pass === null)) return "inconclusive";
   return "pass";
 }
 
@@ -59,7 +61,8 @@ export function cellReading(text) {
 /// The lines and status of one reading. `obs.window` is the window id the
 /// driver opened the fixture in, `obs.opened` the page's reading once the
 /// fixture's editor mounted, and `obs.grid` its reading once the table
-/// widget drew the grid.
+/// widget drew the grid; `obs.openedError` and `obs.gridError` are the
+/// inspector's last error when the wait for that reading ended on one.
 export function judge(obs) {
   const lines = [];
   const opened = obs.opened;
@@ -79,7 +82,7 @@ export function judge(obs) {
     link && { links: link.links, pills: link.pills }, link?.links === 0 && link.pills === 0));
   lines.push(prop("the code cell keeps the link as typed, in code", { text: TYPED, code: [TYPED] },
     code && { text: code.text, code: code.code }, code?.text === TYPED && same(code.code, [TYPED])));
-  return { status: status(lines, obs.error ?? null), reading: cellReading(link?.text), lines };
+  return { status: status(lines, obs.openedError ?? obs.gridError ?? null), reading: cellReading(link?.text), lines };
 }
 
 /// The driver's exit status for a judged reading: 10 a fault was observed,
