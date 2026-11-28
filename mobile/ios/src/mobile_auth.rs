@@ -225,9 +225,8 @@ pub(crate) fn mobile_window_target_url(
     Ok(parsed)
 }
 
-fn record_last_remote_origin(state: &crate::AppState, url: &url::Url, id: &str) {
-    *state.last_remote_origin.lock().unwrap() =
-        Some((url.origin().ascii_serialization(), id.to_string()));
+pub(crate) fn record_last_remote_origin(state: &crate::AppState, origin: &str, id: &str) {
+    *state.last_remote_origin.lock().unwrap() = Some((origin.to_string(), id.to_string()));
 }
 
 /// Open a rostered devserver in the single webview: mint the window record,
@@ -274,16 +273,11 @@ pub(crate) async fn mobile_open_devserver_with_app<R: tauri::Runtime>(
     crate::devserver::install_gateway_webview_session(app, &conn, None)?;
     let url =
         mobile_window_target_url(state, &target, &record, crate::serve::desktop_holder_tag())?;
-    record_last_remote_origin(state, &url, id);
     let webview = app
         .get_webview_window("main")
         .or_else(|| app.webview_windows().into_values().next())
         .ok_or_else(|| "no webview to open the devserver in".to_string())?;
-    let res = crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await;
-    if res.is_err() {
-        state.last_remote_origin.lock().unwrap().take();
-    }
-    res
+    crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await
 }
 
 /// Navigate `"main"` to an already-existing remote window record on a connected
@@ -327,15 +321,10 @@ pub(crate) async fn mobile_open_existing_window_with_app<R: tauri::Runtime>(
     }
     crate::devserver::install_gateway_webview_session(app, &conn, None)?;
     let url = mobile_window_target_url(state, &target, record, crate::serve::desktop_holder_tag())?;
-    record_last_remote_origin(state, &url, id);
     let webview = app
         .get_webview_window("main")
         .ok_or_else(|| "no main webview to open the devserver in".to_string())?;
-    let res = crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await;
-    if res.is_err() {
-        state.last_remote_origin.lock().unwrap().take();
-    }
-    res
+    crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await
 }
 
 /// The loopback launcher URL back-to-Computers navigates home to: the
@@ -1660,6 +1649,166 @@ mod tests {
         assert_eq!(q.get("kind").map(String::as_str), Some("terminal"));
         assert_eq!(q.get("lib").map(String::as_str), Some("lib-88"));
         assert_eq!(q.get("pane").map(String::as_str), Some("#445566"));
+        assert_eq!(
+            state.last_remote_origin.lock().unwrap().as_ref(),
+            Some(&(origin, "gw:1".to_string()))
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_open_devserver_with_app_preserves_last_remote_origin_on_error() {
+        let library_home = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(library_home.path().join("library.toml"))
+            .expect("open library");
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(library).await;
+
+        let router = axum::Router::new().route(
+            "/api/library/windows",
+            axum::routing::post(
+                move |axum::Json(req): axum::Json<chan_server::CreateWindow>| async move {
+                    let mut rec = test_window_record("w-minted-err", "lib-err", req.kind);
+                    rec.prefix = "/terminal".into();
+                    axum::Json(rec)
+                },
+            )
+            .get(|| async { axum::Json(Vec::<chan_server::WindowRecord>::new()) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = crate::gateway::tests::pat_load_test_state("https://id.example");
+        let _ = state.embedded.set(embedded);
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let gw = crate::devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf-err");
+        let conn = crate::devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            token: String::new(),
+            name: "box".into(),
+            gateway: Some(Box::new(gw)),
+        };
+        state.devservers.set("gw:1".into(), conn.clone());
+
+        let app = tauri::test::mock_app();
+
+        // Previously on loopback (None): error before/during navigation leaves None.
+        let err = mobile_open_devserver_with_app(
+            app.handle(),
+            &state,
+            "gw:1",
+            chan_server::WindowKind::Terminal,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no webview"), "{err}");
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        // Previously on a remote origin: error leaves prior origin intact.
+        let prev = (
+            "https://prev.proxy.example".to_string(),
+            "gw:prev".to_string(),
+        );
+        *state.last_remote_origin.lock().unwrap() = Some(prev.clone());
+        let err = mobile_open_devserver_with_app(
+            app.handle(),
+            &state,
+            "gw:1",
+            chan_server::WindowKind::Terminal,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no webview"), "{err}");
+        assert_eq!(
+            state.last_remote_origin.lock().unwrap().as_ref(),
+            Some(&prev)
+        );
+
+        // Failed wireguard::navigate with an active main webview also preserves prior origin.
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External("https://prev.proxy.example/notes".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        let fabric = crate::wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+        {
+            let mut guard = state.store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            let mut wg_gw: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+                "id": "gw-test",
+                "url": "https://id.example",
+            }))
+            .unwrap();
+            wg_gw.wireguard = Some("/nonexistent/client.conf".into());
+            cfg.gateways.push(wg_gw);
+            guard.save(&cfg).unwrap();
+        }
+        let access = crate::wireguard::AccessGuard::new(
+            &state,
+            "gw:1",
+            "gw-test",
+            state.native_policy_generation("gw:1"),
+        )
+        .expect("access guard result")
+        .expect("configured WireGuard gateway produces access guard");
+        let mut wg_conn = conn;
+        wg_conn.gateway.as_mut().unwrap().access = Some(access);
+        let nav_err = crate::wireguard::navigate(
+            app.handle(),
+            &state,
+            "gw:1",
+            &wg_conn,
+            main.clone(),
+            format!("{origin}/terminal/index.html?w=w-minted-err")
+                .parse()
+                .unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(nav_err.contains("no operation epoch"), "{nav_err}");
+        assert_eq!(
+            state.last_remote_origin.lock().unwrap().as_ref(),
+            Some(&prev)
+        );
+
+        // Concurrent navigate_main_to_launcher clears last_remote_origin and stays None if nav fails.
+        navigate_main_to_launcher(&main, &state).unwrap();
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        let nav_err = crate::wireguard::navigate(
+            app.handle(),
+            &state,
+            "gw:1",
+            &wg_conn,
+            main,
+            format!("{origin}/terminal/index.html?w=w-minted-err")
+                .parse()
+                .unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(nav_err.contains("no operation epoch"), "{nav_err}");
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
 
         server.abort();
     }

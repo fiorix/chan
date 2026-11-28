@@ -4776,4 +4776,324 @@ mod tests {
             .remove(&identity_origin);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn failed_wireguard_navigate_preserves_last_remote_origin_for_reconnect_and_abandon() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject_entry = Arc::new(AtomicBool::new(false));
+        let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
+        let ds64 = "e".repeat(64);
+        let owner_user_id = uuid::Uuid::from_u128(23);
+
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post({
+                    let reject_entry = Arc::clone(&reject_entry);
+                    let peer_port_cell = Arc::clone(&peer_port_cell);
+                    let ds64 = ds64.clone();
+                    move || {
+                        let reject_entry = Arc::clone(&reject_entry);
+                        let peer_port_cell = Arc::clone(&peer_port_cell);
+                        let ds64 = ds64.clone();
+                        async move {
+                            if reject_entry.load(Ordering::Acquire) {
+                                return axum::response::Response::builder()
+                                    .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(axum::body::Body::empty())
+                                    .unwrap();
+                            }
+                            let port = *peer_port_cell.get().expect("peer port set");
+                            let proxy_origin =
+                                format!("http://bob--eeeeeeeeeeee.p1.localtest.me:{port}");
+                            let body = serde_json::json!({
+                                "owner_user_id": owner_user_id,
+                                "username": "bob",
+                                "devserver_id": ds64,
+                                "proxy_origin": proxy_origin,
+                                "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                                "entry_credential": "entry-cred-nav-err",
+                            });
+                            axum::response::Response::builder()
+                                .status(axum::http::StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(body.to_string()))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-nav; Path=/; HttpOnly; Max-Age=120",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-nav; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|| async {
+                    let mut rec = sample_remote_record(
+                        "lib-nav",
+                        "w-nav",
+                        chan_server::WindowKind::Workspace,
+                    );
+                    rec.prefix = "/notes".into();
+                    axum::Json(vec![rec])
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "color": "#112233" })) }),
+            )
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    r#"<!doctype html><html><head><meta name="chan-launcher-host-os" content="linux"></head></html>"#
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let axum_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(Arc::clone(&store)));
+        let fabric = wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let gateway_id = "gw-nav";
+        let client_key = wireguard_keys::generate(dir.path(), gateway_id).unwrap();
+        let peer =
+            wireguard::tests::start_loopback_peer_forwarder(&client_key.public_key, axum_addr)
+                .await;
+        peer_port_cell.set(peer.http_port).unwrap();
+
+        let identity_origin = format!("http://{axum_addr}");
+        let proxy_apex = format!("http://localtest.me:{}", peer.http_port);
+        let proxy_origin = format!(
+            "http://bob--eeeeeeeeeeee.p1.localtest.me:{}",
+            peer.http_port
+        );
+
+        let mut gw_cfg: config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": gateway_id,
+            "url": identity_origin,
+        }))
+        .unwrap();
+        gw_cfg.wireguard_public_key = Some(client_key.public_key.clone());
+        gw_cfg.wireguard_enrolled_key = Some(client_key.public_key);
+        gw_cfg.wireguard_key_file = Some(client_key.path.clone());
+        gw_cfg.wireguard_enrollment = Some(config::WireguardEnrollment {
+            key_file: client_key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![config::WireguardIngress {
+                id: "p1".into(),
+                endpoint: peer.endpoint.clone(),
+                public_key: peer.public_key.clone(),
+                hosts: vec![config::WireguardHost {
+                    name: "*.p1.localtest.me".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                }],
+            }],
+        });
+        let prepared = wireguard::prepare(&gw_cfg);
+        gw_cfg.wireguard_protection = prepared.protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_cfg);
+            guard.save(&cfg).unwrap();
+        }
+        config::set_native_trust(&state.store, gateway_id, owner_user_id, "bob", &ds64, true)
+            .unwrap();
+        wireguard::reconcile_saved(&state, gateway_id).unwrap();
+        fabric.settled_gateway(gateway_id).await.unwrap();
+
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id,
+                owner: "bob".into(),
+                devserver_id: ds64.clone(),
+                label: "nav-box".into(),
+                online: true,
+                shared: true,
+                proxy_origin: None,
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-nav".into(),
+                secret: "secret-nav".into(),
+                label: "nav".into(),
+                expires_at: String::new(),
+            },
+        );
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        app.manage(Arc::clone(&state));
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(home.clone()),
+        )
+        .build()
+        .unwrap();
+        let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
+
+        devserver::with_test_wireguard_http(fabric.address(), async {
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("initial rostered connect over WireGuard");
+            let rec = state
+                .devserver_feed
+                .record_for_window_id("w-nav")
+                .expect("w-nav in feed")
+                .1;
+            mobile_auth::mobile_open_existing_window_with_app(
+                app.handle(),
+                &state,
+                &synth_id,
+                &rec,
+            )
+            .await
+            .expect("open existing window over WireGuard");
+            // Keep main on a non-lib remote URL so resolution after reconnect drop relies on
+            // last_remote_origin.
+            let non_lib_remote: url::Url = format!("{proxy_origin}/notes/index.html?w=w-nav")
+                .parse()
+                .unwrap();
+            main.navigate(non_lib_remote.clone()).unwrap();
+            assert_eq!(
+                state.last_remote_origin.lock().unwrap().as_ref(),
+                Some(&(proxy_origin.clone(), synth_id.clone()))
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+
+            // Simulate a background transition (fabric.suspend) racing wireguard::navigate
+            // while main is already on the remote page.
+            let conn = state.devservers.get(&synth_id).expect("connected conn");
+            let stale_epoch = conn
+                .gateway
+                .as_ref()
+                .unwrap()
+                .begin_operation()
+                .expect("epoch before suspend");
+            fabric.suspend();
+            let ticket = fabric.resume_ticket();
+            let nav_err = wireguard::navigate(
+                app.handle(),
+                &state,
+                &synth_id,
+                &conn,
+                main.clone(),
+                format!("{proxy_origin}/notes/index.html?w=w-nav")
+                    .parse()
+                    .unwrap(),
+                stale_epoch,
+            )
+            .await
+            .expect_err("suspended fabric must fail wireguard::navigate check_epoch");
+            assert!(
+                nav_err.contains("crossed a background transition"),
+                "{nav_err}"
+            );
+            assert_eq!(
+                state.last_remote_origin.lock().unwrap().as_ref(),
+                Some(&(proxy_origin.clone(), synth_id.clone())),
+                "failed wireguard::navigate must preserve last_remote_origin while main stays on remote page"
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+            assert_eq!(main.url().unwrap(), non_lib_remote);
+
+            // Resume fabric, then fail a subsequent reconnect with 503 (clearing state.devservers
+            // and state.devserver_feed for synth_id).
+            wireguard::reconcile_saved(&state, gateway_id).unwrap();
+            fabric.settled_gateway(gateway_id).await.unwrap();
+            assert!(fabric.resume_gateway(gateway_id, ticket));
+            assert!(fabric.resume(ticket));
+
+            reject_entry.store(true, Ordering::Release);
+            let reconn_err = reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .expect_err("503 entry must fail reconnect");
+            assert!(!reconn_err.contains("sign-in is no longer valid"), "{reconn_err}");
+            assert!(!state.devservers.is_connected(&synth_id));
+            assert_eq!(
+                resolve_devserver_id_for_window(&state, &main.url().unwrap()),
+                Some(synth_id.clone()),
+                "last_remote_origin must still resolve synth_id after failed reconnect"
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+
+            // abandon_devserver_for_window_impl must resolve synth_id, clear selected_wireguard
+            // and last_remote_origin, and return main home.
+            abandon_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .expect("abandon_devserver_for_window succeeds after failed navigate and reconnect");
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let cleared_wg = state.selected_wireguard.lock().unwrap().is_none();
+                let cleared_origin = state.last_remote_origin.lock().unwrap().is_none();
+                let at_home = main.url().is_ok_and(|u| same_page(&u, &home));
+                if cleared_wg && cleared_origin && at_home {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "abandon did not clear selected_wireguard ({cleared_wg}), last_remote_origin ({cleared_origin}), and return home ({at_home})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
+        server.abort();
+    }
 }

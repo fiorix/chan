@@ -1062,6 +1062,13 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
             }
             if let Err(error) = window.navigate(home) {
                 tracing::warn!(%error, "returning from WireGuard page failed");
+            } else if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
+                let mut last = state.last_remote_origin.lock().unwrap();
+                if last.as_ref().is_some_and(|(origin, owner_id)| {
+                    origin == &selected.origin && owner_id == &selected.id
+                }) {
+                    *last = None;
+                }
             }
         }
         let _ = send.send(());
@@ -1102,18 +1109,33 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
             if queued.is_cancelled() {
                 return Err("gateway navigation expired".into());
             }
+            let origin = url.origin().ascii_serialization();
             if let Some(access) = &access {
                 let epoch = epoch.ok_or("WireGuard: navigation has no operation epoch")?;
-                access.check_epoch(&url.origin().ascii_serialization(), epoch)?;
+                access.check_epoch(&origin, epoch)?;
             }
             let navigation_epoch = state.navigation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            *state.selected_wireguard.lock().unwrap() = access.map(|access| Selected {
-                id,
-                origin: url.origin().ascii_serialization(),
-                generation: access.generation,
-                navigation_epoch,
-            });
-            window.navigate(url).map_err(|error| error.to_string())
+            let previous_selected = {
+                let mut selected = state.selected_wireguard.lock().unwrap();
+                let previous = selected.clone();
+                *selected = access.map(|access| Selected {
+                    id: id.clone(),
+                    origin: origin.clone(),
+                    generation: access.generation,
+                    navigation_epoch,
+                });
+                previous
+            };
+            if let Err(error) = window.navigate(url) {
+                if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
+                    *state.selected_wireguard.lock().unwrap() = previous_selected;
+                }
+                return Err(error.to_string());
+            }
+            if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
+                crate::mobile_auth::record_last_remote_origin(&state, &origin, &id);
+            }
+            Ok(())
         })();
         let _ = send.send(result);
     })
