@@ -175,6 +175,26 @@ describe("buildBaselineHtml (wrapper + resolution + tagging)", () => {
     expect(html).not.toContain("data-chan-ref");
     expect(html).toContain("/api/fs/notes/a.png");
   });
+
+  test("YouTube frames carry the player API's parameter once", () => {
+    // The image syntax's frame copies with the src the embed builder wrote,
+    // and an author's raw frame as written plus the sanitizer's parameter.
+    // Exact srcs, so a second writer of the parameter anywhere on the copy
+    // path shows here.
+    const embed = "https://www.youtube-nocookie.com/embed";
+    const md =
+      "![](https://youtu.be/dQw4w9WgXcQ)\n\n" +
+      `<iframe src="${embed}/M7lc1UVf-VE?autoplay=1&mute=1#t=30"></iframe>`;
+    const html = buildBaselineHtml(md, "notes/foo.md", "/ws");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const srcs = Array.from(doc.querySelectorAll("iframe")).map((frame) =>
+      frame.getAttribute("src"),
+    );
+    expect(srcs).toEqual([
+      `${embed}/dQw4w9WgXcQ?enablejsapi=1`,
+      `${embed}/M7lc1UVf-VE?autoplay=1&mute=1&enablejsapi=1#t=30`,
+    ]);
+  });
 });
 
 describe("the wrapper's origin", () => {
