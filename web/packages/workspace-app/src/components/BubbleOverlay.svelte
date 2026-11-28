@@ -285,6 +285,16 @@
     return null;
   }
 
+  // Whether the image's usemap names the map, by HTML's hash-name
+  // reference as engines resolve it: what follows the usemap's first "#",
+  // equal to the map's name or its id, case and all.
+  function usesMap(img: HTMLImageElement, map: HTMLMapElement): boolean {
+    const usemap = img.getAttribute("usemap") ?? "";
+    const hash = usemap.indexOf("#");
+    const ref = hash < 0 ? "" : usemap.slice(hash + 1);
+    return ref !== "" && (ref === map.name || ref === map.id);
+  }
+
   // An image map's area has no box of its own (an engine lays out none for
   // it, so its rect is all zeros): it is drawn in every image whose usemap
   // names its map. Its drop-down sits under the body's image the click
@@ -293,8 +303,7 @@
   function anchorOf(link: Element, e: MouseEvent): Element {
     if (!(link instanceof HTMLAreaElement) || !body) return link;
     const map = link.closest("map");
-    const names = [map?.name, map?.id].filter(Boolean).map((name) => `#${name}`);
-    const images = [...body.querySelectorAll("img")].filter((img) => names.includes(img.getAttribute("usemap") ?? ""));
+    const images = map ? [...body.querySelectorAll("img")].filter((img) => usesMap(img, map)) : [];
     const pressed = images.find((img) => {
       const box = img.getBoundingClientRect();
       return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom;
