@@ -3,8 +3,8 @@
 //! for it.
 //!
 //! ```text
-//! wg-peer CLIENT_FILE [--port PORT] [--status SECS] [--forward PORT=ADDR]
-//! wg-peer --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR]
+//! wg-peer CLIENT_FILE [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]
+//! wg-peer --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]
 //! ```
 //!
 //! Mints a key pair for each side and writes `CLIENT_FILE`, owner-only
@@ -49,7 +49,7 @@ use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 const USAGE: &str =
-    "usage: wg-peer CLIENT_FILE | --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR]";
+    "usage: wg-peer CLIENT_FILE | --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]";
 const PEER_ADDRESS: &str = "10.7.0.2";
 const CLIENT_ADDRESS: &str = "10.7.0.1";
 const PLACEHOLDER_ENDPOINT: &str = "127.0.0.1:9";
@@ -72,6 +72,7 @@ struct Args {
     port: u16,
     status: Duration,
     forward: Option<(u16, SocketAddr)>,
+    log_forward: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -80,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
     let mut port = 8080;
     let mut status = Duration::from_secs(2);
     let mut forward = None;
+    let mut log_forward = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -113,6 +115,9 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| "--forward address is not a socket address")?,
                 ));
             }
+            "--log-forward" => {
+                log_forward = true;
+            }
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => positional.push(arg),
         }
@@ -127,6 +132,7 @@ fn parse_args() -> Result<Args, String> {
         port,
         status,
         forward,
+        log_forward,
     })
 }
 
@@ -235,11 +241,12 @@ async fn run(args: Args) -> Result<(), String> {
     );
 
     if let Some((mut listener, addr)) = forward {
+        let log_forward = args.log_forward;
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok(stream) => {
-                        tokio::spawn(forward_connection(stream, addr));
+                        tokio::spawn(forward_connection(stream, addr, log_forward));
                     }
                     Err(error) => {
                         eprintln!("peer: accepting a forwarded connection: {error}");
@@ -282,11 +289,32 @@ async fn run(args: Args) -> Result<(), String> {
 }
 
 /// Copy a tunnel connection to the host service and close both ends when it ends.
-async fn forward_connection(mut tunnel_stream: Stream, addr: SocketAddr) {
+async fn forward_connection(mut tunnel_stream: Stream, addr: SocketAddr, log_forward: bool) {
+    let mut prefix = Vec::new();
+    if log_forward {
+        let from = tunnel_stream.peer_addr();
+        let mut byte = [0u8; 1];
+        while !prefix.ends_with(b"\n") && prefix.len() < MAX_HEAD {
+            match tunnel_stream.read(&mut byte).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => prefix.push(byte[0]),
+            }
+        }
+        if !prefix.is_empty() {
+            let text = String::from_utf8_lossy(&prefix);
+            println!(
+                "request: from={from} line={}",
+                text.lines().next().unwrap_or("")
+            );
+        }
+    }
     let Ok(mut tcp) = TcpStream::connect(addr).await else {
         return;
     };
     let _ = tcp.set_nodelay(true);
+    if !prefix.is_empty() && tcp.write_all(&prefix).await.is_err() {
+        return;
+    }
     let _ = copy_bidirectional(&mut tunnel_stream, &mut tcp).await;
     let _ = tunnel_stream.shutdown().await;
     let _ = tcp.shutdown().await;

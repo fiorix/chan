@@ -144,11 +144,11 @@ fi
 MOCK_ORIGIN="$(sed -n 's/^mock-gateway: ready origin=\(http:\/\/127\.0\.0\.1:[0-9]*\).*/\1/p' "$WORK/mock-gateway.log" | head -n 1)"
 MOCK_PORT="${MOCK_ORIGIN##*:}"
 
-"$WG_PEER_BIN" --client-key "$CLIENT_PUB" --port 18081 --forward "8080=127.0.0.1:$MOCK_PORT" \
+"$WG_PEER_BIN" --client-key "$CLIENT_PUB" --port 18081 --forward "8080=127.0.0.1:$MOCK_PORT" --log-forward \
     >"$WORK/peer-p1.log" 2>&1 &
 P1_PID="$!"
 
-"$WG_PEER_BIN" --client-key "$CLIENT_PUB" --port 18082 --forward "8080=127.0.0.1:$MOCK_PORT" \
+"$WG_PEER_BIN" --client-key "$CLIENT_PUB" --port 18082 --forward "8080=127.0.0.1:$MOCK_PORT" --log-forward \
     >"$WORK/peer-p2.log" 2>&1 &
 P2_PID="$!"
 
