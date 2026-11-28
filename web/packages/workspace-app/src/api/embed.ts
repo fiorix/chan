@@ -89,15 +89,6 @@ export function isYouTubeEmbedSrc(src: string | null | undefined): boolean {
   }
 }
 
-/// `src` with YouTube's player API enabled when it is a YouTube embed, its
-/// other parameters kept; any other src as it is.
-export function withYouTubePlayerApi(src: string): string {
-  if (!isYouTubeEmbedSrc(src)) return src;
-  const u = new URL(src);
-  u.searchParams.set("enablejsapi", "1");
-  return u.toString();
-}
-
 const YT_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
@@ -163,7 +154,7 @@ export function detectEmbed(rawUrl: string): EmbedInfo | null {
     return id
       ? {
           kind: "youtube",
-          src: withYouTubePlayerApi(`${YOUTUBE_EMBED_ORIGIN}/embed/${id}`),
+          src: `${YOUTUBE_EMBED_ORIGIN}/embed/${id}?enablejsapi=1`,
           title: "YouTube video",
         }
       : null;

@@ -68,9 +68,8 @@ function renderWikiLabels(input: string): string {
 // appended to its query rather than set through `searchParams`, which would
 // re-encode the other parameters (a playlist's commas among them). A src
 // that sets the parameter itself, to any value, is left as the author wrote
-// it, and so is the image syntax's frame once its builder has set it.
-// embed.ts's `withYouTubePlayerApi` serves that builder's own src and sets
-// the parameter over any value it finds, which an author's src must not get.
+// it, and so is the image syntax's frame, whose src embed.ts's `detectEmbed`
+// builds with the parameter already in it.
 function withPlayerApi(src: string): string {
   let u: URL;
   try {

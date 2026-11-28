@@ -5,7 +5,6 @@ import {
   embedFromSrc,
   embedIframeHtml,
   isAllowedEmbedSrc,
-  withYouTubePlayerApi,
 } from "./embed";
 
 describe("detectEmbed: YouTube", () => {
@@ -101,36 +100,6 @@ describe("isAllowedEmbedSrc", () => {
     ).toBe(false);
     expect(isAllowedEmbedSrc("javascript:alert(1)")).toBe(false);
     expect(isAllowedEmbedSrc(null)).toBe(false);
-  });
-});
-
-// The screen lock pauses a YouTube embed by posting a player command to its
-// frame, which the player answers only when its src enables the API.
-describe("withYouTubePlayerApi", () => {
-  test("a YouTube embed src gains the player API and keeps its own parameters", () => {
-    expect(
-      withYouTubePlayerApi("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?start=30&autoplay=1#t"),
-    ).toBe("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?start=30&autoplay=1&enablejsapi=1#t");
-  });
-
-  test("a src that names the parameter carries it once, enabled", () => {
-    for (const query of ["?enablejsapi=1", "?enablejsapi=0"]) {
-      expect(withYouTubePlayerApi(`https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ${query}`), query).toBe(
-        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1",
-      );
-    }
-  });
-
-  test("a map src, a src on another origin and a malformed src are left as they are", () => {
-    for (const src of [
-      "https://www.google.com/maps/embed?pb=!1m18!1m12!1m3",
-      "https://www.youtube.com/embed/dQw4w9WgXcQ",
-      "http://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
-      "/ext/echo/index.html",
-      "not a url",
-    ]) {
-      expect(withYouTubePlayerApi(src)).toBe(src);
-    }
   });
 });
 
