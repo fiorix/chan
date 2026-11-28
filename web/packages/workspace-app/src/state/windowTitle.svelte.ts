@@ -9,21 +9,21 @@
 //
 // The workspace app has no view of the window feed: its only library access is
 // the short-lived, presence-bound command capability. So the naming fields are
-// read from that snapshot when first needed (at boot in a browser and, on the
-// desktop, when the window tab bar needs them for its title), and the caption
-// is kept current afterwards by the targeted `window_labeled` frame the server
-// pushes to this window's own socket on every surface (store.svelte.ts routes
-// it here). `kind` and `ordinal` are library-owned and fixed for a window's
-// life, so one read is enough for them.
+// read from that snapshot when first needed (at boot in a browser and on iOS,
+// and on the desktop when the window tab bar needs them for its title), and
+// the caption is kept current afterwards by the targeted `window_labeled`
+// frame the server pushes to this window's own socket on every surface
+// (store.svelte.ts routes it here). `kind` and `ordinal` are library-owned and
+// fixed for a window's life, so one read is enough for them.
 //
 // Only a browser's document title follows the naming fields. A chan-desktop
 // window's name is its OS titlebar, which the window watcher retitles, so its
-// document keeps the static title. In title bar tab mode the title bar hides
-// that title, so the desktop sends it to the page (`windowTabBar.title`) and
-// the window tab bar shows it; it names the devserver as no naming field can.
-// The fields give the bar its privacy form and stand in where no title has
-// arrived. A browser has no such title, so a bar forced on there names the
-// window as Computers does.
+// document keeps the static title, as chan-ios's single webview does. In title
+// bar tab mode the title bar hides that title, so the desktop sends it to the
+// page (`windowTabBar.title`) and the window tab bar shows it; it names the
+// devserver as no naming field can. The fields give the bar its privacy form
+// and stand in where no title has arrived. A browser and chan-ios have no such
+// desktop title, so the plain top bar names the window as Computers does.
 //
 // A window with no reachable library record (a capability mint that fails, a
 // plain browser tab that never had a record) simply keeps the document's static
@@ -35,6 +35,7 @@ import { privacy } from "@chan/web-shared/privacy";
 import { sessionWindowId } from "../api/client";
 import { isTauriDesktop } from "../api/desktop";
 import { loadScopedLibrarySnapshot } from "../api/libraryCommand";
+import { currentIsIOS } from "./shortcuts";
 import { windowTabBar } from "./windowTabBar.svelte";
 
 interface WindowNaming {
@@ -80,8 +81,9 @@ export function refreshWindowTitle(): void {
 export async function initWindowTitle(): Promise<void> {
   // A chan-desktop webview shows no tab title -- its name is the OS titlebar,
   // which the window watcher owns. Minting a library capability per window for
-  // a string nobody can see is pure cost.
-  if (isTauriDesktop()) return;
+  // a string nobody can see is pure cost. On iOS there is no OS titlebar or
+  // desktop title event, so the plain top bar reads the naming fields at boot.
+  if (isTauriDesktop() && !currentIsIOS()) return;
   await loadWindowTitle();
   if (naming) refreshWindowTitle();
 }

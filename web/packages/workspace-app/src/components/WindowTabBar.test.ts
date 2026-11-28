@@ -29,8 +29,11 @@ vi.mock("../state/paneTree.svelte", async (importOriginal) => ({
 }));
 vi.mock("../api/libraryCommand", () => ({ loadScopedLibrarySnapshot: vi.fn() }));
 
+import Pane from "./Pane.svelte";
 import WindowTabBar from "./WindowTabBar.svelte";
 import { expectWords } from "../__tests__/menuWords";
+import { preferences } from "../__tests__/standalone";
+import { demoWorkspaceInfo } from "../demo/data";
 import { LAUNCHER_SHOWN_ATTR } from "../state/keyboardOwner.svelte";
 import {
   closePaneTree,
@@ -46,6 +49,7 @@ import {
   paneModeMoveFocus,
   paneModeSplit,
   setActivePane,
+  type LeafNode,
 } from "../state/tabs.svelte";
 import {
   NO_TITLEBAR_CHROME,
@@ -58,7 +62,14 @@ import {
   WINDOW_TITLE_SLIDE_MS,
   windowTabBar,
 } from "../state/windowTabBar.svelte";
-import { applyWindowLabel, loadWindowTitle, __resetWindowTitle } from "../state/windowTitle.svelte";
+import {
+  applyWindowLabel,
+  initWindowTitle,
+  loadWindowTitle,
+  windowName,
+  __resetWindowTitle,
+} from "../state/windowTitle.svelte";
+import { workspace } from "../state/workspace.svelte";
 import { privacy } from "@chan/web-shared/privacy";
 import { loadScopedLibrarySnapshot, type ScopedLibrarySnapshot } from "../api/libraryCommand";
 import { sessionWindowId } from "../api/client";
@@ -70,18 +81,23 @@ type Animated = { animate?: unknown };
 type MediaWindow = { matchMedia?: unknown };
 
 let component: Record<string, unknown> | null = null;
+let extraComponent: Record<string, unknown> | null = null;
 
 afterEach(async () => {
+  if (extraComponent) await unmount(extraComponent);
+  extraComponent = null;
   if (component) await unmount(component);
   component = null;
   tree.status = null;
   closePaneTree();
+  windowTabBar.on = false;
   windowTabBar.chrome = NO_TITLEBAR_CHROME;
   windowTabBar.height = WINDOW_TAB_BAR_MIN_HEIGHT;
   windowTabBar.slot = null;
   windowTabBar.titleSlot = null;
   windowTabBar.title = "";
   windowTabBar.available = false;
+  workspace.info = null;
   privacy.enabled = false;
   ui.ws = "connecting";
   vi.useRealTimers();
@@ -90,6 +106,9 @@ afterEach(async () => {
   delete (HTMLElement.prototype as Animated).animate;
   delete (window as MediaWindow).matchMedia;
   delete (window as W).__TAURI_INTERNALS__;
+  Reflect.deleteProperty(globalThis, "ResizeObserver");
+  Reflect.deleteProperty(navigator, "platform");
+  Reflect.deleteProperty(navigator, "maxTouchPoints");
   document.documentElement.removeAttribute(LAUNCHER_SHOWN_ATTR);
   document.body.innerHTML = "";
   cancelPaneMode();
@@ -905,6 +924,7 @@ describe("the window's title", () => {
   test("a window no title has reached is named as Computers names it, read at a pane tree open and again after a failed read", async () => {
     vi.mocked(loadScopedLibrarySnapshot).mockRejectedValueOnce(new Error("offline"));
     vi.mocked(loadScopedLibrarySnapshot).mockResolvedValue(ownSnapshot());
+    windowTabBar.available = true;
     const bar = await renderBar();
     expect(shown(), "nothing to show yet").toBeNull();
     expect(bar.querySelector(".slot")?.classList.contains("beside-title")).toBe(false);
@@ -1140,5 +1160,135 @@ describe("a tmux window", () => {
     const bar = await renderBar();
     expect(bar.querySelector(".tmux-badge")).toBeNull();
     expect(parts(bar)).toEqual(["inset", "tree-button", "slot", "title-end", "inset"]);
+  });
+});
+
+describe("on iOS under Tauri", () => {
+  const IPHONE_UA =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const IPAD_DESKTOP_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+  function asIOSTauri(ua: string, platform: string, maxTouchPoints: number): void {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
+    Object.defineProperty(navigator, "platform", { configurable: true, value: platform });
+    Object.defineProperty(navigator, "maxTouchPoints", {
+      configurable: true,
+      value: maxTouchPoints,
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: { invoke: vi.fn(async () => null) },
+    });
+  }
+
+  function ownSnapshot(): ScopedLibrarySnapshot {
+    return {
+      library_id: "local",
+      workspaces: [],
+      windows: [{
+        window_id: sessionWindowId(),
+        kind: "terminal",
+        ordinal: 2,
+        label: "deploy shell",
+        title: "Unrelated terminal title",
+        control: false,
+        tmux: false,
+        workspace_path: null,
+        connected: true,
+        hidden: false,
+        launch_path: "/terminal/",
+      }],
+    };
+  }
+
+  test("initWindowTitle loads the window name on iOS while keeping the static document title", async () => {
+    for (const [ua, platform] of [
+      [IPHONE_UA, "iPhone"],
+      [IPAD_DESKTOP_UA, "MacIntel"],
+    ] as const) {
+      __resetWindowTitle();
+      document.title = "Chan";
+      asIOSTauri(ua, platform, 5);
+      vi.mocked(loadScopedLibrarySnapshot).mockResolvedValue(ownSnapshot());
+
+      await initWindowTitle();
+      expect(windowName()).toBe("Terminal Window 2 [deploy shell]");
+      expect(document.title).toBe("Chan");
+    }
+  });
+
+  test("loads and renders the window title, omits drag regions, and hosts a lone tab strip even with auto-hide on", async () => {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    asIOSTauri(IPHONE_UA, "iPhone", 5);
+    vi.mocked(loadScopedLibrarySnapshot).mockResolvedValue(ownSnapshot());
+    workspace.info = demoWorkspaceInfo(
+      { metadata: { workspaceRoot: "/ws", label: "ws", generatedAt: 1, fileCount: 0, textCount: 0 }, files: [] },
+      preferences({ pane_strip_auto_hide: true }),
+    );
+    resetLayout([terminalTab({ id: "lone", title: "shell" })]);
+    windowTabBar.on = true;
+    windowTabBar.available = false;
+
+    const bar = await renderBar();
+    expect(bar.hasAttribute("data-tauri-drag-region")).toBe(false);
+    expect(bar.querySelector("[data-tauri-drag-region]")).toBeNull();
+    await vi.waitFor(() =>
+      expect(bar.querySelector(".bar-title")?.textContent?.trim()).toBe("Terminal Window 2 [deploy shell]"),
+    );
+    expect(bar.querySelector<HTMLElement>(".bar-title")?.hidden).toBe(false);
+    expect(bar.querySelector("[data-tauri-drag-region]")).toBeNull();
+
+    const paneNode = layout.nodes[layout.activePaneId];
+    if (paneNode?.kind !== "leaf") throw new Error("expected active leaf pane");
+    const paneTarget = document.createElement("div");
+    document.body.append(paneTarget);
+    extraComponent = mount(Pane, {
+      target: paneTarget,
+      props: { pane: paneNode as LeafNode },
+    }) as Record<string, unknown>;
+    await tick();
+
+    const strip = bar.querySelector<HTMLElement>(".slot > .tabs");
+    expect(strip, "the active pane's strip is hosted in the bar").not.toBeNull();
+    expect(strip?.classList.contains("in-bar")).toBe(true);
+    expect(strip?.classList.contains("auto-hidden")).toBe(false);
+    expect(
+      [...(strip?.querySelectorAll(".tab .path") ?? [])].map((el) => el.textContent),
+    ).toEqual(["shell"]);
+    expect(strip?.querySelector(".side-toggle")).not.toBeNull();
+    expect(strip?.querySelector(".actions .hamburger, .actions button")).not.toBeNull();
+    expect(strip?.querySelector(".bar-title")?.textContent?.trim()).toBe(
+      "Terminal Window 2 [deploy shell]",
+    );
+    expect(paneTarget.querySelector(".pane-card-face > .tabs"), "not drawn in place").toBeNull();
+  });
+
+  test("retries loading the window title in plain top bar mode when cold boot precedes live presence", async () => {
+    vi.useFakeTimers();
+    asIOSTauri(IPAD_DESKTOP_UA, "MacIntel", 5);
+    vi.mocked(loadScopedLibrarySnapshot)
+      .mockRejectedValueOnce(new Error("no live presence"))
+      .mockResolvedValue(ownSnapshot());
+    windowTabBar.on = true;
+    windowTabBar.available = false;
+
+    const bar = await renderBar();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(loadScopedLibrarySnapshot).toHaveBeenCalledTimes(1);
+    expect(bar.querySelector<HTMLElement>(".bar-title")?.hidden).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(WINDOW_TITLE_READ_RETRY_MS);
+    expect(loadScopedLibrarySnapshot).toHaveBeenCalledTimes(2);
+    expect(bar.querySelector<HTMLElement>(".bar-title")?.hidden).toBe(false);
+    expect(bar.querySelector(".bar-title")?.textContent?.trim()).toBe(
+      "Terminal Window 2 [deploy shell]",
+    );
+    expect(bar.hasAttribute("data-tauri-drag-region")).toBe(false);
+    expect(bar.querySelector("[data-tauri-drag-region]")).toBeNull();
   });
 });

@@ -26,8 +26,11 @@
   // Up/Down select rows; Left/Right walk their controls and turn the ring at
   // either edge. Tab also walks the card's controls. Every other card is inert,
   // so focus and the accessibility tree hold only the card in front. A click
-  // on a side card, a dot, or the side buttons turns to it. Shift+Left/Right
-  // turn directly, including from fields; other modified arrows stay local.
+  // on a side card, a dot, or the side buttons turns to it, as does a
+  // horizontal touch swipe across the stage; touches near the left screen edge
+  // or inside fields stay with the host back gesture or the control.
+  // Shift+Left/Right turn directly, including from fields; other modified
+  // arrows stay local.
   import { tick, type Snippet } from "svelte";
   import { dialog } from "../state/dialog.svelte";
   import { confirm } from "../state/confirm.svelte";
@@ -82,6 +85,29 @@
   );
   const width = $derived(cardWidth(stageWidth));
   const radius = $derived(ringRadius(width, layout.slots));
+
+  const EDGE_GUARD_PX = 24;
+  const SWIPE_LOCK_PX = 10;
+  const SWIPE_COMMIT_PX = 42;
+  const SWIPE_FLICK_PX = 18;
+  const SWIPE_FLICK_VX = 0.35;
+  const CLICK_SUPPRESS_MS = 400;
+
+  type SwipeAxis = "pending" | "horizontal" | "vertical";
+  interface TouchGesture {
+    startX: number;
+    startY: number;
+    lastX: number;
+    startTime: number;
+    axis: SwipeAxis;
+  }
+
+  let dragStep = $state(0);
+  let swipingHorizontal = $state(false);
+  let touchGesture: TouchGesture | null = null;
+  let suppressClickUntil = 0;
+
+  const effectivePosition = $derived(position + dragStep);
 
   function move(delta: number): void {
     if (count === 0) return;
@@ -193,6 +219,7 @@
     const slot = slotEls[activeIndex];
     if (!slot || slot.closest("[inert]")) return;
     if (target instanceof Element && target.closest(".slot") && !slot.contains(target)) return;
+    suppressClickUntil = 0;
     if (rowKey) {
       if (ownsArrows(target) || !(target instanceof Element) || target.closest("form, [role=dialog]")) return;
       // The card is selected while its slot holds focus, which its ring shows.
@@ -217,6 +244,92 @@
     e.preventDefault();
     move(e.key === "ArrowRight" ? 1 : -1);
     focusFront();
+  }
+
+  function resetTouch(): void {
+    touchGesture = null;
+    dragStep = 0;
+    swipingHorizontal = false;
+  }
+
+  function onTouchStart(e: TouchEvent): void {
+    resetTouch();
+    suppressClickUntil = 0;
+    if (count <= 1 || e.touches.length !== 1) return;
+    if (dialog.open || confirm.open || activeCommandLauncherDraft().visible) return;
+    const target = e.target instanceof Text ? e.target.parentElement : e.target;
+    if (ownsArrows(target)) return;
+    const touch = e.touches[0];
+    // Leave the left screen edge to iOS's native back gesture.
+    if (!touch || touch.clientX <= EDGE_GUARD_PX) return;
+    touchGesture = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      startTime: performance.now(),
+      axis: "pending",
+    };
+  }
+
+  function onTouchMove(e: TouchEvent): void {
+    if (!touchGesture) return;
+    if (e.touches.length !== 1) {
+      resetTouch();
+      return;
+    }
+    if (touchGesture.axis === "vertical") return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const dx = touch.clientX - touchGesture.startX;
+    const dy = touch.clientY - touchGesture.startY;
+    touchGesture.lastX = touch.clientX;
+    if (touchGesture.axis === "pending") {
+      if (Math.hypot(dx, dy) < SWIPE_LOCK_PX) return;
+      if (Math.abs(dy) >= Math.abs(dx)) {
+        touchGesture.axis = "vertical";
+        return;
+      }
+      touchGesture.axis = "horizontal";
+      swipingHorizontal = true;
+    }
+    dragStep = Math.max(-0.85, Math.min(0.85, -dx / Math.max(180, width * 0.65)));
+  }
+
+  function onTouchEnd(e: TouchEvent): void {
+    const gesture = touchGesture;
+    if (!gesture) return;
+    const endX = e.changedTouches[0]?.clientX ?? gesture.lastX;
+    const dx = endX - gesture.startX;
+    const elapsedMs = performance.now() - gesture.startTime;
+    const vx = dx / Math.max(1, elapsedMs);
+    const committed =
+      gesture.axis === "horizontal" &&
+      (Math.abs(dx) >= SWIPE_COMMIT_PX ||
+        (Math.abs(dx) >= SWIPE_FLICK_PX && Math.abs(vx) >= SWIPE_FLICK_VX));
+    if (gesture.axis === "horizontal") {
+      suppressClickUntil = performance.now() + CLICK_SUPPRESS_MS;
+    }
+    resetTouch();
+    if (committed && dx !== 0) {
+      move(dx < 0 ? 1 : -1);
+      focusFront();
+    }
+  }
+
+  function onTouchCancel(): void {
+    resetTouch();
+  }
+
+  // A horizontal drag starting over a side card or button still ends with the
+  // finger lifting over that target; swallow the browser's synthesized click so
+  // it does not also activate the target.
+  function onStageClickCapture(e: MouseEvent): void {
+    if (suppressClickUntil <= 0) return;
+    const active = performance.now() < suppressClickUntil;
+    suppressClickUntil = 0;
+    if (!active) return;
+    e.preventDefault();
+    e.stopPropagation();
   }
 
   // A card's own action asked for focus on the card in front (showCard),
@@ -253,10 +366,21 @@
   role="region"
   aria-roledescription="carousel"
   aria-label={label}>
-  <div class="stage" bind:this={stage} style:--card-width={`${width}px`}>
-    <div class="ring">
+  <!-- Touch swipes mirror the arrow keys and the side buttons inside the
+       carousel region, so the viewport wrapper itself carries no extra role. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="stage"
+    bind:this={stage}
+    style:--card-width={`${width}px`}
+    ontouchstart={onTouchStart}
+    ontouchmove={onTouchMove}
+    ontouchend={onTouchEnd}
+    ontouchcancel={onTouchCancel}
+    onclickcapture={onStageClickCapture}>
+    <div class="ring" class:dragging={swipingHorizontal}>
       {#each items as item, i (item.key)}
-        {@const angle = relativeAngle(i, position, layout.step)}
+        {@const angle = relativeAngle(i, effectivePosition, layout.step)}
         {@const active = i === activeIndex}
         <!-- A side card is a pointer target that turns the ring to it; the
              keyboard reaches it through the arrows, so the card itself takes
@@ -265,6 +389,7 @@
         <div
           class="slot"
           class:active
+          class:dragging={swipingHorizontal}
           class:away={Math.abs(angle) > HIDE_BEYOND_DEG}
           role="group"
           aria-roledescription="card"
@@ -273,7 +398,7 @@
           data-key={item.key}
           tabindex="-1"
           bind:this={slotEls[i]}
-          style:transform={`translateZ(${-radius}px) rotateY(${(i - position) * layout.step}deg) translateZ(${radius}px)`}
+          style:transform={`translateZ(${-radius}px) rotateY(${(i - effectivePosition) * layout.step}deg) translateZ(${radius}px)`}
           style:filter={active ? undefined : `brightness(${slotBrightness(angle)})`}
           onclick={() => {
             if (active) return;
@@ -349,6 +474,7 @@
     perspective: 2000px;
     overflow: hidden;
     overflow: clip;
+    touch-action: pan-y;
   }
 
   /* One 3D context for the slots to sort by depth in. The ring itself carries
@@ -375,6 +501,10 @@
 
   .slot.active {
     cursor: auto;
+  }
+
+  .slot.dragging {
+    transition: none;
   }
 
   .slot.away {

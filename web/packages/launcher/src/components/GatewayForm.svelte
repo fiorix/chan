@@ -29,7 +29,7 @@
     currentGateway,
     generateWireguardKey,
   } from "../state/library.svelte";
-  import { hasDesktopBridge } from "../state/capabilities";
+  import { hasDesktopBridge, isIOS } from "../state/capabilities";
   import type { GatewayEntry } from "../api/library";
 
   interface Props {
@@ -176,8 +176,12 @@
 <div class="gateway-form">
   {#if target}
     <p class="intro">
-      Rename this gateway or set its WireGuard file. The URL is its identity; remove and re-add
-      the gateway to change it.
+      {#if isIOS}
+        Rename this gateway. The URL is its identity; remove and re-add the gateway to change it.
+      {:else}
+        Rename this gateway or set its WireGuard file. The URL is its identity; remove and re-add
+        the gateway to change it.
+      {/if}
     </p>
   {:else}
     <p class="intro">
@@ -210,26 +214,28 @@
       onkeydown={onFieldKey} />
     </PrivateField>
   </label>
-  <label class="field">
-    WireGuard file <span class="muted">(optional)</span>
-    <PrivateField field={`gateway:${target?.id ?? savedId ?? "new"}:wireguard`} label="WireGuard path">
-    <input
-      type="text"
-      class="mono"
-      bind:value={wireguard}
-      placeholder="~/.config/chan/gateway.conf"
-      autocomplete="off"
-      spellcheck="false"
-      onkeydown={onFieldKey} />
-    </PrivateField>
-    <span class="field-hint">
-      A wg-quick peer file you write yourself, readable only by you (<code>chmod 600</code>).
-      The gateway is then reached through an in-process WireGuard tunnel; the file takes effect
-      as soon as it is saved, and changing the path restarts that gateway's tunnel. A generated
-      WireGuard key does not use this field: the sign-in that enrolls the key clears it, and
-      setting a file here replaces the enrollment.
-    </span>
-  </label>
+  {#if !isIOS}
+    <label class="field">
+      WireGuard file <span class="muted">(optional)</span>
+      <PrivateField field={`gateway:${target?.id ?? savedId ?? "new"}:wireguard`} label="WireGuard path">
+      <input
+        type="text"
+        class="mono"
+        bind:value={wireguard}
+        placeholder="~/.config/chan/gateway.conf"
+        autocomplete="off"
+        spellcheck="false"
+        onkeydown={onFieldKey} />
+      </PrivateField>
+      <span class="field-hint">
+        A wg-quick peer file you write yourself, readable only by you (<code>chmod 600</code>).
+        The gateway is then reached through an in-process WireGuard tunnel; the file takes effect
+        as soon as it is saved, and changing the path restarts that gateway's tunnel. A generated
+        WireGuard key does not use this field: the sign-in that enrolls the key clears it, and
+        setting a file here replaces the enrollment.
+      </span>
+    </label>
+  {/if}
 
   {#if hasDesktopBridge}
     <div class="field wg-key">
@@ -252,7 +258,9 @@
       <span class="field-hint">
         {publicKey
           ? "Generating again replaces this key; the gateway enrolls the new one at the next sign-in."
-          : "The desktop keeps the private key; the gateway enrolls the public key at sign-in."}
+          : isIOS
+            ? "The device keeps the private key; the gateway enrolls the public key at sign-in."
+            : "The desktop keeps the private key; the gateway enrolls the public key at sign-in."}
       </span>
     </div>
   {/if}

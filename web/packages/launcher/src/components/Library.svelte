@@ -80,7 +80,7 @@
     type TmuxControlRow,
     type WorkspaceNode,
   } from "../lib/machineTree";
-  import { readOnly, hasDesktopBridge, hostOs } from "../state/capabilities";
+  import { readOnly, hasDesktopBridge, hostOs, isIOS } from "../state/capabilities";
   import { demoState, resetDemo } from "../state/demo.svelte";
   import { contradictingState, powerWord, unactionable, workspaceCondition } from "../api/library";
   import type { DevserverEntry, TmuxWindowEntry, WorkspaceEntry } from "../api/library";
@@ -281,6 +281,12 @@
     );
   }
 
+  // On iOS there is no local Chan host, so "This machine" is omitted while
+  // remote devservers and tmux connections remain visible.
+  const visibleMachines = $derived(
+    isIOS ? tree.machines.filter((node) => node.kind !== "local") : tree.machines,
+  );
+
   // The carousel deck: All windows, the machines in tree order (This machine, then the
   // devservers by name), the Connecting card while orphan windows wait, and
   // the Add devserver card last. Keys match the machine collapse keys.
@@ -290,7 +296,7 @@
     | { key: string; label: string; kind: "orphans" }
     | { key: string; label: string; kind: "add" };
   const deckCards = $derived.by((): DeckCard[] => {
-    const cards: DeckCard[] = [{ key: ALL_WINDOWS_CARD, label: "All windows", kind: "windows" }, ...tree.machines.map((node) => ({
+    const cards: DeckCard[] = [{ key: ALL_WINDOWS_CARD, label: "All windows", kind: "windows" }, ...visibleMachines.map((node) => ({
       key: machineKey(node),
       label: privateText(machineName(node), node.kind === "local" ? "This machine" : "Computer"),
       kind: "machine" as const,
@@ -631,7 +637,7 @@
         <span class="machine-name">This machine</span>
         <div class="card-actions machine-actions">
           {@render windowCount(machineWindowCount(node))}
-          {#if !readOnly}
+          {#if !readOnly && !isIOS}
             <button
               class="icon-btn"
               type="button"
@@ -894,7 +900,7 @@
     {/snippet}
   </Carousel>
 {:else}
-  {#each tree.machines as node (machineKey(node))}
+  {#each visibleMachines as node (machineKey(node))}
     {@render machineCard(node, false)}
   {/each}
   {#if tree.orphans.length}
