@@ -30,21 +30,9 @@ export const LEGS = [
 /// into 1.
 export const EXIT = { held: 0, fault: 10, inconclusive: 3 };
 
-/// The bits of `Node.compareDocumentPosition`, which Node has no DOM to
-/// name.
-export const POSITION = { disconnected: 1, preceding: 2, following: 4, contains: 8, containedBy: 16 };
-
-/// Where the focused element lies against A's terminal host, from
-/// `host.compareDocumentPosition(active)`, or null when no element holds
-/// the focus. An element that holds the host precedes it in document
-/// order, yet a walk standing on it has not passed the host from either
-/// side, so it reads as none, as the document element does.
-export function relationOf(position) {
-  if (position === null || position === undefined) return "none";
-  if (position === 0 || position & POSITION.containedBy) return "inside";
-  if (position & POSITION.contains) return "none";
-  return position & POSITION.preceding ? "before" : "after";
-}
+/// Where the focused element lies against A's terminal host, by the rule
+/// browser check 353 reads its walks with.
+export { POSITION, relationOf } from "../browser-smoke/lib/focus-relation.mjs";
 
 const same = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b);
 const paneName = (panes, id) => (id === panes?.target ? "pane A" : id === panes?.away ? "pane B" : id ?? "no pane");
