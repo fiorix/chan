@@ -2927,24 +2927,35 @@ mod tests {
         );
     }
 
-    // The native surface holds a Wry `AppHandle`, which no test builds, so the
-    // one line it adds to a local window's refresh is read from its source: it
-    // hands the pass's Reload flag to `refresh_local_window` unchanged, where
-    // the mock runtime drives what a local refresh does, and stops there.
+    // The native surface holds a Wry `AppHandle`, which no test builds, so what
+    // a local window's refresh runs on the surface is read from its source, from
+    // the function's first line to the remote arm: the title sync, then the
+    // pass's Reload flag handed unchanged to `refresh_local_window`, where the
+    // mock runtime drives what a local refresh does, and nothing after. Line
+    // comments are dropped before the code is compared.
     #[test]
     fn the_local_surface_hands_its_reload_flag_to_the_local_refresh() {
         let wiring = include_str!("window_watcher_wiring.rs");
-        let refresh = source_section(wiring, "fn refresh(&self, record", "fn close(&self, label");
         let local = source_section(
-            refresh,
-            "if let WindowOpener::Local { addr } = &self.opener {",
+            wiring,
+            "fn refresh(&self, record: &WindowRecord, reload: bool) {",
             "let label = native_label(record);",
         );
-        let flat = local.split_whitespace().collect::<Vec<_>>().join(" ");
+        let code = local
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
         assert_eq!(
-            flat,
-            "refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log); return; }",
-            "a local refresh hands its Reload flag on and never reaches the remote admission"
+            code,
+            concat!(
+                "self.sync_title(record); ",
+                "if let WindowOpener::Local { addr } = &self.opener { ",
+                "refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log); ",
+                "return; }",
+            ),
+            "a local refresh syncs the title, hands its Reload flag on and never reaches the remote admission"
         );
     }
 
