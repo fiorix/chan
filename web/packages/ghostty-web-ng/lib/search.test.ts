@@ -2175,6 +2175,32 @@ describe('widget search', () => {
     expect(activeText(term)).toBe('needle');
   });
 
+  // From no active match a newer press then an older one land on the
+  // oldest and wrap to the newest, where the other order lands on the
+  // newest and wraps to the oldest.
+  test('a newer then an older press waiting on the active match when pruning removes it apply in the order pressed', async () => {
+    const { term } = await create('needle\r\n' + 'filler\r\n'.repeat(896) + 'needle\r\nfiller\r\nneedle\r\nfiller\r\nneedle', 80, 5, 1000);
+    const search = searchOf(term);
+    search.find('needle');
+    settle(search);
+    search.step('needle', 'newer');
+    expect(active(term)).toEqual([range(0, 0)]);
+    slowFeed();
+    term.write('\x1b[m');
+    search.step('needle', 'newer');
+    term.write('\x1b[m');
+    search.step('needle', 'older');
+    expect(search.state.index, 'the presses wait for placement').toBeNull();
+    expect(active(term), 'on the oldest match').toEqual([range(0, 0)]);
+    term.write('\r\n' + 'filler\r\n'.repeat(600));
+    expect(active(term), 'the write prunes the active match').toBeUndefined();
+    settle(search);
+    expect(search.state, 'newer lands on the oldest of the three left, then older wraps to the newest').toEqual({
+      index: 1, total: 3, partial: false,
+    });
+    expect(activeText(term)).toBe('needle');
+  });
+
   // The write that leaves the pair ending before its start also switches to
   // the alternate screen, which sets the primary's active match aside in
   // its cells unread; the switch back reads them.
@@ -2325,6 +2351,81 @@ describe('widget search', () => {
       index: 1, total: 2, partial: false,
     });
     expect(active(term)).toEqual([range(1, 3)]);
+  });
+
+  // The write that leaves the pair ending before its start also switches to
+  // the alternate screen, so the primary's match is set aside and does not
+  // return.
+  test('a press waiting at the switch back applies from no active match where no primary match returns', async () => {
+    const { term } = await create(`needle 0\r\nr1\r\n${'x'.repeat(37)}needle\r\nneedle 4\r\nr5`);
+    const search = searchOf(term);
+    search.find('needle');
+    settle(search);
+    search.step('needle', 'older');
+    expect(active(term)).toEqual([range(2, 37, 3, 2)]);
+    term.write('\x1b[4;6r\x1b[6;1H\n\x1b[?1049h\x1b[Hneedle a\r\nneedle b');
+    settle(search);
+    search.step('needle', 'older');
+    expect(active(term), 'older from no active match lands on the newest').toEqual([range(1, 0)]);
+    slowFeed();
+    term.write('\x1b[m');
+    search.step('needle', 'newer');
+    expect(search.state.index, 'the press waits for placement').toBeNull();
+    term.write('\x1b[?1049l');
+    expect(active(term), 'no primary match returns').toBeUndefined();
+    settle(search);
+    expect(search.state, 'the waiting newer press lands on the oldest, as from no active match').toEqual({
+      index: 2, total: 2, partial: false,
+    });
+    expect(active(term)).toEqual([range(0, 0)]);
+  });
+
+  // The resize comes before any frame, while the press still waits for
+  // the scan to reach the oldest match.
+  test('a press waiting from no active match at a resize applies after it', async () => {
+    const { term } = await create(long());
+    const search = searchOf(term);
+    search.step('needle', 'newer');
+    expect(search.state.partial, 'the scan is partial').toBe(true);
+    expect(active(term), 'newer from no active match waits for the oldest').toBeUndefined();
+    term.resize(41, 6);
+    settle(search);
+    expect(search.state, 'the waiting newer press lands on the oldest').toEqual({ index: 300, total: 300, partial: false });
+    expect(activeLine(term)).toBe('needle 5');
+  });
+
+  test('a press waiting from no active match at the switch to the alternate screen applies there', async () => {
+    const { term } = await create(long());
+    const search = searchOf(term);
+    search.step('needle', 'newer');
+    expect(search.state.partial, 'the scan is partial').toBe(true);
+    expect(active(term), 'newer from no active match waits for the oldest').toBeUndefined();
+    term.write('\x1b[?1049h\x1b[Hneedle a\r\nneedle b');
+    settle(search);
+    expect(search.state, "the waiting newer press lands on the alternate screen's oldest").toEqual({
+      index: 2, total: 2, partial: false,
+    });
+    expect(active(term)).toEqual([range(0, 0)]);
+  });
+
+  // A resize drops the window to step from, so the press waits for
+  // placement to reach the kept match.
+  test('a press waiting on the active match at a resize that keeps it steps from it', async () => {
+    const { term } = await create(`needle 0\r\nr1\r\n${'x'.repeat(37)}needle\r\nneedle 4\r\nr5`);
+    const search = searchOf(term);
+    search.find('needle');
+    settle(search);
+    search.step('needle', 'older');
+    expect(active(term)).toEqual([range(2, 37, 3, 2)]);
+    slowFeed();
+    term.write('\x1b[m');
+    search.step('needle', 'older');
+    expect(search.state.index, 'the press waits for placement').toBeNull();
+    term.resize(40, 7);
+    expect(active(term), 'the resize keeps the active match').toEqual([range(2, 37, 3, 2)]);
+    settle(search);
+    expect(search.state, 'the waiting older press steps on to the oldest').toEqual({ index: 3, total: 3, partial: false });
+    expect(active(term)).toEqual([range(0, 0)]);
   });
 
   test('a predicted expensive feed restarts the scan and preserves the kept match', async () => {
@@ -2520,6 +2621,37 @@ describe('press deadlines and reveals', () => {
     now = 1600;
     frame();
     expect(search.state.index, 'wrapped to the newest at its cap').toBe(1);
+  });
+
+  // The press waits on the kept match until a resize prunes it 900 ms
+  // later, then from no active match while the scan stalls with the
+  // screen's two matches placed.
+  test('a press waiting when a resize prunes the active match keeps the second from its press', async () => {
+    const { term } = await create('needle ' + 'x'.repeat(60) + '\r\n' + ('y'.repeat(60) + '\r\n').repeat(700) +
+      'needle y\r\nneedle z', 80, 5, 1000);
+    const search = searchOf(term);
+    search.find('needle');
+    settle(search);
+    search.step('needle', 'newer');
+    expect(active(term)).toEqual([range(0, 0)]);
+    slowFeed();
+    term.write('\x1b[m');
+    const pressed = now;
+    search.step('needle', 'newer');
+    expect(search.state.index, 'the press waits for placement').toBeNull();
+    now = pressed + 900;
+    vi.mocked(VtSearch.prototype.step).mockImplementation(() => 'running');
+    term.resize(40, 5);
+    expect(active(term), 'the resize prunes the active match').toBeUndefined();
+    now = pressed + 950;
+    frame();
+    expect(active(term), 'inside the second from the press').toBeUndefined();
+    expect(search.state.partial, 'the scan is partial').toBe(true);
+    now = pressed + 1100;
+    frame();
+    expect(activeLine(term), 'past it: newer lands on the oldest found so far').toBe('needle y');
+    expect(search.state.index).toBe(2);
+    expect(search.state.partial, 'the scan is still partial').toBe(true);
   });
 
   test('a step that waited reveals its match when the selection is the one at its press', async () => {
