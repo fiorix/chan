@@ -2608,13 +2608,19 @@
   /// answer to its own program, so it goes to this PTY alone.
   function onGhosttyFocusChange(e: FocusEvent): void {
     const hasFocus = e.type === "focusin";
-    if (hasFocus) {
-      mobileTouchHost = isMobileTouchHost();
-      terminalInputFocused = true;
-    } else if (!staysWithinTerminalInput(e.relatedTarget)) {
-      terminalInputFocused = false;
-      consumeMobileOneshotLatches();
-    }
+    // Chrome blurs a focused terminal from inside the layout's block when
+    // that block removes the pane the terminal is docked in, as a split does,
+    // and a tracked state write there throws before the program hears of the
+    // blur.
+    untrack(() => {
+      if (hasFocus) {
+        mobileTouchHost = isMobileTouchHost();
+        terminalInputFocused = true;
+      } else if (!staysWithinTerminalInput(e.relatedTarget)) {
+        terminalInputFocused = false;
+        consumeMobileOneshotLatches();
+      }
+    });
     if (staysWithinTerminalInput(e.relatedTarget)) {
       return;
     }
