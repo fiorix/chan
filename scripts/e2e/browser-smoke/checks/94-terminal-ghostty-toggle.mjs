@@ -613,8 +613,8 @@ export default {
     let runError = null;
     try {
       await writeTerminalPrefs(page, authToken, { mouse_capture: true, program_status: true });
-      // Run the independent pointer fixture before config compatibility:
-      // an old server that retains the retired key still yields its bytes.
+      // Run the independent pointer fixture before the config arms, so no
+      // config failure can keep it from recording its gestures and bytes.
       details.mouse1000Leg = await probePressOnlyTracking();
       for (const ghostty of [true, false]) {
         await compatibilityArm(`api-${ghostty}`, async () => {
@@ -631,7 +631,7 @@ export default {
           // was refused.
           await writeTerminalPrefs(page, authToken, { program_status: false });
           await assertTerminalPrefs(ctx, { ghostty: null, mouse_capture: true, program_status: false });
-          return { ghostty, status: write.status, revision: write.before.revision, sameWriteWithoutKeyAccepted: true };
+          return { ghostty, httpStatus: write.status, revision: write.before.revision, sameWriteWithoutKeyAccepted: true };
         });
       }
 

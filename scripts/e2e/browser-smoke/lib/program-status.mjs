@@ -163,7 +163,7 @@ export async function withProgramStatusTabs(ctx, slug, run, { subjectArgs = [] }
   if (!ctx.controlSocket) ctx.skip("control socket not found for the server pid");
   const page = ctx.page;
   const token = new URL(ctx.serverUrl).searchParams.get("t") ?? "";
-  const { ghostty: _legacy, ...original } = await readTerminalPrefs(page, token);
+  const original = await readTerminalPrefs(page, token);
   const windowId = new URL(await page.url()).searchParams.get("w");
   assert.ok(windowId, "browser window id");
   await page.evaluateOnNewDocument(installProgramStatusRecord);
@@ -299,7 +299,7 @@ export async function withProgramStatusTabs(ctx, slug, run, { subjectArgs = [] }
   } finally {
     // A check may already restore the original values; a no-op PATCH need
     // not wait for another workspace refresh after a long status flood.
-    const { ghostty: _ignored, ...current } = await readTerminalPrefs(page, token);
+    const current = await readTerminalPrefs(page, token);
     if (isDeepStrictEqual(current, original)) {
       await assertTerminalPrefs(ctx, {
         mouse_capture: original.mouse_capture,

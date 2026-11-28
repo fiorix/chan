@@ -46,7 +46,7 @@ test("the program-status facade opens exactly one subject and front pair", async
   const chanHome = mkdtempSync(join(tmpdir(), "chan-status-helper-"));
   t.after(() => rmSync(chanHome, { recursive: true, force: true }));
   writeFileSync(join(chanHome, "server.toml"), "[terminal]\nprogram_status = true\nmouse_capture = true\n");
-  const preferences = { ghostty: true, program_status: true, mouse_capture: true };
+  const preferences = { program_status: true, mouse_capture: true };
   const commands = [], rows = [], patches = [];
   let requestListener, refreshed;
   const page = {
