@@ -298,8 +298,10 @@
   // An image map's area has no box of its own (an engine lays out none for
   // it, so its rect is all zeros): it is drawn in every image whose usemap
   // names its map. Its drop-down sits under the body's image the click
-  // landed in, or, for a click with no point in one (an engine's click for
-  // Enter on a focused area), under the first such image in the body.
+  // landed in, or, for a click with no point (an engine's click for Enter
+  // on a focused area, which has no press before it and names the
+  // viewport's origin) or a point in none of them, under the first such
+  // image in the body.
   //
   // A click names the whole pixel its press stood in (an engine rounds the
   // point down), so the image pressed is the one painted on top (the last
@@ -307,15 +309,17 @@
   // press in the sliver of the pixel an image's fractional edge leaves, the
   // one on top that the pixel overlaps. Two images that touch share no
   // point, so an image holding the pixel's centre never loses the press to
-  // a neighbour that only touches it.
+  // a neighbour that only touches it. An image with no width or no height
+  // paints nothing, so no press lands in it.
   function anchorOf(link: Element, e: MouseEvent): Element {
     if (!(link instanceof HTMLAreaElement) || !body) return link;
     const map = link.closest("map");
     const images = map ? [...body.querySelectorAll("img")].filter((img) => usesMap(img, map)) : [];
+    if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return images[0] ?? link;
     const topmostAt = (x: number, y: number, size: number): HTMLImageElement | undefined => {
       for (let i = images.length - 1; i >= 0; i--) {
         const box = images[i].getBoundingClientRect();
-        if (box.left < x + size && x < box.right && box.top < y + size && y < box.bottom) return images[i];
+        if (box.width > 0 && box.height > 0 && box.left < x + size && x < box.right && box.top < y + size && y < box.bottom) return images[i];
       }
       return undefined;
     };
