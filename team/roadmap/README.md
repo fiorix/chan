@@ -83,7 +83,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [four places show wikilinks as typed][wikiplaces] | built | GA |
 | [the retired key is still accepted][rejectkey] | built | GA |
 | [backlinks walk the tree, miss over cap][backlinkcap] | built | GA |
-| [the AppImage is unread in FUSE mode][fusemode] | read in part | build |
+| [the AppImage is unread in FUSE mode][fusemode] | read in part | GA |
 | [the Windows claim's installed readings][winclaimread] | part read | measure |
 | [the TLS rows' Windows readings][tlswin] | read | closed |
 | [the wake fix unread on macOS][wakemac] | read | closed |
