@@ -84,7 +84,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the retired key is still accepted][rejectkey] | built | GA |
 | [backlinks walk the tree, miss over cap][backlinkcap] | built | GA |
 | [the AppImage is unread in FUSE mode][fusemode] | read in part | build |
-| [the Windows claim's installed readings][winclaimread] | kit ready | measure |
+| [the Windows claim's installed readings][winclaimread] | part read | measure |
 | [the TLS rows' Windows readings][tlswin] | read | closed |
 | [the wake fix unread on macOS][wakemac] | read | closed |
 
@@ -138,7 +138,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](v0.136.0/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (accepted on 2026-11-27; moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (closed by the owner on 2026-11-26; the browser red proofs were not read, and it did not ship).
 - [the-tls-rows-windows-trust-readings](v0.136.0/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.136.0 at the GA, its kit ready).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.136.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.136.0 at the GA, its kit ready).
+- [the-windows-claims-two-account-and-compatibility-readings](v0.136.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part on 2026-11-28; the build stage waits for a kit fix).
 - [the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last](done/the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last.md) - The Workspace details command clears the selection of the file browser focused last, not the tab that shows the details (closed by the owner at the GA on 2026-11-27; built on `v0132/detailsclear` and never merged, it did not ship).
 
 ### v0.134.0
