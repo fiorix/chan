@@ -300,14 +300,26 @@
   // names its map. Its drop-down sits under the body's image the click
   // landed in, or, for a click with no point in one (an engine's click for
   // Enter on a focused area), under the first such image in the body.
+  //
+  // A click names the whole pixel its press stood in (an engine rounds the
+  // point down), so the image pressed is the one painted on top (the last
+  // in the body) that holds the pixel's centre, and failing that, for a
+  // press in the sliver of the pixel an image's fractional edge leaves, the
+  // one on top that the pixel overlaps. Two images that touch share no
+  // point, so an image holding the pixel's centre never loses the press to
+  // a neighbour that only touches it.
   function anchorOf(link: Element, e: MouseEvent): Element {
     if (!(link instanceof HTMLAreaElement) || !body) return link;
     const map = link.closest("map");
     const images = map ? [...body.querySelectorAll("img")].filter((img) => usesMap(img, map)) : [];
-    const pressed = images.find((img) => {
-      const box = img.getBoundingClientRect();
-      return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom;
-    });
+    const topmostAt = (x: number, y: number, size: number): HTMLImageElement | undefined => {
+      for (let i = images.length - 1; i >= 0; i--) {
+        const box = images[i].getBoundingClientRect();
+        if (box.left < x + size && x < box.right && box.top < y + size && y < box.bottom) return images[i];
+      }
+      return undefined;
+    };
+    const pressed = topmostAt(e.clientX + 0.5, e.clientY + 0.5, 0) ?? topmostAt(e.clientX, e.clientY, 1);
     return pressed ?? images[0] ?? link;
   }
 
