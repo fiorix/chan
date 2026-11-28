@@ -330,6 +330,45 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+
+  // The page runs on after the loss and writes other keys, such as its layout
+  // snapshot, so the storage a Reload finds is rarely empty.
+  test("gone while session storage holds the page's later keys", async () => {
+    window.history.replaceState({}, "", "/?t=tok-1");
+    vi.resetModules();
+    const page = await import("./desktop");
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    setTauriInternals(invoke);
+
+    sessionStorage.clear();
+    sessionStorage.setItem("chan.layout.reload:w-1", "{}");
+    await page.reloadWindow();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("reload_window", { tokenStored: false });
+  });
+
+  test("gone when session storage cannot be read", async () => {
+    window.history.replaceState({}, "", "/?t=tok-1");
+    vi.resetModules();
+    const page = await import("./desktop");
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    setTauriInternals(invoke);
+
+    await page.reloadWindow();
+    expect(invoke, "fixture: the page holds its token").toHaveBeenLastCalledWith("reload_window", {
+      tokenStored: true,
+    });
+
+    const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    });
+    try {
+      await page.reloadWindow();
+    } finally {
+      read.mockRestore();
+    }
+    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("setWindowFullscreen dispatch", () => {
