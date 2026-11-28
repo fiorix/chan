@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EXIT, LEGS, judge } from "./tab-order-verdict.mjs";
+import { EXIT, LEGS, POSITION, judge, relationOf } from "./tab-order-verdict.mjs";
 
 // Offline verdict test for tab-order-native.mjs: made readings of every leg
 // judged with no desktop. tipLegs() is a page where only the active pane's
@@ -198,4 +198,13 @@ test("Tab inside a terminal that holds the keyboard must reach its program", () 
   ]);
   const unseen = judge(runOf(withLeg(tipLegs(), "program-tab", { backtab: { ...program.backtab, keyReached: false, awayBytes: [] } })));
   assert.equal(statusOf(unseen, "program-tab"), "inconclusive");
+});
+
+test("focus on an element that holds A's terminal host, as the document element does, lies on neither side of it", () => {
+  assert.equal(relationOf(0), "inside");
+  assert.equal(relationOf(POSITION.containedBy | POSITION.following), "inside");
+  assert.equal(relationOf(POSITION.preceding), "before");
+  assert.equal(relationOf(POSITION.following), "after");
+  assert.equal(relationOf(null), "none");
+  assert.equal(relationOf(POSITION.contains | POSITION.preceding), "none");
 });

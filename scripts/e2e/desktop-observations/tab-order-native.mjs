@@ -51,7 +51,7 @@ import { parseArgs, promisify } from "node:util";
 import { recordedSince } from "../browser-smoke/lib/pty-recorder.mjs";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 import { maskTokens } from "../browser-smoke/lib/token-mask.mjs";
-import { BACKTAB_BYTES, LEGS, TAB_BYTES, judge } from "./tab-order-verdict.mjs";
+import { BACKTAB_BYTES, LEGS, TAB_BYTES, judge, relationOf } from "./tab-order-verdict.mjs";
 
 const exec = promisify(execFile);
 const now = () => Number(process.hrtime.bigint()) / 1e6;
@@ -360,38 +360,34 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /// the walk's start: the element, its pane, the active pane, where the
 /// element lies against A's terminal host in document order, and whether
 /// the page holds the focus at all.
-function where(targetTab, awayTab, start = null) {
-  return page.evaluate((args) => {
+async function where(targetTab, awayTab, start = null) {
+  const at = await page.evaluate((args) => {
     const terminal = (tab) => document.querySelector(`.terminal-tab[data-terminal-tab-id="${tab}"]`);
     const target = terminal(args.targetTab);
     const away = terminal(args.awayTab);
     const targetHost = target?.querySelector(".terminal-host") ?? null;
     const awayHost = away?.querySelector(".terminal-host") ?? null;
     const active = document.activeElement;
-    const onBody = !active || active === document.body;
-    const name = onBody ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
+    // Focus that leaves every element rests on the body or, in some
+    // engines, on the document element.
+    const onDocument = !active || active === document.body || active === document.documentElement;
+    const name = onDocument ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
       active.textContent?.trim() || "").slice(0, 32);
     const tabIndex = (element) => element?.getAttribute("tabindex") ?? null;
-    let relation = "none";
-    if (targetHost && !onBody) {
-      relation = targetHost.contains(active) ? "inside"
-        : targetHost.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING ? "before" : "after";
-    }
     return {
       element: `${active?.tagName ?? "none"}.${active?.getAttribute?.("class") ?? ""}`,
       name,
-      pane: onBody ? null : active.closest(".pane")?.getAttribute("data-pane-id") ?? null,
+      pane: onDocument ? null : active.closest(".pane")?.getAttribute("data-pane-id") ?? null,
       focusedPane: document.querySelector(".pane.focused")?.getAttribute("data-pane-id") ?? null,
       targetPane: target?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
       awayPane: away?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
-      inTargetHost: relation === "inside",
-      inAwayHost: Boolean(awayHost && !onBody && awayHost.contains(active)),
+      inAwayHost: Boolean(awayHost && !onDocument && awayHost.contains(active)),
       // A terminal is attached while its widget's input is in its host.
       targetAttached: Boolean(targetHost?.querySelector("textarea")),
       awayAttached: Boolean(awayHost?.querySelector("textarea")),
-      inTargetTab: Boolean(target && !onBody && target.contains(active)),
-      relation,
-      atStart: Boolean(args.start) && !onBody && active === document.querySelector(args.start),
+      inTargetTab: Boolean(target && !onDocument && target.contains(active)),
+      position: targetHost && !onDocument ? targetHost.compareDocumentPosition(active) : null,
+      atStart: Boolean(args.start) && !onDocument && active === document.querySelector(args.start),
       surveyOpen: Boolean(target?.querySelector(".survey-card")),
       hasFocus: document.hasFocus(),
       tabIndexes: {
@@ -402,6 +398,8 @@ function where(targetTab, awayTab, start = null) {
       },
     };
   }, { targetTab, awayTab, start });
+  const relation = relationOf(at.position);
+  return { ...at, relation, inTargetHost: relation === "inside" };
 }
 
 async function main() {

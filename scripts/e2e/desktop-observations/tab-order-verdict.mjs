@@ -1,7 +1,8 @@
 // The verdicts of tab-order-native.mjs, apart from the driver so that
 // tab-order-verdict.test.mjs can check them against made readings with no
-// desktop: which observations of a leg are the contract failing (a fault),
-// which say the leg was not read (inconclusive), and the run's exit.
+// desktop: where a focused element lies against A's terminal host, which
+// observations of a leg are the contract failing (a fault), which say the
+// leg was not read (inconclusive), and the run's exit.
 //
 // Pane A is the terminal the walks must not land in; pane B is the active
 // pane every leg but the control keeps. The legs are browser check 353's,
@@ -28,6 +29,22 @@ export const LEGS = [
 /// The exit status the driver ends with; the wrapper's obs_judge turns 10
 /// into 1.
 export const EXIT = { held: 0, fault: 10, inconclusive: 3 };
+
+/// The bits of `Node.compareDocumentPosition`, which Node has no DOM to
+/// name.
+export const POSITION = { disconnected: 1, preceding: 2, following: 4, contains: 8, containedBy: 16 };
+
+/// Where the focused element lies against A's terminal host, from
+/// `host.compareDocumentPosition(active)`, or null when no element holds
+/// the focus. An element that holds the host precedes it in document
+/// order, yet a walk standing on it has not passed the host from either
+/// side, so it reads as none, as the document element does.
+export function relationOf(position) {
+  if (position === null || position === undefined) return "none";
+  if (position === 0 || position & POSITION.containedBy) return "inside";
+  if (position & POSITION.contains) return "none";
+  return position & POSITION.preceding ? "before" : "after";
+}
 
 const same = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b);
 const paneName = (panes, id) => (id === panes?.target ? "pane A" : id === panes?.away ? "pane B" : id ?? "no pane");
