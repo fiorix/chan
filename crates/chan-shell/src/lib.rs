@@ -358,6 +358,64 @@ mod arg0_tests {
         }
     }
 
+    /// An `APPDIR` that does not exist names no mount, so the value names
+    /// nothing for an executable elsewhere.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_appdir_names_nothing() {
+        let tree = Tree::new("goneappdir");
+        let appdir = tree.0.join("tmp/.mount_ChanGone");
+        let exe = tree.file("usr/bin/chan-desktop");
+        assert_eq!(
+            resolved("chan", Some(&appdir), &exe, "chan-term"),
+            "chan-term"
+        );
+    }
+
+    /// An executable that does not exist cannot be canonicalised, so the
+    /// value names nothing for it even when it is spelled under `APPDIR`:
+    /// under an `APPDIR` that exists, spelled under its canonical path so
+    /// only the executable's own canonicalisation can refuse it, and under
+    /// one that does not exist either.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_executable_names_nothing() {
+        let tree = Tree::new("goneexe");
+        let mount = tree.dir("tmp/.mount_ChanXYZ");
+        let canonical = mount.canonicalize().expect("canonicalise the mount");
+        let gone = tree.0.join("tmp/.mount_ChanGone");
+        for (appdir, exe) in [
+            (&mount, canonical.join("usr/bin/chan-desktop")),
+            (&gone, gone.join("usr/bin/chan-desktop")),
+        ] {
+            assert_eq!(
+                resolved("chan", Some(appdir), &exe, "chan-term"),
+                "chan-term",
+                "APPDIR {} executable {}",
+                appdir.display(),
+                exe.display()
+            );
+        }
+    }
+
+    /// With no executable to place, the value names nothing, even beside an
+    /// `APPDIR` that exists.
+    #[cfg(not(windows))]
+    #[test]
+    fn no_executable_names_nothing() {
+        let tree = Tree::new("noexe");
+        let appdir = tree.dir("tmp/.mount_ChanXYZ");
+        assert_eq!(
+            shim_argv0_of(
+                Some(OsString::from("chan")),
+                Some(appdir.into_os_string()),
+                None,
+                false
+            ),
+            None
+        );
+    }
+
     /// An absent or empty `ARGV0` names nothing on either platform, even from
     /// the mount.
     #[test]
