@@ -81,7 +81,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [no reload after WebKit's network crash][tokenreload] | not started | build |
 | [a YouTube embed plays under the lock][ytlock] | built | GA |
 | [four places show wikilinks as typed][wikiplaces] | partly built | review |
-| [the retired key is still accepted][rejectkey] | not started | build |
+| [the retired key is still accepted][rejectkey] | built | GA |
 | [backlinks walk the tree, miss over cap][backlinkcap] | not started | build |
 | [the AppImage is unread in FUSE mode][fusemode] | not started | measure |
 | [the Windows claim's installed readings][winclaimread] | kit ready | measure |
@@ -133,7 +133,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [the-index-status-pill-covers-a-terminal-notices-dismiss-button](done/the-index-status-pill-covers-a-terminal-notices-dismiss-button.md) - The index status pill covers a terminal notice's Dismiss button (closed by the owner at the GA on 2026-11-27; built on `v0132/pillcover` and never merged, it did not ship).
 - [the-markdown-sanitizer-keeps-a-style-element-whose-rules-reach-the-whole-app](v0.136.0/the-markdown-sanitizer-keeps-a-style-element-whose-rules-reach-the-whole-app.md) - The Markdown sanitizer keeps a style element whose rules reach the whole app (accepted on 2026-11-26; moved to v0.136.0 at the GA; built 2026-11-27).
 - [the-minimized-window-raise-is-unread-on-windows](done/the-minimized-window-raise-is-unread-on-windows.md) - The minimized-window raise is unread on Windows (closed by the owner at the GA on 2026-11-27, read in part on the Windows VM; it did not ship).
-- [the-retired-terminal-ghostty-key-is-accepted-with-a-warning](v0.136.0/the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md) - The retired terminal.ghostty key is accepted with a warning (moved to v0.136.0 at the GA, not started; it waits for the warning period).
+- [the-retired-terminal-ghostty-key-is-accepted-with-a-warning](v0.136.0/the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md) - The retired terminal.ghostty key is accepted with a warning (moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited](done/the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited.md) - The Rich Prompt says to try again over a terminal that has exited (closed by the owner on 2026-11-26; its branch stays unmerged, and it did not ship).
 - [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](v0.136.0/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (accepted on 2026-11-27; moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (closed by the owner on 2026-11-26; the browser red proofs were not read, and it did not ship).
