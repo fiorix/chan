@@ -8,12 +8,44 @@ function renderMarkdownForExport(input: string): string {
 }
 
 describe("wikilink labels", () => {
-  test("requires an explicit export option and leaves sibling renderers alone", () => {
+  test("renders wikilink labels in every renderer that opts in", () => {
+    const source = "[[note]] [[note|alias]]";
+    for (const html of [renderMarkdown(source, { wikilinks: true }), renderMarkdownWithBreaks(source, { wikilinks: true }), renderMarkdownInline(source, { wikilinks: true })]) {
+      const root = document.createElement("div");
+      root.innerHTML = html;
+      expect(root.textContent?.trim()).toBe("note alias");
+    }
+  });
+
+  test("leaves inline code and fenced code as typed in every renderer that opts in", () => {
+    const source = "`[[note]]`\n\n```text\n[[note]]\n```\n";
+    for (const html of [renderMarkdown(source, { wikilinks: true }), renderMarkdownWithBreaks(source, { wikilinks: true })]) {
+      const root = document.createElement("div");
+      root.innerHTML = html;
+      expect(root.querySelector("p code")?.textContent).toBe("[[note]]");
+      expect(root.querySelector("pre code")?.textContent).toBe("[[note]]\n");
+    }
+    const inline = document.createElement("div");
+    inline.innerHTML = renderMarkdownInline("`[[note]]`", { wikilinks: true });
+    expect(inline.querySelector("code")?.textContent).toBe("[[note]]");
+  });
+
+  test("a call without the option keeps the authored syntax in every renderer", () => {
     const source = "[[note]] [[note|alias]]";
     for (const html of [renderMarkdown(source), renderMarkdownWithBreaks(source), renderMarkdownInline(source)]) {
       const root = document.createElement("div");
       root.innerHTML = html;
       expect(root.textContent?.trim()).toBe(source);
+    }
+  });
+
+  test("keeps a markup-carrying label literal and element-free in every renderer that opts in", () => {
+    const label = '<img src=x onerror="alert(1)">';
+    for (const html of [renderMarkdown(`[[note|${label}]]`, { wikilinks: true }), renderMarkdownWithBreaks(`[[note|${label}]]`, { wikilinks: true }), renderMarkdownInline(`[[note|${label}]]`, { wikilinks: true })]) {
+      const root = document.createElement("div");
+      root.innerHTML = html;
+      expect(root.querySelector("img")).toBeNull();
+      expect(root.textContent).toContain(label);
     }
   });
 
@@ -108,6 +140,125 @@ describe("wikilink labels", () => {
     expect(root.querySelector("p")?.textContent).toBe("alias ");
     expect(root.querySelector("script, [onerror]")).toBeNull();
   });
+});
+
+// Strict labels serve prose with no note behind it, a survey body, where
+// double brackets are as likely a shell test as a link.
+describe("strict wikilink labels", () => {
+  function strict(source: string): HTMLElement {
+    const root = document.createElement("div");
+    root.innerHTML = renderMarkdownWithBreaks(source, { wikilinks: "strict" });
+    return root;
+  }
+
+  test.each([
+    ["Open [[note]] now", "Open note now"],
+    ["Open [[note|alias]] now", "Open alias now"],
+    ["Open [[folder/note.md#heading]] now", "Open note now"],
+    ["Open [[My Note]] now", "Open My Note now"],
+    ["Open [[note ]] now", "Open note now"],
+  ])("labels a plain link: %s", (source, label) => {
+    expect(strict(source).textContent?.trim()).toBe(label);
+  });
+
+  test.each([
+    "Should I replace [[ -f a/b.txt ]] with [ -f a/b.txt ]?",
+    'if [[ "$a" == "$b" || -z "$c" ]]; then',
+    "Use [[ $x =~ ^v#1 ]] here",
+    "Padded [[ note ]] here",
+    "Run [[\t-f a ]] now",
+  ])("leaves a body that opens with whitespace as typed: %s", (source) => {
+    expect(strict(source).textContent?.trim()).toBe(source);
+  });
+
+  test.each([
+    "Matrix [[1, 2], [3, 4]] here",
+    "Open [[note|a [b] c]] now",
+    "Open [[a] b]] now",
+    "Open [[a [b]] now",
+  ])("leaves a body that holds a bracket as typed: %s", (source) => {
+    expect(strict(source).textContent?.trim()).toBe(source);
+  });
+
+  test.each([
+    "Strip it with sed 's/[[:space:]]*$//' first?",
+    "grep -E '^[[:space:]]*#' conf",
+    "Match [[:alpha:]] here",
+  ])("leaves a POSIX class as typed: %s", (source) => {
+    expect(strict(source).textContent?.trim()).toBe(source);
+  });
+
+  test.each([
+    "Use [[ $x =~ ^[[:digit:]]+$ ]] here",
+    "nested [[ $x == [[note]] ]] end",
+    "if [[ $a == [[x]] && $b == [[y]] ]]; then",
+  ])("leaves a link inside a shell test as typed: %s", (source) => {
+    expect(strict(source).textContent?.trim()).toBe(source);
+  });
+
+  test.each([
+    ["if [[ -f a ]]; then open [[note]]", "if [[ -f a ]]; then open note"],
+    ["Open [[note]] or run [[ -f a ]]", "Open note or run [[ -f a ]]"],
+    ["Padded [[ my note]] and [[note]] here", "Padded [[ my note]] and note here"],
+    ["Open [[Re: note]] now", "Open Re: note now"],
+    // A shell test ends at its first ` ]]`, not the line's last.
+    [
+      "Run [[ -f a ]] first, then read [[setup]], then check [[ -d b ]]",
+      "Run [[ -f a ]] first, then read setup, then check [[ -d b ]]",
+    ],
+  ])("labels a plain link beside a shell test or with a colon: %s", (source, label) => {
+    expect(strict(source).textContent?.trim()).toBe(label);
+  });
+
+  test("labels a plain link beside bracket text it leaves as typed", () => {
+    expect(strict("Run [[ -f a.txt ]] and [[1], [2]], then open [[note|alias]]").textContent?.trim())
+      .toBe("Run [[ -f a.txt ]] and [[1], [2]], then open alias");
+  });
+
+  test("leaves inline code and fenced code as typed", () => {
+    const root = strict("Type `[[note]]` here\n\n```text\n[[note]]\n```\n");
+    expect(root.querySelector("p code")?.textContent).toBe("[[note]]");
+    expect(root.querySelector("pre code")?.textContent).toBe("[[note]]\n");
+  });
+
+  test("keeps a markup-carrying label literal and element-free", () => {
+    const label = '<img src=x onerror="alert(1)">';
+    const root = strict(`Open [[note|${label}]] now`);
+    expect(root.querySelector("img")).toBeNull();
+    expect(root.textContent?.trim()).toBe(`Open ${label} now`);
+  });
+
+  test("the other label passes keep the editor's reading of a padded link and a bracket in an alias", () => {
+    const source = "[[ note ]] and [[note|a [b] c]]";
+    for (const html of [renderMarkdown(source, { wikilinks: true }), renderMarkdownWithBreaks(source, { wikilinks: true }), renderMarkdownInline(source, { wikilinks: true })]) {
+      const root = document.createElement("div");
+      root.innerHTML = html;
+      expect(root.textContent?.trim()).toBe("note and a [b] c");
+    }
+  });
+
+  // The rule reads a survey body on the main thread as its card renders.
+  // It is timed against labelling alone over the same body on the same
+  // runner, best of three each, so a slow or loaded runner slows both
+  // sides; on an 8.8 KB line of links and unclosed tests the rule costs
+  // about what labelling does, and a rescan of the line per link costs
+  // some 60 times as much, which the bound of 5 sits well apart from.
+  test("costs about what labelling does on a long line of links and unclosed tests", () => {
+    const source = "[[ a [[b]] ".repeat(800);
+    const best = (wikilinks: true | "strict") => {
+      renderMarkdownWithBreaks(source, { wikilinks });
+      let fastest = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const start = performance.now();
+        renderMarkdownWithBreaks(source, { wikilinks });
+        fastest = Math.min(fastest, performance.now() - start);
+      }
+      return fastest;
+    };
+    expect(strict(source).textContent?.trim()).toBe("[[ a b ".repeat(800).trim());
+    const labelling = best(true);
+    expect(best("strict")).toBeLessThan(5 * labelling);
+  }, 30_000);
 });
 
 describe("survey body line breaks", () => {

@@ -30,11 +30,122 @@ import { draftClientPath } from "../api/fileIdentity";
 
 const MARK = String.fromCharCode(0);
 
-test("Copy as HTML leaves wikilinks as authored", () => {
+test("Copy as HTML shows wikilink labels in the body", () => {
   const source = "[[note]] [[note|alias]]";
   const root = document.createElement("div");
   root.innerHTML = buildBaselineHtml(source, "notes/doc.md", "/ws");
-  expect(root.querySelector("p")?.textContent).toBe(source);
+  expect(root.querySelector("p")?.textContent).toBe("note alias");
+});
+
+test("copy flavors keep the authored Markdown in text and in the wrapper attribute", () => {
+  const md = "[[note|alias]] ![](./a.png)";
+  const view = viewWith(md, 0, md.length);
+  const ev = copyEvent();
+  expect(handleClipboardCopy(view, ev, ctx, false)).toBe(true);
+  expect(ev.store["text/plain"]).toBe(md);
+  const doc = new DOMParser().parseFromString(ev.store["text/html"], "text/html");
+  expect(doc.querySelector("[data-chan-markdown]")?.getAttribute("data-chan-markdown")).toBe(md);
+  expect(doc.querySelector("p")?.textContent).toContain("alias");
+  expect(doc.querySelector("p")?.textContent).not.toContain("[[");
+  view.destroy();
+});
+
+test("copy body labels links on both sides of a frontmatter-looking rule", () => {
+  const source = "---\n# Slide 2\n[[b]] ![](./x.png)\n---\n# Slide 3\n[[c]]";
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(source, "notes/doc.md", "/ws");
+  const text = root.textContent ?? "";
+  expect(text).toContain("Slide 2");
+  expect(text).toContain("Slide 3");
+  expect(text).not.toContain("[[b]]");
+  expect(text).not.toContain("[[c]]");
+  expect(text).not.toContain("[[");
+  const spans = [...root.querySelectorAll("span")].map((el) => el.textContent);
+  expect(spans).toContain("b");
+  expect(spans).toContain("c");
+});
+
+test("a copy from the document start keeps frontmatter as typed and labels the body", () => {
+  const md = '---\nup: "[[Projects/Parent]]"\n---\n\nSee [[a]] ![](./x.png)';
+  const view = viewWith(md, 0, md.length);
+  const ev = copyEvent();
+  expect(handleClipboardCopy(view, ev, ctx, false)).toBe(true);
+  const doc = new DOMParser().parseFromString(ev.store["text/html"], "text/html");
+  const text = doc.querySelector("[data-chan-doc]")?.textContent ?? "";
+  expect(text).toContain('up: "[[Projects/Parent]]"');
+  expect(text).toContain("See a");
+  expect(text).not.toContain("[[a]]");
+  view.destroy();
+});
+
+test("the upgrade of a copy from the document start keeps frontmatter as typed", async () => {
+  const md = '---\nup: "[[Projects/Parent]]"\n---\n\nSee [[a]] ![](./x.png)';
+  const view = viewWith(md, 0, md.length);
+  expect(handleClipboardCopy(view, copyEvent(), ctx, false)).toBe(true);
+  await vi.waitFor(() => expect(writeClipboardHtml).toHaveBeenCalledTimes(1));
+  const text = docText(writeClipboardHtml.mock.calls[0]![0]);
+  expect(text).toContain('up: "[[Projects/Parent]]"');
+  expect(text).toContain("See a");
+  view.destroy();
+});
+
+test("a copy below the start that begins at a rule labels links on both sides of it", async () => {
+  const md = "# Deck\n\n---\n# Slide 2\n[[b]] ![](./x.png)\n---\n# Slide 3\n[[c]]";
+  const view = viewWith(md, md.indexOf("---"), md.length);
+  const ev = copyEvent();
+  expect(handleClipboardCopy(view, ev, ctx, false)).toBe(true);
+  await vi.waitFor(() => expect(writeClipboardHtml).toHaveBeenCalledTimes(1));
+  for (const [flavour, html] of [["the event's HTML", ev.store["text/html"]!], ["the upgrade's HTML", writeClipboardHtml.mock.calls[0]![0]]]) {
+    const text = docText(html);
+    expect(text, flavour).toContain("Slide 3");
+    expect(text, flavour).not.toContain("[[");
+  }
+  view.destroy();
+});
+
+test("copy body leaves inline code and fenced code as typed", () => {
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml("`[[note]]`\n\n```text\n[[note]]\n```\n", "notes/doc.md", "/ws");
+  expect(root.querySelector("p code")?.textContent).toBe("[[note]]");
+  expect(root.querySelector("pre code")?.textContent).toBe("[[note]]\n");
+});
+
+// The copy is the one caller that keeps an author's style element, and a
+// label span inside one would turn its rules into markup.
+test("copy body keeps an inline style element's text as typed and labels the links around it", () => {
+  const md = 'See [[a]] <style>a::after{content:"[[x]]"}</style> then [[b]] ![](./a.png)';
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(md, "notes/doc.md", "/ws");
+  // marked escapes the quotes of text between inline tags; the copy kept
+  // that text so before it showed labels.
+  expect(root.querySelector("[data-chan-doc] style")?.textContent).toBe("a::after{content:&quot;[[x]]&quot;}");
+  expect([...root.querySelectorAll("span")].map((el) => el.textContent)).toEqual(["a", "b"]);
+});
+
+test("copy body keeps an inline style element with attributes as typed", () => {
+  const md = 'See [[a]] <style type="text/css">a::after{content:"[[x]]"}</style> then [[b]] ![](./a.png)';
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(md, "notes/doc.md", "/ws");
+  const style = root.querySelector("[data-chan-doc] style");
+  expect(style?.getAttribute("type")).toBe("text/css");
+  expect(style?.textContent).toBe("a::after{content:&quot;[[x]]&quot;}");
+  expect([...root.querySelectorAll("span")].map((el) => el.textContent)).toEqual(["a", "b"]);
+});
+
+test("copy body keeps an inline SVG's style element whole", () => {
+  const md = 'Text <svg><style>a{content:"[[x]]"}</style></svg> after ![](./a.png)';
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(md, "notes/doc.md", "/ws");
+  expect(root.querySelector("svg style")?.textContent).toBe('a{content:"[[x]]"}');
+  expect(root.querySelector("p")?.textContent).toBe('Text a{content:"[[x]]"} after ');
+});
+
+test("copy body gives a markup-carrying label no element", () => {
+  const label = '<img src=x onerror="alert(1)">';
+  const root = document.createElement("div");
+  root.innerHTML = buildBaselineHtml(`[[note|${label}]]`, "notes/doc.md", "/ws");
+  expect(root.querySelector("img")).toBeNull();
+  expect(root.querySelector("p")?.textContent).toContain(label);
 });
 
 const ctx: ChanClipboardContext = {
@@ -42,6 +153,11 @@ const ctx: ChanClipboardContext = {
   getUploadDir: () => "notes",
   getWorkspaceRoot: () => "/ws",
 };
+
+/// The text of a copied payload's chan-doc wrapper.
+function docText(html: string): string {
+  return new DOMParser().parseFromString(html, "text/html").querySelector("[data-chan-doc]")?.textContent ?? "";
+}
 
 /// A view over `doc` with `[from,to)` selected. Read-only builds set the
 /// editable facet off so the cut guard can be exercised.
@@ -235,6 +351,17 @@ describe("buildInlinedHtml (fetch + degrade + budget)", () => {
     expect(html).toContain("/api/fs/notes/missing.png");
   });
 
+  test("the inlined payload keeps frontmatter as typed when asked", async () => {
+    const md = '---\nup: "[[Projects/Parent]]"\n---\n\nSee [[a]] ![](./x.png)';
+    const html = await buildInlinedHtml(md, "notes/doc.md", "/ws", true);
+    const root = document.createElement("div");
+    root.innerHTML = html;
+    const text = root.querySelector("[data-chan-doc]")?.textContent ?? "";
+    expect(text).toContain('up: "[[Projects/Parent]]"');
+    expect(text).toContain("See a");
+    expect(text).not.toContain("[[a]]");
+  });
+
   test("an over-budget image keeps its absolute URL", async () => {
     vi.stubGlobal(
       "fetch",
@@ -311,5 +438,13 @@ describe("writeDocSelectionToClipboard (desktop path)", () => {
     const [html, plain] = writeClipboardHtml.mock.calls[0]!;
     expect(plain).toBe("![](./a.png#w=1)");
     expect(html).toContain("data-chan-markdown");
+  });
+
+  test("keeps frontmatter as typed in the HTML it hands the native write when asked", async () => {
+    await writeDocSelectionToClipboard('---\nup: "[[Projects/Parent]]"\n---\n\nSee [[a]] ![](./x.png)', ctx, true);
+    expect(writeClipboardHtml).toHaveBeenCalledTimes(1);
+    const text = docText(writeClipboardHtml.mock.calls[0]![0]);
+    expect(text).toContain('up: "[[Projects/Parent]]"');
+    expect(text).toContain("See a");
   });
 });

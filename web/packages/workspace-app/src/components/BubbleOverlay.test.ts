@@ -179,6 +179,65 @@ describe("survey overlay", () => {
     expect(target.querySelector(".survey-overlay")).toBeNull();
   });
 
+  async function surveyBody(bodyMarkdown: string): Promise<HTMLElement> {
+    surveyState.windowWide = { spec: spec({ bodyMarkdown }), busy: false };
+    const target = document.createElement("div");
+    document.body.append(target);
+    mounted.push(mount(BubbleOverlay, { target, props: { tabId: null } }));
+    await tick();
+    const body = target.querySelector<HTMLElement>(".survey-body");
+    expect(body).not.toBeNull();
+    return body!;
+  }
+
+  test("a survey body shows a wikilink's label", async () => {
+    expect((await surveyBody("Open [[note]] now")).textContent?.trim()).toBe("Open note now");
+  });
+
+  test("a survey body shows an aliased wikilink's alias", async () => {
+    expect((await surveyBody("Open [[note|alias]] now")).textContent?.trim()).toBe("Open alias now");
+  });
+
+  test.each([
+    "Should I replace [[ -f a/b.txt ]] with [ -f a/b.txt ]?",
+    'if [[ "$a" == "$b" || -z "$c" ]]; then',
+    "Use [[ $x =~ ^[[:digit:]]+$ ]] here",
+    "nested [[ $x == [[note]] ]] end",
+  ])("a survey body shows a shell test as typed: %s", async (source) => {
+    expect((await surveyBody(source)).textContent?.trim()).toBe(source);
+  });
+
+  test.each([
+    "Strip it with sed 's/[[:space:]]*$//' first?",
+    "grep -E '^[[:space:]]*#' conf",
+  ])("a survey body shows a POSIX class as typed: %s", async (source) => {
+    expect((await surveyBody(source)).textContent?.trim()).toBe(source);
+  });
+
+  test("a survey body shows bracket text holding a bracket as typed", async () => {
+    const source = "Matrix [[1, 2], [3, 4]] here";
+    expect((await surveyBody(source)).textContent?.trim()).toBe(source);
+  });
+
+  test("a survey body skips the frontmatter rule", async () => {
+    const text = (await surveyBody('---\nup: "[[Projects/Parent]]"\n---\n\nSee [[a]]')).textContent ?? "";
+    expect(text).toContain('up: "Parent"');
+    expect(text).toContain("See a");
+  });
+
+  test("a survey body leaves inline code and fenced code as typed", async () => {
+    const body = await surveyBody("Type `[[note]]` here\n\n```text\n[[note]]\n```");
+    expect(body.querySelector("p code")?.textContent).toBe("[[note]]");
+    expect(body.querySelector("pre code")?.textContent).toBe("[[note]]\n");
+  });
+
+  test("a survey body gives a markup-carrying label no element", async () => {
+    const label = '<img src=x onerror="alert(1)">';
+    const body = await surveyBody(`Open [[note|${label}]] now`);
+    expect(body.querySelector("img")).toBeNull();
+    expect(body.textContent?.trim()).toBe(`Open ${label} now`);
+  });
+
   test("renders the body + numbered options for a window-wide survey", async () => {
     surveyState.windowWide = { spec: spec({ title: "Search backend" }), busy: false };
     const target = document.createElement("div");

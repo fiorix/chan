@@ -70,7 +70,7 @@ function expectTableMatchesMarkdown(
   expect(widget).toBeTruthy();
 
   const rendered = document.createElement("div");
-  rendered.innerHTML = renderMarkdown(source);
+  rendered.innerHTML = renderMarkdown(source, { wikilinks: true });
   const exported = rendered.querySelector("table");
   expect(exported).toBeTruthy();
   expect(tableText(widget!)).toEqual(expected);
@@ -81,6 +81,18 @@ function expectTableMatchesMarkdown(
 }
 
 describe("tableDecorations", () => {
+  test.each([
+    ["an emphasis link in a div cell", "| <div>**[[c]]**</div> |", [["Name"], ["c"]]],
+    ["marked links in a list cell", "| <ul><li>*[[a]]*</li><li>~~[[b]]~~</li></ul> |", [["Name"], ["ab"]]],
+    ["an emphasis link beside a plain one", "| <p>__[[a]]__ and [[b]]</p> |", [["Name"], ["a and b"]]],
+    ["a link in a link's label in a div cell", "| <div>[see [[note]]](other.md)</div> |", [["Name"], ["see note"]]],
+  ])("%s renders the widget as the export", (_name, source, expected) => {
+    expectTableMatchesMarkdown(
+      ["| Name |", "|------|", source, "", "after"].join("\n"),
+      expected,
+    );
+  });
+
   test("renders a pipe table as a block widget without throwing", () => {
     const { parent, view } = mountTable(TABLE_DOC);
 
@@ -137,6 +149,107 @@ describe("tableDecorations", () => {
     view.destroy();
     parent.remove();
     outside.remove();
+  });
+
+  test("a wikilink in a cell shows its label as text", () => {
+    const { parent, view } = mountTable(
+      [
+        "| Name |",
+        "|------|",
+        "| [[note]] [[folder/other.md]] |",
+        "",
+        "after",
+      ].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td")?.textContent).toBe("note other");
+
+    view.destroy();
+    parent.remove();
+  });
+
+  test("a code span in a cell keeps its brackets", () => {
+    const { parent, view } = mountTable(
+      [
+        "| Name |",
+        "|------|",
+        "| `[[note]]` |",
+        "",
+        "after",
+      ].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td code")?.textContent).toBe("[[note]]");
+
+    view.destroy();
+    parent.remove();
+  });
+
+  test("an escaped alias in a cell shows its label as text", () => {
+    const { parent, view } = mountTable(
+      [
+        "| Name |",
+        "|------|",
+        "| [[note\\|alias]] |",
+        "",
+        "after",
+      ].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td")?.textContent).toBe("alias");
+
+    view.destroy();
+    parent.remove();
+  });
+
+  test("a markup-carrying label in a cell gets no element", () => {
+    const label = '<img src=x onerror="alert(1)">';
+    const { parent, view } = mountTable(
+      [
+        "| Name |",
+        "|------|",
+        `| [[note\\|${label}]] |`,
+        "",
+        "after",
+      ].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td img")).toBeNull();
+    expect(parent.querySelector(".cm-md-table td")?.textContent).toContain(label);
+
+    view.destroy();
+    parent.remove();
+  });
+
+  test.each([
+    ["a list cell", "| <ul><li>[[a]]</li><li>[[b]]</li></ul> |", "ab"],
+    ["a div cell", "| <div>[[c]]</div> |", "c"],
+  ])("%s shows its labels as text", (_name, cell, expected) => {
+    const { parent, view } = mountTable(
+      ["| Name |", "|------|", cell, "", "after"].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td")?.textContent).toBe(expected);
+
+    view.destroy();
+    parent.remove();
+  });
+
+  test("a markup cell still goes through the sanitizer", () => {
+    const { parent, view } = mountTable(
+      [
+        "| Name |",
+        "|------|",
+        '| <img src=x onerror="alert(1)"> |',
+        "",
+        "after",
+      ].join("\n"),
+    );
+
+    expect(parent.querySelector(".cm-md-table td [onerror]")).toBeNull();
+
+    view.destroy();
+    parent.remove();
   });
 
   test.each([
