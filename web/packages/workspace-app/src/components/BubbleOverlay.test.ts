@@ -1161,6 +1161,23 @@ describe("a link in a survey's body", () => {
       expect(dropDownAt(), "8px under the second image, at its left edge").toEqual({ top: "368px", left: "400px" });
     });
 
+    test("with the drop-down open under one image, a press in the other moves it there, and a press in the same image keeps it", async () => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      const area = card.querySelector(".survey-body area")!;
+      await clickOn(area, { clientX: 50, clientY: 110 });
+      const first = document.querySelector(".md-bubble");
+      expect(dropDownAt(), "precondition: under the first image").toEqual({ top: "168px", left: "40px" });
+      await clickOn(area, { clientX: 60, clientY: 120 });
+      expect(document.querySelector(".md-bubble"), "a press in the same image keeps the drop-down").toBe(first);
+      await clickOn(area, { clientX: 450, clientY: 330 });
+      expect(dropDowns(), "one drop-down").toEqual([[["OPEN", URL]]]);
+      expect(dropDownAt(), "8px under the second image, at its left edge").toEqual({ top: "368px", left: "400px" });
+    });
+
     test("a click with no point in an image sits under the first image in the body that uses the map, never an image that uses none", async () => {
       const earlier = document.createElement("img");
       earlier.getBoundingClientRect = boxAt(600, 500);
