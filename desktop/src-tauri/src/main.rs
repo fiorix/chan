@@ -4603,11 +4603,12 @@ fn devserver_card_for_window(feed: &DevserverFeed, label: &str) -> Result<Option
 ///
 /// `token_stored` says whether the page, as it asked, still held its access
 /// token in session storage, where an in-page reload looks for it; `None`
-/// from a page that does not say.
+/// from a page that does not say. Generic over the runtime so that the mock
+/// runtime can invoke it as a page does, by its IPC name and argument keys.
 #[tauri::command]
-fn reload_window(
+fn reload_window<R: tauri::Runtime>(
     state: State<Arc<AppState>>,
-    window: tauri::WebviewWindow,
+    window: tauri::WebviewWindow<R>,
     token_stored: Option<bool>,
 ) -> Result<(), String> {
     if route_window_reload(state.inner(), window.label(), token_stored)? {
@@ -15554,6 +15555,81 @@ mod tests {
             assert!(
                 view.take_reload_requests().is_empty(),
                 "a Reload left to the page queues nothing"
+            );
+            runtime
+                .block_on(state.embedded().expect("embedded").shutdown_all())
+                .expect("shut the tenants down");
+        }
+
+        /// The page names the reading `tokenStored` in its invoke, and the
+        /// command reads it under the name its parameter takes in IPC. Invoked
+        /// through the mock runtime's IPC dispatch from the local window's own
+        /// page, past the app's real ACL, the reading decides whether the
+        /// Reload reaches the local watcher.
+        #[test]
+        fn a_page_reports_its_token_to_the_command_by_its_ipc_name() {
+            use tauri::ipc::{CallbackFn, InvokeBody};
+            use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+            use tauri::webview::InvokeRequest;
+
+            if !own_home("a_page_reports_its_token_to_the_command_by_its_ipc_name") {
+                return;
+            }
+            let (runtime, state) = desktop();
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            state.set_local_watcher_view(Arc::clone(&view));
+            mount_terminal_tenant(&runtime, &state);
+            let label = mint_terminal_window(&state);
+            assert!(
+                fed_token(&state, &label).is_some_and(|token| !token.is_empty()),
+                "fixture: the window's record carries its tenant's token"
+            );
+            let page: tauri::Url = format!(
+                "http://{}/terminal/index.html",
+                state.embedded().expect("embedded").addr()
+            )
+            .parse()
+            .expect("page URL");
+
+            let app = mock_builder()
+                .invoke_handler(tauri::generate_handler![reload_window])
+                .build(crate::app_context())
+                .expect("mock app builds from the real context");
+            app.manage(Arc::clone(&state));
+            let window = tauri::WebviewWindowBuilder::new(
+                &app,
+                &label,
+                tauri::WebviewUrl::External(page.clone()),
+            )
+            .build()
+            .expect("mock webview window");
+            let invoke = |args: serde_json::Value| {
+                get_ipc_response(
+                    &window,
+                    InvokeRequest {
+                        cmd: "reload_window".into(),
+                        callback: CallbackFn(0),
+                        error: CallbackFn(1),
+                        url: page.clone(),
+                        body: InvokeBody::Json(args),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+            };
+
+            let held = invoke(serde_json::json!({ "tokenStored": true }));
+            assert!(held.is_ok(), "a page that holds its token: {held:?}");
+            assert!(
+                view.take_reload_requests().is_empty(),
+                "a page that holds its token reloads in page"
+            );
+            let lost = invoke(serde_json::json!({ "tokenStored": false }));
+            assert!(lost.is_ok(), "a page that lost its token: {lost:?}");
+            assert_eq!(
+                view.take_reload_requests(),
+                std::collections::HashSet::from([label.clone()]),
+                "a page that lost its token has its Reload queued for the local watcher"
             );
             runtime
                 .block_on(state.embedded().expect("embedded").shutdown_all())
