@@ -404,9 +404,6 @@ async function where(targetTab, awayTab, start = null) {
 }
 
 async function main() {
-  page = await WebKitPage.open(values.inspector);
-  await installRecorder();
-  await calibrate();
   const suffix = Date.now().toString(36);
   const names = { target: `TabOrderNativeA-${suffix}`, away: `TabOrderNativeB-${suffix}` };
   const files = { target: join(out, "pty", "a.bytes"), away: join(out, "pty", "b.bytes") };
@@ -679,6 +676,9 @@ async function main() {
   }
 
   try {
+    page = await WebKitPage.open(values.inspector);
+    await installRecorder();
+    await calibrate();
     const first = await paneIds();
     if (first.length !== 1 || first[0].terminals !== 0) throw new Error(`the window does not start with one empty pane: ${JSON.stringify(first)}`);
     target = await openTerminal(names.target, first[0].id, files.target);
@@ -739,8 +739,12 @@ async function main() {
       }
     }
     run.finalBytes = { target: bytes(files.target), away: bytes(files.away) };
-    run.pageErrors = await page.evaluate(() => window.__tabOrderNative?.errors ?? null).catch((error) => [`unread: ${describe(error)}`]);
-    page.close();
+    try {
+      run.pageErrors = page ? await page.evaluate(() => window.__tabOrderNative?.errors ?? null) : null;
+    } catch (error) {
+      run.pageErrors = [`unread: ${describe(error)}`];
+    }
+    page?.close();
     save();
   }
 }
@@ -748,9 +752,8 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  // Before the run's own try: the inspector or the calibration.
-  run.setupErrors.push(describe(error));
-  run.setup = "incomplete";
+  // Past the run's own catch: its cleanup or the last save.
+  run.cleanupErrors.push(describe(error));
 }
 const verdict = judge(report);
 report.verdict = verdict;
