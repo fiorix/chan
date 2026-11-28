@@ -1293,5 +1293,128 @@ describe("a link in a survey's body", () => {
       await click(card.querySelector(".survey-body area")!);
       expect(dropDownAt(), "8px under the body's own image").toEqual({ top: "168px", left: "40px" });
     });
+
+    // An image names its map by HTML's hash-name reference: what follows
+    // the first "#" of its usemap, equal to the map's name or its id.
+    test.each([
+      ["a usemap with a part before its \"#\"", "diagram.png#m", MAP],
+      ["a map named by its id alone", "#m", `<map id="m"><area href="${URL}" shape="rect" coords="0,0,9,9"></map>`],
+    ])("%s: a click with no point in an image sits under the image that uses the map, never a plain one", async (_, usemap, map) => {
+      const card = await linkedSurvey(
+        `Plain: <img src="https://example.com/p.png" width="120" height="60"> map: <img src="https://example.com/a.png" usemap="${usemap}" width="120" height="60">${map}`,
+      );
+      const [plain, image] = card.querySelectorAll<HTMLImageElement>(".survey-body img");
+      const area = card.querySelector(".survey-body map area");
+      expect({ plain: plain?.getAttribute("usemap"), usemap: image?.getAttribute("usemap"), area: Boolean(area) }, "the body renders a plain image, the map's image and its map")
+        .toEqual({ plain: null, usemap, area: true });
+      plain.getBoundingClientRect = boxAt(200, 100);
+      image.getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(area!);
+      expect(dropDownAt(), "8px under the image that uses the map, at its left edge").toEqual({ top: "368px", left: "400px" });
+    });
+
+    test("an image whose usemap differs from the map's name in case does not use the map", async () => {
+      const card = await linkedSurvey(`Two: <img src="https://example.com/a.png" usemap="#M" width="120" height="60"> ${mapImage("b")}${MAP}`);
+      const images = [...card.querySelectorAll<HTMLImageElement>(".survey-body img")];
+      expect(images.map((img) => img.getAttribute("usemap")), "the body renders both images").toEqual(["#M", "#m"]);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(card.querySelector(".survey-body area")!);
+      expect(dropDownAt(), "8px under the image whose usemap names the map").toEqual({ top: "368px", left: "400px" });
+    });
+
+    test("two images that use the map overlap: a press where they overlap sits under the later one, which paints over the other", async () => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")}${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(100, 100);
+      await clickOn(card.querySelector(".survey-body area")!, { clientX: 120, clientY: 120 });
+      expect(dropDownAt(), "8px under the later image").toEqual({ top: "168px", left: "100px" });
+    });
+
+    // A click names the whole pixel its press stood in (an engine rounds
+    // the point down), so a press in an image whose edge sits inside that
+    // pixel names a point just outside the image's box.
+    test.each([
+      ["left", "most", [406.34375, 150], [566.34375, 150], [566, 180]],
+      ["left", "a sliver", [406.625, 150], [566.625, 150], [566, 180]],
+      ["top", "most", [40, 100.34375], [40, 200.34375], [60, 200]],
+      ["top", "a sliver", [40, 100.625], [40, 200.625], [60, 200]],
+    ] as const)("a press on the %s edge pixel of an image at a fractional offset, which holds %s of the pixel, sits under that image", async (_e, _h, first, second, at) => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = boxAt(first[0], first[1]);
+      images[1].getBoundingClientRect = boxAt(second[0], second[1]);
+      await clickOn(card.querySelector(".survey-body area")!, { clientX: at[0], clientY: at[1] });
+      expect(dropDownAt(), "8px under the pressed image, at its left edge").toEqual({ top: `${second[1] + 68}px`, left: `${second[0]}px` });
+    });
+
+    // The pixel an edge between two touching images cuts is pressed in
+    // either; it goes to the image that holds most of it.
+    test.each([
+      [526.34375, 525, "first"],
+      [526.34375, 526, "second"],
+      [526.625, 526, "first"],
+      [526.625, 527, "second"],
+    ])("two images touch at %s: a press on pixel %s sits under the %s", async (edge, x, pressed) => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")}${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      const boxes = [boxAt(edge - 120, 100), boxAt(edge, 100)];
+      images[0].getBoundingClientRect = boxes[0];
+      images[1].getBoundingClientRect = boxes[1];
+      await clickOn(card.querySelector(".survey-body area")!, { clientX: x, clientY: 120 });
+      expect(dropDownAt(), "8px under the image that holds most of the pixel").toEqual({ top: "168px", left: `${boxes[pressed === "first" ? 0 : 1]().left}px` });
+    });
+
+    test.each([
+      ["side by side", boxAt(40, 100), boxAt(200, 100)],
+      ["one above the other", boxAt(40, 100), boxAt(40, 200)],
+    ])("two images %s: a press in each sits under that image", async (_, first, second) => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = first;
+      images[1].getBoundingClientRect = second;
+      const area = card.querySelector(".survey-body area")!;
+      for (const box of [first(), second(), first()]) {
+        await clickOn(area, { clientX: box.left + 10, clientY: box.top + 10 });
+        expect(dropDownAt(), `8px under the image at ${box.left}, ${box.top}`).toEqual({ top: `${box.bottom + 8}px`, left: `${box.left}px` });
+      }
+    });
+
+    test("a link inside the map that is no area sits under itself, not under the image", async () => {
+      const card = await linkedSurvey(
+        `A map: ${mapImage("a")}<map name="m"><area href="${URL}" shape="rect" coords="0,0,9,9"><a href="${URL}">the notes</a></map>`,
+      );
+      const images = mapImages(card);
+      const link = card.querySelector<HTMLAnchorElement>(".survey-body map a[href]");
+      expect({ images: images.length, link: Boolean(link) }, "the body renders the image and the link inside its map").toEqual({ images: 1, link: true });
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      link!.getBoundingClientRect = () =>
+        ({ x: 80, y: 220, left: 80, top: 220, right: 140, bottom: 240, width: 60, height: 20, toJSON: () => ({}) }) as DOMRect;
+      await clickOn(link!, { clientX: 90, clientY: 230 });
+      expect(dropDownAt(), "8px under the link, at its left edge").toEqual({ top: "248px", left: "80px" });
+    });
+
+    // An engine draws the area in the first image in the document whose
+    // usemap names its map, which may be outside the body.
+    test("a map no image in the body uses: the drop-down sits at the area's own box", async () => {
+      const elsewhere = document.createElement("img");
+      elsewhere.setAttribute("usemap", "#m");
+      elsewhere.getBoundingClientRect = boxAt(600, 500);
+      document.body.append(elsewhere);
+      const card = await linkedSurvey(`Plain: <img src="https://example.com/p.png" width="120" height="60">${MAP}`);
+      const plain = card.querySelector<HTMLImageElement>(".survey-body img");
+      const surveyBody = card.querySelector<HTMLElement>(".survey-body");
+      expect({ plain: plain?.hasAttribute("usemap"), area: Boolean(card.querySelector(".survey-body area")) }, "the body renders a plain image and the map").toEqual({ plain: false, area: true });
+      plain!.getBoundingClientRect = boxAt(300, 200);
+      surveyBody!.getBoundingClientRect = boxAt(120, 100);
+      const click = await clickOn(card.querySelector(".survey-body area")!, { clientX: 650, clientY: 530 });
+      expect(click.defaultPrevented, "the click never navigates the app").toBe(true);
+      expect(dropDownAt(), "at the area's own box, which has no size or place").toEqual({ top: "8px", left: "24px" });
+    });
   });
 });
