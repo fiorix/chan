@@ -845,13 +845,14 @@ pub mod subtree_test_hooks {
 
 /// Lowered bounds on the full rebuild's listing and on the scoped
 /// whole-tree walk, so a test can cross either with a few files instead of
-/// half a million, and a count of the scoped whole-tree walks taken.
+/// half a million, and counts of the walks of a workspace's files built and
+/// of the reads a [`super::ListedFiles`] makes.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
 /// enable `test-hooks`. A bound or a count is keyed by the workspace's
-/// graph directory, so tests over separate workspaces do not interfere. A
-/// bound holds until the guard `lower` or `lower_tree_walk` returns is
-/// dropped.
+/// graph directory, or a walk by the directory it starts from, so tests
+/// over separate workspaces do not interfere. A bound holds until the guard
+/// `lower` or `lower_tree_walk` returns is dropped.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod listing_limit_test_hooks {
@@ -864,8 +865,6 @@ pub mod listing_limit_test_hooks {
 
     static REBUILD_LIMITS: Limits = LazyLock::new(|| Mutex::new(HashMap::new()));
     static TREE_WALK_LIMITS: Limits = LazyLock::new(|| Mutex::new(HashMap::new()));
-    static TREE_WALKS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
 
     pub struct LimitGuard(&'static Limits, PathBuf);
 
@@ -899,23 +898,35 @@ pub mod listing_limit_test_hooks {
         limit_in(&TREE_WALK_LIMITS, workspace)
     }
 
-    /// How many walks [`Workspace::list_tree_filtered_unified`] and its
-    /// cancelable form have taken of `workspace`, each counted as it starts,
-    /// so one that stops at the cap or fails counts too.
-    pub fn tree_walks_taken(workspace: &Workspace) -> usize {
-        TREE_WALKS
+    static WALKS_BUILT: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// How many recursive walks of `workspace`'s files this crate has built,
+    /// per directory each starts from, spelled relative to the root (`""`
+    /// for the root itself). Each is counted where its walker is built,
+    /// whether or not it is then iterated: the listings and the index's
+    /// walks (`fs_ops`' scoped, filtered and unfiltered walkers, whole-tree
+    /// and subtree), the file browser's spine walk and the report's scan.
+    /// The trash's fsync pass and the index directory's wipe walk other
+    /// trees and are not counted.
+    pub fn walks_built(workspace: &Workspace) -> BTreeMap<String, usize> {
+        let root = workspace.root();
+        WALKS_BUILT
             .lock()
             .unwrap()
-            .get(&workspace.paths.graph_dir)
-            .copied()
-            .unwrap_or(0)
+            .iter()
+            .filter_map(|(start, count)| {
+                let rel = start.strip_prefix(root).ok()?;
+                Some((crate::fs_ops::rel_path_text(rel), *count))
+            })
+            .collect()
     }
 
-    pub(super) fn record_tree_walk(workspace: &Workspace) {
-        *TREE_WALKS
+    pub(crate) fn record_walk_built(start: &Path) {
+        *WALKS_BUILT
             .lock()
             .unwrap()
-            .entry(workspace.paths.graph_dir.clone())
+            .entry(start.to_path_buf())
             .or_default() += 1;
     }
 
@@ -937,7 +948,29 @@ pub mod listing_limit_test_hooks {
     }
 
     pub(super) fn record_listed_file_read(key: &Path, rel: &str) {
-        *LISTED_FILE_READS
+        record_path_read(&LISTED_FILE_READS, key, rel);
+    }
+
+    static LISTED_FILE_LISTINGS: LazyLock<Mutex<PathReads>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// How many times a [`super::ListedFiles`] of `workspace` has listed each
+    /// directory, `""` for the root, each counted as its listing is read.
+    pub fn listed_file_listings(workspace: &Workspace) -> BTreeMap<String, usize> {
+        LISTED_FILE_LISTINGS
+            .lock()
+            .unwrap()
+            .get(&workspace.paths.graph_dir)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_listed_file_listing(key: &Path, dir: &str) {
+        record_path_read(&LISTED_FILE_LISTINGS, key, dir);
+    }
+
+    fn record_path_read(reads: &Mutex<PathReads>, key: &Path, rel: &str) {
+        *reads
             .lock()
             .unwrap()
             .entry(key.to_path_buf())
@@ -2506,6 +2539,10 @@ impl Workspace {
     /// semantic graph does not surface dependency trees as nodes. The
     /// raw `list_tree_unified` stays unfiltered for the editor's
     /// on-demand open-inside-a-noisy-dir path.
+    ///
+    /// [`ListedFiles`] answers, path by path and with no walk, whether this
+    /// lists a path as a file: a change to what this walk enters or lists
+    /// is a change to what it must answer, and its tests compare the two.
     pub fn list_tree_filtered_unified(&self) -> Result<Vec<TreeEntry>> {
         self.list_tree_filtered_unified_cancelable(None)
     }
@@ -2516,8 +2553,6 @@ impl Workspace {
         &self,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TreeEntry>> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        listing_limit_test_hooks::record_tree_walk(self);
         let policy = self.scope_policy();
         #[cfg(any(test, feature = "test-hooks"))]
         let limit = listing_limit_test_hooks::tree_walk_limit(self);
@@ -5918,6 +5953,10 @@ struct ListedNames {
     /// Entry names by directory path, `""` for the root; `None` for a
     /// directory that could not be listed.
     parents: HashMap<String, Option<HashSet<std::ffi::OsString>>>,
+    /// The key the test hooks count this value's listings under, set by a
+    /// [`ListedFiles`] that owns it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    hooks_key: Option<std::path::PathBuf>,
 }
 
 impl ListedNames {
@@ -5925,6 +5964,8 @@ impl ListedNames {
         Self {
             dir,
             parents: HashMap::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            hooks_key: None,
         }
     }
 
@@ -5936,6 +5977,8 @@ impl ListedNames {
     /// alone.
     fn lists(&mut self, rel: &str) -> Option<bool> {
         let dir = &self.dir;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let hooks_key = self.hooks_key.as_deref();
         let mut start = 0;
         loop {
             let end = rel[start..].find('/').map_or(rel.len(), |at| start + at);
@@ -5943,7 +5986,13 @@ impl ListedNames {
             let names = self
                 .parents
                 .entry(parent.to_owned())
-                .or_insert_with(|| list_names(dir, parent))
+                .or_insert_with(|| {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(key) = hooks_key {
+                        listing_limit_test_hooks::record_listed_file_listing(key, parent);
+                    }
+                    list_names(dir, parent)
+                })
                 .as_ref()?;
             if !names.contains(std::ffi::OsStr::new(&rel[start..end])) {
                 return Some(false);
