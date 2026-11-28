@@ -73,13 +73,12 @@ async function writeCurrentTerminalPrefs(page, token, changes) {
       const got = await fetch("/api/config", { headers });
       if (!got.ok) throw new Error(`GET /api/config -> ${got.status}`);
       const config = await got.json();
-      const { ghostty: _legacy, ...terminal } = config.preferences.terminal;
       const response = await fetch("/api/config", {
         method: "PATCH",
         headers,
         body: JSON.stringify({
           expected_revision: config.revision,
-          preferences: { terminal: { ...terminal, ...patch } },
+          preferences: { terminal: { ...config.preferences.terminal, ...patch } },
         }),
       });
       if (!response.ok) throw new Error(`PATCH /api/config -> ${response.status}`);
@@ -138,7 +137,6 @@ export async function assertTerminalPrefs(ctx, expected, { expectMissingFile = f
 }
 
 export async function restoreTerminalPrefs(ctx, page, token, original) {
-  const { ghostty: _legacy, ...current } = original;
   // A read leaves these three out while they are unset, and a write is laid
   // over the stored object, so each is named with the value that clears it:
   // otherwise a profile or a default set since the read would be written back.
@@ -147,13 +145,12 @@ export async function restoreTerminalPrefs(ctx, page, token, original) {
     profiles: original.profiles ?? [],
     default_profile: original.default_profile ?? null,
   };
-  await writeTerminalPrefs(page, token, { ...current, ...optional });
+  await writeTerminalPrefs(page, token, { ...original, ...optional });
   await assertTerminalPrefs(ctx, { mouse_capture: original.mouse_capture, ...optional });
 }
 
-// Writes the terminal preferences back as read, without the retired key the
-// server refuses, and proves the canonical response omits it before opening a
-// fresh Ghostty surface.
+// Writes the terminal preferences back as read and proves the canonical
+// response omits the retired key before opening a fresh Ghostty surface.
 export async function openConfiguredTerminal(ctx, page, cs, windowId, name, newArgs = []) {
   const token = new URL(ctx.serverUrl).searchParams.get("t") ?? "";
   await page.evaluate(async ({ token }) => {
@@ -162,12 +159,11 @@ export async function openConfiguredTerminal(ctx, page, cs, windowId, name, newA
     const got = await fetch("/api/config", { headers });
     if (!got.ok) throw new Error(`GET /api/config -> ${got.status}`);
     const config = await got.json();
-    const { ghostty: _legacy, ...current } = config.preferences.terminal;
     const response = await fetch("/api/config", {
       method: "PATCH", headers,
       body: JSON.stringify({
         expected_revision: config.revision,
-        preferences: { terminal: current },
+        preferences: { terminal: config.preferences.terminal },
       }),
     });
     if (!response.ok) throw new Error(`terminal PATCH -> ${response.status}`);

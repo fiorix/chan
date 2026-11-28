@@ -12,16 +12,15 @@ for (const ghostty of [true, false, undefined, null]) {
   });
 }
 
-// The first read carries the retired key, as an older server's answer did,
-// so a write that echoed what it read would carry it too.
-function openFixture(t, { echo = false, surface = true, status = 200 } = {}) {
+// `servesRetiredKey` models a server that serves the retired key on every
+// read and accepts it back, which only the canonical readback catches.
+function openFixture(t, { servesRetiredKey = false, surface = true, status = 200 } = {}) {
   const requests = [], commands = [];
-  let reads = 0;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     requests.push({ url, ...options });
     if (options.method === "PATCH") return new Response(null, { status });
     const terminal = { mouse_capture: true };
-    if (echo || reads++ === 0) terminal.ghostty = false;
+    if (servesRetiredKey) terminal.ghostty = false;
     return Response.json({ revision: 3, preferences: { terminal } });
   });
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
@@ -45,18 +44,17 @@ function openFixture(t, { echo = false, surface = true, status = 200 } = {}) {
   };
 }
 
-test("a configured terminal writes without the retired key it read, and opens Ghostty", async (t) => {
+test("a configured terminal writes back what it read, and opens Ghostty", async (t) => {
   const f = openFixture(t);
   assert.deepEqual(await openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), f.row);
   assert.equal(f.requests.length, 3);
-  assert.equal(Object.hasOwn(JSON.parse(f.requests[1].body).preferences.terminal, "ghostty"), false);
-  assert.equal(JSON.parse(f.requests[1].body).preferences.terminal.mouse_capture, true);
-  assert.equal(JSON.parse(f.requests[1].body).expected_revision, 3);
+  assert.deepEqual(JSON.parse(f.requests[1].body),
+    { expected_revision: 3, preferences: { terminal: { mouse_capture: true } } });
   assert.deepEqual(f.commands, [["new", "--tab-name", "legacy"], ["list", "--json"]]);
 });
 
-test("a retained retired key fails canonical readback before spawn", async (t) => {
-  const f = openFixture(t, { echo: true });
+test("a served retired key fails canonical readback before spawn", async (t) => {
+  const f = openFixture(t, { servesRetiredKey: true });
   await assert.rejects(openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), /survived canonical readback/);
   assert.deepEqual(f.commands, []);
 });
@@ -105,8 +103,8 @@ function patchFixture(t, terminal) {
   return { page, body: () => patchBody };
 }
 
-test("ordinary PATCH drops an inherited retired key and preserves unrelated preferences", async (t) => {
-  const f = patchFixture(t, { ghostty: false, mouse_capture: true, program_status: false });
+test("ordinary PATCH preserves the preferences it does not name", async (t) => {
+  const f = patchFixture(t, { mouse_capture: true, program_status: false });
   await writeTerminalPrefs(f.page, "", { program_status: true });
   assert.deepEqual(f.body(), {
     expected_revision: 7,
@@ -114,16 +112,16 @@ test("ordinary PATCH drops an inherited retired key and preserves unrelated pref
   });
 });
 
-test("restoring preferences strips an inherited retired key without losing original values", async (t) => {
-  const original = { ghostty: false, mouse_capture: false, secret_masking: true, program_status: false };
-  const f = patchFixture(t, { ghostty: true, mouse_capture: true, secret_masking: false, program_status: true });
+test("restoring preferences writes the original values over the current ones", async (t) => {
+  const original = { mouse_capture: false, secret_masking: true, program_status: false };
+  const f = patchFixture(t, { mouse_capture: true, secret_masking: false, program_status: true });
   const ctx = prefsFixture(t, "[terminal]\nmouse_capture = false\nsecret_masking = true\n");
   await restoreTerminalPrefs(ctx, f.page, "", original);
   assert.deepEqual(f.body(), {
     expected_revision: 7,
     preferences: { terminal: { mouse_capture: false, secret_masking: true, program_status: false, profiles: [], default_profile: null } },
   });
-  assert.deepEqual(original, { ghostty: false, mouse_capture: false, secret_masking: true, program_status: false });
+  assert.deepEqual(original, { mouse_capture: false, secret_masking: true, program_status: false });
 });
 
 const RECORDER = { id: "recorder", name: "Recorder", program: "/bin/sh", args: ["/gone/shell.sh"], kind: "posix", hidden: false };
