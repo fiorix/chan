@@ -89,6 +89,16 @@ describe.each(CHORDS)("%s", (_name, userAgent, init) => {
     ]);
   });
 
+  // The page runs on after the loss and writes other keys, such as its layout
+  // snapshot, so the storage a Reload finds is rarely empty.
+  test("reports it gone while session storage holds the page's later keys", () => {
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem("chan.layout.reload:w-1", "{}");
+    expect(press(userAgent, init, () => window.sessionStorage)).toEqual([
+      { cmd: "reload_window", args: { tokenStored: false } },
+    ]);
+  });
+
   test("reports it gone when session storage cannot be read", () => {
     const denied = () => {
       throw new DOMException("The operation is insecure.", "SecurityError");
