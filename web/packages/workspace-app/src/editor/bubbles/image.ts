@@ -115,6 +115,7 @@ export function openImageBubble(opts: ImageBubbleOpts): ImageBubbleHandle {
   const shell = openBubbleShell({
     host: anchor.el,
     className: "md-image-bubble cm-bubble",
+    onDismiss: dismiss,
   });
   let query = opts.initialQuery;
   let triggerEnd = opts.triggerEnd;

@@ -199,6 +199,7 @@ export function openWikiBubble(opts: WikiBubbleOpts): WikiBubbleHandle {
   const shell = openBubbleShell({
     host: anchor.el,
     className: "md-wiki-bubble cm-bubble",
+    onDismiss: dismiss,
   });
 
   let query = opts.initialQuery;

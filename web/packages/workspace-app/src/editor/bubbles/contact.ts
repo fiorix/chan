@@ -68,6 +68,7 @@ export function openContactBubble(opts: ContactBubbleOpts): ContactBubbleHandle 
   const shell = openBubbleShell({
     host: anchor.el,
     className: "md-contact-bubble cm-bubble",
+    onDismiss: dismiss,
   });
   let query = opts.initialQuery;
   let triggerEnd = opts.triggerEnd;

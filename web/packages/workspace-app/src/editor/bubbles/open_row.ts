@@ -129,7 +129,12 @@ export interface LinkBubbleOpts {
 export function openLinkBubble(opts: LinkBubbleOpts): BubbleHandle | null {
   const hit = openRowFor(opts.url, null, Boolean(opts.onOpenLink));
   if (!hit) return null;
-  const shell = openBubbleShell({ host: opts.host, anchor: opts.anchor, className: "md-wiki-bubble cm-bubble" });
+  const shell = openBubbleShell({
+    host: opts.host,
+    anchor: opts.anchor,
+    className: "md-wiki-bubble cm-bubble",
+    onDismiss: () => dismiss(),
+  });
   const list = document.createElement("div");
   list.className = "md-bubble-list";
   const row = document.createElement("div");
@@ -146,7 +151,6 @@ export function openLinkBubble(opts: LinkBubbleOpts): BubbleHandle | null {
   const dismiss = (): void => {
     if (!alive) return;
     alive = false;
-    document.removeEventListener("mousedown", onOutsidePress, true);
     shell.dismiss();
     opts.onDismiss?.();
   };
@@ -154,18 +158,6 @@ export function openLinkBubble(opts: LinkBubbleOpts): BubbleHandle | null {
     openRowTarget(hit, opts.onOpenLink);
     dismiss();
   };
-  // The shell removes itself on a press outside it and its host but tells
-  // no one, so the same rule closes the handle too, or its owner would keep
-  // routing keys to a drop-down that is gone. Deferred a tick, as the
-  // shell's, so the press that opened the drop-down does not close it.
-  const onOutsidePress = (e: MouseEvent): void => {
-    const t = e.target as Node | null;
-    if (t && (shell.wrap.contains(t) || opts.host.contains(t))) return;
-    dismiss();
-  };
-  window.setTimeout(() => {
-    if (alive) document.addEventListener("mousedown", onOutsidePress, true);
-  }, 0);
 
   row.addEventListener("mousedown", (e) => {
     e.preventDefault();
