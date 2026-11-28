@@ -76,6 +76,10 @@ const OPENED = [[LINK_URL, "_blank", "noopener,noreferrer"]];
 const LEG_BODY = { area: AREA_BODY, path: PATH_BODY };
 const LEG_COUNT = 14;
 const SEARCH_INPUT = ".search .head input";
+// The popover's gap between a drop-down and the element it sits under
+// (positionPopover in the app's editor/extensions/popover.ts). The runner's
+// 1600px wide viewport leaves room for it at the element's left edge.
+const DROP_DOWN_GAP = 8;
 
 async function settle(page) {
   await page.evaluate(() => new Promise((resolve) => {
@@ -171,27 +175,32 @@ async function takeProbe(page) {
 }
 
 /// The drop-downs showing: each one's rows as text (the OPEN tag and the
-/// target as written), its copy button, whether it sits under the element
-/// `anchorQuery` names (the link, or an area's image), and the styles only
-/// the app's stylesheet gives it.
+/// target as written), its copy button, its place against the element
+/// `anchorQuery` names (the link, or an area's image) as the gap from that
+/// element's bottom to its top and the offset of its left edge from that
+/// element's, whether that is where the popover puts it (DROP_DOWN_GAP
+/// under the element, at its left edge, within a pixel), and the styles
+/// only the app's stylesheet gives it.
 async function dropDowns(page, anchorQuery) {
-  return page.evaluate((query) => {
-    const linkBox = document.querySelector(query)?.getBoundingClientRect() ?? null;
+  return page.evaluate((query, gap) => {
+    const anchorBox = document.querySelector(query)?.getBoundingClientRect() ?? null;
     return [...document.querySelectorAll(".md-bubble")].map((wrap) => {
       const box = wrap.getBoundingClientRect();
       const style = getComputedStyle(wrap);
       const copy = wrap.querySelector(".copy-btn");
       const copyStyle = copy ? getComputedStyle(copy) : null;
+      const place = anchorBox ? { gap: box.top - anchorBox.bottom, left: box.left - anchorBox.left } : null;
       return {
         rows: [...wrap.querySelectorAll(".md-bubble-row")]
           .map((row) => [...row.querySelectorAll(":scope > span")].map((span) => span.textContent)),
         copy: Boolean(copy),
-        underLink: Boolean(linkBox && box.top >= linkBox.bottom - 1),
+        place,
+        underLink: Boolean(place && Math.abs(place.gap - gap) <= 1 && Math.abs(place.left) <= 1),
         style: { borderRadius: style.borderRadius, minWidth: style.minWidth, boxShadow: style.boxShadow },
         copyStyle: copyStyle ? { borderTopWidth: copyStyle.borderTopWidth, borderRadius: copyStyle.borderTopLeftRadius } : null,
       };
     });
-  }, anchorQuery);
+  }, anchorQuery, DROP_DOWN_GAP);
 }
 
 /// Where the page is: its origin and path (the app keeps its layout in the
@@ -278,7 +287,9 @@ async function runSurvey(ctx, directory, save) {
       return;
     }
     if (shown[0].copy !== copy) result.failures.push(`the drop-down ${copy ? "lacks" : "carries"} a copy button`);
-    if (!shown[0].underLink) result.failures.push("the drop-down is not under the link");
+    if (!shown[0].underLink) {
+      result.failures.push(`the drop-down is not ${DROP_DOWN_GAP}px under the link at its left edge: ${JSON.stringify(shown[0].place)}`);
+    }
   }
 
   function expectClicks(result, clicks, label, mods = {}) {
