@@ -1124,4 +1124,115 @@ describe("a link in a survey's body", () => {
     expect(wrap, "the click shows the drop-down").not.toBeNull();
     expect({ top: wrap!.style.top, left: wrap!.style.left }, "8px under the image, at its left edge").toEqual({ top: "168px", left: "40px" });
   });
+
+  describe("an image map's area and the images that use its map", () => {
+    const MAP = `<map name="m"><area href="${URL}" shape="rect" coords="0,0,9,9"></map>`;
+    const mapImage = (name: string) => `<img src="https://example.com/${name}.png" usemap="#m" width="120" height="60">`;
+
+    /// A 120 by 60 box at `left`, `top` in the viewport, for an image jsdom
+    /// lays out none for.
+    const boxAt = (left: number, top: number) => () =>
+      ({ x: left, y: top, left, top, right: left + 120, bottom: top + 60, width: 120, height: 60, toJSON: () => ({}) }) as DOMRect;
+
+    function dropDownAt(): { top: string; left: string } | null {
+      const wrap = document.querySelector<HTMLElement>(".md-bubble");
+      return wrap ? { top: wrap.style.top, left: wrap.style.left } : null;
+    }
+
+    /// The click an engine fires for Enter on a focused area: no press
+    /// before it and no point in the viewport.
+    async function keyClickOn(el: Element): Promise<void> {
+      (el as HTMLElement).focus();
+      el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail: 0 }));
+      await settle();
+    }
+
+    function mapImages(card: HTMLElement): HTMLImageElement[] {
+      return [...card.querySelectorAll<HTMLImageElement>(".survey-body img[usemap='#m']")];
+    }
+
+    test("two images share one map: the drop-down sits under the image the press landed in", async () => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await clickOn(card.querySelector(".survey-body area")!, { clientX: 450, clientY: 330 });
+      expect(dropDownAt(), "8px under the second image, at its left edge").toEqual({ top: "368px", left: "400px" });
+    });
+
+    test("with the drop-down open under one image, a press in the other moves it there, and a press in the same image keeps it", async () => {
+      const card = await linkedSurvey(`Two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders both images").toBe(2);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      const area = card.querySelector(".survey-body area")!;
+      await clickOn(area, { clientX: 50, clientY: 110 });
+      const first = document.querySelector(".md-bubble");
+      expect(dropDownAt(), "precondition: under the first image").toEqual({ top: "168px", left: "40px" });
+      await clickOn(area, { clientX: 60, clientY: 120 });
+      expect(document.querySelector(".md-bubble"), "a press in the same image keeps the drop-down").toBe(first);
+      await clickOn(area, { clientX: 450, clientY: 330 });
+      expect(dropDowns(), "one drop-down").toEqual([[["OPEN", URL]]]);
+      expect(dropDownAt(), "8px under the second image, at its left edge").toEqual({ top: "368px", left: "400px" });
+    });
+
+    // A press on the other area closes the drop-down as a press outside its
+    // link before the click arrives; a click with no press before it, as
+    // assistive technology activates an area, reaches the overlay with the
+    // drop-down still open.
+    test.each([
+      ["a press in it", (area: Element) => clickOn(area, { clientX: 110, clientY: 110 })],
+      ["a click with no press before it", async (area: Element) => {
+        area.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail: 0 }));
+        await settle();
+      }],
+    ])("two areas of one map in one image: %s on the other shows its own target under the image", async (_, click) => {
+      const other = "https://example.com/other";
+      const card = await linkedSurvey(
+        `One: ${mapImage("a")}<map name="m"><area href="${URL}" shape="rect" coords="0,0,60,60"><area href="${other}" shape="rect" coords="60,0,120,60"></map>`,
+      );
+      const images = mapImages(card);
+      const areas = card.querySelectorAll(".survey-body area");
+      expect({ images: images.length, areas: areas.length }, "the body renders the image and both areas").toEqual({ images: 1, areas: 2 });
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      await clickOn(areas[0], { clientX: 50, clientY: 110 });
+      expect(dropDowns(), "precondition: the first area's target").toEqual([[["OPEN", URL]]]);
+      await click(areas[1]);
+      expect(dropDowns(), "the second area's target, in one drop-down").toEqual([[["OPEN", other]]]);
+      expect(dropDownAt(), "8px under the image, at its left edge").toEqual({ top: "168px", left: "40px" });
+    });
+
+    test("a click with no point in an image sits under the first image in the body that uses the map, never an image that uses none", async () => {
+      const earlier = document.createElement("img");
+      earlier.getBoundingClientRect = boxAt(600, 500);
+      document.body.append(earlier);
+      const card = await linkedSurvey(`Plain: <img src="https://example.com/p.png" width="120" height="60"> two: ${mapImage("a")} ${mapImage("b")}${MAP}`);
+      const plain = card.querySelector<HTMLImageElement>(".survey-body img:not([usemap])");
+      const images = mapImages(card);
+      expect({ plain: Boolean(plain), images: images.length }, "the body renders the plain image and both map images").toEqual({ plain: true, images: 2 });
+      plain!.getBoundingClientRect = boxAt(700, 50);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(card.querySelector(".survey-body area")!);
+      expect(dropDownAt(), "8px under the first image that uses the map").toEqual({ top: "168px", left: "40px" });
+    });
+
+    test.each([
+      ["a press in the body's image", (area: Element) => clickOn(area, { clientX: 50, clientY: 110 })],
+      ["a click with no point in an image", (area: Element) => keyClickOn(area)],
+    ])("an image elsewhere in the document that names the same map does not anchor the drop-down (%s)", async (_, click) => {
+      const elsewhere = document.createElement("img");
+      elsewhere.setAttribute("usemap", "#m");
+      elsewhere.getBoundingClientRect = boxAt(600, 500);
+      document.body.append(elsewhere);
+      const card = await linkedSurvey(`A map: ${mapImage("a")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders its image").toBe(1);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      await click(card.querySelector(".survey-body area")!);
+      expect(dropDownAt(), "8px under the body's own image").toEqual({ top: "168px", left: "40px" });
+    });
+  });
 });

@@ -103,8 +103,13 @@ export function openRowTarget(hit: OpenRow, openPath?: OpenPath): void {
 }
 
 export interface LinkBubbleOpts {
-  /// The element the drop-down sits under: the pressed link.
+  /// The pressed link. A press on it keeps the drop-down, which sits
+  /// under it unless `anchor` is given.
   host: Element;
+  /// The element the drop-down sits under in place of the link, for a
+  /// link drawn in another element's box: the image an image map's area
+  /// was pressed in.
+  anchor?: Element;
   /// The link's target as written.
   url: string;
   /// Opens a workspace path; without it a path link gets no drop-down.
@@ -124,7 +129,7 @@ export interface LinkBubbleOpts {
 export function openLinkBubble(opts: LinkBubbleOpts): BubbleHandle | null {
   const hit = openRowFor(opts.url, null, Boolean(opts.onOpenLink));
   if (!hit) return null;
-  const shell = openBubbleShell({ host: opts.host, className: "md-wiki-bubble cm-bubble" });
+  const shell = openBubbleShell({ host: opts.host, anchor: opts.anchor, className: "md-wiki-bubble cm-bubble" });
   const list = document.createElement("div");
   list.className = "md-bubble-list";
   const row = document.createElement("div");

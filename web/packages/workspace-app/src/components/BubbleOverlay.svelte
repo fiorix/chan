@@ -256,7 +256,7 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
   const openPath: OpenPath = (target) => void openLinkTarget(target);
-  let linkMenu: { link: Element; handle: BubbleHandle } | null = null;
+  let linkMenu: { link: Element; anchor: Element; handle: BubbleHandle } | null = null;
 
   function isLink(el: Element): boolean {
     switch (el.namespaceURI) {
@@ -283,6 +283,23 @@
       if (isLink(el)) return el;
     }
     return null;
+  }
+
+  // An image map's area has no box of its own (an engine lays out none for
+  // it, so its rect is all zeros): it is drawn in every image whose usemap
+  // names its map. Its drop-down sits under the body's image the click
+  // landed in, or, for a click with no point in one (an engine's click for
+  // Enter on a focused area), under the first such image in the body.
+  function anchorOf(link: Element, e: MouseEvent): Element {
+    if (!(link instanceof HTMLAreaElement) || !body) return link;
+    const map = link.closest("map");
+    const names = [map?.name, map?.id].filter(Boolean).map((name) => `#${name}`);
+    const images = [...body.querySelectorAll("img")].filter((img) => names.includes(img.getAttribute("usemap") ?? ""));
+    const pressed = images.find((img) => {
+      const box = img.getBoundingClientRect();
+      return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom;
+    });
+    return pressed ?? images[0] ?? link;
   }
 
   // The survey holds the keyboard where the keyboard's owner lets its card
@@ -314,18 +331,21 @@
       return;
     }
     // A second click on the link keeps its drop-down, as the editor's
-    // caret staying in the link does.
-    if (linkMenu?.link === link) return;
+    // caret staying in the link does; an area's second click in another
+    // image that uses its map moves the drop-down there.
+    const anchor = anchorOf(link, e);
+    if (linkMenu?.link === link && linkMenu.anchor === anchor) return;
     closeLinkMenu();
     const handle = openLinkBubble({
       host: link,
+      anchor,
       url: href,
       onOpenLink: opensPaths ? openPath : undefined,
       onDismiss: () => {
         if (linkMenu?.handle === handle) linkMenu = null;
       },
     });
-    if (handle) linkMenu = { link, handle };
+    if (handle) linkMenu = { link, anchor, handle };
   }
 
   function onBodyAuxclick(e: MouseEvent): void {
