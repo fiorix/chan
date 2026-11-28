@@ -343,7 +343,12 @@ mod tests {
         label: &str,
         url: &str,
     ) -> tauri::WebviewWindow<tauri::test::MockRuntime> {
+        // A webview's build creates its data directory, by default the app's
+        // own under the user's home. The mock runtime never opens it, so a
+        // directory that lives only through the build is enough.
+        let data = tempfile::tempdir().expect("webview data directory");
         WebviewWindowBuilder::new(app, label, WebviewUrl::External(url.parse().unwrap()))
+            .data_directory(data.path().to_path_buf())
             .build()
             .expect("mock webview window")
     }

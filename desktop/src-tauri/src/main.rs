@@ -15568,7 +15568,8 @@ mod tests {
         /// command reads it under the name its parameter takes in IPC. Invoked
         /// through the mock runtime's IPC dispatch from the local window's own
         /// page, past the app's real ACL, the reading decides whether the
-        /// Reload reaches the local watcher.
+        /// Reload reaches the local watcher, and a page that sends none still
+        /// reaches the command and reloads in page.
         #[test]
         fn a_page_reports_its_token_to_the_command_by_its_ipc_name() {
             use tauri::ipc::{CallbackFn, InvokeBody};
@@ -15599,11 +15600,15 @@ mod tests {
                 .build(crate::app_context())
                 .expect("mock app builds from the real context");
             app.manage(Arc::clone(&state));
+            // A webview's build creates its data directory, by default the
+            // app's own under the user's home; this one goes with the test's
+            // own chan home. The mock runtime never opens it.
             let window = tauri::WebviewWindowBuilder::new(
                 &app,
                 &label,
                 tauri::WebviewUrl::External(page.clone()),
             )
+            .data_directory(chan_workspace::paths::config_dir().join("webview"))
             .build()
             .expect("mock webview window");
             let invoke = |args: serde_json::Value| {
@@ -15626,6 +15631,13 @@ mod tests {
             assert!(
                 view.take_reload_requests().is_empty(),
                 "a page that holds its token reloads in page"
+            );
+            // A page of an earlier release sends no reading at all.
+            let unstated = invoke(serde_json::json!({}));
+            assert!(unstated.is_ok(), "a page that does not say: {unstated:?}");
+            assert!(
+                view.take_reload_requests().is_empty(),
+                "a page that does not say reloads in page"
             );
             let lost = invoke(serde_json::json!({ "tokenStored": false }));
             assert!(lost.is_ok(), "a page that lost its token: {lost:?}");
