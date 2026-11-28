@@ -18,17 +18,24 @@ import { FRESH_SHELL_RESET_MODES } from "./freshShellReset";
 // tests' models, so the server, its tests and a view's core are compared on
 // the same bytes.
 //
+// The families are generated here (`FAMILIES`), not written by hand: the
+// recorder writes each one whole, its reads and its reading, and the guard
+// fails when the fixture's families are not the ones generated, so a stream
+// dropped from a family, or the reads around its streams changed, is seen.
+//
 // By default this file is the guard: it fails when a recorded reading is not
 // the core's, naming the case, or the family with each stream and split the
-// core reads otherwise, or when the fixture was recorded from another core.
-// With CHAN_RECORD_CORE_MODES=1 it is the recorder: it rewrites each case's
-// and each family's `core` and the `recorded` header in place, keeping the
-// cases and families, their order and their input text, and fails when a
-// family's streams do not all read alike. From the checkout root:
+// core reads otherwise, when the fixture was recorded from another core, or
+// when its families differ from `FAMILIES`. With CHAN_RECORD_CORE_MODES=1 it
+// is the recorder: it rewrites each case's `core` and the `recorded` header
+// in place, keeping the cases, their order and their input text, writes the
+// families from `FAMILIES` with each one's reading, and fails when a family's
+// streams do not all read alike. From the checkout root:
 //
 //   CHAN_RECORD_CORE_MODES=1 npm --prefix web run test -w @chan/workspace-app -- src/terminal/coreScreenModes.test.ts
 //
-// A new case or family is added with `"core": null` and recorded.
+// A new case is added with `"core": null` and recorded; a new family is added
+// to `FAMILIES` and recorded.
 
 // Relative to the package directory vitest runs from.
 const FIXTURE = "../../../crates/chan-library/tests/fixtures/core-screen-modes.json";
@@ -39,7 +46,8 @@ const RECORD_COMMAND =
 
 type Reading = { alternate: boolean; modes: number[] };
 type Case = { name: string; chunks: string[]; core: Reading | null };
-type Family = { name: string; before: string[]; streams: string[]; after: string[]; core: Reading | null };
+type FamilyReads = { name: string; before: string[]; streams: string[]; after: string[] };
+type Family = FamilyReads & { core: Reading | null };
 type Fixture = {
   recorded: { wasm: string; version: string; sha256: string; command: string; date: string };
   format: string;
@@ -51,6 +59,60 @@ type Fixture = {
 // The server's tracked set; `TerminalTab.freshShellModes.test.ts` ties this
 // list to it.
 const TRACKED = [...FRESH_SHELL_RESET_MODES].sort((a, b) => a - b);
+
+/// The fixture's families: streams the core reads alike, each between the
+/// same reads before and after it. They hold the trackers' and the models'
+/// grammar to the core's: the controls passed over inside a sequence and the
+/// parameters a CSI keeps.
+const FAMILIES: FamilyReads[] = (() => {
+  // The alternate screen with mouse tracking on and a frame drawn.
+  const frame = "\x1b[?1049h\x1b[?1000hframe";
+  const off = "\x1b[?1049;1000l";
+  // `byte` inside `off` after its ESC, its `[`, its `?`, the first two
+  // digits, the first parameter, the `;`, and the second parameter.
+  const positions = [1, 2, 3, 5, 7, 8, 12];
+  const inside = (at: number, byte: string) => off.slice(0, at) + byte + off.slice(at);
+  // The C0 controls the core passes over inside a sequence, and DEL: all but
+  // CAN and SUB, which end it, and ESC, which begins another.
+  const passed = [...Array.from({ length: 0x20 }, (_, code) => code).filter((code) => ![0x18, 0x1a, 0x1b].includes(code)), 0x7f]
+    .map((code) => String.fromCharCode(code));
+  const cancels = ["\x18", "\x1a"];
+  const params = (count: number) => "1007;".repeat(count);
+  const past24 = [
+    `\x1b[?${"0;".repeat(30)}1;1049h`,
+    `\x1b[?1049;${params(23)}1000h`,
+    `\x1b[?1000;${params(23)}1049h`,
+    `\x1b[?1049;${params(31)}1000h`,
+    `\x1b[?1049;;${params(22)}1000h`,
+    `\x1b[?;1049;${params(22)}1000h`,
+    `\x1b[?1049;${params(22)}1000;h`,
+  ];
+  const family = (name: string, before: string[], streams: string[], after: string[] = []): FamilyReads => ({ name, before, streams, after });
+  return [
+    family("?1049;1000l with a C0 control or DEL inside it, at each position", [frame],
+      positions.flatMap((at) => passed.map((byte) => inside(at, byte)))),
+    family("?1049;1000l with CAN or SUB inside it, at each position", [frame],
+      positions.flatMap((at) => cancels.map((byte) => inside(at, byte)))),
+    family("?1049;1000l with an ESC inside it, at each position after its ESC", [frame],
+      positions.slice(1).map((at) => inside(at, "\x1b"))),
+    family("?1049;1000l after a doubled ESC", [frame], [`\x1b${off}`]),
+    family("ESC c with a C0 control or DEL between ESC and c", [frame], [...passed, "\x1b"].map((byte) => `\x1b${byte}c`)),
+    family("ESC c with CAN or SUB between ESC and c", [frame], cancels.map((byte) => `\x1b${byte}c`)),
+    family("a grouped switch and mode change past 24 parameters", [], past24),
+    family("a grouped switch and mode change past 24 parameters, then a switch", [], past24, ["\x1b[?1049hframe"]),
+    family("a grouped switch and mode change of 24 parameters", [], [
+      `\x1b[?1049;${params(22)}1000h`,
+      `\x1b[?1000;${params(22)}1049h`,
+      `\x1b[?1049;;${params(21)}1000h`,
+      `\x1b[?1049;${params(21)}1000;h`,
+    ]),
+    family("a switch padded with 300 zeros, CRs or DELs", [], [
+      `\x1b[?${"0".repeat(300)}1049h`,
+      `\x1b[?10${"\r".repeat(300)}49h`,
+      `\x1b[?10${"\x7f".repeat(300)}49h`,
+    ]),
+  ];
+})();
 
 const wasm = readFileSync(WASM);
 const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture;
@@ -126,7 +188,7 @@ function everySplit(stream: string): string[][] {
 
 /// Each stream of `f` and split of it the core reads otherwise than
 /// `reading`, named, with the count of reads; a fresh terminal per read.
-async function familyDifferences(f: Family, reading: Reading): Promise<{ reads: number; differ: string[] }> {
+async function familyDifferences(f: FamilyReads, reading: Reading): Promise<{ reads: number; differ: string[] }> {
   const vt = new GhosttyVt(await WebAssembly.instantiate(vendored, {}));
   const differ: string[] = [];
   let reads = 0;
@@ -186,6 +248,19 @@ describe.skipIf(RECORD)("the recorded readings are the vendored core's", () => {
     expect(new Set(fixture.families.map((f) => f.name)).size, "family names are unique").toBe(fixture.families.length);
   });
 
+  test("the fixture holds the generated families, in order", () => {
+    expect(fixture.families.map((f) => f.name)).toEqual(FAMILIES.map((f) => f.name));
+  });
+
+  // A stream dropped from a family, or the reads around its streams changed,
+  // fails here, where the readings below would still agree with the core.
+  test.for(FAMILIES)("generated family: $name", (generated) => {
+    const recorded = fixture.families.find((f) => f.name === generated.name);
+    expect(recorded, `${generated.name}: in the fixture`).toBeDefined();
+    const { name, before, streams, after } = recorded!;
+    expect({ name, before, streams, after }, `${generated.name}: the fixture's reads are the generated ones`).toEqual(generated);
+  });
+
   // The title is cut short in the report; the messages carry the whole name.
   test.for(fixture.cases)("$name", async (c) => {
     expect(c.core, `${c.name}: recorded`).not.toBeNull();
@@ -204,13 +279,15 @@ describe.runIf(RECORD)("recording the core's readings", () => {
   test("records every case and the core it read them with", async () => {
     expect(fixture.cases.length, "cases to record").toBeGreaterThan(0);
     for (const c of fixture.cases) c.core = await read(c);
-    for (const f of fixture.families) {
+    const families: Family[] = [];
+    for (const f of FAMILIES) {
       const vt = new GhosttyVt(await WebAssembly.instantiate(vendored, {}));
       const reading = readChunks(vt, f.name, [...f.before, f.streams[0]!, ...f.after]);
       const { differ } = await familyDifferences(f, reading);
       expect(differ, `${f.name}: a family's streams all read as its first does, ${JSON.stringify(reading)}`).toEqual([]);
-      f.core = reading;
+      families.push({ ...f, core: reading });
     }
+    fixture.families = families;
     fixture.recorded = {
       wasm: "web/packages/ghostty-web-ng/vendor/ghostty-vt/ghostty-vt.wasm",
       version: core.version,

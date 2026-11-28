@@ -244,10 +244,12 @@ impl ModeChange {
     }
 }
 
-/// A byte the terminal core passes over between an ESC and the byte that
-/// ends its escape: a C0 control it executes there, or DEL, which it
-/// ignores. CAN and SUB cancel the escape and ESC starts a new one, so they
-/// are not among them.
+/// A byte below 0x80 the terminal core passes over between an ESC and the
+/// byte that ends its escape: a C0 control it executes there, or DEL, which
+/// it ignores. CAN and SUB cancel the escape and ESC starts a new one, so
+/// they are not among them. The core also passes over a byte of 0xa0 or
+/// above there, which ends the escape here: one of the differences
+/// [`scan_private_modes`] points at.
 fn passed_over_in_an_escape(byte: u8) -> bool {
     matches!(byte, 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f)
 }
@@ -434,14 +436,18 @@ fn replay_start_screen(mark: &ScreenMark, replay: &[Vec<u8>]) -> Option<bool> {
 /// from `open`, the sequence the output before them left open, and leave
 /// in `open` the one they leave open. This recognizes private-mode toggles
 /// and the reset, not the full terminal grammar, and reads both as the
-/// terminal core reads them. The core passes over a C0 control but CAN and
-/// SUB, or a DEL, anywhere inside an escape or a CSI: between ESC and `c`
-/// or `[`, between `[` and `?`, and among the parameters. CAN and SUB end
-/// the sequence there, and ESC ends it and begins another. A reset is `c`
-/// after any ESC, the one that ends an OSC or DCS string included. A
-/// sequence with more than [`CSI_MAX_PARAMS`] parameters is dropped whole,
-/// and one of fewer is finished whatever its length and however the reads
-/// split it.
+/// terminal core reads them, except for the streams the table test over the
+/// core's recorded readings (`tests/fixtures/core-screen-modes.json`) lists
+/// as known differences (`KNOWN_DIFFERENCES` in the alt-screen tests, by
+/// class in this crate's `design.md`), each with the reading this scan
+/// gives and why. That list is what has been measured, not one known to be
+/// complete. The core passes over a C0 control but CAN and SUB, or a DEL,
+/// anywhere inside an escape or a CSI: between ESC and `c` or `[`, between
+/// `[` and `?`, and among the parameters. CAN and SUB end the sequence
+/// there, and ESC ends it and begins another. A reset is `c` after any ESC,
+/// the one that ends an OSC or DCS string included. A sequence with more
+/// than [`CSI_MAX_PARAMS`] parameters is dropped whole, and one of fewer is
+/// finished whatever its length and however the reads split it.
 fn scan_private_modes(open: &mut OpenSequence, bytes: &[u8], mut change: impl FnMut(ModeChange)) {
     scan_private_mode_sequences(open, bytes, |found, _| change(found));
 }
@@ -17407,6 +17413,37 @@ mod tests {
                         .iter()
                         .map(|read| String::from_utf8_lossy(read))
                         .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // A read that sets or resets a tracked mode and selects no screen
+        // writes the state it leaves too, as a shell's bracketed paste at each
+        // prompt does. A file left naming the set before it would bring back
+        // after a restore a mode the program turned off, or lose one it turned
+        // on.
+        #[test]
+        fn a_mode_change_alone_leaves_its_state_in_the_ring_file() {
+            let store = StoreSim::default();
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            store.serve(&registry);
+            let id = "bracketed-paste";
+            let (session, _pair) = parked_session_without_a_child(&registry, id);
+            let ring = fdstore_ring_fd_name(id, None);
+            let reads: [(&[u8], BTreeSet<u16>); 2] = [
+                (b"\x1b[?2004h", [BRACKETED_PASTE_MODE].into()),
+                (b"\x1b[?2004l", BTreeSet::new()),
+            ];
+            for (read, modes) in reads {
+                session.record_output(read);
+                assert_eq!(
+                    store.stored_ring(&ring).0.terminal_state(),
+                    Some(TerminalState {
+                        alt_screen: false,
+                        private_modes: modes,
+                    }),
+                    "the file names the modes the read {:?} leaves on",
+                    String::from_utf8_lossy(read)
                 );
             }
         }
