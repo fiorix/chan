@@ -1,9 +1,9 @@
 // The retired terminal.ghostty key at the real CLI, HTTP and file boundaries.
 // chan config set and get refuse it as an unknown key, in either spelling and
-// whatever the value, and a preferences PATCH naming it is refused whatever
-// its value, while the same PATCH without it is accepted; no refusal writes
-// a byte. A server.toml that stores it still loads, with one warning per
-// process for a stored false.
+// whatever the value, or with none, and a preferences PATCH naming it is
+// refused whatever its value, while the same PATCH without it is accepted; no
+// refusal writes a byte. A server.toml that stores it still loads, with one
+// warning per process for a stored false.
 // Each arm records its own result so a base run exposes every difference.
 // A fresh server owns the once-per-process warning; earlier checks can have
 // spent the shared server's warning already.
@@ -137,6 +137,23 @@ export default {
       await arm("d-set-invalid", async (row) => {
         await cli(row, ["set", "terminal.ghostty", "maybe"]);
         assertRefused(row);
+      });
+      // With no value, or an empty one, the key is still what the command
+      // gets wrong. Every form runs before any is judged, so a red run
+      // records each form's own answer.
+      await arm("d2-set-no-value", async (row) => {
+        const forms = {
+          "no-value": ["set", "terminal.ghostty"],
+          "equals-empty": ["set", "terminal.ghostty="],
+          "empty-value": ["set", "server.terminal.ghostty", ""],
+        };
+        for (const [form, args] of Object.entries(forms)) await cli(row[form] = {}, args);
+        const failures = [];
+        for (const form of Object.keys(forms)) {
+          try { assertRefused(row[form]); }
+          catch (error) { failures.push(`${form}: ${error.message}`); }
+        }
+        if (failures.length) throw new Error(failures.join("; "));
       });
     } finally {
       replaceFile(configPath, original);

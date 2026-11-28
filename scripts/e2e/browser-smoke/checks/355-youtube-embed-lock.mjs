@@ -703,9 +703,10 @@ export default {
       await cdp.detach().catch(() => {});
       // The document's folder is left to the runner's workspace teardown,
       // which removes it once this check's browser context is closed and the
-      // server has stopped. Removed here, it would be listed again by the
-      // app, which relists a loaded folder when the watcher reports a change
-      // in it, and that listing would fail with a 404.
+      // server has stopped. Removed here, it could be listed again by the
+      // app before this page closes, since the app relists a loaded folder
+      // when the watcher reports a change in it, and that listing fails with
+      // a 404.
       report.verifications = lock.verifications;
       save();
     }

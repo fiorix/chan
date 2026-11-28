@@ -914,6 +914,13 @@ mod tests {
     }
 
     #[test]
+    fn config_split_assignment_rejects_empty_key() {
+        // Refused as empty, not looked up as the unknown key ``.
+        let err = split_assignment("=dark", None).unwrap_err();
+        assert!(err.to_string().contains("key must not be empty"), "{err:#}");
+    }
+
+    #[test]
     fn config_split_assignment_demands_a_value() {
         let err = split_assignment("editor.theme", None).unwrap_err();
         assert!(err.to_string().contains("missing value"));
@@ -1072,6 +1079,28 @@ mod tests {
         });
         let listing: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(listing["server"]["terminal"]["font_size"], 13, "{out}");
+    }
+
+    #[test]
+    fn config_set_key_equals_value_takes_the_short_key() {
+        let _env = test_env::ChanTestEnv::new();
+        let run = |action| {
+            let mut out = Vec::new();
+            config_command(action, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        // The default is 14, so reading 13 back shows this write landed in
+        // the server config under the canonical key.
+        let set = ConfigAction::Set {
+            key: "terminal.font_size=13".into(),
+            value: None,
+        };
+        assert_eq!(run(set), "server.terminal.font_size = 13\n");
+        let get = ConfigAction::Get {
+            key: Some("terminal.font_size".into()),
+            json: false,
+        };
+        assert_eq!(run(get), "13\n");
     }
 
     /// A stdout that refuses every write, as a pipe whose reader has gone.
