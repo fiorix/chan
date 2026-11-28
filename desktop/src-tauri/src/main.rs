@@ -5792,10 +5792,11 @@ fn main() {
     linux_gui_stack::prefer_system_gui_stack();
     // The name the dispatch above read is spent. It goes here, after the
     // GUI-stack re-exec that needs it to dispatch again, so no child of this
-    // process inherits it: `$ARGV0` outranks `argv[0]` in every chan binary's
-    // dispatch, so an inherited `chan-term` (a New Window sibling's) would
-    // turn a `cs` typed in its terminal, or a `chan-files` an `xdg-open` runs,
-    // into a terminal launch.
+    // process inherits it: wherever `$ARGV0` names a process
+    // (`chan_shell::shim_argv0`, on Windows always) it outranks `argv[0]` in
+    // every chan binary's dispatch, so an inherited `chan-term` (a New Window
+    // sibling's) would turn a `cs` typed in its terminal, or a `chan-files` an
+    // `xdg-open` runs, into a terminal launch.
     std::env::remove_var("ARGV0");
     init_tracing();
     // The version alone cannot distinguish a branch build from the previous

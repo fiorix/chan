@@ -291,10 +291,11 @@ fn cs_prefix_match_resolves_terminal_list() {
 
 #[test]
 fn inherited_argv0_does_not_steer_the_alias() {
-    // Off Windows the invoked name arrives in argv[0], so `$ARGV0` is not
-    // consulted at all. A packaged Linux AppImage exports the variable and
-    // every process it starts inherits it, so an inherited value must not be
-    // able to turn `chan` into `cs` or the reverse.
+    // Off Windows the invoked name arrives in argv[0], and `$ARGV0` names a
+    // process only when it runs from the mount `$APPDIR` names. A packaged
+    // Linux AppImage exports the variable and every process it starts
+    // inherits it, so an inherited value must not be able to turn `chan`
+    // into `cs` or the reverse.
     //
     // `chan` invoked as `chan` with ARGV0=cs stays the chan CLI: `terminal`
     // is not one of its subcommands.
@@ -326,6 +327,34 @@ fn inherited_argv0_does_not_steer_the_alias() {
     assert!(
         stderr.contains("CHAN_CONTROL_SOCKET"),
         "ARGV0 must not un-alias cs off Windows, got: {stderr}"
+    );
+}
+
+#[test]
+fn argv0_steers_the_alias_from_its_own_appdir() {
+    // chan's AppImage shim, `exec -a cs "$APPIMAGE"`: the runtime exports
+    // ARGV0=cs and names its mount in APPDIR, and the inner binary runs from
+    // that mount with argv[0] its own path. With APPDIR the built binary's
+    // own directory, `chan` invoked as `chan` with ARGV0=cs is the cs client:
+    // `terminal list` parses and fails on the missing control socket, where
+    // the same run with no APPDIR above is an unknown subcommand.
+    let chan = std::path::Path::new(env!("CARGO_BIN_EXE_chan"));
+    let appdir = chan.parent().expect("the built binary has a directory");
+    let output = command(chan)
+        .args(["terminal", "list"])
+        .env("ARGV0", "cs")
+        .env("APPDIR", appdir)
+        .output()
+        .expect("run chan terminal list with ARGV0=cs from its APPDIR");
+
+    assert!(
+        !output.status.success(),
+        "cs terminal list should fail without a control socket"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CHAN_CONTROL_SOCKET"),
+        "ARGV0 from the binary's own APPDIR must alias chan to cs, got: {stderr}"
     );
 }
 

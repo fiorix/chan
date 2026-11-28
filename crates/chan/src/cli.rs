@@ -1181,41 +1181,29 @@ pub(super) enum ReportsAction {
     },
 }
 
-/// The `$ARGV0` the invoking shim left us, on the one platform that needs it.
-///
-/// Windows cannot hand a child a chosen `argv[0]`: there is no `exec -a` and no
-/// POSIX symlink, so the `chan` / `cs` shims pass the name they were invoked
-/// under in `$ARGV0` instead. Everywhere else the name arrives in `argv[0]`
-/// itself, so the variable is not consulted and an inherited one cannot steer
-/// the alias.
-#[cfg(windows)]
-fn shim_argv0() -> Option<std::ffi::OsString> {
-    std::env::var_os("ARGV0")
-}
-
-/// See the Windows [`shim_argv0`]. Off Windows `argv[0]` is authoritative.
-#[cfg(not(windows))]
-fn shim_argv0() -> Option<std::ffi::OsString> {
-    None
-}
-
 /// Parse process-facing `args` into the clap [`Cli`], resolving the `cs` alias.
 ///
-/// Environment access stays at this edge so [`parse_cli_with_arg0`] keeps the
-/// alias decision deterministic.
+/// The name comes from the `$ARGV0` that names this process, by the rule
+/// chan-desktop's dispatch follows too ([`chan_shell::shim_argv0`]): a Windows
+/// shim's, which has no other way to name the binary, or an AppImage runtime's
+/// for a process that runs from that image's own mount. An `$ARGV0` inherited
+/// from anywhere else cannot steer the alias. Environment access stays at this
+/// edge so [`parse_cli_with_arg0`] keeps the alias decision deterministic.
 pub(super) fn parse_cli<I, T>(args: I) -> Cli
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    parse_cli_with_arg0(shim_argv0(), args)
+    parse_cli_with_arg0(chan_shell::shim_argv0(), args)
 }
 
 /// Parse caller-supplied `args` into the clap [`Cli`] using an explicit shim
-/// name, as [`shim_argv0`] resolves it.
+/// name, as [`chan_shell::shim_argv0`] reads it, or a name chan-desktop's
+/// dispatch already resolved.
 ///
-/// A non-empty shim name wins, because the platform that supplies one cannot
-/// express the name any other way. An absent or empty one falls back to the
+/// A non-empty shim name wins, because it names this process where `argv[0]`
+/// cannot: a Windows shim has no other way to express it, and an AppImage's
+/// `AppRun` drops it. An absent or empty one falls back to the
 /// passed `args`, never the process argv, so chan-desktop can preserve its own
 /// argument source. A `cs` stem parses through chan-shell's own `cs` parser,
 /// keeping every front end on the same help and action surface, so `cs terminal

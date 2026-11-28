@@ -86,13 +86,26 @@ case "$BIN" in
             devserver run --service=none --bind=127.0.0.1 --port="$PORT" \
             >"$LOG" 2>&1 &
         ;;
-    *)
+    *.exe)
+        # Windows has no `exec -a`: chan-desktop.exe reads the name from
+        # ARGV0, as the installed shims set it.
         env "${SCRUB[@]}" \
             ARGV0=chan \
             CHAN_HOME="$TMP_ROOT/chan-home" \
             CHAN_UPDATE_CHECK=0 \
             XDG_RUNTIME_DIR="$TMP_ROOT/runtime" \
             "$BIN" devserver run --service=none --bind=127.0.0.1 --port="$PORT" \
+            >"$LOG" 2>&1 &
+        ;;
+    *)
+        # A plain binary is named by argv[0], as the installed symlinks
+        # name chan-desktop.
+        env "${SCRUB[@]}" \
+            CHAN_HOME="$TMP_ROOT/chan-home" \
+            CHAN_UPDATE_CHECK=0 \
+            XDG_RUNTIME_DIR="$TMP_ROOT/runtime" \
+            bash -c 'exec -a chan "$@"' _ "$BIN" \
+            devserver run --service=none --bind=127.0.0.1 --port="$PORT" \
             >"$LOG" 2>&1 &
         ;;
 esac
