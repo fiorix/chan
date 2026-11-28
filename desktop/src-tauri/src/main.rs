@@ -15599,11 +15599,15 @@ mod tests {
                 .build(crate::app_context())
                 .expect("mock app builds from the real context");
             app.manage(Arc::clone(&state));
+            // A webview's build creates its data directory, by default the
+            // app's own under the user's home; this one goes with the test's
+            // own chan home. The mock runtime never opens it.
             let window = tauri::WebviewWindowBuilder::new(
                 &app,
                 &label,
                 tauri::WebviewUrl::External(page.clone()),
             )
+            .data_directory(chan_workspace::paths::config_dir().join("webview"))
             .build()
             .expect("mock webview window");
             let invoke = |args: serde_json::Value| {
