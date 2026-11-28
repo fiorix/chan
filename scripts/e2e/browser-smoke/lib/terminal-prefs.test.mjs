@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { assertTerminalPrefs, openLegacyConfiguredTerminal, restoreTerminalPrefs, writeTerminalPrefs } from "./terminal-prefs.mjs";
+import { assertTerminalPrefs, openConfiguredTerminal, restoreTerminalPrefs, writeTerminalPrefs } from "./terminal-prefs.mjs";
 
 for (const ghostty of [true, false, undefined, null]) {
   test(`ordinary writes refuse an explicit retired key ${ghostty} before reads`, () => {
@@ -12,21 +12,15 @@ for (const ghostty of [true, false, undefined, null]) {
   });
 }
 
-for (const ghostty of ["false", 0, null]) {
-  test(`legacy writes refuse non-boolean ${JSON.stringify(ghostty)} before reads`, () => {
-    assert.throws(() => openLegacyConfiguredTerminal({}, {}, () => assert.fail("no spawn"), "w", "n", ghostty),
-      /must be a boolean/);
-  });
-}
-
-function legacyFixture(t, { echo = false, surface = true, status = 200 } = {}) {
+// `servesRetiredKey` models a server that serves the retired key on every
+// read and accepts it back, which only the canonical readback catches.
+function openFixture(t, { servesRetiredKey = false, surface = true, status = 200 } = {}) {
   const requests = [], commands = [];
-  let reads = 0;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     requests.push({ url, ...options });
     if (options.method === "PATCH") return new Response(null, { status });
     const terminal = { mouse_capture: true };
-    if (echo || reads++ === 0) terminal.ghostty = false;
+    if (servesRetiredKey) terminal.ghostty = false;
     return Response.json({ revision: 3, preferences: { terminal } });
   });
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
@@ -50,34 +44,30 @@ function legacyFixture(t, { echo = false, surface = true, status = 200 } = {}) {
   };
 }
 
-for (const ghostty of [undefined, true, false]) {
-  test(`legacy ${ghostty} is accepted, absent from readback, and opens Ghostty`, async (t) => {
-    const f = legacyFixture(t);
-    assert.deepEqual(await openLegacyConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy", ghostty), f.row);
-    assert.equal(f.requests.length, 3);
-    assert.equal(JSON.parse(f.requests[1].body).preferences.terminal.ghostty, ghostty);
-    assert.equal(Object.hasOwn(JSON.parse(f.requests[1].body).preferences.terminal, "ghostty"), ghostty !== undefined);
-    assert.equal(JSON.parse(f.requests[1].body).preferences.terminal.mouse_capture, true);
-    assert.equal(JSON.parse(f.requests[1].body).expected_revision, 3);
-    assert.deepEqual(f.commands, [["new", "--tab-name", "legacy"], ["list", "--json"]]);
-  });
-}
+test("a configured terminal writes back what it read, and opens Ghostty", async (t) => {
+  const f = openFixture(t);
+  assert.deepEqual(await openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), f.row);
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(JSON.parse(f.requests[1].body),
+    { expected_revision: 3, preferences: { terminal: { mouse_capture: true } } });
+  assert.deepEqual(f.commands, [["new", "--tab-name", "legacy"], ["list", "--json"]]);
+});
 
-test("a retained legacy key fails canonical readback before spawn", async (t) => {
-  const f = legacyFixture(t, { echo: true });
-  await assert.rejects(openLegacyConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy", false), /survived canonical readback/);
+test("a served retired key fails canonical readback before spawn", async (t) => {
+  const f = openFixture(t, { servesRetiredKey: true });
+  await assert.rejects(openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), /survived canonical readback/);
   assert.deepEqual(f.commands, []);
 });
 
-test("a rejected legacy PATCH fails before spawn", async (t) => {
-  const f = legacyFixture(t, { status: 400 });
-  await assert.rejects(openLegacyConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy", false), /PATCH -> 400/);
+test("a refused PATCH fails before spawn", async (t) => {
+  const f = openFixture(t, { status: 422 });
+  await assert.rejects(openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), /PATCH -> 422/);
   assert.deepEqual(f.commands, []);
 });
 
-test("legacy acceptance without a visible Ghostty canvas is not a pass", async (t) => {
-  const f = legacyFixture(t, { surface: false });
-  await assert.rejects(openLegacyConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy", false), /terminal not attached/);
+test("a write without a visible Ghostty canvas is not a pass", async (t) => {
+  const f = openFixture(t, { surface: false });
+  await assert.rejects(openConfiguredTerminal(f.ctx, f.page, f.cs, "w", "legacy"), /terminal not attached/);
 });
 
 function patchFixture(t, terminal) {
@@ -113,8 +103,8 @@ function patchFixture(t, terminal) {
   return { page, body: () => patchBody };
 }
 
-test("ordinary PATCH drops an inherited retired key and preserves unrelated preferences", async (t) => {
-  const f = patchFixture(t, { ghostty: false, mouse_capture: true, program_status: false });
+test("ordinary PATCH preserves the preferences it does not name", async (t) => {
+  const f = patchFixture(t, { mouse_capture: true, program_status: false });
   await writeTerminalPrefs(f.page, "", { program_status: true });
   assert.deepEqual(f.body(), {
     expected_revision: 7,
@@ -122,16 +112,16 @@ test("ordinary PATCH drops an inherited retired key and preserves unrelated pref
   });
 });
 
-test("restoring preferences strips an inherited retired key without losing original values", async (t) => {
-  const original = { ghostty: false, mouse_capture: false, secret_masking: true, program_status: false };
-  const f = patchFixture(t, { ghostty: true, mouse_capture: true, secret_masking: false, program_status: true });
+test("restoring preferences writes the original values over the current ones", async (t) => {
+  const original = { mouse_capture: false, secret_masking: true, program_status: false };
+  const f = patchFixture(t, { mouse_capture: true, secret_masking: false, program_status: true });
   const ctx = prefsFixture(t, "[terminal]\nmouse_capture = false\nsecret_masking = true\n");
   await restoreTerminalPrefs(ctx, f.page, "", original);
   assert.deepEqual(f.body(), {
     expected_revision: 7,
     preferences: { terminal: { mouse_capture: false, secret_masking: true, program_status: false, profiles: [], default_profile: null } },
   });
-  assert.deepEqual(original, { ghostty: false, mouse_capture: false, secret_masking: true, program_status: false });
+  assert.deepEqual(original, { mouse_capture: false, secret_masking: true, program_status: false });
 });
 
 const RECORDER = { id: "recorder", name: "Recorder", program: "/bin/sh", args: ["/gone/shell.sh"], kind: "posix", hidden: false };

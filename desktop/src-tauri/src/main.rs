@@ -4600,16 +4600,76 @@ fn devserver_card_for_window(feed: &DevserverFeed, label: &str) -> Result<Option
 /// path bypasses the SPA event bus and invokes this command
 /// directly so a SPA-side fault (frozen Svelte runtime, JS error
 /// in the chord handler) doesn't lock the dev affordance away.
+///
+/// `token_stored` says whether the page, as it asked, still held its access
+/// token in session storage, where an in-page reload looks for it; `None`
+/// from a page that does not say.
 #[tauri::command]
-fn reload_window(state: State<Arc<AppState>>, window: tauri::WebviewWindow) -> Result<(), String> {
-    if reload_devserver_window_from_feed(state.inner(), window.label())? {
+fn reload_window(
+    state: State<Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    token_stored: Option<bool>,
+) -> Result<(), String> {
+    if route_window_reload(state.inner(), window.label(), token_stored)? {
         return Ok(());
     }
-    // Tauri 2's `WebviewWindow::eval` runs JS inside the webview;
-    // we use it instead of the missing-in-2 `reload()` method.
+    reload_in_page(&window)
+}
+
+/// Reload `window` in page, through the page's own `location.reload()` rather
+/// than the webview's native reload, so the page reloads as it would by
+/// itself: the same URL with its fragment, and its session storage kept.
+pub(crate) fn reload_in_page<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
     window
         .eval("window.location.reload()")
         .map_err(|e| format!("reloading window: {e}"))
+}
+
+/// Hand a Reload of the window `label` to the window watcher that owns it.
+/// `token_stored` is the page's reading of its stored token (see
+/// [`reload_window`]). `Ok(true)` when a watcher took it and navigates the
+/// window to its record's URL; `Ok(false)` leaves the Reload to the page's own
+/// `location.reload()`.
+fn route_window_reload(
+    state: &Arc<AppState>,
+    label: &str,
+    token_stored: Option<bool>,
+) -> Result<bool, String> {
+    if reload_local_window_from_feed(state, label, token_stored) {
+        return Ok(true);
+    }
+    reload_devserver_window_from_feed(state, label)
+}
+
+/// Ask the local window watcher to navigate this existing native window to
+/// its record's URL, token included, when its page says its stored token is
+/// gone. The page keeps its token only in session storage, which WebKit can
+/// lose with its network process while the page runs on with the token in
+/// memory, so its own reload would come back with none; the record carries the
+/// serving tenant's live token at every snapshot. A page that still holds its
+/// token, or does not say, reloads in page, which keeps what only a reload
+/// keeps: its fragment and the state it left in session storage. A desktop
+/// whose watcher has not started, a label with no record in the local feed
+/// (an off workspace's windows are not in it) and a record with no token (no
+/// tenant serves it yet) leave the Reload in page too.
+fn reload_local_window_from_feed(
+    state: &AppState,
+    label: &str,
+    token_stored: Option<bool>,
+) -> bool {
+    if token_stored != Some(false) || !label.starts_with("local::") {
+        return false;
+    }
+    let (Some(view), Some(embedded)) = (state.local_watcher_view(), state.embedded()) else {
+        return false;
+    };
+    let tokened = embedded
+        .local_window_records()
+        .iter()
+        .any(|record| window_watcher::native_label(record) == label && !record.token.is_empty());
+    tokened && view.request_reload(label)
 }
 
 /// Ask the connection's watcher to retarget this existing native window from
@@ -10240,6 +10300,65 @@ mod tests {
         }
     }
 
+    /// A devserver window's Reload goes to its connection's watcher whatever
+    /// the page says of its stored token: the page's reading decides only a
+    /// local window's Reload.
+    #[test]
+    fn a_devserver_reload_is_routed_whatever_the_page_says_of_its_token() {
+        let state = empty_state();
+        let record = chan_server::WindowRecord {
+            window_id: "w-1".into(),
+            library_id: "lib-fed".into(),
+            kind: chan_server::WindowKind::Terminal,
+            title: "Terminal".into(),
+            ordinal: 1,
+            label: String::new(),
+            workspace_path: None,
+            prefix: "/terminal".into(),
+            token: "tok".into(),
+            persisted: true,
+            connected: true,
+            holders: None,
+            active_transfer: false,
+            control: false,
+            tmux: None,
+            hidden: false,
+            origin: chan_server::WindowOrigin::Native,
+            start_terminal: false,
+        };
+        state.devserver_feed.register_windows(
+            "ds-1".to_string(),
+            Arc::new(Mutex::new(vec![record].into())),
+        );
+        state.devservers.set(
+            "ds-1".to_string(),
+            devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: 1,
+                token: "ds-token".into(),
+                name: "ds".into(),
+                gateway: None,
+            },
+        );
+        let view = Arc::new(window_watcher::WatcherViewState::default());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert("ds-1".to_string(), Arc::clone(&view));
+        for token_stored in [Some(true), None, Some(false)] {
+            assert!(
+                route_window_reload(&state, "lib-fed::w-1", token_stored).expect("routing"),
+                "{token_stored:?}: the devserver's watcher takes the Reload"
+            );
+            assert_eq!(
+                view.take_reload_requests(),
+                std::collections::HashSet::from(["lib-fed::w-1".to_string()]),
+                "{token_stored:?}: the Reload is queued for that window"
+            );
+        }
+    }
+
     #[test]
     fn every_devserver_connect_wires_its_watcher_through_one_helper() {
         const MAIN_RS: &str = include_str!("main.rs");
@@ -15256,6 +15375,189 @@ mod tests {
                 [kept_path],
                 "a close after the shutdown drain turned another workspace off"
             );
+        }
+    }
+
+    /// A Reload of a local window goes to the local window watcher, which
+    /// navigates the window to its record's URL with the serving tenant's
+    /// token, only while the watcher is up and the window's record in the
+    /// local feed carries that token. Every other window reloads in page.
+    mod local_reload {
+        use super::*;
+        use chan_server::WindowKind;
+
+        fn own_home(test: &str) -> bool {
+            embedded::in_own_chan_home(&format!("tests::local_reload::{test}"))
+        }
+
+        /// A desktop over an embedded host with the local window registry
+        /// installed, and the runtime its host was built on.
+        fn desktop() -> (tokio::runtime::Runtime, Arc<AppState>) {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let home = chan_workspace::paths::config_dir();
+            let library =
+                chan_workspace::Library::open_at(home.join("config.toml")).expect("library");
+            let embedded = runtime.block_on(async {
+                let embedded = embedded::EmbeddedServer::for_tests(library).await;
+                embedded.install_local_window_registry_for_tests();
+                embedded
+            });
+            let state = empty_state();
+            assert!(state.embedded.set(embedded).is_ok(), "fresh state");
+            (runtime, state)
+        }
+
+        fn mount_terminal_tenant(runtime: &tokio::runtime::Runtime, state: &AppState) {
+            let embedded = state.embedded().expect("embedded");
+            runtime
+                .block_on(embedded.open_terminal_in(chan_workspace::paths::config_dir()))
+                .expect("mount the shared terminal tenant");
+        }
+
+        /// The token of the record the local feed holds for `label`.
+        fn fed_token(state: &AppState, label: &str) -> Option<String> {
+            state
+                .embedded()
+                .expect("embedded")
+                .local_window_records()
+                .into_iter()
+                .find(|record| window_watcher::native_label(record) == label)
+                .map(|record| record.token)
+        }
+
+        fn mint_terminal_window(state: &AppState) -> String {
+            let window = state
+                .embedded()
+                .expect("embedded")
+                .mint_window(WindowKind::Terminal, None)
+                .expect("mint a terminal window");
+            let label = window_watcher::native_label(&window);
+            assert!(label.starts_with("local::"), "fixture: {label}");
+            label
+        }
+
+        #[test]
+        fn a_local_window_reloads_in_page_without_a_watcher() {
+            if !own_home("a_local_window_reloads_in_page_without_a_watcher") {
+                return;
+            }
+            let (runtime, state) = desktop();
+            mount_terminal_tenant(&runtime, &state);
+            let label = mint_terminal_window(&state);
+            assert!(
+                fed_token(&state, &label).is_some_and(|token| !token.is_empty()),
+                "fixture: the window's record carries its tenant's token"
+            );
+            assert!(
+                !route_window_reload(&state, &label, Some(false)).expect("routing"),
+                "with no local watcher the Reload stays in page"
+            );
+            runtime
+                .block_on(state.embedded().expect("embedded").shutdown_all())
+                .expect("shut the tenants down");
+        }
+
+        /// Only a page that says its stored token is gone is navigated: one
+        /// that still holds it, or does not say, reloads in page, which keeps
+        /// what only a reload keeps, with the watcher up and the record
+        /// tokened.
+        #[test]
+        fn a_page_that_holds_its_token_reloads_in_page() {
+            if !own_home("a_page_that_holds_its_token_reloads_in_page") {
+                return;
+            }
+            let (runtime, state) = desktop();
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            state.set_local_watcher_view(Arc::clone(&view));
+            mount_terminal_tenant(&runtime, &state);
+            let label = mint_terminal_window(&state);
+            assert!(
+                fed_token(&state, &label).is_some_and(|token| !token.is_empty()),
+                "fixture: the window's record carries its tenant's token"
+            );
+            for token_stored in [Some(true), None] {
+                assert!(
+                    !route_window_reload(&state, &label, token_stored).expect("routing"),
+                    "{token_stored:?}: the Reload stays in page"
+                );
+            }
+            assert!(
+                view.take_reload_requests().is_empty(),
+                "a Reload left to the page queues nothing"
+            );
+            assert!(
+                route_window_reload(&state, &label, Some(false)).expect("routing"),
+                "fixture: the watcher takes the same window's Reload once its page has lost its token"
+            );
+            assert_eq!(
+                view.take_reload_requests(),
+                std::collections::HashSet::from([label.clone()]),
+                "fixture: that Reload is queued for the window"
+            );
+            runtime
+                .block_on(state.embedded().expect("embedded").shutdown_all())
+                .expect("shut the tenants down");
+        }
+
+        #[test]
+        fn a_local_window_reloads_through_its_watcher_only_with_a_token() {
+            if !own_home("a_local_window_reloads_through_its_watcher_only_with_a_token") {
+                return;
+            }
+            let (runtime, state) = desktop();
+            let routed =
+                |label: &str| route_window_reload(&state, label, Some(false)).expect("routing");
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            state.set_local_watcher_view(Arc::clone(&view));
+
+            // Minted before the shared terminal tenant is up, the window is in
+            // the feed with no token: no tenant serves it yet.
+            let label = mint_terminal_window(&state);
+            assert_eq!(
+                fed_token(&state, &label).as_deref(),
+                Some(""),
+                "fixture: the record has no token before its tenant is up"
+            );
+            assert!(!routed(&label), "a record with no token reloads in page");
+            assert!(
+                view.take_reload_requests().is_empty(),
+                "a Reload left to the page queues nothing"
+            );
+
+            mount_terminal_tenant(&runtime, &state);
+            assert!(
+                fed_token(&state, &label).is_some_and(|token| !token.is_empty()),
+                "fixture: the record carries its tenant's token once it is up"
+            );
+            assert!(
+                routed(&label),
+                "the local watcher takes the Reload of a tokened local window"
+            );
+            assert_eq!(
+                view.take_reload_requests(),
+                std::collections::HashSet::from([label.clone()]),
+                "the Reload is queued for that window alone"
+            );
+
+            for other in [
+                "local::w-not-in-the-feed",
+                "control-terminal-ds-1",
+                "launcher",
+                "lib-feed::w-1",
+            ] {
+                assert!(!routed(other), "{other} reloads in page");
+            }
+            assert!(
+                view.take_reload_requests().is_empty(),
+                "a Reload left to the page queues nothing"
+            );
+            runtime
+                .block_on(state.embedded().expect("embedded").shutdown_all())
+                .expect("shut the tenants down");
         }
     }
 }

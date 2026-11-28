@@ -12,6 +12,20 @@
 // host element in the editor, which neither of those offer. The
 // helper consolidates viewport placement so each picker shares it.
 
+/// The box `host` is drawn in. An image map's area has no box of its own
+/// (an engine lays out none for it, so its rect is all zeros); it is drawn
+/// in the image whose `usemap` names its map, which anchors the popover in
+/// its place.
+function anchorBox(host: Element): DOMRect {
+  if (host instanceof HTMLAreaElement) {
+    const map = host.closest("map");
+    const names = [map?.name, map?.id].filter(Boolean).map((name) => `#${name}`);
+    const image = [...host.ownerDocument.images].find((img) => names.includes(img.getAttribute("usemap") ?? ""));
+    if (image) return image.getBoundingClientRect();
+  }
+  return host.getBoundingClientRect();
+}
+
 /// Position `popover` relative to `host`, preferring below.
 ///
 /// Call AFTER `popover` is appended to `document.body` and has
@@ -20,14 +34,14 @@
 /// append to the body.
 ///
 /// `popover` must already have `position: absolute` set.
-export function positionPopover(host: HTMLElement, popover: HTMLElement): void {
+export function positionPopover(host: Element, popover: HTMLElement): void {
   // Force layout to read accurate offset dimensions; on first
   // call the popover may have empty content + we still want a
   // reasonable estimate.
   const popH = popover.offsetHeight || 200;
   const popW = popover.offsetWidth || 320;
 
-  const hostRect = host.getBoundingClientRect();
+  const hostRect = anchorBox(host);
   const viewportH =
     typeof window !== "undefined" && window.visualViewport
       ? window.visualViewport.height
@@ -76,7 +90,7 @@ export function positionPopover(host: HTMLElement, popover: HTMLElement): void {
 /// stays visible above the iOS soft keyboard; otherwise fall back
 /// to the standard window resize event.
 export function watchViewport(
-  host: HTMLElement,
+  host: Element,
   popover: HTMLElement,
 ): () => void {
   const onChange = () => positionPopover(host, popover);

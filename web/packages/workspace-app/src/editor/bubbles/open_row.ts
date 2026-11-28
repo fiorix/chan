@@ -104,7 +104,7 @@ export function openRowTarget(hit: OpenRow, openPath?: OpenPath): void {
 
 export interface LinkBubbleOpts {
   /// The element the drop-down sits under: the pressed link.
-  host: HTMLElement;
+  host: Element;
   /// The link's target as written.
   url: string;
   /// Opens a workspace path; without it a path link gets no drop-down.
@@ -167,6 +167,10 @@ export function openLinkBubble(opts: LinkBubbleOpts): BubbleHandle | null {
     e.stopPropagation();
     open();
   });
+  // The drop-down never takes the keyboard, so a press anywhere in it, its
+  // footer and its frame too, leaves the keyboard where it was; the press's
+  // default would focus nothing and drop the keyboard to the page.
+  shell.wrap.addEventListener("mousedown", (e) => e.preventDefault());
 
   return {
     handleKey(event: KeyboardEvent): boolean {

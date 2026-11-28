@@ -319,56 +319,20 @@ const CONFIG_KEYS: &[ConfigKeySpec] = &[
     },
 ];
 
-/// The retired terminal engine choice. Every terminal is Ghostty, so `get`
-/// answers `true` and `set` writes nothing, each with
-/// [`RETIRED_ENGINE_WARNING`], and listings leave the key out. Both are
-/// answered before any config file is read, so neither loads or saves one.
-const RETIRED_ENGINE_KEY: &str = "server.terminal.ghostty";
-
-const RETIRED_ENGINE_WARNING: &str = "warning: `server.terminal.ghostty` is deprecated and \
-     has no effect: every terminal uses Ghostty. Remove it from scripts and server.toml; a \
-     future release will reject it.";
-
-/// `chan config get server.terminal.ghostty`: the value every terminal has.
-fn get_retired_engine_key(
-    out: &mut impl std::io::Write,
-    err: &mut impl std::io::Write,
-) -> Result<()> {
-    writeln!(err, "{RETIRED_ENGINE_WARNING}")?;
-    writeln!(out, "true")?;
-    Ok(())
-}
-
-/// `chan config set server.terminal.ghostty <bool>`: the value keeps the type
-/// check it had, and nothing is written.
-fn set_retired_engine_key(raw: &str, err: &mut impl std::io::Write) -> Result<()> {
-    let spec = ConfigKeySpec {
-        key: RETIRED_ENGINE_KEY,
-        kind: ConfigValueKind::Bool,
-    };
-    parse_config_scalar(spec, raw)?;
-    writeln!(err, "{RETIRED_ENGINE_WARNING}")?;
-    Ok(())
-}
-
 pub(super) fn cmd_config(action: ConfigAction) -> Result<()> {
-    config_command(action, &mut std::io::stdout(), &mut std::io::stderr())
+    config_command(action, &mut std::io::stdout())
 }
 
-/// [`cmd_config`] over the streams it writes, so a test reads which line
-/// goes to which: a script captures `out`, and a warning must not land in it.
-fn config_command(
-    action: ConfigAction,
-    out: &mut impl std::io::Write,
-    err: &mut impl std::io::Write,
-) -> Result<()> {
+/// [`cmd_config`] over the stream it writes, so a test reads what a script
+/// captures.
+fn config_command(action: ConfigAction, out: &mut impl std::io::Write) -> Result<()> {
+    // An unknown key is refused before either file is read, so a file that
+    // does not load cannot answer for it.
     match action {
-        ConfigAction::Get { key: Some(key), .. }
-            if canonical_config_key(&key) == RETIRED_ENGINE_KEY =>
-        {
-            get_retired_engine_key(out, err)
-        }
         ConfigAction::Get { key, json } => {
+            if let Some(key) = key.as_deref().filter(|key| !key.is_empty()) {
+                config_key_spec(&canonical_config_key(key))?;
+            }
             let editor = EditorPrefs::load().context("loading editor preferences")?;
             let server = ServerConfig::load().context("loading server config")?;
             match key.as_deref() {
@@ -394,10 +358,6 @@ fn config_command(
         }
         ConfigAction::Set { key, value } => {
             let (key, raw_value) = split_assignment(&key, value.as_deref())?;
-            let key = canonical_config_key(&key);
-            if key == RETIRED_ENGINE_KEY {
-                return set_retired_engine_key(&raw_value, err);
-            }
             if key.starts_with("server.") {
                 let mut cfg = ServerConfig::load().context("loading server config")?;
                 write_server_config_key(&mut cfg, &key, &raw_value)?;
@@ -414,14 +374,17 @@ fn config_command(
 }
 
 /// Accept both `chan config set k=v` and `chan config set k v`.
-/// Returns `(key, value)`. Bails with a clear message on empty values
-/// so a typo doesn't silently wipe a preference.
+/// Returns `(canonical key, value)`. The key is checked before the value,
+/// so an unknown key is refused as unknown whatever value, or none, came
+/// with it, rather than with a hint to supply a value. Bails with a clear
+/// message on empty values so a typo doesn't silently wipe a preference.
 fn split_assignment(key: &str, value: Option<&str>) -> Result<(String, String)> {
     if let Some(v) = value {
+        let canonical = known_config_key(key)?;
         if v.is_empty() {
             anyhow::bail!("value must not be empty (got `{key}=`)");
         }
-        return Ok((key.to_owned(), v.to_owned()));
+        return Ok((canonical, v.to_owned()));
     }
     if let Some((k, v)) = key.split_once('=') {
         let k = k.trim();
@@ -429,11 +392,13 @@ fn split_assignment(key: &str, value: Option<&str>) -> Result<(String, String)> 
         if k.is_empty() {
             anyhow::bail!("key must not be empty");
         }
+        let canonical = known_config_key(k)?;
         if v.is_empty() {
             anyhow::bail!("value must not be empty (got `{key}`)");
         }
-        return Ok((k.to_owned(), v.to_owned()));
+        return Ok((canonical, v.to_owned()));
     }
+    known_config_key(key)?;
     anyhow::bail!("missing value: use `{key}=VALUE` or `{key} VALUE`")
 }
 
@@ -520,6 +485,14 @@ fn canonical_config_key(key: &str) -> String {
     key.strip_prefix("terminal.")
         .map(|suffix| format!("server.terminal.{suffix}"))
         .unwrap_or_else(|| key.to_owned())
+}
+
+/// The canonical spelling of a key `chan config set` takes, or the
+/// unknown-key refusal.
+fn known_config_key(key: &str) -> Result<String> {
+    let key = canonical_config_key(key);
+    config_key_spec(&key)?;
+    Ok(key)
 }
 
 fn config_key_spec(key: &str) -> Result<ConfigKeySpec> {
@@ -908,10 +881,10 @@ mod tests {
     use crate::test_env;
     use chan_workspace::SearchAggression;
 
-    /// [`config_command`] with both streams thrown away, for a test that
+    /// [`config_command`] with its stream thrown away, for a test that
     /// reads what a command leaves rather than what it prints.
     fn config_quietly(action: ConfigAction) -> Result<()> {
-        config_command(action, &mut std::io::sink(), &mut std::io::sink())
+        config_command(action, &mut std::io::sink())
     }
 
     #[test]
@@ -982,159 +955,121 @@ mod tests {
     }
 
     #[test]
-    fn retired_engine_key_set_warns_and_writes_nothing() {
+    fn retired_engine_key_is_unknown_to_cli_get_and_set() {
         let env = test_env::ChanTestEnv::new();
-        let path = env.home().join("server.toml");
-        for (key, value) in [
-            ("server.terminal.ghostty", Some("true")),
-            ("terminal.ghostty", Some("false")),
-            ("terminal.ghostty=true", None),
-        ] {
-            config_quietly(ConfigAction::Set {
-                key: key.into(),
-                value: value.map(Into::into),
-            })
-            .unwrap_or_else(|error| panic!("{key} {value:?}: {error:#}"));
-        }
-        assert!(
-            !path.exists(),
-            "a set of the retired key created server.toml"
-        );
+        let server = env.home().join("server.toml");
+        let editor = env.home().join("preferences.toml");
+        // Each spelling a script may have kept, with each value set took.
+        let actions = || {
+            let mut actions = Vec::new();
+            for key in ["server.terminal.ghostty", "terminal.ghostty"] {
+                for json in [false, true] {
+                    actions.push(ConfigAction::Get {
+                        key: Some(key.into()),
+                        json,
+                    });
+                }
+            }
+            for (key, value) in [
+                ("server.terminal.ghostty", Some("true")),
+                ("terminal.ghostty", Some("false")),
+                ("terminal.ghostty", Some("maybe")),
+                ("terminal.ghostty=true", None),
+                // With no value, or an empty one, the key is still what the
+                // command gets wrong.
+                ("terminal.ghostty", None),
+                ("terminal.ghostty=", None),
+                ("server.terminal.ghostty", Some("")),
+            ] {
+                actions.push(ConfigAction::Set {
+                    key: key.into(),
+                    value: value.map(Into::into),
+                });
+            }
+            actions
+        };
 
-        // A file that holds the key keeps every byte, and so does one that
-        // does not load: the set reads no file.
-        for body in [
-            "[terminal]\nghostty = false\nfont_size = 12\n",
-            "terminal = = =\n",
+        // No files, a server.toml that holds the key, and two files that do
+        // not load: each is left as it was, and the refusal reads neither,
+        // since a file that does not load would fail the command first.
+        for files in [
+            None,
+            Some((
+                "[terminal]\nghostty = false\nfont_size = 12\n",
+                "theme = \"dark\"\n",
+            )),
+            Some(("terminal = = =\n", "theme = = =\n")),
         ] {
-            std::fs::write(&path, body).unwrap();
-            for value in ["true", "false"] {
-                config_quietly(ConfigAction::Set {
-                    key: "terminal.ghostty".into(),
-                    value: Some(value.into()),
-                })
-                .unwrap();
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            if let Some((server_body, editor_body)) = files {
+                std::fs::write(&server, server_body).unwrap();
+                std::fs::write(&editor, editor_body).unwrap();
+            }
+            for action in actions() {
+                let label = format!("{action:?} over {files:?}");
+                let mut out = Vec::new();
+                let error = config_command(action, &mut out)
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                assert!(
+                    error.as_deref().is_some_and(
+                        |error| error.contains("unknown key `server.terminal.ghostty`")
+                    ),
+                    "{label}: {error:?}"
+                );
+                assert!(out.is_empty(), "{label}: {out:?}");
+                assert_eq!(
+                    std::fs::read_to_string(&server).ok().as_deref(),
+                    files.map(|(body, _)| body),
+                    "{label}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&editor).ok().as_deref(),
+                    files.map(|(_, body)| body),
+                    "{label}"
+                );
             }
         }
-
-        let mut err = Vec::new();
-        set_retired_engine_key("false", &mut err).unwrap();
-        assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("{RETIRED_ENGINE_WARNING}\n")
-        );
-        for word in ["deprecated", "no effect", "Remove it", "will reject"] {
-            assert!(RETIRED_ENGINE_WARNING.contains(word), "{word}");
-        }
     }
 
     #[test]
-    fn retired_engine_key_set_refuses_a_non_boolean() {
-        let env = test_env::ChanTestEnv::new();
-        let error = config_quietly(ConfigAction::Set {
-            key: "terminal.ghostty".into(),
-            value: Some("maybe".into()),
-        })
-        .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("expected true|false"),
-            "{error:#}"
-        );
-        assert!(!env.home().join("server.toml").exists());
-        let mut err = Vec::new();
-        assert!(set_retired_engine_key("maybe", &mut err).is_err());
-        assert!(err.is_empty(), "a refused value also warned");
-    }
-
-    #[test]
-    fn retired_engine_key_get_reads_true_with_the_warning() {
-        let env = test_env::ChanTestEnv::new();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        get_retired_engine_key(&mut out, &mut err).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "true\n");
-        assert_eq!(
-            String::from_utf8(err).unwrap(),
-            format!("{RETIRED_ENGINE_WARNING}\n")
-        );
-
-        // Answered before any config file is read: a file that does not load
-        // is no error.
-        std::fs::write(env.home().join("server.toml"), "terminal = = =\n").unwrap();
-        for (key, json) in [
-            ("server.terminal.ghostty", false),
-            ("terminal.ghostty", true),
-        ] {
-            config_quietly(ConfigAction::Get {
-                key: Some(key.into()),
-                json,
-            })
-            .unwrap_or_else(|error| panic!("{key}: {error:#}"));
-        }
-    }
-
-    #[test]
-    fn retired_engine_key_warns_on_stderr_and_answers_on_stdout() {
+    fn config_writes_its_answers_to_stdout() {
         let _env = test_env::ChanTestEnv::new();
         let run = |action| {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            config_command(action, &mut out, &mut err).unwrap();
-            (
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
+            let mut out = Vec::new();
+            config_command(action, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
         };
-        let warning = format!("{RETIRED_ENGINE_WARNING}\n");
-        for json in [false, true] {
-            let get = ConfigAction::Get {
-                key: Some("terminal.ghostty".into()),
-                json,
-            };
-            assert_eq!(run(get), ("true\n".into(), warning.clone()), "{json}");
-        }
-        let set = ConfigAction::Set {
-            key: "terminal.ghostty".into(),
-            value: Some("false".into()),
-        };
-        assert_eq!(run(set), (String::new(), warning));
-
-        // An ordinary key keeps its whole answer on stdout.
         let set = ConfigAction::Set {
             key: "terminal.font_size".into(),
             value: Some("13".into()),
         };
-        assert_eq!(
-            run(set),
-            ("server.terminal.font_size = 13\n".into(), String::new())
-        );
+        assert_eq!(run(set), "server.terminal.font_size = 13\n");
         let get = ConfigAction::Get {
             key: Some("terminal.font_size".into()),
             json: false,
         };
-        assert_eq!(run(get), ("13\n".into(), String::new()));
+        assert_eq!(run(get), "13\n");
         let get = ConfigAction::Get {
             key: Some("terminal.font_size".into()),
             json: true,
         };
-        assert_eq!(run(get), ("13\n".into(), String::new()));
+        assert_eq!(run(get), "13\n");
 
-        // So does the listing of every key, in each format.
-        let (out, err) = run(ConfigAction::Get {
+        // And the listing of every key, in each format.
+        let out = run(ConfigAction::Get {
             key: None,
             json: false,
         });
-        assert_eq!(err, "");
         let listing: toml::Value = toml::from_str(&out).unwrap();
         assert_eq!(
             listing["server"]["terminal"]["font_size"].as_integer(),
             Some(13),
             "{out}"
         );
-        let (out, err) = run(ConfigAction::Get {
+        let out = run(ConfigAction::Get {
             key: None,
             json: true,
         });
-        assert_eq!(err, "");
         let listing: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(listing["server"]["terminal"]["font_size"], 13, "{out}");
     }
@@ -1165,10 +1100,6 @@ mod tests {
                 value: Some("13".into()),
             },
             ConfigAction::Get {
-                key: Some("terminal.ghostty".into()),
-                json: false,
-            },
-            ConfigAction::Get {
                 key: None,
                 json: false,
             },
@@ -1180,21 +1111,13 @@ mod tests {
             font_size(true),
         ] {
             let label = format!("{action:?}");
-            let error = config_command(action, &mut RefusingWriter, &mut std::io::sink())
-                .expect_err(&label);
+            let error = config_command(action, &mut RefusingWriter).expect_err(&label);
             assert_eq!(
                 error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
                 Some(std::io::ErrorKind::BrokenPipe),
                 "{label}: {error:#}"
             );
         }
-
-        // The retired key's set answers on stderr alone.
-        let set = ConfigAction::Set {
-            key: "terminal.ghostty".into(),
-            value: Some("false".into()),
-        };
-        config_command(set, &mut RefusingWriter, &mut std::io::sink()).unwrap();
     }
 
     #[test]
@@ -1214,7 +1137,7 @@ mod tests {
         );
         assert_eq!(dump["server"]["terminal"]["font_size"], 12);
 
-        assert!(config_key_spec(RETIRED_ENGINE_KEY).is_err());
+        assert!(config_key_spec("server.terminal.ghostty").is_err());
         let Err(listing) = config_key_spec("server.nope") else {
             panic!("an unknown key resolved");
         };

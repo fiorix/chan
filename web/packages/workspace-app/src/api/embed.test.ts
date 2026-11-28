@@ -12,21 +12,21 @@ describe("detectEmbed: YouTube", () => {
     const e = detectEmbed("https://youtu.be/dQw4w9WgXcQ");
     expect(e).toEqual({
       kind: "youtube",
-      src: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      src: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1",
       title: "YouTube video",
     });
   });
 
   test("watch?v= link", () => {
     const e = detectEmbed("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42");
-    expect(e?.src).toBe("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ");
+    expect(e?.src).toBe("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1");
   });
 
   test("/embed/, /shorts/, /live/ paths", () => {
     for (const path of ["embed", "shorts", "live"]) {
       const e = detectEmbed(`https://www.youtube.com/${path}/dQw4w9WgXcQ`);
       expect(e?.src).toBe(
-        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1",
       );
     }
   });
@@ -122,7 +122,7 @@ describe("embedIframeHtml", () => {
     const html = embedIframeHtml("https://youtu.be/dQw4w9WgXcQ");
     expect(html).toContain("<iframe");
     expect(html).toContain(
-      'src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"',
+      'src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1"',
     );
     expect(html).toContain("sandbox=");
     expect(html).toContain("allowfullscreen");

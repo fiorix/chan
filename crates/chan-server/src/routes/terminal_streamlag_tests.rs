@@ -2237,8 +2237,13 @@ enum ParseState {
 /// DECRST when its bytes are `?`, digits and semicolons, then `h` or `l`,
 /// and it has at most [`CORE_CSI_MAX_PARAMS`] parameters. Any other CSI
 /// does nothing the models read, and any other escape ends at its first
-/// byte. A byte above 0x7f ends a CSI unfinished and is read as text, where
-/// the core skips a whole UTF-8 character and goes on.
+/// byte. Like the session's tracker, the models read some sequences
+/// otherwise than the core, which the table test lists by recorded stream:
+/// a byte above 0x7f ends an escape or a CSI unfinished and is read as
+/// text, where the core passes over a byte of 0xa0 or above and goes on,
+/// and takes 0x9b as the start of a CSI; and XTSAVE and XTRESTORE (`CSI ?
+/// Pm s` and `r`) do nothing here, where the core saves and restores the
+/// mode.
 fn parse_output(bytes: &[u8], mut each: impl FnMut(Parsed)) {
     let mut state = ParseState::Ground;
     for &byte in bytes {
@@ -2483,6 +2488,19 @@ struct CoreScreenModes {
     /// The private modes each reading reports, when on.
     tracked: Vec<u16>,
     cases: Vec<CoreScreenModesCase>,
+    families: Vec<CoreScreenModesFamily>,
+}
+
+/// Streams the terminal core reads alike, each whole or split in two at any
+/// byte, between the same reads before and after it. The models read a
+/// stream whole, so the splits are the session tracker's to follow.
+#[derive(serde::Deserialize)]
+struct CoreScreenModesFamily {
+    name: String,
+    before: Vec<String>,
+    streams: Vec<String>,
+    after: Vec<String>,
+    core: CoreReading,
 }
 
 #[derive(serde::Deserialize)]
@@ -2501,30 +2519,149 @@ struct CoreReading {
     modes: Vec<u16>,
 }
 
+/// A recorded stream a test model reads differently from the terminal core.
+struct KnownDifference<R: 'static> {
+    /// The recorded stream's name.
+    name: &'static str,
+    /// What the model reads after it today.
+    model: R,
+    /// Why the two differ.
+    why: &'static str,
+}
+
+/// Every tracked mode but [`MODE_THE_CORE_LACKS`].
+const EVERY_MODE: [u16; 11] = [1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004];
+
 /// The recorded streams `parsed_modes` reads differently from the terminal
-/// core, by name, each with why: the session tracker's known differences,
-/// for the same reasons. The table test fails when one of them agrees, so
-/// the list stays true.
-const PARSED_MODES_KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    ("DECSTR with every tracked mode on", DECSTR),
-    (
-        "DECSTR on the alternate screen with every tracked mode on",
-        DECSTR,
-    ),
-    ("a UTF-8 pair (0xc3 0xa9) inside ?1049l", UTF8_INSIDE_A_CSI),
+/// core, each with its reading today, whether the alternate screen is
+/// active and the tracked modes on, and why: the session tracker's known
+/// differences, for the same reasons. The table test fails when one of
+/// them agrees with the core and when the model reads one otherwise than
+/// listed, so the list stays true and a change to how the model reads a
+/// listed stream is seen.
+const PARSED_MODES_KNOWN_DIFFERENCES: &[KnownDifference<(bool, &[u16])>] = &[
+    KnownDifference {
+        name: "DECSTR with every tracked mode on",
+        model: (false, &EVERY_MODE),
+        why: DECSTR,
+    },
+    KnownDifference {
+        name: "DECSTR on the alternate screen with every tracked mode on",
+        model: (true, &EVERY_MODE),
+        why: DECSTR,
+    },
+    KnownDifference {
+        name: "a UTF-8 pair (0xc3 0xa9) inside ?1049l",
+        model: (true, &[1000]),
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a byte 0xa0 between ESC and c",
+        model: (true, &[1000]),
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a byte 0xff between ESC and c",
+        model: (true, &[1000]),
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a UTF-8 pair (0xc3 0xa9) between ESC and c",
+        model: (true, &[1000]),
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "0x9b after an ESC, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b after ESC [ ?10, then ?1049l",
+        model: (true, &[1000]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "XTRESTORE of mode 1000 saved on",
+        model: (false, &[]),
+        why: XTRESTORE,
+    },
+    KnownDifference {
+        name: "XTRESTORE of mode 1000 saved off",
+        model: (false, &[1000]),
+        why: XTRESTORE,
+    },
+    KnownDifference {
+        name: "XTRESTORE of 1049 saved on the alternate screen",
+        model: (false, &[]),
+        why: XTRESTORE,
+    },
+    KnownDifference {
+        name: "XTRESTORE of 1049 saved on the normal screen",
+        model: (true, &[]),
+        why: XTRESTORE,
+    },
 ];
 
 /// The recorded streams `drawn_screens` reads differently from the terminal
-/// core. It reads the screen and no mode, and the core's soft reset leaves
-/// the screen as it is, so the DECSTR streams are not among them.
-const DRAWN_SCREENS_KNOWN_DIFFERENCES: &[(&str, &str)] =
-    &[("a UTF-8 pair (0xc3 0xa9) inside ?1049l", UTF8_INSIDE_A_CSI)];
+/// core, each with whether it shows the alternate screen today and why. It
+/// reads the screen and no mode, so the streams that differ only in a mode
+/// (the DECSTR ones, which leave the screen as it is, and XTRESTORE of mode
+/// 1000) are not among them.
+const DRAWN_SCREENS_KNOWN_DIFFERENCES: &[KnownDifference<bool>] = &[
+    KnownDifference {
+        name: "a UTF-8 pair (0xc3 0xa9) inside ?1049l",
+        model: true,
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a byte 0xa0 between ESC and c",
+        model: true,
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a byte 0xff between ESC and c",
+        model: true,
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "a UTF-8 pair (0xc3 0xa9) between ESC and c",
+        model: true,
+        why: HIGH_BYTE,
+    },
+    KnownDifference {
+        name: "0x9b after an ESC, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b after ESC [ ?10, then ?1049l",
+        model: true,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "XTRESTORE of 1049 saved on the alternate screen",
+        model: false,
+        why: XTRESTORE,
+    },
+    KnownDifference {
+        name: "XTRESTORE of 1049 saved on the normal screen",
+        model: true,
+        why: XTRESTORE,
+    },
+];
 
 const DECSTR: &str = "a soft reset (DECSTR, ESC [ ! p) turns application cursor keys (mode 1) \
                       off in the core; the model does not read it";
 
-const UTF8_INSIDE_A_CSI: &str = "the core skips a UTF-8 character inside a CSI and finishes \
-                                 the CSI; the model ends a CSI at any byte above 0x7f";
+const HIGH_BYTE: &str = "the core passes over a byte of 0xa0 or above inside an escape or a CSI, \
+                         a UTF-8 character's included, and goes on with the sequence; the model \
+                         ends the sequence at any byte above 0x7f";
+
+const C1_CSI: &str = "the core takes 0x9b inside an escape or a CSI as the start of a CSI; the \
+                      model ends the sequence at it";
+
+const XTRESTORE: &str = "the core restores at XTRESTORE (CSI ? Pm r) the private mode XTSAVE \
+                         (CSI ? Pm s) saved, 1049's screen included; the model reads neither";
 
 /// Mouse highlight tracking, which `parsed_modes` follows as it follows
 /// every private mode and the core does not implement, so the core never
@@ -2544,9 +2681,12 @@ fn screen_reading(alternate: bool, modes: Option<&[u16]>) -> String {
 // The redial tests hold the server to what a view draws and which modes it
 // holds, as these models read the view's bytes. A model that reads a stream
 // otherwise than the view's core passes a redial the view gets wrong, or
-// fails one it gets right. Every case is read by both models, and each
-// reading that breaks that rule, or its model's known-differences list, is
-// reported together; the whole table is the test's output.
+// fails one it gets right. Every case and every stream of every family is
+// read by both models, and each reading that breaks that rule, or its
+// model's known-differences list, is reported together; the whole table is
+// the test's output. A family has no known differences: its rows are where
+// the models' grammar (the parameter count, the controls passed over) is
+// held to the core.
 #[test]
 fn the_test_models_read_each_recorded_stream_as_the_terminal_core_does() {
     let fixture: CoreScreenModes =
@@ -2562,10 +2702,24 @@ fn the_test_models_read_each_recorded_stream_as_the_terminal_core_does() {
         "the core reads mode {MODE_THE_CORE_LACKS} on, so the table can no longer leave it \
          out: {read_on:?}"
     );
-    for (name, _) in PARSED_MODES_KNOWN_DIFFERENCES
+    // Each model's known differences, with the reading listed for each
+    // as the table prints it.
+    let parsed_known: Vec<(&str, String, &str)> = PARSED_MODES_KNOWN_DIFFERENCES
         .iter()
-        .chain(DRAWN_SCREENS_KNOWN_DIFFERENCES)
-    {
+        .map(|known| {
+            let (alternate, modes) = known.model;
+            (
+                known.name,
+                screen_reading(alternate, Some(modes)),
+                known.why,
+            )
+        })
+        .collect();
+    let drawn_known: Vec<(&str, String, &str)> = DRAWN_SCREENS_KNOWN_DIFFERENCES
+        .iter()
+        .map(|known| (known.name, screen_reading(known.model, None), known.why))
+        .collect();
+    for (name, _, _) in parsed_known.iter().chain(&drawn_known) {
         assert!(
             fixture.cases.iter().any(|case| case.name == *name),
             "the known difference {name:?} names no recorded stream"
@@ -2594,31 +2748,37 @@ fn the_test_models_read_each_recorded_stream_as_the_terminal_core_does() {
                 "parsed_modes",
                 (alternate, &modes) == (case.core.alternate, &case.core.modes),
                 &parsed,
-                PARSED_MODES_KNOWN_DIFFERENCES,
+                &parsed_known,
             ),
             (
                 "drawn_screens",
                 shown == case.core.alternate,
                 &drawn,
-                DRAWN_SCREENS_KNOWN_DIFFERENCES,
+                &drawn_known,
             ),
         ] {
             let known = known_differences
                 .iter()
-                .find(|(name, _)| *name == case.name)
-                .map(|(_, why)| *why);
+                .find(|(name, _, _)| *name == case.name)
+                .map(|(_, listed, why)| (listed, *why));
             verdicts.push(match (same, known) {
                 (true, None) => "same     ",
-                (false, Some(_)) => "known    ",
                 (false, None) => "DIFFERENT",
                 (true, Some(_)) => "AGREES   ",
+                (false, Some((listed, _))) if listed == read => "known    ",
+                (false, Some(_)) => "MOVED    ",
             });
             match (same, known) {
                 (false, None) => {
                     unexpected.push(format!("{}: core {core}, {model} {read}", case.name))
                 }
-                (true, Some(why)) => unexpected.push(format!(
+                (true, Some((_, why))) => unexpected.push(format!(
                     "{}: listed as a known difference of {model} ({why}), but both read {read}",
+                    case.name
+                )),
+                (false, Some((listed, why))) if listed != read => unexpected.push(format!(
+                    "{}: listed as a known difference of {model} ({why}) read as {listed}, \
+                     but it reads {read} (core {core})",
                     case.name
                 )),
                 _ => {}
@@ -2629,12 +2789,66 @@ fn the_test_models_read_each_recorded_stream_as_the_terminal_core_does() {
             verdicts[0], verdicts[1], case.name
         );
     }
+    for family in &fixture.families {
+        let core = screen_reading(family.core.alternate, Some(&family.core.modes));
+        let mut differing = 0;
+        for (index, stream) in family.streams.iter().enumerate() {
+            let bytes: Vec<u8> = family
+                .before
+                .iter()
+                .chain([stream])
+                .chain(&family.after)
+                .flat_map(|chunk| chunk.chars())
+                .map(|c| {
+                    u8::try_from(c).unwrap_or_else(|_| panic!("{}: {c:?} is no byte", family.name))
+                })
+                .collect();
+            let (alternate, modes) = parsed_modes(&bytes);
+            let modes: Vec<u16> = modes
+                .into_iter()
+                .filter(|mode| fixture.tracked.contains(mode) && *mode != MODE_THE_CORE_LACKS)
+                .collect();
+            let shown = drawn_screens(&bytes).alternate_shown;
+            for (model, same, read) in [
+                (
+                    "parsed_modes",
+                    (alternate, &modes) == (family.core.alternate, &family.core.modes),
+                    screen_reading(alternate, Some(&modes)),
+                ),
+                (
+                    "drawn_screens",
+                    shown == family.core.alternate,
+                    screen_reading(shown, None),
+                ),
+            ] {
+                if !same {
+                    differing += 1;
+                    unexpected.push(format!(
+                        "{} (stream {index}): core {core}, {model} {read}",
+                        family.name
+                    ));
+                }
+            }
+        }
+        let verdict = if differing == 0 {
+            "same      same     "
+        } else {
+            "DIFFERENT DIFFERENT"
+        };
+        println!(
+            "{verdict} | core {core} | {} streams, {differing} readings differ | family: {}",
+            family.streams.len(),
+            family.name
+        );
+    }
     assert!(
         unexpected.is_empty(),
-        "{} readings of {} streams by the test models differ from the terminal core's, or \
-         are listed as known differences and agree with it:\n{}",
+        "{} readings of {} cases and {} families by the test models differ from the terminal \
+         core's, or are listed as known differences and agree with it or read otherwise \
+         than listed:\n{}",
         unexpected.len(),
         fixture.cases.len(),
+        fixture.families.len(),
         unexpected.join("\n")
     );
 }
