@@ -270,7 +270,10 @@ describe.skipIf(RECORD)("the recorded readings are the vendored core's", () => {
   test.for(fixture.families)("family: $name", async (f) => {
     expect(f.core, `${f.name}: recorded`).not.toBeNull();
     const { reads, differ } = await familyDifferences(f, f.core!);
-    expect(reads, `${f.name}: reads`).toBeGreaterThan(0);
+    // Counted from the streams, not from `everySplit`, so a pass that skips
+    // a split, or all of them, fails here while the readings still agree.
+    const expected = f.streams.reduce((sum, stream) => sum + 1 + (stream.length - 1), 0);
+    expect(reads, `${f.name}: reads, per stream 1 whole + (length - 1) splits`).toBe(expected);
     expect(differ, `${f.name}: the streams and splits the core reads otherwise than ${JSON.stringify(f.core)}`).toEqual([]);
   });
 });
