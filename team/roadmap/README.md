@@ -76,7 +76,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the mode tracker misses a reset][trackris] | built | GA |
 | [a kept style element restyles the app][stylereach] | built | GA |
 | [a survey's overlay press and body links][surveypress] | not started | build |
-| [an inverted find match paints a band][invrange] | not started | build |
+| [an inverted find match paints a band][invrange] | built | GA |
 | [a graph tab on an unheld file over cap][capselect] | built | GA |
 | [no reload after WebKit's network crash][tokenreload] | not started | build |
 | [a YouTube embed plays under the lock][ytlock] | built | GA |
@@ -108,7 +108,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 
 - [a-control-terminal-hidden-in-place-on-windows-stops-following-resizes](done/a-control-terminal-hidden-in-place-on-windows-stops-following-resizes.md) - A control terminal hidden in place on Windows stops following resizes (closed by the owner on 2026-11-26, not started; it did not ship).
 - [a-cs-command-run-from-a-terminal-takes-the-focus-from-it](v0.137.0/a-cs-command-run-from-a-terminal-takes-the-focus-from-it.md) - A cs command run from a terminal takes the focus from it (moved to v0.136.0 at the GA, not started; the owner took it out of the batch on 2026-11-25).
-- [a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between](v0.136.0/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md) - A find match whose end precedes its start paints a band across the rows between (accepted on 2026-11-27; moved to v0.136.0 at the GA, not started).
+- [a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between](v0.136.0/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md) - A find match whose end precedes its start paints a band across the rows between (accepted on 2026-11-27; moved to v0.136.0 at the GA; built 2026-11-28).
 - [a-ghostty-terminal-on-a-windows-pty-pulls-history-into-the-screen-when-it-grows-taller](done/a-ghostty-terminal-on-a-windows-pty-pulls-history-into-the-screen-when-it-grows-taller.md) - A ghostty terminal on a Windows PTY pulls history into the screen when it grows taller (closed by the owner on 2026-11-26; its client half stays unmerged, and it did not ship).
 - [a-held-key-in-a-macos-terminal-opens-the-accent-picker-instead-of-repeating](done/a-held-key-in-a-macos-terminal-opens-the-accent-picker-instead-of-repeating.md) - A held key in a macOS terminal opens the accent picker instead of repeating (closed by the owner on 2026-11-26, not started; it did not ship).
 - [a-live-sockets-lossy-recovery-past-a-lost-alternate-screen-exit-drops-the-retained-tail](done/a-live-sockets-lossy-recovery-past-a-lost-alternate-screen-exit-drops-the-retained-tail.md) - A live socket's lossy recovery past a lost alternate-screen exit drops the retained tail (accepted on 2026-11-26 and built on the owner's word of 2026-11-27 with the redial's own case; shipped, its macOS and Chrome readings open).
