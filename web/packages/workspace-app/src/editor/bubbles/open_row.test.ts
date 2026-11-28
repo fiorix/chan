@@ -207,7 +207,8 @@ describe("the read-only drop-down", () => {
   });
 
   test("a press outside closes it, and a press on the link keeps it", async () => {
-    const { host, onDismiss } = show("https://chan.app");
+    const browser = vi.spyOn(window, "open").mockReturnValue(null);
+    const { host, onDismiss, key } = show("https://chan.app");
     await nextTick();
 
     press(host);
@@ -217,6 +218,8 @@ describe("the read-only drop-down", () => {
     press(document.body);
     expect(shown()).toBeNull();
     expect(onDismiss).toHaveBeenCalledOnce();
+    expect(key("Enter"), "the closed handle leaves Enter to its owner").toBe(false);
+    expect(browser).not.toHaveBeenCalled();
   });
 
   test("with an anchor it sits under the anchor and follows it on a resize, and only the link keeps it on a press", async () => {

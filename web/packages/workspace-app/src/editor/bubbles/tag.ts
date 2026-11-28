@@ -59,6 +59,7 @@ export function openTagBubble(opts: TagBubbleOpts): TagBubbleHandle {
   const shell = openBubbleShell({
     host: anchor.el,
     className: "md-tag-bubble cm-bubble",
+    onDismiss: dismiss,
   });
   let query = opts.initialQuery;
   let triggerEnd = opts.triggerEnd;

@@ -41,6 +41,11 @@ export interface BubbleShellOpts {
   /// `md-tag-bubble`). The base `md-bubble` class is also applied
   /// so a single style block can cover shared scaffolding.
   className: string;
+  /// Called once when the wrap is removed, whatever removed it: the
+  /// adapter's `dismiss()` or a press outside the wrap and the host. An
+  /// adapter tears its own state down here, so a press outside leaves no
+  /// handle routing keys to a bubble that is gone.
+  onDismiss?: () => void;
 }
 
 export interface BubbleShell {
@@ -51,8 +56,8 @@ export interface BubbleShell {
   /// Re-anchor under the trigger. Call after content changes that
   /// resize the wrap (adding / removing rows, toggling preview).
   reposition(): void;
-  /// Tear down DOM + viewport listener. Idempotent; safe to call
-  /// from the adapter's `dismiss()` after its own cleanup.
+  /// Tear down DOM + viewport listener, then call `onDismiss`.
+  /// Idempotent; safe to call from the adapter's `dismiss()`.
   dismiss(): void;
 }
 
@@ -78,8 +83,9 @@ export function openBubbleShell(opts: BubbleShellOpts): BubbleShell {
   // valid trigger range (or on a button that preventDefaults) won't
   // dismiss. With outside-mousedown, clicks anywhere not inside the
   // bubble close it immediately AND let the underlying click through
-  // to move the caret. Deferred one tick so the bubble's own opening
-  // event doesn't immediately trigger dismiss.
+  // to move the caret, and the adapter hears of it through `onDismiss`.
+  // Deferred one tick so the bubble's own opening event doesn't
+  // immediately trigger dismiss.
   const onOutsideMouseDown = (e: MouseEvent): void => {
     if (!alive) return;
     const t = e.target as Node | null;
@@ -97,6 +103,7 @@ export function openBubbleShell(opts: BubbleShellOpts): BubbleShell {
     stopWatch();
     document.removeEventListener("mousedown", onOutsideMouseDown, true);
     wrap.remove();
+    opts.onDismiss?.();
   }
 
   return {
