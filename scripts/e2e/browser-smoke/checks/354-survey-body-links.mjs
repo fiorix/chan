@@ -534,8 +534,13 @@ async function runSurvey(ctx, directory, save) {
       await page.keyboard.press("Escape");
       result.reply = await until("the second Escape dismisses the survey", () => handle.result).catch(() => null);
       if (!result.reply) result.failures.push("the second Escape sent no reply");
-      result.afterSecond = await read();
-      if (result.afterSecond.surveyOpen) result.failures.push("the second Escape left the survey up");
+      // The reply reaches the survey's process before the page has taken
+      // the card down.
+      result.afterSecond = await until("the survey closes after the second Escape", async () => {
+        const current = await read();
+        return current.surveyOpen ? null : current;
+      }, 5_000).catch(async () => ({ ...(await read()), timedOut: true }));
+      if (result.afterSecond.timedOut) result.failures.push("the second Escape left the survey up");
       result.probe = await takeProbe(page);
       if (result.probe.opened.length) result.failures.push(`Escape opened ${JSON.stringify(result.probe.opened)}`);
     },
