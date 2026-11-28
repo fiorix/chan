@@ -101,13 +101,14 @@ fn invoked_as(arg0: &std::ffi::OsStr, name: &str) -> bool {
 
 /// The name this process was invoked as, for the `cs` / `chan` stem checks.
 ///
-/// Prefers `$ARGV0` over `argv[0]`. On a packaged Linux AppImage, linuxdeploy's
-/// `AppRun` re-execs the inner binary WITHOUT preserving `argv[0]`, so
+/// Prefers the `$ARGV0` that names this process ([`shim_argv0`]) over
+/// `argv[0]`. On a packaged Linux AppImage, linuxdeploy's `AppRun` re-execs
+/// the inner binary WITHOUT preserving `argv[0]`, so
 /// `std::env::args_os().next()` is the inner binary path -- not the `cs` /
 /// `chan` the user invoked through an `exec -a <name> "$APPIMAGE"` shim. The
 /// type-2 AppImage runtime instead exports that `exec -a` name as `$ARGV0`, so
-/// reading it recovers the intended stem. Off an AppImage `$ARGV0` is unset and
-/// this is just `argv[0]`.
+/// reading it recovers the intended stem. Everywhere else off Windows this is
+/// just `argv[0]`.
 ///
 /// Only the STEM matters to callers ([`invoked_as_cs`] / [`invoked_as_chan`]);
 /// the args you actually parse should still come from `std::env::args_os()`
@@ -119,8 +120,24 @@ pub fn invoked_arg0() -> std::ffi::OsString {
     })
 }
 
-/// The `$ARGV0` that names this process, read from the process for the pure
-/// `shim_argv0_of`.
+/// The `$ARGV0` that names this process, or `None` when it names none.
+///
+/// `$ARGV0` carries a name on two routes. On Linux the type-2 AppImage
+/// runtime exports the `argv[0]` it was run with, which the `exec -a <name>
+/// "$APPIMAGE"` shims choose, because `AppRun` runs the inner binary without
+/// it. On Windows the `.cmd` and POSIX shims set it, because Windows has no
+/// `exec -a` and no symlink a shim could name the binary by.
+///
+/// Off Windows the runtime exports `$ARGV0` for every process it starts, and a
+/// shell inside some other application's AppImage hands it to every command
+/// run there, a chan installed from a package among them. So there a
+/// non-empty value names this process only when this process runs from the
+/// mount (or extract-and-run directory) of the AppImage that set it: `$APPDIR`
+/// is set and non-empty and this executable lies under it, both compared
+/// canonical. Anywhere else `argv[0]` names the process, as a package's
+/// symlinks and bash's `exec -a` set it. On Windows any non-empty value names
+/// it: the shims are the only route a name has there, and no AppImage runtime
+/// exists to export another one. The decision is the pure `shim_argv0_of`.
 #[cfg(feature = "client")]
 pub fn shim_argv0() -> Option<std::ffi::OsString> {
     shim_argv0_of(
@@ -130,22 +147,36 @@ pub fn shim_argv0() -> Option<std::ffi::OsString> {
     )
 }
 
-/// The `$ARGV0` value that names a process, from the value, the `$APPDIR`
-/// beside it and the process's executable: any non-empty value.
+/// [`shim_argv0`] over the values it reads: `argv0`, the `$APPDIR` beside it,
+/// and the process's executable. Both paths are canonicalised before the
+/// executable is matched under `appdir` by path component, so neither a link
+/// nor a `..` in either spelling decides (the runtime names its mount under
+/// `$TMPDIR` as given, so through a link when `$TMPDIR` is one), and a mount
+/// whose name merely starts with `appdir`'s is another mount. When either
+/// path cannot be canonicalised the value names nothing: the mount a running
+/// executable lies under always can be.
 #[cfg(feature = "client")]
 fn shim_argv0_of(
     argv0: Option<std::ffi::OsString>,
     appdir: Option<std::ffi::OsString>,
     exe: Option<std::path::PathBuf>,
 ) -> Option<std::ffi::OsString> {
-    let _ = (appdir, exe);
-    argv0.filter(|value| !value.is_empty())
+    let argv0 = argv0.filter(|value| !value.is_empty())?;
+    if cfg!(windows) {
+        return Some(argv0);
+    }
+    let appdir = appdir.filter(|value| !value.is_empty())?;
+    let appdir = std::path::Path::new(&appdir).canonicalize().ok()?;
+    let exe = exe?.canonicalize().ok()?;
+    exe.starts_with(&appdir).then_some(argv0)
 }
 
-/// Resolve the effective invocation name from an optional `$ARGV0` value and a
+/// Resolve the effective invocation name from an optional name and a
 /// caller-provided fallback.
 ///
-/// A non-empty `argv0_env` is authoritative and the fallback is not evaluated.
+/// `argv0_env` is the `$ARGV0` that names the process, as [`shim_argv0`]
+/// reads it, or a name the caller already resolved. A non-empty one is
+/// authoritative and the fallback is not evaluated.
 /// An absent or empty value evaluates `fallback` once. Keeping the fallback in
 /// the caller lets parsers honor their own argument source instead of reaching
 /// into the process environment.

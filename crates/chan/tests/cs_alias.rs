@@ -291,10 +291,11 @@ fn cs_prefix_match_resolves_terminal_list() {
 
 #[test]
 fn inherited_argv0_does_not_steer_the_alias() {
-    // Off Windows the invoked name arrives in argv[0], so `$ARGV0` is not
-    // consulted at all. A packaged Linux AppImage exports the variable and
-    // every process it starts inherits it, so an inherited value must not be
-    // able to turn `chan` into `cs` or the reverse.
+    // Off Windows the invoked name arrives in argv[0], and `$ARGV0` names a
+    // process only when it runs from the mount `$APPDIR` names. A packaged
+    // Linux AppImage exports the variable and every process it starts
+    // inherits it, so an inherited value must not be able to turn `chan`
+    // into `cs` or the reverse.
     //
     // `chan` invoked as `chan` with ARGV0=cs stays the chan CLI: `terminal`
     // is not one of its subcommands.

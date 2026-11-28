@@ -307,7 +307,9 @@ pub(crate) fn spawn_sibling(mode: &TerminalMode) {
 /// never as text a shell re-parses. The sibling must run as `chan-term`, and
 /// off Windows its `argv[0]` names it: bash's `exec -a` sets it, and an
 /// AppImage's runtime exports the `argv[0]` it is run with as the `$ARGV0` its
-/// own process reads. An AppImage sibling is the AppImage again,
+/// own process reads. An `$ARGV0` set here would name neither, since off
+/// Windows one names a process only from the mount of the AppImage that set
+/// it ([`chan_shell::shim_argv0`]). An AppImage sibling is the AppImage again,
 /// so it is handed the environment the user had rather than `parent`, this
 /// process's, whose search paths name this process's mount
 /// ([`chan_server::hand_appimage_host_env`]). Windows has no `exec -a`, so
