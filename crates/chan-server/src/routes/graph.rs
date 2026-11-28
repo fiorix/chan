@@ -2868,12 +2868,12 @@ where
     // one. So the SQL backlinks(dst=?) query would miss links. Every
     // link of every indexed file is resolved as a graph load under the
     // cap resolves it, against the indexed files and every file the
-    // whole-tree listing lists, and kept when it lands on `path`. Neither set is
-    // built: a link none of whose spellings is `path` is skipped
-    // unread, and for the others each spelling up to `path` is looked
-    // up, in the index first and then on the disk, once per call. The
-    // answer is the one a complete listing gives, under the listing cap
-    // or over it.
+    // whole-tree listing lists, and kept when it lands on `path`.
+    // Neither set is built: a link none of whose spellings is `path` is
+    // skipped unread, and for the others each spelling up to `path` is
+    // looked up, in the index first and then on the disk, once per
+    // call. The answer is the one a complete listing gives, under the
+    // listing cap or over it.
     let files = graph.files()?;
     let indexed: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
     let mut listed = workspace.listed_files();
@@ -4542,7 +4542,10 @@ mod tests {
     // graph load takes, the editor's tree, a prefix listing, the index's
     // walks, the spine's walk and the report's scan. A graph load builds a
     // walk of the whole tree under the cap and over it, so the count sees a
-    // walk the route takes.
+    // walk the route takes. Each leg makes its calls before its graph load,
+    // which reads the report, so the first calls find the report cold, as a
+    // workspace's first backlinks call can, and a call that read the report
+    // would scan the whole tree.
     #[tokio::test]
     async fn a_backlinks_call_walks_no_tree() {
         use chan_workspace::workspace::listing_limit_test_hooks::walks_built;
@@ -4562,18 +4565,22 @@ mod tests {
                 .filter(|(_, n)| *n > 0)
                 .collect()
         };
+        assert!(
+            workspace.report_if_available().unwrap().is_none(),
+            "fixture: the report is cold, so reading it scans the tree"
+        );
         let mut graph_loads = std::collections::BTreeMap::new();
         let mut calls = std::collections::BTreeMap::new();
         for (when, over_cap) in [("under the cap", false), ("over the cap", true)] {
             let limit = over_cap.then(|| over_the_listing_cap(&workspace));
-            let before = walks_built(&workspace);
-            graph_route_body(&app, "/api/graph").await;
-            graph_loads.insert(when, since(&before).contains_key(""));
             for uri in ["/api/backlinks/LICENSE", "/api/backlinks/LICENSE?stream=1"] {
                 let before = walks_built(&workspace);
                 graph_route_body(&app, uri).await;
                 calls.insert((when, uri), since(&before));
             }
+            let before = walks_built(&workspace);
+            graph_route_body(&app, "/api/graph").await;
+            graph_loads.insert(when, since(&before).contains_key(""));
             drop(limit);
         }
         assert_eq!(

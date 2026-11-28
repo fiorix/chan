@@ -5954,7 +5954,7 @@ struct ListedNames {
     /// directory that could not be listed.
     parents: HashMap<String, Option<HashSet<std::ffi::OsString>>>,
     /// The key the test hooks count this value's listings under, set by a
-    /// [`ListedFiles`] that owns it.
+    /// [`ListedFiles`] that owns it, which counts its own lstats under it.
     #[cfg(any(test, feature = "test-hooks"))]
     hooks_key: Option<std::path::PathBuf>,
 }

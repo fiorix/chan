@@ -25,19 +25,18 @@ use crate::fs_ops::{self, IndexScopePolicy};
 ///
 /// Its own reads (lstats and listings) go through the workspace's
 /// capability sandbox and are made once for the life of the value, which
-/// holds each answer: one lstat per path asked, then for a regular file one
-/// lstat per directory above it and one listing per directory on its path.
-/// A path not spelled as the listing spells it reads nothing, and a path
-/// that names no regular file reads nothing past its own lstat. The scope
-/// policy it asks reads `.gitignore` files by plain path, as it does for
-/// the walk, and only in the root and in directories those lstats found to
-/// be real directories the walk reaches, so it reads nothing the walk would
-/// not. A file whose name is not UTF-8 is listed under a lossy spelling
-/// that no lookup finds.
+/// holds each answer: one lstat per path asked, then for a regular file at
+/// most one lstat per directory above it and one listing per directory on
+/// its path. A path not spelled as the listing spells it reads nothing, and
+/// a path that names no regular file reads nothing past its own lstat. The
+/// lstats stop at the first directory the walk does not enter, and a file
+/// below such a directory or out of scope lists nothing. The scope policy
+/// it asks reads `.gitignore` files by plain path, as it does for the walk,
+/// and only in the root and in directories those lstats found to be real
+/// directories the walk reaches, so it reads nothing the walk would not. A
+/// file whose name is not UTF-8 is listed under a lossy spelling that no
+/// lookup finds.
 pub struct ListedFiles {
-    /// The key the test hooks count this workspace's reads under.
-    #[cfg(any(test, feature = "test-hooks"))]
-    hooks_key: std::path::PathBuf,
     dir: Arc<cap_std::fs::Dir>,
     policy: Arc<IndexScopePolicy>,
     /// The root's device, which every directory the walk enters is on;
@@ -60,8 +59,6 @@ impl ListedFiles {
             dir.dir_metadata().ok().map(|metadata| metadata.dev())
         };
         Self {
-            #[cfg(any(test, feature = "test-hooks"))]
-            hooks_key: workspace.paths.graph_dir.clone(),
             names: ListedNames {
                 #[cfg(any(test, feature = "test-hooks"))]
                 hooks_key: Some(workspace.paths.graph_dir.clone()),
@@ -98,7 +95,9 @@ impl ListedFiles {
             return false;
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        super::listing_limit_test_hooks::record_listed_file_read(&self.hooks_key, rel);
+        if let Some(key) = &self.names.hooks_key {
+            super::listing_limit_test_hooks::record_listed_file_read(key, rel);
+        }
         // An lstat, so a symlink is neither a file nor a directory.
         let Ok(metadata) = self.dir.symlink_metadata(&validated) else {
             return false;
@@ -123,7 +122,9 @@ impl ListedFiles {
             return entered;
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        super::listing_limit_test_hooks::record_listed_file_read(&self.hooks_key, dir);
+        if let Some(key) = &self.names.hooks_key {
+            super::listing_limit_test_hooks::record_listed_file_read(key, dir);
+        }
         let entered = self.dir.symlink_metadata(dir).is_ok_and(|metadata| {
             metadata.is_dir() && self.on_root_device(&metadata) && self.policy.includes(dir, true)
         });
