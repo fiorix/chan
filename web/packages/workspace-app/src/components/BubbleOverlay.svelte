@@ -285,19 +285,24 @@
     return null;
   }
 
-  // Whether the image's usemap names the map, by HTML's hash-name
-  // reference as engines resolve it: what follows the usemap's first "#",
-  // equal to the map's name or its id, case and all.
-  function usesMap(img: HTMLImageElement, map: HTMLMapElement): boolean {
+  // The map an image is drawn with, by HTML's hash-name reference as
+  // engines resolve it: the first map in the image's tree, in tree order,
+  // whose name or id equals what follows the usemap's first "#", case and
+  // all. A later map of that name is drawn in no image that names it.
+  function mapOf(img: HTMLImageElement): HTMLMapElement | null {
     const usemap = img.getAttribute("usemap") ?? "";
     const hash = usemap.indexOf("#");
     const ref = hash < 0 ? "" : usemap.slice(hash + 1);
-    return ref !== "" && (ref === map.name || ref === map.id);
+    if (ref === "") return null;
+    for (const map of (img.getRootNode() as ParentNode).querySelectorAll("map")) {
+      if (ref === map.name || ref === map.id) return map;
+    }
+    return null;
   }
 
   // An image map's area has no box of its own (an engine lays out none for
-  // it, so its rect is all zeros): it is drawn in every image whose usemap
-  // names its map. Its drop-down sits under the body's image the click
+  // it, so its rect is all zeros): it is drawn in every image drawn with
+  // its map. Its drop-down sits under the body's image the click
   // landed in, or, for a click with no point (an engine's click for Enter
   // on a focused area, which has no press before it and names the
   // viewport's origin) or a point in none of them, under the first such
@@ -314,7 +319,7 @@
   function anchorOf(link: Element, e: MouseEvent): Element {
     if (!(link instanceof HTMLAreaElement) || !body) return link;
     const map = link.closest("map");
-    const images = map ? [...body.querySelectorAll("img")].filter((img) => usesMap(img, map)) : [];
+    const images = map ? [...body.querySelectorAll("img")].filter((img) => mapOf(img) === map) : [];
     if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return images[0] ?? link;
     const topmostAt = (x: number, y: number, size: number): HTMLImageElement | undefined => {
       for (let i = images.length - 1; i >= 0; i--) {

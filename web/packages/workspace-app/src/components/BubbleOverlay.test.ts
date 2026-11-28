@@ -1375,6 +1375,44 @@ describe("a link in a survey's body", () => {
       expect(dropDownAt(), "8px under the image whose usemap names the map").toEqual({ top: "368px", left: "400px" });
     });
 
+    // An image is drawn with the first map in its document, in tree order,
+    // whose name or id is its reference, as engines bind it.
+    test("two maps of one name: an image naming the second by its id uses it, and an image naming their name uses the first", async () => {
+      const other = "https://example.com/other";
+      const card = await linkedSurvey(
+        `One: <img src="https://example.com/a.png" usemap="#m" width="120" height="60"><map name="m"><area href="${URL}" shape="rect" coords="0,0,9,9"></map> two: <img src="https://example.com/b.png" usemap="#m2" width="120" height="60"><map name="m" id="m2"><area href="${other}" shape="rect" coords="0,0,9,9"></map>`,
+      );
+      const images = [...card.querySelectorAll<HTMLImageElement>(".survey-body img")];
+      const maps = [...card.querySelectorAll<HTMLMapElement>(".survey-body map")];
+      const areas = card.querySelectorAll(".survey-body area");
+      expect({ usemaps: images.map((img) => img.getAttribute("usemap")), maps: maps.map((map) => [map.name, map.id]), areas: areas.length }, "the body renders both images, both maps and their areas")
+        .toEqual({ usemaps: ["#m", "#m2"], maps: [["m", ""], ["m", "m2"]], areas: 2 });
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(areas[1]);
+      expect(dropDowns(), "the second map's target").toEqual([[["OPEN", other]]]);
+      expect(dropDownAt(), "8px under the image naming the second map by its id").toEqual({ top: "368px", left: "400px" });
+      await keyClickOn(areas[0]);
+      expect(dropDowns(), "the first map's target").toEqual([[["OPEN", URL]]]);
+      expect(dropDownAt(), "8px under the image naming their name").toEqual({ top: "168px", left: "40px" });
+    });
+
+    // Another survey's body, earlier in the document, can hold a map of the
+    // same name; the body's image is drawn with that one, and the body's own
+    // area in no image.
+    test("a map of the same name earlier in the document takes the body's image, so the body's area sits at its own box", async () => {
+      const earlier = document.createElement("div");
+      earlier.innerHTML = `<map name="m"><area href="https://example.com/earlier" shape="rect" coords="0,0,9,9"></map>`;
+      document.body.append(earlier);
+      const card = await linkedSurvey(`A map: ${mapImage("a")}${MAP}`);
+      const images = mapImages(card);
+      expect(images.length, "the body renders its image").toBe(1);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      await keyClickOn(card.querySelector(".survey-body area")!);
+      expect(dropDowns(), "the body's area's target").toEqual([[["OPEN", URL]]]);
+      expect(dropDownAt(), "at the area's own box, which has no size or place").toEqual({ top: "8px", left: "24px" });
+    });
+
     test.each([
       ["no \"#\"", "m"],
       ["\"m\" after a later \"#\" than its first", "a#b#m"],
