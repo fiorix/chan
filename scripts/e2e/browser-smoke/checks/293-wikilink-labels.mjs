@@ -12,12 +12,22 @@
 // caret inside a wikilink suppresses its pill, so every face parks the
 // caret at the document's end first. The preview target lives at the
 // workspace root, where the popover reads a bare target, and the face
-// asserts the label that note renders. A missing precondition is a
-// skip, never a pass and never a fail: no rendered grid, no survey
-// overlay, no preview content, or a refused clipboard read ends that
-// face inconclusive, and the next face still runs. Any face's fault
-// fails the check whatever another face reads; the check skips only
-// when no face failed and at least one skipped.
+// asserts the label that note renders. The copy face reads two writes:
+// the copy event's own DataTransfer, which the app fills before the
+// event returns, and the rich upgrade the app writes to the clipboard
+// after it, both flavours from one clipboard item. The browser's
+// clipboard outlives a check, so the face clears it with a text of its
+// own and reads back only that text before the copy, and only an
+// upgrade whose wrapper carries this document's Markdown counts. Each
+// HTML body must read exactly the label and the text after it, and each
+// text flavour the Markdown as typed. A missing precondition is a skip,
+// never a pass and never a fail: no rendered grid, no survey overlay, no
+// preview content, or a clipboard that refuses a read or the clear ends
+// that face inconclusive (the copy event's write is still judged), and
+// the next face still runs. An upgrade that never lands while the
+// clipboard answers is a fault. Any face's fault fails the check
+// whatever another face reads; the check skips only when no face failed
+// and at least one skipped.
 
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -44,6 +54,11 @@ const TABLE_BODY = [
 ].join("\n");
 
 const COPY_BODY = "[[note|alias]] and more\n\n![](img.png)\n";
+// The first paragraph of COPY_BODY's HTML flavour.
+const COPY_LABELLED = "alias and more";
+// What the copy face writes over the clipboard before its copy.
+const CLEARED = "wikilink-labels cleared the clipboard";
+const UPGRADE_WAIT_MS = 20_000;
 
 // The target note lives at the workspace root on purpose: the preview
 // popover reads a bare `[[note]]` target there, and the face asserts
@@ -143,6 +158,96 @@ async function waitPopover(page, timeout = 15_000) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/// Clear the browser's clipboard by writing CLEARED over it, and read it
+/// back. Null when it holds that text and nothing else; otherwise why the
+/// upgrade cannot be told apart from what an earlier check left there. A
+/// text rather than nothing, since Chrome rejects a read of an empty
+/// clipboard, which would read as a refusal here.
+async function clearClipboard(page) {
+  return page.evaluate(async (cleared) => {
+    try {
+      await navigator.clipboard.writeText(cleared);
+    } catch (error) {
+      return `the clipboard refused the clear: ${error}`;
+    }
+    try {
+      const left = [];
+      let marked = false;
+      for (const item of await navigator.clipboard.read()) {
+        for (const type of item.types) {
+          if (type === "text/plain" && (await (await item.getType(type)).text()) === cleared) marked = true;
+          else left.push(type);
+        }
+      }
+      if (left.length) return `the clipboard still held ${left.join(", ")} after the clear`;
+      return marked ? null : "the clipboard did not read back the clear's text";
+    } catch (error) {
+      return `the clipboard refused the read after the clear: ${error}`;
+    }
+  }, CLEARED);
+}
+
+/// Dispatch a copy on the editor and read what the app wrote into the
+/// event's own DataTransfer, which it fills before the event returns, so
+/// this reading needs no clipboard permission and no other write reaches
+/// it.
+async function copyEvent(page, content) {
+  const copied = await page.evaluate((selector) => {
+    const target = document.querySelector(selector);
+    if (!target) return null;
+    const dt = new DataTransfer();
+    target.dispatchEvent(new ClipboardEvent("copy", { clipboardData: dt, bubbles: true, cancelable: true }));
+    const html = dt.getData("text/html");
+    const wrap = new DOMParser().parseFromString(html, "text/html").querySelector("[data-chan-markdown]");
+    return {
+      types: [...dt.types],
+      plain: dt.getData("text/plain"),
+      markdown: wrap?.getAttribute("data-chan-markdown") ?? null,
+      body: wrap?.querySelector("p")?.textContent ?? null,
+    };
+  }, content);
+  if (!copied) throw new Error("the editor's content went away before the copy");
+  return copied;
+}
+
+/// One read of the clipboard for the app's rich upgrade: the item whose
+/// wrapper carries `markdown`, with its HTML and text flavours read from
+/// that same item, or the types each item held when none does yet. An
+/// empty clipboard (Chrome's DataError) is one the upgrade has not reached.
+async function readUpgrade(page, markdown) {
+  return page.evaluate(async (expected) => {
+    try {
+      const seen = [];
+      for (const item of await navigator.clipboard.read()) {
+        seen.push(item.types);
+        if (!item.types.includes("text/html")) continue;
+        const html = await (await item.getType("text/html")).text();
+        const wrap = new DOMParser().parseFromString(html, "text/html").querySelector("[data-chan-markdown]");
+        if (wrap?.getAttribute("data-chan-markdown") !== expected) continue;
+        const plain = item.types.includes("text/plain")
+          ? await (await item.getType("text/plain")).text()
+          : null;
+        return { found: true, plain, body: wrap.querySelector("p")?.textContent ?? null };
+      }
+      return { found: false, seen };
+    } catch (error) {
+      if (error?.name === "DataError") return { found: false, seen: [] };
+      return { refused: String(error) };
+    }
+  }, markdown);
+}
+
+/// Poll for the upgrade until it lands, a read is refused, or the bound
+/// passes; the last reading either way.
+async function waitUpgrade(page, markdown) {
+  const deadline = Date.now() + UPGRADE_WAIT_MS;
+  for (;;) {
+    const read = await readUpgrade(page, markdown);
+    if (read.refused || read.found || Date.now() >= deadline) return read;
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
 
@@ -302,60 +407,49 @@ export default {
         const active = await openRendered(ctx.page, `${DIRECTORY}/${COPY_DOC}`, pane, ".cm-md-wiki-pill");
         const content = `${active} .cm-content`;
         await ctx.page.click(content);
+        // Why the upgrade cannot be read, or null once the clipboard
+        // reads back clear; the copy event's write is judged either way.
+        let unread = await clearClipboard(ctx.page);
         await ctx.page.keyboard.down("Control");
         await ctx.page.keyboard.press("KeyA");
         await ctx.page.keyboard.up("Control");
-        await ctx.page.evaluate(() => {
-          const dt = new DataTransfer();
-          document.querySelector(".editor-tab.active .cm-content")
-            ?.dispatchEvent(new ClipboardEvent("copy", { clipboardData: dt, bubbles: true, cancelable: true }));
-        });
-        let payload = null;
-        try {
-          const deadline = Date.now() + 20_000;
-          while (Date.now() < deadline) {
-            const html = await ctx.page.evaluate(async () => {
-              for (const item of await navigator.clipboard.read()) {
-                if (!item.types.includes("text/html")) continue;
-                const text = await (await item.getType("text/html")).text();
-                if (text.includes("data-chan-markdown")) return text;
-              }
-              return null;
-            }).catch(() => "refused");
-            if (html === "refused") break;
-            if (html) { payload = html; break; }
-            await new Promise((resolve) => setTimeout(resolve, 250));
-          }
-        } catch {
-          payload = null;
-        }
-        if (!payload) ctx.skip("the clipboard read refused the HTML flavour");
-        const parsed = await ctx.page.evaluate((html) => {
-          const doc = new DOMParser().parseFromString(html, "text/html");
-          const wrap = doc.querySelector("[data-chan-markdown]");
-          return {
-            markdown: wrap?.getAttribute("data-chan-markdown"),
-            body: wrap?.querySelector("p")?.textContent,
-          };
-        }, payload);
-        const plain = await ctx.page.evaluate(async () => {
-          for (const item of await navigator.clipboard.read()) {
-            if (!item.types.includes("text/plain")) continue;
-            return await (await item.getType("text/plain")).text();
-          }
-          return null;
-        }).catch(() => null);
-        const lines = [`html body: ${JSON.stringify(parsed.body)}`];
+        const copied = await copyEvent(ctx.page, content);
+        const upgrade = unread ? null : await waitUpgrade(ctx.page, COPY_BODY);
+        if (upgrade?.refused) unread = `the clipboard refused the read of the rich upgrade: ${upgrade.refused}`;
+        const upgradeBody = upgrade?.found ? JSON.stringify(upgrade.body) : "unread";
+        const lines = [`html body: ${JSON.stringify(copied.body)}; upgrade body: ${upgradeBody}`];
         evidence.artifacts.push(await ctx.shot("copy-flavours"));
-        if (parsed.markdown !== COPY_BODY)
-          lines.push(`wrapper attribute is not the authored Markdown: ${JSON.stringify(parsed.markdown)}`);
-        if (plain !== COPY_BODY)
-          lines.push(`text flavour is not the authored Markdown: ${JSON.stringify(plain)}`);
-        if (!parsed.body?.includes("alias"))
-          lines.push(`HTML flavour misses the label: ${JSON.stringify(parsed.body)}`);
-        if (parsed.body?.includes("[["))
-          lines.push(`HTML flavour keeps brackets: ${JSON.stringify(parsed.body)}`);
-        if (lines.length > 1) fail("copy", lines); else face("copy", lines);
+        if (!copied.types.includes("text/html")) {
+          lines.push(`the copy event carries no HTML flavour: ${JSON.stringify(copied.types)}`);
+        } else {
+          if (copied.markdown !== COPY_BODY)
+            lines.push(`wrapper attribute is not the authored Markdown: ${JSON.stringify(copied.markdown)}`);
+          if (copied.body !== COPY_LABELLED)
+            lines.push(`HTML flavour body is ${JSON.stringify(copied.body)}, not ${JSON.stringify(COPY_LABELLED)}`);
+          if (copied.body?.includes("[["))
+            lines.push(`HTML flavour keeps brackets: ${JSON.stringify(copied.body)}`);
+        }
+        if (copied.plain !== COPY_BODY)
+          lines.push(`text flavour is not the authored Markdown: ${JSON.stringify(copied.plain)}`);
+        if (upgrade?.found) {
+          if (upgrade.plain !== COPY_BODY)
+            lines.push(`upgrade text flavour is not the authored Markdown: ${JSON.stringify(upgrade.plain)}`);
+          if (upgrade.body !== COPY_LABELLED)
+            lines.push(`upgrade HTML flavour body is ${JSON.stringify(upgrade.body)}, not ${JSON.stringify(COPY_LABELLED)}`);
+          if (upgrade.body?.includes("[["))
+            lines.push(`upgrade HTML flavour keeps brackets: ${JSON.stringify(upgrade.body)}`);
+        } else if (upgrade && !upgrade.refused) {
+          lines.push(`the rich upgrade never reached the clipboard in ${UPGRADE_WAIT_MS / 1000} s; `
+            + `last read held ${JSON.stringify(upgrade.seen)}`);
+        }
+        if (lines.length > 1) {
+          if (unread) lines.push(`upgrade unread: ${unread}`);
+          fail("copy", lines);
+        } else if (unread) {
+          ctx.skip(`upgrade unread: ${unread}; the copy event's HTML body read ${JSON.stringify(copied.body)}`);
+        } else {
+          face("copy", lines);
+        }
       });
 
       assert.equal(faults.length, 0, faults.join("\n"));
