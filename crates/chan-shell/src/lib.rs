@@ -162,8 +162,183 @@ where
 
 #[cfg(all(test, feature = "client"))]
 mod arg0_tests {
-    use super::{invoked_as_chan, invoked_as_cs, resolve_arg0};
+    use super::{invoked_as_chan, invoked_as_cs, resolve_arg0, shim_argv0_of};
     use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+
+    /// Real directories under the temp dir, because the rule compares
+    /// canonical paths; removed when the test ends.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("chan-shell-argv0-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("create the test tree");
+            Self(root)
+        }
+
+        /// The directory `rel` under the tree, created.
+        fn dir(&self, rel: &str) -> PathBuf {
+            let dir = self.0.join(rel);
+            std::fs::create_dir_all(&dir).expect("create a test directory");
+            dir
+        }
+
+        /// An empty file `rel` under the tree, created with its parents.
+        fn file(&self, rel: &str) -> PathBuf {
+            let file = self.0.join(rel);
+            let parent = file.parent().expect("a test file has a parent");
+            std::fs::create_dir_all(parent).expect("create a test file's parent");
+            std::fs::write(&file, b"").expect("create a test file");
+            file
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The name [`super::invoked_arg0`] resolves for a process with this
+    /// `ARGV0`, this `APPDIR`, this executable and this `argv[0]`.
+    fn resolved(argv0: &str, appdir: Option<&Path>, exe: &Path, fallback: &str) -> OsString {
+        resolve_arg0(
+            shim_argv0_of(
+                Some(OsString::from(argv0)),
+                appdir.map(|dir| dir.as_os_str().to_os_string()),
+                Some(exe.to_path_buf()),
+            ),
+            || OsString::from(fallback),
+        )
+    }
+
+    /// The deb's `chan-term` run in another AppImage's shell: that image's
+    /// runtime exported `ARGV0` and `APPDIR` for its own process, and this
+    /// executable runs from outside that mount, so `argv[0]` names it.
+    #[cfg(not(windows))]
+    #[test]
+    fn another_appimages_argv0_does_not_name_a_process_off_its_mount() {
+        let tree = Tree::new("other");
+        let appdir = tree.dir("tmp/.mount_OtherXYZ");
+        let exe = tree.file("usr/bin/chan-desktop");
+        assert_eq!(
+            resolved("/x/Other.AppImage", Some(&appdir), &exe, "chan-term"),
+            "chan-term"
+        );
+    }
+
+    /// chan's own shim, `exec -a chan "$APPIMAGE"`: the runtime exports
+    /// `ARGV0=chan` and names its mount in `APPDIR`, and `AppRun` runs the
+    /// inner binary from that mount without the shim's `argv[0]`.
+    #[cfg(not(windows))]
+    #[test]
+    fn argv0_names_a_process_that_runs_from_appdir() {
+        let tree = Tree::new("own");
+        let appdir = tree.dir("tmp/.mount_ChanXYZ");
+        let exe = tree.file("tmp/.mount_ChanXYZ/usr/bin/chan-desktop");
+        let inner = exe.to_str().expect("a UTF-8 test path");
+        assert_eq!(resolved("chan", Some(&appdir), &exe, inner), "chan");
+    }
+
+    /// No AppImage runs a process whose `APPDIR` is absent or empty, so an
+    /// `ARGV0` there names nothing: a package's own `chan-term`, given one
+    /// some shell left behind, is named by `argv[0]`.
+    #[cfg(not(windows))]
+    #[test]
+    fn argv0_without_appdir_names_nothing() {
+        let tree = Tree::new("noappdir");
+        let exe = tree.file("usr/bin/chan-desktop");
+        for appdir in [None, Some(Path::new(""))] {
+            assert_eq!(
+                resolved("chan-term", appdir, &exe, "/usr/bin/chan-desktop"),
+                "/usr/bin/chan-desktop",
+                "APPDIR {appdir:?}"
+            );
+        }
+    }
+
+    /// A mount whose name only starts with `APPDIR`'s is another mount: the
+    /// executable is matched against `APPDIR` by path component.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_mount_named_with_appdirs_prefix_is_another_mount() {
+        let tree = Tree::new("prefix");
+        let appdir = tree.dir("tmp/.mount_ChanXYZ");
+        let exe = tree.file("tmp/.mount_ChanXYZ2/usr/bin/chan-desktop");
+        assert_eq!(
+            resolved("chan", Some(&appdir), &exe, "chan-term"),
+            "chan-term"
+        );
+    }
+
+    /// Neither spelling decides. `APPDIR` through a link or a `..` still
+    /// names the mount the executable runs from, as the runtime names one
+    /// under a `TMPDIR` that is a link; an executable spelled inside the mount
+    /// through a link or a `..` that leaves it runs from outside.
+    #[cfg(unix)]
+    #[test]
+    fn appdir_and_the_executable_compare_canonical() {
+        let tree = Tree::new("spelling");
+        let appdir = tree.dir("tmp/.mount_ChanXYZ");
+        let exe = tree.file("tmp/.mount_ChanXYZ/usr/bin/chan-desktop");
+        std::os::unix::fs::symlink(tree.0.join("tmp"), tree.0.join("tmplink"))
+            .expect("link the temp dir");
+        tree.dir("tmp/.mount_ChanXYZ2");
+        for spelling in [
+            tree.0.join("tmplink/.mount_ChanXYZ"),
+            tree.0.join("tmp/.mount_ChanXYZ2/../.mount_ChanXYZ"),
+        ] {
+            assert_eq!(
+                resolved("chan", Some(&spelling), &exe, "chan-term"),
+                "chan",
+                "APPDIR {}",
+                spelling.display()
+            );
+        }
+        let outside = tree.file("usr/bin/chan-desktop");
+        let escape = appdir.join("usr/bin/escape");
+        std::os::unix::fs::symlink(&outside, &escape).expect("link out of the mount");
+        let dotted = appdir.join("../../usr/bin/chan-desktop");
+        for spelling in [escape, dotted] {
+            assert_eq!(
+                resolved("chan", Some(&appdir), &spelling, "chan-term"),
+                "chan-term",
+                "executable {}",
+                spelling.display()
+            );
+        }
+    }
+
+    /// An absent or empty `ARGV0` names nothing, even from the mount.
+    #[test]
+    fn an_absent_or_empty_argv0_names_nothing() {
+        let tree = Tree::new("empty");
+        let appdir = tree.dir("tmp/.mount_ChanXYZ");
+        let exe = tree.file("tmp/.mount_ChanXYZ/usr/bin/chan-desktop");
+        for argv0 in [None, Some(OsString::new())] {
+            assert_eq!(
+                shim_argv0_of(argv0, Some(appdir.clone().into()), Some(exe.clone())),
+                None
+            );
+        }
+    }
+
+    /// Windows: the `.cmd` and POSIX shims name the process in `ARGV0`,
+    /// since Windows has no `exec -a` and no symlink a shim could name it
+    /// by, and no AppImage exists there to export one; any `APPDIR` and the
+    /// executable's place are not consulted.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shims_argv0_names_the_process() {
+        let exe = Path::new(r"C:\Program Files\Chan\chan-desktop.exe");
+        let elsewhere = Path::new(r"C:\Users\u\AppData\Local\Temp\.mount_OtherXYZ");
+        for appdir in [None, Some(elsewhere)] {
+            assert_eq!(resolved("cs", appdir, exe, r"C:\x\chan-desktop.exe"), "cs");
+        }
+    }
 
     #[test]
     fn resolve_arg0_prefers_nonempty_argv0_env() {
