@@ -65,3 +65,7 @@ Acceptance 1, read in part by the reading kit (revision 3, its `SHA256SUMS` `9c7
 - Item 8, the environment row's acceptance readings: not read, since that row's fix did not ship in 0.135.0.
 
 Acceptance 2 is open: item 6's defect is a candidate row, and items 4 and 5 need a kit change (the older parent's terminals started as 0.128.0 starts them) and a guest package before they can be read. By the owner's standing word on this row ("if it turns out to be too complicated we can postpone until we can have a proper setup"), that re-reading is postponed. The records are the reading job's evidence, kept with the round.
+
+## Owner answer, 2026-11-28
+
+Asked by survey whether item 6's defect is built in v0.136.0, made a v0.137.0 row, or left, with the recommendation that on Linux a chan honours `ARGV0` only when it runs from that AppImage's own mount and the Windows shims keep theirs, the owner answered "Build it in v0.136 (recommended)". The fix is built in this round under acceptance 2.
