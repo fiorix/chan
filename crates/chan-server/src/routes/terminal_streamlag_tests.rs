@@ -2241,9 +2241,11 @@ enum ParseState {
 /// otherwise than the core, which the table test lists by recorded stream:
 /// a byte above 0x7f ends an escape or a CSI unfinished and is read as
 /// text, where the core passes over a byte of 0xa0 or above and goes on,
-/// and takes 0x9b as the start of a CSI; and XTSAVE and XTRESTORE (`CSI ?
-/// Pm s` and `r`) do nothing here, where the core saves and restores the
-/// mode.
+/// and takes 0x9b as the start of a CSI; a DCS, APC, PM or SOS string is
+/// not followed and its bytes are read as text, where the core takes 0x9b
+/// inside an APC, PM or SOS string, or a DCS before its final byte, as the
+/// start of a CSI too; and XTSAVE and XTRESTORE (`CSI ? Pm s` and `r`) do
+/// nothing here, where the core saves and restores the mode.
 fn parse_output(bytes: &[u8], mut each: impl FnMut(Parsed)) {
     let mut state = ParseState::Ground;
     for &byte in bytes {
@@ -2581,6 +2583,51 @@ const PARSED_MODES_KNOWN_DIFFERENCES: &[KnownDifference<(bool, &[u16])>] = &[
         why: C1_CSI,
     },
     KnownDifference {
+        name: "0x9b inside an APC string, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an SOS string, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside a PM string, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string after a kitty-style header, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "a UTF-8 character ending in 0x9b inside an APC string, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, then ?1049;1000l",
+        model: (true, &[1000]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, split after it, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b at a DCS string's start, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b among a DCS string's parameters, then ?1049h",
+        model: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
         name: "XTRESTORE of mode 1000 saved on",
         model: (false, &[]),
         why: XTRESTORE,
@@ -2639,6 +2686,51 @@ const DRAWN_SCREENS_KNOWN_DIFFERENCES: &[KnownDifference<bool>] = &[
         why: C1_CSI,
     },
     KnownDifference {
+        name: "0x9b inside an APC string, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an SOS string, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside a PM string, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string after a kitty-style header, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "a UTF-8 character ending in 0x9b inside an APC string, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, then ?1049;1000l",
+        model: true,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, split after it, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b at a DCS string's start, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b among a DCS string's parameters, then ?1049h",
+        model: false,
+        why: C1_CSI,
+    },
+    KnownDifference {
         name: "XTRESTORE of 1049 saved on the alternate screen",
         model: false,
         why: XTRESTORE,
@@ -2657,8 +2749,9 @@ const HIGH_BYTE: &str = "the core passes over a byte of 0xa0 or above inside an 
                          a UTF-8 character's included, and goes on with the sequence; the model \
                          ends the sequence at any byte above 0x7f";
 
-const C1_CSI: &str = "the core takes 0x9b inside an escape or a CSI as the start of a CSI; the \
-                      model ends the sequence at it";
+const C1_CSI: &str = "the core takes 0x9b inside an escape, a CSI, a DCS before its final \
+                      byte, or an APC, PM or SOS string as the start of a CSI; the model ends \
+                      an escape or a CSI at it and reads a string's bytes as text";
 
 const XTRESTORE: &str = "the core restores at XTRESTORE (CSI ? Pm r) the private mode XTSAVE \
                          (CSI ? Pm s) saved, 1049's screen included; the model reads neither";

@@ -751,6 +751,51 @@ const KNOWN_DIFFERENCES: &[KnownDifference] = &[
         why: C1_CSI,
     },
     KnownDifference {
+        name: "0x9b inside an APC string, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an SOS string, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside a PM string, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string after a kitty-style header, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "a UTF-8 character ending in 0x9b inside an APC string, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, then ?1049;1000l",
+        tracker: (true, &[1000]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b inside an APC string, split after it, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b at a DCS string's start, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
+        name: "0x9b among a DCS string's parameters, then ?1049h",
+        tracker: (false, &[]),
+        why: C1_CSI,
+    },
+    KnownDifference {
         name: "XTRESTORE of mode 1000 saved on",
         tracker: (false, &[]),
         why: XTRESTORE,
@@ -779,8 +824,9 @@ const HIGH_BYTE: &str = "the core passes over a byte of 0xa0 or above inside an 
                          a UTF-8 character's included, and goes on with the sequence; the \
                          tracker ends the sequence at any byte above 0x7f";
 
-const C1_CSI: &str = "the core takes 0x9b inside an escape or a CSI as the start of a CSI; the \
-                      tracker ends the sequence at it";
+const C1_CSI: &str = "the core takes 0x9b inside an escape, a CSI, a DCS before its final \
+                      byte, or an APC, PM or SOS string as the start of a CSI; the tracker \
+                      ends an escape or a CSI at it and follows no string";
 
 const XTRESTORE: &str = "the core restores at XTRESTORE (CSI ? Pm r) the private mode XTSAVE \
                          (CSI ? Pm s) saved, 1049's screen included; the tracker reads neither";
