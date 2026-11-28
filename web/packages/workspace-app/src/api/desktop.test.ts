@@ -369,6 +369,32 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
     expect(invoke).toHaveBeenCalledTimes(2);
   });
+
+  // An engine that blocks storage throws from the getter itself, before any
+  // read of a key.
+  test("gone when session storage cannot be reached", async () => {
+    window.history.replaceState({}, "", "/?t=tok-1");
+    vi.resetModules();
+    const page = await import("./desktop");
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    setTauriInternals(invoke);
+
+    await page.reloadWindow();
+    expect(invoke, "fixture: the page holds its token").toHaveBeenLastCalledWith("reload_window", {
+      tokenStored: true,
+    });
+
+    const reach = vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    });
+    try {
+      await page.reloadWindow();
+    } finally {
+      reach.mockRestore();
+    }
+    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("setWindowFullscreen dispatch", () => {
