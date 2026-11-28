@@ -26,7 +26,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   pname = "chan";
   inherit version src;
 
-  cargoHash = "sha256-NviKEVWSaH2LLVIm0IfE6a/pu3Vt6gxwW3eINKe0Ueg=";
+  cargoHash = "sha256-TEZBuBSSymZ22Pgd8IiFtI6wjcwpvClUoLkuuKAd0Nk=";
 
   npmDeps = fetchNpmDeps {
     name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
