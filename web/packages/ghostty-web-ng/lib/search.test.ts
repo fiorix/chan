@@ -2446,6 +2446,20 @@ describe('widget search', () => {
     expect(active(term)).toBeUndefined();
   });
 
+  // Two matches, so a press landing on the newest is told from one landing
+  // on the oldest.
+  test('a newer press made before the scan has found a match waits for it and lands on the oldest', async () => {
+    const lines = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
+    const { term } = await create(['needle 0', 'needle 1', ...lines].join('\r\n'));
+    const search = searchOf(term);
+    search.step('needle', 'newer');
+    expect(search.state, 'the scan is partial and has found nothing').toMatchObject({ total: 0, partial: true });
+    expect(active(term), 'newer from no active match waits for the oldest').toBeUndefined();
+    settle(search);
+    expect(search.state, 'the waiting newer press lands on the oldest').toEqual({ index: 2, total: 2, partial: false });
+    expect(active(term)).toEqual([range(0, 0)]);
+  });
+
   test('a predicted expensive feed restarts the scan and preserves the kept match', async () => {
     const { term } = await create('needle\r\n' + 'filler\r\n'.repeat(20_000), 200, 5, 60_000);
     const search = searchOf(term);
