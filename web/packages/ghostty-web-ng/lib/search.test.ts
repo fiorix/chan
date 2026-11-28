@@ -2408,8 +2408,10 @@ describe('widget search', () => {
     expect(active(term)).toEqual([range(0, 0)]);
   });
 
-  // A resize drops the window to step from, so the press waits for
-  // placement to reach the kept match.
+  // The press waits for placement because its neighbour, the oldest match,
+  // was on the screen when its list was placed. That a resize drops the
+  // window to step from is read by 'a press after a write and a resize
+  // waits for the reflowed list'.
   test('a press waiting on the active match at a resize that keeps it steps from it', async () => {
     const { term } = await create(`needle 0\r\nr1\r\n${'x'.repeat(37)}needle\r\nneedle 4\r\nr5`);
     const search = searchOf(term);
@@ -2426,6 +2428,22 @@ describe('widget search', () => {
     settle(search);
     expect(search.state, 'the waiting older press steps on to the oldest').toEqual({ index: 3, total: 3, partial: false });
     expect(active(term)).toEqual([range(0, 0)]);
+  });
+
+  // The clock stands still, so the match is written inside the second from
+  // the press: a press still waiting then would land on it.
+  test('a press that applies where the scan completes with no match is used up, and a match written later is not selected', async () => {
+    const { term } = await create(Array.from({ length: 3000 }, (_, i) => `line ${i}`).join('\r\n'));
+    const search = searchOf(term);
+    search.step('needle', 'newer');
+    expect(search.state.partial, 'the scan is partial').toBe(true);
+    settle(search);
+    expect(search.state, 'the scan completes with no match').toEqual({ index: 0, total: 0, partial: false });
+    term.write('\r\nneedle 3000');
+    settle(search);
+    expect(search.state, 'the written match is counted and not selected').toEqual({ index: null, total: 1, partial: false });
+    expect(all(term), 'the written match is highlighted').toHaveLength(1);
+    expect(active(term)).toBeUndefined();
   });
 
   test('a predicted expensive feed restarts the scan and preserves the kept match', async () => {
