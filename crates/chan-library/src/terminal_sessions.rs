@@ -9848,6 +9848,55 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_the_replay_holds_whole_after_the_cut_one_aborts_is_the_views_own() {
+        let normal = ScreenMark {
+            alt_screen: Some(false),
+            partial: OpenSequence::None,
+        };
+        // The ring cuts inside a private-mode CSI, and an ESC aborts it and
+        // begins a switch the replay holds whole: at the ring's first byte,
+        // after another parameter digit, or after a C0 control the core
+        // passes over there. The view parses that switch itself, so the
+        // screen at the ring's first byte is the mark's.
+        for before_escape in [b"".as_slice(), b"0", b"\r"] {
+            let kept = [
+                before_escape,
+                b"\x1b[?1049h",
+                &[b'y'; 8][before_escape.len()..],
+            ]
+            .concat();
+            let mut ring = RingBuffer::new(16);
+            ring.push(&[b"xx\x1b[?10".as_slice(), &kept].concat(), normal.clone());
+            let (replay, _) = ring.snapshot_since(None);
+            assert_eq!(
+                replay.concat(),
+                kept,
+                "fixture: the ring cuts after `ESC[?10`"
+            );
+            let mark = ring.start_screen().expect("a held chunk");
+            assert_eq!(
+                (mark.alt_screen, mark.partial),
+                (
+                    Some(false),
+                    OpenSequence::Params(Params {
+                        value: 10,
+                        digits: true,
+                        ..Params::default()
+                    })
+                ),
+                "fixture: the mark holds the switch the cut began"
+            );
+            assert_eq!(
+                replay_start_screen(mark, &replay),
+                Some(false),
+                "a switch the replay holds whole after {:?} is the view's own, not one made at \
+                 the ring's first byte",
+                String::from_utf8_lossy(before_escape)
+            );
+        }
+    }
+
+    #[test]
     fn an_oversized_write_marks_a_full_reset_where_the_ring_cuts_it() {
         let alt = ScreenMark {
             alt_screen: Some(true),
