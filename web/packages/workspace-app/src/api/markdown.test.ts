@@ -210,6 +210,12 @@ describe("strict wikilink labels", () => {
     expect(strict(source).textContent?.trim()).toBe(label);
   });
 
+  // Each line's shell tests sit at that line's offset in the body.
+  test("reads a shell test on a later line of the body at that line", () => {
+    const root = strict("Open [[a]]\nnested [[ $x == [[note]] ]] end\nSee [[b]]");
+    expect(root.querySelector("p")?.innerHTML).toBe("Open <span>a</span><br>nested [[ $x == [[note]] ]] end<br>See <span>b</span>");
+  });
+
   test("labels a plain link beside bracket text it leaves as typed", () => {
     expect(strict("Run [[ -f a.txt ]] and [[1], [2]], then open [[note|alias]]").textContent?.trim())
       .toBe("Run [[ -f a.txt ]] and [[1], [2]], then open alias");
