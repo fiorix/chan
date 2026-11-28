@@ -386,6 +386,78 @@ pub(crate) fn mobile_back_to_computers(
     navigate_main_to_launcher(&window, state.inner())
 }
 
+/// Recover saved WireGuard gateways on foreground resume. A failure on one
+/// gateway logs and keeps that gateway parked while healthy gateways still
+/// unpark; an interleaved suspend supersedes the ticket and stops early.
+pub(crate) async fn resume_wireguard(
+    state: &crate::AppState,
+    ticket: Option<u64>,
+) -> Result<(), String> {
+    let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) else {
+        return Ok(());
+    };
+    let ids = state
+        .store
+        .lock()
+        .unwrap()
+        .get()
+        .map_err(|error| error.to_string())?
+        .gateways
+        .into_iter()
+        .filter(|gateway| gateway.enabled)
+        .map(|gateway| gateway.id)
+        .collect::<Vec<_>>();
+    let mut refused = None;
+    for id in ids {
+        let result = async {
+            fabric.settled_gateway(&id).await?;
+            crate::wireguard::reconcile_saved(state, &id)?;
+            fabric.settled_gateway(&id).await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                if !fabric.resume_gateway(&id, ticket) {
+                    return Err("WireGuard: foreground attempt superseded".into());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(gateway = %id, %error, "gateway foreground recovery refused");
+                refused = Some(error);
+            }
+        }
+    }
+    match refused {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Complete the foreground lifecycle transition: reconcile WireGuard gateways,
+/// release the global suspend epoch if still current, and immediately resync
+/// roster polls.
+pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+) {
+    let ready = resume_wireguard(state, ticket).await;
+    if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
+        if fabric.resume_ticket() != ticket {
+            return;
+        }
+        if !fabric.resume(ticket) {
+            return;
+        }
+    }
+    if let Err(error) = ready {
+        tracing::warn!(%error, "foreground WireGuard access remains parked");
+    }
+    // Public identity polling also serves gateways without WireGuard.
+    crate::gateway::set_roster_poll_suspended(state, false);
+    crate::gateway::resync_roster_polls(app, state);
+}
+
 #[cfg(target_os = "ios")]
 pub(crate) use ios::{ensure_mobile_lifecycle_observer, start_mobile_signin};
 
@@ -760,60 +832,11 @@ mod ios {
                 let (app, state) = self.ivars().clone();
                 let ticket = state.gateway_manager.fabric.get().map(|fabric| fabric.resume_ticket());
                 tauri::async_runtime::spawn(async move {
-                    let ready = resume_wireguard(&state, ticket).await;
-                    if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
-                        if fabric.resume_ticket() != ticket { return; }
-                        if !fabric.resume(ticket) { return; }
-                    }
-                    if let Err(error) = ready { tracing::warn!(%error, "foreground WireGuard access remains parked"); }
-                    // Public identity polling also serves gateways without WireGuard.
-                    crate::gateway::set_roster_poll_suspended(&state, false);
-                    crate::gateway::resync_roster_polls(&app, &state);
+                    super::complete_foreground_resume(&app, &state, ticket).await;
                 });
             }
         }
     );
-
-    async fn resume_wireguard(state: &crate::AppState, ticket: Option<u64>) -> Result<(), String> {
-        let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) else {
-            return Ok(());
-        };
-        let ids = state
-            .store
-            .lock()
-            .unwrap()
-            .get()
-            .map_err(|error| error.to_string())?
-            .gateways
-            .into_iter()
-            .filter(|gateway| gateway.enabled)
-            .map(|gateway| gateway.id)
-            .collect::<Vec<_>>();
-        let mut refused = None;
-        for id in ids {
-            let result = async {
-                fabric.settled_gateway(&id).await?;
-                crate::wireguard::reconcile_saved(state, &id)?;
-                fabric.settled_gateway(&id).await
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    if !fabric.resume_gateway(&id, ticket) {
-                        return Err("WireGuard: foreground attempt superseded".into());
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(gateway = %id, %error, "gateway foreground recovery refused");
-                    refused = Some(error);
-                }
-            }
-        }
-        match refused {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
 
     impl MobileLifecycleObserver {
         fn new(app: tauri::AppHandle, state: Arc<crate::AppState>) -> Retained<Self> {
@@ -2017,5 +2040,275 @@ mod tests {
             .unwrap()
             .remove(&identity_origin);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_wireguard_multi_gateway_mixed_outcomes_unparks_healthy_and_resyncs_roster() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let roster_hits = Arc::new(AtomicUsize::new(0));
+        let roster_hits_r = Arc::clone(&roster_hits);
+        let addr_cell = Arc::new(std::sync::OnceLock::<std::net::SocketAddr>::new());
+        let addr_cell_r = Arc::clone(&addr_cell);
+
+        let router = axum::Router::new()
+            .route(
+                "/.well-known/chan-gateway",
+                axum::routing::get(move || {
+                    let addr = *addr_cell_r.get().expect("addr set");
+                    let origin = format!("http://{addr}");
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "kind": "chan-gateway",
+                            "api_version": 1,
+                            "identity_origin": origin,
+                            "mobile_authorize_url": format!("{origin}/mobile/authorize"),
+                            "mobile_entry_url": format!("{origin}/mobile/v1/devserver/entry"),
+                            "mobile_roster_url": format!("{origin}/mobile/v1/devservers"),
+                            "devserver_proxy_origin": "https://proxy.example.test",
+                            "devserver_proxy_host_depth": 2,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mobile/v1/devservers",
+                axum::routing::get(move || {
+                    let hits = Arc::clone(&roster_hits_r);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "user_id": uuid::Uuid::from_u128(1),
+                            "username": "alice",
+                            "devservers": [],
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        addr_cell.set(addr).unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let healthy_conf = dir.path().join("healthy.conf");
+        let failing_conf = dir.path().join("failing.conf");
+        let priv_key = base64::engine::general_purpose::STANDARD.encode([4u8; 32]);
+        let peer_pub = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
+        for path in [&healthy_conf, &failing_conf] {
+            std::fs::write(
+                path,
+                format!(
+                    "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer_pub}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let healthy_origin = format!("http://{addr}");
+        let mut gw_failing: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-failing",
+            "url": "https://failing.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        gw_failing.wireguard = Some(failing_conf.clone());
+        gw_failing.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p2.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gw_failing.wireguard_protection = crate::wireguard::prepare(&gw_failing).protection;
+
+        let mut gw_healthy: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-healthy",
+            "url": healthy_origin,
+            "enabled": true,
+        }))
+        .unwrap();
+        gw_healthy.wireguard = Some(healthy_conf);
+        gw_healthy.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gw_healthy.wireguard_protection = crate::wireguard::prepare(&gw_healthy).protection;
+
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            // Place gw-failing first to confirm a failure does not skip gw-healthy.
+            cfg.gateways.push(gw_failing);
+            cfg.gateways.push(gw_healthy);
+            guard.save(&cfg).unwrap();
+        }
+
+        crate::wireguard::reconcile_saved(&state, "gw-failing").unwrap();
+        crate::wireguard::reconcile_saved(&state, "gw-healthy").unwrap();
+        fabric.settled().await.unwrap();
+
+        crate::auth::test_gateway_pats().lock().unwrap().insert(
+            healthy_origin.clone(),
+            crate::auth::StoredPat {
+                id: "pat-resume".into(),
+                secret: "secret-resume".into(),
+                label: "resume".into(),
+                expires_at: String::new(),
+            },
+        );
+        let app = tauri::test::mock_app();
+        crate::gateway::connect_gateway(
+            app.handle().clone(),
+            Arc::clone(&state),
+            "gw-healthy".into(),
+            false,
+        )
+        .await
+        .expect("connect gw-healthy to start roster poll");
+
+        // Corrupt gw-failing's saved protection before foreground resume so reconcile_saved fails.
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways
+                .iter_mut()
+                .find(|g| g.id == "gw-failing")
+                .unwrap()
+                .wireguard_protection
+                .networks
+                .push("not-a-cidr".into());
+            guard.save(&cfg).unwrap();
+        }
+
+        fabric.suspend();
+        crate::gateway::set_roster_poll_suspended(&state, true);
+        let hits_before = roster_hits.load(Ordering::Relaxed);
+        let ticket = fabric.resume_ticket();
+
+        complete_foreground_resume(app.handle(), &state, Some(ticket)).await;
+
+        assert!(
+            fabric
+                .require_destination("gw-healthy", "https://box.p1.localtest.me:8080")
+                .is_ok(),
+            "healthy gateway must unpark even when sibling fails reconcile_saved"
+        );
+        assert_eq!(
+            fabric
+                .require_destination("gw-failing", "https://box.p2.localtest.me:8080")
+                .unwrap_err(),
+            "WireGuard: waiting for foreground recovery",
+            "failing gateway must stay parked waiting for foreground recovery"
+        );
+        assert!(!state.gateway_manager.is_roster_poll_suspended());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while roster_hits.load(Ordering::Relaxed) <= hits_before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "foreground resume must trigger roster poll resync"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        crate::gateway::cascade_disconnect(
+            app.handle(),
+            &state,
+            "gw-healthy",
+            crate::gateway::CascadeReason::UserDisconnect,
+        )
+        .await;
+        crate::auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&healthy_origin);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_wireguard_cancels_when_interleaved_suspend_supersedes_ticket() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let conf = dir.path().join("gw.conf");
+        let priv_key = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let peer_pub = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        std::fs::write(
+            &conf,
+            format!(
+                "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer_pub}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut gw: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-cancel",
+            "url": "https://cancel.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        gw.wireguard = Some(conf);
+        gw.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gw.wireguard_protection = crate::wireguard::prepare(&gw).protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw);
+            guard.save(&cfg).unwrap();
+        }
+        crate::wireguard::reconcile_saved(&state, "gw-cancel").unwrap();
+        fabric.settled().await.unwrap();
+
+        fabric.suspend();
+        crate::gateway::set_roster_poll_suspended(&state, true);
+        let stale_ticket = fabric.resume_ticket();
+        // Interleaved suspend moves the lifecycle epoch past stale_ticket.
+        fabric.suspend();
+
+        let err = resume_wireguard(&state, Some(stale_ticket))
+            .await
+            .expect_err("interleaved suspend must cancel resume_gateway");
+        assert!(err.contains("superseded"), "{err}");
+
+        let app = tauri::test::mock_app();
+        complete_foreground_resume(app.handle(), &state, Some(stale_ticket)).await;
+        assert!(
+            state.gateway_manager.is_roster_poll_suspended(),
+            "superseded foreground resume must leave roster polls suspended"
+        );
+        assert_eq!(
+            fabric
+                .require_destination("gw-cancel", "https://box.p1.localtest.me:8080")
+                .unwrap_err(),
+            "WireGuard: waiting for foreground recovery"
+        );
     }
 }

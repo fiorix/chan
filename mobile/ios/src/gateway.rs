@@ -528,6 +528,11 @@ impl GatewayManager {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_roster_poll_suspended(&self) -> bool {
+        self.state.lock().unwrap().suspended
+    }
+
     /// Seed a runtime with a fixed roster, bypassing the connect flow, so
     /// registry-projection tests exercise synthesized rows without HTTP.
     #[cfg(test)]

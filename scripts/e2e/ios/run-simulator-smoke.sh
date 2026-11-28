@@ -287,7 +287,6 @@ cat >"$WORK/peers.json" <<EOF
 EOF
 
 node "$SCRIPT_DIR/mock-gateway.mjs" \
-    --auto-confirm \
     --peer-file "$WORK/peers.json" \
     --ledger "$WORK/ledger.json" \
     --wg-peer-bin "$WG_PEER_BIN" \

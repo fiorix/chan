@@ -271,6 +271,8 @@ export function createMockGatewayServer(options = {}) {
         entryCreds: new Map(),
         gateSessions: new Map(),
         nextWindowOrdinal: 2,
+        autoConfirmMode: Boolean(autoConfirm),
+        failEntry: false,
         ...defaultSeedState(),
         ledger: {
             requests: [],
@@ -278,6 +280,7 @@ export function createMockGatewayServer(options = {}) {
             windowOps: [],
             tmuxRequests: [],
             authorizeCalls: [],
+            consentActions: [],
             redeemCalls: [],
             entryCalls: [],
         },
@@ -387,12 +390,15 @@ export function createMockGatewayServer(options = {}) {
         state.workspaces = seeded.workspaces;
         state.tmuxConnections = seeded.tmuxConnections;
         state.nextWindowOrdinal = 2;
+        state.autoConfirmMode = Boolean(autoConfirm);
+        state.failEntry = false;
         state.ledger = {
             requests: [],
             navigations: [],
             windowOps: [],
             tmuxRequests: [],
             authorizeCalls: [],
+            consentActions: [],
             redeemCalls: [],
             entryCalls: [],
         };
@@ -474,7 +480,7 @@ export function createMockGatewayServer(options = {}) {
             }
         }
 
-        if (autoConfirm || p.get("auto") === "1") {
+        if (state.autoConfirmMode || p.get("auto") === "1") {
             const code = randomBytes(16).toString("hex");
             state.codes.set(code, {
                 challenge,
@@ -537,6 +543,7 @@ export function createMockGatewayServer(options = {}) {
                 label: pending.label,
                 wireguardKey: pending.wireguardKey,
             });
+            state.ledger.consentActions.push({ action: "allow" });
             const target = `chan://auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(pending.stateNonce)}`;
             flushLedger();
             return html(
@@ -546,6 +553,7 @@ export function createMockGatewayServer(options = {}) {
             );
         }
         if (action === "deny") {
+            state.ledger.consentActions.push({ action: "deny" });
             const target = `chan://auth/callback?error=user_cancelled&state=${encodeURIComponent(pending.stateNonce)}`;
             flushLedger();
             return html(
@@ -617,6 +625,9 @@ export function createMockGatewayServer(options = {}) {
         const tok = bearerToken(req);
         if (!tok || !state.tokens.has(tok)) {
             return json(res, 401, { error: "unauthorized" });
+        }
+        if (state.failEntry) {
+            return json(res, 503, { error: "transient gateway entry failure" });
         }
         let payload = {};
         try {
@@ -722,6 +733,17 @@ export function createMockGatewayServer(options = {}) {
                 if (route === "POST /_test/reset") {
                     reset();
                     return json(res, 200, { ok: true });
+                }
+                if (route === "POST /_test/config") {
+                    const patch = JSON.parse(body || "{}");
+                    if (typeof patch.autoConfirm === "boolean") state.autoConfirmMode = patch.autoConfirm;
+                    if (typeof patch.failEntry === "boolean") state.failEntry = patch.failEntry;
+                    flushLedger();
+                    return json(res, 200, {
+                        ok: true,
+                        autoConfirm: state.autoConfirmMode,
+                        failEntry: state.failEntry,
+                    });
                 }
                 if (route === "POST /_test/seed") {
                     const seed = JSON.parse(body || "{}");

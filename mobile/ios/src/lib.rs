@@ -483,7 +483,7 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
         .query_pairs()
         .find(|(k, _)| k == "w")
         .map(|(_, v)| v.into_owned());
-    teardown_devserver_connection(app, state, &id).await;
+    teardown_devserver_connection_with_page_stop(app, state, &id, false).await;
     connect_rostered_devserver(app.clone(), Arc::clone(state), id.clone()).await?;
     let reconnected_record = if let Some(wid) = current_window_id.as_deref() {
         match state.devserver_feed.record_for_window_id(wid) {
@@ -575,13 +575,27 @@ pub(crate) async fn teardown_devserver_connection<R: tauri::Runtime>(
     state: &AppState,
     id: &str,
 ) {
+    teardown_devserver_connection_with_page_stop(app, state, id, true).await;
+}
+
+/// Tear down a devserver connection, optionally leaving `"main"` on its
+/// WireGuard-backed remote page (used by reconnect so `DisconnectOverlay`
+/// stays mounted across transient failures and recovers in place).
+async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    stop_wireguard_page: bool,
+) {
     if state.devservers.remove(id).is_some_and(|conn| {
         conn.gateway
             .as_ref()
             .is_some_and(|gateway| gateway.access.is_some())
     }) {
         state.bump_native_policy_generation(id);
-        wireguard::stop_selected(app, state, id);
+        if stop_wireguard_page {
+            wireguard::stop_selected(app, state, id);
+        }
     }
     // A full teardown reaps the control terminal, so the reconnect
     // block must not outlive it: the block's invariant is that a kept
@@ -3156,15 +3170,26 @@ mod tests {
                 fabric.view(gateway_id).0.as_deref(),
                 Some("stopped; connect the gateway again")
             );
+            let remote_before_err = main.url().unwrap();
+            let epoch_before_err = state
+                .navigation_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
             let err = reconnect_devserver_for_window_impl(app.handle(), &state, &main)
                 .await
                 .expect_err("reconnect must fail closed while tunnel is stopped");
             assert!(err.contains("stopped; connect the gateway again"), "{err}");
             assert!(!state.devservers.is_connected(&synth_id));
+            assert_eq!(
+                main.url().unwrap(),
+                remote_before_err,
+                "failed WireGuard reconnect must keep main on the remote DisconnectOverlay page"
+            );
+            assert!(
+                state.selected_wireguard.lock().unwrap().is_some(),
+                "failed WireGuard reconnect must keep selected_wireguard intact"
+            );
 
-            // Navigate back to the stale remote window URL, recover via reconcile_saved, and reconnect.
-            let stale_url = format!("{proxy_origin}/notes/index.html?w=w-reopen&lib=lib-reconn");
-            main.navigate(stale_url.parse().unwrap()).unwrap();
+            // Recover via reconcile_saved and reconnect cleanly without bouncing via loopback.
             wireguard::reconcile_saved(&state, gateway_id).unwrap();
             fabric.settled_gateway(gateway_id).await.unwrap();
 
@@ -3182,6 +3207,13 @@ mod tests {
                 .unwrap()
                 .access
                 .is_some());
+            assert_eq!(
+                state
+                    .navigation_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                epoch_before_err + 1,
+                "successful WireGuard reconnect must navigate directly without bouncing via loopback"
+            );
             let reopened = main.url().unwrap();
             assert_eq!(reopened.origin().ascii_serialization(), proxy_origin);
             let q = query_map(&reopened);
@@ -3660,5 +3692,776 @@ mod tests {
                 "loopback main must deny {denied}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reconnect_devserver_for_window_unauthorized_cascade_clears_selected_and_returns_home()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject_entry = Arc::new(AtomicBool::new(false));
+        let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
+        let ds64 = "e".repeat(64);
+        let owner_user_id = uuid::Uuid::from_u128(11);
+
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post({
+                    let reject_entry = Arc::clone(&reject_entry);
+                    let peer_port_cell = Arc::clone(&peer_port_cell);
+                    let ds64 = ds64.clone();
+                    move || {
+                        let reject_entry = Arc::clone(&reject_entry);
+                        let peer_port_cell = Arc::clone(&peer_port_cell);
+                        let ds64 = ds64.clone();
+                        async move {
+                            if reject_entry.load(Ordering::Acquire) {
+                                return axum::response::Response::builder()
+                                    .status(axum::http::StatusCode::UNAUTHORIZED)
+                                    .body(axum::body::Body::empty())
+                                    .unwrap();
+                            }
+                            let port = *peer_port_cell.get().expect("peer port set");
+                            let proxy_origin =
+                                format!("http://alice--eeeeeeeeeeee.p1.localtest.me:{port}");
+                            let body = serde_json::json!({
+                                "owner_user_id": owner_user_id,
+                                "username": "alice",
+                                "devserver_id": ds64,
+                                "proxy_origin": proxy_origin,
+                                "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                                "entry_credential": "entry-cred-unauth",
+                            });
+                            axum::response::Response::builder()
+                                .status(axum::http::StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(body.to_string()))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-unauth; Path=/; HttpOnly; Max-Age=120",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-unauth; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|| async {
+                    let mut rec = sample_remote_record(
+                        "lib-unauth",
+                        "w-unauth",
+                        chan_server::WindowKind::Workspace,
+                    );
+                    rec.prefix = "/notes".into();
+                    axum::Json(vec![rec])
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "color": "#223344" })) }),
+            )
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    r#"<!doctype html><html><head><meta name="chan-launcher-host-os" content="linux"></head></html>"#
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let axum_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(Arc::clone(&store)));
+        let fabric = wireguard::tests::fabric().await;
+        assert!(state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .is_ok());
+
+        let gateway_id = "gw-unauth";
+        let client_key = wireguard_keys::generate(dir.path(), gateway_id).unwrap();
+        let peer =
+            wireguard::tests::start_loopback_peer_forwarder(&client_key.public_key, axum_addr)
+                .await;
+        peer_port_cell.set(peer.http_port).unwrap();
+
+        let identity_origin = format!("http://{axum_addr}");
+        let proxy_apex = format!("http://localtest.me:{}", peer.http_port);
+        let proxy_origin = format!(
+            "http://alice--eeeeeeeeeeee.p1.localtest.me:{}",
+            peer.http_port
+        );
+
+        let mut gw_cfg: config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": gateway_id,
+            "url": identity_origin,
+        }))
+        .unwrap();
+        gw_cfg.wireguard_public_key = Some(client_key.public_key.clone());
+        gw_cfg.wireguard_enrolled_key = Some(client_key.public_key);
+        gw_cfg.wireguard_key_file = Some(client_key.path.clone());
+        gw_cfg.wireguard_enrollment = Some(config::WireguardEnrollment {
+            key_file: client_key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![config::WireguardIngress {
+                id: "p1".into(),
+                endpoint: peer.endpoint.clone(),
+                public_key: peer.public_key.clone(),
+                hosts: vec![config::WireguardHost {
+                    name: "*.p1.localtest.me".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                }],
+            }],
+        });
+        let prepared = wireguard::prepare(&gw_cfg);
+        gw_cfg.wireguard_protection = prepared.protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_cfg);
+            guard.save(&cfg).unwrap();
+        }
+        wireguard::reconcile_saved(&state, gateway_id).unwrap();
+        fabric.settled_gateway(gateway_id).await.unwrap();
+
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id,
+                owner: "alice".into(),
+                devserver_id: ds64.clone(),
+                label: "workstation".into(),
+                online: true,
+                shared: false,
+                proxy_origin: None,
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-unauth".into(),
+                secret: "secret-unauth".into(),
+                label: "unauth".into(),
+                expires_at: String::new(),
+            },
+        );
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        app.manage(Arc::clone(&state));
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(home.clone()),
+        )
+        .build()
+        .unwrap();
+        let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
+
+        devserver::with_test_wireguard_http(fabric.address(), async {
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("initial rostered connect over WireGuard");
+            let rec = state
+                .devserver_feed
+                .record_for_window_id("w-unauth")
+                .expect("w-unauth in feed")
+                .1;
+            mobile_auth::mobile_open_existing_window_with_app(
+                app.handle(),
+                &state,
+                &synth_id,
+                &rec,
+            )
+            .await
+            .expect("open existing window over WireGuard");
+            assert_eq!(
+                main.url().unwrap().origin().ascii_serialization(),
+                proxy_origin
+            );
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+
+            // Gateway revokes session (401); reconnect triggers cascade_disconnect -> stop_selected -> home.
+            reject_entry.store(true, Ordering::Release);
+            let err = reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .expect_err("401 entry must fail reconnect");
+            assert!(err.contains("sign-in is no longer valid"), "{err}");
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let cleared = state.selected_wireguard.lock().unwrap().is_none();
+                let at_home = main.url().is_ok_and(|u| same_page(&u, &home));
+                if cleared && at_home {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "unauthorized cascade did not clear selected_wireguard ({cleared}) and return home ({at_home})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_devserver_for_window_coalesces_when_connecting_and_returns_home_without_w_param(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let entry_hits = Arc::new(AtomicUsize::new(0));
+        let entry_hits_r = Arc::clone(&entry_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let identity_origin = format!("http://{addr}");
+        let proxy_apex = format!("http://localtest.me:{}", addr.port());
+        let proxy_origin = format!("http://alice--ffffffffffff.p1.localtest.me:{}", addr.port());
+        let proxy_for_entry = proxy_origin.clone();
+        let ds64 = "f".repeat(64);
+        let ds64_entry = ds64.clone();
+
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post(move || {
+                    let entry_hits = Arc::clone(&entry_hits_r);
+                    let proxy_origin = proxy_for_entry.clone();
+                    let ds64 = ds64_entry.clone();
+                    async move {
+                        entry_hits.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "owner_user_id": uuid::Uuid::from_u128(12),
+                            "username": "alice",
+                            "devserver_id": ds64,
+                            "proxy_origin": proxy_origin,
+                            "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                            "entry_credential": "entry-cred-missing-w",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-mw; Path=/; HttpOnly; Max-Age=120",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-mw; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|| async {
+                    axum::Json(vec![sample_remote_record(
+                        "lib-mw",
+                        "w-1",
+                        chan_server::WindowKind::Workspace,
+                    )])
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "color": "#112233" })) }),
+            )
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    r#"<!doctype html><html><head><meta name="chan-launcher-host-os" content="linux"></head></html>"#
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let gateway_id = "gw-mw";
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.gateways.push(config::Gateway {
+                id: gateway_id.into(),
+                url: identity_origin.clone(),
+                label: "Gateway".into(),
+                enabled: true,
+                added_at: 0,
+                native_trust: Vec::new(),
+                wireguard: None,
+                wireguard_public_key: None,
+                wireguard_key_file: None,
+                wireguard_pending_enrollment: None,
+                wireguard_enrolled_key: None,
+                wireguard_enrollment: None,
+                wireguard_cleanup: None,
+                wireguard_protection: Default::default(),
+                wireguard_hosts: Vec::new(),
+            });
+            store.save(&cfg).unwrap();
+        }
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id: uuid::Uuid::from_u128(12),
+                owner: "alice".into(),
+                devserver_id: ds64.clone(),
+                label: "workstation".into(),
+                online: true,
+                shared: false,
+                proxy_origin: None,
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-mw".into(),
+                secret: "secret-mw".into(),
+                label: "mw".into(),
+                expires_at: String::new(),
+            },
+        );
+        let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
+        state
+            .devserver_feed
+            .seed_library_id(synth_id.clone(), "lib-mw".into());
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        let url_without_w = format!("{proxy_origin}/notes/index.html?lib=lib-mw");
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(url_without_w.parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+
+        // Coalescing guard: while devserver_connecting holds id, reconnect is a no-op Ok(()).
+        state
+            .devserver_connecting
+            .lock()
+            .unwrap()
+            .insert(synth_id.clone());
+        reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .expect("coalesced reconnect returns Ok(())");
+        assert_eq!(entry_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(main.url().unwrap().as_str(), url_without_w);
+        state.devserver_connecting.lock().unwrap().remove(&synth_id);
+
+        // Missing ?w= query param reconnects the devserver and returns main home.
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .expect("reconnect without ?w= returns home");
+        assert!(entry_hits.load(Ordering::Relaxed) > 0);
+        assert!(state.devservers.is_connected(&synth_id));
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn open_new_window_handles_control_plain_terminal_and_missing_or_unknown_w() {
+        let minted = Arc::new(Mutex::new(Vec::<chan_server::CreateWindow>::new()));
+        let minted_r = Arc::clone(&minted);
+        let router = axum::Router::new().route(
+            "/api/library/windows",
+            axum::routing::post(
+                move |axum::Json(req): axum::Json<chan_server::CreateWindow>| {
+                    let minted = Arc::clone(&minted_r);
+                    async move {
+                        let idx = {
+                            let mut guard = minted.lock().unwrap();
+                            guard.push(req.clone());
+                            guard.len()
+                        };
+                        let mut rec =
+                            sample_remote_record("lib-1", &format!("w-new-{idx}"), req.kind);
+                        rec.workspace_path = req.workspace_path;
+                        rec.prefix = "/terminal".into();
+                        axum::Json(rec)
+                    }
+                },
+            )
+            .get(|| async { axum::Json(Vec::<chan_server::WindowRecord>::new()) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let gw = devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf-open-new");
+        state.devservers.set(
+            "gw:1".into(),
+            devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                token: String::new(),
+                name: "box".into(),
+                gateway: Some(Box::new(gw)),
+            },
+        );
+        let mut ctrl_rec =
+            sample_remote_record("lib-1", "w-ctrl", chan_server::WindowKind::Terminal);
+        ctrl_rec.control = true;
+        let term_rec = sample_remote_record("lib-1", "w-term", chan_server::WindowKind::Terminal);
+        state.devserver_feed.register_windows(
+            "gw:1".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                ctrl_rec, term_rec,
+            ]))),
+        );
+
+        let app = tauri::test::mock_app();
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(
+                format!("{origin}/terminal/index.html?w=w-ctrl&lib=lib-1")
+                    .parse()
+                    .unwrap(),
+            ),
+        )
+        .build()
+        .unwrap();
+
+        for (start_url, expected_w) in [
+            (
+                format!("{origin}/terminal/index.html?w=w-ctrl&lib=lib-1"),
+                "w-new-1",
+            ),
+            (
+                format!("{origin}/terminal/index.html?w=w-term&lib=lib-1"),
+                "w-new-2",
+            ),
+            (format!("{origin}/terminal/index.html?lib=lib-1"), "w-new-3"),
+            (
+                format!("{origin}/terminal/index.html?w=w-unknown&lib=lib-1"),
+                "w-new-4",
+            ),
+        ] {
+            main.navigate(start_url.parse().unwrap()).unwrap();
+            open_new_window_impl(app.handle(), &state, &main)
+                .await
+                .unwrap();
+            assert_eq!(
+                query_map(&main.url().unwrap()).get("w").map(String::as_str),
+                Some(expected_w)
+            );
+        }
+
+        let requests = minted.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for req in requests.iter() {
+            assert_eq!(req.kind, chan_server::WindowKind::Terminal);
+            assert_eq!(req.workspace_path, None);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_library_window_handles_terminal_and_missing_or_unknown_workspace_id() {
+        let minted = Arc::new(Mutex::new(Vec::<chan_server::CreateWindow>::new()));
+        let minted_r = Arc::clone(&minted);
+        let router = axum::Router::new()
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(vec![chan_server::LauncherWorkspace {
+                        workspace_id: "notes-1a2b".into(),
+                        path: "/srv/notes".into(),
+                        status: chan_server::WorkspaceStatus::Running,
+                        error: None,
+                        label: "notes".into(),
+                        on: true,
+                        library_id: Some("lib-1".into()),
+                        devserver_id: None,
+                        prefix: "notes-1a2b".into(),
+                    }])
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::post(
+                    move |axum::Json(req): axum::Json<chan_server::CreateWindow>| {
+                        let minted = Arc::clone(&minted_r);
+                        async move {
+                            minted.lock().unwrap().push(req.clone());
+                            let mut rec = sample_remote_record("lib-1", "w-term-1", req.kind);
+                            rec.workspace_path = req.workspace_path;
+                            rec.prefix = "/terminal".into();
+                            axum::Json(rec)
+                        }
+                    },
+                )
+                .get(|| async { axum::Json(Vec::<chan_server::WindowRecord>::new()) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let gw = devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf-create-branches");
+        state.devservers.set(
+            "gw:1".into(),
+            devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                token: String::new(),
+                name: "box".into(),
+                gateway: Some(Box::new(gw)),
+            },
+        );
+
+        let app = tauri::test::mock_app();
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(
+                format!("{origin}/notes-1a2b/index.html?w=w-1&lib=lib-1")
+                    .parse()
+                    .unwrap(),
+            ),
+        )
+        .build()
+        .unwrap();
+
+        create_library_window_impl(
+            app.handle(),
+            &state,
+            &main,
+            chan_server::WindowKind::Terminal,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(minted.lock().unwrap().len(), 1);
+        assert_eq!(
+            minted.lock().unwrap()[0].kind,
+            chan_server::WindowKind::Terminal
+        );
+        assert_eq!(minted.lock().unwrap()[0].workspace_path, None);
+        assert_eq!(
+            query_map(&main.url().unwrap()).get("w").map(String::as_str),
+            Some("w-term-1")
+        );
+
+        let missing_err = create_library_window_impl(
+            app.handle(),
+            &state,
+            &main,
+            chan_server::WindowKind::Workspace,
+            None,
+        )
+        .await
+        .expect_err("workspace window without workspace_id must fail");
+        assert!(
+            missing_err.contains("needs a workspace id"),
+            "{missing_err}"
+        );
+
+        let unknown_err = create_library_window_impl(
+            app.handle(),
+            &state,
+            &main,
+            chan_server::WindowKind::Workspace,
+            Some("missing-ws".into()),
+        )
+        .await
+        .expect_err("unknown workspace_id must propagate error");
+        assert!(
+            unknown_err.contains("no workspace missing-ws on this devserver"),
+            "{unknown_err}"
+        );
+        assert_eq!(minted.lock().unwrap().len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn focus_library_window_already_open_visible_skips_visibility_and_falls_back_to_fetch() {
+        let mut vis_rec =
+            sample_remote_record("lib-1", "w-vis", chan_server::WindowKind::Workspace);
+        vis_rec.hidden = false;
+        let mut uncached_rec =
+            sample_remote_record("lib-1", "w-uncached", chan_server::WindowKind::Terminal);
+        uncached_rec.prefix = "/terminal".into();
+        uncached_rec.hidden = false;
+
+        let server_windows = vec![vis_rec.clone(), uncached_rec];
+        let vis_hits = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let vis_r = Arc::clone(&vis_hits);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/library/windows",
+                axum::routing::get(move || {
+                    let windows = server_windows.clone();
+                    async move { axum::Json(windows) }
+                }),
+            )
+            .route(
+                "/api/library/windows/{id}/visibility",
+                axum::routing::post(
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let vis = Arc::clone(&vis_r);
+                        async move {
+                            let hidden = body["hidden"].as_bool().unwrap_or(false);
+                            vis.lock().unwrap().push((id, hidden));
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let gw = devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf-focus-branch");
+        state.devservers.set(
+            "gw:1".into(),
+            devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                token: String::new(),
+                name: "box".into(),
+                gateway: Some(Box::new(gw)),
+            },
+        );
+        // Feed caches only w-vis; w-uncached is absent from devserver_feed.
+        state.devserver_feed.register_windows(
+            "gw:1".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                vis_rec,
+            ]))),
+        );
+
+        let app = tauri::test::mock_app();
+        let start_url = format!("{origin}/notes/index.html?w=w-vis&lib=lib-1");
+        let main = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::External(start_url.parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+
+        focus_library_window_impl(app.handle(), &state, &main, "w-vis".into())
+            .await
+            .unwrap();
+        assert_eq!(main.url().unwrap().as_str(), start_url);
+        assert!(
+            vis_hits.lock().unwrap().is_empty(),
+            "already-open non-hidden window must issue zero visibility POSTs"
+        );
+
+        focus_library_window_impl(app.handle(), &state, &main, "w-uncached".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_map(&main.url().unwrap()).get("w").map(String::as_str),
+            Some("w-uncached")
+        );
+        assert!(vis_hits.lock().unwrap().is_empty());
+
+        server.abort();
     }
 }

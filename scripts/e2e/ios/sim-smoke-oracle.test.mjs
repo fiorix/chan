@@ -46,11 +46,11 @@ function validLedger() {
     };
 }
 
-test("verifySimulatorVerdicts accepts full 9 PASS lines and rejects empty, partial, FAIL, PREREQ, and nonzero xcodeRc", () => {
-    assert.equal(REQUIRED_SIM_VERDICTS.length, 9);
+test("verifySimulatorVerdicts accepts full 13 PASS lines and rejects empty, partial, FAIL, PREREQ, and nonzero xcodeRc", () => {
+    assert.equal(REQUIRED_SIM_VERDICTS.length, 13);
     const res = verifySimulatorVerdicts(allPassVerdictsText(), { xcodeRc: 0 });
-    assert.equal(res.passCount, 9);
-    assert.equal(res.requiredCount, 9);
+    assert.equal(res.passCount, 13);
+    assert.equal(res.requiredCount, 13);
 
     assert.throws(() => verifySimulatorVerdicts("", { xcodeRc: 0 }), /empty/);
     assert.throws(() => verifySimulatorVerdicts("   \n", { xcodeRc: 0 }), /empty/);

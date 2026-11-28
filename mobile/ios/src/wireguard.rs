@@ -2930,6 +2930,11 @@ pub(crate) mod tests {
                     .await
                     .expect_err("reconnect must fail closed while p1 is stopped");
             assert!(reconn_err.contains(STOPPED), "{reconn_err}");
+            assert_eq!(
+                main.url().unwrap(),
+                active_remote_url,
+                "failed WireGuard reconnect must keep main on the remote page"
+            );
 
             let p1_stopped = client
                 .get(format!(
@@ -2993,7 +2998,6 @@ pub(crate) mod tests {
             assert_ne!(fabric.view(&gw_id).0.as_deref(), Some(STOPPED));
             assert!(fabric.require_destination(&gw_id, &p1_origin).is_ok());
 
-            main.navigate(active_remote_url).unwrap();
             crate::reconnect_devserver_for_window_impl(app.handle(), &state, &main)
                 .await
                 .expect("reconnect succeeds after foreground tunnel recovery");

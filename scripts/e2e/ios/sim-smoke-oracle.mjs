@@ -7,9 +7,13 @@ import { verifyWindowNavigationParams } from "./ios-wireguard-oracle.mjs";
 export const REQUIRED_SIM_VERDICTS = [
     "sim-boot-render",
     "sim-launcher-hide-local",
+    "sim-oauth-cancel-deny",
     "sim-gateway-enroll",
     "sim-remote-buttons",
     "sim-remote-window-url",
+    "sim-background-foreground",
+    "sim-reconnect-failure-retain",
+    "sim-back-gesture-bounds",
     "sim-edge-swipe",
     "sim-single-webview-commands",
     "sim-remote-window-ops",

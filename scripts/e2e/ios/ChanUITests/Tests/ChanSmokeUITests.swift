@@ -85,6 +85,56 @@ final class ChanSmokeUITests: XCTestCase {
         return ok
     }
 
+    private func postTestConfig(gatewayUrl: String, payload: [String: Any]) -> Bool {
+        guard let url = URL(string: "\(gatewayUrl)/_test/config") else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        let task = URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                ok = true
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 5)
+        return ok
+    }
+
+    private func countLedgerRequests(path: String) -> Int {
+        guard let ledger = fetchLedger(),
+              let reqs = ledger["requests"] as? [[String: Any]] else {
+            return 0
+        }
+        return reqs.filter { ($0["path"] as? String) == path }.count
+    }
+
+    private func tapSpringboardContinue() -> Bool {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let continueBtn = springboard.alerts.buttons["Continue"]
+        guard continueBtn.waitForExistence(timeout: 8) else { return false }
+        continueBtn.tap()
+        return true
+    }
+
+    private func tapSafariControl(label: String) -> Bool {
+        let safari = XCUIApplication(bundleIdentifier: "com.apple.SafariViewService")
+        let direct = safari.buttons[label].firstMatch
+        if direct.waitForExistence(timeout: 8) && direct.isHittable {
+            direct.tap()
+            return true
+        }
+        let inWeb = safari.webViews.buttons[label].firstMatch
+        if inWeb.waitForExistence(timeout: 5) && inWeb.isHittable {
+            inWeb.tap()
+            return true
+        }
+        return false
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -258,70 +308,135 @@ final class ChanSmokeUITests: XCTestCase {
             detail: "this_machine=\(hasThisMachine) new_local_term=\(hasNewLocalTerm) new_local_ws=\(hasNewLocalWs)"
         )
 
-        // 3. Gateway addition, WireGuard key generation, and ASWebAuthenticationSession enrollment.
+        // 3. Gateway addition, OAuth cancel/deny recovery, WireGuard key generation, and enrollment.
         var enrolled = false
+        var oauthRecoveryOk = false
         if !gatewayUrl.isEmpty && showGatewaysBtn.exists {
             showGatewaysBtn.tap()
             let addGwBtn = webview.buttons["Add gateway"]
+            var hidesWgFileOnAdd = false
             if addGwBtn.waitForExistence(timeout: 8) {
                 addGwBtn.tap()
                 let urlField = webview.textFields.firstMatch
                 if urlField.waitForExistence(timeout: 5) {
+                    hidesWgFileOnAdd = !webview.textFields["~/.config/chan/gateway.conf"].exists &&
+                        !webview.staticTexts["WireGuard file"].exists &&
+                        !webview.staticTexts.matching(
+                            NSPredicate(format: "label CONTAINS 'The desktop keeps the private key'")
+                        ).firstMatch.exists
                     urlField.tap()
                     urlField.typeText(gatewayUrl)
                     if app.toolbars.buttons["Done"].exists {
                         app.toolbars.buttons["Done"].tap()
                     }
-                    let genKeyBtn = webview.buttons["Generate WireGuard key"]
-                    if genKeyBtn.waitForExistence(timeout: 4) && genKeyBtn.isHittable {
-                        genKeyBtn.tap()
-                        _ = webview.textFields["WireGuard public key"].waitForExistence(timeout: 8)
-                    }
-                    let submitBtn = webview.buttons["Done"].exists ? webview.buttons["Done"] : webview.buttons["Add gateway"]
-                    if submitBtn.exists {
-                        submitBtn.tap()
+                    let addSubmitBtn = webview.buttons["Add gateway"]
+                    if addSubmitBtn.waitForExistence(timeout: 4) {
+                        addSubmitBtn.tap()
                     }
                 }
-            }
-
-            // Start wg-peer admitting Chan.app's newly generated public key before tapping Connect.
-            var generatedPubKey: String?
-            _ = waitUntil(timeout: 3) {
-                generatedPubKey = self.readGeneratedWireguardPublicKey(chanHome: chanHome)
-                return generatedPubKey != nil
-            }
-            if let pubKey = generatedPubKey {
-                _ = startWgPeer(gatewayUrl: gatewayUrl, clientPublicKey: pubKey)
             }
 
             let connectGwBtn = webview.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Connect '")).firstMatch
-            if connectGwBtn.waitForExistence(timeout: 8) {
+            if hidesWgFileOnAdd && connectGwBtn.waitForExistence(timeout: 8) {
+                // 3a. Dismiss ASWebAuthenticationSession via Cancel and confirm Connect recovers.
+                var cancelRecovered = false
                 connectGwBtn.tap()
-                let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-                let continueBtn = springboard.alerts.buttons["Continue"]
-                if continueBtn.waitForExistence(timeout: 8) {
-                    continueBtn.tap()
+                if tapSpringboardContinue() && tapSafariControl(label: "Cancel") {
+                    cancelRecovered = connectGwBtn.waitForExistence(timeout: 10) &&
+                        connectGwBtn.isHittable &&
+                        ((fetchLedger()?["redeemCalls"] as? [[String: Any]])?.isEmpty ?? false)
                 }
-                enrolled = waitUntil(timeout: 20) {
-                    guard let ledger = self.fetchLedger(),
-                          let auths = ledger["authorizeCalls"] as? [[String: Any]],
-                          let redeems = ledger["redeemCalls"] as? [[String: Any]],
-                          let reqs = ledger["requests"] as? [[String: Any]] else {
-                        return false
+
+                // 3b. Tap Deny on /mobile/authorize/consent and confirm pending_signin resets.
+                var denyRecovered = false
+                if cancelRecovered && connectGwBtn.isHittable {
+                    connectGwBtn.tap()
+                    if tapSpringboardContinue() && tapSafariControl(label: "Deny") {
+                        denyRecovered = waitUntil(timeout: 10) {
+                            guard connectGwBtn.exists && connectGwBtn.isHittable,
+                                  let ledger = self.fetchLedger(),
+                                  let actions = ledger["consentActions"] as? [[String: Any]],
+                                  let redeems = ledger["redeemCalls"] as? [[String: Any]] else {
+                                return false
+                            }
+                            return actions.contains { ($0["action"] as? String) == "deny" } && redeems.isEmpty
+                        }
                     }
-                    let hasRoster = reqs.contains { ($0["path"] as? String) == "/mobile/v1/devservers" }
-                    return !auths.isEmpty && !redeems.isEmpty && hasRoster
                 }
+
+                // 3c. Edit gateway to generate WireGuard key (verifying WireGuard file stays hidden in edit mode),
+                // start wg-peer admitting it, then tap Allow on /mobile/authorize/consent.
+                var keyGenerated = false
+                if denyRecovered {
+                    let renameGwBtn = webview.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Rename gateway '")).firstMatch
+                    if renameGwBtn.waitForExistence(timeout: 6) {
+                        renameGwBtn.tap()
+                        let genKeyBtn = webview.buttons["Generate WireGuard key"]
+                        if genKeyBtn.waitForExistence(timeout: 6) {
+                            let hidesWgFileOnEdit = !webview.textFields["~/.config/chan/gateway.conf"].exists &&
+                                !webview.staticTexts["WireGuard file"].exists
+                            if hidesWgFileOnEdit && genKeyBtn.isHittable {
+                                genKeyBtn.tap()
+                                keyGenerated = webview.buttons["Copy"].waitForExistence(timeout: 6)
+                            }
+                            let saveBtn = webview.buttons["Save changes"]
+                            if saveBtn.waitForExistence(timeout: 4) {
+                                saveBtn.tap()
+                            }
+                        }
+                    }
+                }
+
+                var generatedPubKey: String?
+                if keyGenerated {
+                    _ = waitUntil(timeout: 3) {
+                        generatedPubKey = self.readGeneratedWireguardPublicKey(chanHome: chanHome)
+                        return generatedPubKey != nil
+                    }
+                }
+                if let pubKey = generatedPubKey, startWgPeer(gatewayUrl: gatewayUrl, clientPublicKey: pubKey) {
+                    if connectGwBtn.waitForExistence(timeout: 8) && connectGwBtn.isHittable {
+                        connectGwBtn.tap()
+                        if tapSpringboardContinue() && tapSafariControl(label: "Allow") {
+                            enrolled = waitUntil(timeout: 20) {
+                                guard let ledger = self.fetchLedger(),
+                                      let auths = ledger["authorizeCalls"] as? [[String: Any]],
+                                      let redeems = ledger["redeemCalls"] as? [[String: Any]],
+                                      let reqs = ledger["requests"] as? [[String: Any]] else {
+                                    return false
+                                }
+                                let hasRoster = reqs.contains { ($0["path"] as? String) == "/mobile/v1/devservers" }
+                                return !auths.isEmpty && !redeems.isEmpty && hasRoster
+                            }
+                        }
+                    }
+                }
+                oauthRecoveryOk = cancelRecovered && denyRecovered && enrolled
             }
         }
+        recordVerdict(
+            caseName: "sim-oauth-cancel-deny",
+            passed: oauthRecoveryOk,
+            detail: oauthRecoveryOk ? "ASWebAuthenticationSession Cancel and consent Deny recovered cleanly before Allow" : "OAuth cancel/deny recovery failed"
+        )
         recordVerdict(
             caseName: "sim-gateway-enroll",
             passed: enrolled,
             detail: enrolled ? "mock /mobile/authorize, /redeem, and /mobile/v1/devservers completed" : "gateway enrollment did not complete"
         )
 
-        // 4. Computers view: advance carousel to e2e-box, connect devserver, check remote buttons.
+        // 4. Computers view: verify loopback left-edge swipe bounds, advance carousel to e2e-box, connect devserver, check remote buttons.
         ensureE2eBoxCardFront(app: app, webview: webview)
+        var loopbackSwipeOk = false
+        let lbStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        let lbEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
+        lbStart.press(forDuration: 0.05, thenDragTo: lbEnd)
+        if showGatewaysBtn.exists && showGatewaysBtn.isHittable {
+            ensureE2eBoxCardFront(app: app, webview: webview)
+            loopbackSwipeOk = webview.staticTexts["e2e-box"].exists ||
+                webview.buttons["Connect e2e-box"].exists ||
+                webview.buttons["New terminal on e2e-box"].exists
+        }
         let connectDsBtn = webview.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Connect '")).firstMatch
         if connectDsBtn.waitForExistence(timeout: 6) {
             connectDsBtn.tap()
@@ -373,9 +488,12 @@ final class ChanSmokeUITests: XCTestCase {
             detail: navParamsOk ? "w-hidden-ws unhid and carried w/h/lib/start=terminal/pane=#3b82f6" : "missing hidden workspace unhide or URL params"
         )
 
-        // 6. Valid ACLs, all 8 single-webview commands, and left-edge swipe over WKWebView.
+        // 6. Valid ACLs, all 8 single-webview commands, background/foreground lifecycle, reconnect failure retention, and left-edge swipe bounds.
         var commandsOk = false
         var swipeOk = false
+        var backBoundsOk = false
+        var bgFgOk = false
+        var reconnFailRetainOk = false
         var abandonNeeded = false
         if webview.buttons["Check native_vocabulary"].waitForExistence(timeout: 6) {
             let expectedCmds = [
@@ -425,14 +543,40 @@ final class ChanSmokeUITests: XCTestCase {
                 }
             }
 
+            // Background and foreground Chan.app while connected to e2e-box, then confirm roster resync + live devserver traffic.
+            let rosterBefore = countLedgerRequests(path: "/mobile/v1/devservers")
+            XCUIDevice.shared.press(.home)
+            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+            app.activate()
+            let resynced = webview.waitForExistence(timeout: 10) && waitUntil(timeout: 12) {
+                self.countLedgerRequests(path: "/mobile/v1/devservers") > rosterBefore
+            }
+
             var openNewOk = false
             let openNewBtn = webview.buttons["Open new window"]
-            if openNewBtn.exists {
+            if openNewBtn.waitForExistence(timeout: 6) {
                 openNewBtn.tap()
                 openNewOk = waitUntil(timeout: 8) {
                     self.hasWindowOp(op: "create", windowId: "w-3") &&
                         self.hasNavigation(windowId: "w-3", kind: "terminal")
                 }
+            }
+            bgFgOk = resynced && openNewOk
+
+            // Failed WireGuard reconnect must keep main on the remote page, then recover cleanly.
+            var retainedOnFailure = false
+            if !gatewayUrl.isEmpty && postTestConfig(gatewayUrl: gatewayUrl, payload: ["failEntry": true]) {
+                let failOut = tapTenantButtonAndWaitResult(
+                    webview: webview,
+                    label: "Reconnect devserver for window",
+                    cmd: "reconnect_devserver_for_window"
+                )
+                let reportedErr = failOut.map { $0.contains("\"ok\":false") } ?? false
+                let stayedRemote = webview.buttons["Reconnect devserver for window"].exists &&
+                    webview.buttons["All computers..."].exists &&
+                    !showGatewaysBtn.exists
+                retainedOnFailure = reportedErr && stayedRemote
+                _ = postTestConfig(gatewayUrl: gatewayUrl, payload: ["failEntry": false])
             }
 
             var reconnectOk = false
@@ -457,6 +601,7 @@ final class ChanSmokeUITests: XCTestCase {
                         allComputersBtn.isHittable
                 }
             }
+            reconnFailRetainOk = retainedOnFailure && reconnectOk
 
             var toggleOk = false
             let allComputersBtn = webview.buttons["All computers..."]
@@ -477,12 +622,19 @@ final class ChanSmokeUITests: XCTestCase {
                 }
             }
 
-            // Re-open remote window and verify left-edge swipe returns to Computers.
+            // Re-open remote window, test tiny/partial drag stays on remote, then full left-edge swipe returns to Computers.
             ensureE2eBoxCardFront(app: app, webview: webview)
             let reopenForSwipeBtn = webview.buttons.matching(NSPredicate(format: "label == 'Focus window'")).firstMatch
             if reopenForSwipeBtn.waitForExistence(timeout: 6) {
                 reopenForSwipeBtn.tap()
                 if webview.buttons["Abandon devserver for window"].waitForExistence(timeout: 6) {
+                    let partialStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+                    let partialEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+                    partialStart.press(forDuration: 0.05, thenDragTo: partialEnd)
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+                    let partialStayedRemote = webview.buttons["Abandon devserver for window"].exists && !showGatewaysBtn.exists
+                    backBoundsOk = loopbackSwipeOk && partialStayedRemote
+
                     let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
                     let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
                     start.press(forDuration: 0.05, thenDragTo: end)
@@ -497,6 +649,21 @@ final class ChanSmokeUITests: XCTestCase {
             commandsOk = vocabOk && csrfOk && deniedOk && focusOk && createOk && openNewOk && reconnectOk && toggleOk && showCardOk
             abandonNeeded = true
         }
+        recordVerdict(
+            caseName: "sim-background-foreground",
+            passed: bgFgOk,
+            detail: "background_foreground_resync_and_open_new=\(bgFgOk)"
+        )
+        recordVerdict(
+            caseName: "sim-reconnect-failure-retain",
+            passed: reconnFailRetainOk,
+            detail: "reconnect_error_retained_remote_and_recovered=\(reconnFailRetainOk)"
+        )
+        recordVerdict(
+            caseName: "sim-back-gesture-bounds",
+            passed: backBoundsOk,
+            detail: "loopback_swipe_and_partial_drag_bounds=\(backBoundsOk)"
+        )
         recordVerdict(
             caseName: "sim-edge-swipe",
             passed: swipeOk,
