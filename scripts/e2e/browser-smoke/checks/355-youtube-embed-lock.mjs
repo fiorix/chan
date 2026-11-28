@@ -56,7 +56,7 @@
 
 import { lookup } from "node:dns/promises";
 import { connect } from "node:net";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WINDOW_CARD, answerOpenSurveys, raiseSurvey, surveyOutcome, waitForCard } from "../lib/keyboard-owners.mjs";
 import { LOCK, checkWindowId, settle } from "../lib/keyboard-layers.mjs";
@@ -701,7 +701,11 @@ export default {
       }
       await cdp.send("Fetch.disable").catch(() => {});
       await cdp.detach().catch(() => {});
-      rmSync(absolute, { recursive: true, force: true });
+      // The document's folder is left to the runner's workspace teardown,
+      // which removes it once this check's browser context is closed and the
+      // server has stopped. Removed here, it would be listed again by the
+      // app, which relists a loaded folder when the watcher reports a change
+      // in it, and that listing would fail with a 404.
       report.verifications = lock.verifications;
       save();
     }
