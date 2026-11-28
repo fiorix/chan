@@ -317,27 +317,65 @@ mod tests {
 
     #[test]
     fn link_spellings_resolve_to_what_resolve_answers() {
-        let cases: [(&str, &str, &[&str]); 12] = [
-            ("notes/sub/deep.md", "beside.log", &["notes/sub/beside.log"]),
-            ("notes/sub/deep.md", "up.log", &["notes/up.log", "up.log"]),
-            ("notes/sub/deep.md", "up.log", &["notes/up.log"]),
-            ("notes/a.md", "todo", &["todo.txt"]),
-            ("top.md", "docs/leaf", &["docs/leaf", "docs/leaf.md"]),
-            ("top.md", "docs/leaf", &["docs/leaf.md"]),
-            ("notes/a.md", "my%20note.md", &["notes/my note.md"]),
-            ("notes/a.md", "/LICENSE", &[]),
-            ("notes/a.md", "/LICENSE", &["LICENSE"]),
-            ("notes/a.md", "%2e%2e/outside.log", &["outside.log"]),
-            ("a/b/c.md", "../x", &["a/x", "x"]),
-            ("notes/a.md", "gone.log", &[]),
+        // Each case's last field is what the link resolves to, written from
+        // the resolution rules rather than read from `resolve`: the
+        // workspace-rooted target, then the target joined to the source's
+        // directory and to each one above it, each as is, with `.md` and
+        // with `.txt`, and the decoded target when none names a file. Both
+        // `resolve` and `resolves_to` read the spellings `new` builds, so
+        // only a fixed answer holds those.
+        let cases: [(&str, &str, &[&str], &str); 12] = [
+            (
+                "notes/sub/deep.md",
+                "beside.log",
+                &["notes/sub/beside.log"],
+                "notes/sub/beside.log",
+            ),
+            (
+                "notes/sub/deep.md",
+                "up.log",
+                &["notes/up.log", "up.log"],
+                "up.log",
+            ),
+            (
+                "notes/sub/deep.md",
+                "up.log",
+                &["notes/up.log"],
+                "notes/up.log",
+            ),
+            ("notes/a.md", "todo", &["todo.txt"], "todo.txt"),
+            (
+                "top.md",
+                "docs/leaf",
+                &["docs/leaf", "docs/leaf.md"],
+                "docs/leaf",
+            ),
+            ("top.md", "docs/leaf", &["docs/leaf.md"], "docs/leaf.md"),
+            (
+                "notes/a.md",
+                "my%20note.md",
+                &["notes/my note.md"],
+                "notes/my note.md",
+            ),
+            ("notes/a.md", "/LICENSE", &[], "/LICENSE"),
+            ("notes/a.md", "/LICENSE", &["LICENSE"], "LICENSE"),
+            (
+                "notes/a.md",
+                "%2e%2e/outside.log",
+                &["outside.log"],
+                "outside.log",
+            ),
+            ("a/b/c.md", "../x", &["a/x", "x"], "a/x"),
+            ("notes/a.md", "gone.log", &[], "gone.log"),
         ];
-        for (src, target, files) in cases {
+        for (src, target, files, expected) in cases {
             let spellings = LinkSpellings::new(src, target);
             let resolved = spellings.clone().resolve(|path| files.contains(&path));
+            assert_eq!(resolved, expected, "{src} links {target} with {files:?}");
             assert_eq!(
-                resolved,
                 resolve_link_target(src, target, &files.iter().copied().collect::<BTreeSet<_>>()),
-                "{src} links {target} with {files:?}"
+                expected,
+                "{src} links {target} with the files {files:?} in a set"
             );
             let mut probes: Vec<String> = spellings
                 .candidates

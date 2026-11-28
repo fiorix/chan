@@ -1081,6 +1081,54 @@ mod tests {
         assert_eq!(listing["server"]["terminal"]["font_size"], 13, "{out}");
     }
 
+    // `chan config get ""` prints the listing of every key, as `chan config
+    // get` does, in each format: an empty key names no setting, so it is
+    // not refused as an unknown one.
+    #[test]
+    fn config_get_with_an_empty_key_prints_the_listing() {
+        use clap::Parser;
+
+        let _env = test_env::ChanTestEnv::new();
+        let get = |argv: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(argv.iter().copied()).unwrap();
+            let action = match cli.command {
+                crate::cli::Command::Config { action } => action,
+                other => panic!("{argv:?} parses as {other:?}"),
+            };
+            let mut out = Vec::new();
+            config_command(action, &mut out).map_err(|error| format!("{argv:?}: {error:#}"))?;
+            Ok::<_, String>(String::from_utf8(out).unwrap())
+        };
+        // A setting off its default, so the listing is read from the file.
+        config_quietly(ConfigAction::Set {
+            key: "terminal.font_size".into(),
+            value: Some("13".into()),
+        })
+        .unwrap();
+        for json in [None, Some("--json")] {
+            let argv = |key: Option<&'static str>| -> Vec<&'static str> {
+                ["chan", "config", "get"]
+                    .into_iter()
+                    .chain(key)
+                    .chain(json)
+                    .collect()
+            };
+            let listing = get(&argv(None)).unwrap();
+            assert!(
+                listing.contains("font_size = 13") || listing.contains("\"font_size\": 13"),
+                "fixture: {:?} lists the setting: {listing}",
+                argv(None)
+            );
+            assert_eq!(
+                get(&argv(Some(""))),
+                Ok(listing),
+                "{:?} prints what {:?} prints",
+                argv(Some("")),
+                argv(None)
+            );
+        }
+    }
+
     #[test]
     fn config_set_key_equals_value_takes_the_short_key() {
         let _env = test_env::ChanTestEnv::new();

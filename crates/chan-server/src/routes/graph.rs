@@ -4846,6 +4846,105 @@ mod tests {
         );
     }
 
+    // Over the listing cap a Language node counts the file nodes of its
+    // language that the answer holds, and no other: its `files` is its
+    // number of `language` edges and its `code` the code of the files they
+    // reach. The report, whose scan has no entry cap, still classifies a
+    // file the answer then holds no node for: `unlinked.rs`, which nothing
+    // indexes or links, below the depth-bounded filesystem layer's reach as
+    // `raw.bin` is, beside `lib.rs`, which an indexed note links and the
+    // answer holds as a link target on disk. Under the cap the answer holds
+    // both, and the counts take both in.
+    #[tokio::test]
+    async fn over_the_listing_cap_a_language_node_counts_the_file_nodes_it_reaches() {
+        let app = folder_layer_app();
+        let workspace = app.state.try_workspace().expect("graph route workspace");
+        recovery_settled(&workspace).await;
+        let (lib, unlinked) = (format!("{DEEP}/lib.rs"), format!("{DEEP}/unlinked.rs"));
+        put(workspace.root(), &lib, b"pub fn one() -> u8 {\n    1\n}\n");
+        put(
+            workspace.root(),
+            &unlinked,
+            b"pub fn two() -> u8 {\n    2\n}\n\npub fn three() -> u8 {\n    3\n}\n",
+        );
+        put(
+            workspace.root(),
+            "notes/code.md",
+            format!("# Code\n\n[lib](../{lib})\n").as_bytes(),
+        );
+        workspace.index_file("notes/code.md").unwrap();
+        let report = workspace.report().unwrap();
+        let code: std::collections::BTreeMap<&str, u64> = report
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.code))
+            .collect();
+        let mut rust: Vec<(&str, u64)> = report
+            .files
+            .iter()
+            .filter(|file| file.language == "Rust")
+            .map(|file| (file.path.as_str(), file.code))
+            .collect();
+        rust.sort();
+        assert_eq!(
+            rust,
+            [(lib.as_str(), 3), (unlinked.as_str(), 6)],
+            "fixture: the report's Rust files and their code"
+        );
+        let held_over = vec![lib.clone()];
+        let held_under = vec![lib.clone(), unlinked.clone()];
+
+        let under = graph_route_body(&app, "/api/graph").await;
+        let limit = over_the_listing_cap(&workspace);
+        let over = graph_route_body(&app, "/api/graph").await;
+        drop(limit);
+        for (when, body, held) in [
+            ("under the cap", under, held_under),
+            ("over the cap", over, held_over),
+        ] {
+            let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let mut reached: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for edge in answer["edges"].as_array().unwrap() {
+                if edge["kind"] == "language" {
+                    reached
+                        .entry(edge["source"].as_str().unwrap().to_string())
+                        .or_default()
+                        .push(edge["target"].as_str().unwrap().to_string());
+                }
+            }
+            for targets in reached.values_mut() {
+                targets.sort();
+            }
+            assert_eq!(
+                reached.get("language:Rust"),
+                Some(&held),
+                "{when}, the files the Rust node reaches"
+            );
+            let languages: std::collections::BTreeMap<String, serde_json::Value> =
+                nodes_by_id(&answer)
+                    .into_iter()
+                    .filter(|(_, node)| node["kind"] == "language")
+                    .collect();
+            assert_eq!(
+                languages.keys().collect::<Vec<_>>(),
+                reached.keys().collect::<Vec<_>>(),
+                "{when}, the language nodes and the sources of the language edges"
+            );
+            for (id, node) in &languages {
+                let files = &reached[id];
+                assert_eq!(
+                    (node["files"].as_u64(), node["code"].as_u64()),
+                    (
+                        Some(files.len() as u64),
+                        Some(files.iter().map(|path| code[path.as_str()]).sum())
+                    ),
+                    "{when}, the counts of {id}, whose language edges reach {files:?}"
+                );
+            }
+        }
+    }
+
     // The directories-only walk lists the directories the whole-tree
     // listing lists, the empty one included and the ignored and excluded
     // ones left out, and holds no more than its bound: at its bound it
