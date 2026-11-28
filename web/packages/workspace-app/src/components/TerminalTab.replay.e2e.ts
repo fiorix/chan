@@ -949,6 +949,11 @@ if (caseName === "lost-reset") test("a redial past a lost full reset shows the n
     const interrupted = await ReplaySocket.dial(2);
     expect(interrupted.deliveries.map((frame) => frame.type)).toEqual(["session"]);
     await rpc("held-redial");
+    // The cut dial changed nothing the view shows, so the recovery begins
+    // from the program's screen and mouse tracking.
+    const afterCut = await snapshot("the program's frame after the cut dial");
+    expect(afterCut.active, "fixture: the view is still on the alternate screen after the cut dial").toBe("alternate");
+    expect(ghosttyMouseTracking(mounted.term), "fixture: the view still reports the mouse after the cut dial").toBe(true);
     const pad = Buffer.from("\r".repeat(262144)).toString("base64");
     await emit("bytes", { base64: Buffer.from("\x1bc").toString("base64") });
     for (let index = 0; index < 10; index++) await emit("bytes", { base64: pad });
@@ -1008,7 +1013,7 @@ if (caseName === "lost-reset") test("a redial past a lost full reset shows the n
     expect(sent.filter((frame) => JSON.parse(frame).type === "input"), "no mouse report reaches the program").toEqual([]);
 
     expect(session.replay_screen, "the session frame names the normal screen").toBe("normal");
-    expect(suffix, "the recovery suffix turns every mode off and reasserts none").not.toMatch(/\x1b\[\?\d+h/);
+    expect(suffix, "the recovery suffix turns every mode off and reasserts none").not.toMatch(/\x1b\[\?[\d;]*h/);
     const records = await assertWireProvenance();
     expect(records.filter((entry: any) => entry.event === "redial-held"), "the third dial was held while the program wrote").toHaveLength(1);
     const dial = records.find((entry: any) => entry.event === "connection" && entry.connection === 3);
