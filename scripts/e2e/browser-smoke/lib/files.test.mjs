@@ -47,7 +47,8 @@ const BROWSER = "File Browser";
 // `outcomes`: an error it throws, null for a click that is delivered and
 // opens the file's tab, or NO_TAB for one that is delivered and opens none.
 // The pane's active tab is the File Browser tab, which `showFiles` activates
-// before the row is clicked, until a click opens the file's. A wait runs its
+// before the row is clicked, until a click opens the file's; a delivered
+// click selects the row, which that tab's title then names. A wait runs its
 // predicate over that pane, as puppeteer runs it in the page, and records
 // the arguments it was given: the loop reads any failed wait as no tab, so
 // an assertion inside the wait would not reach the case.
@@ -64,7 +65,7 @@ function filesPage(outcomes) {
       const outcome = outcomes[page.clicks++];
       if (outcome === undefined) throw new Error(`the stub has no outcome for this click; waits ${JSON.stringify(page.waits)}`);
       if (outcome instanceof Error) throw outcome;
-      if (outcome !== NO_TAB) page.activeTitle = "a.md";
+      page.activeTitle = outcome === NO_TAB ? `${BROWSER}: a.md` : "a.md";
     },
   };
   return Object.assign(page, {
