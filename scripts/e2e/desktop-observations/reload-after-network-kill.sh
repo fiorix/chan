@@ -16,17 +16,19 @@
 #      storage and its URL carries no t.
 #   2  control: a click into the window, then Ctrl+Shift+R with nothing
 #      killed, lands in the workspace on the same terminal session.
-#   7  two Reloads by the key with the token intact land in page: one
-#      with Search open keeps the fragment and comes back with Search open
-#      on its query, one pressed within a second of a tab opening.
+#   7  two Reloads by the key with the token intact land in page with a
+#      working token, as leg 5 defines it: one with Search open keeps the
+#      fragment and comes back with Search open on its query, one pressed
+#      within a second of a tab opening.
 #   3  WebKitNetworkProcess, found among the desktop's own descendants by
 #      pid and executable path (never by name, never in this driver's own
 #      ancestor chain), is killed by pid, and WebKit's next one recorded.
 #   4  session storage read again: kept or lost. This decides nothing.
 #   5  a click into window A, then Ctrl+Shift+R: the page lands in its
-#      workspace with a working token (a request for the shells list
-#      answers 200, keys typed into its terminal reach the shell it had on
-#      the session it had), not on the missing-token page.
+#      workspace with a working token (its URL keeps no t, a request for
+#      the shells list sent with the page's token answers 200), keys typed
+#      into its terminal reach the shell it had on the session it had, and
+#      it is not on the missing-token page.
 #   6  window B, opened after leg 5, with its own fixture; a second kill;
 #      then the page's own `app.window.reload` command, judged as leg 5.
 #      The terminal load-failure card's Reload window ends in that command
@@ -34,7 +36,9 @@
 #      driven here.
 # Which load a page came from is its Navigation Timing type: `reload` for
 # an in-page reload, `navigate` for the desktop's navigation, which the
-# fixture's first load shows the instrument can read.
+# fixture's first load shows the instrument can read. A Reload the driver
+# cannot show it sent (xdotool's key did not exit 0, or the page's
+# dispatchEvent did not take its command) is unavailable, never failed.
 #
 # Where the engine keeps session storage across the kill, legs 5 and 6
 # hold without the navigation, and the result line says the run does not

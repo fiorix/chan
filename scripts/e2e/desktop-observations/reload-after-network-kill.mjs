@@ -25,10 +25,13 @@
 // - Whether the page holds its token where a reload looks for it:
 //   sessionStorage `chan.token`, read for presence only.
 // - Whether a reloaded page works: it shows its panes and not the
-//   missing-token cover, a request for the shells list sent from the page
-//   with the token the page holds answers 200, and keys typed by X input
-//   into its terminal reach the shell the terminal had (the shell answers
-//   with its own pid) on the server session it had.
+//   missing-token cover, its URL keeps no t, a request for the shells list
+//   sent from the page with the token the page holds answers 200, and keys
+//   typed by X input into its terminal reach the shell the terminal had
+//   (the shell answers with its own pid) on the server session it had.
+// - Whether the driver sent the Reload: xdotool's key exited 0, or the
+//   page's dispatchEvent returned true. A Reload the driver cannot show it
+//   sent reads unavailable, never failed.
 // - The network process: a descendant of the desktop's pid whose
 //   executable is WebKitNetworkProcess in a webkit2gtk-4.1 directory, never
 //   one in this driver's own ancestor chain, killed by pid. With more than
@@ -302,21 +305,45 @@ function landingUnreadable(r) {
   return null;
 }
 
-// Why a reloaded page did not land with a working token on the session it
-// had, or null.
-function landingFault(r) {
+// Why a reloaded page did not come back in its workspace with a working
+// token, or null: the URL keeps no t, and the shells request went with the
+// token the page holds and answered 200.
+function pageFault(r) {
   if (r.late?.missingToken || r.state.missingToken) return "it landed on the missing-token page";
   if (!r.settled || !r.late?.workspace) return "it reloaded but did not come back in its workspace in 60 s";
+  if (r.late.urlHasToken) return "its URL still carries t";
   if (r.shells?.status !== 200) return `the shells request answered ${r.shells?.status ?? r.shells?.error ?? "nothing"}`;
-  if (!r.attach?.ready) return "its terminal did not come back attached to the window in 20 s";
-  if (r.attach.sameSession === false) return `its terminal is on session ${r.attach.sessionId}, not the one it had`;
-  if (!r.attach.typed) return "keys typed into its terminal reached no shell";
-  if (r.attach.samePid === false) return `keys typed into its terminal reached shell ${r.attach.shellPid}, not the one it had`;
+  if (r.shells.sentToken !== true) return "the shells request answered 200 without the page's token";
   return null;
 }
 
+// The same, and its terminal on the session and the shell it had. A
+// comparison the record lacks is a fault, not a match.
+function landingFault(r) {
+  const page = pageFault(r);
+  if (page) return page;
+  if (!r.attach?.ready) return "its terminal did not come back attached to the window in 20 s";
+  if (r.attach.sameSession !== true) {
+    return r.attach.sameSession === false ? `its terminal is on session ${r.attach.sessionId}, not the one it had` : "its terminal's session was not compared with the one it had";
+  }
+  if (!r.attach.typed) return "keys typed into its terminal reached no shell";
+  if (r.attach.samePid !== true) {
+    return r.attach.samePid === false ? `keys typed into its terminal reached shell ${r.attach.shellPid}, not the one it had` : "its shell was not compared with the one it had";
+  }
+  return null;
+}
+
+// Why the Reload cannot be put down to what the driver sent, or null. A key
+// counts only once xdotool exited 0; spawnSync gives null for one that did
+// not run or ran out of time. A page command counts once dispatchEvent
+// returned true.
+function inputUnsent(r, via) {
+  if (via === "command") return r.dispatched === true ? null : `the page did not dispatch its app.window.reload command (dispatchEvent gave ${r.dispatched})`;
+  return r.keyStatus === 0 ? null : `xdotool key ctrl+shift+r ended with status ${r.keyStatus}, so the key cannot be shown to have reached the window`;
+}
+
 function landedText(r) {
-  return `${pathOf(r.state)}; it is in its workspace, the shells request answered 200 and its terminal is on the session it had (shell ${r.attach.shellPid})`;
+  return `${pathOf(r.state)}; it is in its workspace, the shells request answered 200 with the page's token and its terminal is on the session it had (shell ${r.attach.shellPid})`;
 }
 
 export function judge(records) {
@@ -340,13 +367,15 @@ export function judge(records) {
   const navReadable = fixtureOk && fixtureA.state.navType === "navigate";
 
   // A Reload judged by where it landed: `needs` names what must have held
-  // for its reading to count, `noReload` what it means when the window
-  // kept its page.
-  const reloadLeg = (id, name, r, needs, noReload) => {
+  // for its reading to count, `via` what sent it ("key" or "command"),
+  // `noReload` what it means when the window kept its page.
+  const reloadLeg = (id, name, r, needs, via, noReload) => {
     if (needs) return say(id, name, "unavailable", needs);
     if (!r) return say(id, name, "unavailable", "no record");
     if (r.skipped) return say(id, name, "unavailable", r.skipped);
     if (r.error) return say(id, name, "unavailable", r.error);
+    const unsent = inputUnsent(r, via);
+    if (unsent) return say(id, name, "unavailable", unsent);
     if (!r.reloaded) return say(id, name, noReload.state, noReload.text);
     const unreadable = landingUnreadable(r);
     if (unreadable) return say(id, name, "unavailable", unreadable);
@@ -356,7 +385,7 @@ export function judge(records) {
 
   // 2. The control: a key Reload with nothing killed.
   const control = find("control");
-  reloadLeg("control", "2 control", control, fixtureOk ? null : "the fixture did not hold",
+  reloadLeg("control", "2 control", control, fixtureOk ? null : "the fixture did not hold", "key",
     { state: "unavailable", text: "the window did not reload by Ctrl+Shift+R; X input that did not land cannot be told from a Reload that did nothing" });
   const keyReloads = states.control === "held";
 
@@ -369,17 +398,21 @@ export function judge(records) {
   else if (!fragment) say("fragment", "7 Search open", "unavailable", "no record");
   else if (fragment.skipped || fragment.error) say("fragment", "7 Search open", "unavailable", fragment.skipped ?? fragment.error);
   else if (!fragment.setup?.queryInHash) say("fragment", "7 Search open", "unavailable", `Search did not take the typed query into the fragment (${JSON.stringify(fragment.setup)})`);
+  else if (inputUnsent(fragment, "key")) say("fragment", "7 Search open", "unavailable", inputUnsent(fragment, "key"));
   else if (!fragment.reloaded) say("fragment", "7 Search open", "failed", "the window did not reload by Ctrl+Shift+R with Search open, though it did with nothing open");
-  else if (!fragment.state) say("fragment", "7 Search open", "unavailable", "the reloaded page never answered the inspector");
+  else if (landingUnreadable(fragment)) say("fragment", "7 Search open", "unavailable", landingUnreadable(fragment));
   else {
-    const late = fragment.late ?? fragment.state;
-    const fault = late.missingToken ? "it landed on the missing-token page"
+    // Read from the settled page only: the page as it first answered can
+    // show Search open and then stop answering.
+    const late = fragment.late;
+    const page = pageFault(fragment);
+    const fault = page ? page
       : fragment.state.navType !== "reload" ? `it ${pathOf(fragment.state)}, not an in-page reload`
         : !late.search?.open || late.search.query !== fragment.query ? `Search came back ${late.search?.open ? `holding ${JSON.stringify(late.search.query)}` : "closed"}, not open on ${JSON.stringify(fragment.query)}`
           : late.searchParam !== fragment.before.searchParam ? "the fragment's search key changed"
             : null;
     if (fault) say("fragment", "7 Search open", "failed", fault);
-    else say("fragment", "7 Search open", "held", `reloaded in page: Search is open on its query and the fragment's search key is unchanged; the layout key is ${late.layout === fragment.before.layout ? "unchanged" : "rewritten"}`);
+    else say("fragment", "7 Search open", "held", `reloaded in page and the shells request answered 200 with the page's token: Search is open on its query and the fragment's search key is unchanged; the layout key is ${late.layout === fragment.before.layout ? "unchanged" : "rewritten"}`);
   }
   const quick = find("quick-tab");
   if (contractNeeds) say("quick", "7 new tab", "unavailable", contractNeeds);
@@ -387,16 +420,16 @@ export function judge(records) {
   else if (quick.skipped || quick.error) say("quick", "7 new tab", "unavailable", quick.skipped ?? quick.error);
   else if (!quick.shown) say("quick", "7 new tab", "unavailable", `the tab ${quick.file} did not show in 5 s after cs open (status ${quick.openStatus})`);
   else if (!(quick.timing?.shownToPressMs <= QUICK_TAB_BOUND_MS)) say("quick", "7 new tab", "unavailable", `the chord went ${quick.timing?.shownToPressMs} ms after the tab showed, not within ${QUICK_TAB_BOUND_MS} ms`);
+  else if (inputUnsent(quick, "key")) say("quick", "7 new tab", "unavailable", inputUnsent(quick, "key"));
   else if (!quick.reloaded) say("quick", "7 new tab", "failed", "the window did not reload by Ctrl+Shift+R just after a tab opened, though it did with nothing new");
-  else if (!quick.state) say("quick", "7 new tab", "unavailable", "the reloaded page never answered the inspector");
+  else if (landingUnreadable(quick)) say("quick", "7 new tab", "unavailable", landingUnreadable(quick));
   else {
-    const late = quick.late ?? quick.state;
-    const fault = late.missingToken ? "it landed on the missing-token page"
-      : quick.state.navType !== "reload" ? `it ${pathOf(quick.state)}, not an in-page reload`
-        : !late.workspace ? "it did not come back in its workspace" : null;
+    const page = pageFault(quick);
+    const fault = page ? page
+      : quick.state.navType !== "reload" ? `it ${pathOf(quick.state)}, not an in-page reload` : null;
     const tab = `the new tab ${quick.tabKept ? "is there" : "is NOT there"} after the reload`;
     if (fault) say("quick", "7 new tab", "failed", `Ctrl+Shift+R ${quick.timing.shownToPressMs} ms after the tab showed: ${fault}; ${tab}`);
-    else say("quick", "7 new tab", "held", `Ctrl+Shift+R ${quick.timing.shownToPressMs} ms after the tab showed reloaded in page; ${tab}`);
+    else say("quick", "7 new tab", "held", `Ctrl+Shift+R ${quick.timing.shownToPressMs} ms after the tab showed reloaded in page and the shells request answered 200 with the page's token; ${tab}`);
   }
 
   // 3 and 4, then 5: the kill on window A, what storage said, a key Reload.
@@ -421,7 +454,7 @@ export function judge(records) {
   if (states.killA === "held") storageLeg("storageA", "4 storage", storageA);
   else say("storageA", "4 storage", "unavailable", "nothing was killed");
   reloadLeg("key", "5 reload by the key", find("reload-key"),
-    !keyReloads ? "the control did not hold" : states.killA !== "held" ? "nothing was killed" : null,
+    !keyReloads ? "the control did not hold" : states.killA !== "held" ? "nothing was killed" : null, "key",
     { state: "failed", text: "the window did not reload by Ctrl+Shift+R after the kill, though it did with nothing killed" });
 
   // 6: window B, a second kill, a Reload by the page's command.
@@ -433,7 +466,7 @@ export function judge(records) {
   if (states.killB === "held") storageLeg("storageB", "6 storage", storageB);
   else say("storageB", "6 storage", "unavailable", "nothing was killed");
   reloadLeg("page", "6 reload by the page", find("reload-page"),
-    states.killB !== "held" ? "nothing was killed" : null,
+    states.killB !== "held" ? "nothing was killed" : null, "command",
     { state: "failed", text: "the window did not reload by the page's app.window.reload command after the kill" });
 
   // What the engine did with session storage decides what legs 5 and 6 say.

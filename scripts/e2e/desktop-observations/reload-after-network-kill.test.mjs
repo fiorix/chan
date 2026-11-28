@@ -219,10 +219,12 @@ const kill = (n) => ({ leg: "kill", n, window: n === 1 ? "a" : "b", target: { pi
 const stored = (n, kept) => ({ leg: "storage", n, window: n === 1 ? "a" : "b", immediate: { tokenStored: kept },
   beforeReload: { tokenStored: kept, storageError: null, workspace: true, missingToken: false } });
 const fragment = (navType, over = {}) => ({ leg: "fragment", query: "rkq", setup: { opened: true, queryInHash: true },
-  before: ok({ searchParam: "0:rkq", search: { open: true, query: "rkq" } }), reloaded: true, settled: true, state: ok({ navType }),
-  late: navType === "reload" ? ok({ navType, searchParam: "0:rkq", search: { open: true, query: "rkq" } }) : ok({ navType }), ...over });
+  before: ok({ searchParam: "0:rkq", search: { open: true, query: "rkq" } }), keyStatus: 0, reloaded: true, settled: true, state: ok({ navType }),
+  late: navType === "reload" ? ok({ navType, searchParam: "0:rkq", search: { open: true, query: "rkq" } }) : ok({ navType }),
+  shells: { status: 200, sentToken: true }, ...over });
 const quick = (navType, over = {}) => ({ leg: "quick-tab", file: "notes/quick.md", openStatus: 0, shown: true,
-  timing: { openToShownMs: 300, shownToPressMs: 210 }, reloaded: true, settled: true, state: ok({ navType }), late: ok({ navType }), tabKept: true, ...over });
+  timing: { openToShownMs: 300, shownToPressMs: 210 }, keyStatus: 0, reloaded: true, settled: true, state: ok({ navType }), late: ok({ navType }),
+  shells: { status: 200, sentToken: true }, tabKept: true, ...over });
 
 // One run's records, in the order the driver writes them. `kept` is what
 // the engine did with session storage; `fixed` whether the tree navigates a
@@ -312,8 +314,117 @@ test("planted: a terminal that reaches another shell, or no session, fails the r
   assert.equal(states.page, "failed");
   assert.match(line(lines, "6 reload by the page"), /on session sx, not the one it had/);
   const shells = runOf();
-  shells[7] = { leg: "reload-key", ...landed("navigate", "sa", 111, { shells: { status: 401, sentToken: true } }) };
+  shells[7] = { leg: "reload-key", keyStatus: 0, ...landed("navigate", "sa", 111, { shells: { status: 401, sentToken: true } }) };
   assert.match(line(judge(shells).lines, "5 reload by the key"), /FAILED: .*the shells request answered 401/);
+});
+
+test("planted: Search back open on its query under a changed search key fails its leg", () => {
+  const records = runOf();
+  records[3] = fragment("reload", { late: ok({ navType: "reload", searchParam: "1:rkq", search: { open: true, query: "rkq" } }) });
+  const { lines, states } = judge(records);
+  assert.equal(states.fragment, "failed");
+  assert.match(line(lines, "7 Search open"), /FAILED: the fragment's search key changed/);
+});
+
+test("planted: a reload that keeps t in its URL, or whose 200 went without the page's token, fails", () => {
+  const inPage = runOf();
+  inPage[3] = fragment("reload", { late: ok({ navType: "reload", urlHasToken: true, searchParam: "0:rkq", search: { open: true, query: "rkq" } }) });
+  inPage[4] = quick("reload", { shells: { status: 200, sentToken: false } });
+  const two = judge(inPage);
+  assert.equal(two.status, 10, two.lines.join("\n"));
+  assert.equal(two.states.fragment, "failed");
+  assert.match(line(two.lines, "7 Search open"), /FAILED: its URL still carries t$/);
+  assert.equal(two.states.quick, "failed");
+  assert.match(line(two.lines, "7 new tab"), /FAILED: .*the shells request answered 200 without the page's token/);
+  const afterKill = runOf();
+  afterKill[7] = { leg: "reload-key", keyStatus: 0, ...landed("navigate", "sa", 111, { late: ok({ navType: "navigate", urlHasToken: true }) }) };
+  afterKill[11] = { leg: "reload-page", dispatched: true, ...landed("navigate", "sb", 222, { shells: { status: 200, sentToken: false } }) };
+  const one = judge(afterKill);
+  assert.equal(one.states.key, "failed");
+  assert.match(line(one.lines, "5 reload by the key"), /FAILED: navigated.*: its URL still carries t$/);
+  assert.equal(one.states.page, "failed");
+  assert.match(line(one.lines, "6 reload by the page"), /FAILED: .*the shells request answered 200 without the page's token/);
+});
+
+test("planted: a landing whose terminal's session or shell was never compared fails", () => {
+  const records = runOf();
+  records[7] = { leg: "reload-key", keyStatus: 0, ...landed("navigate", "sa", 111, { attach: attached("sa", 111, { sameSession: undefined }) }) };
+  records[11] = { leg: "reload-page", dispatched: true, ...landed("navigate", "sb", 222, { attach: attached("sb", 222, { samePid: undefined }) }) };
+  const { lines, states } = judge(records);
+  assert.equal(states.key, "failed");
+  assert.match(line(lines, "5 reload by the key"), /FAILED: .*its terminal's session was not compared with the one it had/);
+  assert.equal(states.page, "failed");
+  assert.match(line(lines, "6 reload by the page"), /FAILED: .*its shell was not compared with the one it had/);
+});
+
+test("planted: a contract-2 page that settled and then stopped answering is unavailable, not held", () => {
+  // The page as it settled already showed what the leg asks for, so only
+  // the late reading can tell a page that kept working from one that hung.
+  const records = runOf();
+  const settledOpen = ok({ navType: "reload", searchParam: "0:rkq", search: { open: true, query: "rkq" } });
+  records[3] = fragment("reload", { state: settledOpen, late: null, shells: { error: "the page did not answer in 8 s" } });
+  records[4] = quick("reload", { late: null, shells: { error: "the page did not answer in 8 s" } });
+  const { lines, states, status } = judge(records);
+  assert.equal(status, 3, lines.join("\n"));
+  assert.equal(states.fragment, "unavailable");
+  assert.match(line(lines, "7 Search open"), /UNAVAILABLE: the reloaded page stopped answering the inspector/);
+  assert.equal(states.quick, "unavailable");
+  assert.match(line(lines, "7 new tab"), /UNAVAILABLE: the reloaded page stopped answering the inspector/);
+});
+
+test("planted: a contract-2 reload that never settled fails its leg", () => {
+  const records = runOf();
+  const loading = ok({ navType: "reload", ready: "interactive", workspace: false });
+  const { late: _l1, shells: _s1, ...frag } = fragment("reload", { settled: false, state: loading });
+  const { late: _l2, shells: _s2, ...tab } = quick("reload", { settled: false, state: loading });
+  records[3] = frag;
+  records[4] = tab;
+  const { lines, states } = judge(records);
+  assert.equal(states.fragment, "failed");
+  assert.match(line(lines, "7 Search open"), /FAILED: it reloaded but did not come back in its workspace in 60 s/);
+  assert.equal(states.quick, "failed");
+  assert.match(line(lines, "7 new tab"), /FAILED: .*it reloaded but did not come back in its workspace in 60 s/);
+});
+
+test("an X key or a page command that did not go out reads unavailable, not failed", () => {
+  const unsent = runOf();
+  const noLoad = { reloaded: false, settled: false, state: null };
+  const { late: _l1, shells: _s1, ...frag } = fragment("reload", { keyStatus: 1, ...noLoad });
+  const { late: _l2, shells: _s2, ...tab } = quick("reload", { keyStatus: null, ...noLoad });
+  unsent[3] = frag;
+  unsent[4] = tab;
+  unsent[7] = { leg: "reload-key", clickedAt: { x: 1, y: 1 }, keyStatus: 1, ...noLoad };
+  unsent[11] = { leg: "reload-page", dispatched: false, ...noLoad };
+  const { lines, states, status } = judge(unsent);
+  assert.equal(status, 3, lines.join("\n"));
+  assert.equal(states.fragment, "unavailable");
+  assert.match(line(lines, "7 Search open"), /UNAVAILABLE: xdotool key ctrl\+shift\+r ended with status 1/);
+  assert.equal(states.quick, "unavailable");
+  assert.match(line(lines, "7 new tab"), /UNAVAILABLE: xdotool key ctrl\+shift\+r ended with status null/);
+  assert.equal(states.key, "unavailable");
+  assert.match(line(lines, "5 reload by the key"), /UNAVAILABLE: xdotool key ctrl\+shift\+r ended with status 1/);
+  assert.equal(states.page, "unavailable");
+  assert.match(line(lines, "6 reload by the page"), /UNAVAILABLE: the page did not dispatch its app\.window\.reload command/);
+  // A window that reloaded although its key's xdotool failed: the Reload
+  // cannot be put down to the key, so the control does not hold.
+  const control = runOf();
+  control[2] = { leg: "control", clickedAt: { x: 1, y: 1 }, keyStatus: null, ...landed("reload", "sa", 111) };
+  const blind = judge(control);
+  assert.equal(blind.states.control, "unavailable");
+  assert.match(line(blind.lines, "2 control"), /UNAVAILABLE: xdotool key ctrl\+shift\+r ended with status null/);
+  assert.equal(blind.states.fragment, "unavailable");
+});
+
+test("planted: a network process that outlived SIGKILL leaves the kill and what follows it unavailable", () => {
+  // The driver presses no key after a kill that did not take.
+  const records = runOf().filter((r) => r.leg !== "reload-key");
+  records[5] = { ...kill(1), killed: false, goneAfterMs: 10001 };
+  const { lines, states, status } = judge(records);
+  assert.equal(status, 3, lines.join("\n"));
+  assert.equal(states.killA, "unavailable");
+  assert.match(line(lines, "3 kill"), /UNAVAILABLE: WebKitNetworkProcess 201 outlived SIGKILL for 10 s/);
+  assert.equal(states.storageA, "unavailable");
+  assert.equal(states.key, "unavailable");
 });
 
 test("no reload after the kill fails the leg; no reload in the control leaves the rest unavailable", () => {
@@ -356,7 +467,7 @@ test("what the instrument cannot read is unavailable, never held or failed", () 
   assert.equal(unkilled.status, 3);
   // A click that never gave the terminal the keyboard.
   const unfocused = runOf();
-  unfocused[7] = { leg: "reload-key", ...landed("navigate", "sa", 111, { attach: attached("sa", 111, { typed: false, focused: false, shellPid: undefined, samePid: false }) }) };
+  unfocused[7] = { leg: "reload-key", keyStatus: 0, ...landed("navigate", "sa", 111, { attach: attached("sa", 111, { typed: false, focused: false, shellPid: undefined, samePid: false }) }) };
   assert.match(line(judge(unfocused).lines, "5 reload by the key"), /UNAVAILABLE: a click did not give its terminal the keyboard/);
   // A page that settled and then stopped answering.
   const silent = runOf();
