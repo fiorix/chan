@@ -245,25 +245,30 @@ describe("strict wikilink labels", () => {
 
   // The rule reads a survey body on the main thread as its card renders.
   // It is timed against labelling alone over the same body on the same
-  // runner, best of three each, so a slow or loaded runner slows both
-  // sides; on an 8.8 KB line of links and unclosed tests the rule costs
-  // about what labelling does, and a rescan of the line per link costs
-  // some 60 times as much, which the bound of 5 sits well apart from.
+  // runner, in three rounds of labelling and then the rule, and the round
+  // where the rule costs least against its labelling is held to the bound.
+  // A slow spell slows both sides of each round it covers and can slow a
+  // round's rule alone only in the round it starts in, so one spell cannot
+  // fail every round. On an 8.8 KB line of links and unclosed tests the
+  // rule costs about what labelling does, and a rescan of the line per
+  // link costs some 60 times as much, which the bound of 5 sits well apart
+  // from.
   test("costs about what labelling does on a long line of links and unclosed tests", () => {
     const source = "[[ a [[b]] ".repeat(800);
-    const best = (wikilinks: true | "strict") => {
+    const time = (wikilinks: true | "strict") => {
+      const start = performance.now();
       renderMarkdownWithBreaks(source, { wikilinks });
-      let fastest = Infinity;
-      for (let i = 0; i < 3; i++) {
-        const start = performance.now();
-        renderMarkdownWithBreaks(source, { wikilinks });
-        fastest = Math.min(fastest, performance.now() - start);
-      }
-      return fastest;
+      return performance.now() - start;
     };
     expect(strict(source).textContent?.trim()).toBe("[[ a b ".repeat(800).trim());
-    const labelling = best(true);
-    expect(best("strict")).toBeLessThan(5 * labelling);
+    time(true);
+    let best = { labelling: 1, rule: Infinity };
+    for (let i = 0; i < 3; i++) {
+      const labelling = time(true);
+      const rule = time("strict");
+      if (rule / labelling < best.rule / best.labelling) best = { labelling, rule };
+    }
+    expect(best.rule).toBeLessThan(5 * best.labelling);
   }, 30_000);
 });
 
