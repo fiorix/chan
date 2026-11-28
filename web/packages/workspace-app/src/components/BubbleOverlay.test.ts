@@ -1234,5 +1234,34 @@ describe("a link in a survey's body", () => {
       await click(card.querySelector(".survey-body area")!);
       expect(dropDownAt(), "8px under the body's own image").toEqual({ top: "168px", left: "40px" });
     });
+
+    // An image names its map by HTML's hash-name reference: what follows
+    // the first "#" of its usemap, equal to the map's name or its id.
+    test.each([
+      ["a usemap with a part before its \"#\"", "diagram.png#m", MAP],
+      ["a map named by its id alone", "#m", `<map id="m"><area href="${URL}" shape="rect" coords="0,0,9,9"></map>`],
+    ])("%s: a click with no point in an image sits under the image that uses the map, never a plain one", async (_, usemap, map) => {
+      const card = await linkedSurvey(
+        `Plain: <img src="https://example.com/p.png" width="120" height="60"> map: <img src="https://example.com/a.png" usemap="${usemap}" width="120" height="60">${map}`,
+      );
+      const [plain, image] = card.querySelectorAll<HTMLImageElement>(".survey-body img");
+      const area = card.querySelector(".survey-body map area");
+      expect({ plain: plain?.getAttribute("usemap"), usemap: image?.getAttribute("usemap"), area: Boolean(area) }, "the body renders a plain image, the map's image and its map")
+        .toEqual({ plain: null, usemap, area: true });
+      plain.getBoundingClientRect = boxAt(200, 100);
+      image.getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(area!);
+      expect(dropDownAt(), "8px under the image that uses the map, at its left edge").toEqual({ top: "368px", left: "400px" });
+    });
+
+    test("an image whose usemap differs from the map's name in case does not use the map", async () => {
+      const card = await linkedSurvey(`Two: <img src="https://example.com/a.png" usemap="#M" width="120" height="60"> ${mapImage("b")}${MAP}`);
+      const images = [...card.querySelectorAll<HTMLImageElement>(".survey-body img")];
+      expect(images.map((img) => img.getAttribute("usemap")), "the body renders both images").toEqual(["#M", "#m"]);
+      images[0].getBoundingClientRect = boxAt(40, 100);
+      images[1].getBoundingClientRect = boxAt(400, 300);
+      await keyClickOn(card.querySelector(".survey-body area")!);
+      expect(dropDownAt(), "8px under the image whose usemap names the map").toEqual({ top: "368px", left: "400px" });
+    });
   });
 });
