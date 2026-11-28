@@ -44,10 +44,25 @@
 // - area-two-images: with two images in the body that both name one map,
 //   a click in the second image's area shows the drop-down under the
 //   second image, not under the first.
+// - area-prefixed-map: an image whose usemap puts a path before its "#"
+//   names the map by what follows the "#", and a click in its area shows
+//   the drop-down under the image. If the engine does not bind such a
+//   usemap, the press reaches the image and not the area, and the leg is
+//   unavailable.
+// - area-subpixel-press: two images on one map, the second moved right by
+//   a fraction of a pixel. A press in the second image's first, partial
+//   pixel column, which the engine reports as the whole pixel holding the
+//   image's left edge and so lying partly left of the image, shows the
+//   drop-down under the second image. A whole left edge, a press that
+//   misses the area, or a reported pixel that does not hold the edge
+//   leaves the leg unavailable.
 // - path: a click on a link to a seeded note shows its OPEN row with the
 //   path as written and no copy button; Enter opens the note as pane A's
 //   active tab while pane B keeps its terminal, the survey stays pending,
 //   and selecting A's terminal tab again shows it.
+//
+// An unavailable leg reads nothing of the app, so the check then skips
+// rather than passes; a failed leg anywhere fails it.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -78,11 +93,25 @@ const AREA_BODY = `Pane B keeps the keyboard; the map: <img src="${MAP_IMAGE}" u
 // Two images on one map, side by side, told apart by their alt text.
 const PAIR_MAP = "m354pair";
 const PAIR_ALTS = ["map one", "map two"];
-const pairImage = (alt) => `<img src="${MAP_IMAGE}" usemap="#${PAIR_MAP}" width="120" height="60" alt="${alt}">`;
+const pairImage = (alt, map = PAIR_MAP, attrs = "") => `<img src="${MAP_IMAGE}" usemap="#${map}" width="120" height="60" alt="${alt}"${attrs}>`;
 const AREA_TWO_IMAGES_BODY = `Pane B keeps the keyboard; two maps: ${pairImage(PAIR_ALTS[0])} and ${pairImage(PAIR_ALTS[1])}<map name="${PAIR_MAP}"><area href="${LINK_URL}" shape="rect" coords="0,0,120,60" alt="the notes"></map>`;
+// A usemap is a hash-name reference: what follows its first "#" names the
+// map, whatever comes before it.
+const PREFIXED_USEMAP = "diagram.png#m";
+const PREFIXED_MAP = "m";
+const AREA_PREFIXED_BODY = `Pane B keeps the keyboard; the map: <img src="${MAP_IMAGE}" usemap="${PREFIXED_USEMAP}" width="120" height="60" alt="prefixed map"><map name="${PREFIXED_MAP}"><area href="${LINK_URL}" shape="rect" coords="0,0,120,60" alt="the notes"></map>`;
+// Two images on one map, the second shifted by a fraction of a pixel,
+// which moves its left edge off a whole pixel when the text before it
+// ends on one. The leg reads the edge live.
+const SUBPIXEL_MAP = "m354sub";
+const SUBPIXEL_ALTS = ["sub one", "sub two"];
+const AREA_SUBPIXEL_BODY = `Pane B keeps the keyboard; two maps: ${pairImage(SUBPIXEL_ALTS[0], SUBPIXEL_MAP)} and ${pairImage(SUBPIXEL_ALTS[1], SUBPIXEL_MAP, ' style="margin-left:0.625px"')}<map name="${SUBPIXEL_MAP}"><area href="${LINK_URL}" shape="rect" coords="0,0,120,60" alt="the notes"></map>`;
 const OPENED = [[LINK_URL, "_blank", "noopener,noreferrer"]];
-const LEG_BODY = { area: AREA_BODY, "area-two-images": AREA_TWO_IMAGES_BODY, path: PATH_BODY };
-const LEG_COUNT = 15;
+const LEG_BODY = {
+  area: AREA_BODY, "area-two-images": AREA_TWO_IMAGES_BODY, "area-prefixed-map": AREA_PREFIXED_BODY,
+  "area-subpixel-press": AREA_SUBPIXEL_BODY, path: PATH_BODY,
+};
+const LEG_COUNT = 17;
 const SEARCH_INPUT = ".search .head input";
 // The popover's gap between a drop-down and the element it sits under
 // (positionPopover in the app's editor/extensions/popover.ts). The check's
@@ -217,6 +246,27 @@ async function dropDowns(page, anchorQuery) {
 async function pageWhere(page) {
   return page.evaluate(() => ({ at: location.origin + location.pathname, probed: Boolean(window.__survey354) }))
     .catch((error) => ({ at: null, probed: false, error: String(error) }));
+}
+
+/// Why a press cannot read where an area's drop-down goes, or null. The
+/// engine draws an area only in an image it binds to the area's map, and
+/// a press it does not deliver to the area reaches none of the app's
+/// link handling.
+function areaMissed(pressed) {
+  return pressed.area ? null : `the press reached ${pressed.target}, not the map's area`;
+}
+
+/// Why a press in an image's first pixel column cannot read the rule for
+/// a press reported as a whole pixel, or null. The case needs a reported
+/// pixel that holds the image's left edge, and so lies partly left of the
+/// image's box: a whole edge has no such pixel, and a point reported
+/// inside the box is one that needs no rule for a partial pixel.
+function subpixelUnread(edge, pressed) {
+  if (Number.isInteger(edge)) return `the second image's left edge ${edge} is whole, so no pixel holds it`;
+  const missed = areaMissed(pressed);
+  if (missed) return missed;
+  if (pressed.clientX < edge && edge < pressed.clientX + 1) return null;
+  return `the engine reports the press at x ${pressed.clientX}, a pixel that does not hold the second image's left edge ${edge}`;
 }
 
 async function runSurvey(ctx, directory, save) {
@@ -362,6 +412,31 @@ async function runSurvey(ctx, directory, save) {
     await settle(page);
     result.onLink = await read();
     if (result.onLink.keyboard !== "link") throw new Error(`precondition: Tab from the card reached ${result.onLink.keyboard}, not the body link`);
+  }
+
+  /// A one-shot reader of the next click at the window, in the capture
+  /// phase: its target, whether that is the area `areaQuery` names, and
+  /// the point the engine reports for it.
+  async function armPress(areaQuery) {
+    await page.evaluate((query) => {
+      window.__survey354press = null;
+      window.addEventListener("click", (event) => {
+        const pressed = event.target instanceof Element ? event.target : null;
+        window.__survey354press = {
+          target: pressed ? pressed.tagName.toLowerCase() : String(event.target),
+          area: Boolean(pressed?.matches(query)),
+          clientX: event.clientX,
+          clientY: event.clientY,
+        };
+      }, { capture: true, once: true });
+    }, areaQuery);
+  }
+
+  /// What the armed reader read; a press that made no click fails the leg.
+  async function takePress() {
+    const pressed = await page.evaluate(() => window.__survey354press);
+    if (!pressed) throw new Error("the press made no click at the window");
+    return pressed;
   }
 
   const legs = {
@@ -651,6 +726,104 @@ async function runSurvey(ctx, directory, save) {
       result.screenshot = basename(await ctx.shot("354-area-two-images", page));
     },
 
+    async "area-prefixed-map"(result, handle) {
+      const body = `${terminalSelector(target.tab)} .survey-body`;
+      const image = `${body} img[usemap="${PREFIXED_USEMAP}"]`;
+      const area = `${body} map[name="${PREFIXED_MAP}"] area[href]`;
+      result.counts = await page.evaluate((queries) => ({
+        images: document.querySelectorAll(queries.image).length,
+        areas: document.querySelectorAll(queries.area).length,
+      }), { image, area });
+      if (!same(result.counts, { images: 1, areas: 1 })) {
+        throw new Error(`precondition: the body renders ${JSON.stringify(result.counts)}, expected one image with usemap="${PREFIXED_USEMAP}" and one area in its map`);
+      }
+      result.image = await until("the map's image loads", () => page.evaluate((query) => {
+        const img = document.querySelector(query);
+        if (!img?.complete || !img.naturalWidth) return null;
+        const box = img.getBoundingClientRect();
+        return { x: box.left + box.width / 2, y: box.top + box.height / 2, top: box.top, bottom: box.bottom, left: box.left };
+      }, image));
+      await armPress(area);
+      await page.mouse.click(result.image.x, result.image.y);
+      await settle(page);
+      result.shown = await waitDropDowns(3_000, image);
+      result.clickProbe = await takeProbe(page);
+      result.pressed = await takePress();
+      result.box = await page.evaluate(() => {
+        const box = document.querySelector(".md-bubble")?.getBoundingClientRect();
+        return box ? { top: box.top, left: box.left } : null;
+      });
+      result.screenshot = basename(await ctx.shot("354-area-prefixed-map", page));
+      result.unavailable = areaMissed(result.pressed);
+      if (result.unavailable) return;
+      expectClicks(result, result.clickProbe.clicks, "the click on the area");
+      if (result.clickProbe.opened.length) result.failures.push(`the click on the area opened ${JSON.stringify(result.clickProbe.opened)}`);
+      // expectRow's "under the link" reads the drop-down against the image.
+      expectRow(result, result.shown, LINK_URL, true);
+      await expectPageStays(result, "the click on the area");
+      await expectSurveyUp(result, handle, "the click on the area");
+    },
+
+    async "area-subpixel-press"(result, handle) {
+      const body = `${terminalSelector(target.tab)} .survey-body`;
+      const images = `${body} img[usemap="#${SUBPIXEL_MAP}"]`;
+      const [first, second] = SUBPIXEL_ALTS.map((alt) => `${images}[alt="${alt}"]`);
+      const area = `${body} map[name="${SUBPIXEL_MAP}"] area[href]`;
+      result.counts = await page.evaluate((queries) => ({
+        areas: document.querySelectorAll(queries.area).length,
+        bodyImages: document.querySelectorAll(queries.images).length,
+        pageImages: document.querySelectorAll(queries.pageImages).length,
+      }), { area, images, pageImages: `img[usemap="#${SUBPIXEL_MAP}"]` });
+      if (!same(result.counts, { areas: 1, bodyImages: 2, pageImages: 2 })) {
+        throw new Error(`precondition: the map's area and images read ${JSON.stringify(result.counts)}, expected one area and two images, both in the body`);
+      }
+      result.images = await until("both of the map's images load", () => page.evaluate((queries) => {
+        const boxes = queries.map((query) => {
+          const img = document.querySelector(query);
+          if (!img?.complete || !img.naturalWidth) return null;
+          const box = img.getBoundingClientRect();
+          return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, marginLeft: getComputedStyle(img).marginLeft };
+        });
+        return boxes.every(Boolean) ? boxes : null;
+      }, [first, second]));
+      const [one, two] = result.images;
+      // For an edge inside a pixel, right of the edge and left of the next
+      // whole pixel, so the engine reports the pixel the edge falls in; a
+      // whole edge puts the press on the edge, and the leg is unread.
+      result.press = { x: two.left + (Math.ceil(two.left) - two.left) / 2, y: (two.top + two.bottom) / 2 };
+      // The pressed pixel lies clear of the first image, so the second is
+      // the only image the press can name, and a drop-down under the first
+      // cannot read as under the second.
+      const pixel = { x: Math.floor(result.press.x), y: Math.floor(result.press.y) };
+      if (one.left < pixel.x + 1 && pixel.x < one.right && one.top < pixel.y + 1 && pixel.y < one.bottom) {
+        throw new Error(`precondition: the pressed pixel ${JSON.stringify(pixel)} reaches the first image ${JSON.stringify(one)}`);
+      }
+      if (Math.abs(one.left - two.left) <= 1 && Math.abs(one.bottom - two.bottom) <= 1) {
+        throw new Error(`precondition: the two images sit at one place: ${JSON.stringify(result.images)}`);
+      }
+      await armPress(area);
+      await page.mouse.click(result.press.x, result.press.y);
+      await settle(page);
+      result.shown = await waitDropDowns(3_000, second);
+      result.clickProbe = await takeProbe(page);
+      result.pressed = await takePress();
+      // The same drop-down read against the first image, for the reading.
+      result.underFirst = (await dropDowns(page, first)).map((d) => ({ place: d.place, underLink: d.underLink }));
+      result.screenshot = basename(await ctx.shot("354-area-subpixel-press", page));
+      result.unavailable = subpixelUnread(two.left, result.pressed);
+      if (result.unavailable) return;
+      expectClicks(result, result.clickProbe.clicks, "the click in the second image's first pixel column");
+      if (result.clickProbe.opened.length) result.failures.push(`the click in the second image's first pixel column opened ${JSON.stringify(result.clickProbe.opened)}`);
+      // expectRow's "under the link" reads the drop-down against the second
+      // image.
+      expectRow(result, result.shown, LINK_URL, true);
+      if (!result.shown[0]?.underLink && result.underFirst[0]?.underLink) {
+        result.failures.push(`the drop-down sits under the first image: ${JSON.stringify(result.underFirst[0].place)}`);
+      }
+      await expectPageStays(result, "the click in the second image's first pixel column");
+      await expectSurveyUp(result, handle, "the click in the second image's first pixel column");
+    },
+
     async path(result, handle) {
       const shown = await clickLink(result);
       expectRow(result, shown, NOTE, false);
@@ -821,6 +994,11 @@ export default {
         ...run.legs.flatMap((leg) => [...leg.failures, ...leg.interactionErrors.map((error) => error.split("\n")[0]), ...leg.cleanupErrors.map((error) => `cleanup: ${error.split("\n")[0]}`)].map((reason) => `${leg.kind}: ${reason}`)),
       ] : [];
       throw Object.assign(new Error(`survey body links contract failed: ${reasons.join("; ") || "incomplete run or cleanup"}`), { smokeDetails: report });
+    }
+    const unavailable = run.legs.filter((leg) => leg.unavailable);
+    if (unavailable.length) {
+      const reasons = unavailable.map((leg) => `${leg.kind}: ${leg.unavailable}`);
+      throw Object.assign(new Error(`survey body links unavailable: ${reasons.join("; ")}`), { smokeSkip: true, smokeDetails: report });
     }
     return report;
   },
