@@ -43,6 +43,7 @@
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { relationOf } from "../lib/focus-relation.mjs";
 import { chord } from "../lib/keyboard-owners.mjs";
 import { dispatchCommand, readPaneStripPreference, writePaneStripPreference } from "../lib/pane-strip.mjs";
 import { recordedSince } from "../lib/pty-recorder.mjs";
@@ -100,9 +101,10 @@ async function until(label, predicate, timeout = 10_000) {
 
 /// Where the keyboard is, read in one pass against A's and B's terminals and
 /// the walk's start: the element, its pane, the active pane, and where the
-/// element lies against A's terminal host in document order.
+/// element lies against A's terminal host in document order, by the rule
+/// the WebKitGTK driver reads its walks with.
 async function where(page, targetTab, awayTab, start = null) {
-  return page.evaluate(({ targetTab, awayTab, start }) => {
+  const at = await page.evaluate(({ targetTab, awayTab, start }) => {
     const terminal = (tab) => document.querySelector(`.terminal-tab[data-terminal-tab-id="${tab}"]`);
     const target = terminal(targetTab);
     const away = terminal(awayTab);
@@ -113,11 +115,6 @@ async function where(page, targetTab, awayTab, start = null) {
     const name = onBody ? "" : (active.getAttribute("aria-label") || active.getAttribute("title") ||
       active.textContent?.trim() || "").slice(0, 32);
     const tabIndex = (element) => element?.getAttribute("tabindex") ?? null;
-    let relation = "none";
-    if (targetHost && !onBody) {
-      relation = targetHost.contains(active) ? "inside"
-        : targetHost.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING ? "before" : "after";
-    }
     return {
       element: `${active?.tagName ?? "none"}.${active?.getAttribute?.("class") ?? ""}`,
       name,
@@ -125,13 +122,12 @@ async function where(page, targetTab, awayTab, start = null) {
       focusedPane: document.querySelector(".pane.focused")?.getAttribute("data-pane-id") ?? null,
       targetPane: target?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
       awayPane: away?.closest(".pane")?.getAttribute("data-pane-id") ?? null,
-      inTargetHost: relation === "inside",
       inAwayHost: Boolean(awayHost && !onBody && awayHost.contains(active)),
       // A terminal is attached while its widget's input is in its host.
       targetAttached: Boolean(targetHost?.querySelector("textarea")),
       awayAttached: Boolean(awayHost?.querySelector("textarea")),
       inTargetTab: Boolean(target && !onBody && target.contains(active)),
-      relation,
+      position: targetHost && !onBody ? targetHost.compareDocumentPosition(active) : null,
       atStart: Boolean(start) && !onBody && active === document.querySelector(start),
       surveyOpen: Boolean(target?.querySelector(".survey-card")),
       tabIndexes: {
@@ -142,6 +138,8 @@ async function where(page, targetTab, awayTab, start = null) {
       },
     };
   }, { targetTab, awayTab, start });
+  const relation = relationOf(at.position);
+  return { ...at, relation, inTargetHost: relation === "inside" };
 }
 
 const PRESS_MS = 10_000;

@@ -165,6 +165,9 @@ describe("a terminal in a pane that is not the active pane", () => {
     await twoPanes();
     await pressTerminal(TERM_A);
     expect(layout.activePaneId, "the press on A's terminal makes pane A the active pane").toBe(PANE_A);
+    expect(tabStops(TERM_A), "A's terminal, now in the active pane, is in the Tab order").toEqual(IN_ORDER);
+    expect(tabStops(TERM_B), "B's terminal, in the pane that is no longer active, is out of the Tab order")
+      .toEqual(OUT_OF_ORDER);
 
     // The path a keyboard pane switch takes: focusPane ends in it.
     setActivePane(PANE_B);

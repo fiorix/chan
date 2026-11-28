@@ -2200,7 +2200,7 @@
   });
 
   /// The read a pending selection asked for its folder chain
-  /// (`readsFolderChain`): the spine's patches as queued once it asked,
+  /// (`awaitFolderChain`): the spine's patches as queued once it asked,
   /// until they settle. Plain; `chainSettled` runs the pending selection's
   /// effect again once they have.
   let chainRead: Promise<void> | null = null;
@@ -2209,23 +2209,27 @@
   /// holds them once the step is asked for), each taken once.
   const chainAsked = new Set<string>();
 
-  /// Whether a pending selection the whole drawn graph does not hold waits
-  /// for the levels of the folders down to it. An answer of the whole tree
-  /// holds every file, so under one it never does. An answer over the
-  /// listing cap can hold a file's folders without the file: the folders
-  /// down to it are opened and their levels read by the rule of
-  /// `loadOpenedChildren`, shallowest first, and the selection waits while
-  /// one is still to come. It stops waiting once a folder of the chain is
-  /// no directory in its parent's level as read, once one's read failed for
-  /// good, once a step that took one settled without its level, and once
-  /// the file's own level is read without it. A step reads at most
-  /// OPENED_CHILDREN_READS_PER_STEP folders, so one it left out, behind as
-  /// many opened folders ahead of it, is asked for again once it settles. A
-  /// hidden tab fetches nothing: there the selection waits with nothing
-  /// asked, and the chain is opened and read once the tab is shown. A tag's,
-  /// mention's or language's id names no folder below the root, whose level
-  /// is read before the graph is whole, so it waits for nothing.
-  function readsFolderChain(path: string): boolean {
+  /// Keeps a pending selection the whole drawn graph does not hold waiting
+  /// for the levels of the folders down to it, and returns whether it still
+  /// waits. It acts as it answers: it opens those folders in the tab's saved
+  /// state, asks for the next level still to come and updates the chain's
+  /// read records (`chainAsked`, `chainRead`, `chainSettled`). An answer of
+  /// the whole tree holds every file, so under one it never waits and
+  /// changes nothing. An answer over the listing cap can hold a file's
+  /// folders without the file: the folders down to it are opened and their
+  /// levels read by the rule of `loadOpenedChildren`, shallowest first, and
+  /// the selection waits while one is still to come. It stops waiting once
+  /// a folder of the chain is no directory in its parent's level as read,
+  /// once one's read failed for good, once a step that took one settled
+  /// without its level, and once the file's own level is read without it. A
+  /// step reads at most OPENED_CHILDREN_READS_PER_STEP folders, so one it
+  /// left out, behind as many opened folders ahead of it, is asked for again
+  /// once it settles. A hidden tab fetches nothing: there the selection
+  /// waits with nothing asked, and the chain is opened and read once the tab
+  /// is shown. A tag's, mention's or language's id names no folder below the
+  /// root, whose level is read before the graph is whole, so it waits for
+  /// nothing.
+  function awaitFolderChain(path: string): boolean {
     const read = spineRead;
     if ((kept ?? taken)?.tree == null || read === null || spineError !== null) return false;
     const chain = openedForPath(parentDir(path));
@@ -2259,7 +2263,7 @@
   // one a reload or a moved tab restores) lands as soon as the drawn graph
   // holds its node, and is dropped when the whole graph does not hold it,
   // over the listing cap only once the levels of the folders down to it are
-  // read (`readsFolderChain`). A tag, mention or language is known only to
+  // read (`awaitFolderChain`). A tag, mention or language is known only to
   // the index, so it waits out a gated answer for the graph the window
   // fetches once the index is ready.
   $effect(() => {
@@ -2281,7 +2285,7 @@
           // the tab's saved visibility.
           if (graphState.selectedNodeId !== selectedId) graphState.inspectorOpen = true;
           graphState.pendingSelectId = null;
-        } else if (whole && !readsFolderChain(pending)) {
+        } else if (whole && !awaitFolderChain(pending)) {
           graphState.pendingSelectId = null;
         }
       }
