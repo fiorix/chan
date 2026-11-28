@@ -346,7 +346,8 @@ function landedText(r) {
   return `${pathOf(r.state)}; it is in its workspace, the shells request answered 200 with the page's token and its terminal is on the session it had (shell ${r.attach.shellPid})`;
 }
 
-export function judge(records) {
+// `webkitGiven` names the engine when the run's record does not.
+export function judge(records, webkitGiven = null) {
   const find = (leg, extra = {}) => records.find((r) => r.leg === leg && Object.entries(extra).every(([k, v]) => r[k] === v)) ?? null;
   const lines = [];
   const states = {};
@@ -354,7 +355,7 @@ export function judge(records) {
     states[id] = state;
     lines.push(`leg ${name}: ${state.toUpperCase()}: ${text}`);
   };
-  const webkit = find("run")?.webkit ?? "unknown";
+  const webkit = find("run")?.webkit ?? webkitGiven ?? "unknown";
 
   // 1. Window A's fixture.
   const fixtureA = find("fixture", { window: "a" });
@@ -507,7 +508,7 @@ function verdict(args) {
     console.log(`result: the records cannot be read: ${mask(String(error))}`);
     process.exit(3);
   }
-  const { lines, status } = judge(records);
+  const { lines, status } = judge(records, args.webkit);
   for (const line of lines) console.log(line);
   process.exit(status);
 }

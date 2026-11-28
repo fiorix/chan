@@ -504,7 +504,13 @@ test("the verdict command exits 0, 10 and 3 by the records", () => {
     const failed = verdictOf(runOf({ fixed: false }));
     assert.equal(failed.status, 10, failed.stdout);
     assert.match(failed.stdout, /FAILED: reloaded in page: it landed on the missing-token page/);
-    assert.equal(verdictOf([{ leg: "run" }]).status, 3);
+    // The engine's version is the run record's, or --webkit's when the
+    // record names none.
+    const bare = verdictOf([{ leg: "run" }]);
+    assert.equal(bare.status, 3);
+    assert.match(bare.stdout, /; WebKitGTK 2\.50\.1\n$/);
+    assert.match(judge([{ leg: "run", webkit: "2.52.6" }], "2.50.1").lines.at(-1), /; WebKitGTK 2\.52\.6$/);
+    assert.match(judge([{ leg: "run" }]).lines.at(-1), /; WebKitGTK unknown$/);
     const unreadable = spawnSync(process.execPath, [driver, "verdict", "--results", join(dir, "absent.jsonl")], { encoding: "utf8" });
     assert.equal(unreadable.status, 3);
     assert.equal(spawnSync(process.execPath, [driver], { encoding: "utf8" }).status, 3);
