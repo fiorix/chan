@@ -36,7 +36,11 @@
 //   executable is WebKitNetworkProcess in a webkit2gtk-4.1 directory, never
 //   one in this driver's own ancestor chain, killed by pid. With more than
 //   one, the one holding a TCP connection to the page's port is chosen, or
-//   none.
+//   none. That tie-break decides only when the desktop's loopback proxy did
+//   not bind: with the proxy bound, the desktop's WebKitGTK reaches every
+//   page through it, a local window's too, so no network process holds a
+//   socket to the page's port and more than one network process ends the
+//   kill unavailable, with no pid signalled.
 // No record holds a token, a URL or a fragment: the output directory is
 // kept unmasked.
 //
