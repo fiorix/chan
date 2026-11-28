@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filePath, filesReady, openFileTab, rowWentAway } from "./files.mjs";
+import { filePath, filesReady, openFile, openFileTab, rowWentAway } from "./files.mjs";
 
 test("workspace paths retain literal names and normalize directory separators", () => {
   assert.equal(filePath(""), "");
@@ -126,4 +126,131 @@ test("delivered clicks that open no tab in every try fail after the tries, namin
   });
   assert.equal(page.clicks, 3);
   assert.deepEqual(page.waits, [[ACTIVE_TAB, "a.md"], [ACTIVE_TAB, "a.md"], [ACTIVE_TAB, "a.md"]]);
+});
+
+// A page that answers `$` with the first element, in document order, that a
+// descendant selector of tags, classes, attributes and `:not(.class)` names.
+function element(tag, { attrs = {}, classes = [], children = [], id = "" } = {}) {
+  const node = { tag, attrs, classes, children, id };
+  for (const child of children) child.parent = node;
+  return node;
+}
+
+function compounds(selector) {
+  const parts = [];
+  let current = "";
+  let depth = 0;
+  let quoted = false;
+  for (const ch of selector) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && "[(".includes(ch)) depth++;
+    else if (!quoted && "])".includes(ch)) depth--;
+    if (ch === " " && !quoted && depth === 0) {
+      if (current) parts.push(current);
+      current = "";
+    } else current += ch;
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+function matchesCompound(node, compound) {
+  const part = /([a-z]+)|\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\]|:not\(\.([\w-]+)\)/y;
+  let match;
+  while (part.lastIndex < compound.length) {
+    if (!(match = part.exec(compound))) throw new Error(`the stub cannot read ${compound}`);
+    const [, tag, cls, attr, value, notCls] = match;
+    if (tag && node.tag !== tag) return false;
+    if (cls && !node.classes.includes(cls)) return false;
+    if (attr && (!(attr in node.attrs) || (value !== undefined && node.attrs[attr] !== value))) return false;
+    if (notCls && node.classes.includes(notCls)) return false;
+  }
+  return true;
+}
+
+function matches(node, selector) {
+  const parts = compounds(selector);
+  if (!matchesCompound(node, parts.at(-1))) return false;
+  let next = parts.length - 2;
+  for (let up = node.parent; up && next >= 0; up = up.parent) {
+    if (matchesCompound(up, parts[next])) next--;
+  }
+  return next < 0;
+}
+
+function* inOrder(node) {
+  yield node;
+  for (const child of node.children) yield* inOrder(child);
+}
+
+const PANE = '.pane[data-pane-id="p1"]';
+
+function detailsAside(id) {
+  return element("aside", {
+    attrs: { "aria-label": "Details" }, classes: ["inspector", "right", "floating"],
+    children: [element("button", { attrs: { "aria-label": "Close Details" }, classes: ["close"], id })],
+  });
+}
+
+// A pane as Pane renders it with its Files tab active, listing the row
+// `a.md`: the Files surface, with its Details open or closed, then a file
+// tab kept mounted and hidden whose Details is open.
+function detailsPage({ filesDetails }) {
+  const root = element("body", {
+    children: [element("div", {
+      attrs: { role: "region", "aria-label": "editor pane", "data-pane-id": "p1" }, classes: ["pane", "focused"],
+      children: [
+        element("div", {
+          attrs: { role: "presentation" }, classes: ["browser"],
+          children: filesDetails ? [detailsAside("files")] : [],
+        }),
+        element("div", { classes: ["editor-tab"], children: [detailsAside("editor")] }),
+      ],
+    })],
+  });
+  const first = (selector) => [...inOrder(root)].find((node) => matches(node, selector));
+  // The controls the index pill wait measured and the controls pressed, by id.
+  const page = { waits: [], pressed: [], opened: 0 };
+  const tab = {
+    evaluate: async () => ({ title: "File Browser", active: true, focused: true }),
+    click: async () => {},
+    dispose: async () => {},
+  };
+  const row = { click: async (options) => { assert.deepEqual(options, { count: 2 }); page.opened++; } };
+  return Object.assign(page, {
+    bringToFront: async () => {},
+    $$: async () => [tab],
+    $: async (selector) => {
+      const node = first(selector);
+      return node && { click: async () => page.pressed.push(node.id), dispose: async () => {} };
+    },
+    waitForSelector: async () => ({}),
+    evaluate: async (_fn, arg) => {
+      if (arg?.pillSelector) {
+        page.waits.push(first(arg.selector)?.id ?? null);
+        return { control: { left: 0, top: 0, right: 24, bottom: 24 }, pill: null };
+      }
+      return {
+        visible: true, directory: "", filter: "", retry: false, status: [],
+        rows: [{ name: "a.md", path: "a.md", selected: false, directory: false }],
+      };
+    },
+    evaluateHandle: async () => ({ asElement: () => row, dispose: async () => {} }),
+  });
+}
+
+test("with the Files Details closed, a hidden editor's open Details is neither waited on nor pressed", async () => {
+  const page = detailsPage({ filesDetails: false });
+  await openFile(page, "a.md", PANE, { waitIndexPill: true });
+  assert.deepEqual(page.waits, []);
+  assert.deepEqual(page.pressed, []);
+  assert.equal(page.opened, 1);
+});
+
+test("with the Files Details open, its own close is waited on and pressed before the row opens", async () => {
+  const page = detailsPage({ filesDetails: true });
+  await openFile(page, "a.md", PANE, { waitIndexPill: true });
+  assert.deepEqual(page.waits, ["files"]);
+  assert.deepEqual(page.pressed, ["files"]);
+  assert.equal(page.opened, 1);
 });
