@@ -136,11 +136,14 @@ export default {
       if (!copied.endsWith(`${prefix}/notes/b.md`)) {
         throw new Error(`Copy path took ${JSON.stringify(copied.slice(-80))}, want the tab's b.md`);
       }
-      const tree = await page.evaluate(() => {
+      const holder = await page.evaluate(() => {
         const active = document.activeElement;
-        return active ? !!active.closest(".browser:not(.dock)") : false;
+        if (active?.closest(".browser:not(.dock) .tree")) return null;
+        if (!active) return "nothing";
+        const label = active.getAttribute("aria-label");
+        return `<${active.tagName.toLowerCase()} class="${active.getAttribute("class") ?? ""}"${label ? ` aria-label="${label}"` : ""}>`;
       });
-      if (!tree) throw new Error("the keyboard is not inside the tab's tree");
+      if (holder !== null) throw new Error(`the keyboard is not inside the tab's tree: ${holder} holds it`);
     } finally {
       rmSync(fixture, { recursive: true, force: true });
       await setDock(page, "left", originalDocks.left === true, authToken);
