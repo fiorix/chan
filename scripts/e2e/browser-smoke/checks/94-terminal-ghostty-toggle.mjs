@@ -631,7 +631,7 @@ export default {
           // was refused.
           await writeTerminalPrefs(page, authToken, { program_status: false });
           await assertTerminalPrefs(ctx, { ghostty: null, mouse_capture: true, program_status: false });
-          return { ghostty, status: write.status, revision: write.before.revision, sameWriteWithoutKeyAccepted: true };
+          return { ghostty, httpStatus: write.status, revision: write.before.revision, sameWriteWithoutKeyAccepted: true };
         });
       }
 
