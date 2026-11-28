@@ -73,7 +73,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | Item | State | Next |
 | --- | --- | --- |
 | [Tab lands in another pane's terminal][tabpanes] | built | GA |
-| [the mode tracker misses a reset][trackris] | not started | build |
+| [the mode tracker misses a reset][trackris] | built | GA |
 | [a kept style element restyles the app][stylereach] | built | GA |
 | [a survey's overlay press and body links][surveypress] | not started | build |
 | [an inverted find match paints a band][invrange] | not started | build |
@@ -135,7 +135,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [the-minimized-window-raise-is-unread-on-windows](done/the-minimized-window-raise-is-unread-on-windows.md) - The minimized-window raise is unread on Windows (closed by the owner at the GA on 2026-11-27, read in part on the Windows VM; it did not ship).
 - [the-retired-terminal-ghostty-key-is-accepted-with-a-warning](v0.136.0/the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md) - The retired terminal.ghostty key is accepted with a warning (moved to v0.136.0 at the GA, not started; it waits for the warning period).
 - [the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited](done/the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited.md) - The Rich Prompt says to try again over a terminal that has exited (closed by the owner on 2026-11-26; its branch stays unmerged, and it did not ship).
-- [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](v0.136.0/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (accepted on 2026-11-27; moved to v0.136.0 at the GA, not started).
+- [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](v0.136.0/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (accepted on 2026-11-27; moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (closed by the owner on 2026-11-26; the browser red proofs were not read, and it did not ship).
 - [the-tls-rows-windows-trust-readings](v0.136.0/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.136.0 at the GA, its kit ready).
 - [the-windows-claims-two-account-and-compatibility-readings](v0.136.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.136.0 at the GA, its kit ready).
