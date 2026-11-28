@@ -4565,6 +4565,13 @@ mod tests {
                 .filter(|(_, n)| *n > 0)
                 .collect()
         };
+        // With reports off a workspace answers that it has no report
+        // without looking, cold or not, and a call that read the report
+        // only when they are on would scan nothing here.
+        assert!(
+            workspace.reports_enabled().unwrap(),
+            "fixture: reports are on, so a backlinks call could read the report"
+        );
         assert!(
             workspace.report_if_available().unwrap().is_none(),
             "fixture: the report is cold, so reading it scans the tree"

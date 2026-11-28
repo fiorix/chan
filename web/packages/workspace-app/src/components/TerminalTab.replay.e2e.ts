@@ -953,6 +953,7 @@ if (caseName === "lost-reset") test("a redial past a lost full reset shows the n
     // from the program's screen and mouse tracking.
     const afterCut = await snapshot("the program's frame after the cut dial");
     expect(afterCut.active, "fixture: the view is still on the alternate screen after the cut dial").toBe("alternate");
+    expect(afterCut.alternate, "fixture: the view still shows the program's frame after the cut dial").toEqual(drawn.alternate);
     expect(ghosttyMouseTracking(mounted.term), "fixture: the view still reports the mouse after the cut dial").toBe(true);
     const pad = Buffer.from("\r".repeat(262144)).toString("base64");
     await emit("bytes", { base64: Buffer.from("\x1bc").toString("base64") });
