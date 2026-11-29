@@ -200,22 +200,22 @@ function main(argv) {
 
     if (selectedTier === "1" || selectedTier === "all") {
         // F1 (5)
-        check("tier1", "f1-tauri-version-0.135.0", () => {
-            assert.equal(tauriConf.version, probeRed ? "0.133.0" : "0.135.0");
-            return "tauri.conf.json5 version=0.135.0";
+        check("tier1", "f1-tauri-version-0.136.0", () => {
+            assert.equal(tauriConf.version, probeRed ? "0.133.0" : "0.136.0");
+            return "tauri.conf.json5 version=0.136.0";
         });
         check("tier1", "f1-tauri-min-ios-17.0", () => {
             assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, "17.0");
             return "minimumSystemVersion=17.0";
         });
-        check("tier1", "f1-plist-version-0.135.0", () => {
-            assert.equal(infoPlistJson.CFBundleShortVersionString, "0.135.0");
-            assert.equal(infoPlistJson.CFBundleVersion, "0.135.0");
-            return "Info.plist 0.135.0";
+        check("tier1", "f1-plist-version-0.136.0", () => {
+            assert.equal(infoPlistJson.CFBundleShortVersionString, "0.136.0");
+            assert.equal(infoPlistJson.CFBundleVersion, "0.136.0");
+            return "Info.plist 0.136.0";
         });
         check("tier1", "f1-project-yml-ios-17.0", () => {
-            assert.ok(projectYml.includes("iOS: 17.0") && projectYml.includes("CFBundleShortVersionString: 0.135.0"));
-            return "project.yml iOS 17.0 + 0.135.0";
+            assert.ok(projectYml.includes("iOS: 17.0") && projectYml.includes("CFBundleShortVersionString: 0.136.0"));
+            return "project.yml iOS 17.0 + 0.136.0";
         });
         check("tier1", "f1-podfile-ios-17.0", () => {
             assert.ok(podfile.includes("platform :ios, '17.0'"));
@@ -1176,8 +1176,8 @@ function main(argv) {
             if (existsSync(builtPlist)) {
                 const builtInfo = parseInfoPlist(builtPlist);
                 assert.equal(builtInfo.MinimumOSVersion, "17.0");
-                assert.equal(builtInfo.CFBundleShortVersionString, "0.135.0");
-                assert.equal(builtInfo.CFBundleVersion, "0.135.0");
+                assert.equal(builtInfo.CFBundleShortVersionString, "0.136.0");
+                assert.equal(builtInfo.CFBundleVersion, "0.136.0");
                 assert.equal(builtInfo.CFBundleIdentifier, "app.chan.ios");
                 assert.equal(builtInfo.NSAppTransportSecurity?.NSAllowsLocalNetworking, true);
             }

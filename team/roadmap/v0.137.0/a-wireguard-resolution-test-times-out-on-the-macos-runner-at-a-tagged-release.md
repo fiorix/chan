@@ -1,6 +1,6 @@
 # A WireGuard resolution test times out on the macOS runner at a tagged release
 
-Status: accepted for v0.136.0 by the owner on 2026-11-27, after the v0.135.0 tagged Release run went red on it; not started. [v0.128.0's record](../../release/release-v0.128.0.md) called for this row after the same failure and it was never written.
+Status: accepted for v0.136.0 by the owner on 2026-11-27, after the v0.135.0 tagged Release run went red on it; not started. [v0.128.0's record](../../release/release-v0.128.0.md) called for this row after the same failure and it was never written. Moved to v0.137.0 at the v0.136.0 GA on 2026-11-29, not built in v0.136.0.
 
 ## What is there now
 

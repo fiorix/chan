@@ -677,7 +677,7 @@ struct RedeemHost {
 }
 
 // ---------------------------------------------------------------------------
-// F1: Version pins (0.135.0) and iOS deployment floor (17.0)
+// F1: Version pins (0.136.0) and iOS deployment floor (17.0)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -688,7 +688,7 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
         std::fs::read_to_string(dir.join("tauri.conf.json5")).expect("read tauri.conf.json5");
     let tauri_json: Value =
         serde_json::from_str(&strip_jsonc_line_comments(&tauri_raw)).expect("parse tauri.conf");
-    assert_eq!(tauri_json["version"].as_str(), Some("0.135.0"));
+    assert_eq!(tauri_json["version"].as_str(), Some("0.136.0"));
     assert_eq!(tauri_json["identifier"].as_str(), Some("app.chan.ios"));
     assert_eq!(
         tauri_json["bundle"]["iOS"]["minimumSystemVersion"].as_str(),
@@ -698,12 +698,12 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
     let plist = std::fs::read_to_string(dir.join("gen/apple/chan-ios_iOS/Info.plist"))
         .expect("read Info.plist");
     assert!(
-        plist.contains("<key>CFBundleShortVersionString</key>\n\t<string>0.135.0</string>"),
-        "Info.plist CFBundleShortVersionString must be 0.135.0"
+        plist.contains("<key>CFBundleShortVersionString</key>\n\t<string>0.136.0</string>"),
+        "Info.plist CFBundleShortVersionString must be 0.136.0"
     );
     assert!(
-        plist.contains("<key>CFBundleVersion</key>\n\t<string>0.135.0</string>"),
-        "Info.plist CFBundleVersion must be 0.135.0"
+        plist.contains("<key>CFBundleVersion</key>\n\t<string>0.136.0</string>"),
+        "Info.plist CFBundleVersion must be 0.136.0"
     );
     assert!(
         plist.contains("<key>NSAllowsLocalNetworking</key>\n\t\t<true/>"),
@@ -717,8 +717,8 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
         "project.yml deploymentTarget.iOS must be 17.0"
     );
     assert!(
-        project_yml.contains("CFBundleShortVersionString: 0.135.0"),
-        "project.yml CFBundleShortVersionString must be 0.135.0"
+        project_yml.contains("CFBundleShortVersionString: 0.136.0"),
+        "project.yml CFBundleShortVersionString must be 0.136.0"
     );
 
     let podfile = std::fs::read_to_string(dir.join("gen/apple/Podfile")).expect("read Podfile");

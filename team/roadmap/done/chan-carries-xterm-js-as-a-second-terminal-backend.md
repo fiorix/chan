@@ -24,7 +24,7 @@ Read at `f5657caab`, by reading; not run.
 ## Boundaries
 
 - The workspace app's terminal loader, `TerminalTab.svelte`, the xterm-only adapters and addons, the config and preferences boundaries in `crates/chan-library` and `crates/chan-server`, the CLI's `config` command, the spawn environment, desktop renderer signaling with no caller left, manifests, lock, Nix npm pins, docs and manuals.
-- Not here: the later rejection of the key ([its row](../v0.136.0/the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md)); new client snapshot persistence; ANSI-rich Ghostty copy; the nonterminal `components/webglRenderer.ts` and general WebKit compositor workarounds, which stay.
+- Not here: the later rejection of the key ([its row](the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md)); new client snapshot persistence; ANSI-rich Ghostty copy; the nonterminal `components/webglRenderer.ts` and general WebKit compositor workarounds, which stay.
 
 ## Acceptance
 

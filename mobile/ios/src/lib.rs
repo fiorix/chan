@@ -3712,11 +3712,11 @@ mod tests {
         .build()
         .unwrap();
 
-        assert_eq!(app.package_info().version.to_string(), "0.135.0");
+        assert_eq!(app.package_info().version.to_string(), "0.136.0");
         assert_eq!(app.config().identifier, "app.chan.ios");
 
         let vocab = native_vocabulary_for(app.handle());
-        assert_eq!(vocab.version, "0.135.0");
+        assert_eq!(vocab.version, "0.136.0");
         let expected_cmds: Vec<String> = runtime_capability::GATEWAY_WINDOW_COMMANDS
             .iter()
             .map(|c| (*c).to_string())

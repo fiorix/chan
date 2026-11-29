@@ -53,8 +53,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.135.0
-        CFBundleVersion: "0.135.0"
+        CFBundleShortVersionString: 0.136.0
+        CFBundleVersion: "0.136.0"
     entitlements:
       path: chan-ios_iOS/chan-ios_iOS.entitlements
     scheme:
