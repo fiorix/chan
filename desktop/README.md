@@ -12,7 +12,7 @@ chan-desktop requires macOS 14 (Sonoma) or later. Its self-updater refuses an up
 
 ## Build and run
 
-Requirements: stable Rust (pinned in `rust-toolchain.toml`) and npm for the embedded web build. The Makefile builds the embedded web bundle (`web/dist`) and installs `tauri-cli` v2 under the repository's `.build-tools/tauri-cli` if `cargo-tauri` is not already on `$PATH`.
+Requirements: stable Rust (pinned in `rust-toolchain.toml`) and npm for the embedded web build. The Makefile builds the embedded web bundle (`web/dist`) and installs the pinned `tauri-cli` version under the repository's `.build-tools/tauri-cli` unless `cargo-tauri` on `$PATH` or under `.build-tools` already reports that version.
 
 ```bash
 make dev      # cargo tauri dev (launch the desktop app in dev mode)

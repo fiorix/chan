@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise the desktop recipe with Tauri's version grammar and Linux bundle names."""
+"""Exercise desktop and iOS Tauri CLI version pinning, bundle recipes, and staging."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,9 +14,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ROOT_MAKEFILE = ROOT / "Makefile"
 MAKEFILE = ROOT / "desktop/Makefile"
 STAGER = ROOT / "scripts/stage-candidate-linux-desktop-packages.sh"
 VERSION = "0.109.0-rc0"
+STALE_TAURI_VERSION = "2.13.0"
 
 CARGO = """#!/usr/bin/env bash
 set -euo pipefail
@@ -32,6 +35,16 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args and args[0] == "tauri":
+    args = args[1:]
+if args == ["--version"]:
+    reported = os.environ.get("PATH_TAURI_VERSION") or os.environ["EXPECTED_TAURI_VERSION"]
+    print(f"tauri-cli {reported}")
+    sys.exit(0)
+if args and args[0] == "ios":
+    with Path(os.environ["TAURI_RECORD"]).open("a") as record:
+        record.write(json.dumps({"via": "path", "args": args}) + "\n")
+    sys.exit(0)
 if not args or args[0] not in ("build", "bundle"):
     sys.exit("expected tauri build or bundle")
 config = json.loads(Path("tauri.conf.json").read_text())
@@ -55,8 +68,9 @@ if "--bundles" in args:
         sys.exit("invalid --bundles value")
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
+entry = {"via": "path", "args": args} if os.environ.get("RECORD_VIA_PATH") == "1" else args
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
-    record.write(json.dumps(args) + "\n")
+    record.write(json.dumps(entry) + "\n")
 """
 
 UNAME = """#!/usr/bin/env bash
@@ -68,6 +82,7 @@ PINNED_TAURI = r"""#!/usr/bin/env python3
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -75,6 +90,44 @@ args = sys.argv[1:]
 # A direct path run spells the subcommand as cargo does when it spawns it.
 if args and args[0] == "tauri":
     args = args[1:]
+installed_fresh = Path(__file__).with_name(".installed-pinned").exists()
+reported_version = (
+    os.environ["EXPECTED_TAURI_VERSION"]
+    if installed_fresh
+    else (os.environ.get("LOCAL_TAURI_VERSION") or os.environ["EXPECTED_TAURI_VERSION"])
+)
+if args == ["--version"]:
+    print(f"tauri-cli {reported_version}")
+    sys.exit(0)
+if args and args[0] == "ios":
+    with Path(os.environ["TAURI_RECORD"]).open("a") as record:
+        record.write(
+            json.dumps({"via": "pinned", "version": reported_version, "args": args}) + "\n"
+        )
+    if args[:2] == ["ios", "build"] and os.environ.get("SIMULATE_XCODE_PHASE") == "1":
+        phase = subprocess.run(
+            [
+                "cargo",
+                "tauri",
+                "ios",
+                "xcode-script",
+                "-v",
+                "--platform",
+                "iOS Simulator",
+                "--configuration",
+                "Debug",
+                "arm64",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if phase.returncode != 0:
+            sys.exit(
+                f"simulated Xcode build phase failed ({phase.returncode}): "
+                f"{phase.stdout}{phase.stderr}"
+            )
+    sys.exit(0)
 if not args or args[0] not in ("build", "bundle"):
     sys.exit("expected tauri build or bundle")
 config = json.loads(Path("tauri.conf.json").read_text())
@@ -99,31 +152,80 @@ if "--bundles" in args:
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
-    record.write(json.dumps({"via": "pinned", "args": args}) + "\n")
+    record.write(
+        json.dumps({"via": "pinned", "version": reported_version, "args": args}) + "\n"
+    )
 """
 
-CARGO_INSTALL = """#!/usr/bin/env bash
-set -euo pipefail
-if [ "${1:-}" = install ]; then
-    root=""
-    prev=""
-    for arg in "$@"; do
-        if [ "$prev" = --root ]; then
-            root="$arg"
-        fi
-        prev="$arg"
-    done
-    [ -n "$root" ] || { echo 'fake cargo install: no --root' >&2; exit 2; }
-    [ -n "${PINNED_STANDIN:-}" ] || { echo 'fake cargo install: no PINNED_STANDIN' >&2; exit 2; }
-    mkdir -p "$root/bin"
-    cp "$PINNED_STANDIN" "$root/bin/cargo-tauri"
-    chmod +x "$root/bin/cargo-tauri"
-    exit 0
-fi
-[ "${1:-}" = tauri ] || { echo 'expected cargo tauri' >&2; exit 2; }
-shift
-exec cargo-tauri "$@"
+CARGO_INSTALL = r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args and args[0] == "install":
+    if "tauri-cli" not in args:
+        sys.exit("fake cargo install: missing tauri-cli package")
+    if "--locked" not in args:
+        sys.exit("fake cargo install: missing --locked")
+    if "--force" not in args:
+        sys.exit("fake cargo install: missing --force")
+    if "--version" not in args or "--root" not in args:
+        sys.exit("fake cargo install: missing --version or --root")
+    ver = args[args.index("--version") + 1]
+    root = Path(args[args.index("--root") + 1])
+    standin = os.environ.get("PINNED_STANDIN", "")
+    if not standin:
+        sys.exit("fake cargo install: no PINNED_STANDIN")
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    dest = bin_dir / "cargo-tauri"
+    dest.write_text(Path(standin).read_text())
+    dest.chmod(0o755)
+    (bin_dir / ".installed-pinned").write_text(ver)
+    install_record = os.environ.get("INSTALL_RECORD")
+    if install_record:
+        with Path(install_record).open("a") as handle:
+            handle.write(json.dumps({"version": ver, "root": str(root)}) + "\n")
+    sys.exit(0)
+
+if not args or args[0] != "tauri":
+    sys.exit(f"expected cargo tauri, got {args!r}")
+completed = subprocess.run(["cargo-tauri", *args[1:]], check=False)
+sys.exit(completed.returncode)
 """
+
+XCODEBUILD_STANDIN = r"""#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+products = Path(os.environ["TEST_BUILT_PRODUCTS_DIR"])
+(products / "Chan.app").mkdir(parents=True, exist_ok=True)
+if "-showBuildSettings" in sys.argv[1:]:
+    print(f"    BUILT_PRODUCTS_DIR = {products}")
+"""
+
+XCRUN_STANDIN = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+record = os.environ.get("XCRUN_RECORD")
+if record:
+    with Path(record).open("a") as handle:
+        handle.write(json.dumps(sys.argv[1:]) + "\n")
+"""
+
+
+def pinned_tauri_cli_version(makefile: str) -> str:
+    match = re.search(r"^\s*TAURI_CLI_VERSION\s*\?=\s*(\S+)", makefile, re.MULTILINE)
+    if match is None:
+        raise AssertionError("desktop/Makefile missing TAURI_CLI_VERSION")
+    return match.group(1)
 
 
 def executable(path: Path, content: str) -> None:
@@ -164,18 +266,19 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
 
 
 TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod")
+IOS_EXTRA_TOOLS = ("rm", "sed", "head")
 
 
-def closed_tools(root: Path) -> Path:
+def closed_tools(root: Path, extra: tuple[str, ...] = ()) -> Path:
     tools = root / "tools"
     tools.mkdir()
-    for name in TOOLS:
+    for name in (*TOOLS, *extra):
         target = sys.executable if name == "python3" else shutil.which(name)
         if not target:
             raise AssertionError(f"harness setup failed: {name} does not resolve on the host PATH")
         link = tools / name
         if not link.exists():
-            os.symlink(target, link)
+            os.symlink(Path(target).resolve(), link)
     return tools
 
 
@@ -187,7 +290,13 @@ def check_pinned_calls(
     preinstall: bool,
     path_standin: bool,
     label: str,
+    *,
+    local_version: str | None = None,
+    path_version: str | None = None,
+    expected_via: str = "pinned",
+    expected_installs: int | None = None,
 ) -> None:
+    expected_pin = pinned_tauri_cli_version(makefile)
     with tempfile.TemporaryDirectory(prefix="chan-desktop-pinned-") as temporary:
         root = Path(temporary)
         desktop, bin_dir = fixture_pinned(root, makefile, version, cargo_script)
@@ -198,7 +307,10 @@ def check_pinned_calls(
             pinned.parent.mkdir(parents=True)
             executable(pinned, PINNED_TAURI)
         record = root / "calls.jsonl"
+        install_record = root / "installs.jsonl"
         env = os.environ.copy()
+        env.pop("LOCAL_TAURI_VERSION", None)
+        env.pop("PATH_TAURI_VERSION", None)
         tools = closed_tools(root)
         probe = subprocess.run(
             ["sh", "-c", "command -v cargo-tauri"],
@@ -215,9 +327,16 @@ def check_pinned_calls(
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{tools}",
             TAURI_RECORD=str(record),
+            INSTALL_RECORD=str(install_record),
             TEST_UNAME="Linux",
             PINNED_STANDIN=str(root / "pinned-src/cargo-tauri"),
+            EXPECTED_TAURI_VERSION=expected_pin,
+            RECORD_VIA_PATH="1",
         )
+        if local_version is not None:
+            env["LOCAL_TAURI_VERSION"] = local_version
+        if path_version is not None:
+            env["PATH_TAURI_VERSION"] = path_version
         result = subprocess.run(
             ["make", "-C", str(desktop), "build"],
             env=env,
@@ -228,11 +347,220 @@ def check_pinned_calls(
         if result.returncode:
             raise AssertionError(f"{label}: make build failed: {result.stdout}{result.stderr}")
         calls = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
-        pinned_calls = [call["args"] for call in calls if isinstance(call, dict) and call.get("via") == "pinned"]
-        if not pinned_calls or len(pinned_calls) != len(calls):
-            raise AssertionError(f"{label}: expected only pinned records, got {calls!r}")
-        if pinned_calls != expected:
-            raise AssertionError(f"{label}: expected {expected!r}, got {pinned_calls!r}")
+        installs = (
+            [json.loads(line) for line in install_record.read_text().splitlines()]
+            if install_record.exists()
+            else []
+        )
+        if expected_installs is not None and len(installs) != expected_installs:
+            raise AssertionError(
+                f"{label}: expected {expected_installs} cargo install calls, got {installs!r}"
+            )
+        for item in installs:
+            if item.get("version") != expected_pin:
+                raise AssertionError(f"{label}: installed {item!r}, expected {expected_pin}")
+        matching_calls = [
+            call["args"]
+            for call in calls
+            if isinstance(call, dict)
+            and call.get("via") == expected_via
+            and (expected_via != "pinned" or call.get("version") == expected_pin)
+        ]
+        if not matching_calls or len(matching_calls) != len(calls):
+            raise AssertionError(
+                f"{label}: expected only {expected_via!r} ({expected_pin}) records, got {calls!r}"
+            )
+        if matching_calls != expected:
+            raise AssertionError(f"{label}: expected {expected!r}, got {matching_calls!r}")
+
+
+def check_version_comparison_mutant(makefile: str) -> None:
+    """Prove the suite goes red when desktop/Makefile drops its --version comparison."""
+    needle = '[ "$$actual" = "$$expected" ]'
+    if makefile.count(needle) != 2:
+        raise AssertionError(
+            f"expected 2 occurrences of {needle!r} in desktop/Makefile, got {makefile.count(needle)}"
+        )
+    mutant = makefile.replace(needle, "true")
+    for label, preinstall, path_standin, local_ver, path_ver in (
+        ("mutant stale local", True, False, STALE_TAURI_VERSION, None),
+        ("mutant stale PATH", False, True, None, STALE_TAURI_VERSION),
+    ):
+        failed_as_expected = False
+        try:
+            check_pinned_calls(
+                mutant,
+                VERSION,
+                expected_dashed(),
+                cargo_script=CARGO_INSTALL,
+                preinstall=preinstall,
+                path_standin=path_standin,
+                label=label,
+                local_version=local_ver,
+                path_version=path_ver,
+                expected_via="pinned",
+                expected_installs=1,
+            )
+        except AssertionError:
+            failed_as_expected = True
+        if not failed_as_expected:
+            raise AssertionError(f"{label}: version-less mutant unexpectedly passed")
+
+
+def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
+    """Prove ios-dev, ios-build, ios-install-sim, and ios-install-device run the pinned CLI."""
+    expected_pin = pinned_tauri_cli_version(desktop_makefile)
+    targets: tuple[tuple[str, list[str], list[list[str]]], ...] = (
+        ("ios-dev", [], [["ios", "dev"]]),
+        (
+            "ios-build",
+            [],
+            [
+                ["ios", "build", "--debug", "-t", "aarch64-sim", "--ci"],
+                [
+                    "ios",
+                    "xcode-script",
+                    "-v",
+                    "--platform",
+                    "iOS Simulator",
+                    "--configuration",
+                    "Debug",
+                    "arm64",
+                ],
+            ],
+        ),
+        (
+            "ios-install-sim",
+            ["IOS_SIM=TestSim"],
+            [
+                ["ios", "build", "--debug", "-t", "aarch64-sim", "--ci"],
+                [
+                    "ios",
+                    "xcode-script",
+                    "-v",
+                    "--platform",
+                    "iOS Simulator",
+                    "--configuration",
+                    "Debug",
+                    "arm64",
+                ],
+            ],
+        ),
+        (
+            "ios-install-device",
+            ["IOS_DEVICE=dev-1"],
+            [
+                ["ios", "build", "-t", "aarch64", "--ci"],
+                [
+                    "ios",
+                    "xcode-script",
+                    "-v",
+                    "--platform",
+                    "iOS Simulator",
+                    "--configuration",
+                    "Debug",
+                    "arm64",
+                ],
+            ],
+        ),
+    )
+
+    for scenario, preinstall, path_standin, expected_installs in (
+        ("only pinned .build-tools", True, False, 0),
+        ("stale global PATH 2.13.0", False, True, 1),
+    ):
+        for target, extra_make_args, expected_calls in targets:
+            with tempfile.TemporaryDirectory(prefix="chan-ios-pinned-") as temporary:
+                root = Path(temporary)
+                (root / "desktop/src-tauri").mkdir(parents=True)
+                (root / "mobile/ios/gen/apple").mkdir(parents=True)
+                (root / "Makefile").write_text(root_makefile)
+                (root / "desktop/Makefile").write_text(desktop_makefile)
+                (root / "desktop/src-tauri/tauri.conf.json").write_text(
+                    json.dumps({"version": VERSION})
+                )
+
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                executable(bin_dir / "cargo", CARGO_INSTALL)
+                executable(bin_dir / "uname", UNAME)
+                executable(bin_dir / "xcodebuild", XCODEBUILD_STANDIN)
+                executable(bin_dir / "xcrun", XCRUN_STANDIN)
+                if path_standin:
+                    executable(bin_dir / "cargo-tauri", TAURI)
+
+                pinned_src = root / "pinned-src"
+                pinned_src.mkdir()
+                executable(pinned_src / "cargo-tauri", PINNED_TAURI)
+                if preinstall:
+                    pinned = root / ".build-tools/tauri-cli/bin/cargo-tauri"
+                    pinned.parent.mkdir(parents=True)
+                    executable(pinned, PINNED_TAURI)
+
+                tools = closed_tools(root, extra=IOS_EXTRA_TOOLS)
+                record = root / "tauri-calls.jsonl"
+                install_record = root / "installs.jsonl"
+                xcrun_record = root / "xcrun-calls.jsonl"
+                products_dir = root / "DerivedData/Build/Products"
+
+                env = os.environ.copy()
+                env.pop("LOCAL_TAURI_VERSION", None)
+                env.pop("PATH_TAURI_VERSION", None)
+                env.update(
+                    PATH=f"{bin_dir}{os.pathsep}{tools}",
+                    TAURI_RECORD=str(record),
+                    INSTALL_RECORD=str(install_record),
+                    XCRUN_RECORD=str(xcrun_record),
+                    TEST_BUILT_PRODUCTS_DIR=str(products_dir),
+                    TEST_UNAME="Darwin",
+                    PINNED_STANDIN=str(pinned_src / "cargo-tauri"),
+                    EXPECTED_TAURI_VERSION=expected_pin,
+                    SIMULATE_XCODE_PHASE="1",
+                )
+                if path_standin:
+                    env["PATH_TAURI_VERSION"] = STALE_TAURI_VERSION
+
+                result = subprocess.run(
+                    ["make", "-C", str(root), target, "WEB_ALREADY_BUILT=1", *extra_make_args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                label = f"iOS {target} ({scenario})"
+                if result.returncode != 0:
+                    raise AssertionError(
+                        f"{label}: make failed ({result.returncode}): {result.stdout}{result.stderr}"
+                    )
+                calls = (
+                    [json.loads(line) for line in record.read_text().splitlines()]
+                    if record.exists()
+                    else []
+                )
+                installs = (
+                    [json.loads(line) for line in install_record.read_text().splitlines()]
+                    if install_record.exists()
+                    else []
+                )
+                if len(installs) != expected_installs:
+                    raise AssertionError(
+                        f"{label}: expected {expected_installs} installs, got {installs!r}"
+                    )
+                pinned_args = [
+                    call["args"]
+                    for call in calls
+                    if isinstance(call, dict)
+                    and call.get("via") == "pinned"
+                    and call.get("version") == expected_pin
+                ]
+                if len(pinned_args) != len(calls):
+                    raise AssertionError(
+                        f"{label}: non-pinned CLI ran: {calls!r}"
+                    )
+                if pinned_args != expected_calls:
+                    raise AssertionError(
+                        f"{label}: expected {expected_calls!r}, got {pinned_args!r}"
+                    )
 
 
 def expected_dashed() -> list[list[str]]:
@@ -249,15 +577,20 @@ def expected_dashed() -> list[list[str]]:
 
 
 def check_recipe(makefile: str, version: str, system: str, expected: list[list[str]]) -> None:
+    expected_pin = pinned_tauri_cli_version(makefile)
     with tempfile.TemporaryDirectory(prefix="chan-desktop-bundle-") as temporary:
         root = Path(temporary)
         desktop, bin_dir = fixture(root, makefile, version)
         record = root / "calls.jsonl"
         env = os.environ.copy()
+        env.pop("LOCAL_TAURI_VERSION", None)
+        env.pop("PATH_TAURI_VERSION", None)
+        env.pop("RECORD_VIA_PATH", None)
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             TAURI_RECORD=str(record),
             TEST_UNAME=system,
+            EXPECTED_TAURI_VERSION=expected_pin,
         )
         result = subprocess.run(
             ["make", "-C", str(desktop), "build"],
@@ -317,6 +650,7 @@ def main() -> None:
         return
 
     makefile = MAKEFILE.read_text()
+    pinned_version = pinned_tauri_cli_version(makefile)
     check_recipe(makefile, VERSION, "Linux", expected_dashed())
     check_recipe(makefile, "0.109.0", "Linux", [["build"]])
     check_recipe(makefile, VERSION, "Darwin", [["build"]])
@@ -330,6 +664,8 @@ def main() -> None:
         preinstall=True,
         path_standin=True,
         label="pinned preinstalled",
+        path_version=STALE_TAURI_VERSION,
+        expected_installs=0,
     )
     print("PASS pinned tool outranks a PATH stand-in")
     check_pinned_calls(
@@ -340,8 +676,55 @@ def main() -> None:
         preinstall=False,
         path_standin=False,
         label="pinned first run",
+        expected_installs=1,
     )
     print("PASS pinned tool installs then runs on a first run")
+
+    check_pinned_calls(
+        makefile,
+        VERSION,
+        expected_dashed(),
+        cargo_script=CARGO_INSTALL,
+        preinstall=True,
+        path_standin=False,
+        label="stale .build-tools CLI replaced",
+        local_version=STALE_TAURI_VERSION,
+        expected_installs=1,
+    )
+    print("PASS stale .build-tools CLI triggers --force reinstall and runs pinned version")
+
+    check_pinned_calls(
+        makefile,
+        VERSION,
+        expected_dashed(),
+        cargo_script=CARGO_INSTALL,
+        preinstall=False,
+        path_standin=True,
+        label="stale PATH CLI bypassed",
+        path_version=STALE_TAURI_VERSION,
+        expected_installs=1,
+    )
+    print("PASS stale PATH CLI installs under .build-tools and runs pinned version")
+
+    check_pinned_calls(
+        makefile,
+        VERSION,
+        expected_dashed(),
+        cargo_script=CARGO_INSTALL,
+        preinstall=False,
+        path_standin=True,
+        label="matching PATH CLI reused without install",
+        path_version=pinned_version,
+        expected_via="path",
+        expected_installs=0,
+    )
+    print("PASS matching PATH CLI runs directly with zero installs")
+
+    check_version_comparison_mutant(makefile)
+    print("RED mutant dropping --version check fails stale local and PATH cases")
+
+    check_ios_targets(ROOT_MAKEFILE.read_text(), makefile)
+    print("PASS iOS targets and Xcode build phase run pinned tauri-cli")
 
     if sys.platform == "linux":
         check_stager()

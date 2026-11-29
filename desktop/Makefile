@@ -8,10 +8,8 @@ CHAN_REPO ?= ..
 CARGO ?= cargo
 NPM ?= npm
 TAURI_CLI_VERSION ?= 2.12.6
-# Under .build-tools/, never target/. CI caches target/, and a cached copy
-# would silently outrank the pinned tool a job just installed -- and
-# TAURI_CLI_VERSION is applied at install time only, so a restored one is
-# never re-checked.
+# Under .build-tools/, never target/: CI caches target/ for Rust incremental
+# artifacts rather than host CLI binaries.
 TAURI_CLI_ROOT := $(abspath $(CHAN_REPO)/.build-tools/tauri-cli)
 TAURI_CLI_BIN := $(TAURI_CLI_ROOT)/bin/cargo-tauri
 # Run the pinned tool by its path when it exists: a PATH prepend joins with
@@ -19,16 +17,13 @@ TAURI_CLI_BIN := $(TAURI_CLI_ROOT)/bin/cargo-tauri
 # drive letter, so cargo never finds the local install there. This form
 # uses no PATH list separator at all. Both variables are recursive on
 # purpose: the lookup happens when a recipe expands, after the tauri-cli
-# prerequisite below has installed the tool, so the run that installs it
-# already uses it. Once the pinned tool exists it outranks any stale
-# cargo-tauri on PATH or in the cargo home. Without it the recipes fall
-# back to `cargo tauri`, which cargo resolves through its own bin directory
-# and PATH, covering a global install (as CI uses) but also running
-# unpinned, so a stale global with no local install runs as is, by design.
-# File-test picking follows the tauri-cli target's own `[ ! -x ]`
-# shape rather than running the tool to validate it.
+# prerequisite below has validated or installed the tool, so the run that
+# installs it already uses it. Once the pinned tool exists it outranks any
+# cargo-tauri on PATH or in the cargo home; without it the recipes run
+# `$(CARGO) tauri`, which the tauri-cli prerequisite leaves unpopulated only
+# when `$(CARGO) tauri --version` already reports $(TAURI_CLI_VERSION).
 TAURI_CLI_EXE = $(firstword $(wildcard $(TAURI_CLI_BIN) $(TAURI_CLI_BIN).exe))
-TAURI = $(if $(TAURI_CLI_EXE),"$(TAURI_CLI_EXE)" tauri,cargo tauri)
+TAURI = $(if $(TAURI_CLI_EXE),"$(TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
 
 # Finder-less DMG packaging (packaging/desktop/build-dmg.sh + dmg_settings.py). The
 # layout is pinned by the settings file, so any dmgbuild 1.x yields the same
@@ -44,15 +39,34 @@ CI_WINDOWS_CONFIG := tauri.ci.windows.conf.json
 WEB_ALREADY_BUILT ?= 0
 CI_WEB_PREREQ = $(if $(filter 1,$(WEB_ALREADY_BUILT)),,web)
 
-# Keep local dev self-contained: CI installs tauri-cli globally, but a
-# fresh workstation usually does not have the cargo subcommand yet.
+# Ensure a tauri-cli whose `--version` reports $(TAURI_CLI_VERSION). A PATH
+# install at that version (as CI provides) is used as is with no local
+# compile; a missing or version-mismatched local or PATH CLI installs
+# $(TAURI_CLI_VERSION) under $(TAURI_CLI_ROOT) with --force so $(TAURI)
+# runs the pinned binary.
 tauri-cli:
-	@if ! command -v cargo-tauri >/dev/null 2>&1 \
-	    && [ ! -x "$(TAURI_CLI_BIN)" ]; then \
-	    echo "installing tauri-cli $(TAURI_CLI_VERSION) under $(TAURI_CLI_ROOT)"; \
-	    cargo install tauri-cli --locked --version "$(TAURI_CLI_VERSION)" \
-	        --root "$(TAURI_CLI_ROOT)"; \
-	fi
+	@expected="tauri-cli $(TAURI_CLI_VERSION)"; \
+	cr="$$(printf '\r')"; \
+	local_exe=""; \
+	if [ -x "$(TAURI_CLI_BIN)" ]; then \
+	    local_exe="$(TAURI_CLI_BIN)"; \
+	elif [ -x "$(TAURI_CLI_BIN).exe" ]; then \
+	    local_exe="$(TAURI_CLI_BIN).exe"; \
+	fi; \
+	if [ -n "$$local_exe" ]; then \
+	    actual="$$("$$local_exe" tauri --version 2>/dev/null || true)"; \
+	    actual="$${actual%$$cr}"; \
+	    if [ "$$actual" = "$$expected" ]; then \
+	        exit 0; \
+	    fi; \
+	elif actual="$$($(CARGO) tauri --version 2>/dev/null || true)"; \
+	    actual="$${actual%$$cr}"; \
+	    [ "$$actual" = "$$expected" ]; then \
+	    exit 0; \
+	fi; \
+	echo "installing tauri-cli $(TAURI_CLI_VERSION) under $(TAURI_CLI_ROOT)"; \
+	$(CARGO) install tauri-cli --locked --force --version "$(TAURI_CLI_VERSION)" \
+	    --root "$(TAURI_CLI_ROOT)"
 
 # Build the embedded web bundles. chan-desktop is fully self-
 # contained: it links chan + chan-server + chan-workspace directly

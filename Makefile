@@ -220,14 +220,24 @@ IOS_DIR := mobile/ios
 IOS_SIM ?= iPhone 17
 # Physical device id for ios-install-device (`xcrun devicectl list devices`).
 IOS_DEVICE ?=
+IOS_TAURI_CLI_BIN := $(REPO_ROOT)/.build-tools/tauri-cli/bin/cargo-tauri
+IOS_TAURI_CLI_EXE = $(firstword $(wildcard $(IOS_TAURI_CLI_BIN) $(IOS_TAURI_CLI_BIN).exe))
+# Prepend .build-tools/tauri-cli/bin so the Xcode build phase's
+# `cargo tauri ios xcode-script` resolves the same pinned CLI as the outer
+# invocation, even when a global cargo-tauri at another version is installed.
+IOS_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$$PATH" $(if $(IOS_TAURI_CLI_EXE),"$(IOS_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
+
+.PHONY: ios-tauri-cli
+ios-tauri-cli:
+	$(MAKE) -C desktop tauri-cli CHAN_REPO="$(REPO_ROOT)" CARGO="$(CARGO)"
 
 .PHONY: ios-dev
-ios-dev: $(WEB_PREREQ) ## Launch the iOS app in dev mode (Tauri picks the target).
-	cd $(IOS_DIR) && cargo tauri ios dev
+ios-dev: ios-tauri-cli $(WEB_PREREQ) ## Launch the iOS app in dev mode (Tauri picks the target).
+	cd $(IOS_DIR) && $(IOS_TAURI) ios dev
 
 .PHONY: ios-build
-ios-build: $(WEB_PREREQ) ## Build the iOS app for the simulator (debug).
-	cd $(IOS_DIR) && rm -rf gen/apple/build && cargo tauri ios build --debug -t aarch64-sim --ci
+ios-build: ios-tauri-cli $(WEB_PREREQ) ## Build the iOS app for the simulator (debug).
+	cd $(IOS_DIR) && rm -rf gen/apple/build && $(IOS_TAURI) ios build --debug -t aarch64-sim --ci
 
 .PHONY: ios-check
 ios-check: ## Type-check the iOS crate for the device target.
@@ -261,11 +271,11 @@ ios-install-sim: ios-build ## Build, install, and launch the iOS app on IOS_SIM.
 # Release is required on physical devices: rust-embed reads web-launcher/dist
 # from the Mac filesystem in debug builds, so only release bakes the bundle in.
 .PHONY: ios-install-device
-ios-install-device: $(WEB_PREREQ) ## Build for device (release) and install on IOS_DEVICE via devicectl.
+ios-install-device: ios-tauri-cli $(WEB_PREREQ) ## Build for device (release) and install on IOS_DEVICE via devicectl.
 	@if [ -z "$(IOS_DEVICE)" ]; then \
 	    echo "error: IOS_DEVICE not set (see: xcrun devicectl list devices)"; exit 1; \
 	fi
-	cd $(IOS_DIR) && rm -rf gen/apple/build && cargo tauri ios build -t aarch64 --ci
+	cd $(IOS_DIR) && rm -rf gen/apple/build && $(IOS_TAURI) ios build -t aarch64 --ci
 	@products_dir="$$(xcodebuild -project $(IOS_DIR)/gen/apple/chan-ios.xcodeproj -scheme chan-ios_iOS -configuration release -sdk iphoneos -showBuildSettings 2>/dev/null | sed -n 's/^[[:space:]]*BUILT_PRODUCTS_DIR = //p' | head -n 1)"; \
 	    [ -n "$$products_dir" ] && [ -d "$$products_dir/Chan.app" ] || { echo "error: no device Chan.app under $${products_dir:-DerivedData}"; exit 1; }; \
 	    xcrun devicectl device install app --device "$(IOS_DEVICE)" "$$products_dir/Chan.app" && \

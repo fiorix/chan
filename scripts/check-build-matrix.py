@@ -1924,11 +1924,153 @@ def check_aur_recipe_files(paths: list[str]) -> int:
     return 0
 
 
+def _read_from(root: Path, relative: str) -> str:
+    try:
+        return (root / relative).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        reason = error.strerror if isinstance(error, OSError) else str(error)
+        raise ContractError(f"{relative}: cannot read: {reason}") from error
+
+
+def _locked_tauri_versions(cargo_lock: str) -> list[tuple[int, str]]:
+    """Every (line, version) of `name = "tauri"` in a Cargo.lock text."""
+    found: list[tuple[int, str]] = []
+    in_package = False
+    pkg_name: str | None = None
+    pkg_version: tuple[int, str] | None = None
+
+    def flush() -> None:
+        if in_package and pkg_name == "tauri":
+            if pkg_version is None:
+                raise ContractError("Cargo.lock: tauri package block has no version")
+            found.append(pkg_version)
+
+    for index, raw in enumerate(cargo_lock.splitlines(), start=1):
+        stripped = raw.strip()
+        if stripped == "[[package]]":
+            flush()
+            in_package = True
+            pkg_name = None
+            pkg_version = None
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            flush()
+            in_package = False
+            continue
+        if not in_package:
+            continue
+        name_match = re.match(r'^name\s*=\s*"([^"]*)"\s*$', stripped)
+        if name_match:
+            pkg_name = name_match.group(1)
+            continue
+        ver_match = re.match(r'^version\s*=\s*"([^"]*)"\s*$', stripped)
+        if ver_match:
+            pkg_version = (index, ver_match.group(1))
+    flush()
+    return found
+
+
+def check_tauri_cli_pin_tree(root: Path) -> None:
+    """Hold desktop/Makefile's TAURI_CLI_VERSION, workflow installs, and Cargo.lock's tauri in step."""
+    desktop_makefile = _read_from(root, "desktop/Makefile")
+    assignments: list[tuple[int, str]] = []
+    for line_no, raw in enumerate(desktop_makefile.splitlines(), start=1):
+        match = re.match(r"^\s*TAURI_CLI_VERSION\s*(?:\?=|:=|=)\s*(.*?)\s*(?:#.*)?$", raw)
+        if match:
+            assignments.append((line_no, match.group(1).strip()))
+    if not assignments:
+        raise ContractError("desktop/Makefile: missing TAURI_CLI_VERSION assignment")
+    if len(assignments) > 1:
+        raise ContractError(
+            f"desktop/Makefile:{assignments[1][0]}: duplicate TAURI_CLI_VERSION assignment"
+        )
+    pin_line, pin = assignments[0]
+    pin_match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", pin)
+    if not pin_match:
+        raise ContractError(
+            f"desktop/Makefile:{pin_line}: TAURI_CLI_VERSION must be an exact X.Y.Z, found {pin!r}"
+        )
+    pin_mm = (pin_match.group(1), pin_match.group(2))
+
+    cargo_lock = _read_from(root, "Cargo.lock")
+    locked = _locked_tauri_versions(cargo_lock)
+    if not locked:
+        raise ContractError("Cargo.lock: missing locked tauri package")
+    if len(locked) > 1:
+        raise ContractError(f"Cargo.lock:{locked[1][0]}: multiple locked tauri packages")
+    lock_line, runtime_version = locked[0]
+    runtime_match = re.match(r"^([0-9]+)\.([0-9]+)\.[0-9]+", runtime_version)
+    if not runtime_match:
+        raise ContractError(
+            f"Cargo.lock:{lock_line}: malformed locked tauri version {runtime_version!r}"
+        )
+    runtime_mm = (runtime_match.group(1), runtime_match.group(2))
+    if pin_mm != runtime_mm:
+        raise ContractError(
+            f"Cargo.lock:{lock_line}: locked tauri {runtime_version} ({runtime_mm[0]}.{runtime_mm[1]}) "
+            f"differs from desktop/Makefile:{pin_line} TAURI_CLI_VERSION {pin} ({pin_mm[0]}.{pin_mm[1]})"
+        )
+
+    workflows_dir = root / ".github" / "workflows"
+    workflows = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
+    tauri_steps = 0
+    expected_tool = f"tauri-cli@{pin}"
+    for workflow_path in workflows:
+        rel = workflow_path.relative_to(root).as_posix()
+        workflow = _read_from(root, rel)
+        for subaction in (
+            "taiki-e/install-action/tauri-cli",
+            "taiki-e/install-action/cargo-tauri",
+        ):
+            for _job_line, step_line, _inputs in workflow_steps(workflow, subaction):
+                raise ContractError(
+                    f"{rel}:{step_line}: {subaction} floats; "
+                    f"use taiki-e/install-action with tool: {expected_tool}"
+                )
+        for _job_line, step_line, inputs in workflow_steps(workflow, "taiki-e/install-action"):
+            if "tool" not in inputs:
+                continue
+            raw_tool, tool_line = inputs["tool"]
+            for item in (part for part in re.split(r"[,\s]+", raw_tool.strip()) if part):
+                if (
+                    item == "tauri-cli"
+                    or item.startswith("tauri-cli@")
+                    or item == "cargo-tauri"
+                    or item.startswith("cargo-tauri@")
+                ):
+                    tauri_steps += 1
+                    if item != expected_tool:
+                        raise ContractError(
+                            f"{rel}:{tool_line}: install-action tool {item!r} must be "
+                            f"{expected_tool!r} (desktop/Makefile:{pin_line})"
+                        )
+    if tauri_steps == 0:
+        raise ContractError(
+            ".github/workflows: found no taiki-e/install-action steps installing tauri-cli"
+        )
+
+
+def check_tauri_cli_pin_contract() -> None:
+    check_tauri_cli_pin_tree(ROOT)
+
+
+def check_tauri_cli_pin_root(root: Path) -> int:
+    try:
+        check_tauri_cli_pin_tree(root)
+    except ContractError as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if argv[1:2] == ["aur-recipe"]:
         return check_aur_recipe_files(argv[2:])
     if argv[1:2] == ["aur-bin-recipe"] and len(argv) == 4:
         return check_aur_bin_recipe_files(argv[2], argv[3])
+    if argv[1:2] == ["tauri-cli-pin"] and len(argv) == 3:
+        return check_tauri_cli_pin_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
     # contract, or an interpreter too old for the gateway one, does not hide
     # the verdict of the rest.
@@ -1944,6 +2086,7 @@ def main(argv: list[str]) -> int:
         check_aur_check_selection_contract,
         check_aur_bin_contract,
         check_node_major_contract,
+        check_tauri_cli_pin_contract,
     ):
         try:
             check()

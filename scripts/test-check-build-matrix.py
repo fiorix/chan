@@ -16,6 +16,8 @@ would be handed MSYS paths.
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -364,6 +366,120 @@ def problem(case: Case, status: int, output: str) -> str | None:
     return None
 
 
+def check_tauri_cli_pin_cases() -> tuple[int, int]:
+    """Verify the tauri-cli pin contract catches drift across Makefile, workflows, and Cargo.lock."""
+    desktop_text = (ROOT / "desktop/Makefile").read_text(encoding="utf-8")
+    pin_match = re.search(r"^\s*TAURI_CLI_VERSION\s*\?=\s*(\S+)", desktop_text, re.MULTILINE)
+    assert pin_match is not None, "desktop/Makefile missing TAURI_CLI_VERSION"
+    pin = pin_match.group(1)
+    major, minor, patch = (int(part) for part in pin.split("."))
+    other_patch = f"{major}.{minor}.{patch + 1 if patch == 0 else patch - 1}"
+    next_minor_runtime = f"{major}.{minor + 1}.0"
+    matching_runtime = f"{major}.{minor}.4"
+
+    base_lock = (
+        "version = 4\n\n"
+        "[[package]]\n"
+        'name = "serde"\n'
+        'version = "1.0.210"\n\n'
+        "[[package]]\n"
+        'name = "tauri"\n'
+        f'version = "{matching_runtime}"\n'
+    )
+
+    cases: list[tuple[str, str | None, tuple[str, str, int] | None, str | None]] = [
+        ("clean tree passes", None, None, None),
+        (
+            "workflow copy moved to floating major tauri-cli@2",
+            ".github/workflows/release-desktop.yml",
+            (f"tool: tauri-cli@{pin}", "tool: tauri-cli@2", 1),
+            "install-action tool 'tauri-cli@2' must be",
+        ),
+        (
+            "workflow copy moved to another exact version",
+            ".github/workflows/ci.yml",
+            (f"tool: tauri-cli@{pin}", f"tool: tauri-cli@{other_patch}", 1),
+            f"install-action tool 'tauri-cli@{other_patch}' must be",
+        ),
+        (
+            "workflow step uses floating sub-action taiki-e/install-action/tauri-cli",
+            ".github/workflows/release-desktop.yml",
+            (
+                "uses: taiki-e/install-action@v2\n        with:\n"
+                f"          tool: tauri-cli@{pin}",
+                "uses: taiki-e/install-action/tauri-cli@v2",
+                1,
+            ),
+            "taiki-e/install-action/tauri-cli floats",
+        ),
+        (
+            "desktop/Makefile TAURI_CLI_VERSION moved to caret range",
+            "desktop/Makefile",
+            (f"TAURI_CLI_VERSION ?= {pin}", "TAURI_CLI_VERSION ?= ^2", 1),
+            "TAURI_CLI_VERSION must be an exact X.Y.Z, found '^2'",
+        ),
+        (
+            "Cargo.lock tauri minor bumped ahead of TAURI_CLI_VERSION",
+            "Cargo.lock",
+            (f'version = "{matching_runtime}"', f'version = "{next_minor_runtime}"', 1),
+            f"locked tauri {next_minor_runtime} ({major}.{minor + 1}) differs from",
+        ),
+    ]
+
+    failures = 0
+    for label, target_rel, mutation, expected_text in cases:
+        with tempfile.TemporaryDirectory(prefix="chan-tauri-pin-contract.") as scratch:
+            tree = Path(scratch)
+            (tree / "desktop").mkdir(parents=True)
+            (tree / ".github/workflows").mkdir(parents=True)
+            shutil.copy2(ROOT / "desktop/Makefile", tree / "desktop/Makefile")
+            for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+                shutil.copy2(wf, tree / ".github/workflows" / wf.name)
+            (tree / "Cargo.lock").write_text(base_lock, encoding="utf-8")
+
+            expected_where = ""
+            if target_rel is not None and mutation is not None:
+                before, after, max_replace = mutation
+                target_file = tree / target_rel
+                original = target_file.read_text(encoding="utf-8")
+                assert before in original, (label, target_rel, before)
+                mutated = original.replace(before, after, max_replace)
+                target_file.write_text(mutated, encoding="utf-8")
+                needle = after.splitlines()[0]
+                line_no = next(
+                    idx
+                    for idx, line in enumerate(mutated.splitlines(), start=1)
+                    if needle in line
+                )
+                expected_where = f"{target_rel}:{line_no}: "
+
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "tauri-cli-pin", str(tree)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            output = result.stdout + result.stderr
+            if expected_text is None:
+                ok = result.returncode == 0 and "build-matrix contract: PASS" in output
+            else:
+                ok = (
+                    result.returncode == 1
+                    and f"build-matrix contract: FAIL: {expected_where}" in output
+                    and expected_text in output
+                )
+            if ok:
+                print(f"ok - tauri-cli-pin: {label}")
+            else:
+                failures += 1
+                print(
+                    f"not ok - tauri-cli-pin: {label} (expected {expected_where!r})\n"
+                    f"{output.rstrip()}",
+                    file=sys.stderr,
+                )
+    return failures, len(cases)
+
+
 def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chan-aur-contract.") as scratch:
@@ -410,11 +526,13 @@ def main() -> int:
     else:
         failures += 1
         print(f"not ok - the real recipes: status {status}\n{output.rstrip()}", file=sys.stderr)
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1
+    pin_failures, pin_total = check_tauri_cli_pin_cases()
+    failures += pin_failures
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total
     if failures:
-        print(f"AUR check() contract test: {failures} of {total} cases failed", file=sys.stderr)
+        print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1
-    print(f"AUR check() contract test: all {total} cases passed")
+    print(f"build-matrix contract test: all {total} cases passed")
     return 0
 
 
