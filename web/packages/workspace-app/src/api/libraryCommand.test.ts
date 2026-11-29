@@ -16,6 +16,7 @@ import * as libraryCommand from "./libraryCommand";
 import { setFetchImpl } from "./transport";
 
 import {
+  closeCurrentLibraryWindow,
   loadScopedLibrarySnapshot,
   loadScopedWindowLiveTerminals,
   resetScopedLibraryCapability,
@@ -123,6 +124,32 @@ describe("scoped library command client", () => {
       "/api/library/command-capabilities/cap-action/actions",
       { action: "set_window_visibility", window_id: "window-2", hidden: true },
     );
+  });
+
+  test("closeCurrentLibraryWindow discards this window once and swallows unmappable 403/404s without backoff", async () => {
+    transport.requestRoot
+      .mockResolvedValueOnce({ token: "cap-close", expires_in_seconds: 300 })
+      .mockResolvedValueOnce(undefined);
+
+    await closeCurrentLibraryWindow();
+    expect(transport.requestRoot).toHaveBeenNthCalledWith(
+      1,
+      "POST",
+      "/api/library/command-capabilities",
+      { window_id: "window-live-1", tenant_prefix: "/project-a" },
+    );
+    expect(transport.requestRoot).toHaveBeenNthCalledWith(
+      2,
+      "POST",
+      "/api/library/command-capabilities/cap-close/actions",
+      { action: "close_window", window_id: "window-live-1" },
+    );
+
+    resetScopedLibraryCapability();
+    transport.requestRoot.mockReset();
+    transport.requestRoot.mockRejectedValueOnce(new ApiError(403, "not registered"));
+    await expect(closeCurrentLibraryWindow()).resolves.toBeUndefined();
+    expect(transport.requestRoot).toHaveBeenCalledTimes(1);
   });
 });
 

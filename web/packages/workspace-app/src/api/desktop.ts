@@ -17,9 +17,10 @@ import {
   uploadTransferName,
   waitForTransferSlot,
 } from "../state/transfers.svelte";
-import type { ScopedWindowKind } from "./libraryCommand";
+import { closeCurrentLibraryWindow, type ScopedWindowKind } from "./libraryCommand";
 import { transferSuffix, type TransferRoot } from "./client";
 import { errorText } from "./errors";
+import { hostVocabulary, isAclRefusal } from "./nativeVocabulary";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 
 type UnlistenFn = () => void;
@@ -468,17 +469,41 @@ export async function readNativeVocabulary(): Promise<NativeVocabulary> {
   return await tauriInvoke<NativeVocabulary>("native_vocabulary");
 }
 
+/// Return the single-webview mobile host to Computers when the running Tauri
+/// shell advertises `mobile_back_to_computers` (chan-ios). No-op on multi-window
+/// desktop builds and plain browsers.
+export async function returnMobileToComputersIfSupported(): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  const vocab = await hostVocabulary();
+  if (!vocab?.has("mobile_back_to_computers")) return false;
+  try {
+    await tauriInvoke("mobile_back_to_computers");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /// Close the current workspace window and return focus to the
-/// launcher (the native-desktop workspace list). Called when the
-/// last tab and then the last empty pane are closed. No-op
+/// launcher (the native-desktop workspace list, or Computers on chan-ios).
+/// Called when the last tab or last pane is closed. No-op
 /// off-desktop: the browser owns its own window/tab lifecycle.
-/// Best-effort: a failed IPC logs and leaves the window as-is
-/// rather than throwing into the keymap.
+/// Best-effort: an older chan-ios build that withholds `request_close_window`
+/// discards the library record and returns to Computers; any other failed IPC
+/// logs and leaves the window as-is rather than throwing into the keymap.
 export async function requestCloseWindow(): Promise<void> {
   if (!isTauriDesktop()) return;
   try {
     await tauriInvoke("request_close_window");
   } catch (err) {
+    if (isAclRefusal("request_close_window", errorText(err))) {
+      const vocab = await hostVocabulary();
+      if (vocab?.has("mobile_back_to_computers")) {
+        await closeCurrentLibraryWindow();
+        await tauriInvoke("mobile_back_to_computers").catch(() => {});
+        return;
+      }
+    }
     console.warn("requestCloseWindow: request_close_window IPC failed", err);
   }
 }

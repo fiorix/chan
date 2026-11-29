@@ -65,6 +65,7 @@
     browserSidePanes,
     closeOverlay,
     closeEmptiedWindow,
+    closeWindowFromLastPane,
     clearRemoteApplyEmptyWindow,
     applyLocalTheme,
     discardWindowSession,
@@ -175,7 +176,7 @@
   import { applyEditorTheme, DEFAULT_EDITOR_THEME } from "./state/editorTheme";
   import { pruneEditorBuffers } from "./state/editorBuffer";
   import { sweepTerminalSnapshots } from "./terminal/snapshotCache";
-  import { isTauriDesktop, reloadWindow, toggleLauncherPanel } from "./api/desktop";
+  import { closeWindowRefusal, isTauriDesktop, reloadWindow, toggleLauncherPanel } from "./api/desktop";
   import { isMenubarWindowChord } from "./state/menubarChords";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
@@ -1432,11 +1433,35 @@
       if (closed) scheduleSessionSave();
     });
   }
-  function killActivePane(opts?: { force?: boolean }): void {
+  let lastPaneCloseInFlight = false;
+  async function killActivePaneAsync(opts?: { force?: boolean }): Promise<void> {
     const paneId = layout.activePaneId;
-    void closePane(paneId, opts).then((closed) => {
-      if (closed) scheduleSessionSave();
-    });
+    const wasOnlyPane = leafPaneCount() <= 1;
+    if (wasOnlyPane && isTauriDesktop()) {
+      const refusal = await closeWindowRefusal();
+      if (refusal) {
+        setTransientStatus(refusal);
+        return;
+      }
+    }
+    if (wasOnlyPane) lastPaneCloseInFlight = true;
+    try {
+      const closed = await closePane(paneId, opts);
+      if (!closed) return;
+      if (wasOnlyPane && leafPaneCount() <= 1 && !hasAnyTab()) {
+        await closeWindowFromLastPane({
+          movedOut: consumeLastMovedOutSession(),
+          discard: discardWindowSession,
+        });
+        return;
+      }
+      scheduleSessionSave();
+    } finally {
+      if (wasOnlyPane) lastPaneCloseInFlight = false;
+    }
+  }
+  function killActivePane(opts?: { force?: boolean }): void {
+    void killActivePaneAsync(opts);
   }
   function closeActiveEmptyPane(): boolean {
     const p = activePane();
@@ -1492,7 +1517,7 @@
   });
 
   $effect(() => {
-    if (windowCaps.workspace || !ui.terminalArmed) return;
+    if (windowCaps.workspace || !ui.terminalArmed || lastPaneCloseInFlight) return;
     if (hasAnyTab() || wasWindowEmptiedByRemoteApply()) return;
     // Last terminal closed (^W / ^D / Cmd+W): the window is empty, which is a
     // discard -- delete its blob before the host destroys the window so it

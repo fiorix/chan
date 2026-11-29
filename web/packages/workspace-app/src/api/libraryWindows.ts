@@ -26,7 +26,9 @@ import {
   createNativeLibraryWindow,
   focusNativeLibraryWindow,
   isTauriDesktop,
+  returnMobileToComputersIfSupported,
 } from "./desktop";
+import { sessionWindowId } from "./client";
 import { errorText } from "./errors";
 import { hostVocabulary, isAclRefusal } from "./nativeVocabulary";
 import {
@@ -391,11 +393,13 @@ export async function buryLibraryWindow(
     ? { action: "close_window", window_id: window.window_id }
     : { action: "set_window_visibility", window_id: window.window_id, hidden: true };
   if (isTauriDesktop()) {
-    // No native command needed: both mutations make the record fail the
-    // watcher's show test, and the reconcile closes the OS window. The browser
-    // path needs a handle only because it has to close the popup itself, and
-    // acquiring one here would throw on the null `window.open` returns.
+    // On chan-desktop, both mutations make the record fail the watcher's show
+    // test and reconcile closes the OS window; on chan-ios's single webview,
+    // burying or closing the currently shown window returns to Computers.
     await bridge.runAction(action);
+    if (window.window_id === sessionWindowId()) {
+      if (await returnMobileToComputersIfSupported()) return;
+    }
     await bridge.refresh();
     return;
   }

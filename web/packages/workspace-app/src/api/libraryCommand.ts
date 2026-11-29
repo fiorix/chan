@@ -174,6 +174,38 @@ export function runScopedLibraryAction(
   );
 }
 
+/** Best-effort discard of THIS window's library record without liveness-backoff
+ * delays, for a browser or fallback mobile close that is tearing down now. */
+export async function closeCurrentLibraryWindow(): Promise<void> {
+  const windowId = sessionWindowId();
+  if (!windowId) return;
+  const action: ScopedLibraryAction = { action: "close_window", window_id: windowId };
+  const mintOnce = (): Promise<MintedLibraryCommandCapability> =>
+    requestRoot<MintedLibraryCommandCapability>(
+      "POST",
+      "/api/library/command-capabilities",
+      { window_id: windowId, tenant_prefix: tenantPrefix() },
+    );
+  try {
+    let minted = capability;
+    if (!minted) {
+      minted = await mintOnce();
+      capability = minted;
+    }
+    try {
+      await requestRoot("POST", capabilityPath(minted.token, "/actions"), action);
+    } catch (error) {
+      if (!capabilityRejected(error)) return;
+      capability = null;
+      minted = await mintOnce();
+      capability = minted;
+      await requestRoot("POST", capabilityPath(minted.token, "/actions"), action);
+    }
+  } catch {
+    /* Unregistered browser tabs or standalone servers without a library ignore. */
+  }
+}
+
 /** A launch path carries its own capability. Follow its redirect to check the
  * tenant page without minting another capability or consuming the HTML body. */
 export const checkScopedWindowPage: WindowPageCheck = async (url, signal) => {

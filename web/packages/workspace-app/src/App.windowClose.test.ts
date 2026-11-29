@@ -30,6 +30,11 @@ vi.mock("./api/desktop", async (importOriginal) => ({
   reloadWindow: vi.fn(async () => {}),
 }));
 
+vi.mock("./api/libraryCommand", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./api/libraryCommand")>()),
+  closeCurrentLibraryWindow: vi.fn(async () => {}),
+}));
+
 vi.mock("./state/store.svelte", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./state/store.svelte")>()),
   discardWindowSession: vi.fn(async () => {}),
@@ -37,17 +42,19 @@ vi.mock("./state/store.svelte", async (importOriginal) => ({
 }));
 
 import { closeWindowRefusal, hideWindowFromCloseConfirm, reloadWindow, requestCloseWindow } from "./api/desktop";
+import { closeCurrentLibraryWindow, resetScopedLibraryCapability } from "./api/libraryCommand";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
-import { fileTab, readTab, resetLayout } from "./__tests__/tabs";
+import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
 import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
-import { setTabContent, type FileTab } from "./state/tabs.svelte";
+import { hasAnyTab, layout, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
 import { discardWindowSession, persistLayoutToHash, ui } from "./state/store.svelte";
 import { connectionHealth, resetConnectionHealthForTests, setConnectionWatchStatus } from "./state/connectionHealth.svelte";
+import { __resetWindowLifecycle, windowLifecycle } from "./state/windowLifecycle.svelte";
 import { TERMINAL_ONLY_COMMANDS } from "./state/windowMode";
 
 stubAppEnvironment();
@@ -66,6 +73,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   resolveCloseConfirm("cancel");
+  __resetWindowLifecycle();
+  resetScopedLibraryCapability();
   ui.disconnectBlocking = false;
   screensaver.locked = false;
   await settle();
@@ -369,6 +378,95 @@ describe("a close the desktop refuses on chan's last shown window", () => {
     expect(discard.calls).toEqual([[]]);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
     expect(ask.invocationCallOrder[0]).toBeLessThan(discard.invocationCallOrder[0]!);
+  });
+});
+
+describe("Close pane on the window's last pane", () => {
+  const REFUSAL =
+    "this is chan's last shown window: closing it would quit chan and end 1 other running terminal session(s); show or open another window first";
+
+  test("collapses a split pane without closing the window when another pane remains", async () => {
+    resetLayout([]);
+    splitActive("row");
+    await settle();
+    expect(Object.values(layout.nodes).filter((n) => n.kind === "leaf")).toHaveLength(2);
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(Object.values(layout.nodes).filter((n) => n.kind === "leaf")).toHaveLength(1),
+    );
+
+    expect(closeWindowRefusal).not.toHaveBeenCalled();
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("closes the window on desktop and mobile when closing the last pane with tabs or empty", async () => {
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalledTimes(1));
+
+    expect(hasAnyTab()).toBe(false);
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+    expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+
+    vi.clearAllMocks();
+    resetLayout([]);
+    await settle();
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalledTimes(1));
+
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+    expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+  });
+
+  test("refuses before closing any tab when the desktop's last-shown-window guard refuses", async () => {
+    vi.mocked(closeWindowRefusal).mockResolvedValueOnce(REFUSAL);
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(ui.status).toBe(REFUSAL));
+
+    expect(readTab("a-file")).not.toBeUndefined();
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("keeps the window open when the user cancels a terminal close prompt on the last pane", async () => {
+    resetLayout([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+    await settle();
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await settle();
+
+    expect(hasAnyTab()).toBe(true);
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("discards the session and library window, closes the tab, and raises the closed cover on the web", async () => {
+    host.desktop = false;
+    const closeSpy = vi.spyOn(window, "close").mockImplementation(() => {});
+
+    try {
+      hostCommand("app.pane.kill");
+      await vi.waitFor(() => expect(windowLifecycle.ended).toBe("closed"));
+      await settle();
+
+      expect(hasAnyTab()).toBe(false);
+      expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+      expect(closeCurrentLibraryWindow).toHaveBeenCalledTimes(1);
+      expect(requestCloseWindow).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[data-cover="session-ended"] .title')?.textContent).toBe(
+        "window closed",
+      );
+    } finally {
+      closeSpy.mockRestore();
+    }
   });
 });
 

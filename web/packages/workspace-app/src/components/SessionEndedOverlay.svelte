@@ -26,12 +26,22 @@
   onDestroy(() => setCoverBlocking("session-ended", false));
 
   const title = $derived(
-    ended === "detached" ? "client session detached" : ended === "hidden" ? "hidden by the session leader" : "closed by the session leader",
+    ended === "detached"
+      ? "client session detached"
+      : ended === "hidden"
+        ? "hidden by the session leader"
+        : ended === "closed"
+          ? "window closed"
+          : "closed by the session leader",
   );
   const subline = $derived(
-    ended === "detached" ? "This client's connection ended; you are not signed out. Running terminals and saved layouts are preserved. Reconnect reloads this view." : ended === "hidden"
-      ? "the leader hid this window; reopen it from Computers"
-      : "the leader closed this window and ended its terminals; it cannot be reopened",
+    ended === "detached"
+      ? "This client's connection ended; you are not signed out. Running terminals and saved layouts are preserved. Reconnect reloads this view."
+      : ended === "hidden"
+        ? "the leader hid this window; reopen it from Computers"
+        : ended === "closed"
+          ? "this window and its terminals were closed; it cannot be reopened"
+          : "the leader closed this window and ended its terminals; it cannot be reopened",
   );
 
   // Steal focus so keystrokes don't leak to the dead buffer behind the

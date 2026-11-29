@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import {
   clearWindowHidden,
   isWindowEnded,
+  markWindowClosed,
   markWindowDiscarded,
   markWindowHidden,
   windowLifecycle,
@@ -52,5 +53,16 @@ describe("windowLifecycle", () => {
     markWindowHidden();
     markWindowDiscarded();
     expect(windowLifecycle.ended).toBe("discarded");
+  });
+
+  it("self-close is terminal and keeps its own mark against a trailing leader discard", () => {
+    markWindowClosed();
+    expect(windowLifecycle.ended).toBe("closed");
+    expect(isWindowEnded()).toBe(true);
+
+    markWindowHidden();
+    clearWindowHidden();
+    markWindowDiscarded();
+    expect(windowLifecycle.ended).toBe("closed");
   });
 });

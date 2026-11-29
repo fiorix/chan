@@ -6,19 +6,29 @@
 // hidden cover only on show for this window; a discard stays terminal. A native
 // desktop window follows the watcher instead and never reaches this path.
 
-export type WindowEndedKind = "discarded" | "hidden";
+export type WindowEndedKind = "discarded" | "closed" | "hidden";
 
 export const windowLifecycle = $state<{ ended: WindowEndedKind | null }>({ ended: null });
 
-/** This window was discarded by the leader (its record is gone server-side). */
+/** This window was discarded by the leader (its record is gone server-side).
+ * A self-initiated close keeps its own `"closed"` mark. */
 export function markWindowDiscarded(): void {
+  if (windowLifecycle.ended === "closed") return;
   windowLifecycle.ended = "discarded";
 }
 
-/** This window was hidden by the leader (its record persists, hidden). A discard
- * is terminal, so never downgrade it to hidden. */
-export function markWindowHidden(): void {
+/** This window closed itself (last pane closed on the web). Terminal like a
+ * leader discard, with its own wording on the cover if `window.close()` is
+ * ignored by a non-script-opened tab. */
+export function markWindowClosed(): void {
   if (windowLifecycle.ended === "discarded") return;
+  windowLifecycle.ended = "closed";
+}
+
+/** This window was hidden by the leader (its record persists, hidden). A discard
+ * or self-close is terminal, so never downgrade it to hidden. */
+export function markWindowHidden(): void {
+  if (windowLifecycle.ended === "discarded" || windowLifecycle.ended === "closed") return;
   windowLifecycle.ended = "hidden";
 }
 

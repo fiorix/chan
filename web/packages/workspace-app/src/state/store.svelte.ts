@@ -59,7 +59,7 @@ import { applySessionRoster, isFollower, sessionState, showHandover, type Sessio
 import { docSyncRosterChanged } from "./docSync.svelte";
 import { refreshExtensions } from "./extensions.svelte";
 import { sceneSyncRosterChanged } from "./sceneSync.svelte";
-import { clearWindowHidden, isWindowEnded, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
+import { clearWindowHidden, isWindowEnded, markWindowClosed, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
 import { applyWindowLabel } from "./windowTitle.svelte";
 import { connectionIsRemote, setConnectionWatchStatus, watchConnectionProbe } from "./connectionHealth.svelte";
 import {
@@ -149,10 +149,12 @@ import {
   isTauriDesktop,
   openReverseTunnel,
   requestCloseWindow,
+  returnMobileToComputersIfSupported,
   runDesktopDownload,
   runDesktopUpload,
   writeClipboardText,
 } from "../api/desktop";
+import { closeCurrentLibraryWindow } from "../api/libraryCommand";
 import {
   base64ToBytes,
   hintClipboardError,
@@ -2216,18 +2218,25 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
   if (!frame || frame.window_id !== sessionWindowId()) return;
   if (frame.command === "window_discarded") {
     // The leader discarded this window's record (gone server-side). A native
-    // desktop window is torn down by the watcher, so this overlay is web-only.
-    // Stop persisting locally (no redundant DELETE) and raise the terminal
-    // "closed by the leader" overlay; there is nothing to reconnect to.
-    if (isTauriDesktop()) return;
+    // desktop window is torn down by the watcher; chan-ios's single webview
+    // returns to Computers; a plain browser raises the leader-close cover.
+    if (isTauriDesktop()) {
+      discardWindowSessionLocal();
+      void returnMobileToComputersIfSupported();
+      return;
+    }
     discardWindowSessionLocal();
     markWindowDiscarded();
     return;
   }
   if (frame.command === "window_hidden") {
     // The leader hid this window (its record persists, hidden). Raise the
-    // "hidden by the leader" overlay; web-only for the same reason.
-    if (isTauriDesktop()) return;
+    // "hidden by the leader" overlay on the web, or return chan-ios's single
+    // webview to Computers; multi-window desktop follows its watcher.
+    if (isTauriDesktop()) {
+      void returnMobileToComputersIfSupported();
+      return;
+    }
     markWindowHidden();
     return;
   }
@@ -4687,8 +4696,10 @@ const MOVE_OUT_DELETE_WAIT_MS = 3_000;
 /// has nothing to protect and closes at once.
 export async function closeEmptiedWindow(opts: {
   movedOut: MovedOutTerminal | null;
+  discard?: typeof discardWindowSession;
 }): Promise<void> {
-  const discarded = discardWindowSession({
+  const runDiscard = opts.discard ?? discardWindowSession;
+  const discarded = runDiscard({
     reap: opts.movedOut === null,
     movedSession: opts.movedOut?.session ?? undefined,
   });
@@ -4703,6 +4714,43 @@ export async function closeEmptiedWindow(opts: {
     clearTimeout(timer);
   }
   await requestCloseWindow();
+}
+
+/// Close this window after its last pane was explicitly closed (`app.pane.kill`),
+/// on every surface: native desktop and mobile shells close via
+/// `closeEmptiedWindow` (`request_close_window`), and browser windows discard
+/// their session and library record, raise the closed-window cover for tabs
+/// that ignore `window.close()`, and ask the browser to close the tab.
+export async function closeWindowFromLastPane(opts: {
+  movedOut: MovedOutTerminal | null;
+  discard?: typeof discardWindowSession;
+}): Promise<void> {
+  if (isTauriDesktop()) {
+    await closeEmptiedWindow(opts);
+    return;
+  }
+  const runDiscard = opts.discard ?? discardWindowSession;
+  const discarded = runDiscard({
+    reap: opts.movedOut === null,
+    movedSession: opts.movedOut?.session ?? undefined,
+  });
+  const libraryDiscard = ui.terminalControl
+    ? Promise.resolve()
+    : closeCurrentLibraryWindow();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.allSettled([discarded, libraryDiscard]),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, MOVE_OUT_DELETE_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  markWindowClosed();
+  try {
+    window.close();
+  } catch {
+    /* not script-closable; SessionEndedOverlay covers the closed tab */
+  }
 }
 
 /// Local half of a window discard: stop this window from persisting or
