@@ -76,7 +76,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - if: matrix.os == 'windows-latest'
         name: Verify Windows signing secrets present
