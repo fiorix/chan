@@ -183,7 +183,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - run: make ci-linux
         working-directory: chan
@@ -605,7 +605,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - name: Verify updater signing secret present
         env:
@@ -732,7 +732,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - run: make ci-macos
         working-directory: chan
@@ -827,7 +827,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - name: Verify signing secrets present
         env:
@@ -974,7 +974,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - name: Verify Windows signing secrets present
         shell: pwsh

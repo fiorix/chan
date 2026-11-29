@@ -7,7 +7,7 @@
 CHAN_REPO ?= ..
 CARGO ?= cargo
 NPM ?= npm
-TAURI_CLI_VERSION ?= ^2
+TAURI_CLI_VERSION ?= 2.12.6
 # Under .build-tools/, never target/. CI caches target/, and a cached copy
 # would silently outrank the pinned tool a job just installed -- and
 # TAURI_CLI_VERSION is applied at install time only, so a restored one is

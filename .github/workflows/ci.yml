@@ -77,7 +77,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - run: make ci-linux
         working-directory: chan
@@ -120,7 +120,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - run: make ci-macos
         working-directory: chan
@@ -159,7 +159,7 @@ jobs:
       - name: Install tauri-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@2
+          tool: tauri-cli@2.12.6
 
       - name: Install GNU make
         run: choco install make --yes --no-progress
