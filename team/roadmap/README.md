@@ -59,6 +59,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [trackris]: v0.136.0/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md
 [invrange]: v0.136.0/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md
 [resume7577]: v0.137.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
+[wgmacwait]: v0.136.0/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 
 ### v0.136.0
 
@@ -87,6 +88,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the Windows claim's installed readings][winclaimread] | part read | measure |
 | [the TLS rows' Windows readings][tlswin] | read | closed |
 | [the wake fix unread on macOS][wakemac] | read | closed |
+| [a WireGuard test times out on macOS][wgmacwait] | not started | build |
 
 ### v0.137.0
 
