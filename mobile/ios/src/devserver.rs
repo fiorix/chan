@@ -38,6 +38,13 @@ fn http1_tls(mut config: chan_tls::rustls::ClientConfig) -> chan_tls::rustls::Cl
     config
 }
 
+/// The TLS connector for a WebSocket dial: chan-tls's trust decision with no ALPN.
+pub(crate) fn ws_connector() -> Result<tokio_tungstenite::Connector, String> {
+    chan_tls::client_config()
+        .map(|config| tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+        .map_err(|e| e.to_string())
+}
+
 /// Per-request cap so an unreachable devserver cannot hang the launcher's
 /// workspace poll, matching `probe_url`'s connect timeout.
 const HTTP_TIMEOUT_SECS: u64 = 5;
@@ -549,6 +556,45 @@ pub struct DevserverWorkspaceRow {
 tokio::task_local! {
     static TEST_HTTP_PROXY: url::Url;
     static TEST_ALLOW_WIREGUARD_COOKIES: bool;
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestWireguardScope {
+    proxy_url: url::Url,
+    allow_cookies: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn capture_test_wireguard_scope() -> Option<TestWireguardScope> {
+    let proxy_url = TEST_HTTP_PROXY.try_with(Clone::clone).ok()?;
+    let allow_cookies = TEST_ALLOW_WIREGUARD_COOKIES
+        .try_with(|v| *v)
+        .unwrap_or(false);
+    Some(TestWireguardScope {
+        proxy_url,
+        allow_cookies,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn current_test_http_proxy() -> Option<url::Url> {
+    TEST_HTTP_PROXY.try_with(Clone::clone).ok()
+}
+
+#[cfg(test)]
+impl TestWireguardScope {
+    pub(crate) async fn run<F, T>(self, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        TEST_HTTP_PROXY
+            .scope(
+                self.proxy_url,
+                TEST_ALLOW_WIREGUARD_COOKIES.scope(self.allow_cookies, fut),
+            )
+            .await
+    }
 }
 
 /// Scope a per-task WireGuard CONNECT proxy and test WebView cookie allowance
@@ -1469,6 +1515,36 @@ async fn refresh_gateway_session_after(
     mint_gateway_session(gw).await
 }
 
+pub(crate) async fn gateway_cookie_header(conn: &DevserverConn) -> Result<String, String> {
+    let gw = conn
+        .gateway
+        .as_ref()
+        .ok_or_else(|| "not a gateway connection".to_string())?;
+    gateway_session(gw).await.map(|s| s.cookie_header)
+}
+
+pub(crate) fn cached_gateway_cookie_header(conn: &DevserverConn) -> Option<String> {
+    let gw = conn.gateway.as_ref()?;
+    gw.session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.cookie_header.clone())
+}
+
+pub(crate) async fn refresh_gateway_session_if_current(
+    conn: &DevserverConn,
+    observed_cookie_header: &str,
+) -> Result<(), String> {
+    let gw = conn
+        .gateway
+        .as_ref()
+        .ok_or_else(|| "not a gateway connection".to_string())?;
+    refresh_gateway_session_after(gw, observed_cookie_header)
+        .await
+        .map(|_| ())
+}
+
 fn gateway_connection_for_window(
     state: &crate::AppState,
     window_label: &str,
@@ -1685,6 +1761,27 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
 
 fn gateway_url(gw: &GatewayConn, path: &str) -> String {
     format!("{}{}", gw.proxy_origin.trim_end_matches('/'), path)
+}
+
+pub(crate) fn gateway_ws_url(conn: &DevserverConn, path: &str) -> Result<String, String> {
+    let gw = conn
+        .gateway
+        .as_ref()
+        .ok_or_else(|| "not a gateway connection".to_string())?;
+    gw.require_access()?;
+    let mut url =
+        url::Url::parse(&gw.proxy_origin).map_err(|e| format!("bad gateway proxy origin: {e}"))?;
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        other => return Err(format!("unsupported gateway proxy scheme {other:?}")),
+    };
+    url.set_scheme(scheme)
+        .map_err(|_| format!("unsupported gateway proxy scheme {scheme:?}"))?;
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
 }
 
 async fn gateway_get(conn: &DevserverConn, path: &str) -> Result<reqwest::Response, String> {

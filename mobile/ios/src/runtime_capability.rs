@@ -60,6 +60,7 @@ pub(crate) fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>
 /// this build provides before invoking a command.
 pub(crate) const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "abandon_devserver_for_window",
+    "close_window_refusal",
     "create_library_window",
     "focus_library_window",
     "gateway_csrf_token",
@@ -67,6 +68,7 @@ pub(crate) const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "native_vocabulary",
     "open_new_window",
     "reconnect_devserver_for_window",
+    "request_close_window",
     "set_terminal_background_opacity",
     "show_computers_for_window",
     "terminal_background_opacity",
@@ -84,6 +86,7 @@ pub(crate) fn exact_origin_capability_json(exact_origin: &str) -> Result<String,
         "windows": ["main"],
         "permissions": [
             "allow-abandon-devserver-for-window",
+            "allow-close-window-refusal",
             "allow-create-library-window",
             "allow-focus-library-window",
             "allow-gateway-csrf-token",
@@ -91,6 +94,7 @@ pub(crate) fn exact_origin_capability_json(exact_origin: &str) -> Result<String,
             "allow-native-vocabulary",
             "allow-open-new-window",
             "allow-reconnect-devserver-for-window",
+            "allow-request-close-window",
             "allow-set-terminal-background-opacity",
             "allow-show-computers-for-window",
             "allow-terminal-background-opacity",
@@ -185,6 +189,16 @@ pub(crate) mod tests {
     }
 
     #[tauri::command]
+    fn close_window_refusal() -> &'static str {
+        "stub-close-refusal"
+    }
+
+    #[tauri::command]
+    fn request_close_window() -> &'static str {
+        "stub-close"
+    }
+
+    #[tauri::command]
     fn focus_library_window() -> &'static str {
         "stub-focus"
     }
@@ -249,6 +263,8 @@ pub(crate) mod tests {
             terminal_background_opacity,
             set_terminal_background_opacity,
             native_vocabulary,
+            close_window_refusal,
+            request_close_window,
             focus_library_window,
             create_library_window,
             open_new_window,
@@ -340,6 +356,7 @@ pub(crate) mod tests {
             names,
             vec![
                 "allow-abandon-devserver-for-window",
+                "allow-close-window-refusal",
                 "allow-create-library-window",
                 "allow-focus-library-window",
                 "allow-gateway-csrf-token",
@@ -347,6 +364,7 @@ pub(crate) mod tests {
                 "allow-native-vocabulary",
                 "allow-open-new-window",
                 "allow-reconnect-devserver-for-window",
+                "allow-request-close-window",
                 "allow-set-terminal-background-opacity",
                 "allow-show-computers-for-window",
                 "allow-terminal-background-opacity",
@@ -450,6 +468,8 @@ pub(crate) mod tests {
         }
         for denied in [
             "gateway_csrf_token",
+            "close_window_refusal",
+            "request_close_window",
             "focus_library_window",
             "create_library_window",
             "open_new_window",

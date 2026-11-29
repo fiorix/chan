@@ -62,6 +62,16 @@ description = "Enables the abandon_devserver_for_window command (tear down the a
 commands.allow = ["abandon_devserver_for_window"]
 
 [[permission]]
+identifier = "allow-close-window-refusal"
+description = "Enables the close_window_refusal command (returns null on iOS, where closing a remote window returns to Computers without quitting)."
+commands.allow = ["close_window_refusal"]
+
+[[permission]]
+identifier = "allow-request-close-window"
+description = "Enables the request_close_window command (discard the active remote window and return to Computers)."
+commands.allow = ["request_close_window"]
+
+[[permission]]
 identifier = "allow-mobile-deliver-pending-show-card"
 description = "Enables the loopback-only mobile_deliver_pending_show_card command after the launcher listener attaches."
 commands.allow = ["mobile_deliver_pending_show_card"]

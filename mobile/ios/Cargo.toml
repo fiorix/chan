@@ -51,11 +51,14 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 dirs = { workspace = true }
+futures = { workspace = true }
 # The gateway and devserver legs' HTTP client; every client starts from
 # the chan-tls trust decision below.
 reqwest = { workspace = true, features = ["json", "stream"] }
 # The trust decision of every TLS client in the gateway legs.
 chan-tls = { workspace = true }
+# WS client for the connected-devserver window feed (`/api/library/windows/watch`).
+tokio-tungstenite = { workspace = true }
 # Gateway PAT storage in the OS keyring.
 keyring = { workspace = true }
 # Constant-time compare for the OAuth state check.

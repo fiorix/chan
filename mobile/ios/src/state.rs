@@ -132,6 +132,9 @@ pub struct AppState {
     /// foreground resume, so workspace, window, and tmux caches refresh as
     /// soon as mobile polling unpauses instead of waiting out the poll timer.
     pub(crate) devserver_poll_resync: tokio::sync::Notify,
+    /// Per-devserver cancellation token stopping its window feed and workspace
+    /// poll tasks on disconnect or replacement.
+    devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
 }
 
 impl AppState {
@@ -164,6 +167,26 @@ impl AppState {
             pending_show_card: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
+            devserver_cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn replace_devserver_cancel(&self, id: &str) -> tokio_util::sync::CancellationToken {
+        let next = tokio_util::sync::CancellationToken::new();
+        if let Some(prev) = self
+            .devserver_cancels
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), next.clone())
+        {
+            prev.cancel();
+        }
+        next
+    }
+
+    pub(crate) fn cancel_devserver(&self, id: &str) {
+        if let Some(token) = self.devserver_cancels.lock().unwrap().remove(id) {
+            token.cancel();
         }
     }
 
@@ -283,6 +306,8 @@ impl AppState {
 pub struct DevserverWindowSnapshot {
     pub windows: Vec<chan_server::WindowRecord>,
     pub tmux_connections: Vec<chan_server::TmuxConnectionRecord>,
+    pub(crate) health: crate::connection_health::ConnectionReading,
+    pub(crate) feed_open: bool,
 }
 
 impl From<Vec<chan_server::WindowRecord>> for DevserverWindowSnapshot {
@@ -290,6 +315,8 @@ impl From<Vec<chan_server::WindowRecord>> for DevserverWindowSnapshot {
         Self {
             windows,
             tmux_connections: Vec::new(),
+            health: Default::default(),
+            feed_open: false,
         }
     }
 }
@@ -364,6 +391,9 @@ pub struct DevserverFeed {
     /// fight a watchdog-driven bit, so the feed watchdog owns this flag and
     /// `entry_from_devserver` maps it to `DevserverStatus::Unreachable`.
     unreachable: Mutex<std::collections::HashSet<String>>,
+    /// What paces every devserver feed's pings. Each connection's reading
+    /// rides its window snapshot, so it leaves with `forget`.
+    pacer: crate::connection_health::ProbePacer,
 }
 
 impl DevserverFeed {
@@ -531,12 +561,8 @@ impl DevserverFeed {
         self.down.lock().unwrap().contains(id)
     }
 
-    /// Flip a devserver's UNREACHABLE state (its window/color feed
-    /// sockets are down while the connection record still exists).
-    /// Returns whether it changed. No production caller sets it on
-    /// this build (there is no feed watchdog); the registry tests
-    /// drive it, so it is test-only here.
-    #[cfg(test)]
+    /// Flip a devserver's UNREACHABLE state (its window feed socket is down
+    /// while the connection record still exists). Returns whether it changed.
     pub(crate) fn set_unreachable(&self, id: &str, unreachable: bool) -> bool {
         let mut set = self.unreachable.lock().unwrap();
         if unreachable {
@@ -549,6 +575,32 @@ impl DevserverFeed {
     /// Whether this devserver's feed sockets are currently marked unreachable.
     pub(crate) fn is_unreachable(&self, id: &str) -> bool {
         self.unreachable.lock().unwrap().contains(id)
+    }
+
+    /// Current connection health reading for `id`, or `None` with no face to show.
+    pub(crate) fn connection_health(&self, id: &str) -> Option<chan_server::ConnectionHealth> {
+        use crate::connection_health::Clock;
+        let snapshot = self.windows.lock().unwrap().get(id).cloned()?;
+        let mut snapshot = snapshot.lock().unwrap();
+        let now = crate::connection_health::SystemClock.now();
+        snapshot.health.health(now)
+    }
+
+    /// The pace every devserver feed's pings follow.
+    pub(crate) fn probe_pace(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::connection_health::ProbePace> {
+        self.pacer.subscribe()
+    }
+
+    /// Record whether the mobile app is in the foreground.
+    pub(crate) fn set_focused(&self, focused: bool) {
+        self.pacer.set_focused(focused);
+    }
+
+    /// Ask every answered devserver feed for one immediate ping.
+    pub(crate) fn ping_now(&self) {
+        self.pacer.ping_now();
     }
 
     /// Native labels for the latest connected-devserver window snapshots. This
@@ -840,6 +892,7 @@ mod tests {
         let snap = Arc::new(Mutex::new(DevserverWindowSnapshot {
             windows: vec![initial.clone()],
             tmux_connections: vec![tmux.clone()],
+            ..Default::default()
         }));
         feed.register_windows("gw:1".into(), Arc::clone(&snap));
 

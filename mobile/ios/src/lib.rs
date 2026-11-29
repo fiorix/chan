@@ -17,6 +17,7 @@
 
 pub(crate) mod auth;
 pub(crate) mod config;
+pub(crate) mod connection_health;
 pub(crate) mod devserver;
 pub(crate) mod embedded;
 pub(crate) mod gateway;
@@ -32,6 +33,7 @@ pub(crate) mod state;
 pub(crate) mod terminal_opacity;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod webview_proxy;
+pub(crate) mod window_feed;
 pub(crate) mod window_ops;
 pub(crate) mod wireguard;
 pub(crate) mod wireguard_keys;
@@ -86,6 +88,8 @@ pub(crate) fn app_invoke_handler(
         devserver::gateway_csrf_token,
         // Single-webview workspace-app commands.
         native_vocabulary,
+        close_window_refusal,
+        request_close_window,
         focus_library_window,
         create_library_window,
         open_new_window,
@@ -406,6 +410,72 @@ fn toggle_launcher_panel(
     toggle_launcher_panel_impl(&window, state.inner())
 }
 
+#[tauri::command]
+fn close_window_refusal() -> Option<String> {
+    None
+}
+
+pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &Arc<AppState>,
+) -> Result<(), String> {
+    let current = window
+        .url()
+        .map_err(|e| format!("reading window URL: {e}"))?;
+    if is_loopback_launcher_page(state, &current) {
+        return Ok(());
+    }
+    let window_id = current
+        .query_pairs()
+        .find(|(k, _)| k == "w")
+        .map(|(_, v)| v.into_owned())
+        .filter(|id| !id.is_empty());
+    let devserver_id = resolve_devserver_id_for_window(state, &current).or_else(|| {
+        window_id
+            .as_deref()
+            .and_then(|wid| state.devserver_feed.record_for_window_id(wid))
+            .map(|(id, _)| id)
+    });
+    if let (Some(id), Some(wid)) = (devserver_id.as_deref(), window_id.as_deref()) {
+        if let Some(conn) = state.devservers.get(id) {
+            match devserver::discard_library_window(&conn, wid).await {
+                Ok(()) => {
+                    if let Err(error) = refresh_devserver_windows(state, id, &conn).await {
+                        tracing::warn!(
+                            devserver = %id,
+                            %error,
+                            "refreshing devserver windows after close failed"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        devserver = %id,
+                        window = %wid,
+                        %error,
+                        "discarding remote window on close failed"
+                    );
+                }
+            }
+        }
+    }
+    if window
+        .url()
+        .is_ok_and(|u| is_loopback_launcher_page(state, &u))
+    {
+        return Ok(());
+    }
+    mobile_auth::navigate_main_to_launcher(window, state)
+}
+
+#[tauri::command]
+async fn request_close_window(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    request_close_window_impl(&window, state.inner()).await
+}
+
 pub(crate) fn show_computers_for_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
@@ -611,6 +681,7 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     // block must not outlive it: the block's invariant is that a kept
     // "process exited" terminal exists for the user to close.
     state.control_terminal_dead.lock().unwrap().remove(id);
+    state.cancel_devserver(id);
     state.devserver_feed.forget(id);
     state.devserver_feed.set_down(id, false);
     close_devserver_control_terminal(app, state, id).await;
@@ -880,7 +951,7 @@ pub(crate) fn resync_rostered_devserver_polls(state: &AppState) {
 /// Whether mobile lifecycle suspension is active on either the roster poll
 /// flag or the WireGuard fabric epoch, so connected-devserver polls do not
 /// issue doomed background requests or mark cached rows down during sleep.
-fn is_rostered_devserver_poll_suspended(state: &AppState) -> bool {
+pub(crate) fn is_rostered_devserver_poll_suspended(state: &AppState) -> bool {
     gateway::is_roster_poll_suspended(state)
         || state
             .gateway_manager
@@ -889,7 +960,7 @@ fn is_rostered_devserver_poll_suspended(state: &AppState) -> bool {
             .is_some_and(|fabric| fabric.resume_ticket() & 1 != 0)
 }
 
-fn rostered_devserver_poll_suspend_generation(state: &AppState) -> (u64, Option<u64>) {
+pub(crate) fn rostered_devserver_poll_suspend_generation(state: &AppState) -> (u64, Option<u64>) {
     (
         gateway::roster_poll_suspend_generation(state),
         state
@@ -909,21 +980,25 @@ fn spawn_rostered_devserver_poll(
     conn: devserver::DevserverConn,
     snapshot: Arc<std::sync::Mutex<state::DevserverWindowSnapshot>>,
     initial_ws: Vec<devserver::DevserverWorkspaceRow>,
+    cancel: tokio_util::sync::CancellationToken,
 ) {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
-    tauri::async_runtime::spawn(async move {
+    #[cfg(test)]
+    let test_scope = devserver::capture_test_wireguard_scope();
+    let task = async move {
         let initial_lib = state.devserver_feed.library_id_of(&id);
         let mut last_ws = Some((initial_ws, initial_lib));
         let mut resync = std::pin::pin!(state.devserver_poll_resync.notified());
         resync.as_mut().enable();
         loop {
             tokio::select! {
+                _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(POLL) => {}
                 _ = &mut resync => {}
             }
             resync.set(state.devserver_poll_resync.notified());
             resync.as_mut().enable();
-            if !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
                 return;
             }
             if is_rostered_devserver_poll_suspended(&state) {
@@ -931,7 +1006,8 @@ fn spawn_rostered_devserver_poll(
             }
             let suspend_gen = rostered_devserver_poll_suspend_generation(&state);
             let ws_res = devserver::fetch_workspaces(&conn).await;
-            let (win_res, tmux_res) = if ws_res.is_ok() {
+            let feed_open = snapshot.lock().unwrap().feed_open;
+            let (win_res, tmux_res) = if ws_res.is_ok() && !feed_open {
                 (
                     Some(devserver::fetch_library_windows(&id, &conn).await),
                     Some(devserver::fetch_library_tmux(&id, &conn).await),
@@ -939,7 +1015,7 @@ fn spawn_rostered_devserver_poll(
             } else {
                 (None, None)
             };
-            if !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
                 return;
             }
             let mut changed = false;
@@ -1019,7 +1095,13 @@ fn spawn_rostered_devserver_poll(
                 }
             }
         }
-    });
+    };
+    #[cfg(test)]
+    if let Some(scope) = test_scope {
+        tauri::async_runtime::spawn(scope.run(task));
+        return;
+    }
+    tauri::async_runtime::spawn(task);
 }
 
 /// Connect one rostered gateway devserver (a synthesized `gw:` row): enforce
@@ -1183,6 +1265,8 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     let snapshot = Arc::new(std::sync::Mutex::new(state::DevserverWindowSnapshot {
         windows: windows.clone(),
         tmux_connections,
+        health: Default::default(),
+        feed_open: false,
     }));
     state
         .devserver_feed
@@ -1200,7 +1284,22 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     if let Some(color) = color {
         state.devserver_feed.set_color(id.to_string(), color);
     }
-    spawn_rostered_devserver_poll(Arc::clone(state), id.to_string(), conn, snapshot, rows);
+    let cancel = state.replace_devserver_cancel(id);
+    window_feed::spawn_rostered_devserver_feed(
+        Arc::clone(state),
+        id.to_string(),
+        conn.clone(),
+        Arc::clone(&snapshot),
+        cancel.clone(),
+    );
+    spawn_rostered_devserver_poll(
+        Arc::clone(state),
+        id.to_string(),
+        conn,
+        snapshot,
+        rows,
+        cancel,
+    );
     Ok(())
 }
 
@@ -1279,6 +1378,7 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
     let was_connected = state.devservers.is_connected(id);
     if was_connected {
         state.devservers.remove(id);
+        state.cancel_devserver(id);
     }
     // Closing a dead control terminal (the user read the death
     // reason) clears the reconnect block: the devserver is now ready
@@ -5499,6 +5599,361 @@ mod tests {
             .lock()
             .unwrap()
             .remove(&identity_origin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rostered_devserver_window_feed_populates_link_health_samples_and_clears_on_teardown() {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+        use chan_server::DevserverRegistry;
+
+        let ds64 = "7".repeat(64);
+        let owner_user_id = uuid::Uuid::from_u128(777);
+        let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
+
+        let ds64_entry = ds64.clone();
+        let router = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post({
+                    let peer_port_cell = Arc::clone(&peer_port_cell);
+                    move || {
+                        let port = *peer_port_cell.get().unwrap();
+                        let ds64 = ds64_entry.clone();
+                        let proxy_origin =
+                            format!("http://alice--777777777777.p1.localtest.me:{port}");
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "owner_user_id": owner_user_id,
+                                "username": "alice",
+                                "devserver_id": ds64,
+                                "proxy_origin": proxy_origin,
+                                "entry_exchange_url": format!("{proxy_origin}/_chan/entry"),
+                                "entry_credential": "cred-health",
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/_chan/entry",
+                axum::routing::post(|| async {
+                    axum::http::Response::builder()
+                        .status(axum::http::StatusCode::SEE_OTHER)
+                        .header("location", "/")
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_gate=gate-health; Path=/; Max-Age=120; HttpOnly",
+                        )
+                        .header(
+                            "set-cookie",
+                            "__Host-devserver_csrf=csrf-health; Path=/; Max-Age=120",
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|| async {
+                    axum::Json(vec![sample_remote_record(
+                        "lib-health",
+                        "w-health",
+                        chan_server::WindowKind::Terminal,
+                    )])
+                }),
+            )
+            .route(
+                "/api/library/windows/watch",
+                axum::routing::get(
+                    |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
+                        let cookie = headers
+                            .get(axum::http::header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        assert!(cookie.contains("__Host-devserver_gate=gate-health"));
+                        ws.on_upgrade(|mut socket| async move {
+                            let win = sample_remote_record(
+                                "lib-health",
+                                "w-health",
+                                chan_server::WindowKind::Terminal,
+                            );
+                            let initial = serde_json::json!({
+                                "windows": [win],
+                                "tmux_connections": [],
+                            })
+                            .to_string();
+                            if socket
+                                .send(AxumWsMessage::Text(initial.into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                if let AxumWsMessage::Text(text) = msg {
+                                    if text.as_str() == r#"{"type":"ping"}"#
+                                        && socket
+                                            .send(AxumWsMessage::Text(r#"{"type":"pong"}"#.into()))
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        })
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        peer_port_cell.set(addr.port()).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let gateway_id = "gw-health";
+        let identity_origin = format!("http://id.p1.localtest.me:{}", addr.port());
+        let proxy_apex = format!("http://localtest.me:{}", addr.port());
+        {
+            let mut guard = state.store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": gateway_id,
+                    "url": identity_origin,
+                }))
+                .unwrap(),
+            );
+            guard.save(&cfg).unwrap();
+        }
+        state.gateway_manager.seed_test_runtime(
+            gateway_id,
+            devserver::GatewayDiscovery {
+                kind: "chan-gateway".into(),
+                api_version: 1,
+                identity_origin: identity_origin.clone(),
+                mobile_authorize_url: format!("{identity_origin}/mobile/authorize"),
+                mobile_entry_url: format!("{identity_origin}/mobile/v1/devserver/entry"),
+                mobile_roster_url: format!("{identity_origin}/mobile/v1/devservers"),
+                devserver_proxy_origin: proxy_apex,
+                devserver_proxy_host_depth: 2,
+                wireguard: None,
+            },
+            vec![gateway::RosterDevserver {
+                owner_user_id,
+                owner: "alice".into(),
+                devserver_id: ds64.clone(),
+                label: "health-box".into(),
+                online: true,
+                shared: false,
+                proxy_origin: Some(format!(
+                    "http://alice--777777777777.p1.localtest.me:{}",
+                    addr.port()
+                )),
+            }],
+        );
+        auth::test_gateway_pats().lock().unwrap().insert(
+            identity_origin.clone(),
+            auth::StoredPat {
+                id: "pat-health".into(),
+                secret: "secret-health".into(),
+                label: "health".into(),
+                expires_at: String::new(),
+            },
+        );
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let reg = config::DevserverConfigRegistry::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.devserver_remove_hook),
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.devserver_connecting),
+            Arc::clone(&state.devserver_feed),
+            Arc::clone(&state.gateway_manager),
+        );
+
+        let app = runtime_capability::tests::mock_app_with_context();
+        app.manage(Arc::clone(&state));
+        let main =
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::External(home))
+                .build()
+                .unwrap();
+        let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
+        let loopback_fabric = wireguard::tests::fabric().await;
+
+        devserver::with_test_wireguard_http(loopback_fabric.address(), async {
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("connect rostered devserver");
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let rows = reg.list();
+                if let Some(health) = rows[0].connection_health.as_ref() {
+                    if health.face == chan_server::ConnectionFace::Healthy
+                        && !health.samples.is_empty()
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "rostered devserver did not reach Healthy with a sample: {:?}",
+                    reg.list()[0].connection_health
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+
+            // Returning to Computers nudges an immediate ping without waiting out the 3 s cadence.
+            mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let rows = reg.list();
+                if rows[0]
+                    .connection_health
+                    .as_ref()
+                    .is_some_and(|h| h.samples.len() >= 2 && h.samples.iter().all(Option::is_some))
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "navigate_main_to_launcher did not nudge a fresh ping: {:?}",
+                    reg.list()[0].connection_health
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+
+            teardown_devserver_connection(app.handle(), &state, &synth_id).await;
+            assert_eq!(reg.list()[0].connection_health, None);
+        })
+        .await;
+
+        auth::test_gateway_pats()
+            .lock()
+            .unwrap()
+            .remove(&identity_origin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn request_close_window_discards_remote_window_and_returns_to_launcher() {
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_h = Arc::clone(&deleted);
+        let windows = Arc::new(Mutex::new(vec![sample_remote_record(
+            "lib-close",
+            "w-close-1",
+            chan_server::WindowKind::Workspace,
+        )]));
+        let windows_get = Arc::clone(&windows);
+        let windows_del = Arc::clone(&windows);
+        let fail_delete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_delete_h = Arc::clone(&fail_delete);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/library/windows",
+                axum::routing::get(move || {
+                    let list = windows_get.lock().unwrap().clone();
+                    async move { axum::Json(list) }
+                }),
+            )
+            .route(
+                "/api/library/windows/{id}",
+                axum::routing::delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let deleted = Arc::clone(&deleted_h);
+                        let windows = Arc::clone(&windows_del);
+                        let fail = fail_delete_h.load(std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            deleted.lock().unwrap().push(id.clone());
+                            if fail {
+                                return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            windows.lock().unwrap().retain(|w| w.window_id != id);
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let exact_origin = format!("http://127.0.0.1:{}", addr.port());
+        let conn = devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            token: "tok-close".into(),
+            name: "close-box".into(),
+            gateway: None,
+        };
+        state.devservers.set("gw:close".into(), conn.clone());
+        state
+            .devserver_feed
+            .register_windows("gw:close".into(), Arc::new(Mutex::new(Default::default())));
+        refresh_devserver_windows(&state, "gw:close", &conn)
+            .await
+            .unwrap();
+        assert!(state
+            .devserver_feed
+            .record_for_window_id("w-close-1")
+            .is_some());
+
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+
+        assert_eq!(close_window_refusal(), None);
+
+        // No-op when already on the loopback launcher.
+        request_close_window_impl(&main, &state).await.unwrap();
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // Remote window close deletes the window on the devserver, refreshes the feed,
+        // clears WireGuard/remote tracking, and returns main to the loopback launcher.
+        let remote_url = format!("{exact_origin}/notes/index.html?w=w-close-1&lib=lib-close");
+        main.navigate(remote_url.parse().unwrap()).unwrap();
+        wireguard::select_for_test(&state, "gw:close", &exact_origin);
+        *state.last_remote_origin.lock().unwrap() =
+            Some((exact_origin.clone(), "gw:close".to_string()));
+
+        request_close_window_impl(&main, &state).await.unwrap();
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["w-close-1"]);
+        assert!(state
+            .devserver_feed
+            .record_for_window_id("w-close-1")
+            .is_none());
+        assert!(same_page(&main.url().unwrap(), &home));
+        assert!(state.selected_wireguard.lock().unwrap().is_none());
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        // Even when the remote discard fails (e.g. outage), main still returns to Computers.
+        fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+        let offline_url = format!("{exact_origin}/notes/index.html?w=w-offline&lib=lib-close");
+        main.navigate(offline_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() =
+            Some((exact_origin.clone(), "gw:close".to_string()));
+
+        request_close_window_impl(&main, &state).await.unwrap();
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            ["w-close-1", "w-offline"]
+        );
+        assert!(same_page(&main.url().unwrap(), &home));
+
         server.abort();
     }
 }

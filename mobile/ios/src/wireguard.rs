@@ -9,14 +9,158 @@ use std::time::Duration;
 use base64::Engine;
 use chan_wireguard::{ConnectProxy, HostRoute, ProtectedDestinations, ProxyRoute, Tunnel};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Gateway, WireguardProtection};
 
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 /// The launcher's words for a tunnel whose driver has stopped.
 const STOPPED: &str = "stopped; connect the gateway again";
 static NATIVE_PROXY: OnceLock<url::Url> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WsRoute {
+    pub proxy: SocketAddr,
+    pub host: String,
+    pub port: u16,
+}
+
+fn is_direct_host(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+fn proxy_socket_addr(proxy: &url::Url) -> Result<SocketAddr, String> {
+    let host = proxy
+        .host_str()
+        .ok_or_else(|| "WireGuard: proxy URL has no host".to_string())?
+        .trim_matches(|c| c == '[' || c == ']');
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|e| format!("WireGuard: invalid proxy host {host:?}: {e}"))?;
+    let port = proxy
+        .port_or_known_default()
+        .ok_or_else(|| "WireGuard: proxy URL has no port".to_string())?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// Resolve the WireGuard CONNECT route for a WebSocket upgrade URI, mirroring
+/// [`client_builder`]: loopback dials directly, and every non-loopback target
+/// routes through `override_proxy` (tests) or `NATIVE_PROXY` (fail-closed on iOS).
+pub(crate) fn ws_route(
+    uri: &Uri,
+    override_proxy: Option<&url::Url>,
+) -> Result<Option<WsRoute>, String> {
+    let Some(raw_host) = uri.host() else {
+        return Ok(None);
+    };
+    let host = raw_host.trim_matches(|c| c == '[' || c == ']').to_string();
+    if is_direct_host(&host) {
+        return Ok(None);
+    }
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("wss") | Some("https") => 443,
+        _ => 80,
+    });
+    match override_proxy.or_else(|| NATIVE_PROXY.get()) {
+        Some(proxy_url) => Ok(Some(WsRoute {
+            proxy: proxy_socket_addr(proxy_url)?,
+            host,
+            port,
+        })),
+        None => {
+            #[cfg(target_os = "ios")]
+            return Err("WireGuard: native proxy has not been initialized".into());
+            #[cfg(not(target_os = "ios"))]
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) async fn connect_through(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_through_unbounded(proxy, host, port),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("CONNECT {host}:{port} through the WireGuard proxy timed out"),
+        )
+    })?
+}
+
+async fn connect_through_unbounded(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(proxy).await?;
+    stream.set_nodelay(true)?;
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("the WireGuard proxy closed during CONNECT {authority}"),
+            ));
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if head.len() >= MAX_RESPONSE_HEAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the WireGuard proxy's CONNECT {authority} response head never ended"),
+            ));
+        }
+    }
+    let status = connect_status(&head).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the WireGuard proxy answered CONNECT {authority} with no HTTP status line"),
+        )
+    })?;
+    if status != 200 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("the WireGuard proxy answered {status} to CONNECT {authority}"),
+        ));
+    }
+    Ok(stream)
+}
+
+fn connect_status(head: &[u8]) -> Option<u16> {
+    let line_end = head.windows(2).position(|pair| pair == b"\r\n")?;
+    let line = std::str::from_utf8(&head[..line_end]).ok()?;
+    let mut parts = line.splitn(3, ' ');
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
 
 pub(crate) fn client_builder(
     builder: reqwest::ClientBuilder,

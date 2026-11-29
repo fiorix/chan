@@ -358,6 +358,7 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     state.selected_wireguard.lock().unwrap().take();
     state.last_remote_origin.lock().unwrap().take();
+    state.devserver_feed.ping_now();
     window
         .navigate(url)
         .map_err(|e| format!("returning to Computers: {e}"))?;
@@ -444,6 +445,7 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     }
     // Public identity polling also serves gateways without WireGuard.
     crate::gateway::set_roster_poll_suspended(state, false);
+    state.devserver_feed.set_focused(true);
     crate::gateway::resync_roster_polls(app, state);
     crate::resync_rostered_devserver_polls(state);
 }
@@ -814,6 +816,7 @@ mod ios {
             #[unsafe(method(mobileAppDidEnterBackground:))]
             fn did_enter_background(&self, _notification: &NSNotification) {
                 if let Some(fabric) = self.ivars().1.gateway_manager.fabric.get() { fabric.suspend(); }
+                self.ivars().1.devserver_feed.set_focused(false);
                 crate::gateway::set_roster_poll_suspended(&self.ivars().1, true);
             }
 
