@@ -1,6 +1,6 @@
 <script module lang="ts">
   import { copyEntryPath, registerRowActions, uploadToEntry } from "../state/commands/browser";
-  import { classifyFileActions, type FileActionId, type FileActionSet } from "../state/fileActions";
+  import { classifyFileActions, fileMediaKind, type FileActionId, type FileActionSet } from "../state/fileActions";
   import { draftsDir, isDraftPath, tree } from "../state/store.svelte";
   import { windowCaps } from "../state/windowCaps";
 
@@ -626,6 +626,16 @@
   function openFileRow(path: string): void {
     if (openMediaViewer(path)) return;
     void onOpen(path);
+  }
+
+  /// Whether a touch gesture on `node` has an editor or media viewer to open.
+  /// Unsupported binaries (`.dmg`, archives), un-sniffed unknown extensions,
+  /// and non-regular entries (symlinks, devices) select without attempting an
+  /// editor open.
+  function isTouchOpenableFile(node: File, editable: boolean): boolean {
+    if (!editable && fileMediaKind(node.path) === null) return false;
+    const pathKind = entryByPath.get(node.path)?.path_class?.kind;
+    return pathKind === undefined || pathKind === "regular_file";
   }
 
   // Whether the press now ending began with a finger.
@@ -1539,6 +1549,7 @@
       {@const editable = node.fileKind && node.fileKind !== "pending"
         ? isOpenableTextKind(node.fileKind)
         : isEditableText(node.path)}
+      {@const touchOpenable = isTouchOpenableFile(node, editable)}
       {@const contact = contactPaths.has(node.path)}
       {@const kind = classifyFile(node.path, contact ? "contact" : undefined)}
       {@const Icon = iconFor(kind)}
@@ -1553,8 +1564,8 @@
         style={rightDock
           ? `padding-right: ${depth * 12 + 16}px`
           : `padding-left: ${depth * 12 + 16}px`}
-        onclick={(e) => selectPath(node.path, e, () => openFileRow(node.path))}
-        ondblclick={() => openOnDoubleClick(() => openFileRow(node.path))}
+        onclick={(e) => selectPath(node.path, e, touchOpenable ? () => openFileRow(node.path) : undefined)}
+        ondblclick={() => openOnDoubleClick(() => { if (!touchGesture || touchOpenable) openFileRow(node.path); })}
         oncontextmenu={(e) => showMenu(e, node.path, false)}
         role={view === "list" ? "option" : "treeitem"}
         id={rowId(node.path)}
@@ -1587,8 +1598,8 @@
         <button
           class="name"
           tabindex="-1"
-          onclick={(e) => selectPath(node.path, e, () => openFileRow(node.path))}
-          ondblclick={(e) => { e.stopPropagation(); openOnDoubleClick(() => openFileRow(node.path)); }}
+          onclick={(e) => selectPath(node.path, e, touchOpenable ? () => openFileRow(node.path) : undefined)}
+          ondblclick={(e) => { e.stopPropagation(); openOnDoubleClick(() => { if (!touchGesture || touchOpenable) openFileRow(node.path); }); }}
         >{node.name}</button>
         {@render metadata(node)}
         {#if editorDirty.has(node.path)}

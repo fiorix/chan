@@ -147,6 +147,16 @@ const LEGS = [
     },
   },
   {
+    label: "tap-unsupported-selects-only",
+    viewport: PHONE,
+    async run(page) {
+      await tapRow(page, "installer.dmg");
+      await sleep(300);
+      assert.deepEqual(await selectedNames(page), ["installer.dmg"]);
+      assert.deepEqual(await openFileTabs(page), [], "tapping an unsupported binary opened nothing");
+    },
+  },
+  {
     label: "tap-enters-folder",
     viewport: PHONE,
     directory: "",
@@ -374,6 +384,7 @@ export default {
     const dir = join(ctx.workspaceDir, DIR);
     mkdirSync(dir, { recursive: true });
     for (const name of FILES) writeFileSync(join(dir, name), `# ${name}\n`);
+    writeFileSync(join(dir, "installer.dmg"), Buffer.from([0x78, 0x01, 0x00, 0xff]));
     try {
       const failed = [];
       for (const leg of LEGS) {
