@@ -629,7 +629,7 @@ async fn window_new_reports_success_timeout_and_refusal_on_the_right_streams() {
         reply: "",
         pretty: "",
         markdown: "",
-        request: |request| matches!(request, ControlRequest::WindowNew),
+        request: |request| matches!(request, ControlRequest::WindowNew { .. }),
     };
     let timeout_message =
         "timed out waiting for window \"w-never-shown\" to connect after 10 seconds";

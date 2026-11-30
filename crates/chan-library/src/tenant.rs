@@ -77,11 +77,13 @@ pub trait StandaloneFiles: Send + Sync {
     /// the root, unresolvable, non-UTF-8), or when it names nothing that can
     /// be opened and `missing` refuses to create it -- the caller refuses
     /// rather than opening something other than what was named.
+    /// `focus` controls whether the receiving window activates the tab.
     fn open_frame(
         &self,
         window_id: &str,
         requested: &Path,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<StandaloneOpenFrame, String>;
 
     /// The serialized `/ws` frame that opens a terminal tab in `window_id`
@@ -179,11 +181,13 @@ pub trait HostControl: Send + Sync {
     ///
     /// `missing` says what the resolving tenant does with a path that does
     /// not exist there.
+    /// `focus` controls both tab selection and the host's desktop raise.
     async fn open_outside_workspace(
         &self,
         requested: &Path,
         caller_window_id: &str,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<OpenOutsideAck, Error>;
 }
 

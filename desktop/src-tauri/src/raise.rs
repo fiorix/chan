@@ -1016,6 +1016,7 @@ mod tests {
                 ("main.rs".to_string(), 6),
                 ("serve.rs".to_string(), 1),
                 ("single_instance.rs".to_string(), 1),
+                ("window_ops.rs".to_string(), 1),
             ])
         );
     }

@@ -39,17 +39,23 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
 
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        DesktopWindowOp::New { kind, reply } => {
+        DesktopWindowOp::New { kind, focus, reply } => {
             let result = match kind {
                 NewWindowKind::Terminal => {
                     let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;
-                    if let Ok(id) = &result {
+                    if let (true, Ok(id)) = (focus, &result) {
                         let label = serve::resolve_window_label(&app, id);
                         crate::raise_new_terminal_window(app, state, label, None);
                     }
                     result
                 }
-                NewWindowKind::Workspace { key } => new_workspace_window(&state, &key).await,
+                NewWindowKind::Workspace { key } => {
+                    let result = new_workspace_window(&state, &key).await;
+                    if let (true, Ok(id)) = (focus, &result) {
+                        raise_new_workspace_window(app, state, id.clone());
+                    }
+                    result
+                }
             };
             let _ = reply.send(result);
         }
@@ -202,6 +208,54 @@ async fn new_workspace_window(state: &Arc<AppState>, key: &str) -> Result<String
     }
     let record = embedded.mint_workspace_window(Path::new(key))?;
     Ok(record.window_id)
+}
+
+fn raise_new_workspace_window(app: AppHandle, state: Arc<AppState>, id: String) {
+    let label = serve::resolve_window_label(&app, &id);
+    tauri::async_runtime::spawn(async move {
+        let Some(embedded) = state.embedded() else {
+            return;
+        };
+        let change = embedded.library_change_notify();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let ready = crate::raise::wait_for_requested_window(&change, deadline, || {
+            if !embedded
+                .local_window_records()
+                .iter()
+                .any(|row| row.window_id == id && !row.hidden)
+            {
+                crate::raise::WindowReady::Cancelled
+            } else if app.get_webview_window(&label).is_some() {
+                crate::raise::WindowReady::Ready
+            } else {
+                crate::raise::WindowReady::Waiting
+            }
+        })
+        .await;
+        if !ready {
+            return;
+        }
+        let dispatch = app.clone();
+        let _ = on_main(&app, move || {
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            if !state.embedded().is_some_and(|embedded| {
+                embedded
+                    .local_window_records()
+                    .iter()
+                    .any(|row| row.window_id == id && !row.hidden)
+            }) {
+                return;
+            }
+            if let Some(window) = dispatch.get_webview_window(&label) {
+                if let Err(error) = crate::raise::raise_window(&window) {
+                    tracing::warn!(%error, "raising new workspace window failed");
+                }
+            }
+        })
+        .await;
+    });
 }
 
 /// `cs window hide` / the launcher window hide: route through the OS
@@ -448,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn new_terminal_requests_raise_with_native_label_and_replies_with_registry_id() {
+    fn new_window_requests_raise_only_with_focus() {
         let source = include_str!("window_ops.rs")
             .split_once("\n#[cfg(test)]")
             .expect("production precedes tests")
@@ -466,7 +520,7 @@ mod tests {
         );
         let calls = [
             "let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;",
-            "if let Ok(id) = &result {",
+            "if let (true, Ok(id)) = (focus, &result) {",
             "let label = serve::resolve_window_label(&app, id);",
             "crate::raise_new_terminal_window(app, state, label, None);",
             "}\n                    result",
@@ -479,6 +533,12 @@ mod tests {
             after += at + call.len();
         }
         assert_eq!(arm.matches("raise_new_terminal_window(").count(), 1);
+        let workspace = source
+            .split_once("NewWindowKind::Workspace { key } => {")
+            .expect("workspace arm")
+            .1;
+        assert!(workspace.contains("if let (true, Ok(id)) = (focus, &result) {"));
+        assert!(workspace.contains("raise_new_workspace_window(app, state, id.clone())"));
     }
 
     /// `cs window hide` and the launcher's Hide on chan's last shown window

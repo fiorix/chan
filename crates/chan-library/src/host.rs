@@ -4116,6 +4116,7 @@ impl WorkspaceHost {
         requested: &Path,
         caller_window_id: &str,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<OpenOutsideAck, Error> {
         // A minted window is created by the surface that asked for it: a
         // browser-origin caller gets a browser-origin row, which the desktop
@@ -4128,7 +4129,7 @@ impl WorkspaceHost {
             .find(|row| row.window_id == caller_window_id)
             .map(|row| row.origin)
             .unwrap_or_default();
-        self.open_in_standalone_window_as(requested, caller_origin, missing)
+        self.open_in_standalone_window_as(requested, caller_origin, missing, focus)
             .await
     }
 
@@ -4141,8 +4142,13 @@ impl WorkspaceHost {
         &self,
         requested: &Path,
     ) -> Result<OpenOutsideAck, Error> {
-        self.open_in_standalone_window_as(requested, WindowOrigin::Native, MissingPath::Create)
-            .await
+        self.open_in_standalone_window_as(
+            requested,
+            WindowOrigin::Native,
+            MissingPath::Create,
+            true,
+        )
+        .await
     }
 
     async fn open_in_standalone_window_as(
@@ -4150,6 +4156,7 @@ impl WorkspaceHost {
         requested: &Path,
         caller_origin: WindowOrigin,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<OpenOutsideAck, Error> {
         let (files, pending, session_registry, events_tx) =
             {
@@ -4189,7 +4196,7 @@ impl WorkspaceHost {
                 (record.window_id, true, target)
             }
         };
-        let open = match files.open_frame(&window_id, requested, missing) {
+        let open = match files.open_frame(&window_id, requested, missing, focus) {
             Ok(open) => open,
             Err(message) => {
                 // A window minted for a path that cannot be opened would show
@@ -4222,16 +4229,17 @@ impl WorkspaceHost {
             }
         }
 
-        // Best effort: raise the window that now holds the file. A window the
-        // desktop has not opened yet, or no desktop at all, simply stays where
-        // it is.
-        let _ = self
-            .desktop
-            .dispatch(|reply| crate::desktop_window_ops::DesktopWindowOp::Open {
-                id: window_id.clone(),
-                reply,
-            })
-            .await;
+        // A focused open raises the window that now holds the file when the
+        // desktop has already built it. A new window may still be opening.
+        if focus {
+            let _ = self
+                .desktop
+                .dispatch(|reply| crate::desktop_window_ops::DesktopWindowOp::Open {
+                    id: window_id.clone(),
+                    reply,
+                })
+                .await;
+        }
 
         Ok(OpenOutsideAck {
             path: open.path,
@@ -6643,8 +6651,9 @@ impl HostControl for WorkspaceHost {
         requested: &Path,
         caller_window_id: &str,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<OpenOutsideAck, Error> {
-        self.open_outside_workspace(requested, caller_window_id, missing)
+        self.open_outside_workspace(requested, caller_window_id, missing, focus)
             .await
     }
 
