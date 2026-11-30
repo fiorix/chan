@@ -16768,6 +16768,114 @@ mod tests {
             (import, pair)
         }
 
+        fn assert_lossy_restore_replaces_view(since: u64) {
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            let tail = b"\x1b[>8uretained row\r\n";
+            let (import, _pair) = ringless_import("replace-view", 5, tail);
+            let report = registry.restore_fdstore_sessions(vec![import]);
+            assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+            let handle = registry
+                .get_or_create_for_ws(
+                    Some("replace-view"),
+                    Some(since),
+                    opts(Some("w1"), None),
+                    TerminalPlacement::default(),
+                    Some(5),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(handle.generation, 5);
+            assert_eq!(handle.replay.concat(), tail);
+            assert_eq!(handle.seq, tail.len() as u64);
+            assert_eq!(handle.missed_bytes, since.saturating_sub(handle.seq));
+            assert!(!handle.continues_view);
+            assert!(
+                handle.stale_generation,
+                "a lossy predecessor's whole-ring answer must reset the kept view"
+            );
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_past_the_restored_bound() {
+            assert_lossy_restore_replaces_view(40);
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_at_the_restored_bound() {
+            assert_lossy_restore_replaces_view(b"\x1b[>8uretained row\r\n".len() as u64);
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_before_the_restored_bound() {
+            assert_lossy_restore_replaces_view(6);
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_an_empty_restored_ring() {
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            let (import, _pair) = ringless_import("empty-restored-view", 5, b"");
+            let report = registry.restore_fdstore_sessions(vec![import]);
+            assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+            let handle = registry
+                .get_or_create_for_ws(
+                    Some("empty-restored-view"),
+                    Some(8),
+                    opts(Some("w1"), None),
+                    TerminalPlacement::default(),
+                    Some(5),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(handle.generation, 5);
+            assert!(handle.replay.is_empty());
+            assert_eq!(handle.seq, 0);
+            assert_eq!(handle.missed_bytes, 8);
+            assert!(
+                handle.stale_generation,
+                "an empty lossy replacement must still clear the kept screen"
+            );
+        }
+
+        #[test]
+        fn restore_view_reset_preserves_exact_and_current_generation_resumes() {
+            for sealed in [false, true] {
+                let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+                let tail = b"\x1b[>8uretained row\r\n";
+                let (mut import, _pair) = ringless_import("preserve-view", 5, tail);
+                import.sealed_manifest = sealed;
+                let report = registry.restore_fdstore_sessions(vec![import]);
+                assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+                let fresh = registry
+                    .get_or_create_for_ws(
+                        Some("preserve-view"),
+                        Some(0),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert!(!fresh.stale_generation, "a fresh view has no kept screen");
+                let generation = fresh.generation;
+                assert_eq!(generation == 5, sealed);
+                drop(fresh);
+                let resumed = registry
+                    .get_or_create_for_ws(
+                        Some("preserve-view"),
+                        Some(tail.len() as u64),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        Some(generation),
+                        None,
+                    )
+                    .unwrap();
+                assert!(resumed.continues_view);
+                assert!(!resumed.stale_generation);
+                assert_eq!(resumed.missed_bytes, 0);
+                assert!(resumed.replay.is_empty());
+            }
+        }
+
         // Activation gives every session restored without a ring file its
         // ring file and commits the manifest once. The first boot after an
         // upgrade restores every session that way, and a commit per session
