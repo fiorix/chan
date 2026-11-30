@@ -3554,8 +3554,9 @@ impl Registry {
     /// its view ([`AttachHandle::continues_view`]). Any other generation
     /// replays from the start: the generation of the process a lossy
     /// restore came from with a missed count when its cursor is past the
-    /// restore. Both it and any other non-live generation are marked
-    /// [`AttachHandle::stale_generation`] to replace the kept view.
+    /// restore. That predecessor with a cursor, and every other non-live
+    /// generation, are marked [`AttachHandle::stale_generation`] to replace
+    /// the kept view. A lossy predecessor without a cursor is a fresh attach.
     /// A cursor past the ring's end also replays from the start, with a
     /// missed count. The resume is chosen against the session the attach
     /// takes, so a restart after that choice reaches the handle as
@@ -17736,10 +17737,9 @@ mod tests {
             );
         }
 
-        // A client of the process a lossy restore came from keeps the screen
-        // that process sent it. Past the restore it parsed bytes this process
-        // never had, which can hold the reset of a mode its screen still
-        // shows, so it gets the suffix a live recovery gets; at or before the
+        // A client past the restore parsed bytes this process never had,
+        // which can hold a mode reset missing from its reconstructed view,
+        // so it gets the suffix a live recovery gets. At or before the
         // restore, and with no cursor, nothing it parsed is missing.
         #[test]
         fn a_lossy_restore_client_gets_the_recovery_suffix_only_past_the_restore() {

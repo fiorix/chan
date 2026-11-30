@@ -36,14 +36,12 @@ const DEFAULT_ROWS: u16 = 24;
 const MAX_COLS: u16 = 500;
 const MAX_ROWS: u16 = 200;
 
-/// RIS (ESC c), a full terminal reset, sent ahead of a session frame to a
-/// view whose screen is taken to show a program this life never ran. That
-/// is a view whose session is restarted in place, so the relaunched shell
-/// starts on a clean screen, and a dial whose generation is neither the
-/// live one nor the one a lossy restore continues, which its attach handle
-/// marks [`AttachHandle::stale_generation`]. A fresh SPA reattach gets a
-/// brand-new empty terminal; both of these views keep the terminal they
-/// have, so it is reset here to match.
+/// RIS (ESC c), a full reset ahead of a session frame when the kept view
+/// must be replaced: a live restart, another echoed life, or a lossy
+/// predecessor's whole-ring answer. The attach handle marks the latter
+/// two with [`AttachHandle::stale_generation`], even for zero missed bytes
+/// or an empty replay. This reset is outside seq, replay_bytes and ack
+/// progress; fresh dials without a generation receive no additional reset.
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 
 #[derive(Debug, Default, Deserialize)]
@@ -1327,9 +1325,8 @@ async fn terminal_ws(
         opts.declared_size,
         opts.size_if_unset,
     );
-    // A client whose generation is neither the live one nor the one a
-    // lossy restore continues gets the reset a live socket gets at the
-    // restart: ahead of this life's session frame, outside its replay.
+    // A kept view that cannot continue this answer needs a clean replay
+    // destination: reset before the session frame, outside raw accounting.
     if session.stale_generation
         && socket
             .send(&session, Message::binary(RESET_TERMINAL))
