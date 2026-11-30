@@ -160,6 +160,23 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// Whether the main WebView currently shows this process's local launcher.
+/// Missing state, window, or URL is an error so a platform Back handler never
+/// mistakes a failed lookup for a reason to background the app.
+pub fn main_is_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<bool, String> {
+    let state = app
+        .try_state::<Arc<AppState>>()
+        .ok_or("mobile platform state is unavailable")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main WebView is unavailable")?;
+    let current = window
+        .url()
+        .map_err(|error| format!("reading main WebView URL: {error}"))?;
+    let home = mobile_auth::mobile_launcher_url(&state)?;
+    Ok(same_page(&current, &home))
+}
+
 /// Run post-navigation hooks when `"main"` finishes loading a page.
 pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
@@ -1601,6 +1618,30 @@ mod tests {
             dir.path().join("config.json"),
         )));
         (dir, Arc::new(AppState::with_store(store)))
+    }
+
+    #[tokio::test]
+    async fn main_is_launcher_uses_current_url_and_reports_missing_authority() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        assert_eq!(main_is_launcher(app.handle()), Ok(true));
+        main.navigate("https://example.com/notes".parse().unwrap())
+            .unwrap();
+        assert_eq!(main_is_launcher(app.handle()), Ok(false));
+
+        let no_window = runtime_capability::tests::mock_ios_app();
+        no_window.manage(Arc::clone(&state));
+        assert!(main_is_launcher(no_window.handle())
+            .unwrap_err()
+            .contains("main WebView"));
+        let no_state = runtime_capability::tests::mock_ios_app();
+        assert!(main_is_launcher(no_state.handle())
+            .unwrap_err()
+            .contains("state"));
     }
 
     #[tokio::test]
