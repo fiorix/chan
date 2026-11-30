@@ -22,6 +22,7 @@ pub(crate) mod tests {
         let macro_name = ["generate_", "context!()"].concat();
         let count = [
             include_str!("lib.rs"),
+            include_str!("main.rs"),
             include_str!("webview_proxy.rs"),
             include_str!("runtime_capability.rs"),
             include_str!("test_support.rs"),
