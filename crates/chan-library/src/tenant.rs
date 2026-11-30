@@ -204,15 +204,14 @@ pub struct OpenOutsideAck {
     /// containing it. Named in the acknowledgement so the user knows an indexed
     /// view exists; the open still lands on the machine surface.
     pub inside_workspace: Option<String>,
-    /// Where the window the file went to can be reached, when it was MINTED by
-    /// a browser-origin caller: the surface that asked for it is the one that
-    /// has to open it, and a browser tab is what a desktop window is there. The
-    /// tenant prefix and bearer, so the calling page can compose a URL against
+    /// Where the window the file went to can be reached, when a browser-origin
+    /// caller has no live page holding it. That surface must offer a tab. This
+    /// carries the tenant prefix and bearer so the calling page can compose a URL against
     /// its own origin (which behind a gateway the server cannot know).
     pub open_in_browser: Option<BrowserWindowTarget>,
 }
 
-/// Enough for a browser tab to be opened onto a freshly minted window.
+/// Enough for a browser tab to open a routed window without a live page.
 pub struct BrowserWindowTarget {
     /// Route prefix of the tenant serving the window.
     pub prefix: String,

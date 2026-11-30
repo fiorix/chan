@@ -2261,10 +2261,8 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     return;
   }
   if (frame.command === "open_window") {
-    // A file the server routed OUT of this window landed in a standalone
-    // window it had to create, and on this surface the page is what creates
-    // windows: a tab is here what a native window is on chan-desktop, where
-    // the window watcher opens the row and this command never arrives.
+    // A file routed out of this window landed in a standalone window with no
+    // live page. On this surface, this page offers the window as a tab.
     await openRoutedWindowTab(frame);
     return;
   }
@@ -3127,15 +3125,14 @@ async function bootstrapStandalone(): Promise<void> {
   }
 }
 
-/// Open a tab onto a window the server minted for a routed `cs open`.
+/// Offer a browser tab for a routed `cs open` whose target has no page.
 ///
 /// The URL is composed against THIS page's origin: behind a gateway the server
 /// does not know the origin the user reached it on, and the tenant prefix plus
 /// bearer are all a window needs. `window.open` without a user gesture is
 /// blocked by default, and there is no gesture behind a command that arrived
-/// over a socket -- so a blocked tab falls back to asking, which supplies the
-/// gesture the browser wanted. Named windows mean a second routed open reuses
-/// the tab rather than stacking another.
+/// over a socket. A background block leaves a status naming the window; a
+/// focused block asks for a gesture. Named windows let later offers reuse it.
 async function openRoutedWindowTab(frame: {
   focus?: unknown;
   window?: unknown;
@@ -3163,7 +3160,11 @@ async function openRoutedWindowTab(frame: {
   url.searchParams.set("h", clientHolder());
   const target = url.toString();
   if (window.open(target, windowId)) return;
-  if (frame.focus !== true) return;
+  if (frame.focus !== true) {
+    ui.status = `the browser blocked window ${windowId}; open it from the window list or allow pop-ups for this site`;
+    ui.statusKind = "persistent";
+    return;
+  }
   const confirmed = await uiConfirm({
     title: "Open in a new window?",
     message: `${path || "The file"} opened in another chan window, and this browser blocked the tab.`,

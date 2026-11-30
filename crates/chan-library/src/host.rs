@@ -4217,7 +4217,20 @@ impl WorkspaceHost {
             };
 
         let (window_id, minted, browser_target) = match self.select_standalone_window() {
-            Some(id) => (id, false, None),
+            Some(id) => {
+                let target = if caller_origin.is_native() {
+                    None
+                } else {
+                    self.assemble_window_records()
+                        .into_iter()
+                        .find(|row| row.window_id == id && !row.connected)
+                        .map(|row| BrowserWindowTarget {
+                            prefix: row.prefix,
+                            token: row.token,
+                        })
+                };
+                (id, false, target)
+            }
             None => {
                 let record = self.mint_window_with_origin_and_start_focus(
                     WindowKind::Terminal,
@@ -4248,6 +4261,11 @@ impl WorkspaceHost {
                 return Err(Error::BadRequest(message));
             }
         };
+        if focus {
+            if let Some(registry) = self.window_registry() {
+                registry.request_focus(&window_id);
+            }
+        }
         self.remember_routed_standalone(&window_id);
 
         // Deliver to a live window, or park for the one that is opening. The
@@ -17804,12 +17822,18 @@ mod tests {
 
         let background = tokio::time::timeout(
             Duration::from_secs(1),
-            host.open_outside_workspace(&file, "caller", MissingPath::Refuse, false),
+            host.open_in_standalone_window_as(
+                &file,
+                WindowOrigin::Browser,
+                MissingPath::Refuse,
+                false,
+            ),
         )
         .await
         .expect("background open timed out")
         .expect("background open");
         assert!(background.minted);
+        assert!(background.open_in_browser.is_some());
         assert!(!host
             .window_registry()
             .expect("window registry")
@@ -17823,6 +17847,18 @@ mod tests {
         let frame: serde_json::Value = serde_json::from_str(&parked[0]).expect("frame");
         assert_eq!(frame["focus"], false);
 
+        let retry = host
+            .open_in_standalone_window_as(&file, WindowOrigin::Browser, MissingPath::Refuse, false)
+            .await
+            .expect("background retry");
+        assert!(!retry.minted);
+        assert_eq!(retry.window_id, background.window_id);
+        assert!(
+            retry.open_in_browser.is_some(),
+            "an unheld reused window needs a browser offer"
+        );
+        let _ = host.test_take_parked_window_commands(&retry.window_id);
+
         let reply = tokio::spawn(async move {
             match rx.recv().await.expect("focused open op") {
                 crate::desktop_window_ops::DesktopWindowOp::Open { id, reply } => {
@@ -17833,15 +17869,29 @@ mod tests {
             }
         });
         let focused = host
-            .open_outside_workspace(&file, "caller", MissingPath::Refuse, true)
+            .open_in_standalone_window_as(&file, WindowOrigin::Browser, MissingPath::Refuse, true)
             .await
             .expect("focused open");
         assert_eq!(focused.window_id, background.window_id);
+        assert!(focused.open_in_browser.is_some());
         assert_eq!(reply.await.expect("op task"), background.window_id);
         let parked = host.test_take_parked_window_commands(&focused.window_id);
         assert_eq!(parked.len(), 1);
         let frame: serde_json::Value = serde_json::from_str(&parked[0]).expect("frame");
         assert_eq!(frame["focus"], true);
+
+        let prefix = host.terminal_tenant_prefix.get().expect("prefix");
+        let _live = host
+            .test_connect_window_presence(prefix, &focused.window_id)
+            .expect("presence");
+        let held = host
+            .open_in_standalone_window_as(&file, WindowOrigin::Browser, MissingPath::Refuse, false)
+            .await
+            .expect("held open");
+        assert!(
+            held.open_in_browser.is_none(),
+            "a held window needs no new browser offer"
+        );
     }
 
     #[cfg(target_os = "linux")]
