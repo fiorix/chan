@@ -80,7 +80,7 @@
     type TmuxControlRow,
     type WorkspaceNode,
   } from "../lib/machineTree";
-  import { readOnly, hasDesktopBridge, hostOs, isIOS } from "../state/capabilities";
+  import { readOnly, hasDesktopBridge, hostOs, isMobileAppShell } from "../state/capabilities";
   import { demoState, resetDemo } from "../state/demo.svelte";
   import { contradictingState, powerWord, unactionable, workspaceCondition } from "../api/library";
   import type { DevserverEntry, TmuxWindowEntry, WorkspaceEntry } from "../api/library";
@@ -281,10 +281,11 @@
     );
   }
 
-  // On iOS there is no local Chan host, so "This machine" is omitted while
-  // remote devservers and tmux connections remain visible.
+  // In the mobile app shell there is no local Chan host, so "This machine" is
+  // omitted while remote devservers and tmux connections remain visible. A
+  // mobile browser on a devserver's own launcher keeps that devserver's card.
   const visibleMachines = $derived(
-    isIOS ? tree.machines.filter((node) => node.kind !== "local") : tree.machines,
+    isMobileAppShell ? tree.machines.filter((node) => node.kind !== "local") : tree.machines,
   );
 
   // The carousel deck: All windows, the machines in tree order (This machine, then the
@@ -637,7 +638,7 @@
         <span class="machine-name">This machine</span>
         <div class="card-actions machine-actions">
           {@render windowCount(machineWindowCount(node))}
-          {#if !readOnly && !isIOS}
+          {#if !readOnly && !isMobileAppShell}
             <button
               class="icon-btn"
               type="button"

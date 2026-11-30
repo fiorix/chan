@@ -418,8 +418,15 @@ export class Terminal {
       }
 
       // Mark as contenteditable so browser extensions (Vimium, etc.) recognize
-      // this as an input element and don't intercept keyboard events.
+      // this as an input element and don't intercept keyboard events. Mirror the
+      // textarea's IME attributes on the host because InputMethodController reads
+      // TextInputFlags from whichever element currently holds focus.
       parent.setAttribute('contenteditable', 'true');
+      parent.setAttribute('autocorrect', 'off');
+      parent.setAttribute('autocapitalize', 'off');
+      parent.setAttribute('autocomplete', 'off');
+      parent.setAttribute('spellcheck', 'false');
+      parent.setAttribute('enterkeyhint', 'enter');
       // Prevent actual content editing - we handle input ourselves
       parent.addEventListener('beforeinput', this.#handleBeforeInput);
 
@@ -444,7 +451,9 @@ export class Terminal {
       this.#textarea = document.createElement('textarea');
       this.#textarea.setAttribute('autocorrect', 'off');
       this.#textarea.setAttribute('autocapitalize', 'off');
+      this.#textarea.setAttribute('autocomplete', 'off');
       this.#textarea.setAttribute('spellcheck', 'false');
+      this.#textarea.setAttribute('enterkeyhint', 'enter');
       this.#textarea.setAttribute('tabindex', tabIndex ?? '0'); // Allow focus for mobile keyboard
       this.#textarea.setAttribute('aria-label', 'Terminal input');
       // Use clip-path to completely hide the textarea and its caret
@@ -1381,6 +1390,11 @@ export class Terminal {
       // it, so a host the widget made a Tab stop is none with no terminal
       // behind it.
       this.element.removeAttribute('contenteditable');
+      this.element.removeAttribute('autocorrect');
+      this.element.removeAttribute('autocapitalize');
+      this.element.removeAttribute('autocomplete');
+      this.element.removeAttribute('spellcheck');
+      this.element.removeAttribute('enterkeyhint');
       this.element.removeAttribute('role');
       this.element.removeAttribute('aria-label');
       this.element.removeAttribute('aria-multiline');
