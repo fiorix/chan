@@ -700,7 +700,7 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     id: &str,
     stop_wireguard_page: bool,
 ) {
-    let removed_wireguard = state.devservers.remove(id).is_some_and(|conn| {
+    let removed_wireguard = state.remove_devserver(id).is_some_and(|conn| {
         conn.gateway
             .as_ref()
             .is_some_and(|gateway| gateway.access.is_some())
@@ -724,8 +724,6 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     // block must not outlive it: the block's invariant is that a kept
     // "process exited" terminal exists for the user to close.
     state.control_terminal_dead.lock().unwrap().remove(id);
-    state.cancel_devserver(id);
-    state.devserver_feed.forget(id);
     state.devserver_feed.set_down(id, false);
     close_devserver_control_terminal(app, state, id).await;
     refresh_launcher(app, state);
@@ -1420,8 +1418,7 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
 ) {
     let was_connected = state.devservers.is_connected(id);
     if was_connected {
-        state.devservers.remove(id);
-        state.cancel_devserver(id);
+        state.remove_devserver(id);
     }
     // Closing a dead control terminal (the user read the death
     // reason) clears the reconnect block: the devserver is now ready
@@ -5646,10 +5643,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rostered_devserver_window_feed_populates_link_health_samples_and_clears_on_teardown() {
+    async fn rostered_devserver_window_feed_closes_watch_on_invalidation() {
         use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
         use chan_server::DevserverRegistry;
 
+        let (watch_closed_tx, mut watch_closed_rx) = tokio::sync::mpsc::unbounded_channel();
         let ds64 = "7".repeat(64);
         let owner_user_id = uuid::Uuid::from_u128(777);
         let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
@@ -5714,47 +5712,54 @@ mod tests {
             )
             .route(
                 "/api/library/windows/watch",
-                axum::routing::get(
-                    |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
-                        let cookie = headers
-                            .get(axum::http::header::COOKIE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        assert!(cookie.contains("__Host-devserver_gate=gate-health"));
-                        ws.on_upgrade(|mut socket| async move {
-                            let win = sample_remote_record(
-                                "lib-health",
-                                "w-health",
-                                chan_server::WindowKind::Terminal,
-                            );
-                            let initial = serde_json::json!({
-                                "windows": [win],
-                                "tmux_connections": [],
-                            })
-                            .to_string();
-                            if socket
-                                .send(AxumWsMessage::Text(initial.into()))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            while let Some(Ok(msg)) = socket.recv().await {
-                                if let AxumWsMessage::Text(text) = msg {
-                                    if text.as_str() == r#"{"type":"ping"}"#
-                                        && socket
-                                            .send(AxumWsMessage::Text(r#"{"type":"pong"}"#.into()))
-                                            .await
-                                            .is_err()
-                                    {
-                                        return;
+                axum::routing::get({
+                    let watch_closed_tx = watch_closed_tx.clone();
+                    move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                        let watch_closed_tx = watch_closed_tx.clone();
+                        async move {
+                            let cookie = headers
+                                .get(axum::http::header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            assert!(cookie.contains("__Host-devserver_gate=gate-health"));
+                            ws.on_upgrade(|mut socket| async move {
+                                let win = sample_remote_record(
+                                    "lib-health",
+                                    "w-health",
+                                    chan_server::WindowKind::Terminal,
+                                );
+                                let initial = serde_json::json!({
+                                    "windows": [win],
+                                    "tmux_connections": [],
+                                })
+                                .to_string();
+                                if socket
+                                    .send(AxumWsMessage::Text(initial.into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                while let Some(Ok(msg)) = socket.recv().await {
+                                    if let AxumWsMessage::Text(text) = msg {
+                                        if text.as_str() == r#"{"type":"ping"}"#
+                                            && socket
+                                                .send(AxumWsMessage::Text(
+                                                    r#"{"type":"pong"}"#.into(),
+                                                ))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return;
+                                        }
                                     }
                                 }
-                            }
-                        })
-                    },
-                ),
+                                let _ = watch_closed_tx.send(());
+                            })
+                        }
+                    }
+                }),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5876,7 +5881,12 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
 
-            teardown_devserver_connection(app.handle(), &state, &synth_id).await;
+            state.bump_native_policy_generation(&synth_id);
+            wireguard::invalidate_native(app.handle(), &state, gateway_id);
+            tokio::time::timeout(std::time::Duration::from_secs(2), watch_closed_rx.recv())
+                .await
+                .expect("invalidation closes the watch socket")
+                .expect("watch socket closed signal");
             assert_eq!(reg.list()[0].connection_health, None);
         })
         .await;

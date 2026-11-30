@@ -1127,8 +1127,7 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     gateway: &str,
 ) {
     for id in state.invalidate_gateway_native(gateway) {
-        state.devservers.remove(&id);
-        state.devserver_feed.forget(&id);
+        state.remove_devserver(&id);
         stop_selected(app, state, &id);
     }
     crate::refresh_launcher(app, state);

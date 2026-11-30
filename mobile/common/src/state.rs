@@ -190,6 +190,14 @@ impl AppState {
         }
     }
 
+    /// Retire a connection and its background work as one state transition.
+    pub(crate) fn remove_devserver(&self, id: &str) -> Option<crate::devserver::DevserverConn> {
+        let removed = self.devservers.remove(id);
+        self.cancel_devserver(id);
+        self.devserver_feed.forget(id);
+        removed
+    }
+
     /// The embedded local server, once `.setup()` has started it.
     pub(crate) fn embedded(&self) -> Option<&EmbeddedServer> {
         self.embedded.get()
