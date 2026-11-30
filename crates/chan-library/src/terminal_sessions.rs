@@ -1979,9 +1979,9 @@ pub struct AttachHandle {
     /// The client's echoed generation requires replacing its kept view:
     /// another life, or the predecessor of a lossy restore whose whole ring
     /// cannot be appended to that view. The route resets the terminal ahead
-    /// of the session frame, even for an empty replay or zero missed bytes.
-    /// A lossy predecessor whose alternate-screen replay is skipped keeps
-    /// its view and keyboard modes without this reset.
+    /// of the session frame, even for zero missed bytes. A lossy predecessor
+    /// with no replay bytes, whether its ring is empty or its alternate-
+    /// screen replay is skipped, keeps its view without this reset.
     pub replaces_view: bool,
 }
 
@@ -3558,8 +3558,9 @@ impl Registry {
     /// restore came from with a missed count when its cursor is past the
     /// restore. That predecessor with a cursor, and every other non-live
     /// generation, are marked [`AttachHandle::replaces_view`] to replace
-    /// the kept view, except a lossy predecessor on the alternate screen,
-    /// whose replay is skipped. A predecessor without a cursor is fresh.
+    /// the kept view, except a lossy predecessor with no replay bytes:
+    /// an empty ring or a skipped alternate-screen replay. A predecessor
+    /// without a cursor is fresh.
     /// A cursor past the ring's end also replays from the start, with a
     /// missed count. The resume is chosen against the session the attach
     /// takes, so a restart after that choice reaches the handle as
@@ -6480,6 +6481,9 @@ impl Session {
             // a cursor the ring has moved past, or a lossy-restore client's
             // cursor ahead of what the restore kept. A fresh view, dialed
             // at 0, has no such screen.
+            // TerminalTab.svelte's session-frame `reconciles` mirrors this
+            // classification, including a live socket's recovery. Change
+            // both predicates together when the resume rules change.
             let reconciles = missed_bytes > 0
                 && match resume {
                     Resume::Live(_) => true,
@@ -6542,6 +6546,12 @@ impl Session {
             .lock()
             .expect("terminal tmux gate poisoned")
             .subscribe();
+        let replaces_view = match resume {
+            Resume::OtherLife => true,
+            #[cfg(target_os = "linux")]
+            Resume::PastLossyRestore { .. } => !replay.is_empty(),
+            _ => false,
+        };
         AttachHandle {
             id: self.id.clone(),
             session: self,
@@ -6564,12 +6574,7 @@ impl Session {
             mode_reassert,
             replay_screen,
             continues_view: matches!(resume, Resume::Live(_)),
-            replaces_view: match resume {
-                Resume::OtherLife => true,
-                #[cfg(target_os = "linux")]
-                Resume::PastLossyRestore { .. } => !alt_screen,
-                _ => false,
-            },
+            replaces_view,
         }
     }
 
@@ -16850,7 +16855,7 @@ mod tests {
         }
 
         #[test]
-        fn restore_view_reset_replaces_an_empty_restored_ring() {
+        fn restore_view_reset_preserves_an_empty_restored_ring() {
             let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
             let (import, _pair) = ringless_import("empty-restored-view", 5, b"");
             let report = registry.restore_fdstore_sessions(vec![import]);
@@ -16870,8 +16875,8 @@ mod tests {
             assert_eq!(handle.seq, 0);
             assert_eq!(handle.missed_bytes, 8);
             assert!(
-                handle.replaces_view,
-                "an empty lossy replacement must still clear the kept screen"
+                !handle.replaces_view,
+                "an empty restored ring has no replay to replace the kept view"
             );
         }
 

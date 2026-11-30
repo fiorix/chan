@@ -39,10 +39,10 @@ const MAX_ROWS: u16 = 200;
 /// RIS (ESC c), a full reset ahead of a session frame when the kept view
 /// must be replaced: a live restart, another echoed life, or a lossy
 /// predecessor's whole-ring answer. The attach handle marks the latter
-/// two with [`AttachHandle::replaces_view`], even for zero missed bytes
-/// or an empty replay. This reset is outside seq, replay_bytes and ack
+/// two with [`AttachHandle::replaces_view`], even for zero missed bytes.
+/// A lossy predecessor with an empty ring or skipped alternate-screen
+/// replay gets none. This reset is outside seq, replay_bytes and ack
 /// progress; fresh dials without a generation receive no additional reset.
-/// A lossy predecessor whose alternate-screen replay is skipped gets none.
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 
 #[derive(Debug, Default, Deserialize)]
@@ -5977,7 +5977,7 @@ mod tests {
                         .expect("parked ring")
                 }),
                 meta: entry.meta,
-                // A usable ring supplies replay independently of the manifest tail.
+                // An exact import reads the usable ring; a lossy import uses this tail.
                 replay: if exact { Vec::new() } else { replay.to_vec() },
                 sealed_manifest: exact,
             }
@@ -6022,7 +6022,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn assert_lossy_restore_reset_before_session(replay: &[u8], since: u64) {
+    async fn assert_lossy_restore_prelude(replay: &[u8], since: u64) {
         let (state, id, generation) = restored_replay_fixture(replay, false);
         let (address, server) = serve_terminal_route(state.clone()).await;
         let mut socket = dial_terminal(
@@ -6048,10 +6048,11 @@ mod tests {
             session["missed_bytes"].as_u64(),
             Some(since.saturating_sub(replay.len() as u64))
         );
-        let mut expected = vec![
-            WireFrame::Bytes(RESET_TERMINAL.to_vec()),
-            WireFrame::Control(serde_json::json!({ "type": "session" })),
-        ];
+        let mut expected = Vec::new();
+        if !replay.is_empty() {
+            expected.push(WireFrame::Bytes(RESET_TERMINAL.to_vec()));
+        }
+        expected.push(WireFrame::Control(serde_json::json!({ "type": "session" })));
         if !replay.is_empty() {
             expected.push(WireFrame::Bytes(replay.to_vec()));
         }
@@ -6070,7 +6071,7 @@ mod tests {
         assert_eq!(
             wire_shape(&frames),
             wire_shape(&expected),
-            "a whole-ring replacement resets exactly once before session, outside replay accounting"
+            "only a nonempty whole-ring replacement resets, exactly once before session"
         );
     }
 
@@ -6112,7 +6113,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restore_view_reset_precedes_a_lossy_replacement() {
         let _gate = pty_test_lock();
-        assert_lossy_restore_reset_before_session(b"\x1b[>8uretained row\r\n", 40).await;
+        assert_lossy_restore_prelude(b"\x1b[>8uretained row\r\n", 40).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -6120,14 +6121,15 @@ mod tests {
     async fn restore_view_reset_precedes_a_zero_missed_replacement() {
         let _gate = pty_test_lock();
         let replay = b"\x1b[>8uretained row\r\n";
-        assert_lossy_restore_reset_before_session(replay, replay.len() as u64).await;
+        assert_lossy_restore_prelude(replay, replay.len() as u64).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn restore_view_reset_precedes_an_empty_replacement() {
+    async fn restore_view_reset_preserves_an_empty_replay() {
         let _gate = pty_test_lock();
-        assert_lossy_restore_reset_before_session(b"", 8).await;
+        assert_lossy_restore_prelude(b"", 0).await;
+        assert_lossy_restore_prelude(b"", 8).await;
     }
 
     #[cfg(target_os = "linux")]
