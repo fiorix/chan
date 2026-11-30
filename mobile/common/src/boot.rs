@@ -27,7 +27,9 @@ pub fn run(
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .on_page_load(|webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            {
                 if let Some(state) = webview.app_handle().try_state::<Arc<AppState>>() {
                     if let Ok(platform) = state.platform() {
                         platform.on_main_webview_ready();

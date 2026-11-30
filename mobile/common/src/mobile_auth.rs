@@ -523,7 +523,7 @@ mod tests {
             dir.path().join("config.json"),
         )));
         let state = Arc::new(crate::AppState::with_store(store));
-        let app = crate::runtime_capability::tests::mock_ios_app();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let no_fabric = foreground_resume_ticket(app.handle()).unwrap();
         assert_eq!(
@@ -1776,7 +1776,7 @@ mod tests {
         );
         let _ = state.embedded.set(embedded);
 
-        let app = crate::runtime_capability::tests::mock_app_with_context();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
         let main = tauri::WebviewWindowBuilder::new(
             &app,
             "main",

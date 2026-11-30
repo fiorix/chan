@@ -209,6 +209,10 @@ pub struct GatewayEntryTarget {
 
 #[derive(Clone)]
 struct GatewaySession {
+    #[cfg_attr(
+        not(any(test, target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
     gate: String,
     cookie_header: String,
     csrf: String,

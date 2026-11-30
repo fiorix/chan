@@ -1,11 +1,11 @@
-//! Runtime-minted IPC grants for authenticated gateway devserver origins on iOS.
+//! Runtime-minted IPC grants for authenticated gateway devserver origins on mobile.
 //!
 //! A grant is minted only after the gateway entry endpoint authorizes one
 //! explicit roster target. Its `remote.urls` contains that response's validated
 //! canonical exact origin, never a discovery-apex wildcard. Official and
 //! self-hosted gateways use the same path.
 //!
-//! Rules the mint must never break, each pinned by a test below:
+//! Rules the mint must never break, pinned by shared and platform tests:
 //!
 //! - NO scoped permissions: runtime scope ids collide with build-time ids.
 //! - NO deny entries: deny entries are origin-blind in Tauri's `resolve_access`
@@ -19,8 +19,8 @@
 //! - The minted JSON must parse and every permission must resolve:
 //!   `add_capability`'s string form panics on malformed JSON and on permissions
 //!   missing from the build-time ACL manifests. [`mint_exact_origin_grant`]
-//!   parses as a guard before handing the string over, and the tests pin
-//!   resolution against the real `tauri::generate_context!()`.
+//!   parses as a guard before handing the string over, and each platform's
+//!   tests pin resolution against its real `tauri::generate_context!()`.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -76,7 +76,7 @@ pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
 ];
 
 /// The capability JSON minted for one authenticated exact origin on the single
-/// iOS webview (`"main"`). No scoped permissions and no deny entries.
+/// mobile webview (`"main"`). No scoped permissions and no deny entries.
 pub fn exact_origin_capability_json(exact_origin: &str) -> Result<String, String> {
     let remote_urls = exact_origin_remote_urls(exact_origin)?;
     Ok(serde_json::json!({
@@ -150,7 +150,71 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    pub(crate) use ios_test_host::test_support::{
-        invoke_from, mock_app_with_context, mock_ios_app, window_at,
-    };
+    use std::collections::BTreeMap;
+
+    use tauri::utils::acl::manifest::Manifest;
+    use tauri::utils::acl::resolved::Resolved;
+    use tauri::utils::acl::{Permission, PermissionSet, APP_ACL_KEY};
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    pub(crate) fn mock_mobile_app() -> tauri::App<tauri::test::MockRuntime> {
+        // Shared behavior tests need to admit a runtime grant during gateway
+        // entry. Platform tests use their generated contexts to check the
+        // actual permissions and command dispatch.
+        let mut app_manifest = Manifest::default();
+        for command in super::GATEWAY_WINDOW_COMMANDS {
+            let identifier = format!("allow-{}", command.replace('_', "-"));
+            app_manifest.permissions.insert(
+                identifier.clone(),
+                Permission {
+                    identifier,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut event_manifest = Manifest::default();
+        for identifier in ["allow-listen", "allow-unlisten"] {
+            event_manifest.permissions.insert(
+                identifier.into(),
+                Permission {
+                    identifier: identifier.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut opener_manifest = Manifest::default();
+        opener_manifest.permissions.insert(
+            "allow-open-url".into(),
+            Permission {
+                identifier: "allow-open-url".into(),
+                ..Default::default()
+            },
+        );
+        opener_manifest.default_permission = Some(PermissionSet {
+            identifier: "default".into(),
+            description: "shared test grant".into(),
+            permissions: Vec::new(),
+        });
+        let mut acl = BTreeMap::new();
+        acl.insert(APP_ACL_KEY.into(), app_manifest);
+        acl.insert("core:event".into(), event_manifest);
+        acl.insert("opener".into(), opener_manifest);
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        *context.runtime_authority_mut() =
+            tauri::ipc::RuntimeAuthority::new(acl, Resolved::default());
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_opener::init())
+            .build(context)
+            .expect("shared mobile mock app")
+    }
+
+    pub(crate) fn window_at(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        label: &str,
+        url: &str,
+    ) -> tauri::WebviewWindow<tauri::test::MockRuntime> {
+        WebviewWindowBuilder::new(app, label, WebviewUrl::External(url.parse().unwrap()))
+            .build()
+            .expect("shared mobile mock webview")
+    }
 }

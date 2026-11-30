@@ -283,13 +283,18 @@ fn new_verifier() -> Result<String, String> {
 /// PKCE S256 challenge: `base64url_nopad(SHA256(ASCII(verifier)))`. The
 /// hash is over the ASCII bytes of the 43-char verifier STRING (RFC 7636
 /// s4.2), not any decoded form; both workspaces must agree on this.
-fn challenge_for(verifier: &str) -> String {
+pub fn pkce_s256_challenge(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
 pub fn gateway_account(identity_origin: &str) -> String {
     format!("gateway:{identity_origin}")
+}
+
+/// Browser-facing PAT label from the native platform name and this device.
+pub fn mobile_pat_label(prefix: &str, host: &str) -> String {
+    format!("{prefix} @ {host}")
 }
 
 /// Test-only gateway PAT source, consulted before the OS keyring:
@@ -477,6 +482,10 @@ pub fn signin_attempt_is_current(id: &str, attempt: &Arc<GatewayAttempt>) -> boo
         .is_some_and(|slot| slot.gateway.matches(id, attempt))
 }
 
+#[cfg_attr(
+    not(any(test, target_os = "ios", target_os = "android")),
+    allow(dead_code)
+)]
 fn start_signin_with_platform(
     state: &crate::AppState,
     url: &str,
@@ -565,14 +574,14 @@ fn launch_signin<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let state_nonce = new_state()?;
     let verifier = new_verifier()?;
-    let challenge = challenge_for(&verifier);
+    let challenge = pkce_s256_challenge(&verifier);
     let port = 0u16;
     let prefix = if cfg!(any(target_os = "ios", target_os = "android")) {
         app_state.platform()?.client_label_prefix()
     } else {
         "chan-ios"
     };
-    let label = format!("{prefix} @ {}", hostname());
+    let label = mobile_pat_label(prefix, &hostname());
     let redirect_uri = crate::mobile_auth::MOBILE_REDIRECT_URI.to_string();
     let enrolling = enrolling_key(app_state, id, discovery, attempt, &state_nonce)?;
     let url = authorize_url(
@@ -875,7 +884,7 @@ fn classify_callback(query: &str, pending: &mut Option<PendingAuth>) -> Callback
         return CallbackAction::Ignore;
     }
     let got_state = params.get("state").map(String::as_str).unwrap_or("");
-    if !ct_eq_str(&expected.state, got_state) {
+    if !constant_time_state_equal(&expected.state, got_state) {
         return CallbackAction::Ignore;
     }
 
@@ -916,7 +925,7 @@ fn classify_callback(query: &str, pending: &mut Option<PendingAuth>) -> Callback
 /// `state` is a fixed 32-hex nonce, so there is no length to leak); equal
 /// lengths compare in constant time via `subtle`, so a local process
 /// reaching the port cannot time the compare to recover `state`.
-fn ct_eq_str(a: &str, b: &str) -> bool {
+pub fn constant_time_state_equal(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -1851,13 +1860,13 @@ pub(crate) mod tests {
         // hash is over the ASCII bytes of the verifier string.
         const RFC_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         const RFC_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-        assert_eq!(challenge_for(RFC_VERIFIER), RFC_CHALLENGE);
+        assert_eq!(pkce_s256_challenge(RFC_VERIFIER), RFC_CHALLENGE);
     }
 
     #[test]
     fn challenge_for_is_43_chars_and_differs_from_the_verifier() {
         let v = new_verifier().expect("verifier");
-        let c = challenge_for(&v);
+        let c = pkce_s256_challenge(&v);
         assert_eq!(c.len(), 43);
         assert_ne!(c, v, "the challenge is a hash, not the verifier");
     }
@@ -2715,6 +2724,188 @@ pub(crate) mod tests {
                 fresh, row,
                 "restart reads the actual persisted state: {case}"
             );
+            clear_gateway_pat(&origin).unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_callback_after_custom_tab_suspend_and_resume_keeps_plain_and_wireguard_signins()
+    {
+        let _serial = SLOT_TEST_LOCK.lock().await;
+        for wireguard in [false, true] {
+            let (_dir, state, attempt, discovery, enrolling, parameters) = if wireguard {
+                let (dir, state, attempt, discovery, enrolling, parameters) =
+                    enrollment_fixture().await;
+                (
+                    dir,
+                    state,
+                    attempt,
+                    Some(discovery),
+                    Some(enrolling),
+                    Some(parameters),
+                )
+            } else {
+                let (dir, state) = crate::gateway::tests::pat_load_test_state("https://id.example");
+                state
+                    .gateway_manager
+                    .fabric
+                    .set(crate::wireguard::tests::fabric().await)
+                    .map_err(|_| "fabric already installed")
+                    .unwrap();
+                (
+                    dir,
+                    state,
+                    Arc::new(GatewayAttempt::default()),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let document = discovery.as_ref().map(|discovery| {
+                let entry = discovery.wireguard.as_ref().unwrap();
+                serde_json::json!({
+                    "kind": "chan-gateway", "api_version": 1,
+                    "identity_origin": origin,
+                    "mobile_authorize_url": format!("{origin}/mobile/authorize"),
+                    "mobile_entry_url": format!("{origin}/mobile/v1/devserver/entry"),
+                    "mobile_roster_url": format!("{origin}/mobile/v1/devservers"),
+                    "devserver_proxy_origin": "https://proxy.example.test",
+                    "devserver_proxy_host_depth": 2,
+                    "wireguard": {
+                        "mobile_enrollment": true,
+                        "endpoint": entry.endpoint,
+                        "public_key": entry.public_key,
+                        "allowed_ips": entry.allowed_ips,
+                        "persistent_keepalive": entry.persistent_keepalive,
+                        "ingresses": entry.ingresses,
+                    },
+                })
+            });
+            let mut answer = serde_json::json!({
+                "id": "mobile-pat", "secret": "mobile-secret", "label": "mobile", "expires_at": null,
+            });
+            if let (Some(discovery), Some(parameters)) = (&discovery, &parameters) {
+                let entry = discovery.wireguard.as_ref().unwrap();
+                answer["wireguard"] = serde_json::json!({
+                    "server_public_key": entry.public_key,
+                    "endpoint": entry.endpoint,
+                    "addresses": parameters.addresses,
+                    "allowed_ips": parameters.allowed_ips,
+                    "persistent_keepalive": parameters.persistent_keepalive,
+                    "hosts": parameters.ingresses[0].hosts,
+                    "ingresses": [{
+                        "id": "p1", "server_public_key": entry.public_key,
+                        "endpoint": entry.endpoint, "hosts": parameters.ingresses[0].hosts,
+                    }],
+                });
+            }
+            let server = tokio::spawn(async move {
+                let router = axum::Router::new()
+                    .route(
+                        "/mobile/authorize/redeem",
+                        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                            let answer = answer.clone();
+                            async move {
+                                assert_eq!(body, serde_json::json!({"code": "code", "code_verifier": "verifier"}));
+                                axum::Json(answer)
+                            }
+                        }),
+                    )
+                    .route(
+                        "/.well-known/chan-gateway",
+                        axum::routing::get(move || {
+                            let document = document.clone();
+                            async move { axum::Json(document.unwrap_or_default()) }
+                        }),
+                    );
+                axum::serve(listener, router).await.unwrap();
+            });
+            {
+                let mut store = state.store.lock().unwrap();
+                let mut cfg = store.get().unwrap();
+                cfg.gateways[0].url = origin.clone();
+                store.save(&cfg).unwrap();
+            }
+            let stored_origin = origin.clone();
+            *attempt.signin_hooks.store.lock().unwrap() = Some(Box::new(move |_, pat| {
+                test_gateway_pats()
+                    .lock()
+                    .unwrap()
+                    .insert(stored_origin, pat.clone());
+                Ok(())
+            }));
+            let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
+            *attempt.signin_hooks.activation_started.lock().unwrap() = Some(Box::new(move || {
+                let _ = kept_tx.send(());
+            }));
+            let mut slot = pending("mobile-state").unwrap();
+            slot.identity_origin = origin.clone();
+            slot.account = gateway_account(&origin);
+            slot.gateway.id = "gw-keychain".into();
+            slot.gateway.attempt = Arc::clone(&attempt);
+            slot.code_verifier = "verifier".into();
+            slot.enrolling = enrolling.clone();
+            replace_pending(slot).unwrap();
+            let app = tauri::test::mock_app();
+            app.manage(Arc::clone(&state));
+
+            crate::mobile_auth::suspend_mobile(app.handle()).unwrap();
+            assert!(signin_attempt_is_current("gw-keychain", &attempt));
+            let ticket = crate::mobile_auth::foreground_resume_ticket(app.handle()).unwrap();
+            assert_eq!(
+                crate::mobile_auth::complete_mobile_foreground_resume(app.handle(), ticket).await,
+                Ok(crate::mobile_auth::ResumeOutcome::Complete),
+            );
+            crate::mobile_auth::settle_mobile_outcome(
+                app.handle().clone(),
+                "gw-keychain",
+                &attempt,
+                crate::mobile_auth::MobileAuthOutcome::CallbackUrl(
+                    "chan://auth/callback?code=code&state=mobile-state".into(),
+                ),
+            );
+            assert!(!signin_attempt_is_current("gw-keychain", &attempt));
+            tokio::time::timeout(Duration::from_secs(10), kept_rx)
+                .await
+                .expect("callback settles after foreground resume")
+                .expect("credential keep notification");
+            assert!(attempt.credentials_kept(), "{wireguard}");
+            assert_eq!(read_stored_pat(&origin).unwrap().unwrap().id, "mobile-pat");
+            let row = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let row = state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .gateways
+                        .remove(0);
+                    if !wireguard || row.wireguard_pending_enrollment.is_none() {
+                        break row;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("WireGuard enrollment activation completes");
+            assert_eq!(row.wireguard_enrollment.is_some(), wireguard);
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            crate::mobile_auth::settle_mobile_outcome(
+                app.handle().clone(),
+                "gw-keychain",
+                &attempt,
+                crate::mobile_auth::MobileAuthOutcome::Cancelled,
+            );
+            assert!(
+                attempt.credentials_kept(),
+                "late dismissal must not undo the callback"
+            );
+            assert_eq!(read_stored_pat(&origin).unwrap().unwrap().id, "mobile-pat");
             clear_gateway_pat(&origin).unwrap();
             server.abort();
         }

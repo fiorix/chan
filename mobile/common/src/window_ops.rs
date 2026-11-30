@@ -477,17 +477,6 @@ mod tests {
                 "mobile boot must contain {required}"
             );
         }
-        const IOS_RS: &str = include_str!("../../ios/src/ios.rs");
-        for required in [
-            "with_webview",
-            "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",
-        ] {
-            assert!(IOS_RS.contains(required), "ios.rs must contain {required}");
-        }
-        assert!(
-            !IOS_RS.contains("[&*app, windows]"),
-            "ios.rs must enumerate scene windows rather than legacy UIApplication.windows"
-        );
     }
 
     fn test_record(library_id: &str, window_id: &str) -> chan_server::WindowRecord {

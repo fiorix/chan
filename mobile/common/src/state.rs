@@ -30,8 +30,9 @@ pub struct AppState {
     pub(crate) platform: OnceLock<Arc<dyn crate::MobilePlatform>>,
     pub(crate) selected_wireguard: Mutex<Option<crate::wireguard::Selected>>,
     pub(crate) navigation_epoch: AtomicU64,
-    /// Last committed URL for the single main WebView. Back handlers may run
-    /// on Android's Java UI thread and must not call the blocking URL getter.
+    /// Last requested navigation or finished load URL for the single main
+    /// WebView. Back handlers may run on Android's Java UI thread and must
+    /// not call the blocking URL getter.
     pub(crate) main_url: Mutex<Option<url::Url>>,
     /// Shared config handle. An `Arc<Mutex<...>>` (not a bare `Mutex`)
     /// so the launcher's config registries, installed into the embedded

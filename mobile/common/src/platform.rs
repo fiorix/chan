@@ -101,7 +101,8 @@ pub trait MobilePlatform: Send + Sync + 'static {
     /// Remove a credential; an already absent entry is success.
     fn clear_pat(&self, account: &str) -> Result<(), String>;
 
-    /// Install a platform back affordance after the main WebView exists.
+    /// Install a platform Back affordance after main exists and after each
+    /// finished main page load.
     fn on_main_webview_ready(&self) {}
 
     /// Register platform lifecycle delivery after shared setup completes.
