@@ -4729,7 +4729,7 @@ export async function closeWindowFromLastPane(opts: {
     await closeEmptiedWindow(opts);
     return;
   }
-  // The server can echo our discard before either request responds.
+  // The server can echo our discard before either discard request responds.
   markWindowClosePending();
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({

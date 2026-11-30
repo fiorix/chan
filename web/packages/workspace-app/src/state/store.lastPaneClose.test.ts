@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 test.each(["session", "library"] as const)(
-  "a self-close keeps its wording when the discard frame arrives before the %s request settles",
+  "a self-close keeps its wording when the discard frame arrives before the %s discard request settles",
   async (pending) => {
     const target = document.body.appendChild(document.createElement("div"));
     view = mount(SessionEndedOverlay, { target });
