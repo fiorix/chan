@@ -22,6 +22,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./terminal/backend", async (importOriginal) =>
   (await import("./__tests__/ghosttyTab")).ghosttyBackendModule(importOriginal));
 
+const caps = vi.hoisted(() => ({ workspace: true }));
+
+vi.mock("./state/windowCaps", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./state/windowCaps")>();
+  Object.assign(caps, actual.windowCaps);
+  return { ...actual, windowCaps: caps };
+});
+
 const host = vi.hoisted(() => ({ desktop: true }));
 
 vi.mock("./api/desktop", async (importOriginal) => ({
@@ -45,6 +53,7 @@ vi.mock("./state/store.svelte", async (importOriginal) => ({
 }));
 
 import { closeWindowRefusal, hideWindowFromCloseConfirm, reloadWindow, requestCloseWindow } from "./api/desktop";
+import { api } from "./api/client";
 import { closeCurrentLibraryWindow, resetScopedLibraryCapability } from "./api/libraryCommand";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
@@ -53,8 +62,9 @@ import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
 import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
-import { hasAnyTab, layout, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
+import { closeTab, hasAnyTab, layout, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
+import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
 import { discardWindowSession, persistLayoutToHash, ui } from "./state/store.svelte";
 import { connectionHealth, resetConnectionHealthForTests, setConnectionWatchStatus } from "./state/connectionHealth.svelte";
@@ -76,10 +86,14 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  caps.workspace = true;
   resolveCloseConfirm("cancel");
+  resolveConfirm(false);
   __resetWindowLifecycle();
   resetScopedLibraryCapability();
   ui.disconnectBlocking = false;
+  ui.terminalArmed = false;
   screensaver.locked = false;
   await settle();
   await unmountApp();
@@ -472,6 +486,45 @@ describe("Close pane on the window's last pane", () => {
     } finally {
       closeSpy.mockRestore();
     }
+  });
+
+  test("still discards an emptied standalone window after a pane close was cancelled while tabs changed", async () => {
+    await unmountApp();
+    caps.workspace = false;
+    ui.terminalArmed = false;
+    await mountApp();
+    const pane = resetLayout([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+    await settle();
+    await seatedGhostty();
+    expect(ui.terminalArmed).toBe(true);
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    // A tab can arrive while the confirmation is open, as from a routed open.
+    pane.tabs.push(fileTab({ id: "arrived", path: "README.md", content: "hello", saved: "hello" }));
+    await settle();
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await settle();
+    expect(pane.tabs.map((tab) => tab.id)).toEqual(["live-term", "arrived"]);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+
+    // Hold the save debounce: only the empty-window effect may discard here.
+    vi.useFakeTimers();
+    const saved = { layout: { k: "l", t: [{ k: "t", n: "Terminal" }] } };
+    await api.putSession(saved);
+    expect(await api.getSession()).toEqual(saved);
+
+    await closeTab(pane.id, "live-term", { force: true });
+    await settle();
+    expect(await api.getSession()).toEqual(saved);
+    await closeTab(pane.id, "arrived");
+    await settle();
+
+    expect(hasAnyTab()).toBe(false);
+    expect(await api.getSession(), "the emptied window no longer has a saved session").toBeNull();
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
 });
 

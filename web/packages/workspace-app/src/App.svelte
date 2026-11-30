@@ -1517,8 +1517,10 @@
   });
 
   $effect(() => {
-    if (windowCaps.workspace || !ui.terminalArmed || lastPaneCloseInFlight) return;
-    if (hasAnyTab() || wasWindowEmptiedByRemoteApply()) return;
+    if (windowCaps.workspace || !ui.terminalArmed) return;
+    // Keep tracking tabs while a last-pane confirmation is pending.
+    const occupied = hasAnyTab();
+    if (lastPaneCloseInFlight || occupied || wasWindowEmptiedByRemoteApply()) return;
     // Last terminal closed (^W / ^D / Cmd+W): the window is empty, which is a
     // discard -- delete its blob before the host destroys the window so it
     // leaves nothing in `cs window list`. But if the window emptied because its
