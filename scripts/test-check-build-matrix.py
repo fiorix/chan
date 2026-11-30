@@ -419,6 +419,33 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
             "TAURI_CLI_VERSION must be an exact X.Y.Z, found '^2'",
         ),
         (
+            "desktop/Makefile override defeats the exact pin",
+            "desktop/Makefile",
+            (
+                f"TAURI_CLI_VERSION ?= {pin}",
+                f"TAURI_CLI_VERSION ?= {pin}\noverride TAURI_CLI_VERSION := ^2",
+                1,
+            ),
+            "duplicate TAURI_CLI_VERSION assignment",
+        ),
+        (
+            "workflow copy replaced by cargo install",
+            ".github/workflows/release-desktop.yml",
+            (
+                "uses: taiki-e/install-action@v2\n        with:\n"
+                f"          tool: tauri-cli@{pin}",
+                "run: cargo install tauri-cli",
+                1,
+            ),
+            "cargo install tauri-cli bypasses the pinned install-action",
+        ),
+        (
+            "workflow copy uses a block scalar tool",
+            ".github/workflows/release-desktop.yml",
+            (f"tool: tauri-cli@{pin}", "tool: |", 1),
+            "install-action tool must be a scalar value",
+        ),
+        (
             "Cargo.lock tauri minor bumped ahead of TAURI_CLI_VERSION",
             "Cargo.lock",
             (f'version = "{matching_runtime}"', f'version = "{next_minor_runtime}"', 1),
@@ -445,7 +472,10 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
                 assert before in original, (label, target_rel, before)
                 mutated = original.replace(before, after, max_replace)
                 target_file.write_text(mutated, encoding="utf-8")
-                needle = after.splitlines()[0]
+                needle = next(
+                    (line for line in after.splitlines() if line.startswith("override ")),
+                    after.splitlines()[0],
+                )
                 line_no = next(
                     idx
                     for idx, line in enumerate(mutated.splitlines(), start=1)

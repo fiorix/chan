@@ -2077,7 +2077,10 @@ def check_tauri_cli_pin_tree(root: Path) -> None:
     desktop_makefile = _read_from(root, "desktop/Makefile")
     assignments: list[tuple[int, str]] = []
     for line_no, raw in enumerate(desktop_makefile.splitlines(), start=1):
-        match = re.match(r"^\s*TAURI_CLI_VERSION\s*(?:\?=|:=|=)\s*(.*?)\s*(?:#.*)?$", raw)
+        match = re.match(
+            r"^\s*(?:override\s+)?TAURI_CLI_VERSION\s*(?:\?=|:=|=)\s*(.*?)\s*(?:#.*)?$",
+            raw,
+        )
         if match:
             assignments.append((line_no, match.group(1).strip()))
     if not assignments:
@@ -2129,10 +2132,19 @@ def check_tauri_cli_pin_tree(root: Path) -> None:
                     f"{rel}:{step_line}: {subaction} floats; "
                     f"use taiki-e/install-action with tool: {expected_tool}"
                 )
+        for _job_line, run_line, command in workflow_run_lines(workflow):
+            if re.search(r"\bcargo\s+install\s+tauri-cli(?:\s|$)", command):
+                raise ContractError(
+                    f"{rel}:{run_line}: cargo install tauri-cli bypasses the pinned install-action"
+                )
         for _job_line, step_line, inputs in workflow_steps(workflow, "taiki-e/install-action"):
             if "tool" not in inputs:
                 continue
             raw_tool, tool_line = inputs["tool"]
+            if re.fullmatch(r"[|>][-+]?", raw_tool):
+                raise ContractError(
+                    f"{rel}:{tool_line}: install-action tool must be a scalar value"
+                )
             for item in (part for part in re.split(r"[,\s]+", raw_tool.strip()) if part):
                 if (
                     item == "tauri-cli"
