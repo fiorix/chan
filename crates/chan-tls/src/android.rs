@@ -1,7 +1,7 @@
 //! Android's system-only trust store, with the platform's removal markers.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -11,6 +11,7 @@ use rustls_native_certs::{CertificateResult, Error, ErrorKind};
 const APEX_STORE: &str = "/apex/com.android.conscrypt/cacerts";
 const LEGACY_STORE: &str = "/system/etc/security/cacerts";
 const USER_CONFIG_DIRECTORY: &str = "/data/misc/user";
+const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_os = "android")]
 pub(super) fn load_native_certs() -> CertificateResult {
@@ -84,9 +85,19 @@ fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
             }
         };
         let path = entry.path();
-        match entry.file_type() {
-            Ok(kind) if kind.is_file() => {}
-            Ok(_) => continue,
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                io_error(
+                    &mut result,
+                    &path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "not a regular certificate file",
+                    ),
+                );
+                continue;
+            }
             Err(error) => {
                 io_error(&mut result, &path, error);
                 continue;
@@ -97,13 +108,16 @@ fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
         let marker = removed.join(entry.file_name());
         match marker.try_exists() {
             Ok(false) => {}
-            Ok(true) => continue,
+            Ok(true) => {
+                tracing::debug!(path = %path.display(), "skipping removed Android system certificate");
+                continue;
+            }
             Err(error) => {
                 io_error(&mut result, &marker, error);
                 continue;
             }
         }
-        let bytes = match fs::read(&path) {
+        let bytes = match read_certificate(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 io_error(&mut result, &path, error);
@@ -114,6 +128,7 @@ fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
             Ok(cert) => cert,
             Err(rustls::pki_types::pem::Error::NoItemsFound) => CertificateDer::from(bytes),
             Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "skipping undecodable Android system certificate");
                 result.errors.push(Error {
                     context: "cannot decode Android system certificate",
                     kind: ErrorKind::Pem(error),
@@ -124,6 +139,7 @@ fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
         // CertificateDer also accepts arbitrary bytes. Validate DER before
         // reporting an anchor as loaded, including the non-PEM path.
         if let Err(error) = RootCertStore::empty().add(cert.clone()) {
+            tracing::warn!(path = %path.display(), %error, "skipping invalid Android system certificate");
             result.errors.push(Error {
                 context: "invalid Android system certificate",
                 kind: ErrorKind::Os(Box::new(error)),
@@ -135,7 +151,24 @@ fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
     result
 }
 
+fn read_certificate(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // The extra byte detects an oversized file without reading it whole,
+    // even if its length changes after the metadata check.
+    fs::File::open(path)?
+        .take((MAX_CERTIFICATE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CERTIFICATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Android system certificate exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn io_error(result: &mut CertificateResult, path: &Path, error: io::Error) {
+    tracing::warn!(path = %path.display(), %error, "skipping unreadable Android system certificate or store");
     result.errors.push(Error {
         context: "cannot read Android system certificate store",
         kind: ErrorKind::Io {
@@ -147,6 +180,7 @@ fn io_error(result: &mut CertificateResult, path: &Path, error: io::Error) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -201,6 +235,22 @@ mod tests {
     impl Drop for Store {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RestorePermissions(PathBuf, fs::Permissions);
+
+    impl RestorePermissions {
+        fn deny(path: &Path) -> Self {
+            let restore = Self(path.to_owned(), fs::metadata(path).unwrap().permissions());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            restore
+        }
+    }
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, self.1.clone()).unwrap();
         }
     }
 
@@ -348,7 +398,117 @@ mod tests {
         fs::create_dir(store.apex().join("not-a-file")).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.certs, [ca.cert]);
+        assert_eq!(loaded.errors.len(), 3);
+    }
+
+    #[test]
+    fn symlinks_follow_regular_files_and_keep_the_link_names_removals() {
+        let store = Store::new();
+        let ca = pki::ca("symlinked system root");
+        let target = store.0.join("system-root.pem");
+        fs::write(&target, ca.pem()).unwrap();
+        symlink(&target, store.apex().join("link.0")).unwrap();
+        let loaded = store.load();
+        assert!(loaded.errors.is_empty());
+        assert_eq!(loaded.certs.as_slice(), std::slice::from_ref(&ca.cert));
+        fs::write(store.user_config(0).join("cacerts-removed/link.0"), b"").unwrap();
+        assert!(store.load().certs.is_empty());
+    }
+
+    #[test]
+    fn broken_links_and_links_to_directories_are_reported() {
+        let store = Store::new();
+        symlink("missing", store.apex().join("broken.0")).unwrap();
+        symlink(store.legacy(), store.apex().join("directory.0")).unwrap();
+        let loaded = store.load();
+        assert!(loaded.certs.is_empty());
         assert_eq!(loaded.errors.len(), 2);
+        for name in ["broken.0", "directory.0"] {
+            assert!(loaded.errors.iter().any(|error| matches!(
+                &error.kind, ErrorKind::Io { path, .. } if path == &store.apex().join(name)
+            )));
+        }
+    }
+
+    #[test]
+    fn unreadable_apex_keeps_only_the_bundled_floor() {
+        let store = Store::new();
+        fs::write(store.legacy().join("root.0"), pki::ca("older root").pem()).unwrap();
+        let apex = store.apex();
+        let _restore = RestorePermissions::deny(&apex);
+        assert_eq!(
+            fs::read_dir(&apex).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "the fixture must deny directory listing by this non-root test user"
+        );
+        let loaded = store.load();
+        assert!(loaded.certs.is_empty());
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(matches!(&loaded.errors[0].kind, ErrorKind::Io { path, .. } if path == &apex));
+        let roots = platform::roots_with_floor(loaded.certs);
+        assert_eq!(roots.system, 0);
+        assert_eq!(roots.store.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[test]
+    fn unreadable_file_is_reported_beside_valid_roots() {
+        let store = Store::new();
+        let ca = pki::ca("readable root");
+        fs::write(store.apex().join("readable.0"), ca.pem()).unwrap();
+        let denied = store.apex().join("unreadable.0");
+        fs::write(&denied, pki::ca("unreadable root").pem()).unwrap();
+        let _restore = RestorePermissions::deny(&denied);
+        assert_eq!(
+            fs::read(&denied).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "the fixture must deny a plain read by this non-root test user"
+        );
+        let loaded = store.load();
+        assert_eq!(loaded.certs, [ca.cert]);
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(matches!(&loaded.errors[0].kind, ErrorKind::Io { path, .. } if path == &denied));
+    }
+
+    #[test]
+    fn pem_followed_by_androids_text_dump_loads() {
+        let store = Store::new();
+        let ca = pki::ca("system root with text dump");
+        fs::write(
+            store.apex().join("root.0"),
+            format!(
+                "{}Certificate:\n    Data:\n        Version: 3 (0x2)\n",
+                ca.pem()
+            ),
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert!(loaded.errors.is_empty());
+        assert_eq!(loaded.certs, [ca.cert]);
+    }
+
+    #[test]
+    fn certificate_files_are_limited_to_one_mebibyte() {
+        let store = Store::new();
+        let ca = pki::ca("root at size limit");
+        let mut bytes = ca.pem().into_bytes();
+        bytes.resize(1024 * 1024, b' ');
+        let path = store.apex().join("root.0");
+        fs::write(&path, &bytes).unwrap();
+        let loaded = store.load();
+        assert!(loaded.errors.is_empty());
+        assert_eq!(loaded.certs, [ca.cert]);
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        let loaded = store.load();
+        assert!(
+            loaded.certs.is_empty(),
+            "an oversized PEM prefix must not be trusted"
+        );
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(
+            matches!(&loaded.errors[0].kind, ErrorKind::Io { inner, path: failed }
+            if inner.kind() == io::ErrorKind::InvalidData && failed == &path)
+        );
     }
 
     #[test]
