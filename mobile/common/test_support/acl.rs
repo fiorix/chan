@@ -266,13 +266,6 @@ pub fn assert_generated_context_acl(
     let other = WebviewWindowBuilder::new(
         app,
         "other",
-        WebviewUrl::External(GATEWAY_PAGE.parse().unwrap()),
-    )
-    .build()
-    .unwrap();
-    let other_loopback = WebviewWindowBuilder::new(
-        app,
-        "other-loopback",
         WebviewUrl::External(LOOPBACK_PAGE.parse().unwrap()),
     )
     .build()
@@ -291,7 +284,7 @@ pub fn assert_generated_context_acl(
             "launcher must allow {allowed}"
         );
         assert!(
-            !invoke_allowed(&other_loopback, LOOPBACK_PAGE, allowed),
+            !invoke_allowed(&other, LOOPBACK_PAGE, allowed),
             "non-main loopback window must deny {allowed}"
         );
     }
