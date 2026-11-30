@@ -14,6 +14,10 @@ chan-desktop requires macOS 14 (Sonoma) or later. Its self-updater refuses an up
 
 Requirements: stable Rust (pinned in `rust-toolchain.toml`) and npm for the embedded web build. The Makefile builds the embedded web bundle (`web/dist`) and installs the pinned `tauri-cli` version under the repository's `.build-tools/tauri-cli` unless `cargo-tauri` on `$PATH` or under `.build-tools` already reports that version.
 
+Linux AppImage builds also require Python 3 and curl, with network access the first time the tools are seeded. [`packaging/desktop/linuxdeploy-tools.json`](../packaging/desktop/linuxdeploy-tools.json) pins AppRun, linuxdeploy, its AppImage plugin, and the type 2 runtime for each architecture by URL and SHA-256. [`seed-linuxdeploy-tools.py`](../packaging/desktop/seed-linuxdeploy-tools.py) verifies the downloads and places them under `.build-tools/tauri-appimage-cache`; the Makefile passes that isolated cache and the pinned runtime to Tauri, then checks for unexpected AppRun and AppImage filenames in the bundler's tool cache. A later build re-verifies the pristine source copies and restores linuxdeploy after the bundler modifies it.
+
+When bumping `tauri-cli`, inspect the new `tauri-bundler` AppImage cache names and its runtime handoff, update the manifest and seeder contract together, then run `make build-matrix-check` and a network-disabled AppImage bundle after seeding. A changed cache name must fail the post-bundle verification until the pins are updated.
+
 ```bash
 make dev      # cargo tauri dev (launch the desktop app in dev mode)
 make build    # cargo tauri build (release bundle for the host platform)

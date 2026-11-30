@@ -15,6 +15,11 @@
       "name": "linuxdeploy-plugin-appimage.AppImage",
       "url": "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage",
       "sha256": "992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3"
+    },
+    {
+      "name": "runtime-x86_64",
+      "url": "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
+      "sha256": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
     }
   ],
   "aarch64": [
@@ -32,6 +37,11 @@
       "name": "linuxdeploy-plugin-appimage.AppImage",
       "url": "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-aarch64.AppImage",
       "sha256": "83c292149274965a865dcd44c135cfca8ba28c6b7de3eb628d4b8b5f248af17c"
+    },
+    {
+      "name": "runtime-aarch64",
+      "url": "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-aarch64",
+      "sha256": "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
     }
   ]
 }

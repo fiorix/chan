@@ -93,16 +93,20 @@ build: tauri-cli web
 	if [ "$$(uname -s)" = Linux ]; then \
 	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" || exit; \
 	    export XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"; \
+	    export LDAI_RUNTIME_FILE="$(TAURI_APPIMAGE_CACHE_HOME)/runtime/runtime-$$(uname -m)"; \
 	fi; \
 	if [ "$$(uname -s)" = Linux ] && [ "$${version#*-}" != "$$version" ]; then \
 	    suffix="$${version#*-}"; \
 	    printf 'desktop bundle: candidate %s, RPM release 0~%s\n' "$$version" "$$suffix"; \
 	    override="$$(printf '{"version":"%s","bundle":{"linux":{"rpm":{"release":"0~%s"}}}}' "$${version%%-*}" "$$suffix")"; \
 	    cd src-tauri && $(TAURI) build --bundles deb,appimage && \
-	    $(TAURI) bundle --bundles rpm --config "$$override"; \
+	    $(TAURI) bundle --bundles rpm --config "$$override" || exit; \
 	else \
 	    printf 'desktop bundle: single build %s\n' "$$version"; \
-	    cd src-tauri && $(TAURI) build; \
+	    cd src-tauri && $(TAURI) build || exit; \
+	fi; \
+	if [ "$$(uname -s)" = Linux ]; then \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache; \
 	fi
 
 windows-installer: tauri-cli web
@@ -124,7 +128,10 @@ ci-linux: ci-linux-prereqs tauri-cli $(CI_WEB_PREREQ)
 	    echo "error: desktop ci-linux requires a native Linux host"; exit 1; \
 	}
 	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"
-	cd src-tauri && XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)" $(TAURI) build --bundles appimage
+	cd src-tauri && XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)" \
+	    LDAI_RUNTIME_FILE="$(TAURI_APPIMAGE_CACHE_HOME)/runtime/runtime-$$(uname -m)" \
+	    $(TAURI) build --bundles appimage
+	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache
 	@appimage="$$(find "$(BUNDLE_DIR)/appimage" -name '*.AppImage' \
 	    -type f -print -quit)"; \
 	    [ -n "$$appimage" ] \

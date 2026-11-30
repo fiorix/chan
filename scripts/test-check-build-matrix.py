@@ -429,6 +429,26 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
             "duplicate TAURI_CLI_VERSION assignment",
         ),
         (
+            "desktop/Makefile export defeats the exact pin",
+            "desktop/Makefile",
+            (
+                f"TAURI_CLI_VERSION ?= {pin}",
+                f"TAURI_CLI_VERSION ?= {pin}\nexport TAURI_CLI_VERSION := ^2",
+                1,
+            ),
+            "duplicate TAURI_CLI_VERSION assignment",
+        ),
+        (
+            "desktop/Makefile double-colon assignment defeats the exact pin",
+            "desktop/Makefile",
+            (
+                f"TAURI_CLI_VERSION ?= {pin}",
+                f"TAURI_CLI_VERSION ?= {pin}\nTAURI_CLI_VERSION ::= ^2",
+                1,
+            ),
+            "duplicate TAURI_CLI_VERSION assignment",
+        ),
+        (
             "workflow copy replaced by cargo install",
             ".github/workflows/release-desktop.yml",
             (
@@ -443,6 +463,51 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
             "workflow copy uses a block scalar tool",
             ".github/workflows/release-desktop.yml",
             (f"tool: tauri-cli@{pin}", "tool: |", 1),
+            "install-action tool must be a scalar value",
+        ),
+        (
+            "workflow copy replaced by cargo install with flags",
+            ".github/workflows/release-desktop.yml",
+            (
+                "uses: taiki-e/install-action@v2\n        with:\n"
+                f"          tool: tauri-cli@{pin}",
+                "run: cargo install --locked tauri-cli",
+                1,
+            ),
+            "cargo install tauri-cli bypasses the pinned install-action",
+        ),
+        (
+            "workflow copy replaced by floating cargo install",
+            ".github/workflows/release-desktop.yml",
+            (
+                "uses: taiki-e/install-action@v2\n        with:\n"
+                f"          tool: tauri-cli@{pin}",
+                "run: cargo install tauri-cli@^2",
+                1,
+            ),
+            "cargo install tauri-cli bypasses the pinned install-action",
+        ),
+        (
+            "workflow copy replaced by cargo binstall",
+            ".github/workflows/release-desktop.yml",
+            (
+                "uses: taiki-e/install-action@v2\n        with:\n"
+                f"          tool: tauri-cli@{pin}",
+                "run: cargo binstall -y tauri-cli",
+                1,
+            ),
+            "cargo binstall tauri-cli bypasses the pinned install-action",
+        ),
+        (
+            "workflow tool value on a following line",
+            ".github/workflows/release-desktop.yml",
+            (f"tool: tauri-cli@{pin}", "tool:\n            tauri-cli@2", 1),
+            "install-action tool must be a scalar value",
+        ),
+        (
+            "workflow tool in a flow mapping",
+            ".github/workflows/release-desktop.yml",
+            (f"with:\n          tool: tauri-cli@{pin}", "with: { tool: tauri-cli@2 }", 1),
             "install-action tool must be a scalar value",
         ),
         (
@@ -473,7 +538,7 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
                 mutated = original.replace(before, after, max_replace)
                 target_file.write_text(mutated, encoding="utf-8")
                 needle = next(
-                    (line for line in after.splitlines() if line.startswith("override ")),
+                    (line for line in after.splitlines()[1:] if "TAURI_CLI_VERSION" in line),
                     after.splitlines()[0],
                 )
                 line_no = next(
@@ -529,7 +594,39 @@ def check_appimage_workflow_cases() -> tuple[int, int]:
             "      - name: Sign the AppImage updater payload\n",
             "      - if: matrix.package_arch == 'arm64'\n        name: Sign the AppImage updater payload\n",
         ),
+        (
+            "release refuses a later step-level architecture condition",
+            release,
+            "      - name: Sign the AppImage updater payload\n        working-directory: chan\n",
+            "      - name: Sign the AppImage updater payload\n"
+            "        if: matrix.package_arch == 'amd64'\n        working-directory: chan\n",
+        ),
+        (
+            "release refuses a check hidden inside a shell condition",
+            release,
+            check,
+            '          if false; then\n            scripts/check-desktop-entries.py --appimage "$payload"\n          fi\n',
+        ),
+        (
+            "release refuses set +e before the check",
+            release,
+            check,
+            '          set +e\n          scripts/check-desktop-entries.py --appimage "$payload"\n',
+        ),
+        (
+            "release refuses a sign step that continues on error",
+            release,
+            "      - name: Sign the AppImage updater payload\n        working-directory: chan\n",
+            "      - name: Sign the AppImage updater payload\n"
+            "        continue-on-error: true\n        working-directory: chan\n",
+        ),
         ("manual Linux dry run refuses a missing check", desktop, check, ""),
+        (
+            "manual Linux dry run refuses a check hidden inside a shell condition",
+            desktop,
+            check,
+            '          if false; then\n            scripts/check-desktop-entries.py --appimage "$payload"\n          fi\n',
+        ),
         ("manual Linux dry run needs desktop-file-utils", desktop, "            desktop-file-utils\n", ""),
     )
     failures = 0
