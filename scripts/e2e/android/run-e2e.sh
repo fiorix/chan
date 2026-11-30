@@ -379,7 +379,7 @@ run_probe_red() {
         node "$IOS_E2E_DIR/ios-wireguard-oracle.mjs" window-url \
         "http://alice--0123456789ab.p1.localtest.me:8080/api/notes/index.html?w=w-1&h=0123456789abcdef0123456789abcdef&client_name=attacker" \
         '{"windowId":"w-1","kind":"workspace"}'
-    expect_red_match probe-oracle-bad-peer 'expected peer|missing|peer' \
+    expect_red_match probe-oracle-bad-peer 'expected /probe to reach p2' \
         node -e "
         import('$IOS_E2E_DIR/ios-wireguard-oracle.mjs').then(({ verifyPeerRouting }) => {
             verifyPeerRouting({ p1: [], p2: [] }, { p1: [], p2: [] }, 'p2', '/probe');

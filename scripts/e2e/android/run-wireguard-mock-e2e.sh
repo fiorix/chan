@@ -399,7 +399,7 @@ fi
 
 if [ "$PROBE_RED" = 1 ]; then
     if [ "$HARNESS_RC" -ne 0 ]; then
-        if [ "$USE_RUST_HARNESS" = 0 ] && ! grep -Fq 'redeem failed with HTTP 410' "$WORK/harness.log"; then
+        if [ "$MODE" != "s5" ] && [ "$HAS_ANDROID_HARNESS" -eq 0 ] && ! grep -Fq 'redeem failed with HTTP 410' "$WORK/harness.log"; then
             echo "verdict $VERDICT_TIER wg-live-probe-red 2 PREREQ probe-red failed for an unexpected reason (see $WORK/harness.log)" >&2
             cat "$WORK/harness.log" >&2
             exit 2
