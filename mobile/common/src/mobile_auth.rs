@@ -115,7 +115,7 @@ pub fn settle_mobile_outcome<R: tauri::Runtime>(
     }
 }
 
-/// The app handle app boot setup (`ios.rs`) stashes for the bridge-open path,
+/// The app handle mobile boot setup stashes for the bridge-open path,
 /// which runs without one. Set once; an open before setup completes refuses
 /// instead of navigating nowhere.
 static MOBILE_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -659,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn mobile_open_refuses_before_app_setup_stashes_handle() {
-        // App boot setup (ios.rs) stashes MOBILE_APP on iOS; in a host unit
+        // Mobile boot setup stashes MOBILE_APP on device; in a host unit
         // test MOBILE_APP is unset, so the open refuses before touching the
         // connection.
         let (_dir, state) = crate::gateway::tests::pat_load_test_state("https://id.example");

@@ -20,7 +20,7 @@ use crate::gateway::GatewayManager;
 
 /// Reconnect hook for a rostered row whose registration moved proxy
 /// nodes: fires the normal connect flow for one synthesized row id.
-/// The roster poll cannot see the concrete `AppHandle`, so the iOS boot
+/// The roster poll cannot see the concrete `AppHandle`, so mobile boot
 /// fills this cell once Tauri setup runs.
 pub type DevserverReconnectHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -109,7 +109,7 @@ pub struct AppState {
     /// live-state projection) and every gateway operation.
     pub gateway_manager: Arc<GatewayManager>,
     /// Windows hidden ("buried") by a hide gesture, in bury order
-    /// (most recent last). On iOS the single webview is never buried;
+    /// (most recent last). On mobile the single webview is never buried;
     /// the list exists so the window-ops label resolution and the
     /// last-shown guard read the same state as on desktop.
     pub buried_windows: Mutex<Vec<BuriedWindow>>,

@@ -39,10 +39,11 @@
 //! first redeem, and never logged (the settle path has no request
 //! logging by construction).
 //!
-//! Keychain layout: service `chan-desktop`, one account per gateway
-//! identity origin (`gateway:<origin>`, see `gateway_account`). Value
-//! is JSON `{id, secret, label, expires_at}`; the token id names the
-//! token in logs, since a revoke presents the secret itself.
+//! Platform credential storage uses one account per gateway identity
+//! origin (`gateway:<origin>`, see `gateway_account`). iOS uses the
+//! `chan-desktop` Keychain service; Android uses its Keystore adapter.
+//! The stored value is JSON `{id, secret, label, expires_at}`; the token
+//! id names the token in logs, since a revoke presents the secret itself.
 //!
 //! There is no user-facing sign-out. A gateway that answers 401 has
 //! its entry dropped (`clear_gateway_pat`) so the next connect falls
@@ -641,7 +642,7 @@ fn launch_signin<R: tauri::Runtime>(
         let _ = (&url, shutdown_rx);
         clear_gateway_signin(id, attempt);
         crate::gateway::withdraw_pending_signin(app_state, id, attempt);
-        Err("presenting the sign-in sheet is only supported on iOS".to_string())
+        Err("presenting mobile sign-in is only supported on iOS and Android".to_string())
     }
 }
 
@@ -2852,13 +2853,26 @@ pub(crate) mod tests {
             let app = tauri::test::mock_app();
             app.manage(Arc::clone(&state));
 
+            let fabric = state.gateway_manager.fabric.get().unwrap();
+            let before_suspend = fabric.resume_ticket();
             crate::mobile_auth::suspend_mobile(app.handle()).unwrap();
+            let suspended = fabric.resume_ticket();
+            assert_ne!(
+                suspended, before_suspend,
+                "backgrounding advances the epoch"
+            );
+            assert_eq!(suspended & 1, 1, "backgrounding parks protected routes");
+            assert!(crate::gateway::is_roster_poll_suspended(&state));
             assert!(signin_attempt_is_current("gw-keychain", &attempt));
             let ticket = crate::mobile_auth::foreground_resume_ticket(app.handle()).unwrap();
             assert_eq!(
                 crate::mobile_auth::complete_mobile_foreground_resume(app.handle(), ticket).await,
                 Ok(crate::mobile_auth::ResumeOutcome::Complete),
             );
+            assert_eq!(fabric.resume_ticket() & 1, 0, "foregrounding unparks");
+            assert!(!crate::gateway::is_roster_poll_suspended(&state));
+            // Redemption runs on Tauri's runtime and uses real loopback I/O.
+            tokio::time::resume();
             crate::mobile_auth::settle_mobile_outcome(
                 app.handle().clone(),
                 "gw-keychain",
@@ -2894,6 +2908,9 @@ pub(crate) mod tests {
             .expect("WireGuard enrollment activation completes");
             assert_eq!(row.wireguard_enrollment.is_some(), wireguard);
 
+            let successor = Arc::new(GatewayAttempt::default());
+            install_pending_for_test("gw-keychain", &successor);
+            tokio::time::pause();
             tokio::time::advance(Duration::from_secs(1)).await;
             crate::mobile_auth::settle_mobile_outcome(
                 app.handle().clone(),
@@ -2902,10 +2919,15 @@ pub(crate) mod tests {
                 crate::mobile_auth::MobileAuthOutcome::Cancelled,
             );
             assert!(
+                signin_attempt_is_current("gw-keychain", &successor),
+                "late dismissal must not consume a successor browser slot"
+            );
+            assert!(
                 attempt.credentials_kept(),
                 "late dismissal must not undo the callback"
             );
             assert_eq!(read_stored_pat(&origin).unwrap().unwrap().id, "mobile-pat");
+            assert!(take_pending_for_test());
             clear_gateway_pat(&origin).unwrap();
             server.abort();
         }

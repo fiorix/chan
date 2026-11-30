@@ -628,7 +628,7 @@ fn build_test_wireguard_client(no_redirect: bool) -> Result<reqwest::Client, Str
 
 /// Reuse one process-wide HTTP client so devserver polls and requests share keep-alive connection pools. Cloning the client shares its pool rather than opening an independent one. Memoize the build result, including TLS initialization failures, so every caller sees the same initialization outcome without repeated build attempts.
 ///
-/// iOS setup installs the stable proxy before any request. The builder refuses
+/// Mobile setup installs the stable proxy before any request. The builder refuses
 /// an earlier call, so initialization cannot silently cache a direct client.
 fn http_client() -> Result<reqwest::Client, String> {
     #[cfg(test)]
