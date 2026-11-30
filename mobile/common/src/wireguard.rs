@@ -964,9 +964,23 @@ pub struct AccessGuard {
     id: String,
     gateway: String,
     generation: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    test_epoch: Option<(String, Arc<AtomicU64>)>,
 }
 
 impl AccessGuard {
+    /// Construct a synthetic protected origin for cookie epoch tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_epoch(origin: &str, epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            state: Weak::new(),
+            id: String::new(),
+            gateway: String::new(),
+            generation: 0,
+            test_epoch: Some((origin.to_string(), epoch)),
+        }
+    }
+
     pub(crate) fn new(
         state: &Arc<crate::AppState>,
         id: &str,
@@ -988,6 +1002,8 @@ impl AccessGuard {
             id: id.into(),
             gateway: gateway.into(),
             generation,
+            #[cfg(any(test, feature = "test-support"))]
+            test_epoch: None,
         }))
     }
 
@@ -1002,6 +1018,10 @@ impl AccessGuard {
 
     /// Capture the current foreground epoch before a native write.
     pub fn epoch(&self) -> Result<u64, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((_, epoch)) = &self.test_epoch {
+            return Ok(epoch.load(Ordering::Acquire) & !1);
+        }
         let state = self.state.upgrade().ok_or("WireGuard: connection closed")?;
         let fabric = state
             .gateway_manager
@@ -1021,6 +1041,13 @@ impl AccessGuard {
 
     /// Verify this connection still owns the protected origin.
     pub fn check(&self, origin: &str) -> Result<(), String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((expected, epoch)) = &self.test_epoch {
+            if origin != expected || epoch.load(Ordering::Acquire) & 1 != 0 {
+                return Err("WireGuard: protected origin is unavailable".into());
+            }
+            return Ok(());
+        }
         let state = self.state.upgrade().ok_or("WireGuard: connection closed")?;
         if state.native_policy_generation(&self.id) != self.generation {
             return Err("WireGuard: connection was superseded".into());
