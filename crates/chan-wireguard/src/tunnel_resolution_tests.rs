@@ -1604,18 +1604,25 @@ async fn a_changed_answer_gets_only_a_handshake_while_the_session_is_fresh() {
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    clock::advance(Duration::from_secs(121));
+    settle_peers(&f.a, &f.b).await;
+    let h0 = f.a.progress().initiator_handshakes;
+    advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
-    until(|| fresh_handshake(&f.a, REKEY_TIMEOUT)).await;
+    until_progress(&f.a, "first rekey completes", |p| {
+        p.initiator_handshakes > h0
+    })
+    .await;
+    assert!(matches!(f.a.status().handshake, HandshakeState::Live(_)));
     query.send(Ok(dead.local_addr().unwrap())).unwrap();
-    tokio::time::sleep(2 * TICK).await;
+    wait_ticks(&f.a, 2).await;
     assert!(drain(&dead).is_empty(), "a late answer starts no handshake");
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange after late answer").await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(relay.old)).unwrap();
     initiation(&dead).await;
     assert_eq!(f.a.status().endpoint, Some(relay.old));
-    exchange(&mut a, &mut b).await;
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange after probe to dead").await;
     for datagram in drain(&dead) {
         assert!(is_initiation(&datagram), "data reached the dead address");
     }
