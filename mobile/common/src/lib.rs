@@ -71,13 +71,17 @@ pub(crate) const CHAN_IOS_BUILD_ID: &str = match option_env!("CHAN_IOS_BUILD_ID"
 /// Error marker for native access that requires an explicit trust grant.
 pub(crate) const NATIVE_TRUST_REQUIRED: &str = "native_trust_required";
 
-/// Process-wide tracing: `CHAN_LOG` wins, else warnings everywhere
-/// and info from this crate, to stderr (the iOS console).
+/// Process-wide tracing: `CHAN_LOG` wins, else warnings everywhere and info
+/// from the shared and platform crates, to stderr (the platform console).
+fn default_log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new("warn,chan_mobile=info,app=info,chan_android=info")
+}
+
 pub(crate) fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("CHAN_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
+                .unwrap_or_else(|_| default_log_filter()),
         )
         .with_writer(std::io::stderr)
         .init();
