@@ -1976,13 +1976,10 @@ pub struct AttachHandle {
     /// continues its view too. Any other attach on the alternate screen
     /// replays nothing and gets [`ALT_SCREEN_ATTACH_PRELUDE`].
     pub continues_view: bool,
-    /// The client echoed a generation that is neither the live one nor the
-    /// one a lossy restore continues. Its screen is taken to show a program
-    /// this life never ran, so it gets a terminal reset ahead of this life's
-    /// session frame, as a live socket gets at a restart. That is most often
-    /// an earlier life's client; a client of the process from before a lossy
-    /// restore and a further restore gets the reset too, while its program
-    /// may still run.
+    /// The client's echoed generation requires replacing its kept view:
+    /// another life, or the predecessor of a lossy restore whose whole ring
+    /// cannot be appended to that view. The route resets the terminal ahead
+    /// of the session frame, even for an empty replay or zero missed bytes.
     pub stale_generation: bool,
 }
 
@@ -3557,7 +3554,8 @@ impl Registry {
     /// its view ([`AttachHandle::continues_view`]). Any other generation
     /// replays from the start: the generation of the process a lossy
     /// restore came from with a missed count when its cursor is past the
-    /// restore, and any other one marked [`AttachHandle::stale_generation`].
+    /// restore. Both it and any other non-live generation are marked
+    /// [`AttachHandle::stale_generation`] to replace the kept view.
     /// A cursor past the ring's end also replays from the start, with a
     /// missed count. The resume is chosen against the session the attach
     /// takes, so a restart after that choice reaches the handle as
@@ -6562,7 +6560,12 @@ impl Session {
             mode_reassert,
             replay_screen,
             continues_view: matches!(resume, Resume::Live(_)),
-            stale_generation: matches!(resume, Resume::OtherLife),
+            stale_generation: match resume {
+                Resume::OtherLife => true,
+                #[cfg(target_os = "linux")]
+                Resume::PastLossyRestore { .. } => true,
+                _ => false,
+            },
         }
     }
 
@@ -17697,8 +17700,8 @@ mod tests {
                 "the notice counts the bytes past the restore"
             );
             assert!(
-                !ahead.stale_generation,
-                "the restore continues the previous process's program, so its view keeps its screen"
+                ahead.stale_generation,
+                "the whole-ring answer replaces the previous process's kept view"
             );
             drop(ahead);
 
@@ -17777,7 +17780,7 @@ mod tests {
                 "a cursor past the restore names the screen the restored bytes, which switch \
                  none, leave"
             );
-            assert!(!ahead.stale_generation);
+            assert!(ahead.stale_generation);
             drop(ahead);
 
             let behind = resume(Some(800));
@@ -17794,7 +17797,7 @@ mod tests {
                 behind.replay_screen, None,
                 "a cursor the restore honours names no screen"
             );
-            assert!(!behind.stale_generation);
+            assert!(behind.stale_generation);
             drop(behind);
 
             let bare = resume(None);
