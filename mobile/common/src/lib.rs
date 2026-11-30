@@ -1066,35 +1066,39 @@ fn spawn_rostered_devserver_poll(
                         changed = true;
                     }
                     if let Some(Ok(windows)) = win_res {
-                        if let Some(lib_id) = windows.first().map(|w| w.library_id.clone()) {
-                            state.devserver_feed.seed_library_id(id.clone(), lib_id);
-                        }
                         let mut snap = snapshot.lock().unwrap();
-                        if snap.windows != windows {
-                            snap.windows = windows;
-                            changed = true;
+                        if !snap.feed_open {
+                            if let Some(lib_id) = windows.first().map(|w| w.library_id.clone()) {
+                                state.devserver_feed.seed_library_id(id.clone(), lib_id);
+                            }
+                            if snap.windows != windows {
+                                snap.windows = windows;
+                                changed = true;
+                            }
                         }
                     }
                     if let Some(Ok(tmux_connections)) = tmux_res {
-                        if state
+                        let needs_library_id = state
                             .devserver_feed
                             .library_id_of(&id)
                             .as_deref()
                             .unwrap_or("")
-                            .is_empty()
-                        {
-                            if let Some(lib_id) = tmux_connections
-                                .first()
-                                .map(|t| t.library_id.clone())
-                                .filter(|lib_id| !lib_id.is_empty())
-                            {
-                                state.devserver_feed.seed_library_id(id.clone(), lib_id);
-                            }
-                        }
+                            .is_empty();
                         let mut snap = snapshot.lock().unwrap();
-                        if snap.tmux_connections != tmux_connections {
-                            snap.tmux_connections = tmux_connections;
-                            changed = true;
+                        if !snap.feed_open {
+                            if needs_library_id {
+                                if let Some(lib_id) = tmux_connections
+                                    .first()
+                                    .map(|t| t.library_id.clone())
+                                    .filter(|lib_id| !lib_id.is_empty())
+                                {
+                                    state.devserver_feed.seed_library_id(id.clone(), lib_id);
+                                }
+                            }
+                            if snap.tmux_connections != tmux_connections {
+                                snap.tmux_connections = tmux_connections;
+                                changed = true;
+                            }
                         }
                     }
                     let library_id = state.devserver_feed.library_id_of(&id);
@@ -2258,6 +2262,96 @@ mod tests {
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_poll_does_not_replace_a_feed_opened_during_fetch() {
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_handler = Arc::clone(&release);
+        let router = axum::Router::new()
+            .route(
+                "/api/library/workspaces",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(move || {
+                    let release = Arc::clone(&release_handler);
+                    let entered = entered_tx.clone();
+                    async move {
+                        let _ = entered.send(());
+                        release.notified().await;
+                        axum::Json(vec![sample_remote_record(
+                            "lib-stale",
+                            "w-stale",
+                            chan_server::WindowKind::Workspace,
+                        )])
+                    }
+                }),
+            )
+            .route(
+                "/api/library/tmux",
+                axum::routing::get(|| async {
+                    axum::Json(Vec::<chan_server::TmuxConnectionRecord>::new())
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (_dir, state) = test_state();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let gateway = devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin,
+            "pat-poll".into(),
+        );
+        gateway.seed_fresh_session_for_test("csrf-poll");
+        let conn = devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            token: String::new(),
+            name: "poll-box".into(),
+            gateway: Some(Box::new(gateway)),
+        };
+        let id = "gw:poll-race".to_string();
+        state.devservers.set(id.clone(), conn.clone());
+        let snapshot = Arc::new(Mutex::new(state::DevserverWindowSnapshot::default()));
+        state
+            .devserver_feed
+            .register_windows(id.clone(), Arc::clone(&snapshot));
+        let cancel = state.replace_devserver_cancel(&id);
+        spawn_rostered_devserver_poll(
+            Arc::clone(&state),
+            id,
+            conn,
+            Arc::clone(&snapshot),
+            Vec::new(),
+            cancel.clone(),
+        );
+        state.devserver_poll_resync.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("workspace poll reached the window fetch")
+            .expect("window fetch signal");
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.feed_open = true;
+            snap.windows = vec![sample_remote_record(
+                "lib-live",
+                "w-live",
+                chan_server::WindowKind::Workspace,
+            )];
+        }
+        release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(snapshot.lock().unwrap().windows[0].window_id, "w-live");
+        cancel.cancel();
+        server.abort();
     }
 
     async fn install_test_embedded(
