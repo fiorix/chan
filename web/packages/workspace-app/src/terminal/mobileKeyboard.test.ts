@@ -831,6 +831,7 @@ const textareaValueDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.pr
 
 class BlinkIme {
   comp: { start: number; text: string } | null = null;
+  syncEnd: "confirm" | "cancel" | null = null;
   #engineWrite = false;
   log: string[] = [];
 
@@ -845,8 +846,17 @@ class BlinkIme {
         const before = textareaValueDesc.get!.call(el);
         textareaValueDesc.set!.call(el, v);
         if (!self.#engineWrite && v !== before && self.comp) {
+          const text = self.comp.text;
           self.comp = null;
           self.log.push("page-write-dropped-composition");
+          if (self.syncEnd) {
+            el.dispatchEvent(
+              new CompositionEvent("compositionend", {
+                data: self.syncEnd === "confirm" ? text : "",
+                bubbles: true,
+              }),
+            );
+          }
         }
       },
     });
@@ -1360,5 +1370,246 @@ describe("Chromium-ordered IME latch walks and boundary guards", () => {
     expect(committed).toEqual(["xy"]);
 
     cleanup();
+  });
+});
+
+class HostIme {
+  node: Text | null = null;
+  text = "";
+
+  constructor(readonly host: HTMLElement) {}
+
+  alive(): boolean {
+    return this.node !== null && this.node.isConnected;
+  }
+
+  #key(type: "keydown" | "keyup"): void {
+    const ev = new KeyboardEvent(type, { key: "Unidentified", bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "keyCode", { value: 229 });
+    this.host.dispatchEvent(ev);
+  }
+
+  setComposingText(text: string): void {
+    this.#key("keydown");
+    if (!this.alive()) {
+      this.node = null;
+      this.host.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    }
+    this.host.dispatchEvent(new CompositionEvent("compositionupdate", { data: text, bubbles: true }));
+    this.host.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: text,
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    if (!this.node) {
+      this.node = document.createTextNode(text);
+      this.host.appendChild(this.node);
+    } else {
+      this.node.data = text;
+    }
+    this.text = text;
+    this.host.dispatchEvent(
+      new InputEvent("input", { inputType: "insertCompositionText", data: text, isComposing: true, bubbles: true }),
+    );
+    this.#key("keyup");
+  }
+
+  finish(): void {
+    if (!this.alive()) return;
+    this.node = null;
+    this.host.dispatchEvent(new CompositionEvent("compositionend", { data: this.text, bubbles: true }));
+  }
+}
+
+describe("Follow-up IME latch paths (host composition, repeated locked keys, and sync-end hardening)", () => {
+  test("P1 locked Ctrl sends the same composing letter twice without stale marker suppression", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.ime.setComposingText("a");
+      r.ime.setComposingText("a");
+      expect(r.sent).toEqual(["\x01", "\x01"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P4 host composition in flight at arm flushes even when the focus move emits no compositionend", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.host.focus();
+      const hostIme = new HostIme(r.host);
+      hostIme.setComposingText("h");
+      hostIme.setComposingText("he");
+      hostIme.setComposingText("hel");
+      r.tap("ctrl");
+      expect(document.activeElement).toBe(r.textarea);
+      expect(hostIme.alive()).toBe(false);
+      r.ime.setComposingText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["hel", "\x12", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P4b host composition in flight at arm preserves suppression across intra-host focusout before compositionend", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.host.focus();
+      const hostIme = new HostIme(r.host);
+      hostIme.setComposingText("hel");
+      const origFocus = r.textarea.focus.bind(r.textarea);
+      r.textarea.focus = (options?: FocusOptions) => {
+        // Real focus transfer fires focusout (relatedTarget inside host) before
+        // any delayed host compositionend arrives.
+        origFocus(options);
+        r.host.dispatchEvent(new CompositionEvent("compositionend", { data: "hel", bubbles: true }));
+      };
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["hel", "\x12", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P5 locked Ctrl on the focused host moves focus to textarea so the second letter encodes as Ctrl+b", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.host.focus();
+      const hostIme = new HostIme(r.host);
+      hostIme.setComposingText("a");
+      expect(document.activeElement).toBe(r.textarea);
+      expect(hostIme.alive()).toBe(false);
+      if (document.activeElement === r.textarea) {
+        r.ime.setComposingText("b");
+      } else {
+        hostIme.setComposingText("ab");
+        hostIme.finish();
+      }
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["\x01", "\x02", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P6 oneshot Ctrl on the focused host followed by Enter sends control byte and Enter", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.host.focus();
+      const hostIme = new HostIme(r.host);
+      hostIme.setComposingText("c");
+      hostIme.finish();
+      r.ime.sendKey("Enter", "Enter", 13);
+      expect(r.sent).toEqual(["\x03", "\r"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P12 reset on an idle host moves focus to textarea without sending bytes", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.host.focus();
+      expect(resetMobileComposition(document.activeElement)).toBe(true);
+      expect(document.activeElement).toBe(r.textarea);
+      expect(r.sent).toEqual([]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("locked Ctrl does not double-send when an engine keeps composition alive and commits the latched char", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.comp = { start: 0, text: "r" };
+      r.ime.commitText("r");
+      expect(r.sent).toEqual(["\x12"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("a non-composing keydown clears the synthetic-end marker before later composition commits", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.sendKey("x", "KeyX", 88);
+      r.textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "r", bubbles: true }));
+      expect(r.sent).toEqual(["\x12", "x", "r"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P3 word flushed at arm then extended by an engine that kept composition emits only the suffix", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.setComposingText("hel");
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.ime.comp = { start: 0, text: "hel" };
+      r.ime.setComposingText("help");
+      r.ime.finishComposingText();
+      expect(r.sent.join("")).toBe("help");
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P7a synchronous confirm on value clear swallows the latched character", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.syncEnd = "confirm";
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["\x12", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P7b synchronous confirm on value clear swallows the arm-flushed word", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.syncEnd = "confirm";
+      r.ime.setComposingText("hel");
+      r.tap("ctrl");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["hel", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("P7c synchronous cancel on value clear leaves both arm flush and latched key intact", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.syncEnd = "cancel";
+      r.ime.setComposingText("hel");
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["hel", "\x12", "1"]);
+    } finally {
+      r.cleanup();
+    }
   });
 });

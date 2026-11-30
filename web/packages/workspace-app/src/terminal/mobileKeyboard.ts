@@ -272,7 +272,6 @@ export function encodeLatchedTextInput(
 
 type MobileLatchController = {
   readonly host: HTMLElement;
-  isComposing(): boolean;
   resetComposition(target: EventTarget, clearElement?: () => void): boolean;
 };
 
@@ -326,7 +325,6 @@ export function resetMobileComposition(target: Element | null | undefined): bool
   if (!(target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement)) {
     return false;
   }
-  if (!controller.isComposing()) return false;
 
   return controller.resetComposition(target, () => {
     // In Chromium, HTMLTextAreaElement::SetValueCommon calls
@@ -373,7 +371,6 @@ export function installMobileLatchCapture(
 
   latchControllers.set(host, {
     host,
-    isComposing: () => isComposing,
     resetComposition: (target, clearElement) => {
       if (!isComposing) return false;
       const pendingWord = composingText;
@@ -386,8 +383,10 @@ export function installMobileLatchCapture(
       if (pendingWord.length > 0) {
         deps.onEncoded({ data: pendingWord, interrupt: false, closeIfExited: false });
       }
-      clearElement?.();
+      // Record the flushed word before clearing so an engine that confirms
+      // synchronously inside the value write is swallowed without doubling.
       syntheticEndSentFor = pendingWord.length > 0 ? pendingWord : null;
+      clearElement?.();
       dispatchEmptyCompositionEnd(target);
       return true;
     },
@@ -474,6 +473,11 @@ export function installMobileLatchCapture(
     if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
       const expected = suppressedCompositionText;
       suppressedCompositionText = null;
+      // Mark the consumed text before clearing so both a synchronous
+      // compositionend inside the value write and a later real end are swallowed.
+      isComposing = false;
+      composingText = "";
+      syntheticEndSentFor = expected;
       if (target.value.length > 0) {
         // Clear the non-cancelable insertCompositionText write so Chromium's
         // SetInnerEditorValue drops the consumed span before the next key.
@@ -481,12 +485,22 @@ export function installMobileLatchCapture(
         safeSetSelectionRange(target, 0, 0);
       }
       // Dispatch the empty compositionend immediately so downstream handlers
-      // exit composing state even when Chromium emits no real compositionend,
-      // and remember the consumed text to swallow a later real end cleanly.
+      // exit composing state even when Chromium emits no real compositionend.
+      dispatchEmptyCompositionEnd(target);
+      return;
+    }
+    if (target === host) {
+      const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
+      if (!textarea) return;
+      const expected = suppressedCompositionText;
+      suppressedCompositionText = null;
       isComposing = false;
       composingText = "";
       syntheticEndSentFor = expected;
-      dispatchEmptyCompositionEnd(target);
+      // Move focus from the contenteditable host onto the hidden textarea so a
+      // locked latch's next character opens a fresh composition there.
+      textarea.focus({ preventScroll: true });
+      dispatchEmptyCompositionEnd(host);
     }
   };
 
@@ -506,17 +520,21 @@ export function installMobileLatchCapture(
     if (syntheticEndSentFor !== null) {
       const expected = syntheticEndSentFor;
       syntheticEndSentFor = null;
-      if (e.data === expected) {
-        suppressedInsertText = expected;
+      if (e.data && e.data.startsWith(expected)) {
+        const remainder = e.data.slice(expected.length);
+        suppressedInsertText = e.data;
         if (
           (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) &&
-          e.target.value === expected
+          e.target.value === e.data
         ) {
           e.target.value = "";
           safeSetSelectionRange(e.target, 0, 0);
         }
         e.preventDefault();
         e.stopImmediatePropagation();
+        if (remainder.length > 0) {
+          deps.onEncoded({ data: remainder, interrupt: false, closeIfExited: false });
+        }
       }
       return;
     }
