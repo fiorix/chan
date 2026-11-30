@@ -4729,6 +4729,8 @@ export async function closeWindowFromLastPane(opts: {
     await closeEmptiedWindow(opts);
     return;
   }
+  // The server can echo our discard before either DELETE responds.
+  markWindowClosed();
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({
     reap: opts.movedOut === null,
@@ -4745,7 +4747,6 @@ export async function closeWindowFromLastPane(opts: {
     }),
   ]);
   clearTimeout(timer);
-  markWindowClosed();
   try {
     window.close();
   } catch {
