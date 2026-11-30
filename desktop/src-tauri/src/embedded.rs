@@ -836,6 +836,30 @@ impl EmbeddedServer {
             .map_err(|e| format!("minting a window: {e}"))
     }
 
+    /// Mint with a native initial-focus choice before notifying the watcher.
+    pub fn mint_window_with_focus(
+        &self,
+        kind: chan_server::WindowKind,
+        workspace_path: Option<String>,
+        focus: bool,
+    ) -> Result<WindowRecord, String> {
+        self.host
+            .mint_window_with_origin_and_start_focus(
+                kind,
+                workspace_path,
+                chan_server::WindowOrigin::Native,
+                false,
+                focus,
+            )
+            .map_err(|e| format!("minting a window: {e}"))
+    }
+
+    pub fn requests_initial_focus(&self, window_id: &str) -> bool {
+        self.host
+            .window_registry()
+            .is_none_or(|registry| registry.requests_initial_focus(window_id))
+    }
+
     /// Mint a throwaway standalone terminal window whose first terminal starts
     /// in `cwd`; see the host's `open_throwaway_terminal_window`. The shared
     /// terminal tenant must be mounted first ([`Self::open_terminal`]).
@@ -864,6 +888,22 @@ impl EmbeddedServer {
     /// keys it stores, so no root's filesystem is asked.
     pub fn mint_workspace_window(&self, key: &Path) -> Result<WindowRecord, String> {
         self.mint_workspace_window_with_origin(key, chan_server::WindowOrigin::Native)
+    }
+
+    /// Mint a native workspace window with its initial-focus choice.
+    pub fn mint_workspace_window_with_focus(
+        &self,
+        key: &Path,
+        focus: bool,
+    ) -> Result<WindowRecord, String> {
+        self.host
+            .mint_workspace_window_with_start_focus(
+                key,
+                chan_server::WindowOrigin::Native,
+                false,
+                focus,
+            )
+            .map_err(|e| format!("minting a window: {e}"))
     }
 
     /// [`mint_workspace_window`](Self::mint_workspace_window) with the client

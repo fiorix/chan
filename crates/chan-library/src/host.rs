@@ -3811,11 +3811,34 @@ impl WorkspaceHost {
         origin: WindowOrigin,
         start_terminal: bool,
     ) -> Result<WindowRecord, Error> {
+        self.mint_window_with_origin_and_start_focus(
+            kind,
+            workspace_path,
+            origin,
+            start_terminal,
+            true,
+        )
+    }
+
+    /// Mint a window with a native initial-focus request for this process.
+    pub fn mint_window_with_origin_and_start_focus(
+        &self,
+        kind: WindowKind,
+        workspace_path: Option<String>,
+        origin: WindowOrigin,
+        start_terminal: bool,
+        focus: bool,
+    ) -> Result<WindowRecord, Error> {
         let registry = self
             .window_registry()
             .ok_or_else(|| Error::Config("window registry not installed".into()))?;
-        let row =
-            registry.create_with_origin_and_start(kind, workspace_path, origin, start_terminal);
+        let row = registry.create_with_origin_and_start_focus(
+            kind,
+            workspace_path,
+            origin,
+            start_terminal,
+            focus,
+        );
         // A Terminal window's session lives in the shared terminal tenant and is
         // auto-opened by the watcher, so the SPA never PUTs a layout blob to
         // persist it -- without a durable blob it would be orphan-reaped on the
@@ -3867,6 +3890,17 @@ impl WorkspaceHost {
         origin: WindowOrigin,
         start_terminal: bool,
     ) -> Result<WindowRecord, Error> {
+        self.mint_workspace_window_with_start_focus(key, origin, start_terminal, true)
+    }
+
+    /// Mint a workspace window with a native initial-focus request.
+    pub fn mint_workspace_window_with_start_focus(
+        &self,
+        key: &Path,
+        origin: WindowOrigin,
+        start_terminal: bool,
+        focus: bool,
+    ) -> Result<WindowRecord, Error> {
         let root = self
             .mounted_root(key)
             .or_else(|| {
@@ -3877,11 +3911,12 @@ impl WorkspaceHost {
                     .map(|row| row.root_path)
             })
             .unwrap_or_else(|| key.to_path_buf());
-        self.mint_window_with_origin_and_start(
+        self.mint_window_with_origin_and_start_focus(
             WindowKind::Workspace,
             Some(root.to_string_lossy().into_owned()),
             origin,
             start_terminal,
+            focus,
         )
     }
 
@@ -4184,8 +4219,13 @@ impl WorkspaceHost {
         let (window_id, minted, browser_target) = match self.select_standalone_window() {
             Some(id) => (id, false, None),
             None => {
-                let record =
-                    self.mint_window_with_origin(WindowKind::Terminal, None, caller_origin)?;
+                let record = self.mint_window_with_origin_and_start_focus(
+                    WindowKind::Terminal,
+                    None,
+                    caller_origin,
+                    false,
+                    focus,
+                )?;
                 // The window seeds no default terminal: its content is the
                 // frame parked below, arriving on its first `/ws` attach.
                 pending.mark_routed(&record.window_id);
@@ -17703,6 +17743,105 @@ mod tests {
         // rather than routing into a row that no longer exists.
         registry.remove(&first);
         assert_eq!(host.select_standalone_window(), None);
+    }
+
+    #[tokio::test]
+    async fn routed_open_only_raises_for_explicit_focus() {
+        struct RoutedFiles;
+
+        impl crate::tenant::StandaloneFiles for RoutedFiles {
+            fn open_frame(
+                &self,
+                window_id: &str,
+                requested: &Path,
+                _missing: MissingPath,
+                focus: bool,
+            ) -> Result<crate::tenant::StandaloneOpenFrame, String> {
+                Ok(crate::tenant::StandaloneOpenFrame {
+                    frame: serde_json::json!({
+                        "type": "window_command",
+                        "window_id": window_id,
+                        "command": "open_file",
+                        "focus": focus,
+                    })
+                    .to_string(),
+                    path: requested.to_string_lossy().into_owned(),
+                })
+            }
+
+            fn term_new_frame(&self, _window_id: &str, _cwd: &Path) -> Result<String, String> {
+                unreachable!("this test only opens files")
+            }
+        }
+
+        let cfg = tempfile::tempdir().expect("config dir");
+        let file = cfg.path().join("note.md");
+        std::fs::write(&file, "hello").expect("note");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let (window_ops, mut rx) = tokio::sync::mpsc::channel(4);
+        let bridge = DesktopBridge {
+            window_ops: Some(window_ops),
+            ..DesktopBridge::default()
+        };
+        let host = Arc::new(WorkspaceHost::with_desktop_bridge(
+            lib,
+            bridge,
+            fake_builder(),
+        ));
+        host.open_terminal_session(serve_config("/api/terminal"), None, None)
+            .await
+            .expect("terminal tenant");
+        let prefix = host.terminal_tenant_prefix.get().expect("terminal prefix");
+        host.workspaces
+            .write()
+            .expect("workspaces")
+            .get_mut(prefix)
+            .expect("terminal runtime")
+            .artifacts
+            .standalone_files = Some(Arc::new(RoutedFiles));
+        let registry = Arc::new(WindowRegistry::open(cfg.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        let background = tokio::time::timeout(
+            Duration::from_secs(1),
+            host.open_outside_workspace(&file, "caller", MissingPath::Refuse, false),
+        )
+        .await
+        .expect("background open timed out")
+        .expect("background open");
+        assert!(background.minted);
+        assert!(!host
+            .window_registry()
+            .expect("window registry")
+            .requests_initial_focus(&background.window_id));
+        assert!(
+            rx.try_recv().is_err(),
+            "background open requested an OS raise"
+        );
+        let parked = host.test_take_parked_window_commands(&background.window_id);
+        assert_eq!(parked.len(), 1);
+        let frame: serde_json::Value = serde_json::from_str(&parked[0]).expect("frame");
+        assert_eq!(frame["focus"], false);
+
+        let reply = tokio::spawn(async move {
+            match rx.recv().await.expect("focused open op") {
+                crate::desktop_window_ops::DesktopWindowOp::Open { id, reply } => {
+                    reply.send(Ok(())).expect("reply sent");
+                    id
+                }
+                op => panic!("unexpected op {op:?}"),
+            }
+        });
+        let focused = host
+            .open_outside_workspace(&file, "caller", MissingPath::Refuse, true)
+            .await
+            .expect("focused open");
+        assert_eq!(focused.window_id, background.window_id);
+        assert_eq!(reply.await.expect("op task"), background.window_id);
+        let parked = host.test_take_parked_window_commands(&focused.window_id);
+        assert_eq!(parked.len(), 1);
+        let frame: serde_json::Value = serde_json::from_str(&parked[0]).expect("frame");
+        assert_eq!(frame["focus"], true);
     }
 
     #[cfg(target_os = "linux")]

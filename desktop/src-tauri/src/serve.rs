@@ -551,6 +551,15 @@ fn navigate_in_place(
 /// process lifetime (orphaned PTYs idle-prune). Returns the new window's id
 /// as the registry stores it, which is what `cs window new` prints.
 pub async fn spawn_local_terminal_window(state: Arc<AppState>) -> Result<String, String> {
+    spawn_local_terminal_window_with_focus(state, true).await
+}
+
+/// Mint a terminal window with its initial native-focus request set before
+/// the watcher is notified of the new row.
+pub async fn spawn_local_terminal_window_with_focus(
+    state: Arc<AppState>,
+    focus: bool,
+) -> Result<String, String> {
     let Some(embedded) = state.embedded.get() else {
         return Err("embedded local server is unavailable".to_string());
     };
@@ -559,7 +568,7 @@ pub async fn spawn_local_terminal_window(state: Arc<AppState>) -> Result<String,
     embedded.open_terminal().await?;
     // Mint the window; the watcher opens it. The registry is the sole window
     // authority, so the terminal can never be double-opened and it persists.
-    let record = embedded.mint_window(WindowKind::Terminal, None)?;
+    let record = embedded.mint_window_with_focus(WindowKind::Terminal, None, focus)?;
     Ok(record.window_id)
 }
 
@@ -1052,6 +1061,8 @@ fn build_workspace_window_with_completion(
         kind,
         start_terminal,
     } = spec;
+    let initial_focus =
+        requested_initial_focus(app.state::<Arc<AppState>>().inner(), library_id, session_id);
     if !library_id.is_empty() {
         let pane = app
             .state::<Arc<AppState>>()
@@ -1217,6 +1228,11 @@ fn build_workspace_window_with_completion(
         };
         // Every window, whatever it shows: see `mark_transparent_window`.
         let builder = builder.transparent(true);
+        let builder = if initial_focus {
+            builder
+        } else {
+            builder.focused(false)
+        };
         let result = match builder.build() {
             Ok(window) => {
                 #[cfg(target_os = "macos")]
@@ -1278,6 +1294,15 @@ fn build_workspace_window_with_completion(
         completion(result);
     });
     res.map_err(|e| format!("scheduling workspace window for {window_label}: {e}"))
+}
+
+pub(crate) fn requested_initial_focus(state: &AppState, library_id: &str, window_id: &str) -> bool {
+    if library_id != LOCAL_MACHINE {
+        return true;
+    }
+    state
+        .embedded()
+        .is_none_or(|embedded| embedded.requests_initial_focus(window_id))
 }
 
 /// The OS close (red) button on a live SPA

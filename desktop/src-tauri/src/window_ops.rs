@@ -40,23 +40,11 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
         DesktopWindowOp::New { kind, focus, reply } => {
-            let result = match kind {
-                NewWindowKind::Terminal => {
-                    let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;
-                    if let (true, Ok(id)) = (focus, &result) {
-                        let label = serve::resolve_window_label(&app, id);
-                        crate::raise_new_terminal_window(app, state, label, None);
-                    }
-                    result
-                }
-                NewWindowKind::Workspace { key } => {
-                    let result = new_workspace_window(&state, &key).await;
-                    if let (true, Ok(id)) = (focus, &result) {
-                        raise_new_workspace_window(app, state, id.clone());
-                    }
-                    result
-                }
-            };
+            let result = mint_new_window(&state, kind, focus).await;
+            if let (true, Ok(id)) = (focus, &result) {
+                let label = serve::resolve_window_label(&app, id);
+                crate::raise_new_terminal_window(app, state, label, None);
+            }
             let _ = reply.send(result);
         }
         DesktopWindowOp::Open { id, reply } => {
@@ -189,6 +177,20 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     }
 }
 
+/// Mint either local window kind with the request's native initial-focus choice.
+async fn mint_new_window(
+    state: &Arc<AppState>,
+    kind: NewWindowKind,
+    focus: bool,
+) -> Result<String, String> {
+    match kind {
+        NewWindowKind::Terminal => {
+            serve::spawn_local_terminal_window_with_focus(Arc::clone(state), focus).await
+        }
+        NewWindowKind::Workspace { key } => new_workspace_window(state, &key, focus).await,
+    }
+}
+
 /// `cs window new` (workspace tenant): open another window of the
 /// workspace rooted at `key` by minting a window into the library registry
 /// (the watcher opens it). Errors when no workspace runtime of the embedded
@@ -199,63 +201,19 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
 /// it, is one of them, so nothing is resolved. Returns the new window's id
 /// as the registry stores it: the id `cs window list` shows and `--window`
 /// takes, not the native label the desktop names its view by.
-async fn new_workspace_window(state: &Arc<AppState>, key: &str) -> Result<String, String> {
+async fn new_workspace_window(
+    state: &Arc<AppState>,
+    key: &str,
+    focus: bool,
+) -> Result<String, String> {
     let embedded = state
         .embedded()
         .ok_or_else(|| "embedded local server is unavailable".to_string())?;
     if !embedded.is_workspace_mounted_by_key(Path::new(key)) {
         return Err(format!("workspace {key} is not running"));
     }
-    let record = embedded.mint_workspace_window(Path::new(key))?;
+    let record = embedded.mint_workspace_window_with_focus(Path::new(key), focus)?;
     Ok(record.window_id)
-}
-
-fn raise_new_workspace_window(app: AppHandle, state: Arc<AppState>, id: String) {
-    let label = serve::resolve_window_label(&app, &id);
-    tauri::async_runtime::spawn(async move {
-        let Some(embedded) = state.embedded() else {
-            return;
-        };
-        let change = embedded.library_change_notify();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        let ready = crate::raise::wait_for_requested_window(&change, deadline, || {
-            if !embedded
-                .local_window_records()
-                .iter()
-                .any(|row| row.window_id == id && !row.hidden)
-            {
-                crate::raise::WindowReady::Cancelled
-            } else if app.get_webview_window(&label).is_some() {
-                crate::raise::WindowReady::Ready
-            } else {
-                crate::raise::WindowReady::Waiting
-            }
-        })
-        .await;
-        if !ready {
-            return;
-        }
-        let dispatch = app.clone();
-        let _ = on_main(&app, move || {
-            if tokio::time::Instant::now() >= deadline {
-                return;
-            }
-            if !state.embedded().is_some_and(|embedded| {
-                embedded
-                    .local_window_records()
-                    .iter()
-                    .any(|row| row.window_id == id && !row.hidden)
-            }) {
-                return;
-            }
-            if let Some(window) = dispatch.get_webview_window(&label) {
-                if let Err(error) = crate::raise::raise_window(&window) {
-                    tracing::warn!(%error, "raising new workspace window failed");
-                }
-            }
-        })
-        .await;
-    });
 }
 
 /// `cs window hide` / the launcher window hide: route through the OS
@@ -424,7 +382,7 @@ mod tests {
             .expect("the host mounts the workspace");
         let opened = desktop
             .runtime
-            .block_on(new_workspace_window(&desktop.state, &key));
+            .block_on(new_workspace_window(&desktop.state, &key, true));
         assert!(
             opened.is_ok(),
             "cs window new refused a workspace the host serves: {opened:?}"
@@ -453,7 +411,7 @@ mod tests {
             .expect("the host mounts the workspace");
         let replied = desktop
             .runtime
-            .block_on(new_workspace_window(&desktop.state, &key))
+            .block_on(new_workspace_window(&desktop.state, &key, true))
             .expect("cs window new opens a window of the workspace");
         let stored_ids: Vec<String> = desktop
             .embedded()
@@ -508,37 +466,80 @@ mod tests {
             .expect("production precedes tests")
             .0;
         let arm = source
-            .split_once("NewWindowKind::Terminal => {")
-            .expect("terminal window creation arm")
+            .split_once("DesktopWindowOp::New { kind, focus, reply } => {")
+            .expect("new window arm")
             .1
-            .split_once("NewWindowKind::Workspace { key } =>")
-            .expect("workspace arm follows terminal arm")
+            .split_once("DesktopWindowOp::Open {")
+            .expect("open window arm follows new window arm")
             .0;
+        assert!(arm.contains("mint_new_window(&state, kind, focus).await"));
         assert!(
-            arm.contains("crate::raise_new_terminal_window("),
-            "terminal window creation must request the shared raise"
+            !arm.contains("let focus ="),
+            "the request focus must not be shadowed"
         );
-        let calls = [
-            "let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;",
-            "if let (true, Ok(id)) = (focus, &result) {",
-            "let label = serve::resolve_window_label(&app, id);",
-            "crate::raise_new_terminal_window(app, state, label, None);",
-            "}\n                    result",
-        ];
-        let mut after = 0;
-        for call in calls {
-            let at = arm[after..]
-                .find(call)
-                .unwrap_or_else(|| panic!("terminal creation must include {call}"));
-            after += at + call.len();
-        }
+        assert!(arm.contains("if let (true, Ok(id)) = (focus, &result) {"));
+        assert!(arm.contains("let label = serve::resolve_window_label(&app, id);"));
+        assert!(arm.contains("crate::raise_new_terminal_window(app, state, label, None);"));
         assert_eq!(arm.matches("raise_new_terminal_window(").count(), 1);
-        let workspace = source
-            .split_once("NewWindowKind::Workspace { key } => {")
-            .expect("workspace arm")
-            .1;
-        assert!(workspace.contains("if let (true, Ok(id)) = (focus, &result) {"));
-        assert!(workspace.contains("raise_new_workspace_window(app, state, id.clone())"));
+        assert!(source.contains("serve::spawn_local_terminal_window_with_focus("));
+        assert!(source.contains("new_workspace_window(state, &key, focus).await"));
+        let builder = include_str!("serve.rs")
+            .split_once("let builder = builder.transparent(true);")
+            .expect("native builder")
+            .1
+            .split_once("let result = match builder.build()")
+            .expect("native build follows focus choice")
+            .0;
+        assert!(builder.contains("if initial_focus"));
+        assert!(builder.contains("builder.focused(false)"));
+    }
+
+    #[test]
+    fn new_window_mints_carry_initial_focus_to_the_builder() {
+        if !own_home("new_window_mints_carry_initial_focus_to_the_builder") {
+            return;
+        }
+        let desktop = Desktop::new();
+        let root = tempfile::tempdir().expect("root");
+        let stored = desktop.register(root.path());
+        let key = stored.to_string_lossy().into_owned();
+        desktop
+            .runtime
+            .block_on(desktop.embedded().open_workspace(&key))
+            .expect("workspace mounted");
+
+        for focus in [false, true] {
+            let workspace = desktop
+                .runtime
+                .block_on(mint_new_window(
+                    &desktop.state,
+                    NewWindowKind::Workspace { key: key.clone() },
+                    focus,
+                ))
+                .expect("workspace mint");
+            assert_eq!(
+                serve::requested_initial_focus(&desktop.state, "local", &workspace),
+                focus
+            );
+
+            let terminal = desktop
+                .runtime
+                .block_on(mint_new_window(
+                    &desktop.state,
+                    NewWindowKind::Terminal,
+                    focus,
+                ))
+                .expect("terminal mint");
+            assert_eq!(
+                serve::requested_initial_focus(&desktop.state, "local", &terminal),
+                focus
+            );
+        }
+        assert!(serve::requested_initial_focus(
+            &desktop.state,
+            "lib-remote",
+            "w-unknown"
+        ));
     }
 
     /// `cs window hide` and the launcher's Hide on chan's last shown window
@@ -662,7 +663,7 @@ mod tests {
         let key = root.stored.to_string_lossy().into_owned();
         let opened = desktop
             .runtime
-            .block_on(new_workspace_window(&desktop.state, &key));
+            .block_on(new_workspace_window(&desktop.state, &key, true));
         assert!(
             opened.is_ok(),
             "cs window new refused a restored relinked root: {opened:?}"

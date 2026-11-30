@@ -504,6 +504,9 @@ pub struct WindowRegistry {
     /// out, and ids are random 64-bit values that a later mint will not
     /// reuse. Locked last, after `windows` when both are held.
     throwaway: Mutex<HashSet<String>>,
+    /// Mints that should not take initial OS focus if built natively. This
+    /// lives only for this process, so restored records use the default.
+    background_mints: Mutex<HashSet<String>>,
     /// The live tmux control-mode connections by id, as the host reports
     /// them from each gate's status: in memory only, since a connection
     /// ends with the process. Locked alone.
@@ -553,6 +556,7 @@ impl WindowRegistry {
             state: Mutex::new(state),
             notify: Arc::new(Notify::new()),
             throwaway: Mutex::new(HashSet::new()),
+            background_mints: Mutex::new(HashSet::new()),
             tmux_connections: Mutex::new(BTreeMap::new()),
         }
     }
@@ -624,6 +628,19 @@ impl WindowRegistry {
         origin: WindowOrigin,
         start_terminal: bool,
     ) -> PersistedWindow {
+        self.create_with_origin_and_start_focus(kind, workspace_path, origin, start_terminal, true)
+    }
+
+    /// Mint with a native initial-focus request. The request is held beside
+    /// the registry row, never written to the window store.
+    pub fn create_with_origin_and_start_focus(
+        &self,
+        kind: WindowKind,
+        workspace_path: Option<String>,
+        origin: WindowOrigin,
+        start_terminal: bool,
+        focus: bool,
+    ) -> PersistedWindow {
         let (row, snapshot) = {
             let mut windows = self.lock();
             let window_id = mint_id(&windows, &self.unreadable);
@@ -644,11 +661,26 @@ impl WindowRegistry {
                 start_terminal,
             };
             windows.push(row.clone());
+            if !focus {
+                self.background_mints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(row.window_id.clone());
+            }
             (row, self.save_snapshot(&windows))
         };
         self.save_best_effort(&snapshot);
         self.notify.notify_waiters();
         row
+    }
+
+    /// The local native builder's initial-focus choice for a minted row.
+    pub fn requests_initial_focus(&self, window_id: &str) -> bool {
+        !self
+            .background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(window_id)
     }
 
     /// Mint a throwaway terminal window: a native standalone terminal row,
@@ -915,6 +947,10 @@ impl WindowRegistry {
             (windows.len() != before, self.save_snapshot(&windows))
         };
         if removed {
+            self.background_mints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window_id);
             self.save_best_effort(&snapshot);
             self.notify.notify_waiters();
         }
@@ -937,6 +973,10 @@ impl WindowRegistry {
             (windows.len() != before, self.save_snapshot(&windows))
         };
         if removed {
+            self.background_mints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window_id);
             self.save_best_effort(&snapshot);
             self.notify.notify_waiters();
         }
@@ -2004,6 +2044,31 @@ mod tests {
             serde_json::to_value(record).unwrap()["start_terminal"],
             true
         );
+    }
+
+    #[test]
+    fn initial_focus_is_set_at_mint_and_not_persisted() {
+        let (registry, dir) = registry();
+        let background = registry.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Native,
+            false,
+            false,
+        );
+        let focused = registry.create_with_origin_and_start_focus(
+            WindowKind::Workspace,
+            Some("/notes".into()),
+            WindowOrigin::Native,
+            false,
+            true,
+        );
+        assert!(!registry.requests_initial_focus(&background.window_id));
+        assert!(registry.requests_initial_focus(&focused.window_id));
+
+        let restored = WindowRegistry::open(dir.path().join("windows.json"));
+        assert!(restored.requests_initial_focus(&background.window_id));
+        assert!(restored.requests_initial_focus(&focused.window_id));
     }
 
     #[test]
