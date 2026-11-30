@@ -1980,6 +1980,8 @@ pub struct AttachHandle {
     /// another life, or the predecessor of a lossy restore whose whole ring
     /// cannot be appended to that view. The route resets the terminal ahead
     /// of the session frame, even for an empty replay or zero missed bytes.
+    /// A lossy predecessor whose alternate-screen replay is skipped keeps
+    /// its view and keyboard modes without this reset.
     pub stale_generation: bool,
 }
 
@@ -3556,7 +3558,8 @@ impl Registry {
     /// restore came from with a missed count when its cursor is past the
     /// restore. That predecessor with a cursor, and every other non-live
     /// generation, are marked [`AttachHandle::stale_generation`] to replace
-    /// the kept view. A lossy predecessor without a cursor is a fresh attach.
+    /// the kept view, except a lossy predecessor on the alternate screen,
+    /// whose replay is skipped. A predecessor without a cursor is fresh.
     /// A cursor past the ring's end also replays from the start, with a
     /// missed count. The resume is chosen against the session the attach
     /// takes, so a restart after that choice reaches the handle as
@@ -6564,7 +6567,7 @@ impl Session {
             stale_generation: match resume {
                 Resume::OtherLife => true,
                 #[cfg(target_os = "linux")]
-                Resume::PastLossyRestore { .. } => true,
+                Resume::PastLossyRestore { .. } => !alt_screen,
                 _ => false,
             },
         }
@@ -16797,6 +16800,38 @@ mod tests {
                 handle.stale_generation,
                 "a lossy predecessor's whole-ring answer must reset the kept view"
             );
+        }
+
+        #[test]
+        fn restore_view_reset_preserves_a_skipped_alternate_screen_replay() {
+            for since in [6, 29, 40] {
+                let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+                let tail = b"history row\r\n\x1b[?1049h\x1b[>8utui";
+                let (mut import, _pair) = ringless_import("alternate-view", 5, tail);
+                import.meta.alt_screen = true;
+                let report = registry.restore_fdstore_sessions(vec![import]);
+                assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+                let handle = registry
+                    .get_or_create_for_ws(
+                        Some("alternate-view"),
+                        Some(since),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        Some(5),
+                        None,
+                    )
+                    .unwrap();
+                assert_ne!(handle.generation, 5);
+                assert!(handle.alt_screen);
+                assert!(handle.replay.is_empty());
+                assert_eq!(handle.seq, tail.len() as u64);
+                assert_eq!(handle.missed_bytes, 0);
+                assert!(!handle.continues_view);
+                assert!(
+                    !handle.stale_generation,
+                    "skipping alternate-screen replay must preserve the kept view and keyboard modes"
+                );
+            }
         }
 
         #[test]

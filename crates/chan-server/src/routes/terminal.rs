@@ -42,6 +42,7 @@ const MAX_ROWS: u16 = 200;
 /// two with [`AttachHandle::stale_generation`], even for zero missed bytes
 /// or an empty replay. This reset is outside seq, replay_bytes and ack
 /// progress; fresh dials without a generation receive no additional reset.
+/// A lossy predecessor whose alternate-screen replay is skipped gets none.
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 
 #[derive(Debug, Default, Deserialize)]
@@ -6062,6 +6063,40 @@ mod tests {
             &[WireFrame::Bytes(RESET_TERMINAL.to_vec())],
             "a whole-ring replacement resets the view before session, outside replay accounting"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_preserves_a_skipped_alternate_screen_replay() {
+        let _gate = pty_test_lock();
+        let replay = b"history row\r\n\x1b[?1049h\x1b[>8utui\x1b[?1h";
+        let (state, id, generation) = restored_replay_fixture(replay, false);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!("cols=80&rows=24&session={id}&since=80&generation={generation}"),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+
+        assert_eq!(
+            wire_shape(&frames),
+            wire_shape(&[
+                WireFrame::Control(serde_json::json!({ "type": "session" })),
+                WireFrame::Bytes(ALT_SCREEN_ATTACH_PRELUDE.to_vec()),
+                WireFrame::Bytes(b"\x1b[?1h".to_vec()),
+                WireFrame::Control(serde_json::json!({ "type": "ready" })),
+            ])
+        );
+        let WireFrame::Control(session) = &frames[0] else {
+            unreachable!();
+        };
+        assert_ne!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(0));
+        assert_eq!(session["missed_bytes"].as_u64(), Some(0));
     }
 
     #[cfg(target_os = "linux")]
