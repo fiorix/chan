@@ -91,6 +91,7 @@ test("a CLI command without a session restores a plain tab with a notice owed", 
   expect(restored.terminalSessionId).toBeUndefined();
   expect(restored.spawnCommand).toBeUndefined();
   expect(restored.spawnEnv).toBeUndefined();
+  store.__testResetSessionWrites();
 });
 
 test("boot writes an owed notice against the restored layout value", async () => {
