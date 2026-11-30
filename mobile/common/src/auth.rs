@@ -2932,6 +2932,7 @@ pub(crate) mod tests {
             server.abort();
         }
     }
+
     #[tokio::test]
     async fn the_keep_decision_refuses_changed_ownership_and_store_read_errors() {
         let _serial = SLOT_TEST_LOCK.lock().await;
