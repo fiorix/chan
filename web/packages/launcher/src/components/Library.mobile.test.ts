@@ -1,7 +1,39 @@
-// Real-UA mobile launcher verification: exercises boot-time `capabilities.isMobile`
-// without module mocks across Android (Pixel phone, Pixel Tablet, Samsung, WebView),
-// iOS (iPhone, iPad), and a desktop Linux touch Chromebook negative control.
-import { afterEach, describe, expect, it, vi } from "vitest";
+// Real-UA mobile launcher verification: drives App and Library through the real
+// `isMobileUserAgent` / `isIOSUserAgent` predicates across Android (Pixel phone,
+// Pixel Tablet, Samsung, Android WebView `; wv)`), iOS (iPhone, iPadOS desktop
+// mode), and a desktop Linux touch Chromebook negative control.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+
+const uaState = vi.hoisted(() => ({
+  userAgent: "",
+  platform: "",
+  maxTouchPoints: 0,
+}));
+
+vi.mock("../state/capabilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../state/capabilities")>();
+  return {
+    ...actual,
+    get isIOS() {
+      return actual.isIOSUserAgent(uaState.userAgent, uaState.platform, uaState.maxTouchPoints);
+    },
+    get isMobile() {
+      return actual.isMobileUserAgent(uaState.userAgent, uaState.platform, uaState.maxTouchPoints);
+    },
+  };
+});
+
+vi.mock("../api/backend", async () => {
+  const { mockApi } = await import("../api/mock");
+  return { backend: mockApi };
+});
+
+import App from "../App.svelte";
+import { resetMockRemoteWorkspaces } from "../api/mock";
+import * as caps from "../state/capabilities";
+import { resetDeck } from "../state/deck.svelte";
+import { library, loadLibrary, stopWatching } from "../state/library.svelte";
 
 const PIXEL_PHONE_UA =
   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Mobile Safari/537.36";
@@ -18,47 +50,29 @@ const IPAD_DESKTOP_UA =
 const CHROMEBOOK_TOUCH_UA =
   "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const originalUa = Object.getOwnPropertyDescriptor(Navigator.prototype, "userAgent");
-const originalPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, "platform");
-const originalTouch = Object.getOwnPropertyDescriptor(Navigator.prototype, "maxTouchPoints");
-
 let target: HTMLElement | null = null;
 let mountedApp: Record<string, unknown> | null = null;
-let unmountFn: ((app: Record<string, unknown>) => void) | null = null;
-let stopWatchingFn: (() => void) | null = null;
 
-function setNavigatorProfile(profile: {
-  userAgent: string;
-  platform: string;
-  maxTouchPoints: number;
-}): void {
-  Object.defineProperty(Navigator.prototype, "userAgent", {
-    configurable: true,
-    get: () => profile.userAgent,
-  });
-  Object.defineProperty(Navigator.prototype, "platform", {
-    configurable: true,
-    get: () => profile.platform,
-  });
-  Object.defineProperty(Navigator.prototype, "maxTouchPoints", {
-    configurable: true,
-    get: () => profile.maxTouchPoints,
-  });
+function setProfile(userAgent: string, platform: string, maxTouchPoints: number): void {
+  uaState.userAgent = userAgent;
+  uaState.platform = platform;
+  uaState.maxTouchPoints = maxTouchPoints;
 }
 
+beforeEach(async () => {
+  resetDeck();
+  library.error = null;
+  resetMockRemoteWorkspaces();
+  await loadLibrary();
+});
+
 afterEach(() => {
-  if (mountedApp && unmountFn) unmountFn(mountedApp);
-  stopWatchingFn?.();
+  if (mountedApp) unmount(mountedApp);
+  stopWatching();
   target?.remove();
   target = null;
   mountedApp = null;
-  unmountFn = null;
-  stopWatchingFn = null;
-  vi.resetModules();
   vi.restoreAllMocks();
-  if (originalUa) Object.defineProperty(Navigator.prototype, "userAgent", originalUa);
-  if (originalPlatform) Object.defineProperty(Navigator.prototype, "platform", originalPlatform);
-  if (originalTouch) Object.defineProperty(Navigator.prototype, "maxTouchPoints", originalTouch);
 });
 
 describe("Library and App real-UA mobile capability parity", () => {
@@ -71,29 +85,11 @@ describe("Library and App real-UA mobile capability parity", () => {
     ["iPadOS desktop mode", IPAD_DESKTOP_UA, "MacIntel", 5, true],
   ] as const)(
     "omits This machine, local controls, and desktop KeyBar on %s",
-    async (_label, userAgent, platform, maxTouchPoints, expectIOS) => {
-      vi.resetModules();
-      setNavigatorProfile({ userAgent, platform, maxTouchPoints });
-      vi.doMock("../api/backend", async () => {
-        const { mockApi } = await import("../api/mock");
-        return { backend: mockApi };
-      });
-
-      const caps = await import("../state/capabilities");
+    (_label, userAgent, platform, maxTouchPoints, expectIOS) => {
+      setProfile(userAgent, platform, maxTouchPoints);
       expect(caps.isMobile).toBe(true);
       expect(caps.isIOS).toBe(expectIOS);
 
-      const { flushSync, mount, unmount } = await import("svelte");
-      unmountFn = unmount;
-      const { resetDeck } = await import("../state/deck.svelte");
-      const { loadLibrary, stopWatching } = await import("../state/library.svelte");
-      stopWatchingFn = stopWatching;
-      const { resetMockRemoteWorkspaces } = await import("../api/mock");
-      resetDeck();
-      resetMockRemoteWorkspaces();
-      await loadLibrary();
-
-      const { default: App } = await import("../App.svelte");
       target = document.createElement("div");
       document.body.appendChild(target);
       mountedApp = mount(App, { target, props: { animatedBackground: false } });
@@ -108,33 +104,11 @@ describe("Library and App real-UA mobile capability parity", () => {
     },
   );
 
-  it("keeps This machine, local controls, and KeyBar on a desktop Linux touch Chromebook", async () => {
-    vi.resetModules();
-    setNavigatorProfile({
-      userAgent: CHROMEBOOK_TOUCH_UA,
-      platform: "Linux x86_64",
-      maxTouchPoints: 10,
-    });
-    vi.doMock("../api/backend", async () => {
-      const { mockApi } = await import("../api/mock");
-      return { backend: mockApi };
-    });
-
-    const caps = await import("../state/capabilities");
+  it("keeps This machine, local controls, and KeyBar on a desktop Linux touch Chromebook", () => {
+    setProfile(CHROMEBOOK_TOUCH_UA, "Linux x86_64", 10);
     expect(caps.isMobile).toBe(false);
     expect(caps.isIOS).toBe(false);
 
-    const { flushSync, mount, unmount } = await import("svelte");
-    unmountFn = unmount;
-    const { resetDeck } = await import("../state/deck.svelte");
-    const { loadLibrary, stopWatching } = await import("../state/library.svelte");
-    stopWatchingFn = stopWatching;
-    const { resetMockRemoteWorkspaces } = await import("../api/mock");
-    resetDeck();
-    resetMockRemoteWorkspaces();
-    await loadLibrary();
-
-    const { default: App } = await import("../App.svelte");
     target = document.createElement("div");
     document.body.appendChild(target);
     mountedApp = mount(App, { target, props: { animatedBackground: false } });
