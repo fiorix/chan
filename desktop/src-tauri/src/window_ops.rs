@@ -586,7 +586,11 @@ mod tests {
             ))
             .expect("labeled background mint");
         request_focus_for_open(&desktop.state, &format!("local::{labeled}"));
-        assert!(serve::requested_initial_focus(&desktop.state, "local", &labeled));
+        assert!(serve::requested_initial_focus(
+            &desktop.state,
+            "local",
+            &labeled
+        ));
         assert!(serve::requested_initial_focus(
             &desktop.state,
             "lib-remote",
