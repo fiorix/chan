@@ -32,7 +32,9 @@ provides=("chan=$pkgver")
 conflicts=('chan')
 # Cargo owns thin LTO. makepkg's additional -flto=auto reaches native C/C++
 # dependencies and can leave rustc unable to resolve their symbols at link time.
-options=(!lto)
+# A 16 GiB guest's build/check peaked at 11.0/11.7 GiB without debug;
+# check() OOMed at 16 GiB with it. Cargo strips the binary; this drops chan-desktop-debug.
+options=(!lto !debug)
 source=('@SOURCE@')
 sha256sums=('@SHA256_SRC@')
 

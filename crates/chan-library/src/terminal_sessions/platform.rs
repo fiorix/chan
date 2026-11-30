@@ -445,6 +445,10 @@ pub const GUI_STACK_REEXEC_MARKER: &str = "CHAN_LINUX_SYSTEM_GUI_REEXEC_PID";
 pub const GUI_STACK_REEXEC_MARKERS: &[&str] =
     &[GUI_STACK_REEXEC_MARKER, "CHAN_LINUX_SYSTEM_GUI_APPLIED"];
 
+/// The one-process PID marker for the AppImage CLI loader re-exec. It is
+/// consumed before dispatch and never handed to a terminal or child.
+pub const CLI_REEXEC_MARKER: &str = "CHAN_LINUX_CLI_REEXEC_PID";
+
 /// The library the desktop's GUI-stack re-exec looks up in the host's linker
 /// cache to choose the directory it puts first in `LD_LIBRARY_PATH`; every
 /// release's re-exec has chosen it by this one, so that directory holds it.
@@ -590,6 +594,7 @@ fn scrub_var(mount: &Mount, key: &str, value: &OsStr, to: HostEnvFor) -> Option<
     }
     if APPIMAGE_RUNTIME_KEYS.contains(&key)
         || GUI_STACK_REEXEC_MARKERS.contains(&key)
+        || key == CLI_REEXEC_MARKER
         || APPIMAGE_GTK_KEYS.contains(&key)
         || key == APPIMAGE_GTK_THEME_KEY
         || entry_in_bundle(mount, value)
@@ -682,8 +687,9 @@ fn host_value_given(
 /// Whether `dir` is one a GUI-stack re-exec could have put ahead of its
 /// block in `LD_LIBRARY_PATH`: an absolute directory holding
 /// [`GUI_STACK_REEXEC_LIBRARY`], which the re-exec found there in the host's
-/// linker cache. A directory of the user's holds it only if they keep a
-/// WebKitGTK of their own there.
+/// linker cache. A user entry immediately before a whole foreign block is
+/// indistinguishable from that re-exec directory when it holds the same
+/// library; this includes the system library directory.
 fn holds_gui_stack_library(dir: &Path) -> bool {
     dir.is_absolute() && dir.join(GUI_STACK_REEXEC_LIBRARY).exists()
 }
@@ -985,6 +991,24 @@ pub fn hand_appimage_host_env(
     parent: impl IntoIterator<Item = (OsString, OsString)>,
 ) {
     for (key, scrub) in appimage_host_env(parent, HostEnvFor::AppImage) {
+        match scrub {
+            Scrub::Remove => cmd.env_remove(key),
+            Scrub::Rewrite(value) => cmd.env(key, value),
+        };
+    }
+}
+
+/// Strip the AppImage bundle environment from a host program's command.
+///
+/// Applies the terminal's scrub to `parent`, including the GTK hook's keys,
+/// so a browser, extension or system tool uses the host's libraries and
+/// toolkit defaults. Off an AppImage the command is unchanged. A child that
+/// starts chan's AppImage again needs [`hand_appimage_host_env`] instead.
+pub fn clear_appimage_command_env(
+    cmd: &mut Command,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    for (key, scrub) in appimage_host_env(parent, HostEnvFor::Terminal) {
         match scrub {
             Scrub::Remove => cmd.env_remove(key),
             Scrub::Rewrite(value) => cmd.env(key, value),
@@ -1323,9 +1347,9 @@ mod appimage_env_tests {
     #[cfg(unix)]
     mod apprun_shapes {
         use super::super::{
-            appimage_host_env, appimage_host_var, hand_appimage_host_env, holds_gui_stack_library,
-            host_value_given, own_apprun_value, without_apprun_blocks,
-            without_foreign_apprun_blocks, Mount, GUI_STACK_REEXEC_LIBRARY,
+            appimage_host_env, appimage_host_var, clear_appimage_command_env,
+            hand_appimage_host_env, holds_gui_stack_library, host_value_given, own_apprun_value,
+            without_apprun_blocks, without_foreign_apprun_blocks, Mount, GUI_STACK_REEXEC_LIBRARY,
         };
         use super::{scrub, HostEnvFor, Scrub, APPDIR};
         use std::ffi::{OsStr, OsString};
@@ -1860,6 +1884,100 @@ mod appimage_env_tests {
             );
         }
 
+        #[test]
+        fn a_host_command_gets_the_terminal_scrub() {
+            let mut parent = appimage_desktop(None);
+            parent.extend(
+                [
+                    ("PYTHONHOME", format!("{APPDIR}/usr")),
+                    ("GIO_MODULE_DIR", format!("{APPDIR}/usr/lib/gio/modules")),
+                    ("GTK_THEME", "Adwaita:light".into()),
+                    ("APPIMAGE_GTK_THEME", "Adwaita:light".into()),
+                    ("PYTHONDONTWRITEBYTECODE", "1".into()),
+                    ("CHAN_LINUX_SYSTEM_GUI_REEXEC_PID", "1234".into()),
+                    ("CHAN_LINUX_SYSTEM_GUI_APPLIED", "1".into()),
+                ]
+                .map(|(key, value)| (OsString::from(key), OsString::from(value))),
+            );
+            let mut command = std::process::Command::new("xdg-open");
+            clear_appimage_command_env(&mut command, parent.clone());
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                env.get(OsStr::new("PATH")),
+                Some(&Some(OsStr::new("/usr/local/bin:/usr/bin")))
+            );
+            for key in [
+                "LD_LIBRARY_PATH",
+                "XDG_DATA_DIRS",
+                "APPDIR",
+                "APPIMAGE",
+                "ARGV0",
+                "OWD",
+                "PYTHONHOME",
+                "GTK_PATH",
+                "GIO_MODULE_DIR",
+                "GDK_BACKEND",
+                "GTK_THEME",
+                "APPIMAGE_GTK_THEME",
+                "PYTHONDONTWRITEBYTECODE",
+                "CHAN_LINUX_SYSTEM_GUI_REEXEC_PID",
+                "CHAN_LINUX_SYSTEM_GUI_APPLIED",
+            ] {
+                assert_eq!(env.get(OsStr::new(key)), Some(&None), "{key}");
+            }
+            assert!(!env.contains_key(OsStr::new("HOME")));
+
+            let mut image = std::process::Command::new("Chan.AppImage");
+            hand_appimage_host_env(&mut image, parent);
+            assert!(image
+                .get_envs()
+                .all(|(key, _)| { key != "GDK_BACKEND" && key != "APPIMAGE_GTK_THEME" }));
+        }
+
+        #[test]
+        fn a_host_command_scrubs_both_apprun_library_shapes() {
+            let host = reexec_library_dir();
+            let own = block_under(APPDIR, &LD_BLOCK);
+            let old = block_under("/tmp/.mount_chanZZ", &LD_BLOCK);
+            for user in ["", "/opt/a:/opt/b", ":", ":/opt/a", "/opt/a:"] {
+                for value in [
+                    format!("{own}:{user}"),
+                    format!("{own}:{}:{old}:{user}", host.path().display()),
+                ] {
+                    let mut parent = appimage_desktop(None);
+                    parent.retain(|(key, _)| key != "LD_LIBRARY_PATH");
+                    parent.push(("LD_LIBRARY_PATH".into(), value.clone().into()));
+                    let mut command = std::process::Command::new("xdg-open");
+                    clear_appimage_command_env(&mut command, parent);
+                    let got = command
+                        .get_envs()
+                        .find(|(key, _)| *key == "LD_LIBRARY_PATH")
+                        .map(|(_, value)| value.map(OsStr::to_os_string));
+                    let want = (!user.is_empty()).then(|| OsString::from(user));
+                    assert_eq!(got, Some(want), "{value}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_host_command_is_unchanged_without_both_appimage_keys() {
+            for absent in ["APPDIR", "APPIMAGE"] {
+                for empty in [false, true] {
+                    let mut parent = appimage_desktop(None);
+                    parent.retain(|(key, _)| key != absent);
+                    if empty {
+                        parent.push((absent.into(), OsString::new()));
+                    }
+                    let mut command = std::process::Command::new("xdg-open");
+                    clear_appimage_command_env(&mut command, parent);
+                    assert_eq!(command.get_envs().count(), 0, "{absent} empty={empty}");
+                }
+            }
+            let mut command = std::process::Command::new("xdg-open");
+            clear_appimage_command_env(&mut command, Vec::new());
+            assert_eq!(command.get_envs().count(), 0);
+        }
+
         const PATH_BLOCK: [&str; 5] = ["usr/bin/", "usr/sbin/", "usr/games/", "bin/", "sbin/"];
 
         /// A tempdir holding an extraction directory reached through a
@@ -2261,6 +2379,70 @@ mod appimage_env_tests {
             let dir = tempfile::tempdir().expect("tempdir");
             std::fs::write(dir.path().join(GUI_STACK_REEXEC_LIBRARY), b"").expect("library");
             dir
+        }
+
+        #[test]
+        fn a_user_host_directory_before_a_foreign_block_is_indistinguishable() {
+            let own = block_under(APPDIR, &LD_BLOCK);
+            let foreign = block_under("/tmp/.mount_chanZZ", &LD_BLOCK);
+            let value = format!("{own}:{HOST_LIB}:{foreign}:/opt/a");
+            let entries: Vec<_> = std::env::split_paths(&value).collect();
+            let kept = host_value_given(
+                &Mount::new(APPDIR.as_ref()),
+                "LD_LIBRARY_PATH",
+                &entries,
+                None,
+                &|dir| dir == std::path::Path::new(HOST_LIB),
+            )
+            .unwrap();
+            assert_eq!(
+                std::env::join_paths(kept).unwrap(),
+                OsString::from("/opt/a")
+            );
+            let plain = format!("{own}:{HOST_LIB}:/opt/a");
+            let entries: Vec<_> = std::env::split_paths(&plain).collect();
+            let kept = host_value_given(
+                &Mount::new(APPDIR.as_ref()),
+                "LD_LIBRARY_PATH",
+                &entries,
+                None,
+                &|dir| dir == std::path::Path::new(HOST_LIB),
+            )
+            .unwrap();
+            assert_eq!(
+                std::env::join_paths(kept).unwrap(),
+                OsString::from(format!("{HOST_LIB}:/opt/a"))
+            );
+        }
+
+        #[test]
+        fn a_relative_directory_holding_webkit_is_not_a_reexec_directory() {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            std::fs::write(dir.path().join(GUI_STACK_REEXEC_LIBRARY), b"").unwrap();
+            let relative = std::path::Path::new(".").join(dir.path().file_name().unwrap());
+            assert!(relative.join(GUI_STACK_REEXEC_LIBRARY).is_file());
+            assert!(!holds_gui_stack_library(&relative));
+        }
+
+        #[test]
+        fn all_child_scrubs_drop_the_cli_reexec_marker() {
+            let parent = vec![
+                (OsString::from("APPDIR"), OsString::from(APPDIR)),
+                (
+                    OsString::from("APPIMAGE"),
+                    OsString::from("/opt/Chan.AppImage"),
+                ),
+                (
+                    OsString::from(super::super::CLI_REEXEC_MARKER),
+                    OsString::from("4242"),
+                ),
+            ];
+            for to in [HostEnvFor::Terminal, HostEnvFor::AppImage] {
+                assert!(appimage_host_env(parent.clone(), to)
+                    .iter()
+                    .any(|(key, scrub)| key == super::super::CLI_REEXEC_MARKER
+                        && matches!(scrub, Scrub::Remove)));
+            }
         }
 
         /// What the hop hands a desktop it starts, and a terminal's scrub,
