@@ -1517,6 +1517,13 @@ def check_aur_recipe(path: str, recipe: str) -> None:
     if pkgname is None:
         raise ContractError(f"{path}: no `pkgname=` line")
     package = pkgname.group(1)
+    if package == "chan-desktop":
+        options = re.findall(r"^options(?:\+)?=.*$", recipe, re.MULTILINE)
+        if options != ["options=(!lto !debug)"]:
+            raise ContractError(
+                f"{path}: chan-desktop must set `options=(!lto !debug)` once "
+                "to keep the release build within the AUR runner memory limit"
+            )
     cargo_calls = 0
     for number, words in shell_commands(shell_function(recipe, "check", path), path):
         program = words[0]
