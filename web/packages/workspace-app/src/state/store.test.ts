@@ -920,6 +920,93 @@ describe("workspace root loss", () => {
 });
 
 describe("window commands", () => {
+  const terminal = (id: string): TerminalTab => ({
+    kind: "terminal", id, title: id, createdAt: 1,
+    broadcastEnabled: false, broadcastTargetIds: [],
+  });
+
+  function setTwoPaneFocusLayout(): void {
+    const caller: LeafNode = {
+      kind: "leaf", id: "pane-caller", tabs: [terminal("caller")],
+      activeTabId: "caller", side: "a",
+    };
+    const target: LeafNode = {
+      kind: "leaf", id: "pane-target", tabs: [terminal("target-a")],
+      activeTabId: "target-a", bTabs: [terminal("target-b")],
+      bActiveTabId: "target-b", side: "a",
+    };
+    layout.rootId = "root";
+    layout.activePaneId = caller.id;
+    layout.nodes = {
+      root: { kind: "split", id: "root", direction: "row", a: caller.id, b: target.id, ratio: 0.5 },
+      [caller.id]: caller,
+      [target.id]: target,
+    };
+    paneMode.active = false;
+    window.history.replaceState(null, "", "/?w=window-a");
+  }
+
+  const backgroundOpenCases = [
+    ["open_file", { path: "notes.md" }],
+    ["open_browser", { path: "notes" }],
+    ["open_graph", {}],
+    ["open_graph_link", { link: "chan://graph?s=dir%3Anotes&m=s&f=2ltmaifds" }],
+    ["open_term_new", {}],
+    ["open_dashboard", {}],
+    ["team_spawned", { group: "agents", members: [{ session_id: "session-1", tab_name: "@@Lead" }] }],
+  ] as const;
+
+  test.each(backgroundOpenCases)("%s keeps the pane, tab and visible side with focus omitted", async (command, fields) => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command, ...fields,
+      destination: { pane_id: "pane-target", side: "b" },
+    });
+    await vi.waitFor(() => expect((layout.nodes["pane-target"] as LeafNode).bTabs).toHaveLength(2));
+    const caller = layout.nodes["pane-caller"] as LeafNode;
+    const target = layout.nodes["pane-target"] as LeafNode;
+    expect(layout.activePaneId).toBe(caller.id);
+    expect(caller.activeTabId).toBe("caller");
+    expect(caller.side).toBe("a");
+    expect(target.activeTabId).toBe("target-a");
+    expect(target.bActiveTabId).toBe("target-b");
+    expect(target.side).toBe("a");
+  });
+
+  test.each(backgroundOpenCases)("%s activates the new tab when focus is true", async (command, fields) => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command, ...fields,
+      destination: { pane_id: "pane-target", side: "b" }, focus: true,
+    });
+    await vi.waitFor(() => expect((layout.nodes["pane-target"] as LeafNode).bTabs).toHaveLength(2));
+    const target = layout.nodes["pane-target"] as LeafNode;
+    expect(layout.activePaneId).toBe(target.id);
+    expect(target.side).toBe("b");
+    expect(target.bActiveTabId).toBe(target.bTabs?.[1]?.id);
+  });
+
+  test("pane split keeps the caller focused with focus omitted", async () => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "pane_exec",
+      request_id: "split-1", op: { kind: "split", pane_id: "pane-target", dir: "right" },
+    });
+    await vi.waitFor(() => expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(3));
+    expect(layout.activePaneId).toBe("pane-caller");
+    expect((layout.nodes["pane-target"] as LeafNode).side).toBe("a");
+  });
+
+  test("pane split focuses its new pane when focus is true", async () => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "pane_exec",
+      request_id: "split-1", op: { kind: "split", pane_id: "pane-target", dir: "right", focus: true },
+    });
+    await vi.waitFor(() => expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(3));
+    expect(layout.activePaneId).not.toBe("pane-caller");
+  });
+
   test("open_browser enter expands the target directory", () => {
     window.history.replaceState(null, "", "/?w=window-a");
     tree.loadedDirs = { "notes/sub": true };
