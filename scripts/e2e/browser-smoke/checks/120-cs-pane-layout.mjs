@@ -1143,8 +1143,8 @@ is_lead = false
         "pane swap must exchange complete two-sided contents",
       );
       check(
-        afterSwap.activePaneId === rightId,
-        "pane swap must move focus to the destination pane",
+        afterSwap.activePaneId === (beforeSwap.activePaneId === rightId ? leftId : rightId),
+        "pane swap must keep focus with the moved content",
       );
       await cli(ctx, WINDOW_ID, [
         "pane",

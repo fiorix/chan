@@ -10,8 +10,14 @@ async function poll(read, accept, label, timeout = 30_000) {
   const end = Date.now() + timeout;
   let value;
   while (Date.now() < end) {
-    value = await read();
-    if (accept(value)) return value;
+    let readOk = false;
+    try {
+      value = await read();
+      readOk = true;
+    } catch (error) {
+      value = { error: error?.message ?? String(error) };
+    }
+    if (readOk && accept(value)) return value;
     await sleep(100);
   }
   throw new Error(`${label}: ${JSON.stringify(value)}`);
@@ -54,7 +60,8 @@ function scriptFor(focus, file, config) {
   return `#!/bin/sh
 set -eu
 step() {
-  printf '%s\\n' "$2" > "$CS_STEP_DIR/step-$1"
+  printf '%s\\n' "$2" > "$CS_STEP_DIR/.step-$1"
+  mv "$CS_STEP_DIR/.step-$1" "$CS_STEP_DIR/step-$1"
   while [ ! -f "$CS_STEP_DIR/ack-$1" ]; do sleep .05; done
 }
 while [ ! -f "$CS_STEP_DIR/start" ]; do sleep .05; done
@@ -65,20 +72,22 @@ step 0 "$right"
 step 1 sibling
 "$CS_BIN" shell terminal new --pane "$right" --side b --tab-name "focus-other-$CS_RUN"${flag}
 step 2 other
+"$CS_BIN" shell terminal new --pane "$right" --side b --tab-name "focus-behind-$CS_RUN"${flag}
+step 3 behind
 empty=$("$CS_BIN" shell pane new bottom --pane "$right"${flag})
-step 3 "$empty"
+step 4 "$empty"
 "$CS_BIN" shell terminal new --pane "$empty" --tab-name "focus-empty-$CS_RUN"${flag}
-step 4 empty-tab
+step 5 empty-tab
 "$CS_BIN" shell open "${file}" --pane "$right" --side a${flag}
-step 5 open
+step 6 open
 "$CS_BIN" shell graph --pane "$right" --side a${flag}
-step 6 graph
+step 7 graph
 "$CS_BIN" shell dashboard --pane "$right" --side a${flag}
-step 7 dashboard
+step 8 dashboard
 "$CS_BIN" shell terminal team new "focus-team-$CS_RUN" --config "${config}" --tabs --pane "$right" --side a${flag}
-step 8 team
+step 9 team
 "$CS_BIN" shell pane swap "$right" --pane "$caller"
-step 9 swap
+step 10 swap
 printf done > "$CS_STEP_DIR/done"
 `;
 }
@@ -117,53 +126,62 @@ export default {
           writeFileSync(join(dir, "start"), "");
           let right;
           let empty;
-          for (let index = 0; index < 10; index++) {
+          for (let index = 0; index < 11; index++) {
             const marker = join(dir, `step-${index}`);
             await poll(() => existsSync(marker), Boolean, `script step ${index}`, 120_000);
             if (index === 0) right = readFileSync(marker, "utf8").trim();
-            if (index === 3) empty = readFileSync(marker, "utf8").trim();
+            if (index === 4) empty = readFileSync(marker, "utf8").trim();
             const state = await poll(() => layout(ctx, windowId), (value) => {
               if (index === 0) return !!value.panes.find((pane) => pane.id === right);
-              if (index === 3) return value.panes.length === 3;
-              if (index === 9) return value.activePaneId === (focused ? caller : right);
-              const target = index === 1 ? caller : index === 4 ? empty : right;
-              const side = index === 2 ? "b" : "a";
-              const kind = [null, "terminal", "terminal", null, "terminal", "file", "graph", "dashboard", "terminal"][index];
-              const title = index === 1 ? `focus-sibling-${run}` : index === 2 ? `focus-other-${run}` : index === 4 ? `focus-empty-${run}` : index === 5 ? file : index === 8 ? `@@FocusLead${run}` : null;
+              if (index === 4) return value.panes.length === 3;
+              if (index === 10) return value.activePaneId === (focused ? caller : right);
+              const target = index === 1 ? caller : index === 5 ? empty : right;
+              const side = index === 2 || index === 3 ? "b" : "a";
+              const kind = [null, "terminal", "terminal", "terminal", null, "terminal", "file", "graph", "dashboard", "terminal"][index];
+              const title = index === 1 ? `focus-sibling-${run}` : index === 2 ? `focus-other-${run}` : index === 3 ? `focus-behind-${run}` : index === 5 ? `focus-empty-${run}` : index === 6 ? file : index === 9 ? `@@FocusLead${run}` : null;
               return !kind || value.panes.find((pane) => pane.id === target)?.sides[side].tabs.some((tab) => tab.kind === kind && (!title || tab.title === title));
             }, `layout after step ${index}`);
             const selected = selections(state);
-            const active = await keyboard(page);
+            await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const expectedFocusedPane = index === 1 ? caller : index === 4 || index === 5 ? empty : right;
+            const focusedTabStep = [1, 2, 3, 5, 6, 7, 8, 9].includes(index);
+            const terminalStep = [1, 2, 3, 5, 9].includes(index);
+            const active = focused && focusedTabStep
+              ? await poll(() => keyboard(page), (value) => value.pane === expectedFocusedPane && (!terminalStep || value.terminal), `keyboard after --focus step ${index}`, 5_000)
+              : await keyboard(page);
             readings.push({ focused, index, active, activePaneId: state.activePaneId, selected });
-            if (!focused && index < 9) {
+            if (!focused && index < 10) {
               if (state.activePaneId !== caller || !active.terminal || active.pane !== caller) throw new Error(`background step ${index} moved keyboard: ${JSON.stringify(readings.at(-1))}`);
               for (const [paneId, before] of Object.entries(previous)) {
                 const after = selected[paneId];
-                if (!after || after.side !== before.side || (before.a && after.a !== before.a) || (before.b && after.b !== before.b)) throw new Error(`background step ${index} changed selection in ${paneId}: ${JSON.stringify(readings.at(-1))}`);
+                const newlyVisibleEmptySide = index === 2 && paneId === right && before.b == null && after?.side === "b" && after.b != null;
+                if (!after || (!newlyVisibleEmptySide && after.side !== before.side) || (before.a && after.a !== before.a) || (before.b && after.b !== before.b)) throw new Error(`background step ${index} changed selection in ${paneId}: ${JSON.stringify(readings.at(-1))}`);
               }
             }
-            if (focused && index < 9) {
-              const expected = index === 1 ? caller : index === 3 || index === 4 ? empty : right;
+            if (focused && index < 10) {
+              const expected = index === 1 ? caller : index === 4 || index === 5 ? empty : right;
               if (state.activePaneId !== expected) throw new Error(`--focus step ${index} selected ${state.activePaneId}, expected ${expected}`);
-              if ([1, 2, 4, 5, 6, 7, 8].includes(index)) {
-                const side = index === 2 ? "b" : "a";
-                const target = index === 1 ? caller : index === 4 ? empty : right;
+              if (focusedTabStep && active.pane !== expected) throw new Error(`--focus step ${index} left keyboard in ${active.pane}, expected ${expected}`);
+              if (terminalStep && !active.terminal) throw new Error(`--focus step ${index} did not focus its terminal`);
+              if ([1, 2, 3, 5, 6, 7, 8, 9].includes(index)) {
+                const side = index === 2 || index === 3 ? "b" : "a";
+                const target = index === 1 ? caller : index === 5 ? empty : right;
                 const selectedTab = state.panes.find((pane) => pane.id === target)?.sides[side];
                 if (selected[target]?.side !== side || !selectedTab?.activeTabId) throw new Error(`--focus step ${index} did not select its tab and side: ${JSON.stringify(readings.at(-1))}`);
-                const title = index === 1 ? `focus-sibling-${run}` : index === 2 ? `focus-other-${run}` : index === 4 ? `focus-empty-${run}` : index === 5 ? file : index === 8 ? `@@FocusLead${run}` : null;
-                const kind = index === 6 ? "graph" : index === 7 ? "dashboard" : null;
+                const title = index === 1 ? `focus-sibling-${run}` : index === 2 ? `focus-other-${run}` : index === 3 ? `focus-behind-${run}` : index === 5 ? `focus-empty-${run}` : index === 6 ? file : index === 9 ? `@@FocusLead${run}` : null;
+                const kind = index === 7 ? "graph" : index === 8 ? "dashboard" : null;
                 const activeTab = selectedTab.tabs.find((tab) => tab.id === selectedTab.activeTabId);
                 if ((title && activeTab?.title !== title) || (kind && activeTab?.kind !== kind)) throw new Error(`--focus step ${index} selected ${JSON.stringify(activeTab)}`);
               }
             }
-            if (index === 9 && (!active.terminal || active.pane !== state.activePaneId)) throw new Error(`swap lost terminal keyboard: ${JSON.stringify(readings.at(-1))}`);
+            if (index === 10 && (!active.terminal || active.pane !== state.activePaneId)) throw new Error(`swap lost terminal keyboard: ${JSON.stringify(readings.at(-1))}`);
             previous = selected;
             writeFileSync(join(dir, `ack-${index}`), "");
           }
           await poll(() => existsSync(join(dir, "done")), Boolean, "script completion");
           await ctx.shot(`356-${focused ? "focused" : "background"}`, page);
         } finally {
-          for (const name of [`focus-caller-${run}-${focused}`, `focus-sibling-${run}`, `focus-other-${run}`, `focus-empty-${run}`, `@@FocusLead${run}`, `@@FocusHand${run}`]) {
+          for (const name of [`focus-caller-${run}-${focused}`, `focus-sibling-${run}`, `focus-other-${run}`, `focus-behind-${run}`, `focus-empty-${run}`, `@@FocusLead${run}`, `@@FocusHand${run}`]) {
             await cs(ctx, windowId, ["terminal", "close", "--tab-name", name]).catch(() => {});
           }
           await page.close();

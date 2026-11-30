@@ -10,8 +10,14 @@ async function poll(read, accept, label, timeout = 30_000) {
   const end = Date.now() + timeout;
   let value;
   while (Date.now() < end) {
-    value = await read();
-    if (accept(value)) return value;
+    let readOk = false;
+    try {
+      value = await read();
+      readOk = true;
+    } catch (error) {
+      value = { error: error?.message ?? String(error) };
+    }
+    if (readOk && accept(value)) return value;
     await sleep(100);
   }
   throw new Error(`${label}: ${JSON.stringify(value)}`);
@@ -52,6 +58,8 @@ export default {
       const state = await layout();
       const tab = state.panes[0].sides.a.tabs.find((entry) => entry.title === name);
       if (!tab) throw new Error("background terminal tab missing");
+      readings.beforeActivation = existsSync(receipt) ? readFileSync(receipt, "utf8") : "";
+      if (readings.beforeActivation.includes("1b5b49")) throw new Error("background terminal received focus-in before activation");
       const clicked = await page.evaluate((paneId, title) => {
         const root = document.querySelector(`.pane[data-pane-id="${paneId}"]`);
         const entry = [...(root?.querySelectorAll('[role="tab"]') ?? [])].find((candidate) => candidate.textContent?.includes(title));
@@ -77,7 +85,7 @@ export default {
           if (key !== bg) painted++;
         }
         return { painted, width: canvas.width, height: canvas.height };
-      }, tab.id), (value) => value?.painted > 200 && value.width > 0 && value.height > 0, "first canvas paint");
+      }, tab.id), (value) => value?.painted > 200 && value.width > 0 && value.height > 0, "first canvas paint", 10_000);
       await ctx.shot("357-first-paint", page);
       await cs(["terminal", "new", "--tab-name", `return-${run}`, "--focus"]);
       readings.focus = await poll(() => existsSync(receipt) ? readFileSync(receipt, "utf8") : "", (hex) => hex.includes("1b5b4f"), "focus-out report");
