@@ -386,7 +386,7 @@ static MOBILE_LIFECYCLE_REGISTER: Mutex<()> = Mutex::new(());
 static MOBILE_LIFECYCLE: OnceLock<Retained<MobileLifecycleObserver>> = OnceLock::new();
 
 /// Observe background and foreground transitions once per process,
-/// registered from app boot setup (`ios.rs`). Any thread may register;
+/// registered by the iOS adapter during shared boot. Any thread may register;
 /// the callbacks only flip the poll flag and spawn resync ticks.
 pub(crate) fn ensure_mobile_lifecycle_observer(app: &tauri::AppHandle) {
     let _register = MOBILE_LIFECYCLE_REGISTER.lock().unwrap();

@@ -4,8 +4,8 @@
 //!
 //! The desktop answers its OAuth callback on a loopback listener and opens
 //! each devserver tenant in a window of its own. This module carries the
-//! mobile shape: `/mobile/authorize` (`mobile.account` scope) runs in an
-//! `ASWebAuthenticationSession` sheet, the session intercepts the
+//! mobile shape: `/mobile/authorize` (`mobile.account` scope) runs in a
+//! platform browser session, which intercepts the
 //! `chan://auth/callback` navigation in-process, and the captured query
 //! settles through [`crate::auth`] (`POST /mobile/authorize/redeem`, with
 //! unkept tokens self-revoked via `DELETE /mobile/v1/token`). Opening a
@@ -15,10 +15,10 @@
 //! back-to-Computers navigates it home.
 //!
 //! The HTTP bridge callbacks that open devservers carry no app handle, so app
-//! boot setup (`ios.rs`) stashes one here (`stash_mobile_app_handle`); opens
+//! boot setup stashes one here (`stash_mobile_app_handle`); opens
 //! refuse until setup completes. Roster polling pauses while the app is
-//! backgrounded through an `NSNotificationCenter` observer registered from
-//! app boot setup (`ensure_mobile_lifecycle_observer`); the OS would freeze
+//! backgrounded through a platform lifecycle observer registered during
+//! app boot setup; the OS would freeze
 //! the timers anyway, and the foreground transition resyncs immediately
 //! instead of waiting out the poll period.
 

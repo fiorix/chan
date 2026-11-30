@@ -58,11 +58,9 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-/// The commit this binary was built from, stamped by build.rs
-/// ("unknown" outside a git checkout). The version string alone
-/// cannot identify a build: the version pins bump only at release
-/// cut, so a pre-release branch build and the previous release's
-/// bundle carry the same version. Logged at startup.
+/// Fallback build identifier when no native platform is installed. Platform
+/// crates stamp and log their own identifier; the version alone cannot
+/// distinguish a pre-release build from the preceding release bundle.
 pub(crate) const CHAN_IOS_BUILD_ID: &str = match option_env!("CHAN_IOS_BUILD_ID") {
     Some(id) => id,
     None => "unknown",

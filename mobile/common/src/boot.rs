@@ -10,6 +10,8 @@ use crate::AppState;
 
 /// Run a mobile app with the calling platform crate's generated context.
 /// The adapter is installed before setup starts native transport or WebView work.
+/// Call `chan_workspace::paths::set_app_data_dir` before `run`: the config
+/// store resolves its root before the platform factory runs.
 pub fn run(
     context: tauri::Context<tauri::Wry>,
     platform_factory: impl FnOnce(tauri::AppHandle) -> Arc<dyn crate::MobilePlatform> + Send + 'static,
@@ -92,7 +94,7 @@ pub fn run(
             let server =
                 tauri::async_runtime::block_on(embedded::EmbeddedServer::start(registry_deps))
                     .map_err(std::io::Error::other)?;
-            tracing::info!(addr = %server.addr(), "iOS webview loading loopback launcher");
+            tracing::info!(addr = %server.addr(), "mobile WebView loading loopback launcher");
             let url =
                 crate::mobile_auth::launcher_url_for_addr(server.addr(), server.launcher_token())
                     .expect("the loopback launcher URL is always valid");
