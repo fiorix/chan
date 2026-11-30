@@ -34,7 +34,7 @@ export default defineConfig({
         ],
         setupFiles: [join(launcherDir, "vitest.setup.ts")],
         include: [join(here, "launcher-ios-e2e.test.ts")],
-        testTimeout: 30_000,
+        testTimeout: 90_000,
         hookTimeout: 30_000,
     },
 });

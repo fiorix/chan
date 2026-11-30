@@ -32,7 +32,7 @@
   import { hasTauriEvents, hideLauncherPanel, onTauriEvent, restartDesktopAfterUpdate } from "./api/desktop";
   import { activeCommandLauncherDraft } from "./state/commandLauncher.svelte";
   import { applyTheme, reconcileLocalTheme, watchLocalTheme } from "./state/theme.svelte";
-  import { hasDesktopBridge, readOnly, isIOS } from "./state/capabilities";
+  import { hasDesktopBridge, readOnly, isMobile } from "./state/capabilities";
   import { showDevserverCard, type DevserverCardRequest } from "./state/computerActions";
 
   let { animatedBackground = true, waveSpeed = DEFAULT_WAVE_SPEED }: {
@@ -233,7 +233,7 @@
     </ScreenFlip>
   </main>
 
-  {#if hasDesktopBridge && !isIOS}
+  {#if hasDesktopBridge && !isMobile}
     <KeyBar />
   {/if}
 
@@ -304,7 +304,7 @@
     height: 100vh;
     height: 100svh;
     grid-template-rows: minmax(4rem, 1fr) minmax(0, auto) minmax(4rem, 1fr);
-    /* iOS safe areas: status bar, home indicator, landscape notch. Zero
+    /* Mobile safe areas: status bar, home indicator, display cutout. Zero
        everywhere else, so desktop and embeds are unaffected. */
     padding-top: env(safe-area-inset-top);
     padding-right: env(safe-area-inset-right);

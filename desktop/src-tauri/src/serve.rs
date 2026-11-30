@@ -5577,9 +5577,28 @@ mod tests {
 
     /// The real regression proof for item-1-class breakage: for every
     /// window/origin class, every command the SPA can invoke must be
-    /// granted by some capability, minus the DELIBERATE_EXCLUSIONS.
+    /// granted by some capability, minus mobile-only commands and the
+    /// DELIBERATE_EXCLUSIONS.
     #[test]
     fn origin_aware_acl_grants_spa_invoke_vocabulary_per_window_class() {
+        const MOBILE_ONLY_COMMANDS: &[&str] = &["mobile_back_to_computers"];
+        const MOBILE_RUNTIME: &str =
+            include_str!("../../../mobile/common/src/runtime_capability.rs");
+        let mobile_grants = MOBILE_RUNTIME
+            .split_once("pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[")
+            .expect("mobile command list exists")
+            .1
+            .split_once("];")
+            .expect("mobile command list closes")
+            .0;
+        for command in MOBILE_ONLY_COMMANDS {
+            assert!(
+                mobile_grants
+                    .lines()
+                    .any(|line| line.trim() == format!("\"{command}\",")),
+                "mobile-only command `{command}` is absent from the mobile gateway grant",
+            );
+        }
         let mut vocabulary: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         vocabulary.extend(tauri_invoke_commands(WORKSPACE_APP_DESKTOP_TS));
         vocabulary.extend(direct_invoke_commands(WORKSPACE_APP_EXTERNAL_LINKS_TS));
@@ -5615,7 +5634,10 @@ mod tests {
         const MAIN_RS: &str = include_str!("main.rs");
         let registered: std::collections::HashSet<String> =
             invoke_handler_commands(MAIN_RS).into_iter().collect();
-        for command in vocabulary.iter().filter(|c| !c.starts_with("plugin:")) {
+        for command in vocabulary
+            .iter()
+            .filter(|c| !c.starts_with("plugin:") && !MOBILE_ONLY_COMMANDS.contains(&c.as_str()))
+        {
             assert!(
                 registered.contains(command),
                 "SPA invokes `{command}` but generate_handler! does not register it",
@@ -5626,6 +5648,9 @@ mod tests {
         for (class, label, origin) in ORIGIN_CLASSES {
             let (app_commands, plugin_permissions) = effective_grants(label, origin);
             for invoke in &vocabulary {
+                if MOBILE_ONLY_COMMANDS.contains(&invoke.as_str()) {
+                    continue;
+                }
                 let granted = match plugin_permission_candidates(invoke.as_str()) {
                     Some(candidates) => candidates
                         .iter()

@@ -29,7 +29,7 @@
     currentGateway,
     generateWireguardKey,
   } from "../state/library.svelte";
-  import { hasDesktopBridge, isIOS } from "../state/capabilities";
+  import { hasDesktopBridge, isMobile } from "../state/capabilities";
   import type { GatewayEntry } from "../api/library";
 
   interface Props {
@@ -176,7 +176,7 @@
 <div class="gateway-form">
   {#if target}
     <p class="intro">
-      {#if isIOS}
+      {#if isMobile}
         Rename this gateway. The URL is its identity; remove and re-add the gateway to change it.
       {:else}
         Rename this gateway or set its WireGuard file. The URL is its identity; remove and re-add
@@ -214,7 +214,7 @@
       onkeydown={onFieldKey} />
     </PrivateField>
   </label>
-  {#if !isIOS}
+  {#if !isMobile}
     <label class="field">
       WireGuard file <span class="muted">(optional)</span>
       <PrivateField field={`gateway:${target?.id ?? savedId ?? "new"}:wireguard`} label="WireGuard path">
@@ -258,7 +258,7 @@
       <span class="field-hint">
         {publicKey
           ? "Generating again replaces this key; the gateway enrolls the new one at the next sign-in."
-          : isIOS
+          : isMobile
             ? "The device keeps the private key; the gateway enrolls the public key at sign-in."
             : "The desktop keeps the private key; the gateway enrolls the public key at sign-in."}
       </span>

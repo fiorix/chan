@@ -34,6 +34,8 @@ DMGBUILD_SPEC ?= dmgbuild>=1.6,<2
 # that created it.
 DMG_VENV ?= $(abspath $(CHAN_REPO))/.build-tools/dmg-venv
 BUNDLE_DIR := $(abspath $(CHAN_REPO))/target/release/bundle
+TAURI_APPIMAGE_CACHE_HOME := $(abspath $(CHAN_REPO))/.build-tools/tauri-appimage-cache
+TAURI_APPIMAGE_SEED := $(abspath $(CHAN_REPO))/packaging/desktop/seed-linuxdeploy-tools.py
 CI_MACOS_CONFIG := tauri.ci.macos.conf.json
 CI_WINDOWS_CONFIG := tauri.ci.windows.conf.json
 WEB_ALREADY_BUILT ?= 0
@@ -100,7 +102,7 @@ build: tauri-cli web
 	    else \
 	        (cd src-tauri && $(TAURI) build --bundles deb,rpm) || exit; \
 	    fi; \
-	    $(MAKE) bundle-appimage; \
+	    $(MAKE) bundle-appimage || exit; \
 	else \
 	    printf 'desktop bundle: single build %s\n' "$$version"; \
 	    cd src-tauri && $(TAURI) build; \
@@ -109,18 +111,23 @@ build: tauri-cli web
 # Tauri derives an AppImage's desktop filename from productName. Apply the
 # override only to bundling; the template keeps the visible Name as Chan.
 # The release assets keep their public filenames, with any detached signature.
-bundle-appimage:
-	cd src-tauri && $(TAURI) bundle --bundles appimage --config tauri.appimage.conf.json
+bundle-appimage: tauri-cli
+	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"
+	cd src-tauri && XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)" \
+	    LDAI_RUNTIME_FILE="$(TAURI_APPIMAGE_CACHE_HOME)/runtime/runtime-$$(uname -m)" \
+	    $(TAURI) bundle --bundles appimage --config tauri.appimage.conf.json
+	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache
 	@set -e; \
 	    set -- "$(BUNDLE_DIR)"/appimage/chan-desktop_*.AppImage; \
 	    [ "$$#" -eq 1 ] && [ -f "$$1" ] \
-	        || { echo "error: expected one chan-desktop AppImage" >&2; exit 1; }; \
+	        || { echo "error: expected one chan-desktop AppImage under $(BUNDLE_DIR)/appimage" >&2; exit 1; }; \
 	    image="$$1"; \
 	    renamed="$(BUNDLE_DIR)/appimage/Chan_$${image##*/chan-desktop_}"; \
 	    [ ! -e "$$renamed" ] && [ ! -e "$$renamed.sig" ] \
 	        || { echo "error: AppImage destination already exists" >&2; exit 1; }; \
 	    mv "$$image" "$$renamed"; \
-	    if [ -f "$$image.sig" ]; then mv "$$image.sig" "$$renamed.sig"; fi
+	    if [ -f "$$image.sig" ]; then mv "$$image.sig" "$$renamed.sig"; fi; \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-runtime "$$renamed"
 
 windows-installer: tauri-cli web
 	cd $(CHAN_REPO) && $(CARGO) build --release -p chan

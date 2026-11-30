@@ -3,7 +3,13 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import MobileTerminalBar from "./MobileTerminalBar.svelte";
-import type { LatchMode, MobileBarKeyId } from "../terminal/mobileKeyboard";
+import {
+  consumeLatchMode,
+  cycleLatchMode,
+  installMobileLatchCapture,
+  type LatchMode,
+  type MobileBarKeyId,
+} from "../terminal/mobileKeyboard";
 
 const mounted: Array<ReturnType<typeof mount>> = [];
 
@@ -160,5 +166,131 @@ describe("MobileTerminalBar", () => {
       button.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }));
       expect(document.activeElement).toBe(focusedInput);
     }
+  });
+
+  test("arming Ctrl or Alt resets an in-flight composition without dropping focus, while disarming leaves input untouched", () => {
+    const host = document.createElement("div");
+    const textarea = document.createElement("textarea");
+    host.appendChild(textarea);
+    document.body.appendChild(host);
+    textarea.focus();
+    const blurSpy = vi.spyOn(textarea, "blur");
+
+    let ctrlMode: LatchMode = "off";
+    let altMode: LatchMode = "off";
+    const received: string[] = [];
+    const committed: string[] = [];
+
+    const cleanup = installMobileLatchCapture(host, {
+      getLatches: () => ({ ctrl: ctrlMode !== "off", alt: altMode !== "off" }),
+      consumeOneshot: () => {
+        ctrlMode = consumeLatchMode(ctrlMode);
+        altMode = consumeLatchMode(altMode);
+      },
+      onEncoded: (encoded) => received.push(encoded.data),
+    });
+    host.addEventListener("compositionend", (e) => {
+      if (e.data) committed.push(e.data);
+    });
+
+    const { target } = renderBar({
+      ctrlMode: "off",
+      altMode: "off",
+      onToggleCtrl: () => {
+        ctrlMode = cycleLatchMode(ctrlMode);
+      },
+      onToggleAlt: () => {
+        altMode = cycleLatchMode(altMode);
+      },
+    });
+
+    // Word already composing before the Ctrl tap.
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "hello",
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    textarea.value = "hello";
+    textarea.setSelectionRange(5, 5);
+
+    const ctrlBtn = target.querySelector<HTMLButtonElement>('[data-mobile-key="ctrl"]')!;
+    ctrlBtn.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    ctrlBtn.click();
+
+    expect(ctrlMode).toBe("oneshot");
+    expect(blurSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.value).toBe("");
+    expect(textarea.selectionStart).toBe(0);
+    expect(textarea.selectionEnd).toBe(0);
+    expect(received).toEqual(["hello"]);
+
+    // Subsequent composing Ctrl+r sends \x12 once and suppresses trailing "r".
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "r",
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    textarea.value = "r";
+    textarea.dispatchEvent(
+      new InputEvent("input", { inputType: "insertCompositionText", data: "r", isComposing: true, bubbles: true }),
+    );
+    expect(textarea.value).toBe("");
+    expect(received).toEqual(["hello", "\x12"]);
+    expect(committed).toEqual([]);
+    expect(ctrlMode).toBe("off");
+
+    // Arming Alt also flushes and resets an in-flight composition without blurring.
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "draft",
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    textarea.value = "draft";
+    textarea.setSelectionRange(5, 5);
+    const altBtn = target.querySelector<HTMLButtonElement>('[data-mobile-key="alt"]')!;
+    altBtn.click();
+    expect(altMode).toBe("oneshot");
+    expect(textarea.value).toBe("");
+    expect(received).toEqual(["hello", "\x12", "draft"]);
+    expect(blurSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(textarea);
+
+    // Disarming a locked latch does not flush or wipe an active composition.
+    const locked = renderBar({ ctrlMode: "locked", altMode: "locked" });
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "keep",
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    textarea.value = "keep";
+    textarea.setSelectionRange(4, 4);
+    locked.target.querySelector<HTMLButtonElement>('[data-mobile-key="ctrl"]')!.click();
+    expect(textarea.value).toBe("keep");
+    locked.target.querySelector<HTMLButtonElement>('[data-mobile-key="alt"]')!.click();
+    expect(textarea.value).toBe("keep");
+    expect(received).toEqual(["hello", "\x12", "draft"]);
+
+    cleanup();
   });
 });

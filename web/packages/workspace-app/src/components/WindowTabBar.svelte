@@ -38,7 +38,7 @@
     paneTree,
     togglePaneTree,
   } from "../state/paneTree.svelte";
-  import { chordFor, currentIsIOS } from "../state/shortcuts";
+  import { chordFor, currentIsMobile } from "../state/shortcuts";
   import { ui } from "../state/store.svelte";
   import { activeLayout, paneShowsTmux } from "../state/tabs.svelte";
   import {
@@ -65,8 +65,8 @@
 
   // Tauri's drag script starts a window drag on a direct press on an element
   // carrying the attribute, and zooms the window on a double click there; the
-  // single-webview iOS app has no movable OS window.
-  const drag = isTauriDesktop() && !currentIsIOS() ? "" : undefined;
+  // single-webview mobile app has no movable OS window.
+  const drag = isTauriDesktop() && !currentIsMobile() ? "" : undefined;
 
   const viewLayout = $derived(activeLayout());
   const rects = $derived(Object.entries(paneRects(viewLayout)));

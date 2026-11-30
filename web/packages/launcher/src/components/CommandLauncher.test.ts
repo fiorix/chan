@@ -29,6 +29,7 @@ const actions = vi.hoisted(() => ({
   desktop: false,
   readOnly: false,
   hostOs: "linux",
+  mobile: false,
   ios: false,
 }));
 
@@ -68,6 +69,8 @@ vi.mock("../state/capabilities", async (importOriginal) => ({
   get readOnly() { return actions.readOnly; },
   get hostOs() { return actions.hostOs; },
   get isIOS() { return actions.ios; },
+  get isMobile() { return actions.mobile; },
+  get isMobileAppShell() { return actions.desktop && actions.mobile; },
 }));
 
 vi.mock("../state/computerActions", () => ({
@@ -322,11 +325,12 @@ function open(): void {
 
 /** Mount again on another surface: the adapter reads the surface as it builds
  * its model. */
-function remount(surface: { desktop: boolean; readOnly?: boolean; ios?: boolean }): void {
+function remount(surface: { desktop: boolean; readOnly?: boolean; ios?: boolean; mobile?: boolean }): void {
   unmount(app);
   actions.desktop = surface.desktop;
   actions.readOnly = surface.readOnly === true;
   actions.ios = surface.ios === true;
+  actions.mobile = surface.mobile === true || surface.ios === true;
   app = mount(CommandLauncher, { target }) as Record<string, unknown>;
 }
 
@@ -340,6 +344,7 @@ beforeEach(() => {
   actions.desktop = false;
   actions.readOnly = false;
   actions.hostOs = "linux";
+  actions.mobile = false;
   actions.ios = false;
   themeState.theme = "dark";
   actions.canManage.mockReturnValue(true);
@@ -2090,4 +2095,39 @@ describe("iOS surface", () => {
       expect.objectContaining({ workspace_id: "ws-api", devserver_id: "ds-a" }),
     );
   });
+
+  it("hides This machine and local-only entries on non-iOS mobile (Android)", async () => {
+    library.devservers = [alpha];
+    library.workspaces = [{ ...workspace }, remoteRunning];
+    library.windows = [{ ...windowRecord }, { ...terminalRecord }, remoteWindow];
+    remount({ desktop: true, ios: false, mobile: true });
+    open();
+
+    const rootOutline = outline();
+    expect(rootOutline).not.toContain("Computers: This machine");
+    expect(rootOutline).not.toContain("New: New terminal");
+    expect(rootOutline).not.toContain("New: New workspace");
+    expect(rootOutline).toContain("Workspaces: api");
+    expect(rootOutline).toContain("Windows: Window 1 [api shell]");
+  });
+
+  it.each([
+    ["Android browser", { desktop: false, ios: false, mobile: true }],
+    ["iPhone browser", { desktop: false, ios: true, mobile: true }],
+  ] as const)(
+    "keeps This machine and local controls when %s opens the devserver surface",
+    async (_label, surface) => {
+      library.devservers = [];
+      library.workspaces = [{ ...workspace }];
+      library.windows = [{ ...windowRecord }, { ...terminalRecord }];
+      remount(surface);
+      open();
+
+      const rootOutline = outline();
+      expect(rootOutline).toContain("Workspaces: Project");
+      expect(rootOutline).toContain(`Windows: ${WINDOW_1}`);
+      expect(rootOutline).toContain("New: New terminal");
+      expect(rootOutline).toContain("New: New workspace");
+    },
+  );
 });

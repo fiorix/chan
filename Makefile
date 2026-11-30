@@ -222,10 +222,9 @@ IOS_SIM ?= iPhone 17
 IOS_DEVICE ?=
 IOS_TAURI_CLI_BIN := $(REPO_ROOT)/.build-tools/tauri-cli/bin/cargo-tauri
 IOS_TAURI_CLI_EXE = $(firstword $(wildcard $(IOS_TAURI_CLI_BIN) $(IOS_TAURI_CLI_BIN).exe))
-# Prepend .build-tools/tauri-cli/bin so the Xcode build phase's
-# `cargo tauri ios xcode-script` resolves the same pinned CLI as the outer
-# invocation, even when a global cargo-tauri at another version is installed.
-IOS_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$$PATH" $(if $(IOS_TAURI_CLI_EXE),"$(IOS_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
+# Cargo respects PATH ordering for subcommands only when its home bin is
+# already present. Include it after the pin for the nested Xcode/Gradle calls.
+IOS_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" $(if $(IOS_TAURI_CLI_EXE),"$(IOS_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
 
 .PHONY: ios-tauri-cli
 ios-tauri-cli:
@@ -244,16 +243,16 @@ ios-check: ## Type-check the iOS crate for the device target.
 	$(CARGO) check -p chan-ios --target aarch64-apple-ios
 
 .PHONY: ios-test
-ios-test: ## Run the iOS crate's host tests.
-	$(CARGO) test -p chan-ios --all-targets
+ios-test: ## Run the shared mobile and iOS host tests.
+	$(CARGO) test -p chan-mobile -p chan-ios --all-targets
 
 .PHONY: ios-lint
-ios-lint: ## Clippy the iOS crate with warnings denied.
-	$(CARGO) clippy -p chan-ios --all-targets -- -D warnings
+ios-lint: ## Clippy the shared mobile and iOS crates with warnings denied.
+	$(CARGO) clippy -p chan-mobile -p chan-ios --all-targets -- -D warnings
 
 .PHONY: ios-fmt
-ios-fmt: ## Format the iOS crate.
-	$(CARGO) fmt -p chan-ios
+ios-fmt: ## Format the shared mobile and iOS crates.
+	$(CARGO) fmt -p chan-mobile -p chan-ios
 
 .PHONY: ios-clean
 ios-clean: ## Clean the iOS crate's build artifacts.
@@ -280,6 +279,75 @@ ios-install-device: ios-tauri-cli $(WEB_PREREQ) ## Build for device (release) an
 	    [ -n "$$products_dir" ] && [ -d "$$products_dir/Chan.app" ] || { echo "error: no device Chan.app under $${products_dir:-DerivedData}"; exit 1; }; \
 	    xcrun devicectl device install app --device "$(IOS_DEVICE)" "$$products_dir/Chan.app" && \
 	    xcrun devicectl device process launch --device "$(IOS_DEVICE)" app.chan.ios
+
+# Android app (mobile/android, crate chan-android). The Gradle Rust task
+# invokes cargo tauri too, so both layers must resolve the pinned CLI.
+ANDROID_DIR := mobile/android
+ANDROID_TAURI_CLI_BIN := $(REPO_ROOT)/.build-tools/tauri-cli/bin/cargo-tauri
+ANDROID_TAURI_CLI_EXE = $(firstword $(wildcard $(ANDROID_TAURI_CLI_BIN) $(ANDROID_TAURI_CLI_BIN).exe))
+ANDROID_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" $(if $(ANDROID_TAURI_CLI_EXE),"$(ANDROID_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
+ANDROID_TARGETS ?= aarch64 x86_64
+ANDROID_PROFILE ?= debug
+ANDROID_EMULATOR ?= emulator-5554
+ANDROID_DEVICE ?=
+ANDROID_ADB ?= adb
+ANDROID_DEBUG_APK := $(ANDROID_DIR)/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+
+.PHONY: android-tauri-cli
+android-tauri-cli:
+	$(MAKE) -C desktop tauri-cli CHAN_REPO="$(REPO_ROOT)" CARGO="$(CARGO)"
+
+.PHONY: android-init
+android-init: android-tauri-cli ## Initialize Android tooling using the configured SDK and NDK.
+	cd $(ANDROID_DIR) && $(ANDROID_TAURI) android init --ci
+
+.PHONY: android-dev
+android-dev: android-tauri-cli $(WEB_PREREQ) ## Launch the Android app in development mode.
+	cd $(ANDROID_DIR) && $(ANDROID_TAURI) android dev
+
+.PHONY: android-build
+android-build: android-tauri-cli $(WEB_PREREQ) ## Build APK and AAB for ANDROID_TARGETS (ANDROID_PROFILE=debug or release).
+	@case "$(ANDROID_PROFILE)" in debug|release) ;; *) echo 'error: ANDROID_PROFILE must be debug or release' >&2; exit 1 ;; esac
+	cd $(ANDROID_DIR) && $(ANDROID_TAURI) android build $(if $(filter debug,$(ANDROID_PROFILE)),--debug,) --target $(ANDROID_TARGETS) --apk --aab --ci
+
+.PHONY: android-check
+android-check: ## Type-check the Android crate on the host without an Android SDK.
+	$(CARGO) check -p chan-android --all-targets
+
+.PHONY: android-test
+android-test: ## Run Android build-recipe contracts and the crate's host tests.
+	python3 $(ANDROID_DIR)/test_make_targets.py
+	$(CARGO) test -p chan-android --all-targets
+
+.PHONY: android-test-jvm
+android-test-jvm: android-build ## Run Android JVM tests after generating the native bindings.
+	cd $(ANDROID_DIR)/gen/android && ./gradlew --no-daemon :app:testUniversalDebugUnitTest
+
+.PHONY: android-lint
+android-lint: ## Clippy the Android crate's host targets with warnings denied.
+	$(CARGO) clippy -p chan-android --all-targets -- -D warnings
+
+.PHONY: android-fmt
+android-fmt: ## Format the Android crate.
+	$(CARGO) fmt -p chan-android
+
+.PHONY: android-clean
+android-clean: ## Clean Android Rust and Gradle build artifacts.
+	$(CARGO) clean -p chan-android
+	rm -rf $(ANDROID_DIR)/gen/android/app/build $(ANDROID_DIR)/gen/android/build $(ANDROID_DIR)/gen/android/buildSrc/build
+
+.PHONY: android-install-emu
+android-install-emu: ## Build, install, and launch a debug APK on ANDROID_EMULATOR.
+	$(MAKE) android-build ANDROID_PROFILE=debug ANDROID_TARGETS=x86_64
+	$(ANDROID_ADB) -s "$(ANDROID_EMULATOR)" install -r "$(ANDROID_DEBUG_APK)"
+	$(ANDROID_ADB) -s "$(ANDROID_EMULATOR)" shell am start -n app.chan.android/.MainActivity
+
+.PHONY: android-install-device
+android-install-device: ## Build, install, and launch a debug APK on ANDROID_DEVICE.
+	@test -n "$(ANDROID_DEVICE)" || { echo 'error: set ANDROID_DEVICE to an adb serial' >&2; exit 1; }
+	$(MAKE) android-build ANDROID_PROFILE=debug ANDROID_TARGETS=aarch64
+	$(ANDROID_ADB) -s "$(ANDROID_DEVICE)" install -r "$(ANDROID_DEBUG_APK)"
+	$(ANDROID_ADB) -s "$(ANDROID_DEVICE)" shell am start -n app.chan.android/.MainActivity
 
 .PHONY: linux-chan-tarball
 linux-chan-tarball: ## Build the Linux CLI tarball for LINUX_TARGET.
