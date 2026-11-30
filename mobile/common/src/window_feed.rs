@@ -592,7 +592,6 @@ pub(crate) fn spawn_rostered_devserver_feed(
     #[cfg(test)]
     {
         tokio::spawn(task);
-        return;
     }
     #[cfg(not(test))]
     tauri::async_runtime::spawn(task);
