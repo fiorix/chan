@@ -1982,7 +1982,7 @@ pub struct AttachHandle {
     /// of the session frame, even for an empty replay or zero missed bytes.
     /// A lossy predecessor whose alternate-screen replay is skipped keeps
     /// its view and keyboard modes without this reset.
-    pub stale_generation: bool,
+    pub replaces_view: bool,
 }
 
 impl AttachHandle {
@@ -3557,7 +3557,7 @@ impl Registry {
     /// replays from the start: the generation of the process a lossy
     /// restore came from with a missed count when its cursor is past the
     /// restore. That predecessor with a cursor, and every other non-live
-    /// generation, are marked [`AttachHandle::stale_generation`] to replace
+    /// generation, are marked [`AttachHandle::replaces_view`] to replace
     /// the kept view, except a lossy predecessor on the alternate screen,
     /// whose replay is skipped. A predecessor without a cursor is fresh.
     /// A cursor past the ring's end also replays from the start, with a
@@ -6564,7 +6564,7 @@ impl Session {
             mode_reassert,
             replay_screen,
             continues_view: matches!(resume, Resume::Live(_)),
-            stale_generation: match resume {
+            replaces_view: match resume {
                 Resume::OtherLife => true,
                 #[cfg(target_os = "linux")]
                 Resume::PastLossyRestore { .. } => !alt_screen,
@@ -13414,9 +13414,9 @@ mod tests {
             mismatched.replay.concat().len() > matched.replay.concat().len(),
             "a mismatched generation must replay more (full ring) than the matched delta"
         );
-        assert!(!matched.stale_generation, "the live generation resumes");
+        assert!(!matched.replaces_view, "the live generation resumes");
         assert!(
-            mismatched.stale_generation,
+            mismatched.replaces_view,
             "another generation is an earlier life's view, which needs a reset"
         );
         registry.close_all(CloseReason::Shutdown);
@@ -16797,7 +16797,7 @@ mod tests {
             assert_eq!(handle.missed_bytes, since.saturating_sub(handle.seq));
             assert!(!handle.continues_view);
             assert!(
-                handle.stale_generation,
+                handle.replaces_view,
                 "a lossy predecessor's whole-ring answer must reset the kept view"
             );
         }
@@ -16828,7 +16828,7 @@ mod tests {
                 assert_eq!(handle.missed_bytes, 0);
                 assert!(!handle.continues_view);
                 assert!(
-                    !handle.stale_generation,
+                    !handle.replaces_view,
                     "skipping alternate-screen replay must preserve the kept view and keyboard modes"
                 );
             }
@@ -16870,7 +16870,7 @@ mod tests {
             assert_eq!(handle.seq, 0);
             assert_eq!(handle.missed_bytes, 8);
             assert!(
-                handle.stale_generation,
+                handle.replaces_view,
                 "an empty lossy replacement must still clear the kept screen"
             );
         }
@@ -16894,7 +16894,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
-                assert!(!fresh.stale_generation, "a fresh view has no kept screen");
+                assert!(!fresh.replaces_view, "a fresh view has no kept screen");
                 let generation = fresh.generation;
                 assert_eq!(generation == 5, sealed);
                 drop(fresh);
@@ -16909,7 +16909,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(resumed.continues_view);
-                assert!(!resumed.stale_generation);
+                assert!(!resumed.replaces_view);
                 assert_eq!(resumed.missed_bytes, 0);
                 assert!(resumed.replay.is_empty());
             }
@@ -17736,7 +17736,7 @@ mod tests {
                 "the notice counts the bytes past the restore"
             );
             assert!(
-                ahead.stale_generation,
+                ahead.replaces_view,
                 "the whole-ring answer replaces the previous process's kept view"
             );
             drop(ahead);
@@ -17815,7 +17815,7 @@ mod tests {
                 "a cursor past the restore names the screen the restored bytes, which switch \
                  none, leave"
             );
-            assert!(ahead.stale_generation);
+            assert!(ahead.replaces_view);
             drop(ahead);
 
             let behind = resume(Some(800));
@@ -17832,7 +17832,7 @@ mod tests {
                 behind.replay_screen, None,
                 "a cursor the restore honours names no screen"
             );
-            assert!(behind.stale_generation);
+            assert!(behind.replaces_view);
             drop(behind);
 
             let bare = resume(None);
@@ -17843,7 +17843,7 @@ mod tests {
                 "the lossy-restore generation with no cursor gets the enables-only prelude"
             );
             assert!(
-                !bare.stale_generation,
+                !bare.replaces_view,
                 "the lossy-restore generation with no cursor is not an earlier life's"
             );
             assert_eq!(bare.replay_screen, None, "no cursor names no screen");

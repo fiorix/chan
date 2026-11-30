@@ -39,7 +39,7 @@ const MAX_ROWS: u16 = 200;
 /// RIS (ESC c), a full reset ahead of a session frame when the kept view
 /// must be replaced: a live restart, another echoed life, or a lossy
 /// predecessor's whole-ring answer. The attach handle marks the latter
-/// two with [`AttachHandle::stale_generation`], even for zero missed bytes
+/// two with [`AttachHandle::replaces_view`], even for zero missed bytes
 /// or an empty replay. This reset is outside seq, replay_bytes and ack
 /// progress; fresh dials without a generation receive no additional reset.
 /// A lossy predecessor whose alternate-screen replay is skipped gets none.
@@ -1328,7 +1328,7 @@ async fn terminal_ws(
     );
     // A kept view that cannot continue this answer needs a clean replay
     // destination: reset before the session frame, outside raw accounting.
-    if session.stale_generation
+    if session.replaces_view
         && socket
             .send(&session, Message::binary(RESET_TERMINAL))
             .await
