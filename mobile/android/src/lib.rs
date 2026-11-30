@@ -1,10 +1,17 @@
 //! Android's Tauri application context and native entry point.
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(any(target_os = "android", test))]
+mod cookies;
+#[cfg(target_os = "android")]
+mod native;
+
 /// Commit identity stamped by the build script, or `unknown` outside a checkout.
 pub const BUILD_ID: &str = env!("CHAN_ANDROID_BUILD_ID");
 
 /// Platform-owned context, including the single-webview capability manifest.
-pub fn context() -> tauri::Context<tauri::Wry> {
+pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
@@ -12,8 +19,8 @@ pub fn context() -> tauri::Context<tauri::Wry> {
 #[cfg(target_os = "android")]
 #[tauri::mobile_entry_point]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .run(context())
-        .expect("Android application event loop failed");
+    let native = native::Native::new().expect("Android application storage is unavailable");
+    chan_mobile::run(context(), move |app| {
+        android::AndroidPlatform::install(app, native)
+    });
 }

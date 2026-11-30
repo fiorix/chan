@@ -31,6 +31,12 @@ object ChanAndroidBridge {
         check(Looper.myLooper() == Looper.getMainLooper()) { "Android UI operation off main thread" }
     }
 
+    /** Tauri's event loop is not Android's UI looper. Never wait here for Rust. */
+    @JvmStatic
+    fun dispatch(id: Long) {
+        check(ui.post { nativeRunUi(id) }) { "Android UI dispatcher is unavailable" }
+    }
+
     internal fun attach(value: MainActivity) {
         requireMainThread()
         activity = WeakReference(value)
@@ -201,6 +207,7 @@ object ChanAndroidBridge {
         activity.get()?.refreshInsets()
     }
 
+    @JvmStatic private external fun nativeRunUi(id: Long)
     @JvmStatic private external fun nativeResume(serial: Long)
     @JvmStatic private external fun nativeSuspend()
     @JvmStatic private external fun nativeAuthCallback(id: Long, raw: String)
