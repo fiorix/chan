@@ -41,13 +41,14 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
         DesktopWindowOp::New { kind, focus, reply } => {
             let result = mint_new_window(&state, kind, focus).await;
-            if let (true, Ok(id)) = (focus, &result) {
+            if let Some(id) = raise_target_after_mint(focus, &result) {
                 let label = serve::resolve_window_label(&app, id);
                 crate::raise_new_terminal_window(app, state, label, None);
             }
             let _ = reply.send(result);
         }
         DesktopWindowOp::Open { id, reply } => {
+            request_focus_for_open(&state, &id);
             let app2 = app.clone();
             let result = on_main(&app, move || serve::open_window_by_label(&app2, &id))
                 .await
@@ -174,6 +175,20 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
                 tracing::warn!(error = %e, "scheduling the folder picker failed");
             }
         }
+    }
+}
+
+fn raise_target_after_mint(focus: bool, result: &Result<String, String>) -> Option<&str> {
+    if focus {
+        result.as_ref().ok().map(String::as_str)
+    } else {
+        None
+    }
+}
+
+fn request_focus_for_open(state: &AppState, id: &str) {
+    if let Some(embedded) = state.embedded() {
+        embedded.request_focus(id.strip_prefix("local::").unwrap_or(id));
     }
 }
 
@@ -477,21 +492,33 @@ mod tests {
             !arm.contains("let focus ="),
             "the request focus must not be shadowed"
         );
-        assert!(arm.contains("if let (true, Ok(id)) = (focus, &result) {"));
+        assert!(arm.contains("raise_target_after_mint(focus, &result)"));
         assert!(arm.contains("let label = serve::resolve_window_label(&app, id);"));
         assert!(arm.contains("crate::raise_new_terminal_window(app, state, label, None);"));
         assert_eq!(arm.matches("raise_new_terminal_window(").count(), 1);
         assert!(source.contains("serve::spawn_local_terminal_window_with_focus("));
         assert!(source.contains("new_workspace_window(state, &key, focus).await"));
+        assert!(source.contains("DesktopWindowOp::Open { id, reply } => {\n            request_focus_for_open(&state, &id);"));
         let builder = include_str!("serve.rs")
-            .split_once("let builder = builder.transparent(true);")
+            .split_once("let initial_focus =")
             .expect("native builder")
             .1
             .split_once("let result = match builder.build()")
             .expect("native build follows focus choice")
             .0;
-        assert!(builder.contains("if initial_focus"));
-        assert!(builder.contains("builder.focused(false)"));
+        assert!(builder.contains(
+            "requested_initial_focus(app.state::<Arc<AppState>>().inner(), library_id, session_id)"
+        ));
+        assert!(builder.contains("builder.transparent(true).focused(initial_focus)"));
+    }
+
+    #[test]
+    fn only_a_focused_successful_mint_requests_raise() {
+        let minted = Ok("window-1".to_string());
+        let refused = Err("mint refused".to_string());
+        assert_eq!(raise_target_after_mint(false, &minted), None);
+        assert_eq!(raise_target_after_mint(true, &minted), Some("window-1"));
+        assert_eq!(raise_target_after_mint(true, &refused), None);
     }
 
     #[test]
@@ -535,6 +562,31 @@ mod tests {
                 focus
             );
         }
+
+        let pending = desktop
+            .runtime
+            .block_on(mint_new_window(
+                &desktop.state,
+                NewWindowKind::Terminal,
+                false,
+            ))
+            .expect("pending background mint");
+        request_focus_for_open(&desktop.state, &pending);
+        assert!(serve::requested_initial_focus(
+            &desktop.state,
+            "local",
+            &pending
+        ));
+        let labeled = desktop
+            .runtime
+            .block_on(mint_new_window(
+                &desktop.state,
+                NewWindowKind::Terminal,
+                false,
+            ))
+            .expect("labeled background mint");
+        request_focus_for_open(&desktop.state, &format!("local::{labeled}"));
+        assert!(serve::requested_initial_focus(&desktop.state, "local", &labeled));
         assert!(serve::requested_initial_focus(
             &desktop.state,
             "lib-remote",

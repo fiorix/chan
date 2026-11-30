@@ -854,10 +854,18 @@ impl EmbeddedServer {
             .map_err(|e| format!("minting a window: {e}"))
     }
 
+    /// Consume the local window's first-build focus choice.
     pub fn requests_initial_focus(&self, window_id: &str) -> bool {
         self.host
             .window_registry()
             .is_none_or(|registry| registry.requests_initial_focus(window_id))
+    }
+
+    /// A focused open supersedes a background request while a window is building.
+    pub fn request_focus(&self, window_id: &str) {
+        if let Some(registry) = self.host.window_registry() {
+            registry.request_focus(window_id);
+        }
     }
 
     /// Mint a throwaway standalone terminal window whose first terminal starts

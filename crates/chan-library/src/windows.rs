@@ -506,6 +506,7 @@ pub struct WindowRegistry {
     throwaway: Mutex<HashSet<String>>,
     /// Mints that should not take initial OS focus if built natively. This
     /// lives only for this process, so restored records use the default.
+    /// Locked after `windows` when both are held.
     background_mints: Mutex<HashSet<String>>,
     /// The live tmux control-mode connections by id, as the host reports
     /// them from each gate's status: in memory only, since a connection
@@ -674,13 +675,22 @@ impl WindowRegistry {
         row
     }
 
-    /// The local native builder's initial-focus choice for a minted row.
+    /// Consume the local native builder's initial-focus choice for a minted row.
+    /// A rebuilt window uses the builder default.
     pub fn requests_initial_focus(&self, window_id: &str) -> bool {
         !self
             .background_mints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(window_id)
+            .remove(window_id)
+    }
+
+    /// A focused request supersedes a background mint before its first build.
+    pub fn request_focus(&self, window_id: &str) {
+        self.background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(window_id);
     }
 
     /// Mint a throwaway terminal window: a native standalone terminal row,
@@ -2065,8 +2075,27 @@ mod tests {
         );
         assert!(!registry.requests_initial_focus(&background.window_id));
         assert!(registry.requests_initial_focus(&focused.window_id));
+        assert!(registry.requests_initial_focus(&background.window_id));
+
+        let pending = registry.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Native,
+            false,
+            false,
+        );
+        registry.request_focus(&pending.window_id);
+        assert!(registry.requests_initial_focus(&pending.window_id));
 
         let restored = WindowRegistry::open(dir.path().join("windows.json"));
+        assert!(restored
+            .snapshot()
+            .iter()
+            .any(|row| row.window_id == background.window_id));
+        assert!(restored
+            .snapshot()
+            .iter()
+            .any(|row| row.window_id == focused.window_id));
         assert!(restored.requests_initial_focus(&background.window_id));
         assert!(restored.requests_initial_focus(&focused.window_id));
     }

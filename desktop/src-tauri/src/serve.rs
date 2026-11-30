@@ -1227,12 +1227,7 @@ fn build_workspace_window_with_completion(
             builder
         };
         // Every window, whatever it shows: see `mark_transparent_window`.
-        let builder = builder.transparent(true);
-        let builder = if initial_focus {
-            builder
-        } else {
-            builder.focused(false)
-        };
+        let builder = builder.transparent(true).focused(initial_focus);
         let result = match builder.build() {
             Ok(window) => {
                 #[cfg(target_os = "macos")]
