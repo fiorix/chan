@@ -1519,7 +1519,9 @@ def check_aur_recipe(path: str, recipe: str) -> None:
     package = pkgname.group(1)
     if package == "chan-desktop":
         options = re.findall(r"^options(?:\+)?=.*$", recipe, re.MULTILINE)
-        if options != ["options=(!lto !debug)"]:
+        active = re.sub(r"(?m)(^|\s)#.*$", "", recipe)
+        # Bash can replace the array in a conditional or on an indented line.
+        if options != ["options=(!lto !debug)"] or len(re.findall(r"\boptions\b", active)) != 1:
             raise ContractError(
                 f"{path}: chan-desktop must set `options=(!lto !debug)` once "
                 "to keep the release build within the AUR runner memory limit"

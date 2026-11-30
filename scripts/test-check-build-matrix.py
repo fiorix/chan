@@ -85,6 +85,15 @@ def passes(name: str, *body: str, pkgname: str = "chan") -> Case:
     return Case(name, body, None, pkgname)
 
 
+def desktop_option_override(name: str, extra: str) -> Case:
+    option = "options=(!lto !debug)"
+    return Case(
+        name, (pinned("chan-desktop"),), NO_LINE,
+        pkgname="chan-desktop", says=f"must set `{option}` once",
+        edit=(option, f"{option}\n{extra}"),
+    )
+
+
 CASES = (
     passes("the pinned call alone", pinned()),
     passes("the pinned desktop call alone", pinned("chan-desktop"), pkgname="chan-desktop"),
@@ -98,6 +107,12 @@ CASES = (
         pkgname="chan-desktop", says="must set `options=(!lto !debug)` once",
         edit=("options=(!lto !debug)", "options=(!lto !debug)\noptions+=(debug)"),
     ),
+    desktop_option_override("conditional indented debug append", "if [[ $CARCH == x86_64 ]]; then\n    options+=(debug)\nfi"),
+    desktop_option_override("same-line debug append", 'pkgdesc="$pkgdesc"; options+=(debug)'),
+    desktop_option_override("indexed debug assignment", "options[1]=debug"),
+    desktop_option_override("declare replaces options", "declare -a options=(!lto)"),
+    desktop_option_override("indented options replacement", " options=(!lto)"),
+    desktop_option_override("unset options", "unset options"),
     # Words after `--` go to the test binaries, not to cargo.
     passes("test-binary arguments after --", pinned() + " -- --workspace"),
     passes("a whole-line comment", pinned(), "    # cargo test --frozen --release --workspace"),
