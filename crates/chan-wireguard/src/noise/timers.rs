@@ -43,6 +43,16 @@ pub enum TimerName {
 
 use self::TimerName::*;
 
+/// Core timer and handshake quiescence state exposed for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimerState {
+    pub(crate) handshake_in_progress: bool,
+    pub(crate) want_handshake: bool,
+    pub(crate) want_keepalive: bool,
+    pub(crate) since_last_packet_sent: Duration,
+}
+
 #[derive(Debug)]
 pub struct Timers {
     /// Is the owner of the timer the initiator or the responder for the last handshake?
@@ -87,6 +97,17 @@ impl Timers {
         }
         self.want_handshake = false;
         self.want_keepalive = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self, handshake_in_progress: bool) -> TimerState {
+        let now = Instant::now().duration_since(self.time_started);
+        TimerState {
+            handshake_in_progress,
+            want_handshake: self.want_handshake,
+            want_keepalive: self.want_keepalive,
+            since_last_packet_sent: now.saturating_sub(self[TimeLastPacketSent]),
+        }
     }
 }
 

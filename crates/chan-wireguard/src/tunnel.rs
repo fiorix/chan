@@ -114,62 +114,25 @@ struct Resolution {
     stalled: bool,
 }
 
-/// WireGuard's passive keepalive timeout (`KEEPALIVE_TIMEOUT` in `noise/timers.rs`).
-#[cfg(test)]
-pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Observable driver progress published for tests, so waits can bound on
-/// driver ticks, completed handshakes and quiescence rather than wall time.
+/// driver ticks, completed handshakes and stack idleness rather than wall time.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DriverProgress {
-    pub(crate) ticks: u64,
-    pub(crate) initiator_handshakes: u64,
-    pub(crate) stack_idle: bool,
-    pub(crate) handshake_in_progress: bool,
-    pub(crate) awaiting_peer_reply: bool,
-    pub(crate) awaiting_keepalive_send: bool,
-    pub(crate) started_at: Instant,
-    pub(crate) time_current: Duration,
-    pub(crate) last_packet_sent: Duration,
-    pub(crate) last_packet_received: Duration,
+struct DriverProgress {
+    ticks: u64,
+    initiator_handshakes: u64,
+    stack_idle: bool,
 }
 
 #[cfg(test)]
 impl DriverProgress {
-    fn new(started_at: Instant) -> Self {
+    fn new() -> Self {
         Self {
             ticks: 0,
             initiator_handshakes: 0,
             stack_idle: true,
-            handshake_in_progress: false,
-            awaiting_peer_reply: false,
-            awaiting_keepalive_send: false,
-            started_at,
-            time_current: Duration::ZERO,
-            last_packet_sent: Duration::ZERO,
-            last_packet_received: Duration::ZERO,
         }
     }
-
-    pub(crate) fn settled(self) -> bool {
-        self.stack_idle
-            && !self.handshake_in_progress
-            && !self.awaiting_peer_reply
-            && !self.awaiting_keepalive_send
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct DatagramProgress {
-    received_packet: bool,
-    received_data: bool,
-    completed_initiator: bool,
-    completed_responder: bool,
-    drained_any: bool,
-    drained_non_empty: bool,
-    pushed_to_stack: bool,
 }
 
 struct Inner {
@@ -240,7 +203,7 @@ impl Tunnel {
         let shared = Arc::new(Shared::new(stack));
         let index = OsRng.next_u32() & 0x00ff_ffff;
         #[cfg(test)]
-        let (progress_tx, progress) = watch::channel(DriverProgress::new(Instant::now()));
+        let (progress_tx, progress) = watch::channel(DriverProgress::new());
         let tunn = Tunn::new(
             config.private_key,
             config.peer.public_key,
@@ -433,13 +396,18 @@ impl Tunnel {
     }
 
     #[cfg(test)]
-    pub(crate) fn progress(&self) -> DriverProgress {
+    fn progress(&self) -> DriverProgress {
         *self.inner.progress.borrow()
     }
 
     #[cfg(test)]
-    pub(crate) fn progress_rx(&self) -> watch::Receiver<DriverProgress> {
+    fn progress_rx(&self) -> watch::Receiver<DriverProgress> {
         self.inner.progress.clone()
+    }
+
+    #[cfg(test)]
+    fn timer_state(&self) -> crate::noise::TimerState {
+        self.inner.wire.lock().tunn.timer_state()
     }
 }
 
@@ -463,11 +431,6 @@ fn is_cookie_reply(datagram: &[u8]) -> bool {
 
 fn is_handshake_initiation(datagram: &[u8]) -> bool {
     datagram.len() == 148 && datagram[..4] == [1, 0, 0, 0]
-}
-
-#[cfg(test)]
-fn is_handshake_response(datagram: &[u8]) -> bool {
-    datagram.len() == 92 && datagram[..4] == [2, 0, 0, 0]
 }
 
 /// What a lookup answer did to the endpoint.
@@ -758,14 +721,8 @@ impl Driver {
     /// the core queues the packet and hands back the handshake initiation
     /// instead.
     async fn send_packet(&mut self, packet: &[u8], work: &mut [u8]) {
-        #[cfg(test)]
-        let was_expired;
         let len = {
             let mut wire = self.wire.lock();
-            #[cfg(test)]
-            {
-                was_expired = wire.tunn.is_expired();
-            }
             match wire.tunn.encapsulate(packet, work) {
                 TunnResult::WriteToNetwork(sealed) => sealed.len(),
                 TunnResult::Err(e) => {
@@ -778,8 +735,6 @@ impl Driver {
             }
         };
         self.transmit(&work[..len]).await;
-        #[cfg(test)]
-        self.note_sent(&work[..len], !packet.is_empty(), was_expired);
     }
 
     async fn handle_datagram(&mut self, datagram: &[u8], from: SocketAddr, work: &mut [u8]) {
@@ -790,66 +745,35 @@ impl Driver {
         let mut to_network: Vec<Vec<u8>> = Vec::new();
         let mut to_stack: Vec<Vec<u8>> = Vec::new();
         #[cfg(test)]
-        let mut progress = DatagramProgress::default();
+        let mut completed_initiator = false;
         {
             let mut wire = self.wire.lock();
             let previous_age = wire.tunn.time_since_last_handshake();
             let mut authenticated = false;
             let mut drain = false;
             match wire.tunn.decapsulate(Some(from.ip()), datagram, work) {
-                TunnResult::Done => {
-                    authenticated = !is_cookie_reply(datagram);
-                    #[cfg(test)]
-                    {
-                        progress.received_packet = true;
-                    }
-                }
+                TunnResult::Done => authenticated = !is_cookie_reply(datagram),
                 TunnResult::Err(e) => {
                     tracing::trace!(error = %e, %from, "dropping a datagram");
                 }
                 TunnResult::WriteToNetwork(reply) => {
                     authenticated = !is_cookie_reply(reply);
-                    #[cfg(test)]
-                    if authenticated {
-                        progress.received_packet = true;
-                        progress.completed_responder = is_handshake_initiation(datagram);
-                        progress.completed_initiator = is_handshake_response(datagram);
-                    }
                     to_network.push(reply.to_vec());
                     drain = true;
                 }
                 TunnResult::WriteToTunnelV4(packet, src) => {
                     authenticated = true;
-                    #[cfg(test)]
-                    {
-                        progress.received_packet = true;
-                        progress.received_data = true;
-                    }
                     self.accept_packet(&mut to_stack, packet, IpAddr::V4(src));
                 }
                 TunnResult::WriteToTunnelV6(packet, src) => {
                     authenticated = true;
-                    #[cfg(test)]
-                    {
-                        progress.received_packet = true;
-                        progress.received_data = true;
-                    }
                     self.accept_packet(&mut to_stack, packet, IpAddr::V6(src));
                 }
             }
             // A completed handshake releases the packets queued behind it.
             while drain {
                 match wire.tunn.decapsulate(None, &[], work) {
-                    TunnResult::WriteToNetwork(sealed) => {
-                        #[cfg(test)]
-                        {
-                            progress.drained_any = true;
-                            if sealed.len() > SEAL_OVERHEAD {
-                                progress.drained_non_empty = true;
-                            }
-                        }
-                        to_network.push(sealed.to_vec());
-                    }
+                    TunnResult::WriteToNetwork(sealed) => to_network.push(sealed.to_vec()),
                     _ => drain = false,
                 }
             }
@@ -873,6 +797,10 @@ impl Driver {
                     }
                 }
                 if datagram.len() == 92 && datagram[..4] == [2, 0, 0, 0] {
+                    #[cfg(test)]
+                    {
+                        completed_initiator = true;
+                    }
                     self.pending_initiation = false;
                     if self
                         .initiation
@@ -886,20 +814,24 @@ impl Driver {
             }
         }
         #[cfg(test)]
-        {
-            progress.pushed_to_stack = !to_stack.is_empty();
-        }
+        let pushed_to_stack = !to_stack.is_empty();
         if !to_stack.is_empty() {
             let mut stack = self.shared.stack.lock();
             for packet in to_stack {
                 stack.device.push_inbound(packet);
             }
         }
+        #[cfg(test)]
+        if pushed_to_stack {
+            self.note_stack_idle(false);
+        }
         for sealed in &to_network {
             self.transmit(sealed).await;
         }
         #[cfg(test)]
-        self.note_datagram(progress);
+        if completed_initiator {
+            self.note_initiator_handshake();
+        }
     }
 
     /// Cryptokey routing on the receive side: a packet the peer sends from
@@ -913,8 +845,6 @@ impl Driver {
     }
 
     async fn tick(&mut self, work: &mut [u8]) {
-        #[cfg(test)]
-        let tick_now = self.progress_tx.borrow().started_at.elapsed();
         let (len, expired) = {
             let mut wire = self.wire.lock();
             let was_expired = wire.tunn.is_expired();
@@ -975,7 +905,7 @@ impl Driver {
             self.resolver.start();
         }
         #[cfg(test)]
-        self.note_tick(tick_now, &work[..len], expired);
+        self.note_tick();
     }
 
     fn unresolved(&self, error: io::Error) -> io::Error {
@@ -1139,14 +1069,8 @@ impl Driver {
     async fn initiate(&mut self, to: SocketAddr) {
         self.pending_initiation = false;
         let mut initiation = [0; 148];
-        #[cfg(test)]
-        let was_expired;
         let len = {
             let mut wire = self.wire.lock();
-            #[cfg(test)]
-            {
-                was_expired = wire.tunn.is_expired();
-            }
             match wire.tunn.format_handshake_initiation(&mut initiation, true) {
                 TunnResult::WriteToNetwork(packet) => packet.len(),
                 _ => return,
@@ -1159,8 +1083,6 @@ impl Driver {
         });
         self.tried.insert(to);
         self.send_to(&initiation[..len], to).await;
-        #[cfg(test)]
-        self.note_sent(&initiation[..len], false, was_expired);
     }
 
     /// Every initiation asks for a lookup, unless an endpoint is known and
@@ -1248,95 +1170,14 @@ impl Driver {
     }
 
     #[cfg(test)]
-    fn note_sent(&self, sealed: &[u8], non_empty_payload: bool, was_expired: bool) {
-        self.progress_tx.send_modify(|p| {
-            if is_handshake_initiation(sealed) {
-                if was_expired {
-                    p.awaiting_peer_reply = false;
-                }
-                p.awaiting_keepalive_send = false;
-                p.last_packet_sent = p.time_current;
-                p.handshake_in_progress = true;
-            } else {
-                p.awaiting_keepalive_send = false;
-                p.last_packet_sent = p.time_current;
-                if non_empty_payload {
-                    p.awaiting_peer_reply = true;
-                }
-            }
-        });
+    fn note_initiator_handshake(&self) {
+        self.progress_tx
+            .send_modify(|p| p.initiator_handshakes += 1);
     }
 
     #[cfg(test)]
-    fn note_datagram(&self, change: DatagramProgress) {
-        if !(change.received_packet
-            || change.received_data
-            || change.completed_initiator
-            || change.completed_responder
-            || change.drained_any
-            || change.drained_non_empty
-            || change.pushed_to_stack)
-        {
-            return;
-        }
-        self.progress_tx.send_modify(|p| {
-            if change.received_packet {
-                p.awaiting_peer_reply = false;
-                p.last_packet_received = p.time_current;
-            }
-            if change.received_data {
-                p.awaiting_keepalive_send = true;
-            }
-            if change.completed_responder {
-                p.awaiting_keepalive_send = false;
-                p.last_packet_sent = p.time_current;
-                p.handshake_in_progress = false;
-            }
-            if change.completed_initiator {
-                p.initiator_handshakes += 1;
-                p.handshake_in_progress = false;
-            }
-            if change.drained_any {
-                p.awaiting_keepalive_send = false;
-                p.last_packet_sent = p.time_current;
-            }
-            if change.drained_non_empty {
-                p.awaiting_peer_reply = true;
-            }
-            if change.pushed_to_stack {
-                p.stack_idle = false;
-            }
-        });
-    }
-
-    #[cfg(test)]
-    fn note_tick(&self, tick_now: Duration, emitted: &[u8], expired: bool) {
-        self.progress_tx.send_modify(|p| {
-            let was_in_progress = p.handshake_in_progress;
-            p.time_current = tick_now;
-            if expired {
-                p.awaiting_peer_reply = false;
-                p.awaiting_keepalive_send = false;
-                p.handshake_in_progress = false;
-            } else if !emitted.is_empty() {
-                if is_handshake_initiation(emitted) {
-                    if !was_in_progress
-                        && p.awaiting_peer_reply
-                        && tick_now.saturating_sub(p.last_packet_received)
-                            >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
-                    {
-                        p.awaiting_peer_reply = false;
-                    }
-                    p.handshake_in_progress = true;
-                    p.awaiting_keepalive_send = false;
-                    p.last_packet_sent = tick_now;
-                } else {
-                    p.awaiting_keepalive_send = false;
-                    p.last_packet_sent = tick_now;
-                }
-            }
-            p.ticks += 1;
-        });
+    fn note_tick(&self) {
+        self.progress_tx.send_modify(|p| p.ticks += 1);
     }
 }
 

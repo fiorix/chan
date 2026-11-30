@@ -1,5 +1,6 @@
 use super::*;
 use crate::clock;
+use crate::noise::{TimerState, KEEPALIVE_TIMEOUT};
 use crate::resolver::{Lookup, RESOLVE_TIMEOUT};
 use crate::testing::*;
 use crate::x25519::{PublicKey, StaticSecret};
@@ -351,6 +352,13 @@ async fn exchange_progress(
     });
 }
 
+fn is_settled(progress: DriverProgress, timers: TimerState) -> bool {
+    progress.stack_idle
+        && !timers.handshake_in_progress
+        && !timers.want_handshake
+        && !timers.want_keepalive
+}
+
 /// Drain in-flight TCP acknowledgments and any pending passive keepalive so
 /// neither peer has `want_handshake` or `want_keepalive` armed before a
 /// protocol-clock advance.
@@ -361,15 +369,19 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
         PROGRESS_TICKS,
         "peers drain in-flight TCP and handshakes",
         |pa, pb| {
+            let ta = a.timer_state();
+            let tb = b.timer_state();
             pa.stack_idle
                 && pb.stack_idle
-                && !pa.handshake_in_progress
-                && !pb.handshake_in_progress
-                && (!pa.awaiting_peer_reply || !pb.awaiting_peer_reply)
+                && !ta.handshake_in_progress
+                && !tb.handshake_in_progress
+                && (!ta.want_handshake || !tb.want_handshake)
         },
     )
     .await;
-    if pa.settled() && pb.settled() {
+    let ta = a.timer_state();
+    let tb = b.timer_state();
+    if is_settled(pa, ta) && is_settled(pb, tb) {
         return;
     }
 
@@ -378,26 +390,23 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
     // at KEEPALIVE_TIMEOUT (10 s). Advance just past that peer's 10 s mark
     // (staying below the 15 s unanswered-data handshake threshold) so the
     // passive keepalive clears both flags.
-    let keeper = if pb.awaiting_keepalive_send {
-        pb
-    } else if pa.awaiting_keepalive_send {
-        pa
+    let keeper = if tb.want_keepalive {
+        tb
+    } else if ta.want_keepalive {
+        ta
     } else {
         until_pair_progress(
             a,
             b,
             PROGRESS_TICKS,
             "peers settle without passive keepalive",
-            |pa, pb| pa.settled() && pb.settled(),
+            |pa, pb| is_settled(pa, a.timer_state()) && is_settled(pb, b.timer_state()),
         )
         .await;
         return;
     };
 
-    let elapsed = keeper
-        .started_at
-        .elapsed()
-        .saturating_sub(keeper.last_packet_sent);
+    let elapsed = keeper.since_last_packet_sent;
     let target = KEEPALIVE_TIMEOUT + Duration::from_secs(1);
     if elapsed < target {
         clock::advance(target - elapsed);
@@ -408,7 +417,7 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
         b,
         PROGRESS_TICKS,
         "passive keepalive settles both peers",
-        |pa, pb| pa.settled() && pb.settled(),
+        |pa, pb| is_settled(pa, a.timer_state()) && is_settled(pb, b.timer_state()),
     )
     .await;
 }
@@ -429,7 +438,7 @@ async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
         wait_pair_ticks(a, b, 1).await;
     }
     let after_pre = a.progress();
-    if after_pre.initiator_handshakes > start_hs || after_pre.handshake_in_progress {
+    if after_pre.initiator_handshakes > start_hs || a.timer_state().handshake_in_progress {
         return;
     }
     let age = match a.status().handshake {
