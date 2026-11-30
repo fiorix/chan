@@ -482,17 +482,17 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
         .find(|(k, _)| k == "w")
         .map(|(_, v)| v.into_owned())
         .filter(|id| !id.is_empty());
-    let devserver_id = resolve_devserver_id_for_window(state, &current).or_else(|| {
-        window_id
-            .as_deref()
-            .and_then(|wid| state.devserver_feed.record_for_window_id(wid))
-            .map(|(id, _)| id)
-    });
-    if let (Some(id), Some(wid)) = (devserver_id.as_deref(), window_id.as_deref()) {
-        if let Some(conn) = state.devservers.get(id) {
+    let exact_origin = current.origin().ascii_serialization();
+    let devserver = state.devservers.gateway_entry_for_origin(&exact_origin);
+    if let (Some((id, conn)), Some(wid)) = (devserver, window_id.as_deref()) {
+        if state
+            .devserver_feed
+            .record_for_window_id(wid)
+            .is_some_and(|(owner, _)| owner == id)
+        {
             match devserver::discard_library_window(&conn, wid).await {
                 Ok(()) => {
-                    if let Err(error) = refresh_devserver_windows(state, id, &conn).await {
+                    if let Err(error) = refresh_devserver_windows(state, &id, &conn).await {
                         tracing::warn!(
                             devserver = %id,
                             %error,
@@ -5946,12 +5946,19 @@ mod tests {
         let (_lib_home, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let exact_origin = format!("http://127.0.0.1:{}", addr.port());
+        let gateway = devserver::GatewayConn::new(
+            exact_origin.clone(),
+            format!("{exact_origin}/mobile/v1/devserver/entry"),
+            exact_origin.clone(),
+            "pat-close".into(),
+        );
+        gateway.seed_fresh_session_for_test("csrf-close");
         let conn = devserver::DevserverConn {
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: "tok-close".into(),
             name: "close-box".into(),
-            gateway: None,
+            gateway: Some(Box::new(gateway)),
         };
         state.devservers.set("gw:close".into(), conn.clone());
         state
@@ -5993,18 +6000,15 @@ mod tests {
         assert!(state.selected_wireguard.lock().unwrap().is_none());
         assert!(state.last_remote_origin.lock().unwrap().is_none());
 
-        // Even when the remote discard fails (e.g. outage), main still returns to Computers.
+        // A foreign window id and library hint cannot select a DELETE target.
         fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
-        let offline_url = format!("{exact_origin}/notes/index.html?w=w-offline&lib=lib-close");
+        let offline_url = format!("{exact_origin}/notes/index.html?w=w-foreign&lib=lib-foreign");
         main.navigate(offline_url.parse().unwrap()).unwrap();
         *state.last_remote_origin.lock().unwrap() =
             Some((exact_origin.clone(), "gw:close".to_string()));
 
         request_close_window_impl(&main, &state).await.unwrap();
-        assert_eq!(
-            deleted.lock().unwrap().as_slice(),
-            ["w-close-1", "w-offline"]
-        );
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["w-close-1"]);
         assert!(same_page(&main.url().unwrap(), &home));
 
         server.abort();
