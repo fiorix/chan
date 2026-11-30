@@ -210,12 +210,16 @@ if os.environ.get("TEST_UNAME") == "Linux" and args[0] == "build" and (
     linuxdeploy.write_bytes(bundled_tool)
     runtime = bytearray((cache_home / "runtime" / f"runtime-{arch}").read_bytes())
     runtime[0xC0:0xD0] = b"x" * 16
-    if os.environ.get("TAURI_WRONG_RUNTIME") == "1":
+    wrong_runtime = os.environ.get("TAURI_WRONG_RUNTIME")
+    if wrong_runtime == "head":
         runtime[20] ^= 1
+    elif wrong_runtime in ("1", "tail"):
+        runtime[-1] ^= 1
     package_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
     image = Path.cwd().parents[1] / "target/release/bundle/appimage" / f"Chan_{version}_{package_arch}.AppImage"
     image.parent.mkdir(parents=True, exist_ok=True)
-    image.write_bytes(runtime + b"fixture bundle")
+    if os.environ.get("TAURI_SKIP_IMAGE") != "1":
+        image.write_bytes(runtime + b"fixture bundle")
     if os.environ.get("TAURI_ROGUE_CACHE") == "1":
         (cache_home / "tauri" / "rogue.AppImage").write_bytes(b"untracked tool")
 """
@@ -775,7 +779,7 @@ def check_appimage_seed_failure(makefile: str) -> None:
             )
 
         red = build()
-        if red.returncode == 0 or "does not match pinned" not in red.stderr or record.exists():
+        if red.returncode == 0 or "cannot seed Tauri AppImage tools" not in red.stderr or "does not match pinned" not in red.stderr or record.exists():
             raise AssertionError(f"wrong AppImage tool hash reached Tauri or passed: {red}")
         manifest["x86_64"][2]["sha256"] = expected
         runtime_hash = manifest["x86_64"][3]["sha256"]
@@ -805,7 +809,7 @@ def check_appimage_seed_failure(makefile: str) -> None:
         original_app_run = app_run.read_bytes()
         app_run.unlink()
         missing = verify_cache()
-        if missing.returncode == 0 or "missing x86_64 tools" not in missing.stderr:
+        if missing.returncode == 0 or "cannot verify Tauri AppImage cache" not in missing.stderr or "missing x86_64 tools" not in missing.stderr:
             raise AssertionError(f"post-bundle cache check missed a missing AppRun: {missing}")
         app_run.write_bytes(original_app_run)
         app_run.write_bytes(b"replaced AppRun")
@@ -823,16 +827,60 @@ def check_appimage_seed_failure(makefile: str) -> None:
         tool = cache / "linuxdeploy-07333c6-x86_64.AppImage"
         bundled_tool = tool.read_bytes()
         source = cache_home / "pinned-tauri-sources" / f"{manifest['x86_64'][1]['sha256']}-{tool.name}"
+        replaced_tool = bytearray(bundled_tool)
+        replaced_tool[20] ^= 1
+        tool.write_bytes(replaced_tool)
+        replaced = verify_cache()
+        if replaced.returncode == 0 or "cannot verify Tauri AppImage cache" not in replaced.stderr or "linuxdeploy changed outside bytes 8-10" not in replaced.stderr:
+            raise AssertionError(f"post-bundle cache check missed a replaced linuxdeploy: {replaced}")
+        tool.write_bytes(bundled_tool)
+        partly_patched = bytearray(bundled_tool)
+        partly_patched[10] = ord("x")
+        tool.write_bytes(partly_patched)
+        bad_patch = verify_cache()
+        if bad_patch.returncode == 0 or "linuxdeploy bytes 8-10 are not zero" not in bad_patch.stderr:
+            raise AssertionError(f"post-bundle cache check missed a partial linuxdeploy patch: {bad_patch}")
+        tool.write_bytes(bundled_tool)
+        tool.write_bytes(bundled_tool[:-1])
+        wrong_length = verify_cache()
+        if wrong_length.returncode == 0 or "linuxdeploy length differs" not in wrong_length.stderr:
+            raise AssertionError(f"post-bundle cache check missed a truncated linuxdeploy: {wrong_length}")
+        tool.write_bytes(bundled_tool)
         tool.write_bytes(source.read_bytes())
         unpatched = verify_cache()
-        if unpatched.returncode == 0 or "bytes 8-10 zeroed" not in unpatched.stderr:
+        if unpatched.returncode == 0 or "another tools directory" not in unpatched.stderr or "dd may have failed" not in unpatched.stderr:
             raise AssertionError(f"post-bundle cache check missed an unused linuxdeploy: {unpatched}")
         tool.write_bytes(bundled_tool)
-        env["TAURI_WRONG_RUNTIME"] = "1"
-        wrong_runtime = build()
+        pristine_source = source.read_bytes()
+        source.write_bytes(b"changed pinned source")
+        bad_source = verify_cache()
+        if bad_source.returncode == 0 or "pristine linuxdeploy source does not match pinned SHA-256" not in bad_source.stderr:
+            raise AssertionError(f"post-bundle cache check missed a changed pinned source: {bad_source}")
+        source.write_bytes(pristine_source)
+        runtime_path = cache_home / "runtime/runtime-x86_64"
+        pinned_runtime = runtime_path.read_bytes()
+        runtime_path.write_bytes(b"changed cached runtime")
+        bad_runtime = subprocess.run(
+            [sys.executable, str(seeder), "--cache-home", str(cache_home), "--arch", "x86_64", "--verify-runtime", str(root / "target/release/bundle/appimage/Chan_0.109.0_amd64.AppImage")],
+            capture_output=True, text=True, check=False,
+        )
+        if bad_runtime.returncode == 0 or "runtime does not match pinned SHA-256" not in bad_runtime.stderr:
+            raise AssertionError(f"runtime verifier missed a changed cached runtime: {bad_runtime}")
+        runtime_path.write_bytes(pinned_runtime)
+        short_image = root / "short.AppImage"
+        short_image.write_bytes(pinned_runtime[:-1])
+        short = subprocess.run(
+            [sys.executable, str(seeder), "--cache-home", str(cache_home), "--arch", "x86_64", "--verify-runtime", str(short_image)],
+            capture_output=True, text=True, check=False,
+        )
+        if short.returncode == 0 or "shorter than the pinned runtime" not in short.stderr:
+            raise AssertionError(f"runtime verifier accepted a short image: {short}")
+        for position in ("head", "tail"):
+            env["TAURI_WRONG_RUNTIME"] = position
+            wrong_runtime = build()
+            if wrong_runtime.returncode == 0 or "cannot verify pinned AppImage runtime" not in wrong_runtime.stderr or "embedded runtime differs" not in wrong_runtime.stderr:
+                raise AssertionError(f"bundle with wrong embedded runtime at {position} passed: {wrong_runtime}")
         env.pop("TAURI_WRONG_RUNTIME")
-        if wrong_runtime.returncode == 0 or "embedded runtime differs" not in wrong_runtime.stderr:
-            raise AssertionError(f"bundle with wrong embedded runtime passed: {wrong_runtime}")
         rogue = cache / "untracked-tool.AppImage"
         rogue.write_bytes(b"unexpected bundler download")
         unexpected = build()
@@ -876,6 +924,30 @@ def check_bundle_failure_propagates(makefile: str) -> None:
                 raise AssertionError(f"{system} {version} {command}: failed bundle was masked: {result}")
 
 
+def check_missing_appimage_path(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-desktop-missing-appimage-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(root / "calls.jsonl"),
+            TEST_UNAME="Linux",
+            TAURI_SKIP_IMAGE="1",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+        result = subprocess.run(
+            ["make", "-C", str(desktop), "build"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        expected_dir = root.resolve() / "target/release/bundle/appimage"
+        if result.returncode == 0 or f"under {expected_dir}" not in result.stdout:
+            raise AssertionError(f"missing AppImage error did not name the output directory: {result}")
+
+
 def check_ci_linux_appimage(makefile: str) -> None:
     with tempfile.TemporaryDirectory(prefix="chan-desktop-ci-linux-") as temporary:
         root = Path(temporary)
@@ -905,8 +977,13 @@ def check_ci_linux_appimage(makefile: str) -> None:
             )
 
         green = run()
-        if green.returncode or "verified Tauri AppImage cache names for aarch64" not in green.stdout or "verified pinned AppImage runtime" not in green.stdout:
+        if green.returncode or "verified pinned Tauri AppImage cache names, hashes and linuxdeploy patch for aarch64" not in green.stdout or "verified pinned AppImage runtime" not in green.stdout:
             raise AssertionError(f"ci-linux did not use the pinned aarch64 AppImage path: {green}")
+        env["TAURI_WRONG_RUNTIME"] = "1"
+        wrong_runtime = run()
+        env.pop("TAURI_WRONG_RUNTIME")
+        if wrong_runtime.returncode == 0 or "embedded runtime differs" not in wrong_runtime.stderr:
+            raise AssertionError(f"ci-linux did not reject a wrong embedded runtime: {wrong_runtime}")
         env["TAURI_ROGUE_CACHE"] = "1"
         rogue = run()
         if rogue.returncode == 0 or "unexpected AppImage tools" not in rogue.stderr:
@@ -998,6 +1075,8 @@ def main() -> None:
     print("PASS aarch64 AppImage tools follow uname -m")
     check_bundle_failure_propagates(makefile)
     print("RED failed Tauri build and bundle propagate on Linux and Darwin")
+    check_missing_appimage_path(makefile)
+    print("RED missing AppImage names the expected bundle directory")
     check_ci_linux_appimage(makefile)
     print("PASS ci-linux aarch64 seed and runtime; RED unexpected cache tool")
     check_atomic_copy()

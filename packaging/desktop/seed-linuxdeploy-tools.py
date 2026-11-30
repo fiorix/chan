@@ -129,11 +129,17 @@ def verify_cache(manifest: Path, cache_home: Path, arch: str) -> None:
             if digest(source) != expected:
                 raise ValueError(f"{source}: pristine linuxdeploy source does not match pinned SHA-256")
             pristine, bundled = source.read_bytes(), target.read_bytes()
-            if len(bundled) != len(pristine) or bundled[:8] != pristine[:8] or bundled[8:11] != b"\0\0\0" or bundled[11:] != pristine[11:]:
-                raise ValueError(f"{target}: linuxdeploy is not the pinned source with bytes 8-10 zeroed")
+            if len(bundled) != len(pristine):
+                raise ValueError(f"{target}: linuxdeploy length differs from its pinned source")
+            if bundled == pristine:
+                raise ValueError(f"{target}: tauri-bundler left linuxdeploy unpatched; it may have used another tools directory or dd may have failed")
+            if bundled[:8] != pristine[:8] or bundled[11:] != pristine[11:]:
+                raise ValueError(f"{target}: linuxdeploy changed outside bytes 8-10 of its pinned source")
+            if bundled[8:11] != b"\0\0\0":
+                raise ValueError(f"{target}: linuxdeploy bytes 8-10 are not zero")
         elif digest(target) != expected:
             raise ValueError(f"{target}: post-bundle tool does not match pinned SHA-256")
-    print(f"verified Tauri AppImage cache names for {arch}")
+    print(f"verified pinned Tauri AppImage cache names, hashes and linuxdeploy patch for {arch}")
 
 
 def writable_runtime_ranges(runtime: bytes) -> list[tuple[int, int]]:
@@ -188,15 +194,18 @@ def main() -> int:
     mode.add_argument("--verify-cache", action="store_true")
     mode.add_argument("--verify-runtime", type=Path, metavar="APPIMAGE")
     args = parser.parse_args()
+    action = "seed Tauri AppImage tools"
     try:
         if args.verify_cache:
+            action = "verify Tauri AppImage cache"
             verify_cache(args.manifest, args.cache_home, args.arch)
         elif args.verify_runtime:
+            action = "verify pinned AppImage runtime"
             verify_runtime(args.manifest, args.cache_home, args.arch, args.verify_runtime)
         else:
             seed(args.manifest, args.cache_home, args.arch)
     except (OSError, ValueError, KeyError, TypeError, struct.error, StopIteration, json.JSONDecodeError) as error:
-        print(f"error: cannot seed Tauri AppImage tools: {error}", file=sys.stderr)
+        print(f"error: cannot {action}: {error}", file=sys.stderr)
         return 1
     return 0
 

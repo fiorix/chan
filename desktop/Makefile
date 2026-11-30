@@ -108,7 +108,7 @@ build: tauri-cli web
 	if [ "$$(uname -s)" = Linux ]; then \
 	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache || exit; \
 	    set -- "$(BUNDLE_DIR)/appimage/Chan_$${version}_"*.AppImage; \
-	    [ "$$#" -eq 1 ] && [ -f "$$1" ] || { echo "error: Tauri emitted no unique AppImage for $$version"; exit 1; }; \
+	    [ "$$#" -eq 1 ] && [ -f "$$1" ] || { echo "error: expected one Chan_$${version}_*.AppImage under $(BUNDLE_DIR)/appimage"; exit 1; }; \
 	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-runtime "$$1"; \
 	fi
 
