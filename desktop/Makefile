@@ -34,6 +34,8 @@ DMGBUILD_SPEC ?= dmgbuild>=1.6,<2
 # that created it.
 DMG_VENV ?= $(abspath $(CHAN_REPO))/.build-tools/dmg-venv
 BUNDLE_DIR := $(abspath $(CHAN_REPO))/target/release/bundle
+TAURI_APPIMAGE_CACHE_HOME := $(abspath $(CHAN_REPO))/.build-tools/tauri-appimage-cache
+TAURI_APPIMAGE_SEED := $(abspath $(CHAN_REPO))/packaging/desktop/seed-linuxdeploy-tools.py
 CI_MACOS_CONFIG := tauri.ci.macos.conf.json
 CI_WINDOWS_CONFIG := tauri.ci.windows.conf.json
 WEB_ALREADY_BUILT ?= 0
@@ -88,6 +90,10 @@ dev: tauri-cli web
 # so its RPM uses the GA Version and 0~rcN Release for the same ordering.
 build: tauri-cli web
 	@version="$$(node -p 'require("./src-tauri/tauri.conf.json").version')" || exit; \
+	if [ "$$(uname -s)" = Linux ]; then \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" || exit; \
+	    export XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"; \
+	fi; \
 	if [ "$$(uname -s)" = Linux ] && [ "$${version#*-}" != "$$version" ]; then \
 	    suffix="$${version#*-}"; \
 	    printf 'desktop bundle: candidate %s, RPM release 0~%s\n' "$$version" "$$suffix"; \
@@ -117,7 +123,8 @@ ci-linux: ci-linux-prereqs tauri-cli $(CI_WEB_PREREQ)
 	@test "$$(uname -s)" = Linux || { \
 	    echo "error: desktop ci-linux requires a native Linux host"; exit 1; \
 	}
-	cd src-tauri && $(TAURI) build --bundles appimage
+	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)"
+	cd src-tauri && XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)" $(TAURI) build --bundles appimage
 	@appimage="$$(find "$(BUNDLE_DIR)/appimage" -name '*.AppImage' \
 	    -type f -print -quit)"; \
 	    [ -n "$$appimage" ] \

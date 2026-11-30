@@ -649,6 +649,7 @@ jobs:
             find target/release/bundle -type f || true
             exit 1
           fi
+          scripts/check-desktop-entries.py --appimage "$payload"
           output=$(cd desktop/src-tauri && cargo tauri signer sign "../../$payload")
           printf '%s\n' "$output"
           signature=$(printf '%s\n' "$output" | sed -n 's/^Signature: //p' | tail -1)

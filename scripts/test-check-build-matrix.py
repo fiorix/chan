@@ -480,6 +480,58 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
     return failures, len(cases)
 
 
+def check_appimage_workflow_cases() -> tuple[int, int]:
+    release = ".github/workflows/release.yml"
+    desktop = ".github/workflows/release-desktop.yml"
+    check = '          scripts/check-desktop-entries.py --appimage "$payload"\n'
+    cases = (
+        ("both release architectures check the payload", None, None, None),
+        ("release amd64 and arm64 refuse a missing check", release, check, ""),
+        (
+            "release arm64 refuses an amd64-only check",
+            release,
+            "      - name: Sign the AppImage updater payload\n",
+            "      - if: matrix.package_arch == 'amd64'\n        name: Sign the AppImage updater payload\n",
+        ),
+        (
+            "release amd64 refuses an arm64-only check",
+            release,
+            "      - name: Sign the AppImage updater payload\n",
+            "      - if: matrix.package_arch == 'arm64'\n        name: Sign the AppImage updater payload\n",
+        ),
+        ("manual Linux dry run refuses a missing check", desktop, check, ""),
+        ("manual Linux dry run needs desktop-file-utils", desktop, "            desktop-file-utils\n", ""),
+    )
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-workflow-contract.") as scratch:
+        tree = Path(scratch)
+        (tree / ".github/workflows").mkdir(parents=True)
+        for label, target, before, after in cases:
+            for relative in (release, desktop):
+                text = (ROOT / relative).read_text(encoding="utf-8")
+                if relative == target:
+                    assert before is not None and after is not None and text.count(before) == 1
+                    text = text.replace(before, after, 1)
+                (tree / relative).write_text(text, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "appimage-workflow", str(tree)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            output = result.stdout + result.stderr
+            if target is None:
+                ok = result.returncode == 0 and "build-matrix contract: PASS" in output
+            else:
+                ok = result.returncode == 1 and target in output
+            if ok:
+                print(f"ok - appimage-workflow: {label}")
+            else:
+                failures += 1
+                print(f"not ok - appimage-workflow: {label}: {output.rstrip()}", file=sys.stderr)
+    return failures, len(cases)
+
+
 def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chan-aur-contract.") as scratch:
@@ -528,7 +580,9 @@ def main() -> int:
         print(f"not ok - the real recipes: status {status}\n{output.rstrip()}", file=sys.stderr)
     pin_failures, pin_total = check_tauri_cli_pin_cases()
     failures += pin_failures
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total
+    appimage_failures, appimage_total = check_appimage_workflow_cases()
+    failures += appimage_failures
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total
     if failures:
         print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1

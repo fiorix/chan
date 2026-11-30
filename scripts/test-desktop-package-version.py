@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -233,6 +234,26 @@ def executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def seed_fixture(root: Path) -> None:
+    script = root / "packaging/desktop/seed-linuxdeploy-tools.py"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "packaging/desktop/seed-linuxdeploy-tools.py", script)
+    sources = root / "source-tools"
+    sources.mkdir()
+    tools = []
+    for name in (
+        "AppRun-x86_64",
+        "linuxdeploy-07333c6-x86_64.AppImage",
+        "linuxdeploy-plugin-appimage.AppImage",
+    ):
+        source = sources / name
+        source.write_bytes(f"fixture {name}".encode())
+        tools.append(
+            {"name": name, "url": source.as_uri(), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        )
+    (script.parent / "linuxdeploy-tools.json").write_text(json.dumps({"x86_64": tools}))
+
+
 def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
     desktop = root / "desktop"
     config = desktop / "src-tauri/tauri.conf.json"
@@ -241,6 +262,7 @@ def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
     bin_dir.mkdir()
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
+    seed_fixture(root)
     config.write_text(json.dumps({"version": version}))
     executable(bin_dir / "cargo", CARGO)
     executable(bin_dir / "cargo-tauri", TAURI)
@@ -256,6 +278,7 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     bin_dir.mkdir()
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
+    seed_fixture(root)
     config.write_text(json.dumps({"version": version}))
     executable(bin_dir / "cargo", cargo_script)
     executable(bin_dir / "uname", UNAME)
@@ -265,7 +288,7 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     return desktop, bin_dir
 
 
-TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod")
+TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod", "curl", "grep")
 IOS_EXTRA_TOOLS = ("rm", "sed", "head")
 
 
@@ -644,6 +667,48 @@ def check_stager() -> None:
             raise AssertionError(f"staged package set differs: {staged}")
 
 
+def check_appimage_seed_failure(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-seed-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        manifest_path = root / "packaging/desktop/linuxdeploy-tools.json"
+        manifest = json.loads(manifest_path.read_text())
+        expected = manifest["x86_64"][2]["sha256"]
+        manifest["x86_64"][2]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        record = root / "calls.jsonl"
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(record),
+            TEST_UNAME="Linux",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+
+        def build() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["make", "-C", str(desktop), "build"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        red = build()
+        if red.returncode == 0 or "does not match pinned" not in red.stderr or record.exists():
+            raise AssertionError(f"wrong AppImage tool hash reached Tauri or passed: {red}")
+        manifest["x86_64"][2]["sha256"] = expected
+        manifest_path.write_text(json.dumps(manifest))
+        green = build()
+        if green.returncode or not record.exists():
+            raise AssertionError(f"verified AppImage tool prevented Tauri build: {green}")
+        tool = root / ".build-tools/tauri-appimage-cache/tauri/linuxdeploy-07333c6-x86_64.AppImage"
+        tool.write_bytes(b"tauri-mutated-cache")
+        again = build()
+        if again.returncode or hashlib.sha256(tool.read_bytes()).hexdigest() != manifest["x86_64"][1]["sha256"]:
+            raise AssertionError(f"re-seed did not repair Tauri's modified linuxdeploy: {again}")
+
+
 def main() -> None:
     if os.name == "nt":
         print("SKIP desktop package version contract: POSIX shell fixture runs in Linux CI")
@@ -655,6 +720,8 @@ def main() -> None:
     check_recipe(makefile, "0.109.0", "Linux", [["build"]])
     check_recipe(makefile, VERSION, "Darwin", [["build"]])
     print("PASS Linux candidate, Linux GA and non-Linux candidate")
+    check_appimage_seed_failure(makefile)
+    print("RED wrong AppImage hash stops before Tauri; PASS verified build and re-seed")
 
     check_pinned_calls(
         makefile,

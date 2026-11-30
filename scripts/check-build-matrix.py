@@ -123,6 +123,108 @@ def workflow_job(workflow: str, name: str, path: str) -> str:
     return "\n".join(lines[start:end])
 
 
+def workflow_step(job: str, name: str, path: str) -> str:
+    lines = job.splitlines()
+    matches = [
+        index for index, line in enumerate(lines)
+        if line.strip() in (f"name: {name}", f"- name: {name}")
+    ]
+    if len(matches) != 1:
+        raise ContractError(f"{path}: expected one step named {name!r}")
+    start = next(
+        (index for index in range(matches[0], -1, -1) if lines[index].startswith("      - ")),
+        None,
+    )
+    if start is None:
+        raise ContractError(f"{path}: malformed step {name!r}")
+    end = next(
+        (index for index in range(matches[0] + 1, len(lines)) if lines[index].startswith("      - ")),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+def check_appimage_workflow_tree(root: Path) -> None:
+    for relative, job_name, has_matrix in (
+        (".github/workflows/release.yml", "linux-desktop-artifacts", True),
+        (".github/workflows/release-desktop.yml", "build", False),
+    ):
+        path = root / relative
+        job = workflow_job(path.read_text(encoding="utf-8"), job_name, relative)
+        if has_matrix:
+            for needle in ("package_arch: amd64", "package_arch: arm64", "runs-on: ${{ matrix.os }}"):
+                require(job, needle, f"{relative} job {job_name}")
+        step = workflow_step(job, "Sign the AppImage updater payload", relative)
+        if has_matrix and "      - if:" in step:
+            raise ContractError(f"{relative}: AppImage check must run on both matrix architectures")
+        if not has_matrix:
+            require(step, "if: matrix.os == 'ubuntu-latest'", relative)
+            deps = workflow_step(job, "Install Linux Tauri build deps", relative)
+            require(deps, "desktop-file-utils", relative)
+        ordered = (
+            "set -e",
+            "payload=$(find target/release/bundle/appimage",
+            "scripts/check-desktop-entries.py --appimage \"$payload\"",
+            'cargo tauri signer sign "../../$payload"',
+        )
+        positions = [step.find(needle) for needle in ordered]
+        if -1 in positions or positions != sorted(positions):
+            raise ContractError(f"{relative}: sign step must check the same AppImage before signing")
+        if not re.search(r'^\s+scripts/check-desktop-entries\.py --appimage "\$payload"$', step, re.MULTILINE):
+            raise ContractError(f"{relative}: AppImage check must be a live sign-step command")
+
+
+def check_appimage_workflow_contract() -> None:
+    check_appimage_workflow_tree(ROOT)
+
+
+def check_appimage_workflow_root(root: Path) -> int:
+    try:
+        check_appimage_workflow_tree(root)
+    except (ContractError, OSError) as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
+def check_appimage_tools_contract() -> None:
+    relative = "packaging/desktop/linuxdeploy-tools.json"
+    manifest = json.loads(read(relative))
+    if set(manifest) != {"_decision", "x86_64", "aarch64"}:
+        raise ContractError(f"{relative}: expected x86_64 and aarch64 pins")
+    for arch in ("x86_64", "aarch64"):
+        tools = manifest[arch]
+        names = {
+            f"AppRun-{arch}",
+            f"linuxdeploy-07333c6-{arch}.AppImage",
+            "linuxdeploy-plugin-appimage.AppImage",
+        }
+        if len(tools) != 3 or {tool["name"] for tool in tools} != names:
+            raise ContractError(f"{relative}: expected all three Tauri tools for {arch}")
+        for tool in tools:
+            if not re.fullmatch(r"[0-9a-f]{64}", tool["sha256"]):
+                raise ContractError(f"{relative}: invalid SHA-256 for {arch} {tool['name']}")
+            url = tool["url"]
+            if not url.startswith("https://github.com/") or "/releases/download/" not in url:
+                raise ContractError(f"{relative}: {arch} {tool['name']} lacks a release URL")
+            if "/continuous/" in url:
+                raise ContractError(f"{relative}: {arch} {tool['name']} uses a floating release")
+    makefile = read("desktop/Makefile")
+    require(makefile, "packaging/desktop/seed-linuxdeploy-tools.py", "desktop/Makefile")
+    require(makefile, ".build-tools/tauri-appimage-cache", "desktop/Makefile")
+    for target in ("build", "ci-linux"):
+        recipe = make_target(makefile, target)
+        seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)"')
+        bundle = recipe.find("$(TAURI) build")
+        if seed < 0 or bundle < seed:
+            raise ContractError(f"desktop/Makefile target {target}: seed must precede Tauri bundling")
+        require(recipe, 'XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"', f"desktop/Makefile target {target}")
+    seeder = read("packaging/desktop/seed-linuxdeploy-tools.py")
+    for needle in ("digest(source) != expected", "os.replace(temporary, target)", "download(url, source, expected)"):
+        require(seeder, needle, "packaging/desktop/seed-linuxdeploy-tools.py")
+
+
 def check_make_contract() -> None:
     makefile = read("Makefile")
     require_target(
@@ -2071,6 +2173,8 @@ def main(argv: list[str]) -> int:
         return check_aur_bin_recipe_files(argv[2], argv[3])
     if argv[1:2] == ["tauri-cli-pin"] and len(argv) == 3:
         return check_tauri_cli_pin_root(Path(argv[2]))
+    if argv[1:2] == ["appimage-workflow"] and len(argv) == 3:
+        return check_appimage_workflow_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
     # contract, or an interpreter too old for the gateway one, does not hide
     # the verdict of the rest.
@@ -2078,6 +2182,8 @@ def main(argv: list[str]) -> int:
     for check in (
         check_make_contract,
         check_desktop_contract,
+        check_appimage_workflow_contract,
+        check_appimage_tools_contract,
         check_name_contract,
         check_workflow_contract,
         check_gateway_trigger_contract,
