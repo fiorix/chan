@@ -1,6 +1,6 @@
 //! Assertions shared by the iOS and Android platform test crates.
 //!
-//! The caller builds MockRuntime from its own `generate_context!()` so this
+//! The caller builds MockRuntime from its own generated context so this
 //! helper checks the real platform capability and permission manifests.
 
 use std::collections::{BTreeSet, HashSet};

@@ -25,6 +25,7 @@ pub(crate) mod tests {
             include_str!("webview_proxy.rs"),
             include_str!("runtime_capability.rs"),
             include_str!("test_support.rs"),
+            include_str!("../../common/test_support/acl.rs"),
         ]
         .iter()
         .map(|source| source.matches(&macro_name).count())
