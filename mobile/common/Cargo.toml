@@ -1,0 +1,84 @@
+[package]
+name = "chan-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared mobile runtime for chan."
+license.workspace = true
+repository.workspace = true
+homepage = "https://chan.app"
+readme = "../../README.md"
+publish = false
+
+[lib]
+name = "chan_mobile"
+path = "src/lib.rs"
+
+[dependencies]
+# Shared library stack (no embeddings: the embedded loopback server runs
+# no inference on device).
+chan-server = { workspace = true, default-features = false }
+# The loopback server core (src/embedded.rs) serves the launcher over
+# axum; matches the chan-server version set.
+axum = { workspace = true }
+# The app builder and IPC surface; platform crates generate their contexts.
+tauri = { workspace = true, features = ["devtools"] }
+tauri-plugin-dialog = { workspace = true }
+tauri-plugin-opener = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The workspace library: config paths, the library registry the embedded
+# host opens, and atomic file writes for the config store.
+chan-workspace = { workspace = true, default-features = false }
+# Userspace tunnels and the stable loopback proxy shared by native HTTP
+# and the WebView. No operating-system VPN interface is installed.
+chan-wireguard = { workspace = true }
+# WireGuard enrollment helpers in src/config.rs: base64 key encoding,
+# SHA-256 file digests, and OS randomness for key generation.
+base64 = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+dirs = { workspace = true }
+futures = { workspace = true }
+# The gateway and devserver legs' HTTP client; every client starts from
+# the chan-tls trust decision below.
+reqwest = { workspace = true, features = ["json", "stream"] }
+# The trust decision of every TLS client in the gateway legs.
+chan-tls = { workspace = true }
+# WS client for the connected-devserver window feed (`/api/library/windows/watch`).
+tokio-tungstenite = { workspace = true }
+# Gateway PAT storage in the OS keyring.
+keyring = { workspace = true }
+# Constant-time compare for the OAuth state check.
+subtle = { workspace = true }
+# The client session name's host part.
+gethostname = { workspace = true }
+# Cancellation tokens for the gateway roster polls and sign-in attempts.
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+ios-test-host = { package = "chan-ios", path = "../ios", features = ["test-support"] }
+# Tests drive real filesystem work in temporary directories.
+tempfile = { workspace = true }
+# The ACL tests parse permissions/app.toml; no non-test code parses TOML.
+toml = { workspace = true }
+# The mock runtime (`tauri::test`) drives real IPC `on_message` dispatch
+# against the generated ACL context without a display server.
+tauri = { workspace = true, features = ["test"] }
+# test-util gives `start_paused` for the paused-clock tests.
+tokio = { workspace = true, features = ["test-util"] }
+# Threaded control terminal's HTTP leg test runtime, same as desktop.
+chan-server = { workspace = true, default-features = true }
+# The paused-clock tests stall one root's filesystem calls with
+# `chan_workspace::paths::root_stall`, a seam behind this feature.
+# Features enter no lockfile, so the test build gains the seam only.
+chan-workspace = { workspace = true, default-features = false, features = ["test-hooks"] }
+# The gateway legs' TLS test stand-ins (session-recording store,
+# loopback listener), dev-only like the desktop's.
+chan-tls = { workspace = true, features = ["test-support"] }

@@ -27,6 +27,7 @@ pub type DevserverReconnectHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Process-wide state. Shared via `Arc` because Tauri commands and
 /// background runtime owners need the same state handle.
 pub struct AppState {
+    pub(crate) platform: OnceLock<Arc<dyn crate::MobilePlatform>>,
     pub(crate) selected_wireguard: Mutex<Option<crate::wireguard::Selected>>,
     pub(crate) navigation_epoch: AtomicU64,
     /// Shared config handle. An `Arc<Mutex<...>>` (not a bare `Mutex`)
@@ -74,7 +75,6 @@ pub struct AppState {
     native_policy_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// WebKit writes can finish after their caller times out. Exact-origin
     /// serialization survives replacement of the native connection.
-    #[cfg(any(target_os = "ios", test))]
     native_cookie_writers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Monotonic policy generation per synthesized row. Connect
     /// captures it before entry work and rechecks it immediately
@@ -144,6 +144,7 @@ impl AppState {
     /// devserver flows.
     pub(crate) fn with_store(store: Arc<Mutex<ConfigStore>>) -> Self {
         Self {
+            platform: OnceLock::new(),
             selected_wireguard: Mutex::new(None),
             navigation_epoch: AtomicU64::new(0),
             store,
@@ -154,7 +155,6 @@ impl AppState {
             control_terminal_runs: Mutex::new(HashMap::new()),
             control_terminal_dead: Mutex::new(HashSet::new()),
             native_policy_locks: Mutex::new(HashMap::new()),
-            #[cfg(any(target_os = "ios", test))]
             native_cookie_writers: Mutex::new(HashMap::new()),
             native_policy_generations: Mutex::new(HashMap::new()),
             devserver_remove_hook: Arc::new(OnceLock::new()),
@@ -195,6 +195,13 @@ impl AppState {
         self.embedded.get()
     }
 
+    pub(crate) fn platform(&self) -> Result<&dyn crate::MobilePlatform, String> {
+        self.platform
+            .get()
+            .map(Arc::as_ref)
+            .ok_or_else(|| "mobile platform is not initialized".to_string())
+    }
+
     pub(crate) fn native_policy_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             self.native_policy_locks
@@ -205,7 +212,6 @@ impl AppState {
         )
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn cookie_writer(
         &self,
         origin: &str,

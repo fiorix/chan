@@ -155,6 +155,9 @@ fn entry_for(account: &str) -> Result<Entry, String> {
 }
 
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return crate::platform::global()?.store_pat(account, pat);
+    }
     let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
     entry_for(account)?
         .set_password(&json)
@@ -367,6 +370,9 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
         return Ok(Some(pat.clone()));
     }
     let account = gateway_account(identity_origin);
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return crate::platform::global()?.load_pat(&account);
+    }
     match entry_for(&account)?.get_password() {
         Ok(s) => serde_json::from_str(&s)
             .map(Some)
@@ -399,6 +405,9 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
         return Ok(());
     }
     let account = gateway_account(identity_origin);
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return crate::platform::global()?.clear_pat(&account);
+    }
     match entry_for(&account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("clearing gateway keychain: {e}")),
@@ -414,6 +423,16 @@ pub(super) fn clear_gateway_signin(id: &str, attempt: &Arc<GatewayAttempt>) {
         let pending = slot.take().expect("matching slot");
         let _ = pending.shutdown.send(true);
     }
+}
+
+/// Whether the pending browser slot still belongs to this connect attempt.
+/// A delayed dismissal callback must not cancel a newer sign-in attempt.
+pub fn signin_attempt_is_current(id: &str, attempt: &Arc<GatewayAttempt>) -> bool {
+    pending_state()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|slot| slot.gateway.matches(id, attempt))
 }
 
 /// Settle a captured mobile callback query against the pending slot: the same
@@ -496,7 +515,12 @@ fn launch_signin<R: tauri::Runtime>(
     let verifier = new_verifier()?;
     let challenge = challenge_for(&verifier);
     let port = 0u16;
-    let label = format!("chan-ios @ {}", hostname());
+    let prefix = if cfg!(any(target_os = "ios", target_os = "android")) {
+        app_state.platform()?.client_label_prefix()
+    } else {
+        "chan-ios"
+    };
+    let label = format!("{prefix} @ {}", hostname());
     let redirect_uri = crate::mobile_auth::MOBILE_REDIRECT_URI.to_string();
     let enrolling = enrolling_key(app_state, id, discovery, attempt, &state_nonce)?;
     let url = authorize_url(
@@ -534,8 +558,10 @@ fn launch_signin<R: tauri::Runtime>(
         return Ok(());
     }
     tauri::async_runtime::spawn(expire_slot(gateway.clone()));
-    #[cfg(target_os = "ios")]
-    match crate::mobile_auth::start_mobile_signin(app, url.as_str(), id, attempt, shutdown_rx) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    match app_state.platform().and_then(|platform| {
+        platform.start_signin(url.as_str(), id, Arc::clone(attempt), shutdown_rx)
+    }) {
         Ok(()) => Ok(()),
         Err(error) => {
             clear_gateway_signin(id, attempt);
@@ -543,7 +569,7 @@ fn launch_signin<R: tauri::Runtime>(
             Err(error)
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         // No session starts on this target; the built URL and the
         // shutdown receiver have no consumer here.
