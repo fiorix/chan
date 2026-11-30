@@ -1543,7 +1543,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn registry_save_failure_preserves_the_live_policy_and_saved_protection() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gateway = manual(dir.path());
         let config_dir = dir.path().join("config");
@@ -1577,9 +1576,8 @@ pub(crate) mod tests {
             ["10.7.0.0/24"]
         );
         let before = fabric.view(&row.id).0;
-        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        store.lock().unwrap().fail_save_for_test(false, 0);
         let refused = registry.remove(&row.id);
-        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.is_err());
         assert_eq!(fabric.view(&row.id).0, before);
         assert_eq!(
