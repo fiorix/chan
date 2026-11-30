@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -16,6 +16,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const matrixScript = join(here, "android-contract-matrix.mjs");
+const runnerScript = join(here, "run-e2e.sh");
 
 function withTempDir(fn) {
     const dir = mkdtempSync(join(tmpdir(), "chan-android-matrix-test-"));
@@ -85,7 +86,7 @@ test("baseline fixture repo passes tiers 1, 2, and 3 cleanly with exit 0", () =>
 });
 
 test("every injected static file fault in FAULT_NAMES makes the contract matrix exit 1", () => {
-    assert.ok(FAULT_NAMES.length >= 20, "expected broad fault coverage");
+    assert.equal(FAULT_NAMES.length, 48, "expected all 48 named static-file faults");
     for (const fault of FAULT_NAMES) {
         withTempDir((dir) => {
             writeFixtureRepo(dir, { fault });
@@ -100,6 +101,112 @@ test("every injected static file fault in FAULT_NAMES makes the contract matrix 
             assert.match(res.stdout, /^verdict tier1 .+ 1 FAIL /m, `fault "${fault}" must emit a FAIL verdict`);
         });
     }
+});
+
+test("validateNetworkSecurityConfig rejects inherited cleartext in nested domain-config", () => {
+    assert.throws(
+        () =>
+            validateNetworkSecurityConfig(`<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors><certificates src="system" /></trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain-config>
+            <domain includeSubdomains="false">example.com</domain>
+        </domain-config>
+    </domain-config>
+</network-security-config>`),
+        /non-loopback/,
+    );
+});
+
+test("run-e2e.sh --probe-red fails when --list-faults fails or returns too few faults", () => {
+    for (const [label, body] of [
+        ["list-faults exits 1", 'if (process.argv.includes("--list-faults")) process.exit(1);'],
+        ["list-faults empty", 'if (process.argv.includes("--list-faults")) process.exit(0);'],
+        [
+            "list-faults truncated",
+            'if (process.argv.includes("--list-faults")) { console.log("cleartext-base"); process.exit(0); }',
+        ],
+    ]) {
+        withTempDir((dir) => {
+            const fakeMatrix = join(dir, "fake-matrix.mjs");
+            const fakeTarget = join(dir, "target");
+            writeFileSync(
+                fakeMatrix,
+                `import { mkdirSync } from "node:fs";
+${body}
+if (process.argv.includes("--write-fixture")) {
+    const out = process.argv[process.argv.indexOf("--write-fixture") + 1];
+    mkdirSync(out, { recursive: true });
+    process.exit(0);
+}
+console.log("verdict tier1 ok 0 PASS ok");
+`,
+            );
+            const res = spawnSync("bash", [runnerScript, "--probe-red"], {
+                encoding: "utf8",
+                env: {
+                    ...process.env,
+                    CARGO_TARGET_DIR: fakeTarget,
+                    CHAN_ANDROID_E2E_MATRIX_SCRIPT: fakeMatrix,
+                },
+            });
+            assert.equal(
+                res.status,
+                1,
+                `${label}: expected run-e2e.sh --probe-red exit 1 (got ${res.status}):\n${res.stdout}\n${res.stderr}`,
+            );
+            assert.match(res.stderr + res.stdout, /verdict probe-red probe-fault-list 1 FAIL /);
+        });
+    }
+});
+
+test("run-e2e.sh --tier 1 fails when the matrix emits fewer verdicts than expected", (t) => {
+    if (process.env.CHAN_ANDROID_E2E_SKIP_NESTED_RUNNER_TEST === "1") {
+        t.skip("avoid recursive run-e2e.sh invocation inside tier1 node-harness-tests");
+        return;
+    }
+    withTempDir((dir) => {
+        const fakeMatrix = join(dir, "truncated-matrix.mjs");
+        const fakeVitest = join(dir, "fake-vitest-pass.sh");
+        const fakeTarget = join(dir, "target");
+        writeFileSync(
+            fakeMatrix,
+            `console.log("verdict tier1 a1-only-one 0 PASS truncated");\n`,
+        );
+        writeFileSync(
+            fakeVitest,
+            `#!/usr/bin/env bash
+out=""
+for arg in "$@"; do
+    case "$arg" in --outputFile=*) out="\${arg#--outputFile=}" ;; esac
+done
+printf '{"testResults":[{"status":"passed","assertionResults":[{"ancestorTitles":["tier1"],"title":"a5-1","status":"passed"},{"ancestorTitles":["tier1"],"title":"a5-2","status":"passed"},{"ancestorTitles":["tier1"],"title":"a5-3","status":"passed"},{"ancestorTitles":["tier1"],"title":"a5-4","status":"passed"},{"ancestorTitles":["tier1"],"title":"a5-5","status":"passed"}]}]}\\n' >"$out"
+exit 0
+`,
+        );
+        chmodSync(fakeVitest, 0o755);
+        const res = spawnSync("bash", [runnerScript, "--tier", "1", "--repo", dir], {
+            encoding: "utf8",
+            env: {
+                ...process.env,
+                CARGO_TARGET_DIR: fakeTarget,
+                CHAN_E2E_VITEST_BIN: fakeVitest,
+                CHAN_ANDROID_E2E_MATRIX_SCRIPT: fakeMatrix,
+                CHAN_ANDROID_E2E_SKIP_NESTED_RUNNER_TEST: "1",
+            },
+        });
+        assert.equal(
+            res.status,
+            1,
+            `truncated tier1 matrix must cause exit 1 (got ${res.status}):\n${res.stdout}\n${res.stderr}`,
+        );
+        assert.match(res.stdout, /verdict stream stream-count 1 FAIL expected 19 verdicts, got 1/);
+    });
 });
 
 test("missing mobile/android directory exits 2 with PREREQ verdict", () => {

@@ -10,17 +10,24 @@
 # Options:
 #   --repo PATH   Target repo root for Android static contracts (default: this repo or CHAN_ANDROID_E2E_REPO)
 #
-# Exit codes:
+# Exit codes (mirrors scripts/e2e/ios/run-e2e.sh; precedence: 2 outranks 1):
 #   0  selected checks passed (or all red probes detected failures in --probe-red)
-#   1  one or more test assertions failed
-#   2  missing prerequisite or infrastructure setup failure
+#   1  one or more test assertions failed (when prereq=0)
+#   2  missing prerequisite or infrastructure setup failure (check fail= in summary when prereq>0)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 IOS_E2E_DIR="$REPO/scripts/e2e/ios"
+MATRIX_SCRIPT="${CHAN_ANDROID_E2E_MATRIX_SCRIPT:-$SCRIPT_DIR/android-contract-matrix.mjs}"
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+
+EXPECTED_FAULT_COUNT=48
+EXPECTED_MATRIX_TIER1=19
+EXPECTED_MATRIX_TIER2=23
+EXPECTED_MATRIX_TIER3=5
+EXPECTED_MATRIX_ALL=$((EXPECTED_MATRIX_TIER1 + EXPECTED_MATRIX_TIER2 + EXPECTED_MATRIX_TIER3))
 
 MODE="all"
 TIER=""
@@ -48,6 +55,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         -h|--help)
             echo "usage: run-e2e.sh [--all | --tier 1|2|3|4 | --self-test | --probe-red] [--repo PATH]" >&2
+            echo "exit codes: 0=PASS, 1=FAIL, 2=PREREQ (2 outranks 1; inspect fail= in summary when prereq>0)" >&2
             exit 0
             ;;
         *)
@@ -57,7 +65,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-for cmd in cargo node python3; do
+for cmd in cargo node; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "verdict prereq $cmd 2 PREREQ missing command $cmd"
         exit 2
@@ -100,6 +108,8 @@ run_cmd_verdict() {
 }
 
 run_stream_verdicts() {
+    local expected_count="$1"
+    shift
     local log_file
     log_file="$(mktemp "$RUN_DIR/stream.log.XXXXXX")"
     local rc=0
@@ -112,6 +122,7 @@ run_stream_verdicts() {
     PASS_COUNT=$((PASS_COUNT + p))
     FAIL_COUNT=$((FAIL_COUNT + f))
     PREREQ_COUNT=$((PREREQ_COUNT + pr))
+    local count_ok=1
     if [ "$rc" -eq 2 ]; then
         if [ "$pr" -eq 0 ]; then
             PREREQ_COUNT=$((PREREQ_COUNT + 1))
@@ -123,10 +134,16 @@ run_stream_verdicts() {
             echo "verdict stream stream-crash 1 FAIL command exited rc=$rc without FAIL verdict (see $log_file)"
         fi
     elif [ "$((p + f + pr))" -eq 0 ]; then
+        count_ok=0
         FAIL_COUNT=$((FAIL_COUNT + 1))
         echo "verdict stream stream-empty 1 FAIL command exited rc=0 with zero verdicts (see $log_file)"
     fi
-    if [ "$rc" -eq 0 ] && [ "$((p + f + pr))" -gt 0 ]; then
+    if [ "$expected_count" -gt 0 ] && [ "$pr" -eq 0 ] && [ "$rc" -ne 2 ] && [ "$((p + f))" -ne "$expected_count" ]; then
+        count_ok=0
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        echo "verdict stream stream-count 1 FAIL expected $expected_count verdicts, got $((p + f)) (see $log_file)"
+    fi
+    if [ "$rc" -eq 0 ] && [ "$count_ok" -eq 1 ] && [ "$((p + f + pr))" -gt 0 ]; then
         rm -f "$log_file"
     fi
 }
@@ -266,32 +283,33 @@ run_self_test() {
     if ! run_vitest_android tier3 2; then :; fi
 
     local fixture_dir="$RUN_DIR/fixture-baseline"
-    node "$SCRIPT_DIR/android-contract-matrix.mjs" --write-fixture "$fixture_dir"
-    run_stream_verdicts node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$fixture_dir" --tier all
+    node "$MATRIX_SCRIPT" --write-fixture "$fixture_dir"
+    run_stream_verdicts "$EXPECTED_MATRIX_ALL" node "$MATRIX_SCRIPT" --repo "$fixture_dir" --tier all
 
     if [ "$EXPLICIT_REPO" -eq 1 ] || [ -d "$TARGET_REPO/mobile/android" ]; then
-        run_stream_verdicts node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$TARGET_REPO" --tier all
+        run_stream_verdicts "$EXPECTED_MATRIX_ALL" node "$MATRIX_SCRIPT" --repo "$TARGET_REPO" --tier all
     fi
 
     run_android_rust_hooks_if_present self-test
-    run_stream_verdicts "$SCRIPT_DIR/run-wireguard-mock-e2e.sh"
+    run_stream_verdicts 1 "$SCRIPT_DIR/run-wireguard-mock-e2e.sh"
 }
 
-expect_red() {
+expect_red_match() {
     local name="$1"
-    shift
+    local expected_pattern="$2"
+    shift 2
     local rc=0
     local log_file
     log_file="$(mktemp "$RUN_DIR/probe-${name}.log.XXXXXX")"
     "$@" >"$log_file" 2>&1 || rc="$?"
-    if [ "$rc" -eq 1 ]; then
+    if [ "$rc" -eq 1 ] && grep -Eq "$expected_pattern" "$log_file"; then
         PASS_COUNT=$((PASS_COUNT + 1))
-        echo "verdict probe-red $name 0 PASS detector exited rc=1 as required"
+        echo "verdict probe-red $name 0 PASS detector exited rc=1 with expected failure signature"
         rm -f "$log_file"
         return 0
     fi
     FAIL_COUNT=$((FAIL_COUNT + 1))
-    echo "verdict probe-red $name 1 FAIL expected rc=1, got rc=$rc (see $log_file)" >&2
+    echo "verdict probe-red $name 1 FAIL expected rc=1 matching /$expected_pattern/, got rc=$rc (see $log_file)" >&2
     return 0
 }
 
@@ -315,38 +333,60 @@ expect_prereq() {
 
 run_probe_red() {
     echo "=== Android E2E Probe-Red Mode ($SHA) ==="
+    local nested_target="$RUN_DIR/nested-target"
     local base_fixture="$RUN_DIR/fixture-base"
-    node "$SCRIPT_DIR/android-contract-matrix.mjs" --write-fixture "$base_fixture"
+    node "$MATRIX_SCRIPT" --write-fixture "$base_fixture"
     run_cmd_verdict probe-red baseline-fixture-passes \
-        node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$base_fixture" --tier all
+        node "$MATRIX_SCRIPT" --repo "$base_fixture" --tier all
 
-    expect_red probe-wireguard-live "$SCRIPT_DIR/run-wireguard-mock-e2e.sh" --probe-red
-    expect_red probe-wireguard-ledger "$SCRIPT_DIR/run-wireguard-mock-e2e.sh" --probe-red-ledger
-    expect_red probe-contract-matrix-tier1 node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$base_fixture" --tier 1 --probe-red
-    expect_red probe-contract-matrix-tier2 node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$base_fixture" --tier 2 --probe-red
-    expect_red probe-contract-matrix-tier3 node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$base_fixture" --tier 3 --probe-red
+    local fault_list_raw=""
+    local list_rc=0
+    fault_list_raw="$(node "$MATRIX_SCRIPT" --list-faults 2>&1)" || list_rc="$?"
+    local -a faults=()
+    if [ "$list_rc" -eq 0 ]; then
+        mapfile -t faults < <(printf '%s\n' "$fault_list_raw" | sed '/^[[:space:]]*$/d')
+    fi
+    if [ "$list_rc" -ne 0 ] || [ "${#faults[@]}" -ne "$EXPECTED_FAULT_COUNT" ]; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        echo "verdict probe-red probe-fault-list 1 FAIL --list-faults rc=$list_rc count=${#faults[@]} (expected $EXPECTED_FAULT_COUNT)" >&2
+        return 0
+    fi
+
+    expect_red_match probe-wireguard-live '^verdict tier2 wg-live-probe-red 1 FAIL ' \
+        "$SCRIPT_DIR/run-wireguard-mock-e2e.sh" --probe-red
+    expect_red_match probe-wireguard-ledger '^verdict tier2 wg-live-ledger-probe-red 1 FAIL ' \
+        "$SCRIPT_DIR/run-wireguard-mock-e2e.sh" --probe-red-ledger
+    expect_red_match probe-contract-matrix-tier1 '^verdict tier1 a1-tauri-version-matches-ios 1 FAIL ' \
+        node "$MATRIX_SCRIPT" --repo "$base_fixture" --tier 1 --probe-red
+    expect_red_match probe-contract-matrix-tier2 '^verdict tier2 a2-neg-pkce-mismatch-410 1 FAIL ' \
+        node "$MATRIX_SCRIPT" --repo "$base_fixture" --tier 2 --probe-red
+    expect_red_match probe-contract-matrix-tier3 '^verdict tier3 t3-a1-a2-min-sdk28-network-security-and-wg-enroll 1 FAIL ' \
+        node "$MATRIX_SCRIPT" --repo "$base_fixture" --tier 3 --probe-red
 
     local fault
-    while IFS= read -r fault; do
-        [ -n "$fault" ] || continue
+    for fault in "${faults[@]}"; do
         local fault_dir="$RUN_DIR/fault-${fault}"
-        node "$SCRIPT_DIR/android-contract-matrix.mjs" --write-fixture "$fault_dir" --fault "$fault"
-        expect_red "probe-fault-${fault}" \
-            node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$fault_dir" --tier 1
-    done < <(node "$SCRIPT_DIR/android-contract-matrix.mjs" --list-faults)
+        node "$MATRIX_SCRIPT" --write-fixture "$fault_dir" --fault "$fault"
+        expect_red_match "probe-fault-${fault}" '^verdict tier1 [^ ]+ 1 FAIL ' \
+            node "$MATRIX_SCRIPT" --repo "$fault_dir" --tier 1
+    done
 
-    expect_red probe-oracle-missing-w node "$IOS_E2E_DIR/ios-wireguard-oracle.mjs" window-url \
+    expect_red_match probe-oracle-missing-w 'missing window id|w param|windowId' \
+        node "$IOS_E2E_DIR/ios-wireguard-oracle.mjs" window-url \
         "http://alice--0123456789ab.p1.localtest.me:8080/api/ws/index.html?h=0123456789abcdef0123456789abcdef" \
         '{"windowId":"w-1","kind":"workspace"}'
-    expect_red probe-oracle-leaked-client-name node "$IOS_E2E_DIR/ios-wireguard-oracle.mjs" window-url \
+    expect_red_match probe-oracle-leaked-client-name 'client_name must be omitted' \
+        node "$IOS_E2E_DIR/ios-wireguard-oracle.mjs" window-url \
         "http://alice--0123456789ab.p1.localtest.me:8080/api/notes/index.html?w=w-1&h=0123456789abcdef0123456789abcdef&client_name=attacker" \
         '{"windowId":"w-1","kind":"workspace"}'
-    expect_red probe-oracle-bad-peer node -e "
+    expect_red_match probe-oracle-bad-peer 'expected peer|missing|peer' \
+        node -e "
         import('$IOS_E2E_DIR/ios-wireguard-oracle.mjs').then(({ verifyPeerRouting }) => {
             verifyPeerRouting({ p1: [], p2: [] }, { p1: [], p2: [] }, 'p2', '/probe');
         });
     "
-    expect_red probe-oracle-stopped-view node -e "
+    expect_red_match probe-oracle-stopped-view 'stopped gateway view' \
+        node -e "
         import('$IOS_E2E_DIR/ios-wireguard-oracle.mjs').then(({ verifyStoppedTunnelView }) => {
             verifyStoppedTunnelView({ wireguard_status: 'connecting' }, 'p1');
         });
@@ -367,17 +407,19 @@ fi
 exit 1
 EOF
     chmod +x "$fake_vitest"
-    expect_red probe-vitest-fail-propagates \
-        env CHAN_E2E_VITEST_BIN="$fake_vitest" "$SCRIPT_DIR/run-e2e.sh" --tier 1 --repo "$base_fixture"
+    expect_red_match probe-vitest-fail-propagates '^verdict tier1 injected-vitest-fail 1 FAIL ' \
+        env CARGO_TARGET_DIR="$nested_target" CHAN_E2E_VITEST_BIN="$fake_vitest" "$SCRIPT_DIR/run-e2e.sh" --tier 1 --repo "$base_fixture"
 
     local empty_repo="$RUN_DIR/empty-repo"
     mkdir -p "$empty_repo"
     expect_prereq probe-missing-android-project \
-        node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$empty_repo" --tier 1
+        node "$MATRIX_SCRIPT" --repo "$empty_repo" --tier 1
     expect_prereq probe-vitest-missing-prereq \
-        env CHAN_E2E_VITEST_BIN=/nonexistent/vitest "$SCRIPT_DIR/run-e2e.sh" --tier 1 --repo "$base_fixture"
-    expect_prereq probe-tier4-prereq "$SCRIPT_DIR/run-e2e.sh" --tier 4
-    expect_prereq probe-invalid-tier-prereq "$SCRIPT_DIR/run-e2e.sh" --tier 9
+        env CARGO_TARGET_DIR="$nested_target" CHAN_E2E_VITEST_BIN=/nonexistent/vitest "$SCRIPT_DIR/run-e2e.sh" --tier 1 --repo "$base_fixture"
+    expect_prereq probe-tier4-prereq \
+        env CARGO_TARGET_DIR="$nested_target" "$SCRIPT_DIR/run-e2e.sh" --tier 4
+    expect_prereq probe-invalid-tier-prereq \
+        env CARGO_TARGET_DIR="$nested_target" "$SCRIPT_DIR/run-e2e.sh" --tier 9
 }
 
 run_tier1() {
@@ -385,25 +427,26 @@ run_tier1() {
     run_android_rust_hooks_if_present tier1
     run_cmd_verdict tier1 node-harness-tests node --test "$SCRIPT_DIR"/*.test.mjs
     if ! run_vitest_android tier1 5; then :; fi
-    run_stream_verdicts node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$TARGET_REPO" --tier 1
+    run_stream_verdicts "$EXPECTED_MATRIX_TIER1" node "$MATRIX_SCRIPT" --repo "$TARGET_REPO" --tier 1
 }
 
 run_tier2() {
     echo "=== Tier 2: Boundary, Negative, and Live Loopback WireGuard ($SHA) ==="
+    local nested_target="$RUN_DIR/nested-target"
     if ! run_vitest_android tier2 5; then :; fi
-    run_stream_verdicts "$SCRIPT_DIR/run-wireguard-mock-e2e.sh"
-    run_stream_verdicts node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$TARGET_REPO" --tier 2
-    run_cmd_verdict tier2 a9-neg-probe-red-wg-live bash -c "rc=0; '$SCRIPT_DIR/run-wireguard-mock-e2e.sh' --probe-red >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 1 ]"
+    run_stream_verdicts 1 "$SCRIPT_DIR/run-wireguard-mock-e2e.sh"
+    run_stream_verdicts "$EXPECTED_MATRIX_TIER2" node "$MATRIX_SCRIPT" --repo "$TARGET_REPO" --tier 2
+    run_cmd_verdict tier2 a9-neg-probe-red-wg-live bash -c "rc=0; out=\"\$('$SCRIPT_DIR/run-wireguard-mock-e2e.sh' --probe-red 2>&1)\" || rc=\$?; [ \"\$rc\" -eq 1 ] && printf '%s\n' \"\$out\" | grep -Eq '^verdict tier2 wg-live-probe-red 1 FAIL '"
     run_cmd_verdict tier2 a9-neg-probe-red-oracle bash -c "rc=0; node '$IOS_E2E_DIR/ios-wireguard-oracle.mjs' window-url 'http://x.localtest.me/api/n/index.html?h=0123456789abcdef0123456789abcdef' '{\"windowId\":\"w-1\",\"kind\":\"workspace\"}' >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 1 ]"
-    run_cmd_verdict tier2 a9-neg-tier4-prereq-never-aliases-pass bash -c "rc=0; '$SCRIPT_DIR/run-e2e.sh' --tier 4 >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 2 ]"
-    run_cmd_verdict tier2 a9-neg-invalid-tier-exits-2 bash -c "rc=0; '$SCRIPT_DIR/run-e2e.sh' --tier 9 >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 2 ]"
+    run_cmd_verdict tier2 a9-neg-tier4-prereq-never-aliases-pass bash -c "rc=0; CARGO_TARGET_DIR='$nested_target' '$SCRIPT_DIR/run-e2e.sh' --tier 4 >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 2 ]"
+    run_cmd_verdict tier2 a9-neg-invalid-tier-exits-2 bash -c "rc=0; CARGO_TARGET_DIR='$nested_target' '$SCRIPT_DIR/run-e2e.sh' --tier 9 >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 2 ]"
     run_cmd_verdict tier2 a9-neg-oracle-rejects-leaked-client-name bash -c "rc=0; node '$IOS_E2E_DIR/ios-wireguard-oracle.mjs' window-url 'http://alice--0123456789ab.p1.localtest.me:8080/api/notes/index.html?w=w-1&h=0123456789abcdef0123456789abcdef&client_name=attacker' '{\"windowId\":\"w-1\",\"kind\":\"workspace\"}' >/dev/null 2>&1 || rc=\$?; [ \"\$rc\" -eq 1 ]"
 }
 
 run_tier3() {
     echo "=== Tier 3: Pairwise Cross-Feature Matrix ($SHA) ==="
     if ! run_vitest_android tier3 2; then :; fi
-    run_stream_verdicts node "$SCRIPT_DIR/android-contract-matrix.mjs" --repo "$TARGET_REPO" --tier 3
+    run_stream_verdicts "$EXPECTED_MATRIX_TIER3" node "$MATRIX_SCRIPT" --repo "$TARGET_REPO" --tier 3
 }
 
 run_tier4() {
