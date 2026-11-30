@@ -97,7 +97,7 @@ impl Fixture {
 
     async fn query(&mut self) -> Answer {
         let queries = &mut self.queries;
-        run_with_progress(&self.a, "await lookup", async {
+        run_with_progress(&self.a, &self.b, "await lookup", async {
             queries
                 .recv()
                 .await
@@ -114,7 +114,7 @@ impl Fixture {
     async fn connect(&self) -> (Stream, Stream) {
         let mut listener = self.b.listen(0).unwrap();
         let port = listener.port();
-        let (a, b) = run_with_pair_progress(&self.a, &self.b, "connect through tunnel", async {
+        let (a, b) = run_with_progress(&self.a, &self.b, "connect through tunnel", async {
             tokio::join!(self.a.connect(b_port(port)), listener.accept())
         })
         .await;
@@ -132,42 +132,23 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     .unwrap();
 }
 
-async fn run_with_progress<T>(
-    tunnel: &Tunnel,
-    label: &str,
-    fut: impl std::future::Future<Output = T>,
-) -> T {
-    let mut rx = tunnel.progress_rx();
-    let start_ticks = rx.borrow_and_update().ticks;
-    tokio::pin!(fut);
-    timeout(PROGRESS_DEADLOCK_CEILING, async {
-        loop {
-            tokio::select! {
-                biased;
-                out = &mut fut => return out,
-                changed = rx.changed() => {
-                    changed.expect("tunnel driver stayed alive while awaiting progress");
-                    let current = *rx.borrow_and_update();
-                    assert!(
-                        current.ticks - start_ticks < PROGRESS_TICKS,
-                        "{label}: did not complete within {PROGRESS_TICKS} driver ticks (progress={current:?}, status={:?})",
-                        tunnel.status(),
-                    );
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "{label}: progress wait exceeded {PROGRESS_DEADLOCK_CEILING:?} ceiling (progress={:?}, status={:?})",
-            *rx.borrow(),
-            tunnel.status(),
-        )
-    })
+fn progress_of(tunnel: &Tunnel) -> DriverProgress {
+    *tunnel.progress_rx().borrow()
 }
 
-async fn run_with_pair_progress<T>(
+fn pair_state(a: &Tunnel, b: &Tunnel) -> String {
+    format!(
+        "a={:?}, b={:?}, a_timers={:?}, b_timers={:?}, a_status={:?}, b_status={:?}",
+        progress_of(a),
+        progress_of(b),
+        a.timer_state(),
+        b.timer_state(),
+        a.status(),
+        b.status(),
+    )
+}
+
+async fn run_with_progress<T>(
     a: &Tunnel,
     b: &Tunnel,
     label: &str,
@@ -195,47 +176,21 @@ async fn run_with_pair_progress<T>(
             let progressed = (pa.ticks - start_a).min(pb.ticks - start_b);
             assert!(
                 progressed < PROGRESS_TICKS,
-                "{label}: did not complete within {PROGRESS_TICKS} driver ticks \
-                 (a={pa:?}, b={pb:?}, a_status={:?}, b_status={:?})",
-                a.status(),
-                b.status(),
+                "{label}: did not complete within {PROGRESS_TICKS} driver ticks ({})",
+                pair_state(a, b),
             );
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "{label}: progress wait exceeded {PROGRESS_DEADLOCK_CEILING:?} ceiling \
-             (a={:?}, b={:?}, a_status={:?}, b_status={:?})",
-            *rx_a.borrow(),
-            *rx_b.borrow(),
-            a.status(),
-            b.status(),
+            "{label}: progress wait exceeded {PROGRESS_DEADLOCK_CEILING:?} ceiling ({})",
+            pair_state(a, b),
         )
     })
 }
 
 async fn until_progress(
-    tunnel: &Tunnel,
-    label: &str,
-    mut predicate: impl FnMut(DriverProgress) -> bool,
-) -> DriverProgress {
-    let mut rx = tunnel.progress_rx();
-    run_with_progress(tunnel, label, async {
-        loop {
-            let current = *rx.borrow_and_update();
-            if predicate(current) {
-                return current;
-            }
-            rx.changed()
-                .await
-                .expect("tunnel driver stayed alive while awaiting progress");
-        }
-    })
-    .await
-}
-
-async fn until_pair_progress(
     a: &Tunnel,
     b: &Tunnel,
     label: &str,
@@ -243,7 +198,7 @@ async fn until_pair_progress(
 ) -> (DriverProgress, DriverProgress) {
     let mut rx_a = a.progress_rx();
     let mut rx_b = b.progress_rx();
-    run_with_pair_progress(a, b, label, async {
+    run_with_progress(a, b, label, async {
         loop {
             let pa = *rx_a.borrow_and_update();
             let pb = *rx_b.borrow_and_update();
@@ -252,10 +207,10 @@ async fn until_pair_progress(
             }
             tokio::select! {
                 changed = rx_a.changed() => {
-                    changed.expect("client driver stayed alive while awaiting pair progress");
+                    changed.expect("client driver stayed alive while awaiting progress");
                 }
                 changed = rx_b.changed() => {
-                    changed.expect("peer driver stayed alive while awaiting pair progress");
+                    changed.expect("peer driver stayed alive while awaiting progress");
                 }
             }
         }
@@ -263,13 +218,13 @@ async fn until_pair_progress(
     .await
 }
 
-async fn wait_ticks(tunnel: &Tunnel, count: u64) {
+async fn wait_ticks(a: &Tunnel, b: &Tunnel, count: u64) {
     assert!(
         count < PROGRESS_TICKS,
         "tick wait {count} must stay under PROGRESS_TICKS ({PROGRESS_TICKS})"
     );
-    let target = tunnel.progress().ticks + count;
-    until_progress(tunnel, "await driver ticks", |p| p.ticks >= target).await;
+    let target = progress_of(a).ticks + count;
+    until_progress(a, b, "await driver ticks", |pa, _| pa.ticks >= target).await;
 }
 
 /// Advance the shared test clock by `by` and wait until both drivers have
@@ -280,23 +235,24 @@ async fn advance_and_tick(a: &Tunnel, b: &Tunnel, by: Duration) {
         clock::advance(by);
     }
     let stepped_at = Instant::now();
-    until_pair_progress(a, b, "both drivers tick through clock advance", |_, _| {
+    until_progress(a, b, "both drivers tick through clock advance", |_, _| {
         a.timer_state().ticked_through(stepped_at) && b.timer_state().ticked_through(stepped_at)
     })
     .await;
 }
 
+async fn exchange_round_trip(a: &mut Stream, b: &mut Stream) {
+    a.write_all(b"ping").await.unwrap();
+    let mut bytes = [0; 4];
+    b.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"ping");
+    b.write_all(b"pong").await.unwrap();
+    a.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"pong");
+}
+
 async fn exchange_progress(ta: &Tunnel, tb: &Tunnel, a: &mut Stream, b: &mut Stream, label: &str) {
-    run_with_pair_progress(ta, tb, label, async {
-        a.write_all(b"ping").await.unwrap();
-        let mut bytes = [0; 4];
-        b.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"ping");
-        b.write_all(b"pong").await.unwrap();
-        a.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"pong");
-    })
-    .await;
+    run_with_progress(ta, tb, label, exchange_round_trip(a, b)).await;
 }
 
 fn is_settled(progress: DriverProgress, timers: TimerState) -> bool {
@@ -310,7 +266,7 @@ fn is_settled(progress: DriverProgress, timers: TimerState) -> bool {
 /// neither peer has `want_handshake` or `want_keepalive` armed before a
 /// protocol-clock advance.
 async fn settle_peers(a: &Tunnel, b: &Tunnel) {
-    let (pa, pb) = until_pair_progress(
+    let (pa, pb) = until_progress(
         a,
         b,
         "peers drain in-flight TCP and handshakes",
@@ -341,7 +297,7 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
     } else if ta.want_keepalive {
         ta
     } else {
-        until_pair_progress(a, b, "peers settle without passive keepalive", |pa, pb| {
+        until_progress(a, b, "peers settle without passive keepalive", |pa, pb| {
             is_settled(pa, a.timer_state()) && is_settled(pb, b.timer_state())
         })
         .await;
@@ -354,7 +310,7 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
     }
     let stepped_at = Instant::now();
 
-    until_pair_progress(a, b, "passive keepalive settles both peers", |pa, pb| {
+    until_progress(a, b, "passive keepalive settles both peers", |pa, pb| {
         let ta = a.timer_state();
         let tb = b.timer_state();
         is_settled(pa, ta)
@@ -376,21 +332,27 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
 async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
     let pre_target = Duration::from_secs(112);
     let rekey_target = Duration::from_secs(121);
-    let start_hs = a.progress().initiator_handshakes;
+    let start_hs = progress_of(a).initiator_handshakes;
     let age = match a.status().handshake {
         HandshakeState::Live(age) => age,
-        other => panic!("expected live session before advancing to rekey: {other:?}"),
+        other => panic!(
+            "expected live session before advancing to rekey: {other:?} ({})",
+            pair_state(a, b)
+        ),
     };
     if age < pre_target {
         advance_and_tick(a, b, pre_target - age).await;
     }
-    let after_pre = a.progress();
+    let after_pre = progress_of(a);
     if after_pre.initiator_handshakes > start_hs || a.timer_state().handshake_in_progress {
         return;
     }
     let age = match a.status().handshake {
         HandshakeState::Live(age) => age,
-        other => panic!("expected live session after pre-rekey tick: {other:?}"),
+        other => panic!(
+            "expected live session after pre-rekey tick: {other:?} ({})",
+            pair_state(a, b)
+        ),
     };
     if age < rekey_target {
         advance_and_tick(a, b, rekey_target - age).await;
@@ -431,17 +393,7 @@ async fn until_expired(tunnel: &Tunnel, message: &str) {
 }
 
 async fn exchange(a: &mut Stream, b: &mut Stream) {
-    timeout(WAIT, async {
-        a.write_all(b"ping").await.unwrap();
-        let mut bytes = [0; 4];
-        b.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"ping");
-        b.write_all(b"pong").await.unwrap();
-        a.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"pong");
-    })
-    .await
-    .unwrap();
+    timeout(WAIT, exchange_round_trip(a, b)).await.unwrap();
 }
 
 fn is_initiation(datagram: &[u8]) -> bool {
@@ -731,7 +683,7 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
 
     exchange_progress(&f.a, &f.b, &mut a, &mut b, "initial exchange").await;
     settle_peers(&f.a, &f.b).await;
-    let h0 = f.a.progress().initiator_handshakes;
+    let h0 = progress_of(&f.a).initiator_handshakes;
     assert!(
         h0 >= 1,
         "initial establish completes an initiator handshake"
@@ -750,21 +702,22 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
             break;
         }
         if waiting.elapsed() >= RESOLVE_TIMEOUT {
-            let start = *ticks_after_deadline.get_or_insert_with(|| f.a.progress().ticks);
+            let start = *ticks_after_deadline.get_or_insert_with(|| progress_of(&f.a).ticks);
             assert!(
-                f.a.progress().ticks - start < PROGRESS_TICKS,
-                "lookup timeout did not land within {PROGRESS_TICKS} driver ticks after RESOLVE_TIMEOUT \
-                 (progress={:?}, status={:?})",
-                f.a.progress(),
-                f.a.status(),
+                progress_of(&f.a).ticks - start < PROGRESS_TICKS,
+                "lookup timeout did not land within {PROGRESS_TICKS} driver ticks after RESOLVE_TIMEOUT ({})",
+                pair_state(&f.a, &f.b),
             );
         }
-        wait_ticks(&f.a, 1).await;
+        wait_ticks(&f.a, &f.b, 1).await;
     }
 
-    let after_rekey_1 = until_progress(&f.a, "first rekey completes beside the hung lookup", |p| {
-        p.initiator_handshakes > h0
-    })
+    let (after_rekey_1, _) = until_progress(
+        &f.a,
+        &f.b,
+        "first rekey completes beside the hung lookup",
+        |pa, _| pa.initiator_handshakes > h0,
+    )
     .await;
     let h1 = after_rekey_1.initiator_handshakes;
     let status = f.a.status();
@@ -811,13 +764,14 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
     // Settle both peers, advance the live session to REKEY_AFTER_TIME, and
     // observe the next initiator rekey without starting a second lookup.
     settle_peers(&f.a, &f.b).await;
-    let h_before_rekey_2 = f.a.progress().initiator_handshakes;
+    let h_before_rekey_2 = progress_of(&f.a).initiator_handshakes;
     assert!(h_before_rekey_2 >= h1);
     advance_for_rekey(&f.a, &f.b).await;
     until_progress(
         &f.a,
+        &f.b,
         "second rekey completes beside the still-hung lookup",
-        |p| p.initiator_handshakes > h_before_rekey_2,
+        |pa, _| pa.initiator_handshakes > h_before_rekey_2,
     )
     .await;
     assert!(
@@ -1605,16 +1559,16 @@ async fn a_changed_answer_gets_only_a_handshake_while_the_session_is_fresh() {
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     settle_peers(&f.a, &f.b).await;
-    let h0 = f.a.progress().initiator_handshakes;
+    let h0 = progress_of(&f.a).initiator_handshakes;
     advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
-    until_progress(&f.a, "first rekey completes", |p| {
-        p.initiator_handshakes > h0
+    until_progress(&f.a, &f.b, "first rekey completes", |pa, _| {
+        pa.initiator_handshakes > h0
     })
     .await;
     assert!(matches!(f.a.status().handshake, HandshakeState::Live(_)));
     query.send(Ok(dead.local_addr().unwrap())).unwrap();
-    wait_ticks(&f.a, 2).await;
+    wait_ticks(&f.a, &f.b, 2).await;
     assert!(drain(&dead).is_empty(), "a late answer starts no handshake");
     exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange after late answer").await;
     settle_peers(&f.a, &f.b).await;
@@ -2310,11 +2264,11 @@ async fn endpoint_record_can_move_back_while_the_new_path_is_live() {
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     settle_peers(&f.a, &f.b).await;
     relay.set(VIA_NEW);
-    let h0 = f.a.progress().initiator_handshakes;
+    let h0 = progress_of(&f.a).initiator_handshakes;
     advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(relay.new)).unwrap();
-    until_progress(&f.a, "rekey completes on relay.new", |p| {
-        p.initiator_handshakes > h0 && f.a.status().endpoint == Some(relay.new)
+    until_progress(&f.a, &f.b, "rekey completes on relay.new", |pa, _| {
+        pa.initiator_handshakes > h0 && f.a.status().endpoint == Some(relay.new)
     })
     .await;
     exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange on relay.new").await;

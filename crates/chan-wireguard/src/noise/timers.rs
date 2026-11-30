@@ -45,7 +45,7 @@ use self::TimerName::*;
 
 /// Core timer and handshake quiescence state exposed for tests.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TimerState {
     pub(crate) handshake_in_progress: bool,
     pub(crate) want_handshake: bool,
