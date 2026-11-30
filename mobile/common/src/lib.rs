@@ -4054,7 +4054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f6_f8_runtime_acl_show_computers_delivery_and_launcher_toggle() {
+    async fn f6_f8_show_computers_card_delivery_and_launcher_toggle() {
         // Platform crates assert the generated ACL; this shared test owns
         // navigation and card delivery.
         const EXACT_ORIGIN: &str = "https://alice--f6f8aabbccdd.p1.proxy.chan.app";
