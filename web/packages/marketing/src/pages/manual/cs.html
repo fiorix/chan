@@ -16,14 +16,14 @@
 <section class="manual-block" id="verbs">
   <h2><a class="heading-anchor" href="#verbs">Commands</a></h2>
   <p><code>cs</code>, also <code>chan shell</code>, drives the chan window and terminals it runs in. A prefix that names one command is enough: <code>cs te l</code> is <code>cs terminal list</code>. Add <code>--help</code> to any command for its flags and examples.</p>
-  <p>Commands that create a pane or open a tab leave the focused pane, active tab, visible side and keyboard in place. Use <code>--focus</code> with <code>cs pane new</code>, <code>cs terminal new</code>, <code>cs open</code>, <code>cs graph</code>, <code>cs dashboard</code> or <code>cs terminal team new|load</code> to select what they create. A new tab in an empty side becomes that side's active tab without changing its pane's visible side. <code>cs pane swap</code> follows the content that held focus; the command launcher's Open, keyboard shortcuts, menus, the new-tab button and the Team Work dialog still select what you open through them.</p>
+  <p>Commands that create a pane or open a tab leave the focused pane and keyboard in place and preserve any already visible tab. Use <code>--focus</code> with <code>cs pane new</code>, <code>cs terminal new</code>, <code>cs open</code>, <code>cs graph</code>, <code>cs dashboard</code> or <code>cs terminal team new|load</code> to select what they create. A new tab in an empty side becomes that side's active tab; if the pane's visible side has no tab, the new side becomes visible without taking pane focus. <code>cs pane swap</code> follows the content that held focus; the command launcher's Open, keyboard shortcuts, menus, the new-tab button and the Team Work dialog still select what you open through them.</p>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
         <tr><th>Command</th><th>What it does</th><th>More</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
+        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
         <tr><td><code>cs graph [PATH]</code></td><td>Opens the workspace graph, focused on a path.</td><td><a href="/manual/graph/#open-graph">Graph</a></td></tr>
         <tr><td><code>cs dashboard</code></td><td>Opens a Dashboard tab.</td><td><a href="/manual/dashboard/#dashboard">Dashboard</a></td></tr>
         <tr><td><code>cs search QUERY</code></td><td>Searches, browses and traverses the workspace.</td><td><a href="/manual/search/#terminal-search">Search</a></td></tr>
@@ -78,7 +78,8 @@
   <pre><code>cs search --limit 1 x &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo workspace || echo standalone</code></pre>
   <p>In a desktop workspace terminal, open a second window and use its id immediately:</p>
   <pre><code>w=$(cs window new) &amp;&amp; cs open README.md --window "$w"</code></pre>
-  <p><code>new</code> waits up to ten seconds after the desktop creates the window record for the new window to connect. If it does not, the command prints no id on stdout and exits 124 with an error naming the window; the record remains and may connect later. A successful reply confirms the connection, not operating-system focus. <code>cs window new --focus</code> requests that the desktop raise the new window; the default does not. <code>cs window open ID</code> raises an existing window. Browser popup policy and the operating system's window manager can still activate or refuse to activate a window. A terminal served by a devserver refuses <code>window new</code>, <code>open</code> and <code>hide</code> even when the desktop views it.</p>
+  <p><code>new</code> waits up to ten seconds after the desktop creates the window record for the new window to connect. If it does not, the command prints no id on stdout and exits 124 with an error naming the window; the record remains and may connect later. A successful reply confirms the connection, not operating-system focus. <code>cs window new --focus</code> requests that the desktop raise the new window; the default builds it without requesting initial focus or a later raise. <code>cs window open ID</code> raises an existing window. Browser popup policy and the operating system's window manager can still activate or refuse to activate a window. A terminal served by a devserver refuses <code>window new</code>, <code>open</code> and <code>hide</code> even when the desktop views it.</p>
+  <p>A browser may block a background routed <code>cs open</code> popup. In that case chan leaves the caller without a dialog; the minted window remains in the window list for opening by hand.</p>
   <details class="doc-details">
     <summary>Details and limits</summary>
     <ul>
@@ -211,7 +212,7 @@
         <tr><td><code>cs pane focus P [--side a|b]</code></td><td>Selects a pane, and one of its sides.</td></tr>
         <tr><td><code>cs pane resize DELTA [--pane P]</code></td><td>Grows the pane in its split by DELTA, from -1.0 to 1.0. A negative DELTA shrinks it.</td></tr>
         <tr><td><code>cs pane equalize [--pane P]</code></td><td>Sets the pane's nearest split to 50/50.</td></tr>
-        <tr><td><code>cs pane swap OTHER [--pane P]</code></td><td>Swaps everything in two panes, both sides.</td></tr>
+        <tr><td><code>cs pane swap OTHER [--pane P]</code></td><td>Swaps everything in two panes, both sides. Focus follows the content that held it, including when P was not focused; if neither pane held focus, focus stays where it was.</td></tr>
         <tr><td><code>cs pane close [P] [--force]</code></td><td>Closes the active pane, or P.</td></tr>
         <tr><td><code>cs pane close-tab [--pane P] [--tab T] [--force]</code></td><td>Closes one tab, the pane's active one by default.</td></tr>
         <tr><td><code>cs pane close-all [--force]</code></td><td>Closes every tab in every pane.</td></tr>

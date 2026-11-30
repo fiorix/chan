@@ -395,7 +395,10 @@ Save the complete manual to a file:
 /// `cs open` long help (manpage head).
 pub(crate) const CS_OPEN: &str = r#"Open a path, directory, or chan://graph link in a window and side.
 
-The tab opens in the background. --focus selects it and its pane.
+The tab opens in the background. --focus selects it and its pane. A
+background reopen of an open text file leaves its caret in place. A
+background media open selects the image, audio, video or PDF in a Files
+tab without opening its fullscreen viewer; --focus opens the viewer.
 
 `chan open` serves a workspace; `chan-files` and `chan-edit` open a path
 in a window, as `cs open` does inside chan.
@@ -471,7 +474,9 @@ CAVEATS:
   file went to.
   A routed open that mints a standalone window does not request OS
   focus without --focus. The browser and window manager may still
-  activate a new window under their own rules.
+  activate a new window under their own rules. If the browser blocks a
+  background popup, the minted window remains in the window list for
+  opening by hand; no modal interrupts the caller.
 
 SEE ALSO:
   cs graph, cs search, cs terminal new, chan serve; cs dump-skill --topic
@@ -993,7 +998,8 @@ pub(crate) const CS_TERMINAL_NEW: &str = r#"Open a new terminal tab in a window 
 
 The tab runs behind the active tab, even in the caller's pane. --focus
 selects it and its pane. A new tab in an empty side becomes that side's
-active tab without changing the pane's visible side or window focus.
+active tab. The pane keeps showing a nonempty side; if its visible side
+is empty, it shows the new side without taking pane focus.
 
 The target defaults to the caller's own window ($CHAN_WINDOW_ID),
 active pane, and visible side. `--window`, `--pane`, and `--side a|b`
@@ -1310,7 +1316,9 @@ SEE ALSO:
 pub(crate) const CS_TERMINAL_TEAM: &str = r"Create, load and bring up a team of agent terminals from one config.
 
 Surfaced members run in the background; --focus selects the lead's
-pane and tab. The Team Work dialog selects its lead by default.
+pane and tab. In a background grid, focus follows the caller's terminal
+if it moves to a free cell; with no free cell, the lead opens behind the
+caller's tab. The Team Work dialog selects its lead by default.
 
 A team is one workspace-relative directory. `new` validates the config
 you hand it, writes {dir}/config.toml, regenerates {dir}/bootstrap.md,
@@ -1949,9 +1957,10 @@ SEE ALSO:
 /// `cs window` long help (manpage head).
 pub(crate) const CS_WINDOW: &str = r"Read the window registry and drive the desktop's OS windows.
 
-`new` mints a window without asking the desktop to raise it. Pass
---focus to request a raise; the window manager decides whether to
-grant it. `open <id>` requests focus for an existing window.
+`new` mints a window with native initial focus off and without asking
+the desktop to raise it. Pass --focus to keep the builder default and
+request a raise; the window manager decides whether to grant it.
+`open <id>` requests focus for an existing window.
 
 DESCRIPTION:
 `cs window list` (or `cs w l`) prints the library's authoritative
