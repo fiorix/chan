@@ -360,8 +360,9 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     state.last_remote_origin.lock().unwrap().take();
     state.devserver_feed.ping_now();
     window
-        .navigate(url)
+        .navigate(url.clone())
         .map_err(|e| format!("returning to Computers: {e}"))?;
+    *state.main_url.lock().unwrap() = Some(url);
     Ok(())
 }
 

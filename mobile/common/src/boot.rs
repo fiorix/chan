@@ -163,9 +163,10 @@ pub fn run(
                     });
                 },
             ));
-            WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url))
+            WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
                 .title("Chan")
                 .build()?;
+            *state_for_setup.main_url.lock().unwrap() = Some(url);
             state_for_setup.platform().map_err(std::io::Error::other)?.on_main_webview_ready();
             // Reconnect enabled gateways from the last run. Never opens a
             // browser: PAT-less rows park as sign-in required until the

@@ -1268,12 +1268,13 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
                 });
                 previous
             };
-            if let Err(error) = window.navigate(url) {
+            if let Err(error) = window.navigate(url.clone()) {
                 if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
                     *state.selected_wireguard.lock().unwrap() = previous_selected;
                 }
                 return Err(error.to_string());
             }
+            *state.main_url.lock().unwrap() = Some(url);
             if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
                 crate::mobile_auth::record_last_remote_origin(&state, &origin, &id);
             }

@@ -133,6 +133,8 @@ pub(crate) fn same_page(left: &url::Url, right: &url::Url) -> bool {
 }
 
 /// Return the main WebView to the local launcher for a platform Back gesture.
+/// Safe to call from Android's Java UI thread: the current URL comes from
+/// process state, never from the WebView's blocking URL getter.
 pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(window) = app.get_webview_window("main") else {
         tracing::warn!("back gesture with no main window");
@@ -146,9 +148,8 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             return;
         }
     };
-    match window.url() {
-        Ok(current) if same_page(&current, &home) => return,
-        Err(error) => tracing::warn!(%error, "back gesture cannot read the current page"),
+    match state.main_url.lock().unwrap().as_ref() {
+        Some(current) if same_page(current, &home) => return,
         _ => {}
     }
     if let Err(error) = mobile_auth::navigate_main_to_launcher(&window, state.inner()) {
@@ -157,18 +158,22 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// Whether the main WebView currently shows this process's local launcher.
-/// Missing state, window, or URL is an error so a platform Back handler never
-/// mistakes a failed lookup for a reason to background the app.
+/// Missing state, window, or committed URL is an error so a platform Back
+/// handler never mistakes a failed lookup for a reason to background the app.
+/// This may run synchronously on Android's Java UI thread: it only takes a
+/// short state lock and never asks the WebView event loop for its URL.
 pub fn main_is_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<bool, String> {
     let state = app
         .try_state::<Arc<AppState>>()
         .ok_or("mobile platform state is unavailable")?;
-    let window = app
-        .get_webview_window("main")
+    app.get_webview_window("main")
         .ok_or("main WebView is unavailable")?;
-    let current = window
-        .url()
-        .map_err(|error| format!("reading main WebView URL: {error}"))?;
+    let current = state
+        .main_url
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("main WebView URL is unavailable")?;
     let home = mobile_auth::mobile_launcher_url(&state)?;
     Ok(same_page(&current, &home))
 }
@@ -185,6 +190,7 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
         return;
     }
     let state = webview.state::<Arc<AppState>>();
+    *state.main_url.lock().unwrap() = Some(payload.url().clone());
     let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
         return;
     };
@@ -1617,16 +1623,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_is_launcher_uses_current_url_and_reports_missing_authority() {
+    async fn main_is_launcher_uses_committed_url_without_reading_webview() {
         let (_dir, state) = test_state();
         let (_library, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let app = runtime_capability::tests::mock_ios_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        assert!(main_is_launcher(app.handle())
+            .unwrap_err()
+            .contains("URL is unavailable"));
+        *state.main_url.lock().unwrap() = Some(home.clone());
         assert_eq!(main_is_launcher(app.handle()), Ok(true));
         main.navigate("https://example.com/notes".parse().unwrap())
             .unwrap();
+        assert_eq!(
+            main_is_launcher(app.handle()),
+            Ok(true),
+            "a WebView URL read would see the uncommitted navigation"
+        );
+        *state.main_url.lock().unwrap() = Some("https://example.com/notes".parse().unwrap());
         assert_eq!(main_is_launcher(app.handle()), Ok(false));
 
         let no_window = runtime_capability::tests::mock_ios_app();
