@@ -24,6 +24,15 @@ STAGER = ROOT / "scripts/stage-candidate-linux-desktop-packages.sh"
 VERSION = "0.109.0-rc0"
 STALE_TAURI_VERSION = "2.13.0"
 
+
+def fixture_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CARGO", None)
+    # Recursive make otherwise replays the caller's CARGO= override.
+    env.pop("MAKEFLAGS", None)
+    return env
+
+
 CARGO_LOOKUP = r"""
 import os
 import shutil
@@ -432,7 +441,7 @@ def check_pinned_calls(
             executable(pinned, PINNED_TAURI)
         record = root / "calls.jsonl"
         install_record = root / "installs.jsonl"
-        env = os.environ.copy()
+        env = fixture_env()
         env.pop("LOCAL_TAURI_VERSION", None)
         env.pop("PATH_TAURI_VERSION", None)
         tools = closed_tools(root)
@@ -657,7 +666,7 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
                 xcrun_record = root / "xcrun-calls.jsonl"
                 products_dir = root / "DerivedData/Build/Products"
 
-                env = os.environ.copy()
+                env = fixture_env()
                 env.pop("LOCAL_TAURI_VERSION", None)
                 env.pop("PATH_TAURI_VERSION", None)
                 env.update(
@@ -737,7 +746,7 @@ def check_recipe(makefile: str, version: str, system: str, expected: list[list[s
         root = Path(temporary)
         desktop, bin_dir = fixture(root, makefile, version)
         record = root / "calls.jsonl"
-        env = os.environ.copy()
+        env = fixture_env()
         env.pop("LOCAL_TAURI_VERSION", None)
         env.pop("PATH_TAURI_VERSION", None)
         env.pop("RECORD_VIA_PATH", None)
@@ -810,7 +819,7 @@ def check_appimage_seed_failure(makefile: str) -> None:
         manifest["x86_64"][2]["sha256"] = "0" * 64
         manifest_path.write_text(json.dumps(manifest))
         record = root / "calls.jsonl"
-        env = os.environ.copy()
+        env = fixture_env()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             # A global cargo-tauri in the real Cargo home would shadow the stand-in.
@@ -956,7 +965,7 @@ def check_bundle_failure_propagates(makefile: str) -> None:
         with tempfile.TemporaryDirectory(prefix="chan-desktop-failed-bundle-") as temporary:
             root = Path(temporary)
             desktop, bin_dir = fixture(root, makefile, version)
-            env = os.environ.copy()
+            env = fixture_env()
             env.update(
                 PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
                 # A global cargo-tauri in the real Cargo home would shadow the stand-in.
@@ -981,7 +990,7 @@ def check_missing_appimage_path(makefile: str) -> None:
     with tempfile.TemporaryDirectory(prefix="chan-desktop-missing-appimage-") as temporary:
         root = Path(temporary)
         desktop, bin_dir = fixture(root, makefile, "0.109.0")
-        env = os.environ.copy()
+        env = fixture_env()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             # A global cargo-tauri in the real Cargo home would shadow the stand-in.
@@ -1013,7 +1022,7 @@ def check_ci_linux_appimage(makefile: str) -> None:
         scripts.mkdir()
         for name in ("check-desktop-entries.py", "smoke-built-devserver.sh"):
             executable(scripts / name, "#!/bin/sh\ntest -f \"$2\" || test -f \"$1\"\n")
-        env = os.environ.copy()
+        env = fixture_env()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             # A global cargo-tauri in the real Cargo home would shadow the stand-in.
@@ -1080,7 +1089,7 @@ def check_appimage_seed_arch(makefile: str) -> None:
         root = Path(temporary)
         desktop, bin_dir = fixture(root, makefile, "0.109.0")
         record = root / "calls.jsonl"
-        env = os.environ.copy()
+        env = fixture_env()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             # A global cargo-tauri in the real Cargo home would shadow the stand-in.
