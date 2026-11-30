@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise desktop and iOS Tauri CLI version pinning, bundle recipes, and staging."""
+"""Exercise desktop and mobile Tauri CLI version pinning, build recipes, and staging."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -20,12 +21,27 @@ STAGER = ROOT / "scripts/stage-candidate-linux-desktop-packages.sh"
 VERSION = "0.109.0-rc0"
 STALE_TAURI_VERSION = "2.13.0"
 
-CARGO = """#!/usr/bin/env bash
-set -euo pipefail
-[ "${1:-}" = tauri ] || { echo 'expected cargo tauri' >&2; exit 2; }
-shift
-exec cargo-tauri "$@"
+CARGO_LOOKUP = r"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if not args or args[0] != "tauri":
+    sys.exit(f"expected cargo tauri, got {args!r}")
+paths = os.environ["PATH"].split(os.pathsep)
+cargo_bin = str(Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))) / "bin")
+if cargo_bin not in paths:
+    paths.insert(0, cargo_bin)
+executable = shutil.which("cargo-tauri", path=os.pathsep.join(paths))
+if executable is None:
+    sys.exit("cargo-tauri not found")
+sys.exit(subprocess.call([executable, *args[1:]]))
 """
+
+CARGO = "#!/usr/bin/env python3\n" + CARGO_LOOKUP
 
 TAURI = r"""#!/usr/bin/env python3
 import json
@@ -191,11 +207,7 @@ if args and args[0] == "install":
             handle.write(json.dumps({"version": ver, "root": str(root)}) + "\n")
     sys.exit(0)
 
-if not args or args[0] != "tauri":
-    sys.exit(f"expected cargo tauri, got {args!r}")
-completed = subprocess.run(["cargo-tauri", *args[1:]], check=False)
-sys.exit(completed.returncode)
-"""
+""" + CARGO_LOOKUP
 
 XCODEBUILD_STANDIN = r"""#!/usr/bin/env python3
 import os
@@ -226,6 +238,12 @@ def pinned_tauri_cli_version(makefile: str) -> str:
     if match is None:
         raise AssertionError("desktop/Makefile missing TAURI_CLI_VERSION")
     return match.group(1)
+
+
+def same_minor_stale_version(pin: str) -> str:
+    major, minor, patch = pin.split(".")
+    stale_patch = max(0, int(patch) - 2) if int(patch) else 1
+    return f"{major}.{minor}.{stale_patch}"
 
 
 def executable(path: Path, content: str) -> None:
@@ -326,6 +344,7 @@ def check_pinned_calls(
             )
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{tools}",
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(record),
             INSTALL_RECORD=str(install_record),
             TEST_UNAME="Linux",
@@ -374,17 +393,19 @@ def check_pinned_calls(
             raise AssertionError(f"{label}: expected {expected!r}, got {matching_calls!r}")
 
 
-def check_version_comparison_mutant(makefile: str) -> None:
-    """Prove the suite goes red when desktop/Makefile drops its --version comparison."""
+def check_version_comparison_mutant(makefile: str, *, patch_only: bool = False) -> None:
+    """Prove missing or partial version comparisons cannot accept stale tools."""
     needle = '[ "$$actual" = "$$expected" ]'
     if makefile.count(needle) != 2:
         raise AssertionError(
             f"expected 2 occurrences of {needle!r} in desktop/Makefile, got {makefile.count(needle)}"
         )
-    mutant = makefile.replace(needle, "true")
+    comparison = '[ "$${actual%.*}" = "$${expected%.*}" ]' if patch_only else "true"
+    mutant = makefile.replace(needle, comparison)
+    stale = same_minor_stale_version(pinned_tauri_cli_version(makefile)) if patch_only else STALE_TAURI_VERSION
     for label, preinstall, path_standin, local_ver, path_ver in (
-        ("mutant stale local", True, False, STALE_TAURI_VERSION, None),
-        ("mutant stale PATH", False, True, None, STALE_TAURI_VERSION),
+        ("mutant stale local", True, False, stale, None),
+        ("mutant stale PATH", False, True, None, stale),
     ):
         failed_as_expected = False
         try:
@@ -404,7 +425,29 @@ def check_version_comparison_mutant(makefile: str) -> None:
         except AssertionError:
             failed_as_expected = True
         if not failed_as_expected:
-            raise AssertionError(f"{label}: version-less mutant unexpectedly passed")
+            raise AssertionError(f"{label}: version-comparison mutant unexpectedly passed")
+
+
+def check_ios_lookup_mutants(root_makefile: str, desktop_makefile: str) -> None:
+    home_bin = "$${CARGO_HOME:-$$HOME/.cargo}/bin:"
+    if home_bin not in root_makefile:
+        raise AssertionError("mobile PATH is missing Cargo home")
+    old_path = root_makefile.replace(home_bin, "")
+    cargo_outer = re.sub(
+        r'^(IOS_TAURI = PATH="[^"]+") .*$',
+        r'\1 $(CARGO) tauri',
+        old_path,
+        flags=re.MULTILINE,
+    )
+    if cargo_outer == old_path:
+        raise AssertionError("outer-cargo mutation did not apply")
+    for name, mutant in (("Cargo home omitted", old_path), ("I8 outer cargo with old PATH", cargo_outer)):
+        try:
+            check_ios_targets(mutant, desktop_makefile)
+        except AssertionError:
+            print(f"RED: {name} refused")
+        else:
+            raise AssertionError(f"{name}: lookup mutant unexpectedly passed")
 
 
 def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
@@ -465,9 +508,10 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
         ),
     )
 
-    for scenario, preinstall, path_standin, expected_installs in (
-        ("only pinned .build-tools", True, False, 0),
-        ("stale global PATH 2.13.0", False, True, 1),
+    for scenario, preinstall, path_standin, cargo_home_standin, expected_installs in (
+        ("only pinned .build-tools", True, False, False, 0),
+        ("stale global PATH 2.13.0", False, True, False, 1),
+        ("stale Cargo home off PATH", True, False, True, 0),
     ):
         for target, extra_make_args, expected_calls in targets:
             with tempfile.TemporaryDirectory(prefix="chan-ios-pinned-") as temporary:
@@ -488,6 +532,10 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
                 executable(bin_dir / "xcrun", XCRUN_STANDIN)
                 if path_standin:
                     executable(bin_dir / "cargo-tauri", TAURI)
+                cargo_home = root / "cargo-home"
+                if cargo_home_standin:
+                    (cargo_home / "bin").mkdir(parents=True)
+                    executable(cargo_home / "bin/cargo-tauri", TAURI)
 
                 pinned_src = root / "pinned-src"
                 pinned_src.mkdir()
@@ -508,6 +556,7 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
                 env.pop("PATH_TAURI_VERSION", None)
                 env.update(
                     PATH=f"{bin_dir}{os.pathsep}{tools}",
+                    CARGO_HOME=str(cargo_home),
                     TAURI_RECORD=str(record),
                     INSTALL_RECORD=str(install_record),
                     XCRUN_RECORD=str(xcrun_record),
@@ -517,7 +566,7 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
                     EXPECTED_TAURI_VERSION=expected_pin,
                     SIMULATE_XCODE_PHASE="1",
                 )
-                if path_standin:
+                if path_standin or cargo_home_standin:
                     env["PATH_TAURI_VERSION"] = STALE_TAURI_VERSION
 
                 result = subprocess.run(
@@ -588,6 +637,7 @@ def check_recipe(makefile: str, version: str, system: str, expected: list[list[s
         env.pop("RECORD_VIA_PATH", None)
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(record),
             TEST_UNAME=system,
             EXPECTED_TAURI_VERSION=expected_pin,
@@ -706,6 +756,18 @@ def main() -> None:
     )
     print("PASS stale PATH CLI installs under .build-tools and runs pinned version")
 
+    stale_patch = same_minor_stale_version(pinned_version)
+    for location, preinstall, path_standin in (("local", True, False), ("PATH", False, True)):
+        check_pinned_calls(
+            makefile, VERSION, expected_dashed(), cargo_script=CARGO_INSTALL,
+            preinstall=preinstall, path_standin=path_standin,
+            label=f"stale patch {stale_patch} in {location}",
+            local_version=stale_patch if preinstall else None,
+            path_version=stale_patch if path_standin else None,
+            expected_installs=1,
+        )
+    print(f"PASS stale patch {stale_patch} triggers reinstall in local and PATH cases")
+
     check_pinned_calls(
         makefile,
         VERSION,
@@ -722,9 +784,13 @@ def main() -> None:
 
     check_version_comparison_mutant(makefile)
     print("RED mutant dropping --version check fails stale local and PATH cases")
+    check_version_comparison_mutant(makefile, patch_only=True)
+    print("RED D7 major.minor-only comparison fails stale patch cases")
 
     check_ios_targets(ROOT_MAKEFILE.read_text(), makefile)
     print("PASS iOS targets and Xcode build phase run pinned tauri-cli")
+    check_ios_lookup_mutants(ROOT_MAKEFILE.read_text(), makefile)
+    runpy.run_path(str(ROOT / "mobile/android/test_make_targets.py"), run_name="__main__")
 
     if sys.platform == "linux":
         check_stager()

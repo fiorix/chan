@@ -72,6 +72,9 @@ def check(makefile: str) -> None:
             executable = HELPERS["executable"]
             executable(bin_dir / "cargo", HELPERS["CARGO_INSTALL"])
             executable(bin_dir / "cargo-tauri", '#!/bin/sh\nprintf "tauri-cli stale\\n"\nexit 1\n')
+            cargo_home = root / "cargo-home"
+            (cargo_home / "bin").mkdir(parents=True)
+            executable(cargo_home / "bin/cargo-tauri", '#!/bin/sh\nprintf "tauri-cli stale\\n"\nexit 1\n')
             executable(bin_dir / "adb", ADB)
             source = root / "pinned-source"
             executable(source, TAURI)
@@ -80,6 +83,7 @@ def check(makefile: str) -> None:
             executable(pinned, TAURI)
             env = {
                 "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "CARGO_HOME": str(cargo_home),
                 "EXPECTED_TAURI_VERSION": pin,
                 "PINNED_STANDIN": str(source),
                 "INSTALL_RECORD": str(root / "installs"),
@@ -107,6 +111,7 @@ def main() -> None:
     check(makefile)
     mutants = {
         "missing AAB": makefile.replace("--apk --aab --ci", "--apk --ci"),
+        "Cargo home omitted": makefile.replace("$${CARGO_HOME:-$$HOME/.cargo}/bin:", ""),
         "unpinned CLI": "\n".join(
             "ANDROID_TAURI = $(CARGO) tauri" if line.startswith("ANDROID_TAURI =") else line
             for line in makefile.splitlines()

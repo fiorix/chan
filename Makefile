@@ -222,10 +222,9 @@ IOS_SIM ?= iPhone 17
 IOS_DEVICE ?=
 IOS_TAURI_CLI_BIN := $(REPO_ROOT)/.build-tools/tauri-cli/bin/cargo-tauri
 IOS_TAURI_CLI_EXE = $(firstword $(wildcard $(IOS_TAURI_CLI_BIN) $(IOS_TAURI_CLI_BIN).exe))
-# Prepend .build-tools/tauri-cli/bin so the Xcode build phase's
-# `cargo tauri ios xcode-script` resolves the same pinned CLI as the outer
-# invocation, even when a global cargo-tauri at another version is installed.
-IOS_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$$PATH" $(if $(IOS_TAURI_CLI_EXE),"$(IOS_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
+# Cargo respects PATH ordering for subcommands only when its home bin is
+# already present. Include it after the pin for the nested Xcode/Gradle calls.
+IOS_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" $(if $(IOS_TAURI_CLI_EXE),"$(IOS_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
 
 .PHONY: ios-tauri-cli
 ios-tauri-cli:
@@ -286,7 +285,7 @@ ios-install-device: ios-tauri-cli $(WEB_PREREQ) ## Build for device (release) an
 ANDROID_DIR := mobile/android
 ANDROID_TAURI_CLI_BIN := $(REPO_ROOT)/.build-tools/tauri-cli/bin/cargo-tauri
 ANDROID_TAURI_CLI_EXE = $(firstword $(wildcard $(ANDROID_TAURI_CLI_BIN) $(ANDROID_TAURI_CLI_BIN).exe))
-ANDROID_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$$PATH" $(if $(ANDROID_TAURI_CLI_EXE),"$(ANDROID_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
+ANDROID_TAURI = PATH="$(REPO_ROOT)/.build-tools/tauri-cli/bin:$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" $(if $(ANDROID_TAURI_CLI_EXE),"$(ANDROID_TAURI_CLI_EXE)" tauri,$(CARGO) tauri)
 ANDROID_TARGETS ?= aarch64 x86_64
 ANDROID_PROFILE ?= debug
 ANDROID_EMULATOR ?= emulator-5554
