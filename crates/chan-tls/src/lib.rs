@@ -9,17 +9,24 @@
 //! The decision depends on the platform. On macOS and Windows the operating
 //! system verifies each chain, through `rustls-platform-verifier`, so a CA
 //! installed in the keychain or the certificate store verifies and a root the
-//! system distrusts is distrusted. On Linux and the other Unixes WebPKI
-//! verifies against the system bundle, read through `rustls-native-certs`,
-//! beside the Mozilla roots `webpki-roots` carries; those bundled roots are
-//! the floor, so a public CA verifies on a machine whose bundle is empty or
-//! missing. Nothing here can turn verification off or pin a certificate.
+//! system distrusts is distrusted. Elsewhere WebPKI verifies against system
+//! roots beside the Mozilla roots `webpki-roots` carries. Android reads its
+//! system CA directory and checks removal markers, excluding user-added
+//! CAs; other Unixes use `rustls-native-certs`. The bundled roots remain the
+//! floor even when the system bundle is empty or missing. Nothing here can
+//! turn verification off or pin a certificate.
 
 use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::ClientConfig;
+
+#[cfg(any(
+    target_os = "android",
+    all(test, not(any(target_os = "macos", target_os = "windows")))
+))]
+mod android;
 
 /// The rustls this crate builds configs with, for callers that name its
 /// types: a config handed to reqwest or tokio-tungstenite must be this
@@ -135,6 +142,9 @@ mod platform {
     pub(crate) fn verifier(
         provider: Arc<CryptoProvider>,
     ) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+        #[cfg(target_os = "android")]
+        let loaded = crate::android::load_native_certs();
+        #[cfg(not(target_os = "android"))]
         let loaded = rustls_native_certs::load_native_certs();
         if let Some(first) = loaded.errors.first() {
             tracing::warn!(
