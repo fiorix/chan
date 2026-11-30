@@ -3,6 +3,7 @@ import {
   clearWindowHidden,
   isWindowEnded,
   markWindowClosed,
+  markWindowClosePending,
   markWindowDiscarded,
   markWindowHidden,
   windowLifecycle,
@@ -63,6 +64,15 @@ describe("windowLifecycle", () => {
     markWindowHidden();
     clearWindowHidden();
     markWindowDiscarded();
+    expect(windowLifecycle.ended).toBe("closed");
+  });
+
+  it("keeps a pending self-close off the cover while discarding stale frames", () => {
+    markWindowClosePending();
+    markWindowDiscarded();
+    markWindowHidden();
+    expect(isWindowEnded()).toBe(false);
+    markWindowClosed();
     expect(windowLifecycle.ended).toBe("closed");
   });
 });

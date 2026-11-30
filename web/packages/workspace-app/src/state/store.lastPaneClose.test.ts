@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 test.each(["session", "library"] as const)(
-  "a self-close keeps its cover when the discard frame arrives before the %s DELETE settles",
+  "a self-close keeps its wording when the discard frame arrives before the %s request settles",
   async (pending) => {
     const target = document.body.appendChild(document.createElement("div"));
     view = mount(SessionEndedOverlay, { target });
@@ -48,10 +48,8 @@ test.each(["session", "library"] as const)(
       onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "window_discarded" });
       flushSync();
 
-      expect(target.querySelector(".title")?.textContent).toBe("window closed");
-      expect(target.querySelector(".subline")?.textContent).toBe(
-        "this window and its terminals were closed; it cannot be reopened",
-      );
+      expect(target.querySelector('[data-cover="session-ended"]')).toBeNull();
+      expect(target.querySelector("button.close")).toBeNull();
       expect(close).not.toHaveBeenCalled();
     } finally {
       release();
@@ -60,6 +58,40 @@ test.each(["session", "library"] as const)(
 
     flushSync();
     expect(target.querySelector(".title")?.textContent).toBe("window closed");
+    expect(target.querySelector(".subline")?.textContent).toBe(
+      "this window and its terminals were closed; it cannot be reopened",
+    );
     expect(close).toHaveBeenCalledTimes(1);
   },
 );
+
+test("a stalled self-close keeps its cover down until the discard wait elapses", async () => {
+  vi.useFakeTimers();
+  try {
+    const target = document.body.appendChild(document.createElement("div"));
+    view = mount(SessionEndedOverlay, { target });
+    const close = vi.spyOn(window, "close").mockImplementation(() => {});
+    const never = new Promise<void>(() => {});
+    vi.mocked(closeCurrentLibraryWindow).mockReturnValueOnce(never);
+    const closing = closeWindowFromLastPane({ movedOut: null, discard: () => never });
+
+    flushSync();
+    await vi.advanceTimersByTimeAsync(2_999);
+    flushSync();
+    expect(target.querySelector('[data-cover="session-ended"]')).toBeNull();
+    expect(target.querySelector("button.close")).toBeNull();
+    expect(close).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await closing;
+    flushSync();
+    expect(target.querySelector(".title")?.textContent).toBe("window closed");
+    expect(target.querySelector("button.close")).not.toBeNull();
+    expect(close).toHaveBeenCalledTimes(1);
+    onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "window_discarded" });
+    flushSync();
+    expect(target.querySelector(".title")?.textContent).toBe("window closed");
+  } finally {
+    vi.useRealTimers();
+  }
+});
