@@ -5,7 +5,7 @@ import { mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import EmptyPaneCarousel from "./EmptyPaneCarousel.svelte";
 
-const pluginScript = readFileSync("src/components/__tests__/fixtures/opener-init-iife.js", "utf8");
+const pluginScript = readFileSync("src/components/__tests__/fixtures/opener-init-iife.js.txt", "utf8");
 const mounted: Array<Record<string, any>> = [];
 let pluginListener: EventListener | undefined;
 
