@@ -92,7 +92,7 @@ class MainActivity : TauriActivity() {
     }
 
     companion object {
-        // Select native padding only when the WebView env() probe reports zero insets.
-        private const val USE_NATIVE_INSET_PADDING = false
+        // Reserve navigation-bar space that WebView safe-area values may omit.
+        private const val USE_NATIVE_INSET_PADDING = true
     }
 }
