@@ -8,13 +8,46 @@ use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::RootCertStore;
 use rustls_native_certs::{CertificateResult, Error, ErrorKind};
 
+const APEX_STORE: &str = "/apex/com.android.conscrypt/cacerts";
+const LEGACY_STORE: &str = "/system/etc/security/cacerts";
+const USER_CONFIG_DIRECTORY: &str = "/data/misc/user";
+
 #[cfg(target_os = "android")]
 pub(super) fn load_native_certs() -> CertificateResult {
+    load_system_certs(Path::new("/"))
+}
+
+// The same path selection runs against a private filesystem root in tests.
+fn load_system_certs(root: &Path) -> CertificateResult {
+    let status_path = root.join("proc/self/status");
+    let user = match fs::read_to_string(&status_path).and_then(|status| android_user(&status)) {
+        Ok(user) => user,
+        Err(error) => {
+            let mut result = CertificateResult::default();
+            io_error(&mut result, &status_path, error);
+            return result;
+        }
+    };
+    let removed = root
+        .join(USER_CONFIG_DIRECTORY.trim_start_matches('/'))
+        .join(user.to_string())
+        .join("cacerts-removed");
     load(
-        Path::new("/apex/com.android.conscrypt/cacerts"),
-        Path::new("/system/etc/security/cacerts"),
-        Path::new("/data/misc/user/0/cacerts-removed"),
+        &root.join(APEX_STORE.trim_start_matches('/')),
+        &root.join(LEGACY_STORE.trim_start_matches('/')),
+        &removed,
     )
+}
+
+fn android_user(status: &str) -> io::Result<u32> {
+    // Android allocates 100000 UIDs to each user, including managed profiles.
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().next())
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .map(|uid| uid / 100000)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid process UID"))
 }
 
 fn load(apex: &Path, legacy: &Path, removed: &Path) -> CertificateResult {
@@ -131,18 +164,37 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&root).unwrap();
-            for name in ["apex", "legacy", "removed", "added"] {
-                fs::create_dir(root.join(name)).unwrap();
+            for name in [
+                "apex/com.android.conscrypt/cacerts",
+                "system/etc/security/cacerts",
+                "data/misc/user/0/cacerts-removed",
+                "data/misc/user/0/cacerts-added",
+                "proc/self",
+            ] {
+                fs::create_dir_all(root.join(name)).unwrap();
             }
+            fs::write(
+                root.join("proc/self/status"),
+                "Name:\tchan\nUid:\t10123\t10123\t10123\t10123\n",
+            )
+            .unwrap();
             Self(root)
         }
 
         fn load(&self) -> CertificateResult {
-            load(
-                &self.0.join("apex"),
-                &self.0.join("legacy"),
-                &self.0.join("removed"),
-            )
+            load_system_certs(&self.0)
+        }
+
+        fn apex(&self) -> PathBuf {
+            self.0.join("apex/com.android.conscrypt/cacerts")
+        }
+
+        fn legacy(&self) -> PathBuf {
+            self.0.join("system/etc/security/cacerts")
+        }
+
+        fn user_config(&self, user: u32) -> PathBuf {
+            self.0.join(format!("data/misc/user/{user}"))
         }
     }
 
@@ -153,12 +205,83 @@ mod tests {
     }
 
     #[test]
+    fn device_paths_never_add_a_user_store() {
+        assert_eq!(APEX_STORE, "/apex/com.android.conscrypt/cacerts");
+        assert_eq!(LEGACY_STORE, "/system/etc/security/cacerts");
+        assert_eq!(USER_CONFIG_DIRECTORY, "/data/misc/user");
+        let store = Store::new();
+        fs::write(
+            store.user_config(0).join("cacerts-added/user.0"),
+            pki::ca("user-installed root").pem(),
+        )
+        .unwrap();
+        // Neither fallback to an empty system store nor an active APEX
+        // admits the user store as a second source of trust anchors.
+        assert!(store.load().certs.is_empty());
+        let system = pki::ca("system root");
+        fs::write(store.apex().join("system.0"), system.pem()).unwrap();
+        assert_eq!(store.load().certs, [system.cert]);
+    }
+
+    #[test]
+    fn removal_markers_belong_to_the_calling_android_user() {
+        for (uid, user, other_user) in [(0, 0, 10), (1010123, 10, 0)] {
+            let store = Store::new();
+            fs::write(
+                store.0.join("proc/self/status"),
+                format!("Name:\tchan\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\n"),
+            )
+            .unwrap();
+            let kept = pki::ca("enabled root");
+            fs::write(store.apex().join("kept.0"), kept.pem()).unwrap();
+            fs::write(
+                store.apex().join("removed.0"),
+                pki::ca("removed root").pem(),
+            )
+            .unwrap();
+            for id in [user, other_user] {
+                fs::create_dir_all(store.user_config(id).join("cacerts-removed")).unwrap();
+            }
+            fs::write(
+                store.user_config(user).join("cacerts-removed/removed.0"),
+                b"",
+            )
+            .unwrap();
+            fs::write(
+                store.user_config(other_user).join("cacerts-removed/kept.0"),
+                b"",
+            )
+            .unwrap();
+            let loaded = store.load();
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert_eq!(loaded.certs, [kept.cert], "UID {uid}");
+        }
+    }
+
+    #[test]
+    fn unknown_process_uid_does_not_select_another_users_store() {
+        let store = Store::new();
+        fs::write(store.apex().join("root.0"), pki::ca("system root").pem()).unwrap();
+        let status = store.0.join("proc/self/status");
+        for invalid in ["", "Uid:\n", "Uid:\t-1\n", "Uid:\t4294967296\n"] {
+            fs::write(&status, invalid).unwrap();
+            let loaded = store.load();
+            assert!(loaded.certs.is_empty());
+            assert_eq!(loaded.errors.len(), 1);
+        }
+        fs::remove_file(&status).unwrap();
+        let loaded = store.load();
+        assert!(loaded.certs.is_empty());
+        assert_eq!(loaded.errors.len(), 1);
+    }
+
+    #[test]
     fn pem_and_der_system_roots_verify_their_servers() {
         let store = Store::new();
         let pem_ca = pki::ca("Android PEM root");
         let der_ca = pki::ca("Android DER root");
-        fs::write(store.0.join("apex/pem.0"), pem_ca.pem()).unwrap();
-        fs::write(store.0.join("apex/der.0"), &der_ca.cert).unwrap();
+        fs::write(store.apex().join("pem.0"), pem_ca.pem()).unwrap();
+        fs::write(store.apex().join("der.0"), &der_ca.cert).unwrap();
         let loaded = store.load();
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert_eq!(loaded.certs.len(), 2);
@@ -175,9 +298,9 @@ mod tests {
     fn active_apex_does_not_merge_legacy_or_user_added_roots() {
         let store = Store::new();
         let active = pki::ca("active system root");
-        fs::write(store.0.join("apex/active.0"), active.pem()).unwrap();
-        for name in ["legacy", "added"] {
-            fs::write(store.0.join(name).join("other.0"), pki::ca(name).pem()).unwrap();
+        fs::write(store.apex().join("active.0"), active.pem()).unwrap();
+        for path in [store.legacy(), store.user_config(0).join("cacerts-added")] {
+            fs::write(path.join("other.0"), pki::ca("other root").pem()).unwrap();
         }
         assert_eq!(store.load().certs, [active.cert]);
     }
@@ -186,12 +309,12 @@ mod tests {
     fn missing_or_empty_apex_uses_legacy_store() {
         let store = Store::new();
         let ca = pki::ca("legacy system root");
-        fs::write(store.0.join("legacy/root.0"), ca.pem()).unwrap();
+        fs::write(store.legacy().join("root.0"), ca.pem()).unwrap();
         assert_eq!(
             store.load().certs.as_slice(),
             std::slice::from_ref(&ca.cert)
         );
-        fs::remove_dir(store.0.join("apex")).unwrap();
+        fs::remove_dir(store.apex()).unwrap();
         assert_eq!(store.load().certs, [ca.cert]);
     }
 
@@ -199,9 +322,9 @@ mod tests {
     fn removed_system_root_is_not_trusted() {
         let store = Store::new();
         let ca = pki::ca("disabled system root");
-        fs::write(store.0.join("apex/root.0"), ca.pem()).unwrap();
+        fs::write(store.apex().join("root.0"), ca.pem()).unwrap();
         // The platform checks marker presence, not its encoding or contents.
-        fs::write(store.0.join("removed/root.0"), b"").unwrap();
+        fs::write(store.user_config(0).join("cacerts-removed/root.0"), b"").unwrap();
         let loaded = store.load();
         assert!(loaded.errors.is_empty());
         assert!(loaded.certs.is_empty());
@@ -215,14 +338,14 @@ mod tests {
     fn invalid_files_are_skipped_beside_valid_roots() {
         let store = Store::new();
         let ca = pki::ca("valid system root");
-        fs::write(store.0.join("apex/root.0"), ca.pem()).unwrap();
-        fs::write(store.0.join("apex/garbage.0"), b"not a certificate").unwrap();
+        fs::write(store.apex().join("root.0"), ca.pem()).unwrap();
+        fs::write(store.apex().join("garbage.0"), b"not a certificate").unwrap();
         fs::write(
-            store.0.join("apex/bad-pem.0"),
+            store.apex().join("bad-pem.0"),
             b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        fs::create_dir(store.0.join("apex/not-a-file")).unwrap();
+        fs::create_dir(store.apex().join("not-a-file")).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.certs, [ca.cert]);
         assert_eq!(loaded.errors.len(), 2);
@@ -231,10 +354,10 @@ mod tests {
     #[test]
     fn unreadable_removal_status_does_not_trust_the_root() {
         let store = Store::new();
-        fs::write(store.0.join("apex/root.0"), pki::ca("system root").pem()).unwrap();
-        fs::remove_dir(store.0.join("removed")).unwrap();
+        fs::write(store.apex().join("root.0"), pki::ca("system root").pem()).unwrap();
+        fs::remove_dir(store.user_config(0).join("cacerts-removed")).unwrap();
         // A non-directory ancestor produces a deterministic read error even as root.
-        fs::write(store.0.join("removed"), b"").unwrap();
+        fs::write(store.user_config(0).join("cacerts-removed"), b"").unwrap();
         let loaded = store.load();
         assert!(loaded.certs.is_empty());
         assert_eq!(loaded.errors.len(), 1);
