@@ -733,14 +733,22 @@ def check_aur_downstream_cases() -> tuple[int, int]:
     original = (ROOT / relative).read_text(encoding="utf-8")
     checkout = "ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}"
     guard = "if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}"
+    validator_guard = "- name: Reject branch source when publishing\n        " + guard
     archive = 'git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n'
     local_source = 'echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"'
     reuse = "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)"
     cases = (
         ("branch dry run is held", None, None, False, ""),
         ("source_ref input is required", "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string\n", "", False, "source_ref"),
-        ("source validator refuses publishing", guard, "if: false", False, "source_ref"),
-        ("binary validator refuses publishing", guard, "if: false", True, "source_ref"),
+        ("dispatch guard is required", "  dispatch-guard:\n", "  dispatch-guard-removed:\n", False, "dispatch-guard"),
+        ("dispatch guard refuses publishing", guard, "if: false", False, "source_ref"),
+        ("Docker and Cachix depend on dispatch guard", "  context:\n    name: publication context\n    needs: dispatch-guard\n", "  context:\n    name: publication context\n", False, "needs: dispatch-guard"),
+        ("COPR chan depends on dispatch guard", "    name: COPR chan trigger\n    needs: dispatch-guard\n", "    name: COPR chan trigger\n", False, "needs: dispatch-guard"),
+        ("COPR desktop depends on dispatch guard", "    name: COPR chan-desktop trigger\n    needs: dispatch-guard\n", "    name: COPR chan-desktop trigger\n", False, "needs: dispatch-guard"),
+        ("Launchpad depends on dispatch guard", "  launchpad:\n    needs: dispatch-guard\n", "  launchpad:\n", False, "needs: dispatch-guard"),
+        ("Homebrew depends on dispatch guard", "needs: [dispatch-guard, homebrew-auth, homebrew-validate]", "needs: [homebrew-auth, homebrew-validate]", False, "needs: [dispatch-guard"),
+        ("source validator refuses publishing", validator_guard, "- name: Reject branch source when publishing\n        if: false", False, "source_ref"),
+        ("binary validator refuses publishing", validator_guard, "- name: Reject branch source when publishing\n        if: false", True, "source_ref"),
         ("source checkout keeps the publish tag", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}", False, "source_ref"),
         ("binary checkout reads the branch", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}", True, "source_ref"),
         ("source build archives the branch", archive, "git archive --format=tar --prefix=chan-$version/ inputs.tag | gzip -n", False, "git archive"),

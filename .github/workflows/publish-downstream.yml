@@ -102,11 +102,22 @@ concurrency:
 # the AUR, none of which carries a prerelease channel. Docker preserves
 # its existing immutable prerelease tag support but never moves `latest`.
 jobs:
+  dispatch-guard:
+    name: Reject branch source when publishing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject source_ref with publish=true
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1
+
   # Docker and Cachix use release.yml's context contract. Derive the same four
   # values from this workflow's two event shapes. A context/build failure in
   # either publisher cannot suppress a distro job.
   context:
     name: publication context
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' ||
@@ -145,6 +156,7 @@ jobs:
 
   copr-chan-trigger:
     name: COPR chan trigger
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'copr') &&
@@ -219,6 +231,7 @@ jobs:
 
   copr-desktop-trigger:
     name: COPR chan-desktop trigger
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'copr') &&
@@ -291,6 +304,7 @@ jobs:
   # git archive + prebuilt web bundles + cargo vendor); Launchpad builds
   # offline from it on its own builders.
   launchpad:
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'launchpad') &&
@@ -1106,7 +1120,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
-    needs: [homebrew-auth, homebrew-validate]
+    needs: [dispatch-guard, homebrew-auth, homebrew-validate]
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}

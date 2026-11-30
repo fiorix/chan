@@ -160,6 +160,19 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         "if: ${{ github.event_name == 'workflow_dispatch' && "
         "inputs.source_ref != '' && inputs.publish }}"
     )
+    dispatch_guard = workflow_job(workflow, "dispatch-guard", path)
+    reject = workflow_step(dispatch_guard, "Reject source_ref with publish=true", path)
+    for needle in (guard_if, 'echo "::error::source_ref requires publish=false"', "exit 1"):
+        require(reject, needle, f"{path} job dispatch-guard")
+    if "continue-on-error:" in dispatch_guard:
+        raise ContractError(f"{path} job dispatch-guard: refusal must fail closed")
+    for name in ("context", "copr-chan-trigger", "copr-desktop-trigger", "launchpad"):
+        require(workflow_job(workflow, name, path), "needs: dispatch-guard", f"{path} job {name}")
+    require(
+        workflow_job(workflow, "homebrew-publish", path),
+        "needs: [dispatch-guard, homebrew-auth, homebrew-validate]",
+        f"{path} job homebrew-publish",
+    )
     archive_if = (
         "if: ${{ github.event_name == 'workflow_dispatch' && "
         "inputs.source_ref != '' && !inputs.publish }}"
@@ -212,7 +225,7 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         raise ContractError(f"{path}: missing jobs block")
     jobs = workflow.split("\njobs:\n", 1)[1]
     for name in re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs, re.MULTILINE):
-        if name not in ("aur-validate", "aur-bin-validate") and "source_ref" in workflow_job(workflow, name, path):
+        if name not in ("dispatch-guard", "aur-validate", "aur-bin-validate") and "source_ref" in workflow_job(workflow, name, path):
             raise ContractError(
                 f"{path} job {name}: source_ref must not reach a publishing or unrelated job"
             )
