@@ -251,6 +251,7 @@ pub fn assert_manifest_parity(app_toml: &str, handler_source: &str) {
 
 /// Exercise the platform's generated ACL with a real MockRuntime app, both
 /// before and after minting the exact-origin remote grant.
+/// Run once per test process: the mint registry is global to the process.
 pub fn assert_generated_context_acl(
     app: &App<tauri::test::MockRuntime>,
     invoke_allowed: impl Fn(&WebviewWindow<tauri::test::MockRuntime>, &str, &str) -> bool,
@@ -269,6 +270,13 @@ pub fn assert_generated_context_acl(
     )
     .build()
     .unwrap();
+    let other_loopback = WebviewWindowBuilder::new(
+        app,
+        "other-loopback",
+        WebviewUrl::External(LOOPBACK_PAGE.parse().unwrap()),
+    )
+    .build()
+    .unwrap();
     for allowed in [
         "mobile_back_to_computers",
         "terminal_background_opacity",
@@ -281,6 +289,10 @@ pub fn assert_generated_context_acl(
         assert!(
             invoke_allowed(&main, LOOPBACK_PAGE, allowed),
             "launcher must allow {allowed}"
+        );
+        assert!(
+            !invoke_allowed(&other_loopback, LOOPBACK_PAGE, allowed),
+            "non-main loopback window must deny {allowed}"
         );
     }
     for denied in [
