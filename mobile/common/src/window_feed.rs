@@ -519,6 +519,12 @@ pub(crate) fn spawn_rostered_devserver_feed(
                 continue;
             }
             let suspend_gen = crate::rostered_devserver_poll_suspend_generation(&state);
+            #[cfg(test)]
+            state
+                .feed_connect_starts
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
             let saw_frame = AtomicBool::new(false);
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -564,12 +570,6 @@ pub(crate) fn spawn_rostered_devserver_feed(
                     );
                 }
             }
-            #[cfg(test)]
-            state
-                .feed_reconnect_delays
-                .lock()
-                .unwrap()
-                .push(reconnect_backoff);
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = &mut resync => {
@@ -638,21 +638,28 @@ mod tests {
             cancel.clone(),
         );
         tokio::time::timeout(Duration::from_secs(20), async {
-            while state.feed_reconnect_delays.lock().unwrap().len() < 3 {
+            while state.feed_connect_starts.lock().unwrap().len() < 4 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
         .expect("three failed feed attempts");
         cancel.cancel();
-        assert_eq!(
-            &state.feed_reconnect_delays.lock().unwrap()[..3],
-            &[
-                Duration::from_secs(2),
-                Duration::from_secs(4),
-                Duration::from_secs(8)
-            ],
-        );
+        let starts = state.feed_connect_starts.lock().unwrap();
+        let gaps = starts[..4]
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>();
+        for (actual, expected) in gaps.into_iter().zip([
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+        ]) {
+            assert!(
+                actual >= expected && actual <= expected + Duration::from_millis(500),
+                "retry gap {actual:?} misses {expected:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -660,7 +667,14 @@ mod tests {
         use futures::SinkExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        drop(listener);
         let server = tokio::spawn(async move {
+            // Two failed connects grow the delay before this one-frame watch
+            // opens; the next reconnect must start over at the minimum.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
             let (socket, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -698,23 +712,31 @@ mod tests {
             .register_windows(id.clone(), Arc::clone(&snapshot));
         let cancel = CancellationToken::new();
         spawn_rostered_devserver_feed(Arc::clone(&state), id, conn, snapshot, cancel.clone());
-        tokio::time::timeout(Duration::from_secs(12), async {
-            while state.feed_reconnect_delays.lock().unwrap().len() < 3 {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while state.feed_connect_starts.lock().unwrap().len() < 5 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("frame followed by two disconnected attempts");
+        .expect("two failures, a frame, and two more attempts");
         cancel.cancel();
         server.await.unwrap();
-        assert_eq!(
-            &state.feed_reconnect_delays.lock().unwrap()[..3],
-            &[
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Duration::from_secs(4)
-            ],
-        );
+        let starts = state.feed_connect_starts.lock().unwrap();
+        let gaps = starts[..5]
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>();
+        for (actual, expected) in gaps.into_iter().zip([
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ]) {
+            assert!(
+                actual >= expected && actual <= expected + Duration::from_millis(500),
+                "retry gap {actual:?} misses {expected:?}"
+            );
+        }
     }
 
     #[test]

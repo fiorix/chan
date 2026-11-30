@@ -138,7 +138,7 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) devserver_poll_processed: tokio::sync::Notify,
     #[cfg(test)]
-    pub(crate) feed_reconnect_delays: Mutex<Vec<std::time::Duration>>,
+    pub(crate) feed_connect_starts: Mutex<Vec<tokio::time::Instant>>,
     #[cfg(test)]
     pub(crate) resume_error: Mutex<Option<String>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
@@ -180,7 +180,7 @@ impl AppState {
             #[cfg(test)]
             devserver_poll_processed: tokio::sync::Notify::new(),
             #[cfg(test)]
-            feed_reconnect_delays: Mutex::new(Vec::new()),
+            feed_connect_starts: Mutex::new(Vec::new()),
             #[cfg(test)]
             resume_error: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
