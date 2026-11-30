@@ -80,7 +80,7 @@ impl AndroidPlatform {
 
 impl MobilePlatform for AndroidPlatform {
     fn client_label_prefix(&self) -> &'static str {
-        "chan-android"
+        crate::PAT_LABEL_PREFIX
     }
     fn build_id(&self) -> &'static str {
         crate::BUILD_ID
