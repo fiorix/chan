@@ -53,14 +53,16 @@ reqwest = { workspace = true, features = ["json", "stream"] }
 chan-tls = { workspace = true }
 # WS client for the connected-devserver window feed (`/api/library/windows/watch`).
 tokio-tungstenite = { workspace = true }
-# Gateway PAT storage in the OS keyring.
-keyring = { workspace = true }
 # Constant-time compare for the OAuth state check.
 subtle = { workspace = true }
 # The client session name's host part.
 gethostname = { workspace = true }
 # Cancellation tokens for the gateway roster polls and sign-in attempts.
 tokio-util = { workspace = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Host-only test and desktop-compatible fallback; mobile adapters own PAT storage.
+keyring = { workspace = true }
 
 [dev-dependencies]
 ios-test-host = { package = "chan-ios", path = "../ios", features = ["test-support"] }

@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,6 +108,7 @@ pub const AUTH_CHANGED: &str = "auth-changed";
 /// string suitable for a banner.
 pub const AUTH_ERROR: &str = "auth-error";
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const KEYCHAIN_SERVICE: &str = "chan-desktop";
 
 /// Account-level mobile gateway scope: one PAT reads the account's
@@ -150,18 +152,23 @@ pub struct AuthStatus {
     pub expires_at: Option<String>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn entry_for(account: &str) -> Result<Entry, String> {
     Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("keychain entry: {e}"))
 }
 
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return crate::platform::global()?.store_pat(account, pat);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.store_pat(account, pat)
     }
-    let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
-    entry_for(account)?
-        .set_password(&json)
-        .map_err(|e| format!("writing keychain: {e}"))
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
+        entry_for(account)?
+            .set_password(&json)
+            .map_err(|e| format!("writing keychain: {e}"))
+    }
 }
 
 /// Best-effort hostname for the PAT label. Fall back to a generic
@@ -370,15 +377,19 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
         return Ok(Some(pat.clone()));
     }
     let account = gateway_account(identity_origin);
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return crate::platform::global()?.load_pat(&account);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.load_pat(&account)
     }
-    match entry_for(&account)?.get_password() {
-        Ok(s) => serde_json::from_str(&s)
-            .map(Some)
-            .map_err(|e| format!("decoding stored gateway PAT: {e}")),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("reading gateway keychain: {e}")),
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        match entry_for(&account)?.get_password() {
+            Ok(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("decoding stored gateway PAT: {e}")),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("reading gateway keychain: {e}")),
+        }
     }
 }
 
@@ -405,12 +416,16 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
         return Ok(());
     }
     let account = gateway_account(identity_origin);
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return crate::platform::global()?.clear_pat(&account);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.clear_pat(&account)
     }
-    match entry_for(&account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("clearing gateway keychain: {e}")),
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        match entry_for(&account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("clearing gateway keychain: {e}")),
+        }
     }
 }
 
