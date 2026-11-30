@@ -47,7 +47,7 @@ RUN printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
 # bundle fails at the very end with "xdg-mime binary not found"). curl is
 # preinstalled in the Fedora base, so it is not listed (rustup uses it).
 RUN dnf install -y \
-        gcc gcc-c++ make pkgconf-pkg-config ca-certificates git file \
+        gcc gcc-c++ make pkgconf-pkg-config python3 ca-certificates git file \
         desktop-file-utils xdg-utils patchelf \
         nodejs20 nodejs20-npm \
         webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel \

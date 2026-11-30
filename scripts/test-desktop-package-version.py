@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +31,7 @@ exec cargo-tauri "$@"
 """
 
 TAURI = r"""#!/usr/bin/env python3
+import hashlib
 import json
 import os
 import re
@@ -68,17 +72,35 @@ if "--bundles" in args:
         sys.exit("invalid --bundles value")
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
+if os.environ.get("TEST_UNAME") == "Linux":
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    if not cache_home.is_absolute():
+        sys.exit("missing isolated XDG_CACHE_HOME")
+    arch = os.environ.get("TEST_MACHINE", "x86_64")
+    manifest = json.loads((Path.cwd().parents[1] / "packaging/desktop/linuxdeploy-tools.json").read_text())
+    for item in manifest[arch]:
+        name = item["name"]
+        directory = "runtime" if name.startswith("runtime-") else "tauri"
+        target = cache_home / directory / name
+        if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != item["sha256"]:
+            sys.exit(f"Tauri did not receive verified {name}")
+        if directory == "runtime" and os.environ.get("LDAI_RUNTIME_FILE") != str(target):
+            sys.exit("Tauri did not receive the pinned runtime path")
 entry = {"via": "path", "args": args} if os.environ.get("RECORD_VIA_PATH") == "1" else args
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
     record.write(json.dumps(entry) + "\n")
 """
 
 UNAME = """#!/usr/bin/env bash
-[ "${1:-}" = -s ] || { echo 'expected uname -s' >&2; exit 2; }
-printf '%s\\n' "${TEST_UNAME:-Linux}"
+case "${1:-}" in
+    -s) printf '%s\\n' "${TEST_UNAME:-Linux}" ;;
+    -m) printf '%s\\n' "${TEST_MACHINE:-x86_64}" ;;
+    *) echo 'expected uname -s or -m' >&2; exit 2 ;;
+esac
 """
 
 PINNED_TAURI = r"""#!/usr/bin/env python3
+import hashlib
 import json
 import os
 import re
@@ -151,6 +173,20 @@ if "--bundles" in args:
         sys.exit("invalid --bundles value")
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
+if os.environ.get("TEST_UNAME") == "Linux":
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    if not cache_home.is_absolute():
+        sys.exit("missing isolated XDG_CACHE_HOME")
+    arch = os.environ.get("TEST_MACHINE", "x86_64")
+    manifest = json.loads((Path.cwd().parents[1] / "packaging/desktop/linuxdeploy-tools.json").read_text())
+    for item in manifest[arch]:
+        name = item["name"]
+        directory = "runtime" if name.startswith("runtime-") else "tauri"
+        target = cache_home / directory / name
+        if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != item["sha256"]:
+            sys.exit(f"Tauri did not receive verified {name}")
+        if directory == "runtime" and os.environ.get("LDAI_RUNTIME_FILE") != str(target):
+            sys.exit("Tauri did not receive the pinned runtime path")
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
     record.write(
         json.dumps({"via": "pinned", "version": reported_version, "args": args}) + "\n"
@@ -233,6 +269,30 @@ def executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def seed_fixture(root: Path) -> None:
+    script = root / "packaging/desktop/seed-linuxdeploy-tools.py"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "packaging/desktop/seed-linuxdeploy-tools.py", script)
+    sources = root / "source-tools"
+    sources.mkdir()
+    manifest = {}
+    for arch in ("x86_64", "aarch64"):
+        tools = []
+        for name in (
+            f"AppRun-{arch}",
+            f"linuxdeploy-07333c6-{arch}.AppImage",
+            "linuxdeploy-plugin-appimage.AppImage",
+            f"runtime-{arch}",
+        ):
+            source = sources / f"{arch}-{name}"
+            source.write_bytes(f"fixture {arch} {name}".encode())
+            tools.append(
+                {"name": name, "url": source.as_uri(), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+            )
+        manifest[arch] = tools
+    (script.parent / "linuxdeploy-tools.json").write_text(json.dumps(manifest))
+
+
 def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
     desktop = root / "desktop"
     config = desktop / "src-tauri/tauri.conf.json"
@@ -241,6 +301,7 @@ def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
     bin_dir.mkdir()
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
+    seed_fixture(root)
     config.write_text(json.dumps({"version": version}))
     executable(bin_dir / "cargo", CARGO)
     executable(bin_dir / "cargo-tauri", TAURI)
@@ -256,6 +317,7 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     bin_dir.mkdir()
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
+    seed_fixture(root)
     config.write_text(json.dumps({"version": version}))
     executable(bin_dir / "cargo", cargo_script)
     executable(bin_dir / "uname", UNAME)
@@ -265,7 +327,7 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     return desktop, bin_dir
 
 
-TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod")
+TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod", "curl", "grep")
 IOS_EXTRA_TOOLS = ("rm", "sed", "head")
 
 
@@ -644,6 +706,130 @@ def check_stager() -> None:
             raise AssertionError(f"staged package set differs: {staged}")
 
 
+def check_appimage_seed_failure(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-seed-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        manifest_path = root / "packaging/desktop/linuxdeploy-tools.json"
+        manifest = json.loads(manifest_path.read_text())
+        expected = manifest["x86_64"][2]["sha256"]
+        manifest["x86_64"][2]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        record = root / "calls.jsonl"
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(record),
+            TEST_UNAME="Linux",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+
+        def build() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["make", "-C", str(desktop), "build"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        red = build()
+        if red.returncode == 0 or "does not match pinned" not in red.stderr or record.exists():
+            raise AssertionError(f"wrong AppImage tool hash reached Tauri or passed: {red}")
+        manifest["x86_64"][2]["sha256"] = expected
+        runtime_hash = manifest["x86_64"][3]["sha256"]
+        manifest["x86_64"][3]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        runtime_red = build()
+        if runtime_red.returncode == 0 or "does not match pinned" not in runtime_red.stderr or record.exists():
+            raise AssertionError(f"wrong AppImage runtime hash reached Tauri or passed: {runtime_red}")
+        manifest["x86_64"][3]["sha256"] = runtime_hash
+        manifest_path.write_text(json.dumps(manifest))
+        green = build()
+        if green.returncode or not record.exists():
+            raise AssertionError(f"verified AppImage tool prevented Tauri build: {green}")
+        cache = root / ".build-tools/tauri-appimage-cache/tauri"
+        rogue = cache / "untracked-tool.AppImage"
+        rogue.write_bytes(b"unexpected bundler download")
+        unexpected = build()
+        if unexpected.returncode == 0 or "unexpected AppImage tools" not in unexpected.stderr:
+            raise AssertionError(f"post-bundle cache check missed an unexpected tool: {unexpected}")
+        rogue.unlink()
+        tool = root / ".build-tools/tauri-appimage-cache/tauri/linuxdeploy-07333c6-x86_64.AppImage"
+        tool.write_bytes(b"tauri-mutated-cache")
+        again = build()
+        if again.returncode or hashlib.sha256(tool.read_bytes()).hexdigest() != manifest["x86_64"][1]["sha256"]:
+            raise AssertionError(f"re-seed did not repair Tauri's modified linuxdeploy: {again}")
+
+
+def check_atomic_copy() -> None:
+    atomic_copy = runpy.run_path(str(ROOT / "packaging/desktop/seed-linuxdeploy-tools.py"))["atomic_copy"]
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-atomic-") as temporary:
+        directory = Path(temporary)
+        source = directory / "source"
+        target = directory / "target"
+        source.write_bytes(b"complete new tool")
+        target.write_bytes(b"old complete tool")
+
+        def interrupted_copy(_source: object, output: object) -> None:
+            output.write(b"partial new tool")
+            raise OSError("simulated interrupted copy")
+
+        with patch.object(shutil, "copyfileobj", interrupted_copy):
+            try:
+                atomic_copy(source, target)
+            except OSError as error:
+                if str(error) != "simulated interrupted copy":
+                    raise
+            else:
+                raise AssertionError("interrupted atomic copy unexpectedly succeeded")
+        if target.read_bytes() != b"old complete tool" or len(list(directory.iterdir())) != 2:
+            raise AssertionError("interrupted copy changed the target or left a temporary file")
+        atomic_copy(source, target)
+        if target.read_bytes() != source.read_bytes():
+            raise AssertionError("atomic copy did not install the complete tool")
+
+
+def check_appimage_seed_arch(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-seed-arch-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        record = root / "calls.jsonl"
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(record),
+            TEST_UNAME="Linux",
+            TEST_MACHINE="aarch64",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+        result = subprocess.run(
+            ["make", "-C", str(desktop), "build"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        tools = root / ".build-tools/tauri-appimage-cache/tauri"
+        if result.returncode or not record.exists() or not (tools / "AppRun-aarch64").is_file():
+            raise AssertionError(f"aarch64 AppImage tools were not seeded before Tauri: {result}")
+        if (tools / "AppRun-x86_64").exists():
+            raise AssertionError("the aarch64 build seeded x86_64 tools")
+        manifest_path = root / "packaging/desktop/linuxdeploy-tools.json"
+        manifest = json.loads(manifest_path.read_text())
+        del manifest["aarch64"]
+        manifest_path.write_text(json.dumps(manifest))
+        missing = subprocess.run(
+            [sys.executable, str(root / "packaging/desktop/seed-linuxdeploy-tools.py"),
+             "--cache-home", str(root / "missing-cache"), "--arch", "aarch64"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if missing.returncode != 1 or "missing AppImage architecture aarch64" not in missing.stderr:
+            raise AssertionError(f"missing architecture was not named: {missing}")
+
+
 def main() -> None:
     if os.name == "nt":
         print("SKIP desktop package version contract: POSIX shell fixture runs in Linux CI")
@@ -655,6 +841,12 @@ def main() -> None:
     check_recipe(makefile, "0.109.0", "Linux", [["build"]])
     check_recipe(makefile, VERSION, "Darwin", [["build"]])
     print("PASS Linux candidate, Linux GA and non-Linux candidate")
+    check_appimage_seed_failure(makefile)
+    print("RED wrong AppImage hash stops before Tauri; PASS verified build and re-seed")
+    check_appimage_seed_arch(makefile)
+    print("PASS aarch64 AppImage tools follow uname -m")
+    check_atomic_copy()
+    print("RED interrupted atomic copy preserves the installed tool")
 
     check_pinned_calls(
         makefile,

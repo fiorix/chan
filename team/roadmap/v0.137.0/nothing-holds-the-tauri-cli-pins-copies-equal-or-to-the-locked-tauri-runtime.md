@@ -23,7 +23,7 @@ Read at `a66aa5b7d`, by reading.
 ## Boundaries
 
 - A new contract in `scripts/check-build-matrix.py`, reusing its workflow readers, and its cases in `scripts/test-check-build-matrix.py`.
-- Not changed: the pinned version or any install step. Whether every job that bundles installs the CLI before it bundles is a wider check; it is in scope only if it falls out of the same reader without a new parser.
+- Not changed: the pinned version or any install step. Per-job coverage of CLI installation before bundling is out of scope for this pin-equality reader; checking that ordering needs a job-level workflow contract.
 
 ## Acceptance
 
