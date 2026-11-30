@@ -54,13 +54,19 @@ function field() {
 }
 
 describe('synchronous terminal focus', () => {
-  test('open() configures the hidden textarea to suppress mobile autofill and keep Enter', async () => {
-    const { textarea } = await open();
-    expect(textarea.getAttribute('autocorrect')).toBe('off');
-    expect(textarea.getAttribute('autocapitalize')).toBe('off');
-    expect(textarea.getAttribute('autocomplete')).toBe('off');
-    expect(textarea.getAttribute('spellcheck')).toBe('false');
-    expect(textarea.getAttribute('enterkeyhint')).toBe('enter');
+  test('open() configures the host and hidden textarea to suppress mobile autofill and keep Enter, and dispose() cleans host attributes', async () => {
+    const { term, host, textarea } = await open();
+    for (const el of [host, textarea]) {
+      expect(el.getAttribute('autocorrect')).toBe('off');
+      expect(el.getAttribute('autocapitalize')).toBe('off');
+      expect(el.getAttribute('autocomplete')).toBe('off');
+      expect(el.getAttribute('spellcheck')).toBe('false');
+      expect(el.getAttribute('enterkeyhint')).toBe('enter');
+    }
+    term.dispose();
+    for (const attr of ['autocorrect', 'autocapitalize', 'autocomplete', 'spellcheck', 'enterkeyhint']) {
+      expect(host.getAttribute(attr)).toBeNull();
+    }
   });
 
   test('open() leaves the current field focused without even a transient blur', async () => {

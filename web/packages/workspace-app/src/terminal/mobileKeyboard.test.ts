@@ -553,23 +553,24 @@ describe("installMobileLatchCapture", () => {
       data: "r",
       isComposing: true,
       bubbles: true,
-      cancelable: true,
+      cancelable: false,
     });
     input.dispatchEvent(biComp);
-    expect(biComp.defaultPrevented).toBe(true);
     expect(ctrl).toBe("off");
     expect(received).toEqual([{ data: "\x12", interrupt: false, closeIfExited: false }]);
 
-    // Chromium writes "r" despite preventDefault on insertCompositionText and fires input + keyup.
+    // Chromium writes "r" into the textarea and fires input; the capture clears
+    // it and ends downstream composing immediately without waiting for compositionend.
     input.value = "r";
     input.dispatchEvent(new InputEvent("input", { inputType: "insertCompositionText", data: "r", bubbles: true }));
     expect(input.value).toBe("");
+    expect(downstreamCompositionEnds).toEqual([""]);
     const ku = new KeyboardEvent("keyup", { key: "Unidentified", bubbles: true });
     Object.defineProperty(ku, "keyCode", { value: 229 });
     input.dispatchEvent(ku);
 
-    // Trailing compositionend("r") must not emit "r", while emitting an empty
-    // compositionend so downstream composing flags reset cleanly.
+    // If the engine still fires a trailing compositionend("r"), it is swallowed
+    // without emitting "r" or a second empty compositionend.
     const compEnd = new CompositionEvent("compositionend", { data: "r", bubbles: true, cancelable: true });
     input.dispatchEvent(compEnd);
     expect(compEnd.defaultPrevented).toBe(true);
@@ -754,16 +755,17 @@ describe("installMobileLatchCapture", () => {
     textarea.setSelectionRange(3, 3);
     selectionSpy.mockClear();
 
-    // Arm Ctrl: resets the in-flight composition without blurring the textarea.
+    // Arm Ctrl: flushes the in-flight word and resets the textarea without blurring.
     expect(resetMobileComposition(document.activeElement)).toBe(true);
     expect(blurSpy).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(textarea);
     expect(selectionSpy).toHaveBeenCalledWith(0, 0);
     expect(textarea.value).toBe("");
+    expect(sent).toEqual(["hel"]);
     ctrl = "oneshot";
 
-    // Simulate Chromium delivering the finished pre-latch word compositionend("hel")
-    // after Ctrl armed: "hel" commits to Ghostty without consuming the armed Ctrl latch.
+    // If an engine also delivers a trailing compositionend("hel") after the
+    // arm-time flush, it is swallowed without double-sending or consuming Ctrl.
     textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "hel", bubbles: true }));
     expect(sent).toEqual(["hel"]);
     expect(ctrl).toBe("oneshot");
@@ -818,5 +820,545 @@ describe("installMobileLatchCapture", () => {
 
     parityCleanup();
     latchCleanup();
+  });
+});
+
+// Chromium InputMethodController event-order harness: a page write to
+// textarea.value replaces the inner editor's children (SetInnerEditorValue),
+// collapsing the composition range so HasComposition() turns false and no
+// compositionend is dispatched.
+const textareaValueDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
+
+class BlinkIme {
+  comp: { start: number; text: string } | null = null;
+  #engineWrite = false;
+  log: string[] = [];
+
+  constructor(readonly el: HTMLTextAreaElement) {
+    const self = this;
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get() {
+        return textareaValueDesc.get!.call(el);
+      },
+      set(v: string) {
+        const before = textareaValueDesc.get!.call(el);
+        textareaValueDesc.set!.call(el, v);
+        if (!self.#engineWrite && v !== before && self.comp) {
+          self.comp = null;
+          self.log.push("page-write-dropped-composition");
+        }
+      },
+    });
+    for (const type of ["compositionstart", "compositionend"]) {
+      el.addEventListener(type, (e) => {
+        this.log.push(`${type}:${(e as CompositionEvent).data}`);
+      });
+    }
+  }
+
+  #write(v: string, caret: number): void {
+    this.#engineWrite = true;
+    try {
+      this.el.value = v;
+    } finally {
+      this.#engineWrite = false;
+    }
+    this.el.setSelectionRange(caret, caret);
+  }
+
+  #key(type: "keydown" | "keyup", key: string, code: string, keyCode: number): KeyboardEvent {
+    const ev = new KeyboardEvent(type, { key, code, bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "keyCode", { value: keyCode });
+    this.el.dispatchEvent(ev);
+    return ev;
+  }
+
+  setComposingText(text: string): void {
+    this.#key("keydown", "Unidentified", "", 229);
+    if (!this.comp) {
+      this.el.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    }
+    this.el.dispatchEvent(new CompositionEvent("compositionupdate", { data: text, bubbles: true }));
+    this.el.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: text,
+        isComposing: true,
+        bubbles: true,
+        cancelable: false,
+      }),
+    );
+    const value = this.el.value;
+    const start = this.comp ? this.comp.start : (this.el.selectionStart ?? value.length);
+    const oldLen = this.comp ? this.comp.text.length : 0;
+    this.#write(value.slice(0, start) + text + value.slice(start + oldLen), start + text.length);
+    this.comp = text.length > 0 ? { start, text } : null;
+    this.el.dispatchEvent(
+      new InputEvent("input", { inputType: "insertCompositionText", data: text, isComposing: true, bubbles: true }),
+    );
+    this.#key("keyup", "Unidentified", "", 229);
+  }
+
+  commitText(text: string): void {
+    this.#key("keydown", "Unidentified", "", 229);
+    if (this.comp) {
+      const { start, text: old } = this.comp;
+      this.comp = null;
+      this.el.dispatchEvent(new CompositionEvent("compositionupdate", { data: text, bubbles: true }));
+      this.el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          inputType: "insertCompositionText",
+          data: text,
+          isComposing: true,
+          bubbles: true,
+          cancelable: false,
+        }),
+      );
+      const value = this.el.value;
+      this.#write(value.slice(0, start) + text + value.slice(start + old.length), start + text.length);
+      this.el.dispatchEvent(new CompositionEvent("compositionend", { data: text, bubbles: true }));
+      this.el.dispatchEvent(
+        new InputEvent("input", { inputType: "insertCompositionText", data: text, bubbles: true }),
+      );
+    } else {
+      const bi = new InputEvent("beforeinput", {
+        inputType: "insertText",
+        data: text,
+        isComposing: false,
+        bubbles: true,
+        cancelable: true,
+      });
+      this.el.dispatchEvent(bi);
+      if (!bi.defaultPrevented) {
+        const value = this.el.value;
+        const at = this.el.selectionStart ?? value.length;
+        this.#write(value.slice(0, at) + text + value.slice(at), at + text.length);
+        this.el.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: text, bubbles: true }));
+      }
+    }
+    this.#key("keyup", "Unidentified", "", 229);
+  }
+
+  finishComposingText(): void {
+    if (!this.comp) return;
+    const { text } = this.comp;
+    this.comp = null;
+    this.el.dispatchEvent(new CompositionEvent("compositionend", { data: text, bubbles: true }));
+  }
+
+  sendKey(key: string, code: string, keyCode: number): void {
+    const kd = this.#key("keydown", key, code, keyCode);
+    if (!kd.defaultPrevented && key.length === 1) {
+      const bi = new InputEvent("beforeinput", {
+        inputType: "insertText",
+        data: key,
+        isComposing: false,
+        bubbles: true,
+        cancelable: true,
+      });
+      this.el.dispatchEvent(bi);
+      if (!bi.defaultPrevented) {
+        const value = this.el.value;
+        this.#write(value + key, value.length + 1);
+        this.el.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: key, bubbles: true }));
+      }
+    }
+    this.#key("keyup", key, code, keyCode);
+  }
+}
+
+async function openBlinkRig() {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    return new SoftwareCanvasContext(this, 8) as unknown as CanvasRenderingContext2D;
+  } as unknown as typeof HTMLCanvasElement.prototype.getContext);
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+
+  const vt = new GhosttyVt(await WebAssembly.instantiate(vendored, {}));
+  const term = new Terminal({ cols: 40, rows: 6, ghostty: vt, cursorBlink: false, smoothScrollDuration: 0 });
+  openedTerminals.push(term);
+
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  term.open(host);
+  const textarea = host.querySelector<HTMLTextAreaElement>("textarea")!;
+  const sent: string[] = [];
+  term.onData((data) => sent.push(data));
+
+  const latch = { ctrl: "off" as LatchMode, alt: "off" as LatchMode };
+  const latchCleanup = installMobileLatchCapture(host, {
+    getLatches: () => ({ ctrl: latch.ctrl !== "off", alt: latch.alt !== "off" }),
+    consumeOneshot: () => {
+      latch.ctrl = consumeLatchMode(latch.ctrl);
+      latch.alt = consumeLatchMode(latch.alt);
+    },
+    onEncoded: (encoded) => sent.push(encoded.data),
+  });
+  const parityCleanup = installGhosttyKeyParity(host, {
+    terminal: term,
+    platform: () => ({ isMac: false, isWindows: false }),
+    claimed: () => false,
+    chanBytes: () => null,
+    send: (data) => sent.push(data),
+  });
+
+  textarea.focus();
+  const ime = new BlinkIme(textarea);
+  const tap = (which: "ctrl" | "alt") => {
+    if (cycleLatchMode(latch[which]) !== "off") resetMobileComposition(document.activeElement);
+    latch[which] = cycleLatchMode(latch[which]);
+  };
+  return {
+    host,
+    textarea,
+    sent,
+    latch,
+    ime,
+    tap,
+    term,
+    cleanup() {
+      parityCleanup();
+      latchCleanup();
+    },
+  };
+}
+
+describe("Chromium-ordered IME latch walks and boundary guards", () => {
+  test("O1 non-composing insertText under oneshot Ctrl", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.commitText("r");
+      r.ime.commitText("x");
+      expect(r.sent).toEqual(["\x12", "x"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O2 (F2) composing r under oneshot Ctrl exits composing immediately so digits and symbols survive", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      r.ime.commitText("%");
+      r.ime.setComposingText("g");
+      r.ime.finishComposingText();
+      r.ime.sendKey("2", "Digit2", 50);
+      expect(r.sent).toEqual(["\x12", "1", "%", "g", "2"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O3 (F3) word composing before Ctrl tap flushes before clear and encodes Ctrl+r", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.setComposingText("h");
+      r.ime.setComposingText("he");
+      r.ime.setComposingText("hel");
+      r.tap("ctrl");
+      r.ime.finishComposingText();
+      r.ime.setComposingText("r");
+      expect(r.sent).toEqual(["hel", "\x12"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O4 Alt oneshot with composing f then Enter", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("alt");
+      r.ime.setComposingText("f");
+      r.ime.sendKey("Enter", "Enter", 13);
+      expect(r.sent).toEqual(["\x1bf", "\r"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O5 (F2/F3) word composing at arm survives Ctrl cycled off without a key, followed by Enter and digit", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.ime.setComposingText("ls");
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.ime.finishComposingText();
+      r.ime.sendKey("Enter", "Enter", 13);
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.latch.ctrl).toBe("off");
+      expect(r.sent).toEqual(["ls", "\r", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O6 two characters in one composition update under oneshot Ctrl leaves latch armed", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.setComposingText("ab");
+      r.ime.finishComposingText();
+      expect(r.latch.ctrl).toBe("oneshot");
+      expect(r.sent).toEqual(["ab"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O7 (F4) backspace shrinking a composition to one character does not trigger a latched key", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.setComposingText("hi");
+      r.ime.setComposingText("h");
+      r.ime.finishComposingText();
+      expect(r.sent).not.toContain("\x08");
+      expect(r.sent).toEqual(["h"]);
+      expect(r.latch.ctrl).toBe("oneshot");
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O8 hardware keyboard key under oneshot Ctrl", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.sendKey("r", "KeyR", 82);
+      r.ime.sendKey("x", "KeyX", 88);
+      expect(r.sent).toEqual(["\x12", "x"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O9 (F2) locked Ctrl across composing keys followed by unlocked digit", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.tap("ctrl");
+      r.ime.setComposingText("a");
+      r.ime.setComposingText("e");
+      r.tap("ctrl");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["\x01", "\x05", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O10 engine keeping composition alive and committing the latched char does not double-send", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.tap("ctrl");
+      r.ime.setComposingText("r");
+      r.ime.comp = { start: 0, text: "r" };
+      r.ime.commitText("r");
+      r.ime.sendKey("1", "Digit1", 49);
+      expect(r.sent).toEqual(["\x12", "1"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("O11 (F5) host focus transfers to textarea at arm and host composition never doubles the latched char", async () => {
+    const r = await openBlinkRig();
+    try {
+      r.host.focus();
+      expect(document.activeElement).toBe(r.host);
+      r.tap("ctrl");
+      expect(document.activeElement).toBe(r.textarea);
+
+      // Even if a composition continues directly on the contenteditable host,
+      // the consumed prefix "r" is stripped from the committed "rg".
+      const d = (ev: Event) => r.host.dispatchEvent(ev);
+      const kd = new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true, cancelable: true });
+      Object.defineProperty(kd, "keyCode", { value: 229 });
+      d(kd);
+      d(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+      d(new InputEvent("beforeinput", { inputType: "insertCompositionText", data: "r", isComposing: true, bubbles: true }));
+      d(new InputEvent("input", { inputType: "insertCompositionText", data: "r", isComposing: true, bubbles: true }));
+      d(new InputEvent("beforeinput", { inputType: "insertCompositionText", data: "rg", isComposing: true, bubbles: true }));
+      d(new InputEvent("input", { inputType: "insertCompositionText", data: "rg", isComposing: true, bubbles: true }));
+      d(new CompositionEvent("compositionend", { data: "rg", bubbles: true }));
+      expect(r.sent).toEqual(["\x12", "g"]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("resetMobileComposition ignores controls outside a registered latch host and non-composing parked text", async () => {
+    const outside = document.createElement("textarea");
+    outside.value = "user draft";
+    document.body.appendChild(outside);
+    expect(resetMobileComposition(outside)).toBe(false);
+    expect(outside.value).toBe("user draft");
+
+    const r = await openBlinkRig();
+    try {
+      // SelectionManager parks copied text in the hidden textarea while not composing;
+      // arming a latch must leave that non-composing parked text alone.
+      r.textarea.value = "selected text";
+      expect(resetMobileComposition(r.textarea)).toBe(false);
+      expect(r.textarea.value).toBe("selected text");
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("empty-buffer active composition toggles space before clearing so Blink drops the span", async () => {
+    const r = await openBlinkRig();
+    try {
+      const writes: string[] = [];
+      const curDesc = Object.getOwnPropertyDescriptor(r.textarea, "value")!;
+      Object.defineProperty(r.textarea, "value", {
+        configurable: true,
+        get() {
+          return curDesc.get!.call(r.textarea);
+        },
+        set(v: string) {
+          writes.push(v);
+          curDesc.set!.call(r.textarea, v);
+        },
+      });
+      r.textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+      r.ime.comp = { start: 0, text: "" };
+      writes.length = 0;
+
+      expect(resetMobileComposition(r.textarea)).toBe(true);
+      expect(writes).toEqual([" ", ""]);
+      expect(r.ime.comp).toBeNull();
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  test("focusout outside the host clears composing and suppression state", () => {
+    const host = document.createElement("div");
+    const textarea = document.createElement("textarea");
+    const outside = document.createElement("button");
+    host.appendChild(textarea);
+    document.body.append(host, outside);
+
+    let ctrl: LatchMode = "oneshot";
+    const received: string[] = [];
+    const committed: string[] = [];
+    const cleanup = installMobileLatchCapture(host, {
+      getLatches: () => ({ ctrl: ctrl !== "off", alt: false }),
+      consumeOneshot: () => {
+        ctrl = consumeLatchMode(ctrl);
+      },
+      onEncoded: (encoded) => received.push(encoded.data),
+    });
+    host.addEventListener("compositionend", (e) => {
+      if (e.data) committed.push(e.data);
+    });
+
+    // Leave suppressedCompositionText populated without ending composition, then blur out of host.
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "r",
+        isComposing: true,
+        bubbles: true,
+      }),
+    );
+    host.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: outside }));
+    expect(resetMobileComposition(textarea)).toBe(false);
+
+    // A later compositionend("r") after focusout must not be swallowed as stale suppression.
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "r", bubbles: true }));
+    expect(received).toEqual(["\x12"]);
+    expect(committed).toEqual(["r"]);
+
+    cleanup();
+  });
+
+  test("a fresh compositionstart clears stale suppression from an abandoned latched composition", () => {
+    const host = document.createElement("div");
+    const textarea = document.createElement("textarea");
+    host.appendChild(textarea);
+
+    let ctrl: LatchMode = "oneshot";
+    const received: string[] = [];
+    const committed: string[] = [];
+    const cleanup = installMobileLatchCapture(host, {
+      getLatches: () => ({ ctrl: ctrl !== "off", alt: false }),
+      consumeOneshot: () => {
+        ctrl = consumeLatchMode(ctrl);
+      },
+      onEncoded: (encoded) => received.push(encoded.data),
+    });
+    host.addEventListener("compositionend", (e) => {
+      if (e.data) committed.push(e.data);
+    });
+
+    // Abandoned latched composition (no compositionend arrived).
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "r",
+        isComposing: true,
+        bubbles: true,
+      }),
+    );
+
+    // Fresh unlatched composition for the same letter "r" must commit normally.
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "r",
+        isComposing: true,
+        bubbles: true,
+      }),
+    );
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "r", bubbles: true }));
+    expect(received).toEqual(["\x12"]);
+    expect(committed).toEqual(["r"]);
+
+    cleanup();
+  });
+
+  test("compositionend with unrelated text is not swallowed by prior latched suppression", () => {
+    const host = document.createElement("div");
+    const textarea = document.createElement("textarea");
+    host.appendChild(textarea);
+
+    let ctrl: LatchMode = "oneshot";
+    const received: string[] = [];
+    const committed: string[] = [];
+    const cleanup = installMobileLatchCapture(host, {
+      getLatches: () => ({ ctrl: ctrl !== "off", alt: false }),
+      consumeOneshot: () => {
+        ctrl = consumeLatchMode(ctrl);
+      },
+      onEncoded: (encoded) => received.push(encoded.data),
+    });
+    host.addEventListener("compositionend", (e) => {
+      if (e.data) committed.push(e.data);
+    });
+
+    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", {
+        inputType: "insertCompositionText",
+        data: "r",
+        isComposing: true,
+        bubbles: true,
+      }),
+    );
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "xy", bubbles: true }));
+    expect(received).toEqual(["\x12"]);
+    expect(committed).toEqual(["xy"]);
+
+    cleanup();
   });
 });

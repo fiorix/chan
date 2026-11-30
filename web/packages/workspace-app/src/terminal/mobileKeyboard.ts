@@ -1,3 +1,4 @@
+import { isMobileUserAgent } from "../state/shortcuts";
 import { evaluateKeyboardEvent, type KeyInput } from "./keyEncoding";
 import { terminalMetaKeyBytes, type TerminalKeyboardProtocolState } from "./keymap";
 
@@ -80,9 +81,7 @@ export function isMobileTouchHost(
   nav: NavigatorTouchHint | undefined = typeof navigator === "undefined" ? undefined : navigator,
 ): boolean {
   if (!nav) return false;
-  const ua = nav.userAgent ?? "";
-  if (/iPhone|iPad|iPod|Android/i.test(ua)) return true;
-  return nav.platform === "MacIntel" && (nav.maxTouchPoints ?? 0) > 1;
+  return isMobileUserAgent(nav.userAgent, nav.platform, nav.maxTouchPoints);
 }
 
 /// Sync `--vv-keyboard-inset` on the document root from `visualViewport` so
@@ -272,24 +271,12 @@ export function encodeLatchedTextInput(
 }
 
 type MobileLatchController = {
+  readonly host: HTMLElement;
   isComposing(): boolean;
-  onCompositionReset(): void;
+  resetComposition(target: EventTarget, clearElement?: () => void): boolean;
 };
 
 const latchControllers = new WeakMap<HTMLElement, MobileLatchController>();
-
-function resolveCompositionInput(
-  target: Element | null | undefined,
-): HTMLTextAreaElement | HTMLInputElement | null {
-  if (!target) return null;
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-    return target;
-  }
-  if (target instanceof HTMLElement && latchControllers.has(target)) {
-    return target.querySelector<HTMLTextAreaElement>("textarea");
-  }
-  return null;
-}
 
 function findLatchController(el: Element): MobileLatchController | undefined {
   let cur: HTMLElement | null = el instanceof HTMLElement ? el : el.parentElement;
@@ -313,35 +300,47 @@ function safeSetSelectionRange(
   }
 }
 
-/// Reset any in-flight IME composition on the focused terminal input without
-/// blurring it, so Android and iOS soft keyboards stay open while arming Ctrl
-/// or Alt latches. Returns true when a buffered value or active composition was
-/// reset.
+/// Reset any in-flight IME composition on a terminal input registered with
+/// `installMobileLatchCapture` without blurring it, so Android and iOS soft
+/// keyboards stay open while arming Ctrl or Alt latches. Returns false for
+/// controls outside a registered latch host and for idle controls.
 export function resetMobileComposition(target: Element | null | undefined): boolean {
-  const input = resolveCompositionInput(target);
-  if (!input) return false;
-  const controller = findLatchController(input);
-  const hadValue = input.value.length > 0;
-  const composing = controller?.isComposing() ?? false;
-  if (!hadValue && !composing) return false;
+  if (!target) return false;
+  const controller = findLatchController(target);
+  if (!controller) return false;
 
-  if (hadValue) {
-    // Move the selection away from its current offset first so Blink commits
-    // any in-flight word before the hidden input buffer is emptied.
-    const movePos =
-      input.selectionStart !== 0 || input.selectionEnd !== 0 ? 0 : input.value.length;
-    safeSetSelectionRange(input, movePos, movePos);
-    input.value = "";
-  } else {
-    // An active composition with an empty buffer still holds an IME span;
-    // toggling through a space forces the input method to cancel it without
-    // losing focus.
-    input.value = " ";
-    input.value = "";
+  const host = controller.host;
+  if (target === host) {
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
+    const flushed = controller.resetComposition(host);
+    if (textarea) {
+      // Move focus from the contenteditable host onto the hidden textarea so
+      // Blink finishes any host composition and routes subsequent IME input
+      // through the textarea.
+      textarea.focus({ preventScroll: true });
+      return true;
+    }
+    return flushed;
   }
-  safeSetSelectionRange(input, 0, 0);
-  controller?.onCompositionReset();
-  return true;
+
+  if (!(target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement)) {
+    return false;
+  }
+  if (!controller.isComposing()) return false;
+
+  return controller.resetComposition(target, () => {
+    // In Chromium, HTMLTextAreaElement::SetValueCommon calls
+    // SetInnerEditorValue, which replaces the inner editor's children and drops
+    // the composition range without emitting compositionend. When the buffer is
+    // already empty, toggling through a space forces that value transition.
+    if (target.value.length > 0) {
+      target.value = "";
+    } else {
+      target.value = " ";
+      target.value = "";
+    }
+    safeSetSelectionRange(target, 0, 0);
+  });
 }
 
 /// Intercept soft-keyboard `beforeinput` (both plain `insertText` and Android
@@ -354,20 +353,51 @@ export function installMobileLatchCapture(
 ): () => void {
   let suppressedInsertText: string | null = null;
   let suppressedCompositionText: string | null = null;
+  let syntheticEndSentFor: string | null = null;
+  let composingText = "";
   let isComposing = false;
   let dispatchingSyntheticCompositionEnd = false;
 
+  const dispatchEmptyCompositionEnd = (target: EventTarget): void => {
+    const endEvent =
+      typeof CompositionEvent === "function"
+        ? new CompositionEvent("compositionend", { data: "", bubbles: true, cancelable: false })
+        : new Event("compositionend", { bubbles: true });
+    dispatchingSyntheticCompositionEnd = true;
+    try {
+      target.dispatchEvent(endEvent);
+    } finally {
+      dispatchingSyntheticCompositionEnd = false;
+    }
+  };
+
   latchControllers.set(host, {
+    host,
     isComposing: () => isComposing,
-    onCompositionReset: () => {
+    resetComposition: (target, clearElement) => {
+      if (!isComposing) return false;
+      const pendingWord = composingText;
       suppressedInsertText = null;
       suppressedCompositionText = null;
+      composingText = "";
       isComposing = false;
+      // Send tracked composing text before clearing because Chromium drops the
+      // composition range on value assignment without firing compositionend.
+      if (pendingWord.length > 0) {
+        deps.onEncoded({ data: pendingWord, interrupt: false, closeIfExited: false });
+      }
+      clearElement?.();
+      syntheticEndSentFor = pendingWord.length > 0 ? pendingWord : null;
+      dispatchEmptyCompositionEnd(target);
+      return true;
     },
   });
 
   const onKeydown = (e: KeyboardEvent): void => {
     suppressedInsertText = null;
+    if (!e.isComposing && e.keyCode !== 229) {
+      syntheticEndSentFor = null;
+    }
     const latches = deps.getLatches();
     if (!latches.ctrl && !latches.alt) return;
     if (e.ctrlKey || e.metaKey || e.isComposing || e.keyCode === 229 || e.key.length !== 1) {
@@ -397,25 +427,40 @@ export function installMobileLatchCapture(
       }
     }
     if (
-      suppressedCompositionText !== null &&
       e.inputType === "insertCompositionText" &&
-      e.data === suppressedCompositionText
+      ((suppressedCompositionText !== null && e.data === suppressedCompositionText) ||
+        (syntheticEndSentFor !== null && e.data === syntheticEndSentFor))
     ) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
     }
-    const latches = deps.getLatches();
-    if (!latches.ctrl && !latches.alt) return;
+
     const isPlainInsert = !e.isComposing && e.inputType === "insertText";
     const isCompositionInsert = e.inputType === "insertCompositionText";
+    const prevComposingText = composingText;
+    if (isCompositionInsert) {
+      isComposing = true;
+      composingText = e.data ?? "";
+    }
+
+    const latches = deps.getLatches();
+    if (!latches.ctrl && !latches.alt) return;
     if (e.defaultPrevented || (!isPlainInsert && !isCompositionInsert) || !e.data) {
       return;
     }
+    // Only treat a composition update as a latched key when it opens the
+    // composition (previous composing text empty), so Backspace shrinking a
+    // multi-character word down to one character never fires Ctrl/Alt.
+    if (isCompositionInsert && prevComposingText.length > 0) {
+      return;
+    }
+
     const encoded = encodeLatchedTextInput(e.data, latches);
     if (!encoded) return;
     if (isCompositionInsert) {
       suppressedCompositionText = e.data;
+      composingText = "";
     }
     deps.consumeOneshot();
     deps.onEncoded(encoded);
@@ -426,64 +471,104 @@ export function installMobileLatchCapture(
   const onInput = (e: Event): void => {
     if (suppressedCompositionText === null) return;
     const target = e.target;
-    if (
-      (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
-      target.value.length > 0
-    ) {
-      // Clear the non-cancelable insertCompositionText write so Android IMEs
-      // drop the consumed span before the next typed character.
-      target.value = "";
-      safeSetSelectionRange(target, 0, 0);
+    if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+      const expected = suppressedCompositionText;
+      suppressedCompositionText = null;
+      if (target.value.length > 0) {
+        // Clear the non-cancelable insertCompositionText write so Chromium's
+        // SetInnerEditorValue drops the consumed span before the next key.
+        target.value = "";
+        safeSetSelectionRange(target, 0, 0);
+      }
+      // Dispatch the empty compositionend immediately so downstream handlers
+      // exit composing state even when Chromium emits no real compositionend,
+      // and remember the consumed text to swallow a later real end cleanly.
+      isComposing = false;
+      composingText = "";
+      syntheticEndSentFor = expected;
+      dispatchEmptyCompositionEnd(target);
     }
   };
 
   const onCompositionStart = (): void => {
     isComposing = true;
+    composingText = "";
     suppressedInsertText = null;
     suppressedCompositionText = null;
+    syntheticEndSentFor = null;
   };
 
   const onCompositionEnd = (e: CompositionEvent): void => {
     if (dispatchingSyntheticCompositionEnd) return;
     isComposing = false;
+    composingText = "";
+
+    if (syntheticEndSentFor !== null) {
+      const expected = syntheticEndSentFor;
+      syntheticEndSentFor = null;
+      if (e.data === expected) {
+        suppressedInsertText = expected;
+        if (
+          (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) &&
+          e.target.value === expected
+        ) {
+          e.target.value = "";
+          safeSetSelectionRange(e.target, 0, 0);
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
+
     if (suppressedCompositionText === null) return;
     const expected = suppressedCompositionText;
     suppressedCompositionText = null;
-    if (!e.data || e.data !== expected) return;
+    if (!e.data) return;
+
+    const isInputTarget =
+      e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement;
+    if (e.data !== expected) {
+      // On a contenteditable host that could not be cleared via .value, a
+      // continued composition commits as "<consumed><rest>"; strip the consumed
+      // prefix and emit only the remaining text.
+      if (isInputTarget || !e.data.startsWith(expected)) return;
+      const remainder = e.data.slice(expected.length);
+      suppressedInsertText = e.data;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (remainder.length > 0) {
+        deps.onEncoded({ data: remainder, interrupt: false, closeIfExited: false });
+      }
+      const dispatchTarget = e.target instanceof EventTarget ? e.target : host;
+      dispatchEmptyCompositionEnd(dispatchTarget);
+      return;
+    }
 
     suppressedInsertText = expected;
-    if (
-      (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) &&
-      e.target.value === expected
-    ) {
+    if (isInputTarget && e.target.value === expected) {
       e.target.value = "";
       safeSetSelectionRange(e.target, 0, 0);
     }
     e.preventDefault();
     e.stopImmediatePropagation();
 
-    // Emit an empty compositionend so downstream handlers (installGhosttyKeyParity
-    // and Ghostty InputHandler) exit composing state without sending literal text.
     const dispatchTarget = e.target instanceof EventTarget ? e.target : host;
-    const endEvent =
-      typeof CompositionEvent === "function"
-        ? new CompositionEvent("compositionend", { data: "", bubbles: true, cancelable: false })
-        : new Event("compositionend", { bubbles: true });
-    dispatchingSyntheticCompositionEnd = true;
-    try {
-      dispatchTarget.dispatchEvent(endEvent);
-    } finally {
-      dispatchingSyntheticCompositionEnd = false;
-    }
+    dispatchEmptyCompositionEnd(dispatchTarget);
   };
 
   const clearSuppressedInsert = (): void => {
     suppressedInsertText = null;
   };
 
-  const onFocusout = (): void => {
+  const onFocusout = (e: FocusEvent): void => {
+    if (e.relatedTarget instanceof Node && host.contains(e.relatedTarget)) {
+      return;
+    }
     suppressedInsertText = null;
     suppressedCompositionText = null;
+    syntheticEndSentFor = null;
+    composingText = "";
     isComposing = false;
   };
 
