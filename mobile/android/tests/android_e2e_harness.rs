@@ -79,6 +79,7 @@ fn android_test_sources_expand_generated_context_once() {
     let macro_name = ["generate_", "context!()"].concat();
     let count = [
         include_str!("../src/lib.rs"),
+        include_str!("../src/main.rs"),
         include_str!("../src/android.rs"),
         include_str!("../src/cookies.rs"),
         include_str!("../src/dispatch.rs"),
