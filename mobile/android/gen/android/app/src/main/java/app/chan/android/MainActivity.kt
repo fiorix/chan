@@ -43,6 +43,8 @@ class MainActivity : TauriActivity() {
         }
         if (savedInstanceState == null) receiveCallback(intent)
         refreshInsets()
+        // Consume Back during boot before the WebView and native bridge are ready.
+        prioritizeChanBack()
     }
 
     override fun onWebViewCreate(webView: WebView) {
