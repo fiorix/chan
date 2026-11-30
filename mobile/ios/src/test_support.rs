@@ -37,6 +37,11 @@ fn native_vocabulary() -> &'static str {
 }
 
 #[tauri::command]
+fn open_external_url() -> &'static str {
+    "stub-external-url"
+}
+
+#[tauri::command]
 fn close_window_refusal() -> &'static str {
     "stub-close-refusal"
 }
@@ -108,6 +113,7 @@ pub fn mock_ios_app() -> tauri::App<tauri::test::MockRuntime> {
         terminal_background_opacity,
         set_terminal_background_opacity,
         native_vocabulary,
+        open_external_url,
         close_window_refusal,
         request_close_window,
         focus_library_window,

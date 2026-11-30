@@ -11,6 +11,7 @@ pub(crate) mod config;
 pub(crate) mod connection_health;
 pub(crate) mod devserver;
 pub(crate) mod embedded;
+mod external_open;
 pub(crate) mod gateway;
 pub mod ios_proxy_floor;
 
@@ -107,6 +108,7 @@ pub(crate) fn app_invoke_handler(
         devserver::gateway_csrf_token,
         // Single-webview workspace-app commands.
         native_vocabulary,
+        open_external_url,
         close_window_refusal,
         request_close_window,
         focus_library_window,
@@ -252,6 +254,11 @@ pub(crate) fn native_vocabulary_for<R: tauri::Runtime>(
 #[tauri::command]
 fn native_vocabulary(app: tauri::AppHandle) -> NativeVocabulary {
     native_vocabulary_for(&app)
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    external_open::open(&app, &url)
 }
 
 async fn devserver_workspace_path(

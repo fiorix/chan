@@ -3,7 +3,7 @@
 //! The caller builds MockRuntime from its own `generate_context!()` so this
 //! helper checks the real platform capability and permission manifests.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use tauri::utils::acl::capability::CapabilityFile;
 use tauri::{App, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -17,6 +17,181 @@ const GATEWAY_PAGE: &str =
     "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app/api/notes-1a2b3c/index.html";
 const SIBLING_PAGE: &str = "https://bob--1a2b3c4d5e6f.p1.proxy.chan.app/";
 const LOOPBACK_PAGE: &str = "http://127.0.0.1:8471/";
+
+const WORKSPACE_APP_DESKTOP_TS: &str =
+    include_str!("../../../web/packages/workspace-app/src/api/desktop.ts");
+const WORKSPACE_APP_EXTERNAL_LINKS_TS: &str =
+    include_str!("../../../web/packages/workspace-app/src/editor/external_links.ts");
+
+// These SPA calls have desktop-specific implementations. Every other app
+// command in the shipped sources must reach the shared mobile handler.
+const DESKTOP_ONLY_COMMANDS: &[&str] = &[
+    "append_generated_download",
+    "begin_generated_download",
+    "cancel_generated_download",
+    "cancel_native_transfer",
+    "download_file_native",
+    "dropped_files",
+    "finish_generated_download",
+    "hide_window_from_close_confirm",
+    "native_transfer_status",
+    "open_devtools",
+    "open_reverse_tunnel",
+    "read_clipboard_html",
+    "read_clipboard_image",
+    "read_clipboard_text",
+    "read_dropped_file",
+    "read_dropped_paths",
+    "read_primary_selection",
+    "reload_window",
+    "set_titlebar_tabs",
+    "set_titlebar_tabs_preference",
+    "titlebar_chrome",
+    "titlebar_menu_popup",
+    "titlebar_tabs_preference",
+    "titlebar_window_control",
+    "upload_files_native",
+    "write_clipboard_html",
+    "write_clipboard_image",
+    "write_clipboard_text",
+    "write_primary_selection",
+];
+
+fn handler_commands(source: &str) -> HashSet<String> {
+    source
+        .split_once("fn app_invoke_handler(")
+        .expect("shared invoke handler exists")
+        .1
+        .split_once("tauri::generate_handler![")
+        .expect("shared handler list exists")
+        .1
+        .split_once(']')
+        .expect("shared handler list ends")
+        .0
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .map(|line| {
+            line.trim_end_matches(',')
+                .rsplit("::")
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn spa_invoke_commands(source: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for (index, _) in source.match_indices("tauriInvoke") {
+        let rest = &source[index + "tauriInvoke".len()..];
+        let rest = match rest.strip_prefix('<') {
+            Some(generics) => match generics.find(">(") {
+                Some(close) => &generics[close + 1..],
+                None => continue,
+            },
+            None => rest,
+        };
+        let Some(args) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let Some(quoted) = args.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = quoted.find('"') else {
+            continue;
+        };
+        commands.push(quoted[..end].to_string());
+    }
+    commands
+}
+
+fn direct_invoke_commands(source: &str) -> Vec<String> {
+    source
+        .match_indices("invoke(\"")
+        .map(|(index, _)| {
+            let quoted = &source[index + "invoke(\"".len()..];
+            let end = quoted.find('"').expect("invoke literal closes");
+            quoted[..end].to_string()
+        })
+        .collect()
+}
+
+/// Walk the shipped SPA call sites against a platform's loopback capability
+/// and the shared exact-origin grant, with explicit desktop-only exceptions.
+pub fn assert_spa_vocabulary(capability_json: &str, handler_source: &str) {
+    let mut vocabulary: BTreeSet<String> = spa_invoke_commands(WORKSPACE_APP_DESKTOP_TS)
+        .into_iter()
+        .collect();
+    vocabulary.extend(direct_invoke_commands(WORKSPACE_APP_EXTERNAL_LINKS_TS));
+    for expected in ["mobile_back_to_computers", "download_file_native"] {
+        assert!(vocabulary.contains(expected), "SPA parser lost {expected}");
+    }
+    assert!(
+        vocabulary.contains("plugin:opener|open_url") || vocabulary.contains("open_external_url"),
+        "SPA parser lost the external-link invoke",
+    );
+
+    let static_grants: serde_json::Value =
+        serde_json::from_str(capability_json).expect("platform capability parses");
+    let static_grants: HashSet<&str> = static_grants["permissions"]
+        .as_array()
+        .expect("platform capability permissions")
+        .iter()
+        .map(|entry| entry.as_str().expect("static permission name"))
+        .collect();
+    let minted = exact_origin_capability_json(EXACT_ORIGIN).unwrap();
+    let minted: serde_json::Value = serde_json::from_str(&minted).unwrap();
+    let remote_grants: HashSet<&str> = minted["permissions"]
+        .as_array()
+        .expect("remote capability permissions")
+        .iter()
+        .map(|entry| entry.as_str().expect("remote permission name"))
+        .collect();
+    let registered = handler_commands(handler_source);
+
+    for command in &vocabulary {
+        if DESKTOP_ONLY_COMMANDS.contains(&command.as_str())
+            || command == "plugin:window|set_fullscreen"
+        {
+            continue;
+        }
+        if command == "plugin:opener|open_url" {
+            assert!(static_grants.contains("opener:allow-open-url"));
+            assert!(remote_grants.contains("opener:allow-open-url"));
+            continue;
+        }
+        assert!(
+            GATEWAY_WINDOW_COMMANDS.contains(&command.as_str()),
+            "SPA invokes {command} without a mobile grant or named desktop-only exception",
+        );
+        assert!(
+            registered.contains(command),
+            "mobile handler omits {command}"
+        );
+        let permission = format!("allow-{}", command.replace('_', "-"));
+        assert!(
+            remote_grants.contains(permission.as_str()),
+            "remote grant omits {command}"
+        );
+    }
+
+    for command in [
+        "mobile_back_to_computers",
+        "terminal_background_opacity",
+        "set_terminal_background_opacity",
+        "toggle_launcher_panel",
+        "native_vocabulary",
+        "open_external_url",
+        "mobile_deliver_pending_show_card",
+    ] {
+        let permission = format!("allow-{}", command.replace('_', "-"));
+        assert!(
+            static_grants.contains(permission.as_str()),
+            "loopback grant omits {command}",
+        );
+    }
+}
 
 /// Pin the minted grant, platform permission manifest and shared invoke table
 /// to the same exact native command vocabulary.
@@ -69,28 +244,7 @@ pub fn assert_manifest_parity(app_toml: &str, handler_source: &str) {
         "platform app.toml command parity"
     );
 
-    let handler = handler_source
-        .split_once("fn app_invoke_handler(")
-        .expect("shared invoke handler exists")
-        .1
-        .split_once("tauri::generate_handler![")
-        .expect("shared handler list exists")
-        .1
-        .split_once(']')
-        .expect("shared handler list ends")
-        .0;
-    let actual = handler
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .map(|line| {
-            line.trim_end_matches(',')
-                .rsplit("::")
-                .next()
-                .unwrap()
-                .to_string()
-        })
-        .collect::<HashSet<_>>();
+    let actual = handler_commands(handler_source);
     let expected = expected.into_iter().collect::<HashSet<_>>();
     assert_eq!(actual, expected, "shared invoke handler command parity");
 }
@@ -121,6 +275,7 @@ pub fn assert_generated_context_acl(
         "set_terminal_background_opacity",
         "toggle_launcher_panel",
         "native_vocabulary",
+        "open_external_url",
         "mobile_deliver_pending_show_card",
     ] {
         assert!(

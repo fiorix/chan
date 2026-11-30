@@ -103,6 +103,7 @@ pub(crate) mod tests {
                 "allow-gateway-csrf-token",
                 "allow-mobile-back-to-computers",
                 "allow-native-vocabulary",
+                "allow-open-external-url",
                 "allow-open-new-window",
                 "allow-reconnect-devserver-for-window",
                 "allow-request-close-window",
@@ -122,6 +123,14 @@ pub(crate) mod tests {
     fn gateway_window_commands_match_exact_origin_grant_app_toml_and_invoke_handler() {
         super::acl_assertions::assert_manifest_parity(
             include_str!("../permissions/app.toml"),
+            include_str!("../../common/src/lib.rs"),
+        );
+    }
+
+    #[test]
+    fn mobile_spa_invoke_vocabulary_has_loopback_and_remote_grants() {
+        super::acl_assertions::assert_spa_vocabulary(
+            include_str!("../capabilities/ios.json"),
             include_str!("../../common/src/lib.rs"),
         );
     }
