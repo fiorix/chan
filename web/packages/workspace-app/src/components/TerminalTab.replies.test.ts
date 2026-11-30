@@ -146,10 +146,13 @@ describe("the program's queries and requests", () => {
     async function restored(answeredId: string) {
       const keyboardProtocol = createTerminalKeyboardProtocolState();
       keyboardProtocol.xtermModifyOtherKeys = 2;
-      const [tab] = seatTerminals([terminalTab({ terminalSessionId: "sess-restored", keyboardProtocol })]);
+      const generation = 1;
+      const [tab] = seatTerminals([terminalTab({
+        terminalSessionId: "sess-restored", keyboardProtocol, keyboardProtocolGeneration: generation,
+      })]);
       const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
       const socket = TerminalSocket.all.at(-1)!;
-      await attach(socket, { id: answeredId });
+      await attach(socket, { id: answeredId, generation });
       await receive(socket, { type: "ready", cols: 80, rows: 24 });
       socket.sent.splice(0);
       pressInGhostty(term, SHIFT_ENTER);

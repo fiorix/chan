@@ -91,6 +91,7 @@ function loadedTerminalTab(): TerminalTab {
     richPromptHeight: 240,
     group: "ops",
     keyboardProtocol: createTerminalKeyboardProtocolState(),
+    keyboardProtocolGeneration: 4,
     teamWorkPending: defaultTeamConfig(),
   } satisfies Required<TerminalTab>;
 }
