@@ -28,6 +28,8 @@ STALE_TAURI_VERSION = "2.13.0"
 def fixture_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("CARGO", None)
+    # Recursive make otherwise replays the caller's CARGO= override.
+    env.pop("MAKEFLAGS", None)
     return env
 
 
