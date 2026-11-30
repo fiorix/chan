@@ -14,6 +14,8 @@
 # `targets` scopes the run to one publisher so retrying a transient Launchpad
 # ftp 550 costs one job instead of Docker, Nix, and the Arch builds too. The
 # tag-triggered path runs every secondary target.
+# An AUR-only source_ref dispatch validates an untagged branch with publish=false.
+# The tag still supplies package version; publication always reads the tag.
 #
 # Secrets:
 #   COPR_WEBHOOK                  custom-webhook base URL (trailing /)
@@ -51,6 +53,10 @@ on:
       tag:
         description: Existing vX.Y.Z[-rcN] tag; may be planned for Docker/Cachix publish=false
         required: true
+      source_ref:
+        description: Branch or commit SHA to validate for AUR with publish=false
+        required: false
+        type: string
       targets:
         description: Which downstream target to run
         required: true
@@ -534,9 +540,25 @@ jobs:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
       AUR_PKGREL: ${{ github.event_name == 'workflow_dispatch' && inputs.aur_pkgrel || '1' }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1
+
+      - name: Check out AUR source
+        uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}
+
+      - name: Prepare branch source archive
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p target/aur-branch-source
+          git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n > "target/aur-branch-source/chan-$version.tar.gz"
+          echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"
 
       - name: Render, build, install, and smoke
         env:
@@ -629,11 +651,27 @@ jobs:
     outputs:
       recipe: ${{ steps.recipe.outputs.present }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}
+      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1
 
-      - name: Find the recipe at the tag
+      - name: Check out AUR source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}
+
+      - name: Prepare branch source archive
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p target/aur-branch-source
+          git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n > "target/aur-branch-source/chan-$version.tar.gz"
+          echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Find the binary recipe
         id: recipe
         run: |
           if [ -f packaging/distros/arch/aur/chan-desktop-bin/PKGBUILD.in ]; then
@@ -644,7 +682,7 @@ jobs:
           fi
 
       - name: Reuse a published asset
-        if: steps.recipe.outputs.present == 'true'
+        if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

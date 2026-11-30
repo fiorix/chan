@@ -728,6 +728,57 @@ def check_appimage_workflow_cases() -> tuple[int, int]:
     return failures, len(cases)
 
 
+def check_aur_downstream_cases() -> tuple[int, int]:
+    relative = ".github/workflows/publish-downstream.yml"
+    original = (ROOT / relative).read_text(encoding="utf-8")
+    checkout = "ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}"
+    guard = "if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}"
+    archive = 'git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n'
+    local_source = 'echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"'
+    reuse = "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)"
+    cases = (
+        ("branch dry run is held", None, None, False, ""),
+        ("source_ref input is required", "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string\n", "", False, "source_ref"),
+        ("source validator refuses publishing", guard, "if: false", False, "source_ref"),
+        ("binary validator refuses publishing", guard, "if: false", True, "source_ref"),
+        ("source checkout keeps the publish tag", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}", False, "source_ref"),
+        ("binary checkout reads the branch", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}", True, "source_ref"),
+        ("source build archives the branch", archive, "git archive --format=tar --prefix=chan-$version/ inputs.tag | gzip -n", False, "git archive"),
+        ("binary build archives the branch", archive, "git archive --format=tar --prefix=chan-$version/ inputs.tag | gzip -n", True, "git archive"),
+        ("source build passes its local archive", local_source, "echo AUR_LOCAL_SOURCE= >> \"$GITHUB_ENV\"", False, "AUR_LOCAL_SOURCE"),
+        ("binary build does not reuse a tag asset", reuse, "if: steps.recipe.outputs.present == 'true'", False, "source_ref"),
+        ("publisher cannot read source_ref", "      PKGBASE: ${{ matrix.pkgbase }}\n    steps:\n", "      PKGBASE: ${{ matrix.pkgbase }}\n      SOURCE_REF: ${{ inputs.source_ref }}\n    steps:\n", False, "source_ref must not reach"),
+        ("publisher needs validation", "needs: [aur-auth, aur-validate]", "needs: [aur-auth]", False, "needs:"),
+    )
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="chan-aur-downstream-contract.") as scratch:
+        root = Path(scratch)
+        path = root / relative
+        path.parent.mkdir(parents=True)
+        for label, before, after, last, expected in cases:
+            workflow = original
+            if before is not None:
+                assert workflow.count(before) >= 1, (label, before)
+                if last:
+                    head, match, tail = workflow.rpartition(before)
+                    workflow = head + after + tail
+                else:
+                    workflow = workflow.replace(before, after, 1)
+            path.write_text(workflow, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "aur-downstream", str(root)],
+                capture_output=True, text=True, check=False,
+            )
+            output = result.stdout + result.stderr
+            ok = result.returncode == 0 if before is None else result.returncode == 1 and expected in output
+            if ok:
+                print(f"ok - aur-downstream: {label}")
+            else:
+                failures += 1
+                print(f"not ok - aur-downstream: {label}: {output.rstrip()}", file=sys.stderr)
+    return failures, len(cases)
+
+
 def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chan-aur-contract.") as scratch:
@@ -778,7 +829,9 @@ def main() -> int:
     failures += pin_failures
     appimage_failures, appimage_total = check_appimage_workflow_cases()
     failures += appimage_failures
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total
+    aur_downstream_failures, aur_downstream_total = check_aur_downstream_cases()
+    failures += aur_downstream_failures
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + aur_downstream_total
     if failures:
         print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1

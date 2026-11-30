@@ -144,6 +144,99 @@ def workflow_step(job: str, name: str, path: str) -> str:
     return "\n".join(lines[start:end])
 
 
+def check_aur_branch_dry_run_workflow(workflow: str) -> None:
+    path = ".github/workflows/publish-downstream.yml"
+    require(
+        workflow,
+        "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string",
+        path,
+    )
+    checkout_ref = (
+        "ref: ${{ github.event_name == 'workflow_dispatch' && "
+        "(!inputs.publish && inputs.source_ref || inputs.tag) || "
+        "github.event.workflow_run.head_sha }}"
+    )
+    guard_if = (
+        "if: ${{ github.event_name == 'workflow_dispatch' && "
+        "inputs.source_ref != '' && inputs.publish }}"
+    )
+    archive_if = (
+        "if: ${{ github.event_name == 'workflow_dispatch' && "
+        "inputs.source_ref != '' && !inputs.publish }}"
+    )
+    for name in ("aur-validate", "aur-bin-validate"):
+        job = workflow_job(workflow, name, path)
+        where = f"{path} job {name}"
+        guard = workflow_step(job, "Reject branch source when publishing", path)
+        checkout = workflow_step(job, "Check out AUR source", path)
+        archive = workflow_step(job, "Prepare branch source archive", path)
+        require(job, "run: packaging/distros/arch/build-in-ci.sh", where)
+        if not (
+            job.index(guard) < job.index(checkout) < job.index(archive)
+            < job.index("run: packaging/distros/arch/build-in-ci.sh")
+        ):
+            raise ContractError(
+                f"{where}: branch guard, checkout, and archive must precede the AUR build"
+            )
+        for block, needles in (
+            (guard, (guard_if, 'echo "::error::source_ref requires publish=false"', "exit 1")),
+            (checkout, ("uses: actions/checkout@v6", checkout_ref)),
+            (
+                archive,
+                (
+                    archive_if,
+                    "set -euo pipefail",
+                    'version="${RELEASE_TAG#v}"',
+                    'git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n',
+                    'echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"',
+                ),
+            ),
+        ):
+            for needle in needles:
+                require(block, needle, where)
+        if "continue-on-error:" in guard or "continue-on-error:" in archive:
+            raise ContractError(f"{where}: branch source guard and archive must fail closed")
+        require(
+            job,
+            "RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}",
+            where,
+        )
+    bin_job = workflow_job(workflow, "aur-bin-validate", path)
+    reuse = workflow_step(bin_job, "Reuse a published asset", path)
+    require(
+        reuse,
+        "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)",
+        f"{path} job aur-bin-validate",
+    )
+    if "\njobs:\n" not in workflow:
+        raise ContractError(f"{path}: missing jobs block")
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    for name in re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs, re.MULTILINE):
+        if name not in ("aur-validate", "aur-bin-validate") and "source_ref" in workflow_job(workflow, name, path):
+            raise ContractError(
+                f"{path} job {name}: source_ref must not reach a publishing or unrelated job"
+            )
+    for name, validation in (("aur-publish", "aur-validate"), ("aur-bin-publish", "aur-bin-validate")):
+        job = workflow_job(workflow, name, path)
+        require(job, f"needs: [aur-auth, {validation}]", f"{path} job {name}")
+        require(
+            job,
+            "PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}",
+            f"{path} job {name}",
+        )
+
+
+def check_aur_downstream_root(root: Path) -> int:
+    path = ".github/workflows/publish-downstream.yml"
+    try:
+        check_aur_branch_dry_run_workflow((root / path).read_text(encoding="utf-8"))
+    except (ContractError, OSError, UnicodeDecodeError) as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
 def check_appimage_workflow_tree(root: Path) -> None:
     for relative, job_name, has_matrix in (
         (".github/workflows/release.yml", "linux-desktop-artifacts", True),
@@ -607,6 +700,7 @@ def check_workflow_contract() -> None:
     )
 
     downstream = read(".github/workflows/publish-downstream.yml")
+    check_aur_branch_dry_run_workflow(downstream)
     for workflow_path, workflow in (
         (".github/workflows/ci.yml", core),
         (".github/workflows/publish-downstream.yml", downstream),
@@ -2244,6 +2338,8 @@ def main(argv: list[str]) -> int:
         return check_tauri_cli_pin_root(Path(argv[2]))
     if argv[1:2] == ["appimage-workflow"] and len(argv) == 3:
         return check_appimage_workflow_root(Path(argv[2]))
+    if argv[1:2] == ["aur-downstream"] and len(argv) == 3:
+        return check_aur_downstream_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
     # contract, or an interpreter too old for the gateway one, does not hide
     # the verdict of the rest.
