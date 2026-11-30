@@ -13,6 +13,7 @@
   ],
   "permissions": [
     "allow-mobile-back-to-computers",
+    "allow-open-external-url",
     "allow-terminal-background-opacity",
     "allow-set-terminal-background-opacity",
     "allow-toggle-launcher-panel",
