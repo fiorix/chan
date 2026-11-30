@@ -1158,6 +1158,8 @@ fn spawn_rostered_devserver_poll(
                     embedded.signal_library_change();
                 }
             }
+            #[cfg(test)]
+            state.devserver_poll_processed.notify_one();
         }
     };
     #[cfg(test)]
@@ -2390,6 +2392,23 @@ mod tests {
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
         let release_handler = Arc::clone(&release);
+        let live_tmux = chan_server::TmuxConnectionRecord {
+            connection: "term/live".into(),
+            library_id: "lib-live".into(),
+            origin: chan_server::TmuxOrigin {
+                program: "tmux".into(),
+                command: None,
+                local: true,
+            },
+            version: "3.4".into(),
+            session: None,
+            windows: Vec::new(),
+            window_cap: 8,
+            errors: Vec::new(),
+            control_window: "w-live".into(),
+        };
+        let mut stale_tmux = live_tmux.clone();
+        stale_tmux.connection = "term/stale".into();
         let router = axum::Router::new()
             .route(
                 "/api/library/workspaces",
@@ -2415,8 +2434,9 @@ mod tests {
             )
             .route(
                 "/api/library/tmux",
-                axum::routing::get(|| async {
-                    axum::Json(Vec::<chan_server::TmuxConnectionRecord>::new())
+                axum::routing::get(move || {
+                    let rows = vec![stale_tmux.clone()];
+                    async move { axum::Json(rows) }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2467,10 +2487,20 @@ mod tests {
                 "w-live",
                 chan_server::WindowKind::Workspace,
             )];
+            snap.tmux_connections = vec![live_tmux];
         }
+        let processed = state.devserver_poll_processed.notified();
+        tokio::pin!(processed);
+        processed.as_mut().enable();
         release.notify_one();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), processed)
+            .await
+            .expect("workspace poll processed both stale responses");
         assert_eq!(snapshot.lock().unwrap().windows[0].window_id, "w-live");
+        assert_eq!(
+            snapshot.lock().unwrap().tmux_connections[0].connection,
+            "term/live"
+        );
         cancel.cancel();
         server.abort();
     }
