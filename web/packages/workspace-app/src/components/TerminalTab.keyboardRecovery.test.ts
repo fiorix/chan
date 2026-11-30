@@ -440,3 +440,17 @@ test("a fresh re-ask after a cut does not restore a life that ended meanwhile", 
   expect.soft(tab!.keyboardProtocol!.kitty.mainFlags).toBe(0);
   expect.soft(shiftEnter(term, next)).toEqual(["\n"]);
 });
+
+test("a lossy recovery of a view already on normal keeps the alternate stack", async () => {
+  const view = await openView();
+  const prefix = "\x1b[?1049h\x1b[>8uALT\x1b[?1049lNORMAL\r\n";
+  await output(view.socket, prefix);
+  expect(view.tab.keyboardProtocol!.kitty).toMatchObject({ screen: "main", alternateFlags: 8, alternateStack: [0] });
+  const socket = await redial(view.socket, prefix.length);
+  const replay = "RECOVERED\r\n";
+  await receive(socket, session(prefix.length + 20 + replay.length, replay.length, 20, GENERATION, "normal"));
+  await output(socket, replay + NORMAL_SUFFIX);
+  await ready(socket);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
+});
