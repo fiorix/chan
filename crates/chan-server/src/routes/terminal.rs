@@ -5909,8 +5909,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_replay_bytes_after_import_counts_the_usable_ring() {
+    fn restored_replay_fixture(replay: &[u8], exact: bool) -> (Arc<AppState>, String, u64) {
         use chan_library::terminal_sessions::{FdStorePark, FdStoreParker, FdStoreSessionImport};
         use std::os::fd::{BorrowedFd, OwnedFd};
 
@@ -5939,7 +5938,6 @@ mod tests {
             fn changed(&self) {}
         }
 
-        let _gate = pty_test_lock();
         let original = crate::state::test_support::make_test_state(false);
         let store = Store::default();
         original
@@ -5960,7 +5958,6 @@ mod tests {
             })
             .expect("spawn parked terminal");
         let id = terminal.id().to_owned();
-        let replay = b"__IMPORTED__\xc3\xa9\x1b[?1h";
         assert!(original.terminal_sessions.inject_output(&id, replay));
         let mut entries = original.terminal_sessions.fdstore_manifest_sessions("test");
         assert_eq!(entries.len(), 1);
@@ -5977,14 +5974,14 @@ mod tests {
                     start_time: entry.child_start_time,
                 },
                 master_fd: fds.remove(&entry.fd_name).expect("parked PTY"),
-                ring_fd: Some(
+                ring_fd: exact.then(|| {
                     fds.remove(entry.ring_fd_name.as_ref().expect("ring name"))
-                        .expect("parked ring"),
-                ),
+                        .expect("parked ring")
+                }),
                 meta: entry.meta,
                 // A usable ring supplies replay independently of the manifest tail.
-                replay: Vec::new(),
-                sealed_manifest: true,
+                replay: if exact { Vec::new() } else { replay.to_vec() },
+                sealed_manifest: exact,
             }
         };
         let state = crate::state::test_support::make_test_state(false);
@@ -5993,6 +5990,15 @@ mod tests {
             .restore_fdstore_sessions(vec![import]);
         assert_eq!(restored.restored, 1, "skipped: {:?}", restored.skipped);
         assert!(restored.abandoned_ring_fds.is_empty());
+        (state, id, terminal.generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_replay_bytes_after_import_counts_the_usable_ring() {
+        let _gate = pty_test_lock();
+        let replay = b"__IMPORTED__\xc3\xa9\x1b[?1h";
+        let (state, id, generation) = restored_replay_fixture(replay, true);
         let (address, server) = serve_terminal_route(state.clone()).await;
         let mut socket =
             dial_terminal(address, &format!("cols=80&rows=24&session={id}&since=0")).await;
@@ -6009,12 +6015,105 @@ mod tests {
         let WireFrame::Control(session) = &frames[0] else {
             unreachable!();
         };
-        assert_eq!(session["generation"].as_u64(), Some(terminal.generation));
+        assert_eq!(session["generation"].as_u64(), Some(generation));
         assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
         assert_eq!(session["missed_bytes"].as_u64(), Some(0));
         assert_eq!(session["replay_bytes"].as_u64(), Some(replay.len() as u64));
         state.terminal_sessions.close(&id, CloseReason::Explicit);
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_lossy_restore_reset_before_session(replay: &[u8], since: u64) {
+        let (state, id, generation) = restored_replay_fixture(replay, false);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!("cols=80&rows=24&session={id}&since={since}&generation={generation}"),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+
+        let session_at = frames
+            .iter()
+            .position(|frame| frame.control_type() == Some("session"))
+            .expect("session frame");
+        let WireFrame::Control(session) = &frames[session_at] else {
+            unreachable!();
+        };
+        assert_ne!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(
+            session["missed_bytes"].as_u64(),
+            Some(since.saturating_sub(replay.len() as u64))
+        );
+        assert_eq!(
+            frames.last().and_then(WireFrame::control_type),
+            Some("ready")
+        );
+        if !replay.is_empty() {
+            assert_eq!(
+                frames.get(session_at + 1),
+                Some(&WireFrame::Bytes(replay.to_vec()))
+            );
+        }
+        assert_eq!(
+            &frames[..session_at],
+            &[WireFrame::Bytes(RESET_TERMINAL.to_vec())],
+            "a whole-ring replacement resets the view before session, outside replay accounting"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_precedes_a_lossy_replacement() {
+        let _gate = pty_test_lock();
+        assert_lossy_restore_reset_before_session(b"\x1b[>8uretained row\r\n", 40).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_precedes_a_zero_missed_replacement() {
+        let _gate = pty_test_lock();
+        let replay = b"\x1b[>8uretained row\r\n";
+        assert_lossy_restore_reset_before_session(replay, replay.len() as u64).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_precedes_an_empty_replacement() {
+        let _gate = pty_test_lock();
+        assert_lossy_restore_reset_before_session(b"", 8).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_preserves_an_exact_restore_redial() {
+        let _gate = pty_test_lock();
+        let replay = b"\x1b[>8uretained row\r\n";
+        let (state, id, generation) = restored_replay_fixture(replay, true);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!(
+                "cols=80&rows=24&session={id}&since={}&generation={generation}",
+                replay.len()
+            ),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+        assert_eq!(wire_shape(&frames), vec!["session", "ready"]);
+        let WireFrame::Control(session) = &frames[0] else {
+            unreachable!();
+        };
+        assert_eq!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["missed_bytes"].as_u64(), Some(0));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(0));
     }
 
     // A Resize frame resizes the PTY: the session echoes the new size and the
