@@ -472,11 +472,13 @@ CAVEATS:
   pane and visible side at dequeue time, and are dropped on a routed
   open: they name geometry in the window you typed in, not the one the
   file went to.
-  A routed open that mints a standalone window does not request OS
-  focus without --focus. The browser and window manager may still
-  activate a new window under their own rules. If the browser blocks a
-  background popup, the minted window remains in the window list for
-  opening by hand; no modal interrupts the caller.
+  A routed open that mints a standalone window in the local desktop
+  does not request OS focus without --focus. A devserver viewed in the
+  desktop builds with its usual initial focus. The browser and window
+  manager may still activate a new window under their own rules. If the
+  browser blocks a background popup, a status names the window and it
+  remains in the window list for opening by hand; no modal interrupts
+  the caller.
 
 SEE ALSO:
   cs graph, cs search, cs terminal new, chan serve; cs dump-skill --topic
@@ -1317,8 +1319,8 @@ pub(crate) const CS_TERMINAL_TEAM: &str = r"Create, load and bring up a team of 
 
 Surfaced members run in the background; --focus selects the lead's
 pane and tab. In a background grid, focus follows the caller's terminal
-if it moves to a free cell; with no free cell, the lead opens behind the
-caller's tab. The Team Work dialog selects its lead by default.
+if it moves to a free cell; with no free cell, the first grid member
+opens behind the caller's tab. The Team Work dialog selects its lead.
 
 A team is one workspace-relative directory. `new` validates the config
 you hand it, writes {dir}/config.toml, regenerates {dir}/bootstrap.md,
@@ -1508,8 +1510,8 @@ SEE ALSO:
 /// `cs terminal team load` long help (manpage head).
 pub(crate) const CS_TERMINAL_TEAM_LOAD: &str = r"Bring a team that already exists on disk back up.
 
-Members surface without changing the active pane or tab. --focus
-selects the lead's pane and tab.
+Members surface in the background; a grid that moves the caller's
+terminal keeps focus with it. --focus selects the lead's pane and tab.
 
 Reads and revalidates {dir}/config.toml, then spawns the members exactly
 the way `new` does after its write: lead first, one tab per handle in
@@ -1585,8 +1587,8 @@ SEE ALSO:
 pub(crate) const CS_TERMINAL_TEAM_NEW: &str = r"Validate a team config, materialize the team directory, and bring the
 team up.
 
-Members surface without changing the active pane or tab. --focus
-selects the lead's pane and tab.
+Members surface in the background; a grid that moves the caller's
+terminal keeps focus with it. --focus selects the lead's pane and tab.
 
 Reads the config from `--config FILE` or `--stdin` (exactly one),
 stamps `created_at` when the config omits it, validates it, then writes
@@ -1957,9 +1959,10 @@ SEE ALSO:
 /// `cs window` long help (manpage head).
 pub(crate) const CS_WINDOW: &str = r"Read the window registry and drive the desktop's OS windows.
 
-`new` mints a window with native initial focus off and without asking
-the desktop to raise it. Pass --focus to keep the builder default and
-request a raise; the window manager decides whether to grant it.
+`new` in the local desktop asks to leave the new window in the
+background when it first opens. Pass --focus to ask the desktop to
+bring it forward; the window manager decides whether to grant it.
+A devserver window viewed in the desktop opens with its usual focus.
 `open <id>` requests focus for an existing window.
 
 DESCRIPTION:
