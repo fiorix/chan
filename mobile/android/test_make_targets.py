@@ -67,7 +67,7 @@ def check(makefile: str, *, preinstall: bool = True) -> None:
         scenarios = scenarios[:3]
     for target, args, expected, status in scenarios:
         with tempfile.TemporaryDirectory(prefix="chan-android-make-") as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / "desktop").mkdir()
             (root / "mobile/android").mkdir(parents=True)
             (root / "Makefile").write_text(makefile)
