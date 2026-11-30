@@ -1437,18 +1437,20 @@
   async function killActivePaneAsync(opts?: { force?: boolean }): Promise<void> {
     const paneId = layout.activePaneId;
     const wasOnlyPane = leafPaneCount() <= 1;
-    if (wasOnlyPane && isTauriDesktop()) {
-      const refusal = await closeWindowRefusal();
-      if (refusal) {
-        setTransientStatus(refusal);
-        return;
-      }
-    }
     if (wasOnlyPane) lastPaneCloseInFlight = true;
+    let windowCloseStarted = false;
     try {
+      if (wasOnlyPane && isTauriDesktop()) {
+        const refusal = await closeWindowRefusal();
+        if (refusal) {
+          setTransientStatus(refusal);
+          return;
+        }
+      }
       const closed = await closePane(paneId, opts);
       if (!closed) return;
       if (wasOnlyPane && leafPaneCount() <= 1 && !hasAnyTab()) {
+        windowCloseStarted = true;
         await closeWindowFromLastPane({
           movedOut: consumeLastMovedOutSession(),
           discard: discardWindowSession,
@@ -1457,7 +1459,13 @@
       }
       scheduleSessionSave();
     } finally {
-      if (wasOnlyPane) lastPaneCloseInFlight = false;
+      if (wasOnlyPane) {
+        lastPaneCloseInFlight = false;
+        if (!windowCloseStarted && !windowCaps.workspace && ui.terminalArmed &&
+            !hasAnyTab() && !wasWindowEmptiedByRemoteApply() && isTauriDesktop()) {
+          void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+        }
+      }
     }
   }
   function killActivePane(opts?: { force?: boolean }): void {

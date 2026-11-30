@@ -62,7 +62,7 @@ import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
 import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
-import { closeTab, hasAnyTab, layout, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
+import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
@@ -547,6 +547,33 @@ describe("Close pane on the window's last pane", () => {
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
 
+  test("closes an emptied standalone desktop window after its pane-close prompt is cancelled", async () => {
+    await unmountApp();
+    caps.workspace = false;
+    ui.terminalArmed = false;
+    await mountApp();
+    resetLayout([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+    await settle();
+    await seatedGhostty();
+    expect(ui.terminalArmed).toBe(true);
+    vi.clearAllMocks();
 
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    removeExplicitlyClosedTerminalTab("live-term");
+    for (let i = 0; i < 3; i++) await settle();
+    expect(hasAnyTab()).toBe(false);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    for (let i = 0; i < 6; i++) await settle();
+
+    expect(discardWindowSession).toHaveBeenCalledTimes(1);
+    expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
 });
 
