@@ -813,6 +813,8 @@ def check_appimage_seed_failure(makefile: str) -> None:
         env = os.environ.copy()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            # A global cargo-tauri in the real Cargo home would shadow the stand-in.
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(record),
             TEST_UNAME="Linux",
             EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
@@ -957,6 +959,8 @@ def check_bundle_failure_propagates(makefile: str) -> None:
             env = os.environ.copy()
             env.update(
                 PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+                # A global cargo-tauri in the real Cargo home would shadow the stand-in.
+                CARGO_HOME=str(root / "cargo-home"),
                 TAURI_RECORD=str(root / "calls.jsonl"),
                 TEST_UNAME=system,
                 TAURI_FAIL_COMMAND=command,
@@ -980,6 +984,8 @@ def check_missing_appimage_path(makefile: str) -> None:
         env = os.environ.copy()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            # A global cargo-tauri in the real Cargo home would shadow the stand-in.
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(root / "calls.jsonl"),
             TEST_UNAME="Linux",
             TAURI_SKIP_IMAGE="1",
@@ -1010,6 +1016,8 @@ def check_ci_linux_appimage(makefile: str) -> None:
         env = os.environ.copy()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            # A global cargo-tauri in the real Cargo home would shadow the stand-in.
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(root / "calls.jsonl"),
             TEST_UNAME="Linux",
             TEST_MACHINE="aarch64",
@@ -1075,6 +1083,8 @@ def check_appimage_seed_arch(makefile: str) -> None:
         env = os.environ.copy()
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            # A global cargo-tauri in the real Cargo home would shadow the stand-in.
+            CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(record),
             TEST_UNAME="Linux",
             TEST_MACHINE="aarch64",
