@@ -1059,9 +1059,9 @@ export function setTerminalGroup(t: TerminalTab, group: string): void {
 }
 
 /// Return the tab's keyboard-protocol state, lazily creating it on first
-/// use. `fresh` (a brand-new spawn, no surviving session) forces a clean
-/// slate; a reattach keeps whatever the program previously negotiated so
-/// modified-Enter keeps working across a component remount. See the
+/// use. `fresh` resets it in place and drops its generation when the caller
+/// cannot prove it belongs to the current session. A proven reattach keeps
+/// the program's negotiated modes across a component remount. See the
 /// `keyboardProtocol` field on `TerminalTab`.
 export function ensureTerminalKeyboardProtocol(
   tab: TerminalTab,
@@ -1076,9 +1076,14 @@ export function ensureTerminalKeyboardProtocol(
   return tab.keyboardProtocol;
 }
 
+/// Whether a cached keyboard generation is exactly representable and nonnegative.
+export function isTerminalKeyboardProtocolGeneration(generation: unknown): generation is number {
+  return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0;
+}
+
 /// Bind the keyboard snapshot to the generation confirmed by a session answer.
 export function setTerminalKeyboardProtocolGeneration(tab: TerminalTab, generation: number): void {
-  tab.keyboardProtocolGeneration = Number.isSafeInteger(generation) && generation >= 0
+  tab.keyboardProtocolGeneration = isTerminalKeyboardProtocolGeneration(generation)
     ? generation : undefined;
 }
 
@@ -7628,7 +7633,7 @@ function serializeTab(
               const kpg = t.keyboardProtocolGeneration;
               return kp ? {
                 kp,
-                ...(Number.isSafeInteger(kpg) && kpg! >= 0 ? { kpg } : {}),
+                ...(isTerminalKeyboardProtocolGeneration(kpg) ? { kpg } : {}),
               } : {};
             })(),
           }
@@ -7958,7 +7963,7 @@ function restoreTerminalTabFromSer(
       ? restoreKeyboardProtocolState(kpSnapshot)
       : undefined,
     keyboardProtocolGeneration: kpSnapshot && kpSource?.tsid === terminalSessionId &&
-      Number.isSafeInteger(kpg) && kpg! >= 0 ? kpg : undefined,
+      isTerminalKeyboardProtocolGeneration(kpg) ? kpg : undefined,
     richPromptDraftPath: promptDraftOfSer(sertab) ?? promptDraftOfSer(savedTerm),
     ...(Array.isArray(rpc) && rpc.length === 2
       ? { richPromptCaret: { from: rpc[0], to: rpc[1] } }
