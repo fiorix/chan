@@ -743,6 +743,20 @@ def check_aur_downstream_cases() -> tuple[int, int]:
     cases = (
         ("branch dry run is held", None, None, False, ""),
         ("source_ref input is required", "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string\n", "", False, "source_ref"),
+        ("guard job cannot continue on error", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n    continue-on-error: true\n", False, "whole guard job changed"),
+        ("guard job cannot change its shell", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: pwsh\n", False, "whole guard job changed"),
+        ("guard step cannot continue behind a comment", "          fi\n\n  # Docker and Cachix", "          fi\n  # note\n        continue-on-error: true\n\n  # Docker and Cachix", False, "whole guard job changed"),
+        ("source validator cannot name a bracket secret", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          LEAK: ${{ secrets['AUR_SSH_PRIVATE_KEY'] }}\n", False, "must not name secrets or permissions"),
+        ("source validator cannot name all secrets", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          LEAK: ${{ toJSON(secrets) }}\n", False, "must not name secrets or permissions"),
+        ("workflow env cannot name a secret", "\njobs:\n", "\nenv:\n  LEAK: ${{ secrets.AUR_SSH_PRIVATE_KEY }}\n\njobs:\n", False, "publishing secrets must not reach workflow-level env"),
+        ("binary validator cannot hold a write token", "  aur-bin-validate:\n", "  aur-bin-validate:\n    permissions:\n      contents: write\n", False, "must not name secrets or permissions"),
+        ("workflow default token remains read-only", "permissions:\n  contents: read\n", "permissions:\n  contents: write\n", False, "workflow default permissions"),
+        ("source build cannot receive github.token", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          GH_TOKEN: ${{ github.token }}\n", False, "must not receive github.token"),
+        ("new write-token job is refused", "\n  dispatch-guard:\n", "\n  unreviewed-writer:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: true\n\n  dispatch-guard:\n", False, "unreviewed write-token permissions"),
+        ("new inherited-secret job is refused", "\n  dispatch-guard:\n", "\n  unreviewed-call:\n    uses: owner/repo/.github/workflows/other.yml@main\n    secrets: inherit\n\n  dispatch-guard:\n", False, "inherited publishing secrets"),
+        ("case-insensitive status bypass is refused", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n      Always() &&\n", False, "status function bypasses"),
+        ("AUR auth if cannot move the skip behind OR", "        (inputs.targets == 'all' || inputs.targets == 'aur') &&\n        inputs.source_ref == '' &&\n", "        (inputs.targets == 'all' || inputs.targets == 'aur') ||\n        inputs.source_ref == '' &&\n", 0, "AUR dispatch condition changed"),
+        ("AUR publish if cannot append a dispatch arm", "        !contains(github.event.workflow_run.head_branch, '-')))\n    needs: [aur-auth, aur-validate]", "        !contains(github.event.workflow_run.head_branch, '-'))) ||\n      (github.event_name == 'workflow_dispatch' && inputs.targets == 'aur')\n    needs: [aur-auth, aur-validate]", False, "AUR dispatch condition changed"),
         ("dispatch guard is required", "  dispatch-guard:\n", "  dispatch-guard-removed:\n", False, "dispatch-guard"),
         ("dispatch guard validates inputs", validation_if, "- name: Validate branch source inputs\n        if: false", False, "input validation step changed"),
         ("dispatch guard cannot have a job if", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    if: false\n    runs-on: ubuntu-latest\n", False, "guard must run unconditionally"),
@@ -813,6 +827,9 @@ def check_aur_downstream_cases() -> tuple[int, int]:
 
 
 def check_aur_dispatch_input_cases() -> tuple[int, int]:
+    if os.name == "nt":
+        print("SKIP AUR dispatch input values: POSIX shell runs in Linux CI")
+        return 0, 0
     workflow = (ROOT / ".github/workflows/publish-downstream.yml").read_text(encoding="utf-8")
     match = re.search(
         r"(?m)^      - name: Validate branch source inputs\n.*?^        run: \|\n(?P<body>(?:^          [^\n]*\n)+)",

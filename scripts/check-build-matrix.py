@@ -196,6 +196,12 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         "  dispatch-guard:\n    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest"
     ) or re.search(r"(?m)^    if:", guard_header):
         raise ContractError(f"{path} job dispatch-guard: guard must run unconditionally")
+    expected_guard_job = (
+        "  dispatch-guard:\n    name: Validate downstream dispatch inputs\n"
+        "    runs-on: ubuntu-latest\n    steps:\n" + expected_validation
+    )
+    if dispatch_guard.split("\n  # Docker and Cachix", 1)[0].strip() != expected_guard_job.strip():
+        raise ContractError(f"{path} job dispatch-guard: whole guard job changed")
     guarded = (
         "context", "copr-chan-trigger", "copr-desktop-trigger", "launchpad",
         "aur-auth", "aur-validate", "aur-bin-validate", "homebrew-auth", "homebrew-validate",
@@ -214,6 +220,10 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
     for name in ("aur-validate", "aur-bin-validate"):
         job = workflow_job(workflow, name, path)
         where = f"{path} job {name}"
+        if re.search(r"\bsecrets\b|\bpermissions\s*:", job, re.IGNORECASE):
+            raise ContractError(f"{where}: branch source validator must not name secrets or permissions")
+        if name == "aur-validate" and re.search(r"github\s*\.\s*token", job, re.IGNORECASE):
+            raise ContractError(f"{where}: branch source build must not receive github.token")
         guard = workflow_step(job, "Reject branch source when publishing", path)
         checkout = workflow_step(job, "Check out AUR source", path)
         archive = workflow_step(job, "Prepare branch source archive", path)
@@ -256,6 +266,8 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         )
     bin_job = workflow_job(workflow, "aur-bin-validate", path)
     reuse = workflow_step(bin_job, "Reuse a published asset", path)
+    if re.search(r"github\s*\.\s*token", bin_job.replace(reuse, "", 1), re.IGNORECASE):
+        raise ContractError(f"{path} job aur-bin-validate: github.token belongs only in asset reuse")
     require(
         reuse,
         "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)",
@@ -264,21 +276,39 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
     if "\njobs:\n" not in workflow:
         raise ContractError(f"{path}: missing jobs block")
     before_jobs, jobs = workflow.split("\njobs:\n", 1)
+    if not re.search(r"(?m)^permissions:\n  contents: read$", before_jobs):
+        raise ContractError(f"{path}: workflow default permissions must remain contents: read")
     for env_block in re.findall(r"(?ms)^env:\s*\n(.*?)(?=^[A-Za-z][A-Za-z0-9_-]*:|\Z)", before_jobs):
         if "source_ref" in env_block:
             raise ContractError(f"{path}: source_ref must not reach workflow-level env")
+        if re.search(r"\bsecrets\b", env_block, re.IGNORECASE):
+            raise ContractError(f"{path}: publishing secrets must not reach workflow-level env")
     secret_jobs = {
         "copr-chan-trigger", "copr-desktop-trigger", "launchpad", "aur-auth",
         "aur-publish", "aur-bin-publish", "cachix-build", "homebrew-auth",
         "homebrew-publish", "docker-build", "docker-manifest",
     }
     skip_auth_line = "        inputs.source_ref == '' &&\n"
+    expected_aur_if = """    if: >-
+      ((github.event_name == 'workflow_dispatch' &&
+        (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
+        !contains(inputs.tag, '-')) ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        startsWith(github.event.workflow_run.head_branch, 'v') &&
+        !contains(github.event.workflow_run.head_branch, '-')))"""
+    expected_bin_if = expected_aur_if + " &&\n      needs.aur-bin-validate.outputs.recipe == 'true'"
     for name in re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs, re.MULTILINE):
         job = workflow_job(workflow, name, path)
-        if "secrets." in job and name not in secret_jobs:
+        if re.search(r"(?m)^    secrets:\s*inherit\s*$", job):
+            raise ContractError(f"{path} job {name}: inherited publishing secrets are forbidden")
+        if re.search(r"\bsecrets\b", job, re.IGNORECASE) and name not in secret_jobs:
             raise ContractError(f"{path} job {name}: unreviewed publishing secret")
+        if name != "aur-bin-publish" and re.search(r"(?m)^    permissions:", job):
+            raise ContractError(f"{path} job {name}: unreviewed write-token permissions")
         header = job.split("\n    steps:", 1)[0]
-        if name != "cachix-substitute" and re.search(r"\b(?:always|failure|cancelled|success)\s*\(", header):
+        if name != "cachix-substitute" and re.search(r"\b(?:always|failure|cancelled|success)\s*\(", header, re.IGNORECASE):
             raise ContractError(f"{path} job {name}: status function bypasses dispatch guard")
         if name in ("aur-auth", "aur-publish", "aur-bin-publish"):
             if job.count(skip_auth_line) != 1 or "source_ref" in job.replace(skip_auth_line, "", 1):
@@ -286,6 +316,10 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
             dispatch_arm = header.split("github.event_name == 'workflow_dispatch' &&", 1)[1].split("github.event.workflow_run.conclusion", 1)[0]
             if skip_auth_line.strip() not in dispatch_arm:
                 raise ContractError(f"{path} job {name}: source_ref must guard the dispatch arm")
+            actual_if = "    if: >-\n" + header.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
+            expected_if = expected_bin_if if name == "aur-bin-publish" else expected_aur_if
+            if actual_if.strip() != expected_if.strip():
+                raise ContractError(f"{path} job {name}: AUR dispatch condition changed")
         elif name not in ("dispatch-guard", "aur-validate", "aur-bin-validate") and "source_ref" in job:
             raise ContractError(
                 f"{path} job {name}: source_ref must not reach a publishing or unrelated job"
