@@ -1193,23 +1193,24 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
                 .url()
                 .is_ok_and(|url| url.origin().ascii_serialization() == selected.origin)
         {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
+            #[cfg(any(test, target_os = "ios", target_os = "android"))]
             if let Err(error) = state
                 .platform()
                 .and_then(|platform| platform.stop_webview_loading(window.label()))
             {
                 tracing::warn!(%error, "stopping the WireGuard page failed");
-                let _ = send.send(());
-                return;
             }
-            if let Err(error) = window.navigate(home) {
+            if let Err(error) = window.navigate(home.clone()) {
                 tracing::warn!(%error, "returning from WireGuard page failed");
-            } else if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
-                let mut last = state.last_remote_origin.lock().unwrap();
-                if last.as_ref().is_some_and(|(origin, owner_id)| {
-                    origin == &selected.origin && owner_id == &selected.id
-                }) {
-                    *last = None;
+            } else {
+                *state.main_url.lock().unwrap() = Some(home);
+                if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
+                    let mut last = state.last_remote_origin.lock().unwrap();
+                    if last.as_ref().is_some_and(|(origin, owner_id)| {
+                        origin == &selected.origin && owner_id == &selected.id
+                    }) {
+                        *last = None;
+                    }
                 }
             }
         }
