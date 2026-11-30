@@ -243,16 +243,16 @@ ios-check: ## Type-check the iOS crate for the device target.
 	$(CARGO) check -p chan-ios --target aarch64-apple-ios
 
 .PHONY: ios-test
-ios-test: ## Run the iOS crate's host tests.
-	$(CARGO) test -p chan-ios --all-targets
+ios-test: ## Run the shared mobile and iOS host tests.
+	$(CARGO) test -p chan-mobile -p chan-ios --all-targets
 
 .PHONY: ios-lint
-ios-lint: ## Clippy the iOS crate with warnings denied.
-	$(CARGO) clippy -p chan-ios --all-targets -- -D warnings
+ios-lint: ## Clippy the shared mobile and iOS crates with warnings denied.
+	$(CARGO) clippy -p chan-mobile -p chan-ios --all-targets -- -D warnings
 
 .PHONY: ios-fmt
-ios-fmt: ## Format the iOS crate.
-	$(CARGO) fmt -p chan-ios
+ios-fmt: ## Format the shared mobile and iOS crates.
+	$(CARGO) fmt -p chan-mobile -p chan-ios
 
 .PHONY: ios-clean
 ios-clean: ## Clean the iOS crate's build artifacts.

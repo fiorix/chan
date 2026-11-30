@@ -78,7 +78,7 @@ export const hostOs =
 
 /** True for an iOS WebView user agent: the iPhone/iPad/iPod tokens, or an
  * iPad reporting the desktop UA (MacIntel platform with touch points).
- * Desktop Safari/Chrome/Firefox and jsdom read false. */
+ * Desktop Safari/Chrome/Firefox, Android, and jsdom read false. */
 export function isIOSUserAgent(
   ua: string | null | undefined,
   platform = "",
@@ -88,9 +88,35 @@ export function isIOSUserAgent(
   return platform === "MacIntel" && maxTouchPoints > 1;
 }
 
-/** The single iOS webview: no window management, so no terminal creation
- * anywhere. Read once at boot like the injected metas. */
+/** True for a mobile WebView or browser user agent: iOS (iPhone/iPad/iPod or
+ * an iPad reporting the desktop MacIntel UA with touch points) or Android.
+ * Desktop browsers (including touch Chromebooks) and jsdom read false. */
+export function isMobileUserAgent(
+  ua: string | null | undefined,
+  platform = "",
+  maxTouchPoints = 0,
+): boolean {
+  if (isIOSUserAgent(ua, platform, maxTouchPoints)) return true;
+  return typeof ua === "string" && /Android/i.test(ua);
+}
+
+/** iOS WebView flag kept for iOS-specific assertions. Read once at boot like
+ * the injected metas. */
 export const isIOS: boolean =
   typeof navigator === "undefined"
     ? false
     : isIOSUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+
+/** Mobile WebView or browser user agent (iOS or Android). Read once at boot
+ * like the injected metas. */
+export const isMobile: boolean =
+  typeof navigator === "undefined"
+    ? false
+    : isMobileUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+
+/** Native single-webview mobile app shell (iOS or Android with the desktop
+ * bridge): has no local Chan host, so "This machine" and local create controls
+ * are omitted. A mobile browser opening a devserver's own launcher has no
+ * bridge (`hasDesktopBridge === false`) and sees that devserver as "This
+ * machine". */
+export const isMobileAppShell: boolean = isMobile && hasDesktopBridge;

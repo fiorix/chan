@@ -173,7 +173,7 @@ if [ "$MODE" = "s5" ]; then
         CHAN_IOS_E2E_MOCK_ORIGIN="$MOCK_ORIGIN" \
         CHAN_IOS_E2E_CLIENT_PRIV="$CLIENT_PRIV" \
         CHAN_IOS_E2E_PROBE_RED="$PROBE_RED" \
-            cargo test --manifest-path "$REPO/Cargo.toml" -p chan-ios --lib \
+            cargo test --manifest-path "$REPO/Cargo.toml" -p chan-mobile --lib \
             -- --ignored wireguard::tests::live_wg_peer_s5_stopped_recovery --nocapture
     ) >"$WORK/harness.log" 2>&1 || HARNESS_RC="$?"
 else

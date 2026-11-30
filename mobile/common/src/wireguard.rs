@@ -76,9 +76,9 @@ pub(crate) fn ws_route(
             port,
         })),
         None => {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(not(test), target_os = "ios", target_os = "android"))]
             return Err("WireGuard: native proxy has not been initialized".into());
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
             Ok(None)
         }
     }
@@ -177,9 +177,9 @@ pub(crate) fn client_builder(
             )
         }
         None => {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(not(test), target_os = "ios", target_os = "android"))]
             return Err("WireGuard: native proxy has not been initialized".into());
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
             Ok(builder)
         }
     }
@@ -959,7 +959,7 @@ fn host_matches(pattern: &str, host: &str) -> bool {
 
 /// A stale native session must not publish cookies or navigate after teardown.
 #[derive(Clone)]
-pub(crate) struct AccessGuard {
+pub struct AccessGuard {
     state: Weak<crate::AppState>,
     id: String,
     gateway: String,
@@ -991,11 +991,8 @@ impl AccessGuard {
         }))
     }
 
-    #[cfg(any(target_os = "ios", test))]
-    pub(crate) fn cookie_writer(
-        &self,
-        origin: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    /// Hold the exact-origin writer until the native cookie callback completes.
+    pub fn cookie_writer(&self, origin: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
         self.check(origin)?;
         self.state
             .upgrade()
@@ -1003,7 +1000,8 @@ impl AccessGuard {
             .cookie_writer(origin)
     }
 
-    pub(crate) fn epoch(&self) -> Result<u64, String> {
+    /// Capture the current foreground epoch before a native write.
+    pub fn epoch(&self) -> Result<u64, String> {
         let state = self.state.upgrade().ok_or("WireGuard: connection closed")?;
         let fabric = state
             .gateway_manager
@@ -1013,14 +1011,16 @@ impl AccessGuard {
         Ok(fabric.resume_ticket() & !1)
     }
 
-    pub(crate) fn check_epoch(&self, origin: &str, epoch: u64) -> Result<(), String> {
+    /// Reject a write that crossed a background or policy transition.
+    pub fn check_epoch(&self, origin: &str, epoch: u64) -> Result<(), String> {
         if self.epoch()? != epoch {
             return Err("WireGuard: request crossed a background transition".into());
         }
         self.check(origin)
     }
 
-    pub(crate) fn check(&self, origin: &str) -> Result<(), String> {
+    /// Verify this connection still owns the protected origin.
+    pub fn check(&self, origin: &str) -> Result<(), String> {
         let state = self.state.upgrade().ok_or("WireGuard: connection closed")?;
         if state.native_policy_generation(&self.id) != self.generation {
             return Err("WireGuard: connection was superseded".into());
@@ -1127,8 +1127,7 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     gateway: &str,
 ) {
     for id in state.invalidate_gateway_native(gateway) {
-        state.devservers.remove(&id);
-        state.devserver_feed.forget(&id);
+        state.remove_devserver(&id);
         stop_selected(app, state, &id);
     }
     crate::refresh_launcher(app, state);
@@ -1194,24 +1193,24 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
                 .url()
                 .is_ok_and(|url| url.origin().ascii_serialization() == selected.origin)
         {
-            #[cfg(target_os = "ios")]
-            if let Err(error) = window.with_webview(|webview| {
-                // SAFETY: Tauri supplies the live WKWebView on its main thread.
-                unsafe {
-                    let view = &*webview.inner().cast::<objc2::runtime::AnyObject>();
-                    let _: () = objc2::msg_send![view, stopLoading];
-                }
-            }) {
+            #[cfg(any(test, target_os = "ios", target_os = "android"))]
+            if let Err(error) = state
+                .platform()
+                .and_then(|platform| platform.stop_webview_loading(window.label()))
+            {
                 tracing::warn!(%error, "stopping the WireGuard page failed");
             }
-            if let Err(error) = window.navigate(home) {
+            if let Err(error) = window.navigate(home.clone()) {
                 tracing::warn!(%error, "returning from WireGuard page failed");
-            } else if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
-                let mut last = state.last_remote_origin.lock().unwrap();
-                if last.as_ref().is_some_and(|(origin, owner_id)| {
-                    origin == &selected.origin && owner_id == &selected.id
-                }) {
-                    *last = None;
+            } else {
+                *state.main_url.lock().unwrap() = Some(home);
+                if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
+                    let mut last = state.last_remote_origin.lock().unwrap();
+                    if last.as_ref().is_some_and(|(origin, owner_id)| {
+                        origin == &selected.origin && owner_id == &selected.id
+                    }) {
+                        *last = None;
+                    }
                 }
             }
         }
@@ -1270,12 +1269,13 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
                 });
                 previous
             };
-            if let Err(error) = window.navigate(url) {
+            if let Err(error) = window.navigate(url.clone()) {
                 if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
                     *state.selected_wireguard.lock().unwrap() = previous_selected;
                 }
                 return Err(error.to_string());
             }
+            *state.main_url.lock().unwrap() = Some(url);
             if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
                 crate::mobile_auth::record_last_remote_origin(&state, &origin, &id);
             }
@@ -1543,7 +1543,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn registry_save_failure_preserves_the_live_policy_and_saved_protection() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gateway = manual(dir.path());
         let config_dir = dir.path().join("config");
@@ -1577,9 +1576,8 @@ pub(crate) mod tests {
             ["10.7.0.0/24"]
         );
         let before = fabric.view(&row.id).0;
-        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        store.lock().unwrap().fail_save_for_test(false, 0);
         let refused = registry.remove(&row.id);
-        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.is_err());
         assert_eq!(fabric.view(&row.id).0, before);
         assert_eq!(
@@ -3279,7 +3277,7 @@ pub(crate) mod tests {
     async fn ios17_floor_gates_mobile_enrollment_key_generation_and_routes() {
         use std::sync::atomic::AtomicBool;
 
-        let tauri_conf_raw: String = include_str!("../tauri.conf.json5")
+        let tauri_conf_raw: String = include_str!("../../ios/tauri.conf.json5")
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -3295,7 +3293,9 @@ pub(crate) mod tests {
             .parse()
             .expect("major iOS floor");
         assert!(major >= 17);
-        assert!(include_str!("../gen/apple/project.yml").contains(&format!("iOS: {major}.0")));
+        assert!(
+            include_str!("../../ios/gen/apple/project.yml").contains(&format!("iOS: {major}.0"))
+        );
 
         // Public unprotected destination that remains reachable even when WireGuard refuses.
         let public_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3366,7 +3366,7 @@ pub(crate) mod tests {
         )));
         let state1 = Arc::new(crate::AppState::with_store(Arc::clone(&store1)));
         let fabric1 = Fabric::bind().await.unwrap();
-        fabric1.set_capability(crate::webview_proxy::require_supported_version(major - 1));
+        fabric1.set_capability(crate::ios_proxy_floor::require_supported_version(major - 1));
         assert!(state1
             .gateway_manager
             .fabric
@@ -3459,7 +3459,7 @@ pub(crate) mod tests {
         )));
         let state2 = Arc::new(crate::AppState::with_store(Arc::clone(&store2)));
         let fabric2 = Fabric::bind().await.unwrap();
-        fabric2.set_capability(crate::webview_proxy::require_supported_version(major));
+        fabric2.set_capability(crate::ios_proxy_floor::require_supported_version(major));
         assert!(state2
             .gateway_manager
             .fabric

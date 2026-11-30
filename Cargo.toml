@@ -23,6 +23,7 @@ members = [
     "crates/chan-winpipe",
     "crates/fetch-models",
     "desktop/src-tauri",
+    "mobile/common",
     "mobile/ios",
     "mobile/android",
 ]
@@ -63,6 +64,7 @@ chan-tmux = { version = "0.136.0", path = "crates/chan-tmux" }
 # gateway workspace takes it by path for its WireGuard agent.
 chan-tls = { version = "0.136.0", path = "crates/chan-tls" }
 chan-server = { version = "0.136.0", path = "crates/chan-server", default-features = false }
+chan-mobile = { version = "0.136.0", path = "mobile/common" }
 # default-features off so chan-server can pull just the wire types
 # (`ControlRequest` / `ControlResponse`) without the clap-backed `cs`
 # client; the binaries (chan / chan-desktop) re-enable the `client`

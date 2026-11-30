@@ -59,7 +59,7 @@ RUN printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
 RUN pacman -Syu --noconfirm --needed \
         base-devel pkgconf ca-certificates git file \
         desktop-file-utils xdg-utils patchelf \
-        curl wget nodejs npm \
+        curl wget python nodejs npm \
         webkit2gtk-4.1 gtk3 libayatana-appindicator \
         librsvg libsoup3 openssl && \
     pacman -Scc --noconfirm

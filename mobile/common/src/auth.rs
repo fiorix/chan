@@ -1,4 +1,4 @@
-//! Gateway sign-in plus keychain-backed PAT storage for the mobile
+//! Gateway sign-in plus platform-backed PAT storage for the mobile
 //! leg: the authorize page runs in an authentication session, the
 //! session intercepts the `chan://auth/callback` navigation in-process,
 //! and the captured query settles here.
@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,6 +108,7 @@ pub const AUTH_CHANGED: &str = "auth-changed";
 /// string suitable for a banner.
 pub const AUTH_ERROR: &str = "auth-error";
 
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 const KEYCHAIN_SERVICE: &str = "chan-desktop";
 
 /// Account-level mobile gateway scope: one PAT reads the account's
@@ -150,15 +152,32 @@ pub struct AuthStatus {
     pub expires_at: Option<String>,
 }
 
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 fn entry_for(account: &str) -> Result<Entry, String> {
     Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("keychain entry: {e}"))
 }
 
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
-    let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
-    entry_for(account)?
-        .set_password(&json)
-        .map_err(|e| format!("writing keychain: {e}"))
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.store_pat(account, pat);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.store_pat(account, pat)
+    }
+    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
+        entry_for(account)?
+            .set_password(&json)
+            .map_err(|e| format!("writing keychain: {e}"))
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    {
+        let _ = (account, pat);
+        Err("mobile PAT storage is unavailable on this platform".into())
+    }
 }
 
 /// Best-effort hostname for the PAT label. Fall back to a generic
@@ -367,12 +386,28 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
         return Ok(Some(pat.clone()));
     }
     let account = gateway_account(identity_origin);
-    match entry_for(&account)?.get_password() {
-        Ok(s) => serde_json::from_str(&s)
-            .map(Some)
-            .map_err(|e| format!("decoding stored gateway PAT: {e}")),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("reading gateway keychain: {e}")),
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.load_pat(&account);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.load_pat(&account)
+    }
+    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        match entry_for(&account)?.get_password() {
+            Ok(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("decoding stored gateway PAT: {e}")),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("reading gateway keychain: {e}")),
+        }
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    {
+        let _ = account;
+        Err("mobile PAT storage is unavailable on this platform".into())
     }
 }
 
@@ -399,9 +434,25 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
         return Ok(());
     }
     let account = gateway_account(identity_origin);
-    match entry_for(&account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("clearing gateway keychain: {e}")),
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.clear_pat(&account);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.clear_pat(&account)
+    }
+    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        match entry_for(&account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("clearing gateway keychain: {e}")),
+        }
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    {
+        let _ = account;
+        Err("mobile PAT storage is unavailable on this platform".into())
     }
 }
 
@@ -414,6 +465,26 @@ pub(super) fn clear_gateway_signin(id: &str, attempt: &Arc<GatewayAttempt>) {
         let pending = slot.take().expect("matching slot");
         let _ = pending.shutdown.send(true);
     }
+}
+
+/// Whether the pending browser slot still belongs to this connect attempt.
+/// A delayed dismissal callback must not cancel a newer sign-in attempt.
+pub fn signin_attempt_is_current(id: &str, attempt: &Arc<GatewayAttempt>) -> bool {
+    pending_state()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|slot| slot.gateway.matches(id, attempt))
+}
+
+fn start_signin_with_platform(
+    state: &crate::AppState,
+    url: &str,
+    id: &str,
+    attempt: Arc<GatewayAttempt>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    state.platform()?.start_signin(url, id, attempt, shutdown)
 }
 
 /// Settle a captured mobile callback query against the pending slot: the same
@@ -496,7 +567,12 @@ fn launch_signin<R: tauri::Runtime>(
     let verifier = new_verifier()?;
     let challenge = challenge_for(&verifier);
     let port = 0u16;
-    let label = format!("chan-ios @ {}", hostname());
+    let prefix = if cfg!(any(target_os = "ios", target_os = "android")) {
+        app_state.platform()?.client_label_prefix()
+    } else {
+        "chan-ios"
+    };
+    let label = format!("{prefix} @ {}", hostname());
     let redirect_uri = crate::mobile_auth::MOBILE_REDIRECT_URI.to_string();
     let enrolling = enrolling_key(app_state, id, discovery, attempt, &state_nonce)?;
     let url = authorize_url(
@@ -534,8 +610,14 @@ fn launch_signin<R: tauri::Runtime>(
         return Ok(());
     }
     tauri::async_runtime::spawn(expire_slot(gateway.clone()));
-    #[cfg(target_os = "ios")]
-    match crate::mobile_auth::start_mobile_signin(app, url.as_str(), id, attempt, shutdown_rx) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    match start_signin_with_platform(
+        app_state,
+        url.as_str(),
+        id,
+        Arc::clone(attempt),
+        shutdown_rx,
+    ) {
         Ok(()) => Ok(()),
         Err(error) => {
             clear_gateway_signin(id, attempt);
@@ -543,7 +625,7 @@ fn launch_signin<R: tauri::Runtime>(
             Err(error)
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         // No session starts on this target; the built URL and the
         // shutdown receiver have no consumer here.
@@ -1576,12 +1658,88 @@ pub(crate) mod tests {
         settle(app, action)
     }
 
+    #[test]
+    fn fake_platform_handles_pat_calls_and_signin_failure() {
+        let fake = Arc::new(crate::platform::FakePlatform::default());
+        let identity_origin = "https://fake-pat-mobile.example";
+        let account = gateway_account(identity_origin);
+        let pat = StoredPat {
+            id: "pat-fake".into(),
+            secret: "secret-fake".into(),
+            label: "fake".into(),
+            expires_at: String::new(),
+        };
+        crate::platform::with_test_platform(fake.clone(), || {
+            store_for(&account, &pat).unwrap();
+            assert_eq!(
+                load_gateway_pat(identity_origin).unwrap().unwrap().id,
+                pat.id
+            );
+            clear_gateway_pat(identity_origin).unwrap();
+            assert!(load_gateway_pat(identity_origin).unwrap().is_none());
+        });
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            [
+                format!("store:{account}"),
+                format!("load:{account}"),
+                format!("clear:{account}"),
+                format!("load:{account}")
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::with_store(Arc::new(Mutex::new(
+            crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+        )));
+        state
+            .platform
+            .set(fake.clone())
+            .map_err(|_| "already installed")
+            .unwrap();
+        let attempt = Arc::new(GatewayAttempt::default());
+        let (_shutdown, rx) = watch::channel(false);
+        start_signin_with_platform(
+            &state,
+            "https://fake-pat-mobile.example/authorize",
+            "gw:fake",
+            Arc::clone(&attempt),
+            rx,
+        )
+        .unwrap();
+        fake.fail_signin
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_shutdown, rx) = watch::channel(false);
+        assert_eq!(
+            start_signin_with_platform(
+                &state,
+                "https://fake-pat-mobile.example/authorize",
+                "gw:fake",
+                attempt,
+                rx
+            ),
+            Err("fake signin failed".into())
+        );
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "signin:gw:fake")
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stale_slot_timer_keeps_the_successor_and_current_timer_stops_it() {
         let _serial = SLOT_TEST_LOCK.lock().await;
         let old = Arc::new(GatewayAttempt::default());
         let current = Arc::new(GatewayAttempt::default());
         let stopped = install_pending_for_test("gw-keychain", &current);
+        assert!(signin_attempt_is_current("gw-keychain", &current));
+        assert!(!signin_attempt_is_current("gw-other", &current));
+        assert!(!signin_attempt_is_current("gw-keychain", &old));
         expire_slot(GatewaySignin {
             id: "gw-keychain".into(),
             attempt: old,
@@ -1597,10 +1755,11 @@ pub(crate) mod tests {
         );
         expire_slot(GatewaySignin {
             id: "gw-keychain".into(),
-            attempt: current,
+            attempt: Arc::clone(&current),
         })
         .await;
         assert!(*stopped.borrow(), "current expiry stops the listener");
+        assert!(!signin_attempt_is_current("gw-keychain", &current));
         assert!(!take_pending_for_test());
     }
 

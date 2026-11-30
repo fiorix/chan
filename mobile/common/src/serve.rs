@@ -1,6 +1,6 @@
 //! Serve helpers the window-ops consumer and the gateway leg share:
 //! the serves-changed event, tenant prefix slugs, and the local
-//! window mint/resolve/open helpers. The single-webview iOS app has no
+//! window mint/resolve/open helpers. The single-webview mobile app has no
 //! multi-window watcher, retargeting, or geometry persistence.
 
 use std::sync::{Arc, OnceLock};

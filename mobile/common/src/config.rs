@@ -1,4 +1,4 @@
-//! The iOS app's local config.
+//! The mobile app's local config.
 //!
 //! The chan registry (`~/.chan/config.toml`) is the source of truth
 //! for which workspaces exist. This file holds only app-local

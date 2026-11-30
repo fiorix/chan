@@ -1682,7 +1682,7 @@ fn install_current_gateway_session(
     Ok(())
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 fn install_gateway_webview_session_values<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     proxy_origin: &str,
@@ -1691,6 +1691,26 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
     access: Option<&crate::wireguard::AccessGuard>,
 ) -> Result<(), String> {
     use tauri::Manager;
+    if let Some(state) = app.try_state::<Arc<crate::AppState>>() {
+        if let Ok(platform) = state.platform() {
+            let webview = preferred_window_label
+                .and_then(|label| app.get_webview_window(label))
+                .or_else(|| app.webview_windows().into_values().next());
+            if webview.is_none() {
+                return if access.is_some() {
+                    Err("WireGuard: no WebView is available for the session".into())
+                } else {
+                    Ok(())
+                };
+            }
+            return platform.install_cookies(
+                proxy_origin,
+                &session.gate,
+                &session.csrf,
+                access.cloned(),
+            );
+        }
+    }
     let allow_test_wireguard = {
         #[cfg(test)]
         {
@@ -1757,6 +1777,17 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
         access.check(proxy_origin)?;
     }
     Ok(())
+}
+
+#[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+fn install_gateway_webview_session_values<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+    _proxy_origin: &str,
+    _session: &GatewaySession,
+    _preferred_window_label: Option<&str>,
+    _access: Option<&crate::wireguard::AccessGuard>,
+) -> Result<(), String> {
+    Err("native WebView cookie installation is unavailable on this platform".into())
 }
 
 fn gateway_url(gw: &GatewayConn, path: &str) -> String {
@@ -4943,7 +4974,7 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn install_gateway_webview_session_values<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     origin: &str,
@@ -4962,11 +4993,10 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
             Ok(())
         };
     }
-    crate::webview_proxy::install_cookies(
-        app,
-        origin,
-        &session.gate,
-        &session.csrf,
-        access.cloned(),
-    )
+    let state = app
+        .try_state::<Arc<crate::AppState>>()
+        .ok_or("mobile platform state is unavailable")?;
+    state
+        .platform()?
+        .install_cookies(origin, &session.gate, &session.csrf, access.cloned())
 }

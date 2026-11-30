@@ -1,4 +1,4 @@
-//! Embedded local-workspace server for the iOS app.
+//! Embedded local-workspace server for the mobile app.
 //!
 //! This owns one loopback listener for the app process and
 //! mounts local workspaces into chan-server's multi-workspace host.
