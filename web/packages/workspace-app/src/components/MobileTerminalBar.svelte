@@ -1,7 +1,12 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown } from "@lucide/svelte";
-  import type { LatchMode, MobileBarKeyId } from "../terminal/mobileKeyboard";
+  import {
+    cycleLatchMode,
+    resetMobileComposition,
+    type LatchMode,
+    type MobileBarKeyId,
+  } from "../terminal/mobileKeyboard";
 
   let {
     ctrlMode,
@@ -41,6 +46,20 @@
 
   function preserveFocus(e: Event): void {
     e.preventDefault();
+  }
+
+  function handleToggleCtrl(): void {
+    if (cycleLatchMode(ctrlMode) !== "off") {
+      resetMobileComposition(document.activeElement);
+    }
+    onToggleCtrl();
+  }
+
+  function handleToggleAlt(): void {
+    if (cycleLatchMode(altMode) !== "off") {
+      resetMobileComposition(document.activeElement);
+    }
+    onToggleAlt();
   }
 
   function startArrowRepeat(e: PointerEvent, key: MobileBarKeyId): void {
@@ -114,7 +133,7 @@
     aria-pressed={ctrlMode !== "off"}
     onpointerdown={preserveFocus}
     onmousedown={preserveFocus}
-    onclick={onToggleCtrl}
+    onclick={handleToggleCtrl}
   >
     Ctrl
   </button>
@@ -130,7 +149,7 @@
     aria-pressed={altMode !== "off"}
     onpointerdown={preserveFocus}
     onmousedown={preserveFocus}
-    onclick={onToggleAlt}
+    onclick={handleToggleAlt}
   >
     Alt
   </button>

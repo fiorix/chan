@@ -271,14 +271,100 @@ export function encodeLatchedTextInput(
   };
 }
 
-/// Intercept soft-keyboard `beforeinput` and single-character `keydown` events
-/// on the terminal host ahead of `installGhosttyKeyParity` while a mobile
-/// modifier latch is active.
+type MobileLatchController = {
+  isComposing(): boolean;
+  onCompositionReset(): void;
+};
+
+const latchControllers = new WeakMap<HTMLElement, MobileLatchController>();
+
+function resolveCompositionInput(
+  target: Element | null | undefined,
+): HTMLTextAreaElement | HTMLInputElement | null {
+  if (!target) return null;
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+    return target;
+  }
+  if (target instanceof HTMLElement && latchControllers.has(target)) {
+    return target.querySelector<HTMLTextAreaElement>("textarea");
+  }
+  return null;
+}
+
+function findLatchController(el: Element): MobileLatchController | undefined {
+  let cur: HTMLElement | null = el instanceof HTMLElement ? el : el.parentElement;
+  while (cur) {
+    const controller = latchControllers.get(cur);
+    if (controller) return controller;
+    cur = cur.parentElement;
+  }
+  return undefined;
+}
+
+function safeSetSelectionRange(
+  input: HTMLTextAreaElement | HTMLInputElement,
+  start: number,
+  end: number,
+): void {
+  try {
+    input.setSelectionRange(start, end);
+  } catch {
+    // Some input types do not support selection ranges.
+  }
+}
+
+/// Reset any in-flight IME composition on the focused terminal input without
+/// blurring it, so Android and iOS soft keyboards stay open while arming Ctrl
+/// or Alt latches. Returns true when a buffered value or active composition was
+/// reset.
+export function resetMobileComposition(target: Element | null | undefined): boolean {
+  const input = resolveCompositionInput(target);
+  if (!input) return false;
+  const controller = findLatchController(input);
+  const hadValue = input.value.length > 0;
+  const composing = controller?.isComposing() ?? false;
+  if (!hadValue && !composing) return false;
+
+  if (hadValue) {
+    // Move the selection away from its current offset first so Blink commits
+    // any in-flight word before the hidden input buffer is emptied.
+    const movePos =
+      input.selectionStart !== 0 || input.selectionEnd !== 0 ? 0 : input.value.length;
+    safeSetSelectionRange(input, movePos, movePos);
+    input.value = "";
+  } else {
+    // An active composition with an empty buffer still holds an IME span;
+    // toggling through a space forces the input method to cancel it without
+    // losing focus.
+    input.value = " ";
+    input.value = "";
+  }
+  safeSetSelectionRange(input, 0, 0);
+  controller?.onCompositionReset();
+  return true;
+}
+
+/// Intercept soft-keyboard `beforeinput` (both plain `insertText` and Android
+/// IME `insertCompositionText`) and single-character `keydown` events on the
+/// terminal host ahead of `installGhosttyKeyParity` while a mobile modifier
+/// latch is active.
 export function installMobileLatchCapture(
   host: HTMLElement,
   deps: MobileLatchCaptureDeps,
 ): () => void {
   let suppressedInsertText: string | null = null;
+  let suppressedCompositionText: string | null = null;
+  let isComposing = false;
+  let dispatchingSyntheticCompositionEnd = false;
+
+  latchControllers.set(host, {
+    isComposing: () => isComposing,
+    onCompositionReset: () => {
+      suppressedInsertText = null;
+      suppressedCompositionText = null;
+      isComposing = false;
+    },
+  });
 
   const onKeydown = (e: KeyboardEvent): void => {
     suppressedInsertText = null;
@@ -300,40 +386,123 @@ export function installMobileLatchCapture(
     if (suppressedInsertText !== null) {
       const expected = suppressedInsertText;
       suppressedInsertText = null;
-      if (!e.isComposing && e.inputType === "insertText" && e.data === expected) {
+      if (
+        !e.isComposing &&
+        (e.inputType === "insertText" || e.inputType === "insertFromComposition") &&
+        e.data === expected
+      ) {
         e.preventDefault();
         e.stopImmediatePropagation();
         return;
       }
     }
+    if (
+      suppressedCompositionText !== null &&
+      e.inputType === "insertCompositionText" &&
+      e.data === suppressedCompositionText
+    ) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     const latches = deps.getLatches();
     if (!latches.ctrl && !latches.alt) return;
-    if (e.defaultPrevented || e.isComposing || e.inputType !== "insertText" || !e.data) {
+    const isPlainInsert = !e.isComposing && e.inputType === "insertText";
+    const isCompositionInsert = e.inputType === "insertCompositionText";
+    if (e.defaultPrevented || (!isPlainInsert && !isCompositionInsert) || !e.data) {
       return;
     }
     const encoded = encodeLatchedTextInput(e.data, latches);
     if (!encoded) return;
+    if (isCompositionInsert) {
+      suppressedCompositionText = e.data;
+    }
     deps.consumeOneshot();
     deps.onEncoded(encoded);
     e.preventDefault();
     e.stopImmediatePropagation();
   };
 
-  const clearSuppressed = (): void => {
+  const onInput = (e: Event): void => {
+    if (suppressedCompositionText === null) return;
+    const target = e.target;
+    if (
+      (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
+      target.value.length > 0
+    ) {
+      // Clear the non-cancelable insertCompositionText write so Android IMEs
+      // drop the consumed span before the next typed character.
+      target.value = "";
+      safeSetSelectionRange(target, 0, 0);
+    }
+  };
+
+  const onCompositionStart = (): void => {
+    isComposing = true;
     suppressedInsertText = null;
+    suppressedCompositionText = null;
+  };
+
+  const onCompositionEnd = (e: CompositionEvent): void => {
+    if (dispatchingSyntheticCompositionEnd) return;
+    isComposing = false;
+    if (suppressedCompositionText === null) return;
+    const expected = suppressedCompositionText;
+    suppressedCompositionText = null;
+    if (!e.data || e.data !== expected) return;
+
+    suppressedInsertText = expected;
+    if (
+      (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) &&
+      e.target.value === expected
+    ) {
+      e.target.value = "";
+      safeSetSelectionRange(e.target, 0, 0);
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    // Emit an empty compositionend so downstream handlers (installGhosttyKeyParity
+    // and Ghostty InputHandler) exit composing state without sending literal text.
+    const dispatchTarget = e.target instanceof EventTarget ? e.target : host;
+    const endEvent =
+      typeof CompositionEvent === "function"
+        ? new CompositionEvent("compositionend", { data: "", bubbles: true, cancelable: false })
+        : new Event("compositionend", { bubbles: true });
+    dispatchingSyntheticCompositionEnd = true;
+    try {
+      dispatchTarget.dispatchEvent(endEvent);
+    } finally {
+      dispatchingSyntheticCompositionEnd = false;
+    }
+  };
+
+  const clearSuppressedInsert = (): void => {
+    suppressedInsertText = null;
+  };
+
+  const onFocusout = (): void => {
+    suppressedInsertText = null;
+    suppressedCompositionText = null;
+    isComposing = false;
   };
 
   host.addEventListener("keydown", onKeydown, true);
   host.addEventListener("beforeinput", onBeforeInput, true);
-  host.addEventListener("keyup", clearSuppressed, true);
-  host.addEventListener("focusout", clearSuppressed, true);
-  host.addEventListener("compositionstart", clearSuppressed, true);
+  host.addEventListener("input", onInput, true);
+  host.addEventListener("keyup", clearSuppressedInsert, true);
+  host.addEventListener("focusout", onFocusout, true);
+  host.addEventListener("compositionstart", onCompositionStart, true);
+  host.addEventListener("compositionend", onCompositionEnd, true);
 
   return () => {
+    latchControllers.delete(host);
     host.removeEventListener("keydown", onKeydown, true);
     host.removeEventListener("beforeinput", onBeforeInput, true);
-    host.removeEventListener("keyup", clearSuppressed, true);
-    host.removeEventListener("focusout", clearSuppressed, true);
-    host.removeEventListener("compositionstart", clearSuppressed, true);
+    host.removeEventListener("input", onInput, true);
+    host.removeEventListener("keyup", clearSuppressedInsert, true);
+    host.removeEventListener("focusout", onFocusout, true);
+    host.removeEventListener("compositionstart", onCompositionStart, true);
+    host.removeEventListener("compositionend", onCompositionEnd, true);
   };
 }

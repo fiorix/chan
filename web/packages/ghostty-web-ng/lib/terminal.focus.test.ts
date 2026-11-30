@@ -54,6 +54,15 @@ function field() {
 }
 
 describe('synchronous terminal focus', () => {
+  test('open() configures the hidden textarea to suppress mobile autofill and keep Enter', async () => {
+    const { textarea } = await open();
+    expect(textarea.getAttribute('autocorrect')).toBe('off');
+    expect(textarea.getAttribute('autocapitalize')).toBe('off');
+    expect(textarea.getAttribute('autocomplete')).toBe('off');
+    expect(textarea.getAttribute('spellcheck')).toBe('false');
+    expect(textarea.getAttribute('enterkeyhint')).toBe('enter');
+  });
+
   test('open() leaves the current field focused without even a transient blur', async () => {
     const input = field();
     const blur = vi.fn();

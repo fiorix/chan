@@ -444,7 +444,9 @@ export class Terminal {
       this.#textarea = document.createElement('textarea');
       this.#textarea.setAttribute('autocorrect', 'off');
       this.#textarea.setAttribute('autocapitalize', 'off');
+      this.#textarea.setAttribute('autocomplete', 'off');
       this.#textarea.setAttribute('spellcheck', 'false');
+      this.#textarea.setAttribute('enterkeyhint', 'enter');
       this.#textarea.setAttribute('tabindex', tabIndex ?? '0'); // Allow focus for mobile keyboard
       this.#textarea.setAttribute('aria-label', 'Terminal input');
       // Use clip-path to completely hide the textarea and its caret
