@@ -368,12 +368,14 @@ mod serve_browser_tests {
     }
 
     fn own_pgid() -> String {
-        let pid = std::process::id().to_string();
-        let output = std::process::Command::new("ps")
-            .args(["-o", "pgid=", "-p", &pid])
-            .output()
-            .expect("ps reads the test's process group");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        let stat = std::fs::read_to_string("/proc/self/stat").expect("read the test process stat");
+        let (_, fields) = stat.rsplit_once(") ").expect("stat command field closes");
+        let group = fields
+            .split_whitespace()
+            .nth(2)
+            .expect("stat process group");
+        assert!(group.parse::<u32>().expect("numeric process group") > 0);
+        group.to_string()
     }
 
     /// Spawn the first candidate that starts, as the serve site does.
