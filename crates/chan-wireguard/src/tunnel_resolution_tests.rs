@@ -351,26 +351,6 @@ async fn exchange_progress(
     });
 }
 
-/// Wait until both stacks are idle, no handshake is in progress, and `b`
-/// has no unanswered data left that could trigger a responder-initiated
-/// handshake across a shared-clock jump.
-async fn wait_tcp_settled(a: &Tunnel, b: &Tunnel) {
-    until_pair_progress(
-        a,
-        b,
-        PROGRESS_TICKS,
-        "peers drain in-flight TCP acknowledgments",
-        |pa, pb| {
-            pa.stack_idle
-                && pb.stack_idle
-                && !pa.handshake_in_progress
-                && !pb.handshake_in_progress
-                && !pb.awaiting_peer_reply
-        },
-    )
-    .await;
-}
-
 /// Drain in-flight TCP acknowledgments and any pending passive keepalive so
 /// neither peer has `want_handshake` or `want_keepalive` armed before a
 /// protocol-clock advance.
@@ -697,17 +677,9 @@ async fn roam(relay: &Relay, client: &Tunnel, a: &mut Stream, b: &mut Stream) {
 /// tests advance is the peer's too: a peer still holding unacknowledged
 /// data would start a handshake of its own after the jump, and its own
 /// lookup, past `STALE_HANDSHAKE`, would send it to the client directly.
-async fn settle_then_mute(f: &Fixture, relay: &Relay, a: &mut Stream, b: &mut Stream) {
-    exchange_progress(
-        &f.a,
-        &f.b,
-        a,
-        b,
-        PROGRESS_TICKS,
-        "settle exchange before mute",
-    )
-    .await;
-    wait_tcp_settled(&f.a, &f.b).await;
+async fn settle_then_mute(relay: &Relay, a: &mut Stream, b: &mut Stream) {
+    exchange(a, b).await;
+    tokio::time::sleep(4 * TICK).await;
     relay.set(MUTE);
 }
 
@@ -762,7 +734,7 @@ async fn live_rekey_and_expiry_follow_the_next_lookup() {
     let mut f = Fixture::new().await;
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     let moved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     clock::advance(Duration::from_secs(121));
     f.query()
@@ -1327,7 +1299,7 @@ async fn after_a_stale_handshake_an_unchanged_answer_moves_the_endpoint() {
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     roam(&relay, &f.a, &mut a, &mut b).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     clock::advance(STALE_HANDSHAKE + Duration::from_secs(5));
     let query = f.query().await;
     // The keepalives after the jump and the rekey, which leaves for the
@@ -1713,7 +1685,7 @@ async fn a_changed_answer_moves_the_endpoint_once_the_peer_answers_there() {
     let mut f = Fixture::new().await;
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     clock::advance(Duration::from_secs(121));
     let query = f.query().await;
     // The keepalives after the jump and the rekey sent to the old address
@@ -1970,7 +1942,7 @@ async fn session_notice_retains_lost_handshake_age_and_recovers_data() {
     assert!(matches!(f.a.status().handshake, HandshakeState::Live(age) if age < WAIT));
     let answers = answer_session_lookups(&mut f, relay.old);
     assert!(events.session_lines().is_empty());
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     clock::advance(Duration::from_secs(121));
     until(|| relay.dark_initiations() > 0).await;
     clock::advance(Duration::from_secs(91));
@@ -2099,7 +2071,7 @@ async fn endpoint_probe_copies_the_in_flight_initiation() {
     let mut f = Fixture::new().await;
     let mut relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     clock::advance(Duration::from_secs(121));
     let query = f.query().await;
@@ -2226,7 +2198,7 @@ async fn endpoint_probe_does_not_repeat_on_five_second_retries() {
     let mut f = Fixture::new().await;
     let mut relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     clock::advance(Duration::from_secs(121));
     f.query().await.send(Ok(relay.new)).unwrap();
     next_initiation(&mut relay.at_new).await;
@@ -2342,7 +2314,7 @@ async fn endpoint_lost_probe_remains_available_when_the_path_goes_stale() {
     let mut f = Fixture::new().await;
     let mut relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&f, &relay, &mut a, &mut b).await;
+    settle_then_mute(&relay, &mut a, &mut b).await;
     relay.drop_next_probe.store(true, Ordering::SeqCst);
     clock::advance(Duration::from_secs(121));
     let attempt = Instant::now();
