@@ -66,7 +66,7 @@ import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab, setTabC
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
-import { discardWindowSession, persistLayoutToHash, ui } from "./state/store.svelte";
+import { __testResetSessionDiscarded, discardWindowSession, persistLayoutToHash, ui } from "./state/store.svelte";
 import { connectionHealth, resetConnectionHealthForTests, setConnectionWatchStatus } from "./state/connectionHealth.svelte";
 import { __resetWindowLifecycle, windowLifecycle } from "./state/windowLifecycle.svelte";
 import { TERMINAL_ONLY_COMMANDS } from "./state/windowMode";
@@ -97,6 +97,7 @@ afterEach(async () => {
   screensaver.locked = false;
   await settle();
   await unmountApp();
+  __testResetSessionDiscarded();
 });
 
 describe("the desktop's close request", () => {
