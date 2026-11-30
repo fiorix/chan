@@ -4,7 +4,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AuthLifecycleTest {
-    private val authorize = "https://gateway.test/authorize?state=first"
     private val callback = "chan://auth/callback?code=opaque&state=first"
 
     @Test
@@ -13,7 +12,7 @@ class AuthLifecycleTest {
         val initial = auth.start()
         auth.resume()
         assertTrue(auth.completeResume(initial, true))
-        auth.begin(1, authorize)
+        auth.begin(1)
         assertTrue(auth.receive(callback))
         val barrier = auth.requestResume()
         assertNull(auth.takeCallback())
@@ -33,7 +32,7 @@ class AuthLifecycleTest {
         val auth = AuthLifecycle()
         auth.start()
         auth.resume()
-        auth.begin(1, authorize)
+        auth.begin(1)
         auth.pause()
         auth.stop()
         assertTrue(auth.receive(callback))
@@ -49,7 +48,7 @@ class AuthLifecycleTest {
     fun pauseInvalidatesOutstandingResumeEvenWithoutStop() {
         val auth = AuthLifecycle()
         val beforePause = auth.start()
-        auth.begin(1, authorize)
+        auth.begin(1)
         auth.pause()
         assertFalse(auth.completeResume(beforePause, true))
         val afterPause = auth.resume()!!
@@ -64,8 +63,7 @@ class AuthLifecycleTest {
         assertTrue(auth.receive(callback))
         assertFalse(auth.dismiss(oldTimer))
         auth.finish(1)
-        auth.begin(2, "https://gateway.test/authorize?state=second")
-        assertFalse(auth.receive(callback))
+        auth.begin(2)
         auth.pause()
         auth.stop()
         val resume = auth.start()
@@ -78,15 +76,37 @@ class AuthLifecycleTest {
     }
 
     @Test
-    fun onlyMatchingUniqueStateCanSuppressDismissal() {
+    fun callbackFifoPreservesOrderAndLeavesClassificationToPendingAuth() {
         val auth = returnedFromBrowser()
-        for (raw in listOf("chan://auth/callback?state=wrong", "chan://auth/callback?state=first&state=first", "chan://evil/callback?state=first", "chan://auth/callback?state=%", "chan://auth/callback")) {
-            assertFalse(raw, auth.receive(raw))
-        }
-        assertEquals(1L, auth.dismissalCandidate())
+        val stale = "chan://auth/callback?state=stale"
+        val malformed = "chan://auth/callback"
+        assertTrue(auth.receive(stale))
         assertTrue(auth.receive(callback))
-        assertFalse(auth.receive("chan://auth/callback?state=first&error=cancelled"))
+        assertTrue(auth.receive(malformed))
         assertNull(auth.dismissalCandidate())
+        assertEquals(1L to stale, auth.takeCallback())
+        assertEquals(1L to callback, auth.takeCallback())
+        assertEquals(1L to malformed, auth.takeCallback())
+        assertNull(auth.takeCallback())
+        // Rust checks whether the PendingAuth slot survived these callbacks.
+        assertEquals(1L, auth.dismissalCandidate())
+    }
+
+    @Test
+    fun launchClearsUnsolicitedCallbacksAndQueueCapacityPreservesEarlierEntries() {
+        val auth = AuthLifecycle()
+        assertTrue(auth.receive("chan://auth/callback?state=unsolicited"))
+        auth.begin(1)
+        val serial = auth.start()
+        auth.resume()
+        auth.completeResume(serial, true)
+        assertNull(auth.takeCallback())
+        val callbacks = (0..7).map { "chan://auth/callback?state=$it" }
+        callbacks.forEach { assertTrue(auth.receive(it)) }
+        assertFalse(auth.receive(callback))
+        callbacks.forEach { assertEquals(1L to it, auth.takeCallback()) }
+        assertNull(auth.takeCallback())
+        assertFalse(auth.receive("chan://evil/callback"))
     }
 
     @Test
@@ -95,10 +115,10 @@ class AuthLifecycleTest {
         val resume = auth.start()
         auth.resume()
         auth.completeResume(resume, true)
-        auth.begin(1, authorize)
+        auth.begin(1)
         assertNull(auth.dismissalCandidate())
         assertThrows(IllegalArgumentException::class.java) {
-            auth.begin(2, "https://gateway.test/authorize?state=a&state=b")
+            auth.begin(0)
         }
     }
 
@@ -106,7 +126,7 @@ class AuthLifecycleTest {
         val auth = AuthLifecycle()
         auth.start()
         auth.resume()
-        auth.begin(1, authorize)
+        auth.begin(1)
         auth.pause()
         auth.stop()
         val resume = auth.start()

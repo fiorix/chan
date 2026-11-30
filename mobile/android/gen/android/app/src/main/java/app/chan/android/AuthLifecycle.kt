@@ -9,29 +9,22 @@ internal class AuthLifecycle {
     private var resumePending = false
     private var foregroundReady = false
     private var attempt: Long? = null
-    private var expectedState: String? = null
     private var browserAway = false
-    private var callback: String? = null
-    private var callbackDelivered = false
+    private val callbacks = ArrayDeque<String>()
     private var dismissalDelivered = false
 
-    fun begin(id: Long, authorizeUrl: String) {
+    fun begin(id: Long) {
         require(id > 0) { "Invalid sign-in attempt" }
-        val state = AuthCallback.parameter(authorizeUrl, "state")
-        require(!state.isNullOrEmpty()) { "Sign-in URL has no unique state" }
         attempt = id
-        expectedState = state
         browserAway = false
-        callback = null
-        callbackDelivered = false
+        callbacks.clear()
         dismissalDelivered = false
     }
 
     fun finish(id: Long) {
         if (attempt == id) {
             attempt = null
-            expectedState = null
-            callback = null
+            callbacks.clear()
         }
     }
 
@@ -77,22 +70,19 @@ internal class AuthLifecycle {
     }
 
     fun receive(raw: String): Boolean {
-        if (attempt == null || callback != null || !AuthCallback.accepts(raw) ||
-            AuthCallback.parameter(raw, "state") != expectedState) return false
-        callback = raw
+        if (!AuthCallback.accepts(raw) || callbacks.size >= 8) return false
+        callbacks.addLast(raw)
         return true
     }
 
     fun takeCallback(): Pair<Long, String>? {
         val id = attempt ?: return null
-        val raw = callback ?: return null
-        if (!started || !foregroundReady || callbackDelivered) return null
-        callbackDelivered = true
-        return id to raw
+        if (!started || !foregroundReady) return null
+        return callbacks.removeFirstOrNull()?.let { id to it }
     }
 
     fun dismissalCandidate(): Long? = attempt?.takeIf {
-        started && resumed && foregroundReady && browserAway && callback == null && !dismissalDelivered
+        started && resumed && foregroundReady && browserAway && callbacks.isEmpty() && !dismissalDelivered
     }
 
     fun dismiss(id: Long): Boolean {

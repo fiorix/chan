@@ -39,7 +39,7 @@ class MainActivity : TauriActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = ChanAndroidBridge.onBack()
         })
-        receiveCallback(intent)
+        if (savedInstanceState == null) receiveCallback(intent)
         refreshInsets()
     }
 

@@ -96,7 +96,10 @@ object ChanAndroidBridge {
 
     private fun deliverAuth() {
         if (!nativeEnabled) return
-        auth.takeCallback()?.let { (id, raw) -> nativeAuthCallback(id, raw) }
+        while (true) {
+            val (id, raw) = auth.takeCallback() ?: break
+            nativeAuthCallback(id, raw)
+        }
         auth.dismissalCandidate()?.let { id ->
             ui.postDelayed({
                 if (auth.dismiss(id)) nativeAuthDismissed(id)
@@ -114,6 +117,7 @@ object ChanAndroidBridge {
     @JvmStatic
     fun launchSignIn(id: Long, authorizeUrl: String): String? {
         requireMainThread()
+        auth.begin(id)
         if (!nativeEnabled) return "Android authentication is unavailable"
         val current = activity.get() ?: return "Android activity is unavailable"
         val uri = Uri.parse(authorizeUrl)
@@ -121,7 +125,6 @@ object ChanAndroidBridge {
             return "Sign-in requires an HTTPS gateway"
         }
         try {
-            auth.begin(id, authorizeUrl)
             val provider = CustomTabsClient.getPackageName(current, null)
             if (provider != null) {
                 try {
