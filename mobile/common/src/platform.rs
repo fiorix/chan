@@ -55,10 +55,11 @@ pub(crate) fn with_test_platform<T>(
 
 /// A process-lifetime native adapter. Implementations own their Tauri app
 /// handle and dispatch WebView or browser work to the platform UI thread.
-/// Setup, page-load, page-stop, and lifecycle hooks arrive on Tauri's event
-/// loop thread; on Android this is distinct from the Java UI thread. Cookie
-/// installation and sign-in start run on their callers and may block them;
-/// adapters must bound native waits. PAT reads may run inside async tasks,
+/// Setup and page-stop work run on Tauri's event loop. On Android, wry calls
+/// page-load hooks on the Java UI thread; lifecycle notifications originate
+/// from platform callbacks. Cookie installation and sign-in start run on
+/// their callers and may block them; adapters must bound native waits.
+/// PAT reads may run inside async tasks,
 /// so implementations must avoid unbounded blocking there as well.
 pub trait MobilePlatform: Send + Sync + 'static {
     /// Prefix for the credential label shown during gateway sign-in.

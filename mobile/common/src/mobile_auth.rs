@@ -432,7 +432,9 @@ pub(crate) async fn resume_wireguard(
 #[derive(Clone, Copy, Debug)]
 pub struct ResumeTicket(Option<u64>);
 
-/// Whether the current foreground recovery barrier completed.
+/// Whether the current foreground recovery barrier completed. A failed
+/// gateway recovery finishes the barrier with that gateway still parked;
+/// only `Superseded` marks a stale transition that cannot release a callback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeOutcome {
     Complete,
@@ -469,8 +471,9 @@ pub fn foreground_resume_ticket<R: tauri::Runtime>(
     ))
 }
 
-/// Wait for WireGuard reconciliation and foreground poll resync, refusing a
-/// stale generation or a gateway recovery failure to a queued auth callback.
+/// Wait for WireGuard reconciliation and foreground poll resync. A stale
+/// generation returns `Superseded`; `RecoveryFailed` completes the barrier
+/// while reporting that one or more protected gateways remain parked.
 pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     ticket: ResumeTicket,
