@@ -9,6 +9,7 @@ import os
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -72,7 +73,7 @@ if "--bundles" in args:
         sys.exit("invalid --bundles value")
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
-if os.environ.get("TEST_UNAME") == "Linux":
+if os.environ.get("TEST_UNAME") == "Linux" and ("--bundles" not in args or "appimage" in bundles):
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
     if not cache_home.is_absolute():
         sys.exit("missing isolated XDG_CACHE_HOME")
@@ -86,6 +87,8 @@ if os.environ.get("TEST_UNAME") == "Linux":
             sys.exit(f"Tauri did not receive verified {name}")
         if directory == "runtime" and os.environ.get("LDAI_RUNTIME_FILE") != str(target):
             sys.exit("Tauri did not receive the pinned runtime path")
+if os.environ.get("TAURI_FAIL_COMMAND") == args[0]:
+    sys.exit("simulated Tauri bundle failure")
 entry = {"via": "path", "args": args} if os.environ.get("RECORD_VIA_PATH") == "1" else args
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
     record.write(json.dumps(entry) + "\n")
@@ -173,7 +176,7 @@ if "--bundles" in args:
         sys.exit("invalid --bundles value")
 elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
-if os.environ.get("TEST_UNAME") == "Linux":
+if os.environ.get("TEST_UNAME") == "Linux" and ("--bundles" not in args or "appimage" in bundles):
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
     if not cache_home.is_absolute():
         sys.exit("missing isolated XDG_CACHE_HOME")
@@ -187,11 +190,37 @@ if os.environ.get("TEST_UNAME") == "Linux":
             sys.exit(f"Tauri did not receive verified {name}")
         if directory == "runtime" and os.environ.get("LDAI_RUNTIME_FILE") != str(target):
             sys.exit("Tauri did not receive the pinned runtime path")
+if os.environ.get("TAURI_FAIL_COMMAND") == args[0]:
+    sys.exit("simulated Tauri bundle failure")
 with Path(os.environ["TAURI_RECORD"]).open("a") as record:
     record.write(
         json.dumps({"via": "pinned", "version": reported_version, "args": args}) + "\n"
     )
 """
+
+FAKE_BUNDLE = r"""
+if os.environ.get("TEST_UNAME") == "Linux" and args[0] == "build" and (
+    "--bundles" not in args or "appimage" in bundles
+):
+    arch = os.environ.get("TEST_MACHINE", "x86_64")
+    cache_home = Path(os.environ["XDG_CACHE_HOME"])
+    linuxdeploy = cache_home / "tauri" / f"linuxdeploy-07333c6-{arch}.AppImage"
+    bundled_tool = bytearray(linuxdeploy.read_bytes())
+    bundled_tool[8:11] = b"\0\0\0"
+    linuxdeploy.write_bytes(bundled_tool)
+    runtime = bytearray((cache_home / "runtime" / f"runtime-{arch}").read_bytes())
+    runtime[0xC0:0xD0] = b"x" * 16
+    if os.environ.get("TAURI_WRONG_RUNTIME") == "1":
+        runtime[20] ^= 1
+    package_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    image = Path.cwd().parents[1] / "target/release/bundle/appimage" / f"Chan_{version}_{package_arch}.AppImage"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(runtime + b"fixture bundle")
+    if os.environ.get("TAURI_ROGUE_CACHE") == "1":
+        (cache_home / "tauri" / "rogue.AppImage").write_bytes(b"untracked tool")
+"""
+TAURI += FAKE_BUNDLE
+PINNED_TAURI += FAKE_BUNDLE
 
 CARGO_INSTALL = r"""#!/usr/bin/env python3
 import json
@@ -269,6 +298,18 @@ def executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def fixture_runtime() -> bytes:
+    runtime = bytearray(0x200)
+    runtime[:6] = b"\x7fELF\x02\x01"
+    names = b"\0.shstrtab\0.digest_md5\0"
+    runtime[0x80 : 0x80 + len(names)] = names
+    struct.pack_into("<Q", runtime, 0x28, 0x100)
+    struct.pack_into("<HHH", runtime, 0x3A, 64, 3, 1)
+    struct.pack_into("<IIQQQQ", runtime, 0x100 + 64, 1, 3, 0, 0, 0x80, len(names))
+    struct.pack_into("<IIQQQQ", runtime, 0x100 + 128, 11, 1, 0, 0, 0xC0, 16)
+    return bytes(runtime)
+
+
 def seed_fixture(root: Path) -> None:
     script = root / "packaging/desktop/seed-linuxdeploy-tools.py"
     script.parent.mkdir(parents=True)
@@ -285,7 +326,7 @@ def seed_fixture(root: Path) -> None:
             f"runtime-{arch}",
         ):
             source = sources / f"{arch}-{name}"
-            source.write_bytes(f"fixture {arch} {name}".encode())
+            source.write_bytes(fixture_runtime() if name.startswith("runtime-") else f"fixture {arch} {name}".encode())
             tools.append(
                 {"name": name, "url": source.as_uri(), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
             )
@@ -749,17 +790,127 @@ def check_appimage_seed_failure(makefile: str) -> None:
         if green.returncode or not record.exists():
             raise AssertionError(f"verified AppImage tool prevented Tauri build: {green}")
         cache = root / ".build-tools/tauri-appimage-cache/tauri"
+        cache_home = cache.parent
+        seeder = root / "packaging/desktop/seed-linuxdeploy-tools.py"
+
+        def verify_cache() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(seeder), "--cache-home", str(cache_home), "--arch", "x86_64", "--verify-cache"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        app_run = cache / "AppRun-x86_64"
+        original_app_run = app_run.read_bytes()
+        app_run.unlink()
+        missing = verify_cache()
+        if missing.returncode == 0 or "missing x86_64 tools" not in missing.stderr:
+            raise AssertionError(f"post-bundle cache check missed a missing AppRun: {missing}")
+        app_run.write_bytes(original_app_run)
+        app_run.write_bytes(b"replaced AppRun")
+        replaced = verify_cache()
+        if replaced.returncode == 0 or "post-bundle tool does not match pinned" not in replaced.stderr:
+            raise AssertionError(f"post-bundle cache check missed a replaced AppRun: {replaced}")
+        app_run.write_bytes(original_app_run)
+        plugin = cache / "linuxdeploy-plugin-appimage.AppImage"
+        original_plugin = plugin.read_bytes()
+        plugin.write_bytes(b"replaced plugin")
+        replaced = verify_cache()
+        if replaced.returncode == 0 or "post-bundle tool does not match pinned" not in replaced.stderr:
+            raise AssertionError(f"post-bundle cache check missed a replaced plugin: {replaced}")
+        plugin.write_bytes(original_plugin)
+        tool = cache / "linuxdeploy-07333c6-x86_64.AppImage"
+        bundled_tool = tool.read_bytes()
+        source = cache_home / "pinned-tauri-sources" / f"{manifest['x86_64'][1]['sha256']}-{tool.name}"
+        tool.write_bytes(source.read_bytes())
+        unpatched = verify_cache()
+        if unpatched.returncode == 0 or "bytes 8-10 zeroed" not in unpatched.stderr:
+            raise AssertionError(f"post-bundle cache check missed an unused linuxdeploy: {unpatched}")
+        tool.write_bytes(bundled_tool)
+        env["TAURI_WRONG_RUNTIME"] = "1"
+        wrong_runtime = build()
+        env.pop("TAURI_WRONG_RUNTIME")
+        if wrong_runtime.returncode == 0 or "embedded runtime differs" not in wrong_runtime.stderr:
+            raise AssertionError(f"bundle with wrong embedded runtime passed: {wrong_runtime}")
         rogue = cache / "untracked-tool.AppImage"
         rogue.write_bytes(b"unexpected bundler download")
         unexpected = build()
         if unexpected.returncode == 0 or "unexpected AppImage tools" not in unexpected.stderr:
             raise AssertionError(f"post-bundle cache check missed an unexpected tool: {unexpected}")
         rogue.unlink()
-        tool = root / ".build-tools/tauri-appimage-cache/tauri/linuxdeploy-07333c6-x86_64.AppImage"
         tool.write_bytes(b"tauri-mutated-cache")
         again = build()
-        if again.returncode or hashlib.sha256(tool.read_bytes()).hexdigest() != manifest["x86_64"][1]["sha256"]:
+        expected_bundled_tool = bytearray(source.read_bytes())
+        expected_bundled_tool[8:11] = b"\0\0\0"
+        if again.returncode or tool.read_bytes() != expected_bundled_tool:
             raise AssertionError(f"re-seed did not repair Tauri's modified linuxdeploy: {again}")
+
+
+def check_bundle_failure_propagates(makefile: str) -> None:
+    for system, version, command in (
+        ("Linux", "0.109.0", "build"),
+        ("Linux", VERSION, "build"),
+        ("Linux", VERSION, "bundle"),
+        ("Darwin", VERSION, "build"),
+    ):
+        with tempfile.TemporaryDirectory(prefix="chan-desktop-failed-bundle-") as temporary:
+            root = Path(temporary)
+            desktop, bin_dir = fixture(root, makefile, version)
+            env = os.environ.copy()
+            env.update(
+                PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+                TAURI_RECORD=str(root / "calls.jsonl"),
+                TEST_UNAME=system,
+                TAURI_FAIL_COMMAND=command,
+                EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+            )
+            result = subprocess.run(
+                ["make", "-C", str(desktop), "build"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0 or "simulated Tauri bundle failure" not in result.stderr:
+                raise AssertionError(f"{system} {version} {command}: failed bundle was masked: {result}")
+
+
+def check_ci_linux_appimage(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-desktop-ci-linux-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        for name in ("xdg-open", "xdg-mime"):
+            executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
+        scripts = root / "scripts"
+        scripts.mkdir()
+        for name in ("check-desktop-entries.py", "smoke-built-devserver.sh"):
+            executable(scripts / name, "#!/bin/sh\ntest -f \"$2\" || test -f \"$1\"\n")
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(root / "calls.jsonl"),
+            TEST_UNAME="Linux",
+            TEST_MACHINE="aarch64",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["make", "-C", str(desktop), "ci-linux", "WEB_ALREADY_BUILT=1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        green = run()
+        if green.returncode or "verified Tauri AppImage cache names for aarch64" not in green.stdout or "verified pinned AppImage runtime" not in green.stdout:
+            raise AssertionError(f"ci-linux did not use the pinned aarch64 AppImage path: {green}")
+        env["TAURI_ROGUE_CACHE"] = "1"
+        rogue = run()
+        if rogue.returncode == 0 or "unexpected AppImage tools" not in rogue.stderr:
+            raise AssertionError(f"ci-linux did not check its post-bundle cache: {rogue}")
 
 
 def check_atomic_copy() -> None:
@@ -845,6 +996,10 @@ def main() -> None:
     print("RED wrong AppImage hash stops before Tauri; PASS verified build and re-seed")
     check_appimage_seed_arch(makefile)
     print("PASS aarch64 AppImage tools follow uname -m")
+    check_bundle_failure_propagates(makefile)
+    print("RED failed Tauri build and bundle propagate on Linux and Darwin")
+    check_ci_linux_appimage(makefile)
+    print("PASS ci-linux aarch64 seed and runtime; RED unexpected cache tool")
     check_atomic_copy()
     print("RED interrupted atomic copy preserves the installed tool")
 

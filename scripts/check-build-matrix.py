@@ -163,7 +163,7 @@ def check_appimage_workflow_tree(root: Path) -> None:
                 raise ContractError(f"{relative}: AppImage sign step must run on the Linux leg")
             deps = workflow_step(job, "Install Linux Tauri build deps", relative)
             require(deps, "desktop-file-utils", relative)
-        if re.search(r"^        continue-on-error:\s*true\s*$", step, re.MULTILINE):
+        if re.search(r"^(?:      - |        )continue-on-error:\s*", step, re.MULTILINE):
             raise ContractError(f"{relative}: AppImage sign step must fail on a failed check")
         ordered = (
             "set -e",
@@ -195,7 +195,10 @@ def check_appimage_workflow_tree(root: Path) -> None:
             if index == checks[0]:
                 if depth or len(line) - len(line.lstrip()) != base_indent:
                     raise ContractError(f"{relative}: AppImage check must run unconditionally")
-            if re.match(r"set\s+\+e\b", command):
+            if re.match(r"set\s", command) and (
+                re.search(r"(?:^|\s)\+[a-zA-Z]*e[a-zA-Z]*(?:\s|;|$)", command)
+                or re.search(r"(?:^|\s)\+o\s+errexit(?:\s|;|$)", command)
+            ):
                 raise ContractError(f"{relative}: AppImage sign step disables errexit before the check")
             if re.match(r"(?:if|case|while|for|until)\b", command):
                 depth += 1
@@ -246,14 +249,17 @@ def check_appimage_tools_contract() -> None:
         seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"')
         bundle = recipe.find("$(TAURI) build")
         verify = recipe.find('--arch "$$(uname -m)" --verify-cache')
+        runtime = recipe.find('--arch "$$(uname -m)" --verify-runtime')
         if seed < 0 or bundle < seed:
             raise ContractError(f"desktop/Makefile target {target}: seed must precede Tauri bundling")
         if verify < bundle:
             raise ContractError(f"desktop/Makefile target {target}: cache names must be verified after bundling")
+        if runtime < bundle:
+            raise ContractError(f"desktop/Makefile target {target}: embedded runtime must be verified after bundling")
         require(recipe, 'XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"', f"desktop/Makefile target {target}")
         require(recipe, 'LDAI_RUNTIME_FILE="$(TAURI_APPIMAGE_CACHE_HOME)/runtime/runtime-$$(uname -m)"', f"desktop/Makefile target {target}")
     seeder = read("packaging/desktop/seed-linuxdeploy-tools.py")
-    for needle in ("digest(source) != expected", "os.replace(temporary, target)", "download(url, source, expected)", "def verify_cache("):
+    for needle in ("digest(source) != expected", "os.replace(temporary, target)", "download(url, source, expected)", "def verify_cache(", "def verify_runtime("):
         require(seeder, needle, "packaging/desktop/seed-linuxdeploy-tools.py")
 
 

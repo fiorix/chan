@@ -106,7 +106,10 @@ build: tauri-cli web
 	    cd src-tauri && $(TAURI) build || exit; \
 	fi; \
 	if [ "$$(uname -s)" = Linux ]; then \
-	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache; \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-cache || exit; \
+	    set -- "$(BUNDLE_DIR)/appimage/Chan_$${version}_"*.AppImage; \
+	    [ "$$#" -eq 1 ] && [ -f "$$1" ] || { echo "error: Tauri emitted no unique AppImage for $$version"; exit 1; }; \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-runtime "$$1"; \
 	fi
 
 windows-installer: tauri-cli web
@@ -136,7 +139,8 @@ ci-linux: ci-linux-prereqs tauri-cli $(CI_WEB_PREREQ)
 	    -type f -print -quit)"; \
 	    [ -n "$$appimage" ] \
 	        || { echo "error: Tauri emitted no AppImage"; exit 1; }; \
-	    "$(CHAN_REPO)/scripts/check-desktop-entries.py" --appimage "$$appimage" \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" --verify-runtime "$$appimage" \
+	    && "$(CHAN_REPO)/scripts/check-desktop-entries.py" --appimage "$$appimage" \
 	    && "$(CHAN_REPO)/scripts/smoke-built-devserver.sh" "$$appimage"
 
 ci-macos: tauri-cli $(CI_WEB_PREREQ)
