@@ -6048,20 +6048,29 @@ mod tests {
             session["missed_bytes"].as_u64(),
             Some(since.saturating_sub(replay.len() as u64))
         );
-        assert_eq!(
-            frames.last().and_then(WireFrame::control_type),
-            Some("ready")
-        );
+        let mut expected = vec![
+            WireFrame::Bytes(RESET_TERMINAL.to_vec()),
+            WireFrame::Control(serde_json::json!({ "type": "session" })),
+        ];
         if !replay.is_empty() {
-            assert_eq!(
-                frames.get(session_at + 1),
-                Some(&WireFrame::Bytes(replay.to_vec()))
-            );
+            expected.push(WireFrame::Bytes(replay.to_vec()));
         }
+        if since > replay.len() as u64 {
+            expected.push(WireFrame::Bytes(
+                concat!(
+                    "\x18\x1b7\x1b[?1049;1047;47l\x1b[?1l\x1b[?9l",
+                    "\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l",
+                    "\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l"
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+        }
+        expected.push(WireFrame::Control(serde_json::json!({ "type": "ready" })));
         assert_eq!(
-            &frames[..session_at],
-            &[WireFrame::Bytes(RESET_TERMINAL.to_vec())],
-            "a whole-ring replacement resets the view before session, outside replay accounting"
+            wire_shape(&frames),
+            wire_shape(&expected),
+            "a whole-ring replacement resets exactly once before session, outside replay accounting"
         );
     }
 
