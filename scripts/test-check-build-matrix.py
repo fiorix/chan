@@ -449,6 +449,16 @@ def check_tauri_cli_pin_cases() -> tuple[int, int]:
             "duplicate TAURI_CLI_VERSION assignment",
         ),
         (
+            "desktop/Makefile triple-colon assignment defeats the exact pin",
+            "desktop/Makefile",
+            (
+                f"TAURI_CLI_VERSION ?= {pin}",
+                f"TAURI_CLI_VERSION ?= {pin}\nTAURI_CLI_VERSION :::= ^2",
+                1,
+            ),
+            "duplicate TAURI_CLI_VERSION assignment",
+        ),
+        (
             "workflow copy replaced by cargo install",
             ".github/workflows/release-desktop.yml",
             (

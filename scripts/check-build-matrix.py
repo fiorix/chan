@@ -2117,7 +2117,7 @@ def check_tauri_cli_pin_tree(root: Path) -> None:
     for line_no, raw in enumerate(desktop_makefile.splitlines(), start=1):
         match = re.match(
             r"^\s*(?:(?:override|export|unexport|private)\s+)*TAURI_CLI_VERSION\s*"
-            r"(?:\?=|::=|:=|\+=|!=|=)\s*(.*?)\s*(?:#.*)?$",
+            r"(?:\?=|:::=|::=|:=|\+=|!=|=)\s*(.*?)\s*(?:#.*)?$",
             raw,
         )
         if match:
