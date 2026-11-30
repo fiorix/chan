@@ -415,3 +415,28 @@ test("a remount after a live restart keeps the new program's modes", async () =>
   expect(tab!.keyboardProtocol!.kitty.mainFlags).toBe(8);
   expect(shiftEnter(term, socket)).toEqual(["\x1b[13;2u"]);
 });
+
+test("a fresh re-ask after a cut does not restore a life that ended meanwhile", async () => {
+  const [tab] = seatTerminals([terminalTab({
+    terminalSessionId: SESSION,
+    keyboardProtocol: restoreKeyboardProtocolState({ x: 2, km: 8 }),
+    keyboardProtocolGeneration: GENERATION,
+  })]);
+  const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
+  const socket = TerminalSocket.all.at(-1)!;
+  socket.onopen?.();
+  await receive(socket, session(6, 6));
+  await output(socket, "OL");
+  expect(tab!.keyboardProtocol!.xtermModifyOtherKeys, "fixture: the matching generation kept the modes").toBe(2);
+  socket.close();
+  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  const next = TerminalSocket.all.at(-1)!;
+  expect(dial(next)).toEqual({ since: "0", generation: null });
+  next.onopen?.();
+  await receive(next, session(6, 6, 0, GENERATION + 1));
+  await output(next, "NEW!\r\n");
+  await ready(next);
+  expect.soft(tab!.keyboardProtocol!.xtermModifyOtherKeys).toBe(0);
+  expect.soft(tab!.keyboardProtocol!.kitty.mainFlags).toBe(0);
+  expect.soft(shiftEnter(term, next)).toEqual(["\n"]);
+});
