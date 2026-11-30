@@ -257,7 +257,7 @@ fn native_vocabulary(app: tauri::AppHandle) -> NativeVocabulary {
 }
 
 #[tauri::command]
-fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     external_open::open(&app, &url)
 }
 
