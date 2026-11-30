@@ -696,6 +696,7 @@ ci-linux: pre-push ## Run the Linux CI validation target.
 	$(MAKE) check-windows-test-target
 
 .PHONY: test-symlink-tmpdir
+SYMLINK_TMPDIR_MAKE = $(MAKE)
 # A test can leave a directory without write permission, which stops a user who
 # is not root from removing what is inside it. The cleanup restores owner
 # permissions first, reports anything it still cannot remove, and exits with
@@ -721,8 +722,11 @@ test-symlink-tmpdir: ## Run build-matrix contracts and Rust tests with a noncano
 			echo "error: symlinked TMPDIR must resolve to another directory" >&2; \
 			exit 1; \
 		fi; \
-		TMPDIR="$$link" $(MAKE) build-matrix-check; \
-		TMPDIR="$$link" RUSTFLAGS="-D warnings" $(CARGO) test -p chan -p chan-library -p chan-server -p chan-workspace --no-fail-fast
+		nested_make='$(SYMLINK_TMPDIR_MAKE)'; contract_status=0; rust_status=0; \
+		TMPDIR="$$link" $$nested_make build-matrix-check || contract_status=$$?; \
+		TMPDIR="$$link" RUSTFLAGS="-D warnings" $(CARGO) test -p chan -p chan-library -p chan-server -p chan-workspace --no-fail-fast || rust_status=$$?; \
+		if [ "$$contract_status" -ne 0 ]; then exit "$$contract_status"; fi; \
+		exit "$$rust_status"
 
 .PHONY: check-windows-test-target
 # The desktop also lints production targets: test-only references can hide
