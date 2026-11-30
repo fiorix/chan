@@ -22,6 +22,7 @@ vi.mock("../state/capabilities", () => ({
   selfManagedWindows: false,
   hostOs: "linux",
   isIOS: false,
+  isMobile: false,
 }));
 
 vi.mock("../api/backend", async () => {

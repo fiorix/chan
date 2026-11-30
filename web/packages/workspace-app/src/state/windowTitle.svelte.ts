@@ -35,7 +35,7 @@ import { privacy } from "@chan/web-shared/privacy";
 import { sessionWindowId } from "../api/client";
 import { isTauriDesktop } from "../api/desktop";
 import { loadScopedLibrarySnapshot } from "../api/libraryCommand";
-import { currentIsIOS } from "./shortcuts";
+import { currentIsMobile } from "./shortcuts";
 import { windowTabBar } from "./windowTabBar.svelte";
 
 interface WindowNaming {
@@ -81,9 +81,9 @@ export function refreshWindowTitle(): void {
 export async function initWindowTitle(): Promise<void> {
   // A chan-desktop webview shows no tab title -- its name is the OS titlebar,
   // which the window watcher owns. Minting a library capability per window for
-  // a string nobody can see is pure cost. On iOS there is no OS titlebar or
+  // a string nobody can see is pure cost. On mobile there is no OS titlebar or
   // desktop title event, so the plain top bar reads the naming fields at boot.
-  if (isTauriDesktop() && !currentIsIOS()) return;
+  if (isTauriDesktop() && !currentIsMobile()) return;
   await loadWindowTitle();
   if (naming) refreshWindowTitle();
 }

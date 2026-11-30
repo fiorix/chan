@@ -13,7 +13,13 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
-import { currentIsIOS, currentOS, isIOSUserAgent } from "./shortcuts";
+import {
+  currentIsIOS,
+  currentIsMobile,
+  currentOS,
+  isIOSUserAgent,
+  isMobileUserAgent,
+} from "./shortcuts";
 import {
   NO_TITLEBAR_CHROME,
   TITLEBAR_TABS_COMMAND,
@@ -43,6 +49,16 @@ const IPHONE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const IPAD_UA =
   "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const PIXEL_PHONE_UA =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Mobile Safari/537.36";
+const PIXEL_TABLET_UA =
+  "Mozilla/5.0 (Linux; Android 15; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Safari/537.36";
+const SAMSUNG_UA =
+  "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36";
+const ANDROID_WEBVIEW_UA =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 8 Build/AP3A.241005.015; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36";
+const CHROMEBOOK_TOUCH_UA =
+  "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const LINUX_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15";
 const WINDOWS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/130.0.0.0";
 const WINDOWS_COMMANDS = [TITLEBAR_TABS_COMMAND, TITLEBAR_WINDOW_CONTROL_COMMAND];
@@ -226,7 +242,44 @@ describe("iOS detection", () => {
 
     asNavigator(MAC_UA, "MacIntel", 0);
     expect(currentIsIOS()).toBe(false);
+    expect(currentIsMobile()).toBe(false);
     expect(currentOS()).toBe("mac");
+  });
+
+  test("recognizes Android phone, tablet, Samsung, and WebView UAs as mobile while keeping currentOS() linux and Chromebook negative", () => {
+    for (const [ua, platform] of [
+      [PIXEL_PHONE_UA, "Linux armv81"],
+      [PIXEL_TABLET_UA, "Linux aarch64"],
+      [SAMSUNG_UA, "Linux armv81"],
+      [ANDROID_WEBVIEW_UA, "Linux armv81"],
+    ] as const) {
+      expect(isMobileUserAgent(ua, platform, 5)).toBe(true);
+      expect(isIOSUserAgent(ua, platform, 5)).toBe(false);
+
+      asNavigator(ua, platform, 5);
+      expect(currentIsMobile()).toBe(true);
+      expect(currentIsIOS()).toBe(false);
+      expect(currentOS()).toBe("linux");
+    }
+
+    // iOS regressions still read mobile.
+    expect(isMobileUserAgent(IPHONE_UA, "iPhone", 5)).toBe(true);
+    expect(isMobileUserAgent(IPAD_UA, "iPad", 5)).toBe(true);
+    expect(isMobileUserAgent(MAC_UA, "MacIntel", 5)).toBe(true);
+
+    // Desktop Linux touch Chromebook and desktop browsers stay false.
+    expect(isMobileUserAgent(CHROMEBOOK_TOUCH_UA, "Linux x86_64", 10)).toBe(false);
+    expect(isMobileUserAgent(LINUX_UA, "Linux x86_64", 5)).toBe(false);
+    expect(isMobileUserAgent(MAC_UA, "MacIntel", 0)).toBe(false);
+    expect(isMobileUserAgent(MAC_UA, "MacIntel", 1)).toBe(false);
+    expect(isMobileUserAgent(WINDOWS_UA, "Win32", 10)).toBe(false);
+    expect(isMobileUserAgent(null)).toBe(false);
+    expect(isMobileUserAgent(undefined)).toBe(false);
+
+    asNavigator(CHROMEBOOK_TOUCH_UA, "Linux x86_64", 10);
+    expect(currentIsMobile()).toBe(false);
+    expect(currentIsIOS()).toBe(false);
+    expect(currentOS()).toBe("linux");
   });
 });
 
@@ -247,7 +300,7 @@ describe("the mode", () => {
     }
   });
 
-  test("on iOS it is wanted by default unless a stored override turns it off", () => {
+  test("on mobile (iOS and Android) it is wanted by default unless a stored override turns it off", () => {
     expect(
       windowTabBarWanted({ override: null, desktop: true, os: "mac", ios: true, vocabulary: null, preferred: false }),
     ).toBe(true);
@@ -256,6 +309,15 @@ describe("the mode", () => {
     ).toBe(true);
     expect(
       windowTabBarWanted({ override: "off", desktop: true, os: "mac", ios: true, vocabulary, preferred: true }),
+    ).toBe(false);
+    expect(
+      windowTabBarWanted({ override: null, desktop: true, os: "linux", mobile: true, vocabulary: null, preferred: false }),
+    ).toBe(true);
+    expect(
+      windowTabBarWanted({ override: null, desktop: false, os: "linux", mobile: true, vocabulary: null, preferred: false }),
+    ).toBe(true);
+    expect(
+      windowTabBarWanted({ override: "off", desktop: true, os: "linux", mobile: true, vocabulary, preferred: true }),
     ).toBe(false);
   });
 
@@ -378,10 +440,14 @@ describe("the boot in chan-desktop", () => {
     expect(calls).toEqual([]);
   });
 
-  test("on iOS under Tauri, turns on as a plain top bar at once with zero titlebar IPCs and respects a stored 0", () => {
+  test("on iOS and Android under Tauri, turns on as a plain top bar at once with zero titlebar IPCs and respects a stored 0", () => {
     for (const [ua, platform, touchPoints] of [
       [IPHONE_UA, "iPhone", 5],
       [MAC_UA, "MacIntel", 5],
+      [PIXEL_PHONE_UA, "Linux armv81", 5],
+      [PIXEL_TABLET_UA, "Linux aarch64", 5],
+      [SAMSUNG_UA, "Linux armv81", 5],
+      [ANDROID_WEBVIEW_UA, "Linux armv81", 5],
     ] as const) {
       asNavigator(ua, platform, touchPoints);
       localStorage.clear();
@@ -402,6 +468,15 @@ describe("the boot in chan-desktop", () => {
       expect(calls).toEqual([]);
       started?.stop();
     }
+
+    // Desktop Linux touch Chromebook stays off by default.
+    asNavigator(CHROMEBOOK_TOUCH_UA, "Linux x86_64", 10);
+    localStorage.clear();
+    asDesktop([TITLEBAR_TABS_COMMAND]);
+    expect(start().pending).toBeNull();
+    expect(windowTabBar.on).toBe(false);
+    expect(windowTabBar.available).toBe(false);
+    expect(calls).toEqual([]);
   });
 
   test("on Windows with the preference on, opts in and takes the chrome with the window controls", async () => {

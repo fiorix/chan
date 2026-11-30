@@ -646,7 +646,7 @@ export function currentOS(): OS {
 
 /// True for an iOS WebView user agent: the iPhone, iPad or iPod tokens, or an
 /// iPad reporting the desktop user agent (MacIntel platform with touch points).
-/// Desktop browsers and jsdom read false.
+/// Desktop browsers, Android, and jsdom read false.
 export function isIOSUserAgent(
   ua: string | null | undefined,
   platform = "",
@@ -659,6 +659,23 @@ export function isIOSUserAgent(
 export function currentIsIOS(): boolean {
   if (typeof navigator === "undefined") return false;
   return isIOSUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+}
+
+/// True for a mobile WebView or browser user agent: iOS (iPhone, iPad, iPod, or
+/// an iPad reporting the desktop MacIntel UA with touch points) or Android.
+/// Desktop browsers (including touch Chromebooks) and jsdom read false.
+export function isMobileUserAgent(
+  ua: string | null | undefined,
+  platform = "",
+  maxTouchPoints = 0,
+): boolean {
+  if (isIOSUserAgent(ua, platform, maxTouchPoints)) return true;
+  return typeof ua === "string" && /Android/i.test(ua);
+}
+
+export function currentIsMobile(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return isMobileUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
 }
 
 /// Runtime hook the persisted keymap-override layer installs so

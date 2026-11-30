@@ -15,6 +15,7 @@ vi.mock("../state/capabilities", () => ({
   selfManagedWindows: true,
   hostOs: "linux",
   isIOS: false,
+  isMobile: false,
 }));
 
 let target: HTMLElement | null = null;

@@ -119,7 +119,7 @@
   import { clearControlAttention, hasControlAttention } from "../state/controlAttention.svelte";
   import { demoState } from "../state/demo.svelte";
   import { openEditDevserver, openEditGateway, openNewDialog } from "../state/dialog.svelte";
-  import { hasDesktopBridge, hostOs, readOnly, isIOS } from "../state/capabilities";
+  import { hasDesktopBridge, hostOs, readOnly, isMobile } from "../state/capabilities";
   import { dsKey, isPending, servedKey, wsKey } from "../state/pending.svelte";
   import { selection, toggleSelectMode } from "../state/selection.svelte";
   import { setThemeChoice, themeState } from "../state/theme.svelte";
@@ -395,7 +395,7 @@
 
     const model: ComputersModel = {
       machines: machineTree.machines
-        .filter((node) => !(isIOS && node.kind === "local"))
+        .filter((node) => !(isMobile && node.kind === "local"))
         .map(machineModel),
       unplaced: machineTree.orphans.map((window) => windowModel(window)),
       gateways,
@@ -404,16 +404,16 @@
       // devserver or a gateway through, and the demo's hero keeps its New
       // workspace button for resetting the demo.
       may: {
-        // iOS has no local host for terminals or workspaces; remote devservers
-        // and workspaces keep terminal creation.
-        terminal: !isIOS,
+        // Mobile has no local host for terminals or workspaces; remote
+        // devservers and workspaces keep terminal creation.
+        terminal: !isMobile,
         remoteTerminal: hasDesktopBridge,
         window: true,
         terminalWindow: true,
         power: true,
         connect: hasDesktopBridge,
         tmux: true,
-        newWorkspace: !demoState.reset && !isIOS,
+        newWorkspace: !demoState.reset && !isMobile,
         addDevserver: hasDesktopBridge,
         gateways: hasDesktopBridge,
         addGateway: hasDesktopBridge,
