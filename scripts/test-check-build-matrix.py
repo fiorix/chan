@@ -614,11 +614,43 @@ def check_appimage_workflow_cases() -> tuple[int, int]:
             '          set +e\n          scripts/check-desktop-entries.py --appimage "$payload"\n',
         ),
         (
+            "release refuses set -x +e before the check",
+            release,
+            check,
+            '          set -x +e\n          scripts/check-desktop-entries.py --appimage "$payload"\n',
+        ),
+        (
+            "release refuses set +ue before the check",
+            release,
+            check,
+            '          set +ue\n          scripts/check-desktop-entries.py --appimage "$payload"\n',
+        ),
+        (
+            "release refuses set +o errexit before the check",
+            release,
+            check,
+            '          set +o errexit\n          scripts/check-desktop-entries.py --appimage "$payload"\n',
+        ),
+        (
             "release refuses a sign step that continues on error",
             release,
             "      - name: Sign the AppImage updater payload\n        working-directory: chan\n",
             "      - name: Sign the AppImage updater payload\n"
             "        continue-on-error: true\n        working-directory: chan\n",
+        ),
+        (
+            "release refuses a computed continue-on-error value",
+            release,
+            "      - name: Sign the AppImage updater payload\n        working-directory: chan\n",
+            "      - name: Sign the AppImage updater payload\n"
+            "        continue-on-error: ${{ true }}\n        working-directory: chan\n",
+        ),
+        (
+            "release refuses a quoted continue-on-error value",
+            release,
+            "      - name: Sign the AppImage updater payload\n        working-directory: chan\n",
+            "      - name: Sign the AppImage updater payload\n"
+            "        continue-on-error: 'true'\n        working-directory: chan\n",
         ),
         ("manual Linux dry run refuses a missing check", desktop, check, ""),
         (

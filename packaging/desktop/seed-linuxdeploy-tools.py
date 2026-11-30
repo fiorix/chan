@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -104,7 +105,7 @@ def seed(manifest: Path, cache_home: Path, arch: str) -> None:
 
 
 def verify_cache(manifest: Path, cache_home: Path, arch: str) -> None:
-    manifest_items(manifest, arch)
+    items = manifest_items(manifest, arch)
     tauri_dir = cache_home / "tauri"
     allowed = set().union(*TOOL_NAMES.values())
     found = {
@@ -117,7 +118,65 @@ def verify_cache(manifest: Path, cache_home: Path, arch: str) -> None:
         raise ValueError(
             f"{tauri_dir}: unexpected AppImage tools {sorted(unexpected)}; missing {arch} tools {sorted(missing)}"
         )
+    source_dir = cache_home / "pinned-tauri-sources"
+    for item in items:
+        name, expected = item["name"], item["sha256"]
+        if name == RUNTIME_NAMES[arch]:
+            continue
+        target = tauri_dir / name
+        if name == f"linuxdeploy-07333c6-{arch}.AppImage":
+            source = source_dir / f"{expected}-{name}"
+            if digest(source) != expected:
+                raise ValueError(f"{source}: pristine linuxdeploy source does not match pinned SHA-256")
+            pristine, bundled = source.read_bytes(), target.read_bytes()
+            if len(bundled) != len(pristine) or bundled[:8] != pristine[:8] or bundled[8:11] != b"\0\0\0" or bundled[11:] != pristine[11:]:
+                raise ValueError(f"{target}: linuxdeploy is not the pinned source with bytes 8-10 zeroed")
+        elif digest(target) != expected:
+            raise ValueError(f"{target}: post-bundle tool does not match pinned SHA-256")
     print(f"verified Tauri AppImage cache names for {arch}")
+
+
+def writable_runtime_ranges(runtime: bytes) -> list[tuple[int, int]]:
+    if runtime[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("pinned AppImage runtime is not a little-endian ELF64 binary")
+    section_offset = struct.unpack_from("<Q", runtime, 0x28)[0]
+    entry_size, count, names_index = struct.unpack_from("<HHH", runtime, 0x3A)
+    if entry_size < 40 or count == 0 or names_index >= count or section_offset + entry_size * count > len(runtime):
+        raise ValueError("pinned AppImage runtime has an invalid ELF section table")
+    headers = [struct.unpack_from("<IIQQQQ", runtime, section_offset + index * entry_size) for index in range(count)]
+    names_offset, names_size = headers[names_index][4:6]
+    if names_offset + names_size > len(runtime):
+        raise ValueError("pinned AppImage runtime has invalid ELF section names")
+    names = runtime[names_offset : names_offset + names_size]
+    writable = {b".digest_md5", b".upd_info", b".sha256_sig", b".sig_key"}
+    ranges = []
+    for name_offset, _type, _flags, _address, offset, size in headers:
+        if name_offset >= len(names):
+            raise ValueError("pinned AppImage runtime has an invalid ELF section")
+        section_name = names[name_offset:].split(b"\0", 1)[0]
+        if section_name in writable:
+            if offset + size > len(runtime):
+                raise ValueError("pinned AppImage runtime has an invalid writable ELF section")
+            ranges.append((offset, offset + size))
+    return ranges
+
+
+def verify_runtime(manifest: Path, cache_home: Path, arch: str, image: Path) -> None:
+    items = manifest_items(manifest, arch)
+    item = next(item for item in items if item["name"] == RUNTIME_NAMES[arch])
+    runtime_path = cache_home / "runtime" / item["name"]
+    if digest(runtime_path) != item["sha256"]:
+        raise ValueError(f"{runtime_path}: runtime does not match pinned SHA-256")
+    runtime = runtime_path.read_bytes()
+    with image.open("rb") as bundle:
+        embedded = bundle.read(len(runtime))
+    if len(embedded) != len(runtime):
+        raise ValueError(f"{image}: AppImage is shorter than the pinned runtime")
+    ranges = writable_runtime_ranges(runtime)
+    for index, (expected, actual) in enumerate(zip(runtime, embedded)):
+        if expected != actual and not any(start <= index < end for start, end in ranges):
+            raise ValueError(f"{image}: embedded runtime differs from the pinned runtime at byte {index}")
+    print(f"verified pinned AppImage runtime in {image}")
 
 
 def main() -> int:
@@ -125,14 +184,18 @@ def main() -> int:
     parser.add_argument("--cache-home", required=True, type=Path)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--arch", default=platform.machine())
-    parser.add_argument("--verify-cache", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-cache", action="store_true")
+    mode.add_argument("--verify-runtime", type=Path, metavar="APPIMAGE")
     args = parser.parse_args()
     try:
         if args.verify_cache:
             verify_cache(args.manifest, args.cache_home, args.arch)
+        elif args.verify_runtime:
+            verify_runtime(args.manifest, args.cache_home, args.arch, args.verify_runtime)
         else:
             seed(args.manifest, args.cache_home, args.arch)
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, struct.error, StopIteration, json.JSONDecodeError) as error:
         print(f"error: cannot seed Tauri AppImage tools: {error}", file=sys.stderr)
         return 1
     return 0
