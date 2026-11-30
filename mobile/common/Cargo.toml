@@ -14,6 +14,9 @@ publish = false
 name = "chan_mobile"
 path = "src/lib.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 # Shared library stack (no embeddings: the embedded loopback server runs
 # no inference on device).

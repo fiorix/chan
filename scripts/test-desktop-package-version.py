@@ -30,7 +30,7 @@ STALE_TAURI_VERSION = "2.13.0"
 def fixture_env() -> dict[str, str]:
     env = os.environ.copy()
     # Recursive make otherwise inherits the caller's overrides and flags.
-    for key in ("CARGO", "MAKEFLAGS", "MAKELEVEL", "MFLAGS"):
+    for key in ("CARGO", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MFLAGS"):
         env.pop(key, None)
     return env
 
@@ -52,6 +52,10 @@ if cargo_bin not in paths:
 executable = shutil.which("cargo-tauri", path=os.pathsep.join(paths))
 if executable is None:
     sys.exit("cargo-tauri not found")
+try:
+    Path(executable).resolve().relative_to(Path(__file__).resolve().parent.parent)
+except ValueError:
+    sys.exit("cargo-tauri outside fixture root")
 sys.exit(subprocess.call([executable, *args[1:]]))
 """
 
@@ -723,6 +727,23 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
                 if path_standin or cargo_home_standin:
                     env["PATH_TAURI_VERSION"] = STALE_TAURI_VERSION
 
+                # The negative lookup controls also pass when an escaped cargo-tauri
+                # fails; first prove this fixture's cargo resolves one it owns.
+                probe_tool = bin_dir / "cargo-tauri"
+                remove_probe = not probe_tool.exists()
+                if remove_probe:
+                    executable(probe_tool, TAURI)
+                try:
+                    probe = subprocess.run(
+                        [str(bin_dir / "cargo"), "tauri", "--version"],
+                        env=env, capture_output=True, text=True, check=False,
+                    )
+                    if probe.returncode != 0:
+                        raise AssertionError(f"iOS fixture cargo lookup escaped its root: {probe}")
+                finally:
+                    if remove_probe:
+                        probe_tool.unlink()
+
                 result = subprocess.run(
                     ["make", "-C", str(root), target, "WEB_ALREADY_BUILT=1", *extra_make_args],
                     env=env,
@@ -1193,6 +1214,36 @@ def check_appimage_seed_arch(makefile: str) -> None:
             raise AssertionError(f"missing architecture was not named: {missing}")
 
 
+def check_cargo_lookup_isolation() -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-cargo-lookup-") as temporary:
+        root = Path(temporary) / "fixture"
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True)
+        caller_home = Path(temporary) / "caller"
+        (caller_home / "bin").mkdir(parents=True)
+        executable(bin_dir / "cargo", CARGO)
+        standin = "#!/bin/sh\nprintf 'tauri-cli 2.12.6\\n'\n"
+        executable(caller_home / "bin/cargo-tauri", standin)
+        env = fixture_env()
+        env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", CARGO_HOME=str(caller_home))
+        outside = subprocess.run(
+            [str(bin_dir / "cargo"), "tauri", "--version"], env=env,
+            capture_output=True, text=True, check=False,
+        )
+        if outside.returncode == 0 or "outside fixture root" not in outside.stderr:
+            raise AssertionError(f"fixture cargo accepted a caller-owned cargo-tauri: {outside}")
+        fixture_home = root / "cargo-home"
+        (fixture_home / "bin").mkdir(parents=True)
+        executable(fixture_home / "bin/cargo-tauri", standin)
+        env["CARGO_HOME"] = str(fixture_home)
+        inside = subprocess.run(
+            [str(bin_dir / "cargo"), "tauri", "--version"], env=env,
+            capture_output=True, text=True, check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != "tauri-cli 2.12.6":
+            raise AssertionError(f"fixture cargo refused its own cargo-tauri: {inside}")
+
+
 def main() -> None:
     if os.name == "nt":
         print("SKIP desktop package version contract: POSIX shell fixture runs in Linux CI")
@@ -1200,6 +1251,11 @@ def main() -> None:
 
     makefile = MAKEFILE.read_text()
     pinned_version = pinned_tauri_cli_version(makefile)
+    check_cargo_lookup_isolation()
+    print("PASS fixture cargo resolves only its own cargo-tauri")
+    with patch.dict(os.environ, {"GNUMAKEFLAGS": " -- CARGO=/bin/false"}):
+        check_recipe(makefile, VERSION, "Darwin", [["build"]])
+    print("PASS caller GNUMAKEFLAGS cannot override fixture cargo")
     check_recipe(makefile, VERSION, "Linux", expected_dashed())
     check_recipe(makefile, "0.109.0", "Linux", expected_ga())
     check_recipe(makefile, VERSION, "Darwin", [["build"]])
