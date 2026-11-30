@@ -485,7 +485,17 @@ mod linux {
     const LDCONFIG: [&str; 3] = ["ldconfig", "/sbin/ldconfig", "/usr/sbin/ldconfig"];
 
     fn ldconfig_cache() -> Option<String> {
-        ldconfig_cache_with(|program| Command::new(program).arg("-p").output())
+        ldconfig_cache_with(|program| ldconfig_command(program, std::env::vars_os()).output())
+    }
+
+    fn ldconfig_command(
+        program: &str,
+        parent: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
+        let mut command = Command::new(program);
+        command.arg("-p");
+        chan_server::clear_appimage_command_env(&mut command, parent);
+        command
     }
 
     /// `ldconfig -p`'s listing through the first of [`LDCONFIG`] that
@@ -531,6 +541,46 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn ldconfig_receives_the_host_environment_without_changing_the_gui() {
+            use std::ffi::{OsStr, OsString};
+            let parent: Vec<(OsString, OsString)> = [
+                ("APPDIR", "/tmp/.mount_Chan"),
+                ("APPIMAGE", "/opt/Chan.AppImage"),
+                ("PATH", "/tmp/.mount_Chan/usr/bin:/usr/bin"),
+                ("LD_LIBRARY_PATH", "/tmp/.mount_Chan/usr/lib:"),
+                ("PYTHONHOME", "/tmp/.mount_Chan/usr"),
+                ("GIO_MODULE_DIR", "/tmp/.mount_Chan/usr/lib/gio/modules"),
+                ("GDK_BACKEND", "x11"),
+                ("GTK_THEME", "Adwaita:light"),
+            ]
+            .map(|(key, value)| (key.into(), value.into()))
+            .into();
+            for program in super::LDCONFIG {
+                let command = super::ldconfig_command(program, parent.clone());
+                assert_eq!(command.get_program(), program);
+                assert_eq!(command.get_args().collect::<Vec<_>>(), ["-p"]);
+                let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+                assert_eq!(
+                    env.get(OsStr::new("PATH")),
+                    Some(&Some(OsStr::new("/usr/bin")))
+                );
+                for key in [
+                    "APPDIR",
+                    "APPIMAGE",
+                    "LD_LIBRARY_PATH",
+                    "PYTHONHOME",
+                    "GIO_MODULE_DIR",
+                    "GDK_BACKEND",
+                    "GTK_THEME",
+                ] {
+                    assert_eq!(env.get(OsStr::new(key)), Some(&None), "{key}");
+                }
+                assert_eq!(super::ldconfig_command(program, []).get_envs().count(), 0);
+            }
+            assert_eq!(parent[3].1, "/tmp/.mount_Chan/usr/lib:");
+        }
+
         use super::{
             dma_buf_disabled, ldconfig_cache_with, nvidia_proprietary_driver, reexec_command,
             reexec_done, reexec_ld_path, reexec_marked, renderer_signal, NVIDIA_DRIVER_MARKERS,

@@ -463,7 +463,7 @@ impl ProbePace {
 }
 
 /// The mobile app's [`ProbePace`], shared by every connected devserver feed.
-/// Starts focused because the single-webview iOS app boots in the foreground;
+/// Starts focused because the single-webview mobile app boots in the foreground;
 /// background/foreground transitions flip focus and returning to Computers
 /// nudges a fresh ping.
 pub(crate) struct ProbePacer {

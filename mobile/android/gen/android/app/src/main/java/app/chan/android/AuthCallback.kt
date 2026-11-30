@@ -10,4 +10,5 @@ internal object AuthCallback {
     } catch (_: java.net.URISyntaxException) {
         false
     }
+
 }

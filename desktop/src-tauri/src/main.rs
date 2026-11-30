@@ -9,11 +9,14 @@ mod download;
 mod dropped_files;
 mod dropped_paths;
 mod embedded;
+mod external_open;
 mod gateway;
 mod handoff_registrations;
 mod last_window;
 mod launch_paths;
 mod launcher_panel;
+#[cfg(target_os = "linux")]
+mod linux_cli_env;
 mod linux_gui_stack;
 mod native_dialog;
 mod native_transfer;
@@ -61,7 +64,6 @@ use tauri::menu::{Menu, MenuItemBuilder, Submenu};
 #[cfg(target_os = "macos")]
 use tauri::menu::{MenuItemKind, PredefinedMenuItem, WINDOW_SUBMENU_ID};
 use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_opener::OpenerExt;
 
 use config::{ConfigStore, WindowGeometry};
 use handoff_registrations::HandoffRegistrations;
@@ -5646,6 +5648,7 @@ fn wait_for_child(child: &mut std::process::Child, timeout: std::time::Duration)
 fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         platform_os,
+        open_external_url,
         read_clipboard_text,
         write_clipboard_text,
         read_primary_selection,
@@ -5730,6 +5733,15 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+#[cfg(target_os = "linux")]
+fn cli_personality_requested(arg0: &OsStr, args: Vec<std::ffi::OsString>) -> bool {
+    args.first().is_some_and(|arg| arg == "__mcp-proxy")
+        || chan_shell::invoked_as_cs(arg0)
+        || chan_shell::invoked_as_chan(arg0)
+        || chan::invoked_as_opener(arg0)
+        || (chan::term::invoked_as_term(arg0) && chan::term::is_shell_launch(args))
+}
+
 fn main() {
     // Windows: a release chan-desktop.exe is GUI-subsystem (no console). When
     // invoked as the `chan` / `cs` CLI through a shim, reattach to the parent
@@ -5745,6 +5757,15 @@ fn main() {
     // off AppImage or when launched without a shim.
     #[cfg(unix)]
     cs_install::restore_caller_cwd();
+
+    #[cfg(target_os = "linux")]
+    if let Err(error) = linux_cli_env::prepare(cli_personality_requested(
+        &chan_shell::invoked_arg0(),
+        std::env::args_os().skip(1).collect(),
+    )) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 
     match run_hidden_mcp_proxy_if_requested() {
         Ok(true) => return,
@@ -5911,7 +5932,11 @@ fn main() {
     let state_for_setup = Arc::clone(&state);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        );
     // FreeBSD has no signed updater feed and no updater plugin.
     #[cfg(not(target_os = "freebsd"))]
     let app = app.plugin(tauri_plugin_updater::Builder::new().build());
@@ -7412,7 +7437,7 @@ fn open_about_window(app: &tauri::AppHandle) -> Result<(), String> {
 /// Open the FOCUSED workspace window's contents in the system browser. Mints a
 /// browser-affinity record for the same workspace (chan-desktop's watcher skips
 /// non-native records, so no native twin opens), composes its loopback URL with
-/// its own `?w=` / `?lib=`, and hands it to the opener plugin. A no-op when the
+/// its own `?w=` / `?lib=`, and hands it to the host link opener. A no-op when the
 /// focused window is a launcher or terminal (nothing workspace-shaped to open).
 fn open_focused_window_in_browser(app: &tauri::AppHandle) -> Result<(), String> {
     let Some(focused) = app
@@ -7453,9 +7478,12 @@ fn open_window_in_browser(app: &tauri::AppHandle, label: &str) -> Result<(), Str
     // gets its own window_id and the desktop never opens a native twin for it.
     let minted = mint_workspace_window_copy(embedded, &record, chan_server::WindowOrigin::Browser)?;
     let url = serve::browser_window_url(app, embedded.addr(), &minted)?;
-    app.opener()
-        .open_url(url.to_string(), None::<&str>)
-        .map_err(|e| format!("opening the browser window URL: {e}"))
+    external_open::open(app, url.as_str())
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    external_open::open(&app, &url)
 }
 
 /// Mint a copy of the local workspace window `source`: a record of its own
@@ -9411,6 +9439,85 @@ mod tests {
                 restore < at,
                 "the caller-cwd restore must run before {probe}"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_cli_loader_is_prepared_before_any_dispatch() {
+        let source = include_str!("main.rs");
+        let main = source.split_once("\nfn main() {").unwrap().1;
+        let main = main
+            .split_once("linux_gui_stack::prefer_system_gui_stack();")
+            .unwrap()
+            .0;
+        let prepare = main
+            .find("linux_cli_env::prepare(cli_personality_requested(")
+            .expect("CLI loader preparation");
+        assert!(
+            main[prepare..main.find("run_hidden_mcp_proxy_if_requested()").unwrap()]
+                .contains("std::process::exit(1);"),
+            "preparation failure stops dispatch"
+        );
+        assert!(main.find("cs_install::restore_caller_cwd();").unwrap() < prepare);
+        for dispatch in [
+            "run_hidden_mcp_proxy_if_requested()",
+            "run_as_cs_if_requested()",
+            "run_as_chan_if_requested()",
+        ] {
+            assert!(prepare < main.find(dispatch).unwrap(), "before {dispatch}");
+        }
+        let probe = source
+            .split_once("\nfn cli_personality_requested(")
+            .expect("shared CLI probe")
+            .1;
+        let probe = probe.split_once("\n}\n").unwrap().0;
+        for predicate in [
+            "__mcp-proxy",
+            "chan_shell::invoked_as_cs",
+            "chan_shell::invoked_as_chan",
+            "chan::invoked_as_opener",
+            "chan::term::invoked_as_term",
+            "chan::term::is_shell_launch",
+        ] {
+            assert!(probe.contains(predicate), "personality {predicate}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_cli_personalities_cover_dispatch_and_exclude_gui_launches() {
+        for stem in ["cs", "chan", "chan-files", "chan-edit", "chan-term"] {
+            assert!(
+                cli_personality_requested(OsStr::new(stem), vec![]),
+                "{stem}"
+            );
+        }
+        assert!(cli_personality_requested(
+            OsStr::new("chan-desktop"),
+            vec!["__mcp-proxy".into(), "/tmp/mcp.sock".into()]
+        ));
+        assert!(cli_personality_requested(
+            OsStr::new("chan-term"),
+            vec!["--dir=/tmp/a b".into()]
+        ));
+        for args in [vec![], vec!["--version"], vec!["/tmp/note.md"]] {
+            assert!(!cli_personality_requested(
+                OsStr::new("chan-desktop"),
+                args.into_iter().map(Into::into).collect()
+            ));
+        }
+        for args in [
+            vec!["-e", "printf", "ok"],
+            vec!["--", "printf"],
+            vec!["--hold"],
+            vec!["--title=Notes"],
+            vec!["--app-id=notes"],
+        ] {
+            assert!(!cli_personality_requested(
+                OsStr::new("chan-term"),
+                args.into_iter().map(Into::into).collect()
+            ));
         }
     }
 

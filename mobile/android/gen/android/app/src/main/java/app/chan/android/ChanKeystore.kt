@@ -4,9 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.IOException
-import java.security.GeneralSecurityException
 import java.security.KeyStore
-import java.security.MessageDigest
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -14,48 +12,29 @@ object ChanKeystore {
     private const val PROVIDER = "AndroidKeyStore"
     private const val PREFERENCES = "chan.gateway.pat.v1"
 
-    private fun entry(gateway: String): String {
-        require(gateway.isNotBlank()) { "Missing gateway identity" }
-        val digest = MessageDigest.getInstance("SHA-256").digest(gateway.toByteArray(Charsets.UTF_8))
-        return "chan.pat.v1." + digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
-    }
+    private class Storage(context: Context) : PatStorage {
+        private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
-    private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
+        override fun read(alias: String): String? = preferences.getString(alias, null)
 
-    @JvmStatic
-    @Synchronized
-    fun load(context: Context, gateway: String): String? {
-        val alias = entry(gateway)
-        val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-        try {
-            val encoded = preferences.getString(alias, null) ?: return null
-            val key = keyStore().getKey(alias, null) as? SecretKey
-                ?: throw GeneralSecurityException("Missing PAT key")
-            return PatEnvelope.open(key, alias, encoded)
-        } catch (_: GeneralSecurityException) {
-            forgetUnreadable(context, gateway)
-        } catch (_: IllegalArgumentException) {
-            forgetUnreadable(context, gateway)
-        } catch (_: ClassCastException) {
-            forgetUnreadable(context, gateway)
+        override fun write(alias: String, ciphertext: String) {
+            if (!preferences.edit().putString(alias, ciphertext).commit()) {
+                throw IOException("Cannot persist encrypted gateway PAT")
+            }
         }
-        return null
-    }
 
-    private fun forgetUnreadable(context: Context, gateway: String) {
-        try {
-            clear(context, gateway)
-        } catch (_: GeneralSecurityException) {
-            // clear removes the ciphertext before touching an unavailable keystore.
+        override fun remove(alias: String) {
+            if (!preferences.contains(alias)) return
+            if (!preferences.edit().remove(alias).commit()) {
+                throw IOException("Cannot remove encrypted gateway PAT")
+            }
         }
-    }
 
-    @JvmStatic
-    @Synchronized
-    fun store(context: Context, gateway: String, pat: String) {
-        require(pat.isNotEmpty()) { "Empty gateway PAT" }
-        val alias = entry(gateway)
-        val key = keyStore().getKey(alias, null) as? SecretKey ?: KeyGenerator
+        override fun key(alias: String): SecretKey? = keyStore().getKey(alias, null) as? SecretKey
+        override fun deleteKey(alias: String) = keyStore().deleteEntry(alias)
+
+        override fun newKey(alias: String): SecretKey = KeyGenerator
             .getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER).run {
                 init(KeyGenParameterSpec.Builder(
                     alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
@@ -66,21 +45,17 @@ object ChanKeystore {
                     .build())
                 generateKey()
             }
-        val encoded = PatEnvelope.seal(key, alias, pat)
-        if (!context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
-                .putString(alias, encoded).commit()) {
-            throw IOException("Cannot persist encrypted gateway PAT")
-        }
     }
 
     @JvmStatic
     @Synchronized
-    fun clear(context: Context, gateway: String) {
-        val alias = entry(gateway)
-        if (!context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
-                .remove(alias).commit()) {
-            throw IOException("Cannot remove encrypted gateway PAT")
-        }
-        keyStore().deleteEntry(alias)
-    }
+    fun load(context: Context, account: String): String? = PatStore(Storage(context)).load(account)
+
+    @JvmStatic
+    @Synchronized
+    fun store(context: Context, account: String, pat: String) = PatStore(Storage(context)).store(account, pat)
+
+    @JvmStatic
+    @Synchronized
+    fun clear(context: Context, account: String) = PatStore(Storage(context)).clear(account)
 }

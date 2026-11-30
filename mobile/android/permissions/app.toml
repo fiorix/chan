@@ -22,6 +22,11 @@ description = "Enables the mobile_back_to_computers command (back-to-Computers n
 commands.allow = ["mobile_back_to_computers"]
 
 [[permission]]
+identifier = "allow-open-external-url"
+description = "Opens an http, https, mailto or tel link with the device's registered application."
+commands.allow = ["open_external_url"]
+
+[[permission]]
 identifier = "allow-native-vocabulary"
 description = "Enables the native_vocabulary command (the granted command list plus build identity)."
 commands.allow = ["native_vocabulary"]

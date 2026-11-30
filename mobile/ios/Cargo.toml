@@ -15,9 +15,6 @@ name = "app"
 path = "src/lib.rs"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-[features]
-test-support = ["tauri/test"]
-
 [build-dependencies]
 tauri-build = { workspace = true, features = ["config-json5"] }
 

@@ -1044,11 +1044,23 @@ dependencies = [
 name = "chan-android"
 version = "0.136.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chan-mobile",
+ "chan-wireguard",
+ "chan-workspace",
  "jni 0.21.1",
  "ndk-context",
+ "reqwest 0.12.28",
+ "rust-embed",
+ "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
 ]
 
 [[package]]
@@ -1194,7 +1206,6 @@ version = "0.136.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "chan-ios",
  "chan-server",
  "chan-tls",
  "chan-wireguard",
@@ -1215,7 +1226,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
- "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
  "url",
