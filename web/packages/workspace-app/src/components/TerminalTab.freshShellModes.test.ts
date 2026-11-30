@@ -8,20 +8,6 @@ import { describe, expect, test } from "vitest";
 import { FRESH_SHELL_RESET_MODES } from "../terminal/freshShellReset";
 
 describe("the fresh-shell reset list", () => {
-  test("the tab recognizes both library recovery suffix heads", () => {
-    const rust = readFileSync("../../../crates/chan-library/src/terminal_sessions.rs", "utf8");
-    const prelude = rust.match(/fn private_mode_recovery_prelude\([\s\S]*?\n    }/)?.[0];
-    expect(prelude, "library recovery prelude found").toBeDefined();
-    const serverHeads = [...prelude!.matchAll(/b"([^"\n]+)"\.to_vec\(\)/g)].map(match => match[1]!);
-    expect(serverHeads, "one head per screen").toHaveLength(2);
-
-    const tab = readFileSync("src/components/TerminalTab.svelte", "utf8");
-    const heads = tab.match(/const recoveryHeads = \[([^\]]+)\];/)?.[1];
-    expect(heads, "tab recovery heads found").toBeDefined();
-    const tabHeads = [...heads!.matchAll(/"([^"\n]+)"/g)].map(match => match[1]!);
-    expect(tabHeads.sort()).toEqual(serverHeads.sort());
-  });
-
   test("matches the server's tracked set", () => {
     // Contract: a mode the server tracks is a mode the reset clears. The
     // output scanner and the restore import filter on the const (`terminal_sessions.rs`,

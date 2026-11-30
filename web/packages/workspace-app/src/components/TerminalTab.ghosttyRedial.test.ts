@@ -1047,10 +1047,11 @@ describe("a reconciling answer that names its replay's start screen", () => {
       screen: "main", alternateFlags: 1, mainFlags: 0,
     });
     await output(third, LOST_PLAIN_SUFFIX);
-    expect(tab.keyboardProtocol?.kitty, "the suffix abandons only the alternate protocol before ready").toMatchObject({
+    expect(tab.keyboardProtocol?.kitty.alternateFlags, "cleanup waits for ready").toBe(1);
+    await receive(third, READY);
+    expect(tab.keyboardProtocol?.kitty, "ready abandons only the alternate protocol").toMatchObject({
       screen: "main", alternateFlags: 0, alternateStack: [], mainFlags: 0,
     });
-    await receive(third, READY);
   });
 
   test("an answer that names no start screen draws the replay on the view's own screen, as it always did", async () => {

@@ -255,16 +255,11 @@ test.each([1, 8])("a lossy recovery clears alternate flags %s and its stack befo
   const replay = "RECOVERED\r\n";
   await receive(socket, session(view.cursor + 20 + replay.length, replay.length, 20, GENERATION, "normal"));
   await output(socket, replay);
-  if (flags === 1) {
-    const split = NORMAL_SUFFIX.indexOf("l");
-    await output(socket, NORMAL_SUFFIX.slice(0, split));
-    expect(view.tab.keyboardProtocol!.kitty.alternateStack, "a partial suffix has not reconciled the state").toEqual([0, 4]);
-    await output(socket, NORMAL_SUFFIX.slice(split));
-  } else {
-    await output(socket, NORMAL_SUFFIX);
-  }
-  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags, "reconciliation completes before ready").toBe(0);
+  await output(socket, NORMAL_SUFFIX);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags, "cleanup waits for ready").toBe(flags);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
   await ready(socket);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
   expect(ghosttyAlternateScreen(view.term)).toBe(false);
   expect(rows(view.term).filter(row => row === "RECOVERED")).toHaveLength(1);
   expect(view.tab.keyboardProtocol!.kitty.mainFlags).toBe(1);
@@ -286,9 +281,12 @@ test("a cut after the recovery suffix cannot restore abandoned alternate keyboar
   await receive(socket, session(end, replay.length, 20, GENERATION, "normal"));
   await output(socket, replay);
   await output(socket, NORMAL_SUFFIX);
-  // No ready: the next dial must retain the parsed reconciliation.
+  // The next session frame settles cleanup when the suffix arrived but ready did not.
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
   const next = await redial(socket, end);
   await receive(next, session(end, 0));
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags, "the non-reconciling answer settles the pending clear").toBe(0);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
   await ready(next);
   await output(next, "\x1b[?1049h\x1b[?u");
   expect.soft(inputs(next).at(-1)).toBe("\x1b[?0u");
@@ -323,74 +321,54 @@ test("a lossy replay starting normal preserves the alternate protocol when its s
   expect(shiftEnter(view.term, socket)).toEqual(["\x1b[13;2u"]);
 });
 
-test.each([1, 2, 21, NORMAL_SUFFIX.length - 1])("a cut at suffix byte %s re-asks the loss before clearing alternate state", async (split) => {
+test("a cut before the recovery suffix keeps alternate cleanup pending across a reconciling answer", async () => {
   const view = await alternateView(8);
   const socket = await redial(view.socket, view.cursor);
   const replay = "RECOVERED\r\n";
   const end = view.cursor + 20 + replay.length;
   await receive(socket, session(end, replay.length, 20, GENERATION, "normal"));
-  await output(socket, replay + NORMAL_SUFFIX.slice(0, split));
+  await output(socket, replay);
+  expect(ghosttyAlternateScreen(view.term)).toBe(false);
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
   const next = await redial(socket, view.cursor);
   await receive(next, session(end, replay.length, 20, GENERATION, "normal"));
-  // Repeated raw bytes are skipped; the suffix cancels its partial predecessor.
-  for (const byte of replay + NORMAL_SUFFIX) await output(next, byte);
+  await output(next, replay);
+  await output(next, NORMAL_SUFFIX);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
+  await ready(next);
   expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
   expect(rows(view.term).filter(row => row === "RECOVERED")).toHaveLength(1);
-  await ready(next);
   await output(next, "\x1b[?1049h\x1b[?u");
   expect(inputs(next).at(-1)).toBe("\x1b[?0u");
 });
 
-test("a completed suffix clears the reset-replay snapshot before a replacement cut", async () => {
-  const view = await alternateView(8);
-  const socket = await redial(view.socket, view.cursor);
-  const replay = "RECOVERED\r\n";
-  // An older server's lossy predecessor answer carries no RIS. Generation
-  // mismatch alone must not synthesize one, but its suffix still reconciles.
-  await receive(socket, session(replay.length, replay.length, 20, GENERATION + 1, "normal"));
-  await output(socket, replay + NORMAL_SUFFIX);
-  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
-  socket.close();
-  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
-  const next = TerminalSocket.all.at(-1)!;
-  expect(dial(next)).toEqual({ since: "0", generation: null });
-  next.onopen?.();
-  await receive(next, session(replay.length, replay.length, 0, GENERATION + 1));
-  await output(next, replay);
-  await ready(next);
-  await output(next, "\x1b[?1049h\x1b[?u");
-  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
-  expect(inputs(next).at(-1)).toBe("\x1b[?0u");
-  expect(shiftEnter(view.term, next)).toEqual(["\n"]);
-});
-
-test("suffix cleanup keeps modifyOtherKeys and runs before following output in the same frame", async () => {
+test("ready cleanup keeps modifyOtherKeys and precedes the next program's output", async () => {
   const view = await alternateView(8);
   const mode = "\x1b[>4;2m";
   await output(view.socket, mode);
   const cursor = view.cursor + mode.length;
   const socket = await redial(view.socket, cursor);
   await receive(socket, session(cursor + 20, 0, 20, GENERATION, "normal"));
-  await output(socket, NORMAL_SUFFIX + "\x1b[?1049h\x1b[>1u");
+  await output(socket, NORMAL_SUFFIX);
   await ready(socket);
+  await output(socket, "\x1b[?1049h\x1b[>1u");
   expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(1);
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
   expect(view.tab.keyboardProtocol!.xtermModifyOtherKeys).toBe(2);
   expect(view.tab.keyboardProtocol!.kitty.mainFlags).toBe(1);
 });
 
-test("an older answer without replay_bytes retains legacy alternate keyboard behavior", async () => {
+test("an answer without replay_bytes clears abandoned alternate state at ready", async () => {
   const view = await alternateView(8);
   const socket = await redial(view.socket, view.cursor);
-  const { replay_bytes: _replayBytes, ...legacy } = session(view.cursor + 20, 0, 20, GENERATION, "normal");
-  await receive(socket, legacy);
+  const { replay_bytes: _replayBytes, ...withoutReplayBytes } = session(view.cursor + 20, 0, 20, GENERATION, "normal");
+  await receive(socket, withoutReplayBytes);
   await output(socket, NORMAL_SUFFIX);
   await ready(socket);
   await output(socket, "\x1b[?1049h\x1b[?u");
-  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
-  expect(inputs(socket).at(-1)).toBe("\x1b[?8u");
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
+  expect(inputs(socket).at(-1)).toBe("\x1b[?0u");
 });
 
 test("a remount after a live restart keeps the new program's modes", async () => {
@@ -449,7 +427,8 @@ test("a lossy recovery of a view already on normal keeps the alternate stack", a
   const socket = await redial(view.socket, prefix.length);
   const replay = "RECOVERED\r\n";
   await receive(socket, session(prefix.length + 20 + replay.length, replay.length, 20, GENERATION, "normal"));
-  await output(socket, replay + NORMAL_SUFFIX);
+  await output(socket, replay);
+  await output(socket, NORMAL_SUFFIX);
   await ready(socket);
   expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
@@ -461,8 +440,9 @@ test("a lossy recovery on the live socket clears the abandoned alternate state",
   await receive(view.socket, session(view.cursor + 20 + replay.length, replay.length, 20, GENERATION, "normal"));
   await output(view.socket, replay);
   await output(view.socket, NORMAL_SUFFIX);
-  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags, "before ready").toBe(0);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags, "cleanup waits for ready").toBe(8);
   await ready(view.socket);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
   expect(ghosttyAlternateScreen(view.term)).toBe(false);
   await output(view.socket, "\x1b[?1049hNEXT\x1b[?u");
   expect.soft(inputs(view.socket).at(-1)).toBe("\x1b[?0u");

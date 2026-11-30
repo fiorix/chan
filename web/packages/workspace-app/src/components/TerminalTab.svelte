@@ -174,7 +174,7 @@
     loadGhosttyKit,
     type GhosttyKit,
   } from "../terminal/backend";
-  import { FRESH_SHELL_RESET_MODES, freshShellResetSequence, trackedModesOffSequence } from "../terminal/freshShellReset";
+  import { freshShellResetSequence, trackedModesOffSequence } from "../terminal/freshShellReset";
   import { replayScreenOf, replayScreenSwitch, type ReplayScreen } from "../terminal/replayScreen";
   import { FindAnnouncer } from "../terminal/findAnnouncer";
   import { GhosttyViewportController } from "../terminal/ghosttyViewport";
@@ -625,9 +625,16 @@
   // the reset write's callback restores once the protocol observer has read
   // the reset and before the first ring byte is parsed.
   let keyboardProtocolBeforeReplay: TerminalKeyboardProtocolState | null = null;
-  // A cut before the suffix must remember the abandoned alternate screen,
+  // A cut before ready must remember the abandoned alternate screen,
   // even if the replay's starting-screen switch already left it.
   let pendingAlternateRecovery = false;
+  function finishAlternateRecovery(): void {
+    if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
+      tab.keyboardProtocol.kitty.alternateFlags = 0;
+      tab.keyboardProtocol.kitty.alternateStack = [];
+    }
+    pendingAlternateRecovery = false;
+  }
   let pendingPromptSeed = "";
   let promptSeedSent = false;
   let terminalCwdAbs: string | null = $state(null);
@@ -1689,49 +1696,6 @@
     // The screen the replay starts on, switched to after the reset that a
     // reset replay starts with.
     let screenBeforeReplay: ReplayScreen | null = null;
-    let recoverySuffix: {
-      rawRemaining: number;
-      head: string;
-      remaining: number | null;
-    } | null = null;
-    // private_mode_recovery_prelude emits one of these heads, then one CSI
-    // per tracked mode. Enable/disable order varies, but their byte count
-    // does not. Count raw bytes before filtering and finish only after the
-    // entire suffix is parsed, including when a WebSocket splits its CSI.
-    const recoveryHeads = ["\x18\x1b7\x1b[?1049;1047;47l", "\x18\x1b[?1047h"];
-    const recoveryModeBytes = FRESH_SHELL_RESET_MODES.reduce((n, mode) => n + `\x1b[?${mode}l`.length, 0);
-    function recoverySuffixEnd(bytes: Uint8Array): number | null {
-      const suffix = recoverySuffix;
-      if (!suffix) return null;
-      let at = Math.min(bytes.length, suffix.rawRemaining);
-      suffix.rawRemaining -= at;
-      while (at < bytes.length && suffix.remaining === null) {
-        suffix.head += String.fromCharCode(bytes[at++]!);
-        if (recoveryHeads.includes(suffix.head)) suffix.remaining = recoveryModeBytes;
-        else if (!recoveryHeads.some(head => head.startsWith(suffix.head))) {
-          recoverySuffix = null;
-          return null;
-        }
-      }
-      if (suffix.remaining === null) return null;
-      const take = Math.min(bytes.length - at, suffix.remaining);
-      suffix.remaining -= take;
-      return suffix.remaining === 0 ? at + take : null;
-    }
-    function finishRecoverySuffix(): void {
-      recoverySuffix = null;
-      if (continuingReplay) continuingReplay.lossFrom = null;
-      if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
-        // Update the reset-replay snapshot as well: a later cut must not
-        // restore the alternate stack that the suffix just abandoned.
-        for (const protocol of [tab.keyboardProtocol, keyboardProtocolBeforeReplay]) {
-          if (!protocol) continue;
-          protocol.kitty.alternateFlags = 0;
-          protocol.kitty.alternateStack = [];
-        }
-      }
-      pendingAlternateRecovery = false;
-    }
     pendingPromptSeed = reattaching ? "" : (tab.seedInput ?? "");
     promptSeedSent = false;
     // On a live socket reconnect the terminal still shows the screen it had
@@ -1814,7 +1778,6 @@
         // generation's reset) are no stream bytes either: a socket that ends
         // before that frame leaves the cursor where the view's stream is.
         if (dialSawSession && !attachReplayActive) receivedSeq += bytes.length;
-        const suffixEnd = recoverySuffixEnd(bytes);
         let repeated = 0;
         let written = bytes;
         const replay = attachReplayActive ? continuingReplay : null;
@@ -1822,8 +1785,8 @@
           const at = replay.start + replay.taken;
           const raw = Math.min(bytes.length, replay.length - replay.taken);
           replay.taken += raw;
-          // An unmarked older answer retains its existing suffix handling.
-          if (raw < bytes.length && !recoverySuffix) replay.lossFrom = null;
+          // The server sends the suffix in one message after raw replay.
+          if (raw < bytes.length) replay.lossFrom = null;
           repeated = Math.min(raw, Math.max(0, replay.parsed - at));
           if (repeated > 0) written = bytes.subarray(repeated);
           if (written.length === 0) return;
@@ -1849,13 +1812,7 @@
           });
           screenBeforeReplay = null;
         }
-        if (suffixEnd !== null) {
-          const end = suffixEnd - repeated;
-          writePtyOutput(written.subarray(0, end), attachPtyWriteOrigin(), finishRecoverySuffix);
-          if (end < written.length) writePtyOutput(written.subarray(end), attachPtyWriteOrigin());
-        } else {
-          writePtyOutput(written, attachPtyWriteOrigin());
-        }
+        writePtyOutput(written, attachPtyWriteOrigin());
         recordOutputActivity();
         maybeSeedPrompt();
         return;
@@ -1878,8 +1835,8 @@
       if (frame.type === "ready") {
         resetBeforeReplay = false;
         attachReplayActive = false;
-        recoverySuffix = null;
-        pendingAlternateRecovery = false;
+        // The synchronous writer has parsed every replay/suffix message.
+        finishAlternateRecovery();
         cut = null;
         suppressAttachReplayGeneratedReplies = false;
         statusDetail = `${frame.cols}x${frame.rows}`;
@@ -1932,12 +1889,16 @@
                 ? { since: receivedSeq, parsed: receivedSeq }
                 : undefined;
         const replayLength = frame.replay_bytes;
+        // Mirrors attach_resuming_with_progress's `reconciles` in
+        // chan-library/src/terminal_sessions.rs, and the live recovery
+        // in chan-server/src/routes/terminal.rs. Change both sides together.
         const reconciles = (frame.missed_bytes ?? 0) > 0 && frame.id === priorId &&
           (firstOnDial ? (liveResumeSince ?? 0) > 0 : receivedSeq > 0);
-        recoverySuffix = reconciles && Number.isSafeInteger(replayLength) && replayLength! >= 0
-          ? { rawRemaining: replayLength!, head: "", remaining: null } : null;
-        pendingAlternateRecovery = recoverySuffix !== null &&
-          (pendingAlternateRecovery || tab.keyboardProtocol?.kitty.screen === "alternate");
+        if (reconciles) {
+          pendingAlternateRecovery ||= tab.keyboardProtocol?.kitty.screen === "alternate";
+        } else {
+          finishAlternateRecovery();
+        }
         continuingReplay =
           continued && typeof replayLength === "number"
             ? {
@@ -1974,9 +1935,9 @@
             protocolGeneration! < 0 || protocolGeneration !== frame.generation);
         if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
         // A cut replay restores its validated starting protocol. A changed
-        // echoed generation takes the state after the server's reset. An
-        // older server can send a lossy replacement without RIS; preserve
-        // what that peer left, since generation alone is no reset command.
+        // echoed generation takes the state after the server's reset. A
+        // server can send a lossy answer without RIS; preserve what that
+        // peer left, since generation alone is no reset command.
         if (
           tab.keyboardProtocol &&
           (resetFreshProtocol || cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
@@ -2456,7 +2417,6 @@
   function writePtyOutput(
     bytes: Uint8Array,
     origin: PtyWriteOrigin = "live",
-    onComplete?: () => void,
   ): void {
     if (!term || !termWriter) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
@@ -2464,12 +2424,9 @@
     // server ring cursor / missed_bytes math never sees filtered lengths.
     if (mouseFilter) {
       bytes = mouseFilter.push(bytes);
-      if (bytes.length === 0) {
-        onComplete?.();
-        return;
-      }
+      if (bytes.length === 0) return;
     }
-    writeParsedPtyOutput(bytes, origin, onComplete);
+    writeParsedPtyOutput(bytes, origin);
   }
 
   function writeParsedPtyOutput(
