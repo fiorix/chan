@@ -1,4 +1,4 @@
-//! Connected-devserver window feed (`/api/library/windows/watch`) for `chan-ios`.
+//! Connected-devserver window feed (`/api/library/windows/watch`) for mobile.
 //!
 //! Streams window and tmux updates from a connected gateway devserver and
 //! measures round-trip reply times and missed pings through
@@ -24,8 +24,14 @@ const FEED_PING_INTERVAL: Duration = Duration::from_secs(30);
 const FEED_MAX_MISSED: u32 = 2;
 const FEED_UNREACHABLE_AFTER: u32 = 2;
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WARN_EVERY: Duration = Duration::from_secs(5 * 60);
 const FEED_PING_FRAME: &str = r#"{"type":"ping"}"#;
+
+fn next_reconnect_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(RECONNECT_BACKOFF_MAX)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -119,6 +125,19 @@ fn ws_http_status(e: &tokio_tungstenite::tungstenite::Error) -> Option<u16> {
 }
 
 async fn ws_connect(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<GatewayWs, tokio_tungstenite::tungstenite::Error> {
+    tokio::time::timeout(CONNECT_TIMEOUT, ws_connect_inner(request))
+        .await
+        .map_err(|_| {
+            tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "devserver window feed connection timed out",
+            ))
+        })?
+}
+
+async fn ws_connect_inner(
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> Result<GatewayWs, tokio_tungstenite::tungstenite::Error> {
     let connector = crate::devserver::ws_connector()
@@ -483,6 +502,7 @@ pub(crate) fn spawn_rostered_devserver_feed(
         let mut last_warn: Option<std::time::Instant> = None;
         let mut ever_saw_frame = false;
         let mut dead_rounds = 0u32;
+        let mut reconnect_backoff = RECONNECT_BACKOFF;
         let mut resync = std::pin::pin!(state.devserver_poll_resync.notified());
         resync.as_mut().enable();
         loop {
@@ -499,6 +519,12 @@ pub(crate) fn spawn_rostered_devserver_feed(
                 continue;
             }
             let suspend_gen = crate::rostered_devserver_poll_suspend_generation(&state);
+            #[cfg(test)]
+            state
+                .feed_connect_starts
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
             let saw_frame = AtomicBool::new(false);
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -512,9 +538,11 @@ pub(crate) fn spawn_rostered_devserver_feed(
             {
                 continue;
             }
-            if saw_frame.load(Ordering::Relaxed) {
+            let received_frame = saw_frame.load(Ordering::Relaxed);
+            if received_frame {
                 ever_saw_frame = true;
                 dead_rounds = 0;
+                reconnect_backoff = RECONNECT_BACKOFF;
             } else if ever_saw_frame {
                 dead_rounds = dead_rounds.saturating_add(1);
                 if dead_rounds >= FEED_UNREACHABLE_AFTER
@@ -548,7 +576,11 @@ pub(crate) fn spawn_rostered_devserver_feed(
                     resync.set(state.devserver_poll_resync.notified());
                     resync.as_mut().enable();
                 }
-                _ = tokio::time::sleep(RECONNECT_BACKOFF) => {}
+                _ = tokio::time::sleep(reconnect_backoff) => {
+                    if !received_frame {
+                        reconnect_backoff = next_reconnect_backoff(reconnect_backoff);
+                    }
+                }
             }
         }
     };
@@ -557,6 +589,11 @@ pub(crate) fn spawn_rostered_devserver_feed(
         tauri::async_runtime::spawn(scope.run(task));
         return;
     }
+    #[cfg(test)]
+    {
+        tokio::spawn(task);
+    }
+    #[cfg(not(test))]
     tauri::async_runtime::spawn(task);
 }
 
@@ -564,6 +601,181 @@ pub(crate) fn spawn_rostered_devserver_feed(
 mod tests {
     use super::*;
     use crate::connection_health::ProbePacer;
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_feed_loop_uses_growing_reconnect_delays() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let origin = format!("http://127.0.0.1:{port}");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let gateway = crate::devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin,
+            "pat-feed".into(),
+        );
+        gateway.seed_fresh_session_for_test("csrf-feed");
+        let conn = DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: String::new(),
+            name: "offline".into(),
+            gateway: Some(Box::new(gateway)),
+        };
+        let id = "gw:offline".to_string();
+        state.devservers.set(id.clone(), conn.clone());
+        let cancel = CancellationToken::new();
+        spawn_rostered_devserver_feed(
+            Arc::clone(&state),
+            id,
+            conn,
+            Arc::new(Mutex::new(DevserverWindowSnapshot::default())),
+            cancel.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while state.feed_connect_starts.lock().unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("three failed feed attempts");
+        cancel.cancel();
+        let starts = state.feed_connect_starts.lock().unwrap();
+        let gaps = starts[..4]
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>();
+        for (actual, expected) in gaps.into_iter().zip([
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+        ]) {
+            assert!(
+                actual >= expected && actual <= expected + Duration::from_millis(500),
+                "retry gap {actual:?} misses {expected:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn feed_frame_resets_the_loop_reconnect_delay() {
+        use futures::SinkExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let server = tokio::spawn(async move {
+            // Two failed connects grow the delay before this one-frame watch
+            // opens; the next reconnect must start over at the minimum.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"windows":[],"tmux_connections":[]}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+        let origin = format!("http://127.0.0.1:{port}");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let gateway = crate::devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin,
+            "pat-feed".into(),
+        );
+        gateway.seed_fresh_session_for_test("csrf-feed");
+        let conn = DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: String::new(),
+            name: "one-frame".into(),
+            gateway: Some(Box::new(gateway)),
+        };
+        let id = "gw:one-frame".to_string();
+        state.devservers.set(id.clone(), conn.clone());
+        let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::default()));
+        state
+            .devserver_feed
+            .register_windows(id.clone(), Arc::clone(&snapshot));
+        let cancel = CancellationToken::new();
+        spawn_rostered_devserver_feed(Arc::clone(&state), id, conn, snapshot, cancel.clone());
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while state.feed_connect_starts.lock().unwrap().len() < 5 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("two failures, a frame, and two more attempts");
+        cancel.cancel();
+        server.await.unwrap();
+        let starts = state.feed_connect_starts.lock().unwrap();
+        let gaps = starts[..5]
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>();
+        for (actual, expected) in gaps.into_iter().zip([
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ]) {
+            assert!(
+                actual >= expected && actual <= expected + Duration::from_millis(500),
+                "retry gap {actual:?} misses {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_and_caps() {
+        assert_eq!(
+            next_reconnect_backoff(RECONNECT_BACKOFF),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_reconnect_backoff(Duration::from_secs(16)),
+            RECONNECT_BACKOFF_MAX
+        );
+        assert_eq!(
+            next_reconnect_backoff(RECONNECT_BACKOFF_MAX),
+            RECONNECT_BACKOFF_MAX
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_watch_handshake_has_its_own_deadline() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let request = format!("ws://127.0.0.1:{port}/watch")
+            .into_client_request()
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(11), ws_connect(request)).await;
+        assert!(matches!(
+            result,
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Io(error)))
+                if error.kind() == std::io::ErrorKind::TimedOut
+        ));
+        server.abort();
+    }
 
     #[derive(Default)]
     struct FixedClock {

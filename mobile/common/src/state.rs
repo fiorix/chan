@@ -1,4 +1,4 @@
-//! Process-wide state for the iOS app, plus the connected-devserver
+//! Process-wide state for a mobile app, plus the connected-devserver
 //! feed the embedded host merges into the launcher surface.
 //!
 //! One `Arc<AppState>` is built at boot over the shared config store and
@@ -6,7 +6,7 @@
 //! task; background runtime owners need the same handle Tauri commands
 //! get, which is why the state is shared by `Arc` rather than owned by
 //! the builder. The desktop's watcher, window-geometry, handoff, and
-//! updater state has no iOS counterpart (single webview, OS-owned
+//! updater state has no mobile counterpart (single webview, OS-owned
 //! lifecycle) and is not carried here.
 
 use std::collections::{HashMap, HashSet};
@@ -27,8 +27,12 @@ pub type DevserverReconnectHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Process-wide state. Shared via `Arc` because Tauri commands and
 /// background runtime owners need the same state handle.
 pub struct AppState {
+    pub(crate) platform: OnceLock<Arc<dyn crate::MobilePlatform>>,
     pub(crate) selected_wireguard: Mutex<Option<crate::wireguard::Selected>>,
     pub(crate) navigation_epoch: AtomicU64,
+    /// Last committed URL for the single main WebView. Back handlers may run
+    /// on Android's Java UI thread and must not call the blocking URL getter.
+    pub(crate) main_url: Mutex<Option<url::Url>>,
     /// Shared config handle. An `Arc<Mutex<...>>` (not a bare `Mutex`)
     /// so the launcher's config registries, installed into the embedded
     /// host, write the SAME config the app's own commands read: every
@@ -74,7 +78,6 @@ pub struct AppState {
     native_policy_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// WebKit writes can finish after their caller times out. Exact-origin
     /// serialization survives replacement of the native connection.
-    #[cfg(any(target_os = "ios", test))]
     native_cookie_writers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Monotonic policy generation per synthesized row. Connect
     /// captures it before entry work and rechecks it immediately
@@ -132,6 +135,12 @@ pub struct AppState {
     /// foreground resume, so workspace, window, and tmux caches refresh as
     /// soon as mobile polling unpauses instead of waiting out the poll timer.
     pub(crate) devserver_poll_resync: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) devserver_poll_processed: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) feed_connect_starts: Mutex<Vec<tokio::time::Instant>>,
+    #[cfg(test)]
+    pub(crate) resume_error: Mutex<Option<String>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
     /// poll tasks on disconnect or replacement.
     devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
@@ -144,8 +153,10 @@ impl AppState {
     /// devserver flows.
     pub(crate) fn with_store(store: Arc<Mutex<ConfigStore>>) -> Self {
         Self {
+            platform: OnceLock::new(),
             selected_wireguard: Mutex::new(None),
             navigation_epoch: AtomicU64::new(0),
+            main_url: Mutex::new(None),
             store,
             embedded: OnceLock::new(),
             devservers: Arc::new(DevserverConns::default()),
@@ -154,7 +165,6 @@ impl AppState {
             control_terminal_runs: Mutex::new(HashMap::new()),
             control_terminal_dead: Mutex::new(HashSet::new()),
             native_policy_locks: Mutex::new(HashMap::new()),
-            #[cfg(any(target_os = "ios", test))]
             native_cookie_writers: Mutex::new(HashMap::new()),
             native_policy_generations: Mutex::new(HashMap::new()),
             devserver_remove_hook: Arc::new(OnceLock::new()),
@@ -167,6 +177,12 @@ impl AppState {
             pending_show_card: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            devserver_poll_processed: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            feed_connect_starts: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            resume_error: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
     }
@@ -190,9 +206,24 @@ impl AppState {
         }
     }
 
+    /// Retire a connection and its background work as one state transition.
+    pub(crate) fn remove_devserver(&self, id: &str) -> Option<crate::devserver::DevserverConn> {
+        let removed = self.devservers.remove(id);
+        self.cancel_devserver(id);
+        self.devserver_feed.forget(id);
+        removed
+    }
+
     /// The embedded local server, once `.setup()` has started it.
     pub(crate) fn embedded(&self) -> Option<&EmbeddedServer> {
         self.embedded.get()
+    }
+
+    pub(crate) fn platform(&self) -> Result<&dyn crate::MobilePlatform, String> {
+        self.platform
+            .get()
+            .map(Arc::as_ref)
+            .ok_or_else(|| "mobile platform is not initialized".to_string())
     }
 
     pub(crate) fn native_policy_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -205,7 +236,6 @@ impl AppState {
         )
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn cookie_writer(
         &self,
         origin: &str,

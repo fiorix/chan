@@ -213,7 +213,8 @@ struct GatewayState {
 }
 
 #[derive(Default)]
-pub(super) struct GatewayAttempt {
+/// Opaque identity and cancellation state for one gateway connect attempt.
+pub struct GatewayAttempt {
     cancel: CancellationToken,
     credentials: Mutex<CredentialCommit>,
     kept: std::sync::atomic::AtomicBool,

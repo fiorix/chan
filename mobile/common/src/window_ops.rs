@@ -183,38 +183,24 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             let _ =
                 reply.send(crate::forget_devserver_workspace_impl(&state, id, prefix, force).await);
         }
-        #[cfg(not(target_os = "ios"))]
+        // Mobile does not open local workspaces through a folder picker.
         DesktopWindowOp::PickFolder { reply } => {
-            // The launcher's New-Workspace "Browse..." button fires this over the
-            // bridge to get a real native folder dialog. The picker is async-
-            // callback based and Tauri dialogs must run on the main thread, so the
-            // `on_main` hop only SCHEDULES the dialog; the chosen path (or cancel)
-            // completes the oneshot from the picker callback. `Ok(None)` = the
-            // user cancelled.
-            let app2 = app.clone();
-            let scheduled = on_main(&app, move || {
-                use tauri_plugin_dialog::DialogExt;
-                app2.dialog().file().pick_folder(move |chosen| {
-                    let path = chosen
-                        .and_then(|fp| fp.into_path().ok())
-                        .map(|p| p.to_string_lossy().into_owned());
-                    let _ = reply.send(Ok(path));
-                });
-            })
-            .await;
-            if let Err(e) = scheduled {
-                // The reply moved into the picker callback; if SCHEDULING the
-                // dialog failed nothing completes it, and the dropped sender maps
-                // to an error server-side.
-                tracing::warn!(error = %e, "scheduling the folder picker failed");
-            }
+            answer_pick_folder(reply);
         }
-        // iOS has no folder picker: local workspaces are not an iOS story, so
-        // the launcher's Browse answers like a cancelled dialog.
-        #[cfg(target_os = "ios")]
-        DesktopWindowOp::PickFolder { reply } => {
-            let _ = reply.send(Ok(None));
-        }
+    }
+}
+
+fn answer_pick_folder(reply: tokio::sync::oneshot::Sender<Result<Option<String>, String>>) {
+    let _ = reply.send(Ok(None));
+}
+
+#[cfg(test)]
+mod mobile_picker_tests {
+    #[tokio::test]
+    async fn pick_folder_answers_no_mobile_folder() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        super::answer_pick_folder(reply);
+        assert_eq!(answer.await.unwrap(), Ok(None));
     }
 }
 
@@ -475,18 +461,24 @@ mod tests {
         }
     }
 
-    /// iOS boots the bridge consumer: ios.rs setup takes the window-ops
-    /// receiver and spawns window_ops::run, or every gateway bridge op
-    /// sits unread while its handler awaits a reply forever. Pinned in
-    /// source: ios::run blocks on the Tauri event loop, so no host test
-    /// can drive the setup itself.
+    /// Mobile boot takes the bridge receiver and spawns its consumer, or
+    /// every gateway bridge op sits unread while its handler awaits a reply.
+    /// The platform entry also keeps its back gesture on the live WebView.
     #[test]
     fn ios_setup_spawns_the_window_ops_consumer() {
-        const IOS_RS: &str = include_str!("ios.rs");
+        const BOOT_RS: &str = include_str!("boot.rs");
         for required in [
             "take_window_ops_rx()",
             "window_ops::run(",
             "connect_rostered_devserver(",
+        ] {
+            assert!(
+                BOOT_RS.contains(required),
+                "mobile boot must contain {required}"
+            );
+        }
+        const IOS_RS: &str = include_str!("../../ios/src/ios.rs");
+        for required in [
             "with_webview",
             "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",
         ] {
