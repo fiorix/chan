@@ -23,7 +23,9 @@ Read at `a66aa5b7d`, by reading.
 ## Boundaries
 
 - A new contract in `scripts/check-build-matrix.py`, reusing its workflow readers, and its cases in `scripts/test-check-build-matrix.py`.
-- Not changed: the pinned version or any install step. Whether every job that bundles installs the CLI before it bundles is a wider check; it is in scope only if it falls out of the same reader without a new parser.
+- Not changed: the pinned version or any install step. Per-job coverage of CLI installation before bundling is out of scope for this pin-equality reader; checking that ordering needs a job-level workflow contract.
+
+The text reader catches global assignments in `desktop/Makefile`, with any operator including `:::=`, and the named workflow install bypasses. Target-specific or pattern-specific assignments, included files, Make `define`/`eval`, an altered `--version` argument on the Makefile's own install command, and alternate installer spellings (`cargo +stable install`, multiline or `--git` installs, a separate `cargo-binstall` binary, or npm CLI) remain an open class. A job-level executable check is needed if the contract expands beyond pin equality.
 
 ## Acceptance
 

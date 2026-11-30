@@ -29,7 +29,7 @@ FROM ubuntu
 # bundle fails at the very end with "xdg-mime binary not found").
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential pkg-config curl ca-certificates git file \
+        build-essential pkg-config curl python3 ca-certificates git file \
         desktop-file-utils xdg-utils \
         nodejs npm \
         libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \

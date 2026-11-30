@@ -3,10 +3,7 @@
 use std::net::SocketAddr;
 
 pub(crate) fn require_supported_version(major: isize) -> Result<(), String> {
-    if major < 17 {
-        return Err("WireGuard requires iOS 17 or later for WebView proxy support".into());
-    }
-    Ok(())
+    chan_mobile::ios_proxy_floor::require_supported_version(major)
 }
 
 /// Install the loopback CONNECT proxy before constructing any WebView.
@@ -159,7 +156,6 @@ mod cookies {
         NSHTTPCookiePropertyKey, NSHTTPCookieSecure, NSHTTPCookieValue, NSMutableDictionary,
         NSString,
     };
-    use tauri::Manager;
     use tokio_util::sync::CancellationToken;
 
     struct Request {
@@ -167,7 +163,7 @@ mod cookies {
         domain: String,
         gate: String,
         csrf: String,
-        access: Option<crate::wireguard::AccessGuard>,
+        access: Option<chan_mobile::AccessGuard>,
         epoch: Option<u64>,
         secure: bool,
         cancelled: CancellationToken,
@@ -201,21 +197,18 @@ mod cookies {
         origin: &str,
         gate: &str,
         csrf: &str,
-        access: Option<crate::wireguard::AccessGuard>,
+        access: Option<chan_mobile::AccessGuard>,
     ) -> Result<(), String> {
         if let Some(access) = &access {
             access.check(origin)?;
         }
         let epoch = access
             .as_ref()
-            .map(crate::wireguard::AccessGuard::epoch)
+            .map(chan_mobile::AccessGuard::epoch)
             .transpose()?;
-        let state = app
-            .try_state::<Arc<crate::AppState>>()
-            .ok_or("gateway cookie state is unavailable")?;
         let writer = match &access {
             Some(access) => access.cookie_writer(origin)?,
-            None => state.cookie_writer(origin)?,
+            None => chan_mobile::cookie_writer_for_origin(app, origin)?,
         };
         let origin_url = url::Url::parse(origin).map_err(|error| error.to_string())?;
         if access.is_some() && origin_url.scheme() != "https" {

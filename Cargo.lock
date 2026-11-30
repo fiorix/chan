@@ -1041,6 +1041,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "chan-android"
+version = "0.136.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chan-mobile",
+ "chan-wireguard",
+ "chan-workspace",
+ "jni 0.21.1",
+ "ndk-context",
+ "reqwest 0.12.28",
+ "rust-embed",
+ "serde_json",
+ "sha2",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
+]
+
+[[package]]
 name = "chan-desktop"
 version = "0.136.0"
 dependencies = [
@@ -1101,14 +1124,9 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "block2",
+ "chan-mobile",
  "chan-server",
- "chan-tls",
  "chan-wireguard",
- "chan-workspace",
- "dirs 5.0.1",
- "futures",
- "gethostname",
- "getrandom 0.2.17",
  "keyring",
  "objc2",
  "objc2-foundation",
@@ -1116,18 +1134,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "tauri",
  "tauri-build",
- "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "toml 0.8.2",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -1184,6 +1198,38 @@ version = "0.136.0"
 dependencies = [
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "chan-mobile"
+version = "0.136.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chan-server",
+ "chan-tls",
+ "chan-wireguard",
+ "chan-workspace",
+ "dirs 5.0.1",
+ "futures",
+ "gethostname",
+ "getrandom 0.2.17",
+ "keyring",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tauri",
+ "tauri-plugin-opener",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

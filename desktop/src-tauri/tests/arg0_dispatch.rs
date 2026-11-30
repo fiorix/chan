@@ -13,7 +13,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const DESKTOP: &str = env!("CARGO_BIN_EXE_chan-desktop");
 
@@ -36,17 +36,17 @@ impl Drop for Scratch {
     }
 }
 
-/// The first line `program --version` prints, run with nothing of this
+/// Run `program --version` with nothing of this
 /// process's environment but `vars` and private home and runtime
 /// directories under `scratch`.
-fn version_line(program: &Path, vars: &[(&str, &OsStr)], scratch: &Path) -> String {
+fn version_output(program: &Path, vars: &[(&str, &OsStr)], scratch: &Path) -> Output {
     let home = scratch.join("home");
     let runtime = scratch.join("runtime");
     let tmp = scratch.join("tmp");
     for dir in [&home, &runtime, &tmp] {
         std::fs::create_dir_all(dir).expect("create a private directory");
     }
-    let output = Command::new(program)
+    Command::new(program)
         .arg("--version")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -56,7 +56,11 @@ fn version_line(program: &Path, vars: &[(&str, &OsStr)], scratch: &Path) -> Stri
         .env("TMPDIR", &tmp)
         .envs(vars.iter().copied())
         .output()
-        .expect("run the built chan-desktop");
+        .expect("run the built chan-desktop")
+}
+
+fn version_line(program: &Path, vars: &[(&str, &OsStr)], scratch: &Path) -> String {
+    let output = version_output(program, vars, scratch);
     assert!(
         output.status.success(),
         "{} --version exited {:?}: {}",
@@ -115,4 +119,30 @@ fn argv0_names_a_binary_that_runs_from_appdir() {
         line.starts_with("chan-term "),
         "ARGV0 from the binary's own APPDIR must name it, printed {line:?}"
     );
+}
+
+/// A CLI alias keeps argv[0] and --version through the loader re-exec.
+#[test]
+fn cs_version_survives_own_appimage_loader_reexec() {
+    let scratch = Scratch::new("cs-loader");
+    let link = scratch.0.join("cs");
+    std::os::unix::fs::symlink(DESKTOP, &link).expect("link cs to chan-desktop");
+    let mount = Path::new(DESKTOP).parent().expect("the binary's directory");
+    let loader = format!("{}/usr/lib:", mount.display());
+    let image = mount.join("Chan.AppImage");
+    let output = version_output(
+        &link,
+        &[
+            ("APPDIR", mount.as_os_str()),
+            ("APPIMAGE", image.as_os_str()),
+            ("LD_LIBRARY_PATH", OsStr::new(&loader)),
+        ],
+        &scratch.0,
+    );
+    // cs has no --version flag; its parser's refusal proves both the alias
+    // dispatch and the argument survived, without contacting a devserver.
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("unexpected argument '--version'"), "{error}");
+    assert!(error.contains("Usage: cs"), "{error}");
 }

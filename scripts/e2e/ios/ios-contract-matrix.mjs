@@ -60,10 +60,10 @@ function runCheck(tier, name, fn) {
     }
 }
 
-function runCargoTests(extraArgs) {
+function runCargoTests(packageName, extraArgs) {
     const res = spawnSync(
         "cargo",
-        ["test", "--manifest-path", join(repoRoot, "Cargo.toml"), "-p", "chan-ios", ...extraArgs, "--", "--color=never"],
+        ["test", "--manifest-path", join(repoRoot, "Cargo.toml"), "-p", packageName, ...extraArgs, "--", "--color=never"],
         { cwd: repoRoot, encoding: "utf8", timeout: 300_000, maxBuffer: 16 * 1024 * 1024 },
     );
     if (res.error) {
@@ -82,7 +82,7 @@ function runCargoTests(extraArgs) {
     }
     if (results.size === 0 || (res.status !== 0 && !stdout.includes("test result:"))) {
         const detail = (stderr || stdout).trim().split("\n").slice(-5).join(" | ");
-        throw new Error(`cargo test ${extraArgs.join(" ")} failed to run tests (rc=${res.status}): ${detail}`);
+        throw new Error(`cargo test -p ${packageName} ${extraArgs.join(" ")} failed to run tests (rc=${res.status}): ${detail}`);
     }
     return results;
 }
@@ -158,8 +158,11 @@ function main(argv) {
     const projectYml = readRepo("mobile/ios/gen/apple/project.yml");
     const podfile = readRepo("mobile/ios/gen/apple/Podfile");
 
-    const libResults = runCargoTests(["--lib"]);
-    const harnessResults = selectedTier === "3" ? new Map() : runCargoTests(["--test", "ios_e2e_harness"]);
+    const libResults = new Map([
+        ...runCargoTests("chan-mobile", ["--lib"]),
+        ...runCargoTests("chan-ios", ["--lib"]),
+    ]);
+    const harnessResults = selectedTier === "3" ? new Map() : runCargoTests("chan-ios", ["--test", "ios_e2e_harness"]);
 
     const { server } = createMockGatewayServer({ autoConfirm: true });
     server.address = () => ({ port: 45555 });
@@ -1115,9 +1118,17 @@ function main(argv) {
         check("tier3", "t3-f6-f8-main-edge-gesture-and-toggle-launcher-panel", () => {
             assertTestOk(
                 libResults,
-                "tests::f6_f8_runtime_acl_show_computers_delivery_and_launcher_toggle",
+                "tests::f6_f8_show_computers_card_delivery_and_launcher_toggle",
             );
-            assertTestOk(libResults, "window_ops::tests::ios_setup_spawns_the_window_ops_consumer");
+            assertTestOk(libResults, "window_ops::tests::boot_spawns_the_window_ops_consumer");
+            assertTestOk(
+                libResults,
+                "runtime_capability::tests::mint_exact_origin_grant_resolves_deduplicates_and_enforces_acl",
+            );
+            assertTestOk(
+                libResults,
+                "runtime_capability::tests::ios_boot_keeps_webview_gesture_on_live_scene_windows",
+            );
             return "F6+F8 runtime ACL, show_computers card delivery, toggle_launcher, and edge gesture aligned";
         });
         check("tier3", "t3-f1-f9-ios17-sim-plist-and-webview-boot", () => {

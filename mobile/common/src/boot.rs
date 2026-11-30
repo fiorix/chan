@@ -1,0 +1,217 @@
+//! Shared mobile boot for the embedded loopback stack and single WebView.
+
+use std::sync::{Arc, Mutex};
+
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+use crate::config::ConfigStore;
+use crate::embedded;
+use crate::AppState;
+
+/// Run a mobile app with the calling platform crate's generated context.
+/// The adapter is installed before setup starts native transport or WebView work.
+/// Call `chan_workspace::paths::set_app_data_dir` before `run`: the config
+/// store resolves its root before the platform factory runs.
+pub fn run(
+    context: tauri::Context<tauri::Wry>,
+    platform_factory: impl FnOnce(tauri::AppHandle) -> Arc<dyn crate::MobilePlatform> + Send + 'static,
+) {
+    crate::init_tracing();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "chan-mobile starting");
+    let store = Arc::new(Mutex::new(
+        ConfigStore::new().expect("failed to init config store"),
+    ));
+    let state = Arc::new(AppState::with_store(store));
+    let state_for_setup = Arc::clone(&state);
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(state)
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            {
+                if let Some(state) = webview.app_handle().try_state::<Arc<AppState>>() {
+                    if let Ok(platform) = state.platform() {
+                        platform.on_main_webview_ready();
+                    }
+                }
+                crate::on_main_page_load(webview, payload.event(), payload.url());
+            }
+        })
+        .setup(move |app| {
+            let platform = platform_factory(app.handle().clone());
+            tracing::info!(build = platform.build_id(), "mobile platform starting");
+            crate::platform::install_global(Arc::clone(&platform))
+                .map_err(std::io::Error::other)?;
+            state_for_setup
+                .platform
+                .set(platform)
+                .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
+            let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind())
+                .map_err(std::io::Error::other)?;
+            let prepared = {
+                let mut store = state_for_setup.store.lock().unwrap();
+                let mut config = store.get()?;
+                let mut changed = false;
+                let prepared = config.gateways.iter_mut().map(|gateway| {
+                    let prepared = crate::wireguard::prepare(gateway);
+                    changed |= gateway.wireguard_protection != prepared.protection;
+                    gateway.wireguard_protection = prepared.protection.clone();
+                    (gateway.clone(), prepared)
+                }).collect::<Vec<_>>();
+                for (_, prepared) in &prepared { prepared.validate().map_err(std::io::Error::other)?; }
+                if changed { store.save(&config)?; }
+                prepared
+            };
+            for (_, prepared) in &prepared {
+                fabric.protect(&prepared.protection).map_err(std::io::Error::other)?;
+            }
+            fabric.install_native_proxy().map_err(std::io::Error::other)?;
+            let capability = state_for_setup
+                .platform()
+                .and_then(|platform| platform.install_webview_proxy(fabric.address()));
+            if let Err(reason) = &capability { tracing::warn!(%reason, "WireGuard WebView routing unavailable"); }
+            fabric.set_capability(capability);
+            for (gateway, prepared) in prepared {
+                fabric.reconcile(&gateway, prepared).map_err(std::io::Error::other)?;
+            }
+            tauri::async_runtime::block_on(fabric.settled()).map_err(std::io::Error::other)?;
+            let _ = state_for_setup.gateway_manager.fabric.set(fabric);
+            let app_for_invalidate = app.handle().clone();
+            let _ = state_for_setup.gateway_manager.transport_invalidate.set(Arc::new(move |id| {
+                let state = app_for_invalidate.state::<Arc<AppState>>();
+                crate::wireguard::invalidate_native(&app_for_invalidate, &state, id);
+            }));
+
+            let registry_deps = embedded::RegistryDeps {
+                config_store: Arc::clone(&state_for_setup.store),
+                devserver_remove_hook: Arc::clone(&state_for_setup.devserver_remove_hook),
+                gateway_remove_hook: Arc::clone(&state_for_setup.gateway_remove_hook),
+                gateway_manager: Arc::clone(&state_for_setup.gateway_manager),
+                devserver_conns: Arc::clone(&state_for_setup.devservers),
+                devserver_connecting: Arc::clone(&state_for_setup.devserver_connecting),
+                devserver_feed: Arc::clone(&state_for_setup.devserver_feed),
+                server_config_hook: crate::terminal_opacity::config_hook(app.handle().clone()),
+            };
+            let server =
+                tauri::async_runtime::block_on(embedded::EmbeddedServer::start(registry_deps))
+                    .map_err(std::io::Error::other)?;
+            tracing::info!(addr = %server.addr(), "mobile WebView loading loopback launcher");
+            let url =
+                crate::mobile_auth::launcher_url_for_addr(server.addr(), server.launcher_token())
+                    .expect("the loopback launcher URL is always valid");
+            if state_for_setup.embedded.set(server).is_err() {
+                tracing::warn!("embedded local server initialized more than once");
+            }
+            // Install the connected-devserver feed source so the launcher
+            // merges remote windows + workspaces, mirroring desktop setup.
+            if let Some(embedded) = state_for_setup.embedded() {
+                let feed = Arc::clone(&state_for_setup.devserver_feed);
+                embedded.install_devserver_feed(feed);
+            }
+            // Fill the registry's remove hook now that the AppHandle
+            // exists: the launcher's HTTP DELETE then reaps a live
+            // devserver's connection. The closure holds only the AppHandle
+            // (no Arc cycle) and resolves the AppState from it at call time.
+            let app_for_teardown = app.handle().clone();
+            let _ = state_for_setup.devserver_remove_hook.set(Arc::new(
+                move |id: &str| {
+                    let app = app_for_teardown.clone();
+                    let id = id.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        let state = Arc::clone(&app.state::<Arc<AppState>>());
+                        crate::teardown_devserver_connection(&app, &state, &id).await;
+                    })
+                },
+            ));
+            // The roster poll's node-move handling fires this after tearing
+            // the old managed connection down: the row re-enters the normal
+            // connect flow with a fresh authenticated entry.
+            let app_for_reconnect = app.handle().clone();
+            let _ = state_for_setup
+                .devserver_reconnect_hook
+                .set(Arc::new(move |id: &str| {
+                    let app = app_for_reconnect.clone();
+                    let id = id.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        let state = Arc::clone(&app.state::<Arc<AppState>>());
+                        if crate::gateway::parse_synthesized_id(&id).is_none() {
+                            tracing::warn!(devserver = %id, "reconnect hook fired for a non-gateway row");
+                            return;
+                        }
+                        if let Err(e) =
+                            crate::connect_rostered_devserver(app, state, id.clone()).await
+                        {
+                            tracing::warn!(devserver = %id, error = %e, "reconnect after a proxy node move failed");
+                        }
+                    });
+                }));
+            // The gateway analogue: the launcher's HTTP DELETE runs the
+            // full cascade (poll stop, rostered-connection teardown, roster
+            // drop). The registry's remove already dropped the config row,
+            // so the cascade only reaps runtime state.
+            let app_for_gw_remove = app.handle().clone();
+            let _ = state_for_setup.gateway_remove_hook.set(Arc::new(
+                move |id: &str| {
+                    let app = app_for_gw_remove.clone();
+                    let id = id.to_string();
+                    let state = Arc::clone(&app.state::<Arc<AppState>>());
+                    tauri::async_runtime::spawn(async move {
+                        crate::gateway::cascade_disconnect(
+                            &app,
+                            &state,
+                            &id,
+                            crate::gateway::CascadeReason::Removed,
+                        )
+                        .await;
+                    });
+                },
+            ));
+            WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
+                .title("Chan")
+                .build()?;
+            *state_for_setup.main_url.lock().unwrap() = Some(url);
+            state_for_setup.platform().map_err(std::io::Error::other)?.on_main_webview_ready();
+            // Reconnect enabled gateways from the last run. Never opens a
+            // browser: PAT-less rows park as sign-in required until the
+            // user taps Connect.
+            crate::gateway::autoconnect_enabled_gateways(
+                app.handle(),
+                &state_for_setup,
+            );
+            // Hand the auth leg the app handle its bridge opens navigate
+            // through, and start the lifecycle observer that suspends
+            // and resyncs the roster across background/foreground.
+            crate::mobile_auth::stash_mobile_app_handle(app.handle());
+            state_for_setup
+                .platform()
+                .map_err(std::io::Error::other)?
+                .install_lifecycle_observer()
+                .map_err(std::io::Error::other)?;
+            // Spawn the window-ops consumer now that the AppHandle exists:
+            // it owns the bridge receiver and turns lifecycle requests
+            // (gateway connect/disconnect, devserver ops) into action.
+            // Without it every bridge op sits unread while its handler
+            // awaits a reply forever. The task lives until the channel
+            // closes at exit.
+            if let Some(rx) = state_for_setup
+                .embedded()
+                .and_then(|e| e.take_window_ops_rx())
+            {
+                let app_for_ops = app.handle().clone();
+                let state_for_ops = Arc::clone(&state_for_setup);
+                tauri::async_runtime::spawn(crate::window_ops::run(
+                    app_for_ops,
+                    state_for_ops,
+                    rx,
+                ));
+            }
+            Ok(())
+        })
+        .invoke_handler(crate::app_invoke_handler())
+        .build(context)
+        .expect("error building tauri application");
+    app.run(|_app, _event| {
+        // The platform owns process lifecycle and foreground delivery.
+    });
+}

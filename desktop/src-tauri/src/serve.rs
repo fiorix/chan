@@ -4310,14 +4310,8 @@ mod tests {
         assert_eq!(library_window_title(&record), "Control Terminal");
     }
 
-    // Watcher-opened webviews host the SPA, which
-    // routes external http(s) link clicks through tauri-plugin-opener
-    // via the `plugin:opener|open_url` IPC. Without these permissions
-    // the IPC denies, the SPA falls back to the clipboard-copy notify
-    // branch, and "click external link" looks like a no-op to the
-    // user. Pin the capability
-    // shape here so a future capability-file edit can't silently drop
-    // the permissions without the test catching it.
+    // The SPA's external links need the app command grant on every window
+    // that serves it; the plugin's direct opener would bypass the host scrub.
     const WORKSPACE_CAPABILITY_JSON: &str = include_str!("../capabilities/workspace.json");
     const LOCAL_DROP_CAPABILITY_JSON: &str = include_str!("../capabilities/local-drop.json");
     const ABOUT_CAPABILITY_JSON: &str = include_str!("../capabilities/about.json");
@@ -4454,15 +4448,58 @@ mod tests {
     }
 
     #[test]
-    fn workspace_capability_grants_app_commands_and_opener() {
+    fn no_capability_grants_the_unscrubbed_link_opener() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut capabilities: Vec<(String, String)> = std::fs::read_dir(directory)
+            .expect("capability directory")
+            .map(|entry| entry.expect("capability entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let raw = std::fs::read_to_string(&path).expect("capability JSON");
+                (path.display().to_string(), raw)
+            })
+            .collect();
+        assert!(!capabilities.is_empty(), "static capabilities were read");
+        capabilities.push((
+            "runtime gateway".into(),
+            crate::runtime_capability::exact_origin_capability_json(
+                "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app",
+            )
+            .expect("runtime capability"),
+        ));
+        for (name, raw) in capabilities {
+            let cap: serde_json::Value = serde_json::from_str(&raw).expect("valid capability");
+            for permission in cap["permissions"].as_array().expect("permissions array") {
+                let id = permission
+                    .as_str()
+                    .or_else(|| permission["identifier"].as_str())
+                    .expect("permission identifier");
+                assert!(
+                    !id.starts_with("opener:"),
+                    "{name} bypasses the host opener with {id}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_and_about_capabilities_grant_the_host_opener() {
         let perms = capability_permissions(WORKSPACE_CAPABILITY_JSON);
         assert!(
             perms.iter().any(|p| p == "workspace-window"),
             "workspace capability must include workspace-window app commands: {perms:?}",
         );
         assert!(
-            perms.iter().any(|p| p == "opener:allow-open-url"),
-            "workspace capability must include opener:allow-open-url: {perms:?}",
+            app_permission_set_commands("workspace-window")
+                .iter()
+                .any(|command| command == "open_external_url"),
+            "workspace windows must reach the host link opener",
+        );
+        assert!(
+            capability_permissions(ABOUT_CAPABILITY_JSON)
+                .iter()
+                .any(|permission| permission == "allow-open-external-url"),
+            "About links must reach the host link opener",
         );
     }
 
@@ -5120,7 +5157,14 @@ mod tests {
     /// the runtime grant. The loopback classes run the same SPA but stay
     /// ungranted, and the handler's label, origin, and live-connection checks
     /// independently refuse callers outside that gateway binding.
-    const DELIBERATE_EXCLUSIONS: [(&str, &str); 5] = [
+    ///
+    /// plugin:opener|open_url: the page's older-shell compatibility route.
+    /// The current desktop requires the host-environment opener instead.
+    const DELIBERATE_EXCLUSIONS: [(&str, &str); 9] = [
+        ("loopback local window", "plugin:opener|open_url"),
+        ("loopback lib window", "plugin:opener|open_url"),
+        ("official exact-origin lib window", "plugin:opener|open_url"),
+        ("custom exact-origin lib window", "plugin:opener|open_url"),
         ("loopback local window", "gateway_csrf_token"),
         ("loopback lib window", "gateway_csrf_token"),
         ("loopback lib window", "read_dropped_paths"),
@@ -5211,14 +5255,13 @@ mod tests {
         commands
     }
 
-    /// Plugin invokes fired through a module's own thin invoke wrapper
-    /// (editor/external_links.ts): `invoke("plugin:...")` literals.
-    fn plugin_invoke_commands(source: &str) -> Vec<String> {
+    /// Invokes fired through a module's own thin invoke wrapper.
+    fn direct_invoke_commands(source: &str) -> Vec<String> {
         source
-            .match_indices("invoke(\"plugin:")
+            .match_indices("invoke(\"")
             .map(|(idx, _)| {
                 let quoted = &source[idx + "invoke(\"".len()..];
-                let end = quoted.find('"').expect("plugin invoke literal closes");
+                let end = quoted.find('"').expect("invoke literal closes");
                 quoted[..end].to_string()
             })
             .collect()
@@ -5248,6 +5291,7 @@ mod tests {
     /// call site cannot bypass the walk.
     fn plugin_permission_candidates(invoke: &str) -> Option<&'static [&'static str]> {
         match invoke {
+            "plugin:opener|open_url" => Some(&["opener:default", "opener:allow-open-url"]),
             "plugin:window|set_fullscreen" => Some(&["core:window:allow-set-fullscreen"]),
             // The two invokes Tauri's drag-region script makes, should the
             // page call them itself for its title bar drag space.
@@ -5255,10 +5299,6 @@ mod tests {
             "plugin:window|internal_toggle_maximize" => {
                 Some(&["core:window:allow-internal-toggle-maximize"])
             }
-            // opener:default alone does not name open_url; every capability
-            // in this tree that means to grant it carries the explicit
-            // allow-open-url, so that is the identifier the walk requires.
-            "plugin:opener|open_url" => Some(&["opener:allow-open-url"]),
             _ => None,
         }
     }
@@ -5545,17 +5585,36 @@ mod tests {
 
     /// The real regression proof for item-1-class breakage: for every
     /// window/origin class, every command the SPA can invoke must be
-    /// granted by some capability, minus the DELIBERATE_EXCLUSIONS.
+    /// granted by some capability, minus mobile-only commands and the
+    /// DELIBERATE_EXCLUSIONS.
     #[test]
     fn origin_aware_acl_grants_spa_invoke_vocabulary_per_window_class() {
+        const MOBILE_ONLY_COMMANDS: &[&str] = &["mobile_back_to_computers"];
+        const MOBILE_RUNTIME: &str =
+            include_str!("../../../mobile/common/src/runtime_capability.rs");
+        let mobile_grants = MOBILE_RUNTIME
+            .split_once("pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[")
+            .expect("mobile command list exists")
+            .1
+            .split_once("];")
+            .expect("mobile command list closes")
+            .0;
+        for command in MOBILE_ONLY_COMMANDS {
+            assert!(
+                mobile_grants
+                    .lines()
+                    .any(|line| line.trim() == format!("\"{command}\",")),
+                "mobile-only command `{command}` is absent from the mobile gateway grant",
+            );
+        }
         let mut vocabulary: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         vocabulary.extend(tauri_invoke_commands(WORKSPACE_APP_DESKTOP_TS));
-        vocabulary.extend(plugin_invoke_commands(WORKSPACE_APP_EXTERNAL_LINKS_TS));
+        vocabulary.extend(direct_invoke_commands(WORKSPACE_APP_EXTERNAL_LINKS_TS));
         vocabulary.extend(initialization_invoke_commands(KEY_BRIDGE_JS));
         vocabulary.extend(initialization_invoke_commands(crate::privacy::BRIDGE));
 
         // Parser honesty: the hard forms must have parsed (the generic and
-        // multi-line native transfer calls, both plugin channels, a
+        // multi-line native transfer calls, the plugin channel, a
         // KEY_BRIDGE chord). If any is missing the subset assertion below
         // is hollow, so fail here first.
         for expected in [
@@ -5565,6 +5624,7 @@ mod tests {
             "read_clipboard_text",
             "read_dropped_paths",
             "plugin:window|set_fullscreen",
+            "open_external_url",
             "plugin:opener|open_url",
             "zoom_in",
             "privacy_settings",
@@ -5583,7 +5643,10 @@ mod tests {
         const MAIN_RS: &str = include_str!("main.rs");
         let registered: std::collections::HashSet<String> =
             invoke_handler_commands(MAIN_RS).into_iter().collect();
-        for command in vocabulary.iter().filter(|c| !c.starts_with("plugin:")) {
+        for command in vocabulary
+            .iter()
+            .filter(|c| !c.starts_with("plugin:") && !MOBILE_ONLY_COMMANDS.contains(&c.as_str()))
+        {
             assert!(
                 registered.contains(command),
                 "SPA invokes `{command}` but generate_handler! does not register it",
@@ -5594,6 +5657,9 @@ mod tests {
         for (class, label, origin) in ORIGIN_CLASSES {
             let (app_commands, plugin_permissions) = effective_grants(label, origin);
             for invoke in &vocabulary {
+                if MOBILE_ONLY_COMMANDS.contains(&invoke.as_str()) {
+                    continue;
+                }
                 let granted = match plugin_permission_candidates(invoke.as_str()) {
                     Some(candidates) => candidates
                         .iter()

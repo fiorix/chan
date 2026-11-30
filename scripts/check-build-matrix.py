@@ -123,6 +123,347 @@ def workflow_job(workflow: str, name: str, path: str) -> str:
     return "\n".join(lines[start:end])
 
 
+def workflow_step(job: str, name: str, path: str) -> str:
+    lines = job.splitlines()
+    matches = [
+        index for index, line in enumerate(lines)
+        if line.strip() in (f"name: {name}", f"- name: {name}")
+    ]
+    if len(matches) != 1:
+        raise ContractError(f"{path}: expected one step named {name!r}")
+    start = next(
+        (index for index in range(matches[0], -1, -1) if lines[index].startswith("      - ")),
+        None,
+    )
+    if start is None:
+        raise ContractError(f"{path}: malformed step {name!r}")
+    end = next(
+        (index for index in range(matches[0] + 1, len(lines)) if lines[index].startswith("      - ")),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+def check_aur_branch_dry_run_workflow(workflow: str) -> None:
+    path = ".github/workflows/publish-downstream.yml"
+    require(
+        workflow,
+        "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string",
+        path,
+    )
+    checkout_ref = (
+        "ref: ${{ github.event_name == 'workflow_dispatch' && "
+        "(!inputs.publish && inputs.source_ref || inputs.tag) || "
+        "github.event.workflow_run.head_sha }}"
+    )
+    dispatch_guard = workflow_job(workflow, "dispatch-guard", path)
+    expected_validation = r"""      - name: Validate branch source inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGETS: ${{ inputs.targets }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SOURCE_REF" ]; then
+            if [ "$PUBLISH" = true ]; then
+              echo "::error::source_ref requires publish=false"
+              exit 1
+            fi
+            if [ "$TARGETS" != aur ]; then
+              echo "::error::source_ref requires targets=aur"
+              exit 1
+            fi
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::source_ref requires a GA vX.Y.Z tag"
+              exit 1
+            fi
+            if [[ ! "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] ||
+                 [[ "$SOURCE_REF" == refs/* ]] ||
+                 ! git check-ref-format --branch "$SOURCE_REF" >/dev/null 2>&1; then
+                echo "::error::source_ref must be a 40-hex SHA or a plain branch name"
+                exit 1
+              fi
+            fi
+          fi"""
+    validation = workflow_step(dispatch_guard, "Validate branch source inputs", path)
+    if validation.split("\n  #", 1)[0].strip() != expected_validation.strip():
+        raise ContractError(f"{path} job dispatch-guard: input validation step changed")
+    guard_header = dispatch_guard.split("\n    steps:", 1)[0]
+    if not guard_header.startswith(
+        "  dispatch-guard:\n    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest"
+    ) or re.search(r"(?m)^    if:", guard_header):
+        raise ContractError(f"{path} job dispatch-guard: guard must run unconditionally")
+    expected_guard_job = (
+        "  dispatch-guard:\n    name: Validate downstream dispatch inputs\n"
+        "    runs-on: ubuntu-latest\n    steps:\n" + expected_validation
+    )
+    if dispatch_guard.split("\n  # Docker and Cachix", 1)[0].strip() != expected_guard_job.strip():
+        raise ContractError(f"{path} job dispatch-guard: whole guard job changed")
+    guarded = (
+        "context", "copr-chan-trigger", "copr-desktop-trigger", "launchpad",
+        "aur-auth", "aur-validate", "aur-bin-validate", "homebrew-auth", "homebrew-validate",
+    )
+    for name in guarded:
+        header = workflow_job(workflow, name, path).split("\n    steps:", 1)[0]
+        if not re.search(r"(?m)^    needs: dispatch-guard$", header):
+            raise ContractError(f"{path} job {name}: missing live needs: dispatch-guard")
+    homebrew_header = workflow_job(workflow, "homebrew-publish", path).split("\n    steps:", 1)[0]
+    if not re.search(r"(?m)^    needs: \[dispatch-guard, homebrew-auth, homebrew-validate\]$", homebrew_header):
+        raise ContractError(f"{path} job homebrew-publish: missing live dispatch-guard need")
+    archive_if = (
+        "if: ${{ github.event_name == 'workflow_dispatch' && "
+        "inputs.source_ref != '' && !inputs.publish }}"
+    )
+    for name in ("aur-validate", "aur-bin-validate"):
+        job = workflow_job(workflow, name, path)
+        where = f"{path} job {name}"
+        if re.search(r"\bsecrets\b|\bpermissions\s*:", job, re.IGNORECASE):
+            raise ContractError(f"{where}: branch source validator must not name secrets or permissions")
+        if name == "aur-validate" and re.search(r"github\s*\.\s*token", job, re.IGNORECASE):
+            raise ContractError(f"{where}: branch source build must not receive github.token")
+        guard = workflow_step(job, "Reject branch source when publishing", path)
+        checkout = workflow_step(job, "Check out AUR source", path)
+        archive = workflow_step(job, "Prepare branch source archive", path)
+        require(job, "run: packaging/distros/arch/build-in-ci.sh", where)
+        if not (
+            job.index(guard) < job.index(checkout) < job.index(archive)
+            < job.index("run: packaging/distros/arch/build-in-ci.sh")
+        ):
+            raise ContractError(
+                f"{where}: branch guard, checkout, and archive must precede the AUR build"
+            )
+        expected_guard = """      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1"""
+        if guard.strip() != expected_guard.strip():
+            raise ContractError(f"{where}: branch source guard step changed")
+        for block, needles in (
+            (checkout, ("uses: actions/checkout@v6", checkout_ref)),
+            (
+                archive,
+                (
+                    archive_if,
+                    "set -euo pipefail",
+                    'version="${RELEASE_TAG#v}"',
+                    'git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n',
+                    'echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"',
+                ),
+            ),
+        ):
+            for needle in needles:
+                require(block, needle, where)
+        if "continue-on-error:" in archive:
+            raise ContractError(f"{where}: branch source guard and archive must fail closed")
+        require(
+            job,
+            "RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}",
+            where,
+        )
+    bin_job = workflow_job(workflow, "aur-bin-validate", path)
+    reuse = workflow_step(bin_job, "Reuse a published asset", path)
+    if re.search(r"github\s*\.\s*token", bin_job.replace(reuse, "", 1), re.IGNORECASE):
+        raise ContractError(f"{path} job aur-bin-validate: github.token belongs only in asset reuse")
+    require(
+        reuse,
+        "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)",
+        f"{path} job aur-bin-validate",
+    )
+    if "\njobs:\n" not in workflow:
+        raise ContractError(f"{path}: missing jobs block")
+    before_jobs, jobs = workflow.split("\njobs:\n", 1)
+    if not re.search(r"(?m)^permissions:\n  contents: read$", before_jobs):
+        raise ContractError(f"{path}: workflow default permissions must remain contents: read")
+    for env_block in re.findall(r"(?ms)^env:\s*\n(.*?)(?=^[A-Za-z][A-Za-z0-9_-]*:|\Z)", before_jobs):
+        if "source_ref" in env_block:
+            raise ContractError(f"{path}: source_ref must not reach workflow-level env")
+        if re.search(r"\bsecrets\b", env_block, re.IGNORECASE):
+            raise ContractError(f"{path}: publishing secrets must not reach workflow-level env")
+    secret_jobs = {
+        "copr-chan-trigger", "copr-desktop-trigger", "launchpad", "aur-auth",
+        "aur-publish", "aur-bin-publish", "cachix-build", "homebrew-auth",
+        "homebrew-publish", "docker-build", "docker-manifest",
+    }
+    skip_auth_line = "        inputs.source_ref == '' &&\n"
+    expected_aur_if = """    if: >-
+      ((github.event_name == 'workflow_dispatch' &&
+        (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
+        !contains(inputs.tag, '-')) ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        startsWith(github.event.workflow_run.head_branch, 'v') &&
+        !contains(github.event.workflow_run.head_branch, '-')))"""
+    expected_bin_if = expected_aur_if + " &&\n      needs.aur-bin-validate.outputs.recipe == 'true'"
+    for name in re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs, re.MULTILINE):
+        job = workflow_job(workflow, name, path)
+        if re.search(r"(?m)^    secrets:\s*inherit\s*$", job):
+            raise ContractError(f"{path} job {name}: inherited publishing secrets are forbidden")
+        if re.search(r"\bsecrets\b", job, re.IGNORECASE) and name not in secret_jobs:
+            raise ContractError(f"{path} job {name}: unreviewed publishing secret")
+        if name != "aur-bin-publish" and re.search(r"(?m)^    permissions:", job):
+            raise ContractError(f"{path} job {name}: unreviewed write-token permissions")
+        header = job.split("\n    steps:", 1)[0]
+        if name != "cachix-substitute" and re.search(r"\b(?:always|failure|cancelled|success)\s*\(", header, re.IGNORECASE):
+            raise ContractError(f"{path} job {name}: status function bypasses dispatch guard")
+        if name in ("aur-auth", "aur-publish", "aur-bin-publish"):
+            if job.count(skip_auth_line) != 1 or "source_ref" in job.replace(skip_auth_line, "", 1):
+                raise ContractError(f"{path} job {name}: source_ref must only skip branch dry runs")
+            dispatch_arm = header.split("github.event_name == 'workflow_dispatch' &&", 1)[1].split("github.event.workflow_run.conclusion", 1)[0]
+            if skip_auth_line.strip() not in dispatch_arm:
+                raise ContractError(f"{path} job {name}: source_ref must guard the dispatch arm")
+            actual_if = "    if: >-\n" + header.split("    if: >-\n", 1)[1].split("\n    needs:", 1)[0]
+            expected_if = expected_bin_if if name == "aur-bin-publish" else expected_aur_if
+            if actual_if.strip() != expected_if.strip():
+                raise ContractError(f"{path} job {name}: AUR dispatch condition changed")
+        elif name not in ("dispatch-guard", "aur-validate", "aur-bin-validate") and "source_ref" in job:
+            raise ContractError(
+                f"{path} job {name}: source_ref must not reach a publishing or unrelated job"
+            )
+    for name, validation in (("aur-publish", "aur-validate"), ("aur-bin-publish", "aur-bin-validate")):
+        job = workflow_job(workflow, name, path)
+        require(job, f"needs: [aur-auth, {validation}]", f"{path} job {name}")
+        require(
+            job,
+            "PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}",
+            f"{path} job {name}",
+        )
+
+
+def check_aur_downstream_root(root: Path) -> int:
+    path = ".github/workflows/publish-downstream.yml"
+    try:
+        check_aur_branch_dry_run_workflow((root / path).read_text(encoding="utf-8"))
+    except (ContractError, OSError, UnicodeDecodeError) as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
+def check_appimage_workflow_tree(root: Path) -> None:
+    for relative, job_name, has_matrix in (
+        (".github/workflows/release.yml", "linux-desktop-artifacts", True),
+        (".github/workflows/release-desktop.yml", "build", False),
+    ):
+        path = root / relative
+        job = workflow_job(path.read_text(encoding="utf-8"), job_name, relative)
+        if has_matrix:
+            for needle in ("package_arch: amd64", "package_arch: arm64", "runs-on: ${{ matrix.os }}"):
+                require(job, needle, f"{relative} job {job_name}")
+        step = workflow_step(job, "Sign the AppImage updater payload", relative)
+        step_conditions = re.findall(r"^(?:      - |        )if:\s*(.+)$", step, re.MULTILINE)
+        if has_matrix and step_conditions:
+            raise ContractError(f"{relative}: AppImage check must run on both matrix architectures")
+        if not has_matrix:
+            if step_conditions != ["matrix.os == 'ubuntu-latest'"]:
+                raise ContractError(f"{relative}: AppImage sign step must run on the Linux leg")
+            deps = workflow_step(job, "Install Linux Tauri build deps", relative)
+            require(deps, "desktop-file-utils", relative)
+        if re.search(r"^(?:      - |        )continue-on-error:\s*", step, re.MULTILINE):
+            raise ContractError(f"{relative}: AppImage sign step must fail on a failed check")
+        ordered = (
+            "set -e",
+            "payload=$(find target/release/bundle/appimage",
+            "scripts/check-desktop-entries.py --appimage \"$payload\"",
+            'cargo tauri signer sign "../../$payload"',
+        )
+        positions = [step.find(needle) for needle in ordered]
+        if -1 in positions or positions != sorted(positions):
+            raise ContractError(f"{relative}: sign step must check the same AppImage before signing")
+        run_start = re.search(r"^        run: \|\s*$", step, re.MULTILINE)
+        if not run_start:
+            raise ContractError(f"{relative}: AppImage sign step needs a shell run block")
+        run_lines = step[run_start.end() :].splitlines()
+        check_command = 'scripts/check-desktop-entries.py --appimage "$payload"'
+        checks = [index for index, line in enumerate(run_lines) if line.strip() == check_command]
+        if len(checks) != 1:
+            raise ContractError(f"{relative}: AppImage check must be a live sign-step command")
+        base_indent = next(
+            len(line) - len(line.lstrip()) for line in run_lines if line.strip() == "set -e"
+        )
+        depth = 0
+        for index, line in enumerate(run_lines[: checks[0] + 1]):
+            command = line.strip()
+            if not command or command.startswith("#"):
+                continue
+            if command in {"fi", "esac", "done"}:
+                depth -= 1
+            if index == checks[0]:
+                if depth or len(line) - len(line.lstrip()) != base_indent:
+                    raise ContractError(f"{relative}: AppImage check must run unconditionally")
+            if re.match(r"set\s", command) and (
+                re.search(r"(?:^|\s)\+[a-zA-Z]*e[a-zA-Z]*(?:\s|;|$)", command)
+                or re.search(r"(?:^|\s)\+o\s+errexit(?:\s|;|$)", command)
+            ):
+                raise ContractError(f"{relative}: AppImage sign step disables errexit before the check")
+            if re.match(r"(?:if|case|while|for|until)\b", command):
+                depth += 1
+
+
+def check_appimage_workflow_contract() -> None:
+    check_appimage_workflow_tree(ROOT)
+
+
+def check_appimage_workflow_root(root: Path) -> int:
+    try:
+        check_appimage_workflow_tree(root)
+    except (ContractError, OSError) as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
+def check_appimage_tools_contract() -> None:
+    relative = "packaging/desktop/linuxdeploy-tools.json"
+    manifest = json.loads(read(relative))
+    if set(manifest) != {"_decision", "x86_64", "aarch64"}:
+        raise ContractError(f"{relative}: expected x86_64 and aarch64 pins")
+    for arch in ("x86_64", "aarch64"):
+        tools = manifest[arch]
+        names = {
+            f"AppRun-{arch}",
+            f"linuxdeploy-07333c6-{arch}.AppImage",
+            "linuxdeploy-plugin-appimage.AppImage",
+            f"runtime-{arch}",
+        }
+        if len(tools) != 4 or {tool["name"] for tool in tools} != names:
+            raise ContractError(f"{relative}: expected three Tauri tools and one runtime for {arch}")
+        for tool in tools:
+            if not re.fullmatch(r"[0-9a-f]{64}", tool["sha256"]):
+                raise ContractError(f"{relative}: invalid SHA-256 for {arch} {tool['name']}")
+            url = tool["url"]
+            if not url.startswith("https://github.com/") or "/releases/download/" not in url:
+                raise ContractError(f"{relative}: {arch} {tool['name']} lacks a release URL")
+            if "/continuous/" in url:
+                raise ContractError(f"{relative}: {arch} {tool['name']} uses a floating release")
+    makefile = read("desktop/Makefile")
+    require(makefile, "packaging/desktop/seed-linuxdeploy-tools.py", "desktop/Makefile")
+    require(makefile, ".build-tools/tauri-appimage-cache", "desktop/Makefile")
+    for target in ("bundle-appimage",):
+        recipe = make_target(makefile, target)
+        seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"')
+        bundle = recipe.find("$(TAURI) bundle --bundles appimage")
+        verify = recipe.find('--arch "$$(uname -m)" --verify-cache')
+        runtime = recipe.find('--arch "$$(uname -m)" --verify-runtime')
+        if seed < 0 or bundle < seed:
+            raise ContractError(f"desktop/Makefile target {target}: seed must precede Tauri bundling")
+        if verify < bundle:
+            raise ContractError(f"desktop/Makefile target {target}: cache names must be verified after bundling")
+        if runtime < bundle:
+            raise ContractError(f"desktop/Makefile target {target}: embedded runtime must be verified after bundling")
+        require(recipe, 'XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"', f"desktop/Makefile target {target}")
+        require(recipe, 'LDAI_RUNTIME_FILE="$(TAURI_APPIMAGE_CACHE_HOME)/runtime/runtime-$$(uname -m)"', f"desktop/Makefile target {target}")
+    seeder = read("packaging/desktop/seed-linuxdeploy-tools.py")
+    for needle in ("digest(source) != expected", "os.replace(temporary, target)", "download(url, source, expected)", "def verify_cache(", "def verify_runtime("):
+        require(seeder, needle, "packaging/desktop/seed-linuxdeploy-tools.py")
+
+
 def check_make_contract() -> None:
     makefile = read("Makefile")
     require_target(
@@ -262,10 +603,18 @@ def check_desktop_contract() -> None:
             "ci-linux",
             (
                 "ci-linux-prereqs",
-                "--bundles appimage",
+                "bundle-appimage",
                 "$(BUNDLE_DIR)/appimage",
                 "check-desktop-entries.py\" --appimage",
                 "smoke-built-devserver.sh",
+            ),
+        ),
+        (
+            "bundle-appimage",
+            (
+                "bundle --bundles appimage --config tauri.appimage.conf.json",
+                "$(BUNDLE_DIR)/appimage/Chan_",
+                'mv "$$image.sig" "$$renamed.sig"',
             ),
         ),
         (
@@ -467,6 +816,7 @@ def check_workflow_contract() -> None:
     )
 
     downstream = read(".github/workflows/publish-downstream.yml")
+    check_aur_branch_dry_run_workflow(downstream)
     for workflow_path, workflow in (
         (".github/workflows/ci.yml", core),
         (".github/workflows/publish-downstream.yml", downstream),
@@ -1377,6 +1727,15 @@ def check_aur_recipe(path: str, recipe: str) -> None:
     if pkgname is None:
         raise ContractError(f"{path}: no `pkgname=` line")
     package = pkgname.group(1)
+    if package == "chan-desktop":
+        options = re.findall(r"^options(?:\+)?=.*$", recipe, re.MULTILINE)
+        active = re.sub(r"(?m)(^|\s)#.*$", "", recipe)
+        # Bash can replace the array in a conditional or on an indented line.
+        if options != ["options=(!lto !debug)"] or len(re.findall(r"\boptions\b", active)) != 1:
+            raise ContractError(
+                f"{path}: chan-desktop must set `options=(!lto !debug)` once "
+                "to keep the release build within the AUR runner memory limit"
+            )
     cargo_calls = 0
     for number, words in shell_commands(shell_function(recipe, "check", path), path):
         program = words[0]
@@ -1975,7 +2334,11 @@ def check_tauri_cli_pin_tree(root: Path) -> None:
     desktop_makefile = _read_from(root, "desktop/Makefile")
     assignments: list[tuple[int, str]] = []
     for line_no, raw in enumerate(desktop_makefile.splitlines(), start=1):
-        match = re.match(r"^\s*TAURI_CLI_VERSION\s*(?:\?=|:=|=)\s*(.*?)\s*(?:#.*)?$", raw)
+        match = re.match(
+            r"^\s*(?:(?:override|export|unexport|private)\s+)*TAURI_CLI_VERSION\s*"
+            r"(?:\?=|:::=|::=|:=|\+=|!=|=)\s*(.*?)\s*(?:#.*)?$",
+            raw,
+        )
         if match:
             assignments.append((line_no, match.group(1).strip()))
     if not assignments:
@@ -2027,10 +2390,28 @@ def check_tauri_cli_pin_tree(root: Path) -> None:
                     f"{rel}:{step_line}: {subaction} floats; "
                     f"use taiki-e/install-action with tool: {expected_tool}"
                 )
+        for _job_line, run_line, command in workflow_run_lines(workflow):
+            installer = re.search(
+                r"\bcargo\s+(install|binstall)\b[^;&|#\n]*\b(?:tauri-cli|cargo-tauri)\b",
+                command,
+            )
+            if installer:
+                raise ContractError(
+                    f"{rel}:{run_line}: cargo {installer.group(1)} tauri-cli "
+                    "bypasses the pinned install-action"
+                )
         for _job_line, step_line, inputs in workflow_steps(workflow, "taiki-e/install-action"):
+            if "with" in inputs and re.search(r"\btool\s*:", inputs["with"][0]):
+                raise ContractError(
+                    f"{rel}:{inputs['with'][1]}: install-action tool must be a scalar value"
+                )
             if "tool" not in inputs:
                 continue
             raw_tool, tool_line = inputs["tool"]
+            if not raw_tool or re.fullmatch(r"[|>][-+]?", raw_tool):
+                raise ContractError(
+                    f"{rel}:{tool_line}: install-action tool must be a scalar value"
+                )
             for item in (part for part in re.split(r"[,\s]+", raw_tool.strip()) if part):
                 if (
                     item == "tauri-cli"
@@ -2071,6 +2452,10 @@ def main(argv: list[str]) -> int:
         return check_aur_bin_recipe_files(argv[2], argv[3])
     if argv[1:2] == ["tauri-cli-pin"] and len(argv) == 3:
         return check_tauri_cli_pin_root(Path(argv[2]))
+    if argv[1:2] == ["appimage-workflow"] and len(argv) == 3:
+        return check_appimage_workflow_root(Path(argv[2]))
+    if argv[1:2] == ["aur-downstream"] and len(argv) == 3:
+        return check_aur_downstream_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
     # contract, or an interpreter too old for the gateway one, does not hide
     # the verdict of the rest.
@@ -2078,6 +2463,8 @@ def main(argv: list[str]) -> int:
     for check in (
         check_make_contract,
         check_desktop_contract,
+        check_appimage_workflow_contract,
+        check_appimage_tools_contract,
         check_name_contract,
         check_workflow_contract,
         check_gateway_trigger_contract,

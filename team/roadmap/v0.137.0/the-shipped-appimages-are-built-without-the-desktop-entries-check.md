@@ -25,6 +25,8 @@ Read at `a66aa5b7d`, by reading.
 - `scripts/check-build-matrix.py` may hold the step in place, in the shape of its other workflow contracts.
 - Not changed: the check itself, the bundle, the signing.
 
+The workflow text contract rejects the named conditional and error-ignoring shapes, but arbitrary shell can still skip a check (for example an early `exit 0`, an uncalled function or here-document, `true; set +e`, `eval "set +e"`, or `shopt -u -o errexit`) or reassign the payload between check and sign. Closing that open class needs one executable check-and-sign script with behavioral tests, rather than more text patterns.
+
 ## Acceptance
 
 1. A build-matrix case, red at the base: each of the three Linux AppImage legs without the check step fails the contract.

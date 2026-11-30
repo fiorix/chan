@@ -14,12 +14,20 @@ chan-desktop requires macOS 14 (Sonoma) or later. Its self-updater refuses an up
 
 Requirements: stable Rust (pinned in `rust-toolchain.toml`) and npm for the embedded web build. The Makefile builds the embedded web bundle (`web/dist`) and installs the pinned `tauri-cli` version under the repository's `.build-tools/tauri-cli` unless `cargo-tauri` on `$PATH` or under `.build-tools` already reports that version.
 
+Linux AppImage builds also require Python 3 and curl, with network access the first time the tools are seeded. [`packaging/desktop/linuxdeploy-tools.json`](../packaging/desktop/linuxdeploy-tools.json) pins AppRun, linuxdeploy, its AppImage plugin, and the type 2 runtime for each architecture by URL and SHA-256. [`seed-linuxdeploy-tools.py`](../packaging/desktop/seed-linuxdeploy-tools.py) verifies the downloads and places them under `.build-tools/tauri-appimage-cache`; the Makefile passes that isolated cache and pinned runtime to Tauri, then checks the bundler's tool names and bytes and verifies that the output AppImage embeds the pinned runtime. Linux `make build` requires Tauri's AppImage output under `<repo>/target/release/bundle/appimage`, so a custom `CARGO_TARGET_DIR` elsewhere is unsupported for this target. A later build re-verifies the pristine source copies and restores linuxdeploy after the bundler modifies it.
+
+When bumping `tauri-cli`, inspect the new `tauri-bundler` AppImage cache names, its linuxdeploy mutation and runtime handoff, update the manifest and seeder contract together, then run `make build-matrix-check` and a network-disabled AppImage bundle after seeding. A changed cache name, tool byte pattern or runtime must fail the post-bundle verification until the pins are updated.
+
+After changing a desktop sdme rootfs template, set `REBUILD_ROOTFS=1` for the first `packaging/sdme/build-chan-desktop.sh` run; an existing rootfs otherwise retains its old packages, including a missing Python 3 installation.
+
 ```bash
 make dev      # cargo tauri dev (launch the desktop app in dev mode)
-make build    # cargo tauri build (release bundle for the host platform)
+make build    # compile and package release bundles for the host platform
 make check    # cargo check
 make clean    # cargo clean
 ```
+
+On Linux, use `make build` to package the AppImage with the shared `chan-desktop.desktop` identity; its bundle-only configuration and public asset filename are applied by the Makefile. The packaging details are in the [contributor guide](../.agents/desktop.md#dev-loop).
 
 The desktop app stores its config at `~/.chan/desktop/config.json` -- the same `~/.chan` home as the CLI registry, not a separate OS app-data directory.
 
