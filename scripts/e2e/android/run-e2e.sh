@@ -233,19 +233,25 @@ run_make_verdict() {
 
 run_android_rust_hooks_if_present() {
     local tier="$1"
-    if [ -f "$TARGET_REPO/Cargo.toml" ] \
-        && grep -Eq '"mobile/android"' "$TARGET_REPO/Cargo.toml" \
-        && [ -f "$TARGET_REPO/mobile/android/tests/android_e2e_harness.rs" ]; then
+    local resolved_target
+    resolved_target="$(cd "$TARGET_REPO" 2>/dev/null && pwd || printf '%s' "$TARGET_REPO")"
+    # External --repo / CHAN_ANDROID_E2E_REPO targets are strictly read-only for static contracts.
+    if [ "$resolved_target" != "$REPO" ]; then
+        return 0
+    fi
+    if [ -f "$REPO/Cargo.toml" ] \
+        && grep -Eq '"mobile/android"' "$REPO/Cargo.toml" \
+        && [ -f "$REPO/mobile/android/tests/android_e2e_harness.rs" ]; then
         run_cmd_verdict "$tier" rust-android-e2e-harness \
             bash -c 'cd "$1" && shift && exec env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" cargo "$@"' _ \
-            "$TARGET_REPO" test --manifest-path "$TARGET_REPO/Cargo.toml" -p chan-android --test android_e2e_harness
+            "$REPO" test --manifest-path "$REPO/Cargo.toml" -p chan-android --test android_e2e_harness
     fi
-    if [ -f "$TARGET_REPO/Makefile" ]; then
-        if grep -Eq '^android-lint:' "$TARGET_REPO/Makefile"; then
-            run_cmd_verdict "$tier" a9-android-lint-clippy make -C "$TARGET_REPO" android-lint
+    if [ -f "$REPO/Makefile" ]; then
+        if grep -Eq '^android-lint:' "$REPO/Makefile"; then
+            run_cmd_verdict "$tier" a9-android-lint-clippy make -C "$REPO" android-lint
         fi
-        if grep -Eq '^android-test:' "$TARGET_REPO/Makefile"; then
-            run_cmd_verdict "$tier" a9-android-unit-suite make -C "$TARGET_REPO" android-test
+        if grep -Eq '^android-test:' "$REPO/Makefile"; then
+            run_cmd_verdict "$tier" a9-android-unit-suite make -C "$REPO" android-test
         fi
     fi
 }
