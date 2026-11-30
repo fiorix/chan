@@ -16,6 +16,7 @@ would be handed MSYS paths.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -85,6 +86,15 @@ def passes(name: str, *body: str, pkgname: str = "chan") -> Case:
     return Case(name, body, None, pkgname)
 
 
+def desktop_option_override(name: str, extra: str) -> Case:
+    option = "options=(!lto !debug)"
+    return Case(
+        name, (pinned("chan-desktop"),), NO_LINE,
+        pkgname="chan-desktop", says=f"must set `{option}` once",
+        edit=(option, f"{option}\n{extra}"),
+    )
+
+
 CASES = (
     passes("the pinned call alone", pinned()),
     passes("the pinned desktop call alone", pinned("chan-desktop"), pkgname="chan-desktop"),
@@ -98,6 +108,12 @@ CASES = (
         pkgname="chan-desktop", says="must set `options=(!lto !debug)` once",
         edit=("options=(!lto !debug)", "options=(!lto !debug)\noptions+=(debug)"),
     ),
+    desktop_option_override("conditional indented debug append", "if [[ $CARCH == x86_64 ]]; then\n    options+=(debug)\nfi"),
+    desktop_option_override("same-line debug append", 'pkgdesc="$pkgdesc"; options+=(debug)'),
+    desktop_option_override("indexed debug assignment", "options[1]=debug"),
+    desktop_option_override("declare replaces options", "declare -a options=(!lto)"),
+    desktop_option_override("indented options replacement", " options=(!lto)"),
+    desktop_option_override("unset options", "unset options"),
     # Words after `--` go to the test binaries, not to cargo.
     passes("test-binary arguments after --", pinned() + " -- --workspace"),
     passes("a whole-line comment", pinned(), "    # cargo test --frozen --release --workspace"),
@@ -713,6 +729,141 @@ def check_appimage_workflow_cases() -> tuple[int, int]:
     return failures, len(cases)
 
 
+def check_aur_downstream_cases() -> tuple[int, int]:
+    relative = ".github/workflows/publish-downstream.yml"
+    original = (ROOT / relative).read_text(encoding="utf-8")
+    checkout = "ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}"
+    guard = "if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}"
+    validator_guard = "- name: Reject branch source when publishing\n        " + guard
+    validation_if = "- name: Validate branch source inputs\n        if: ${{ github.event_name == 'workflow_dispatch' }}"
+    auth_skip = "        inputs.source_ref == '' &&\n"
+    archive = 'git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n'
+    local_source = 'echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"'
+    reuse = "if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)"
+    cases = (
+        ("branch dry run is held", None, None, False, ""),
+        ("source_ref input is required", "      source_ref:\n        description: Branch or commit SHA to validate for AUR with publish=false\n        required: false\n        type: string\n", "", False, "source_ref"),
+        ("guard job cannot continue on error", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n    continue-on-error: true\n", False, "whole guard job changed"),
+        ("guard job cannot change its shell", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: pwsh\n", False, "whole guard job changed"),
+        ("guard step cannot continue behind a comment", "          fi\n\n  # Docker and Cachix", "          fi\n  # note\n        continue-on-error: true\n\n  # Docker and Cachix", False, "whole guard job changed"),
+        ("source validator cannot name a bracket secret", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          LEAK: ${{ secrets['AUR_SSH_PRIVATE_KEY'] }}\n", False, "must not name secrets or permissions"),
+        ("source validator cannot name all secrets", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          LEAK: ${{ toJSON(secrets) }}\n", False, "must not name secrets or permissions"),
+        ("workflow env cannot name a secret", "\njobs:\n", "\nenv:\n  LEAK: ${{ secrets.AUR_SSH_PRIVATE_KEY }}\n\njobs:\n", False, "publishing secrets must not reach workflow-level env"),
+        ("binary validator cannot hold a write token", "  aur-bin-validate:\n", "  aur-bin-validate:\n    permissions:\n      contents: write\n", False, "must not name secrets or permissions"),
+        ("workflow default token remains read-only", "permissions:\n  contents: read\n", "permissions:\n  contents: write\n", False, "workflow default permissions"),
+        ("source build cannot receive github.token", "      - name: Render, build, install, and smoke\n        env:\n", "      - name: Render, build, install, and smoke\n        env:\n          GH_TOKEN: ${{ github.token }}\n", False, "must not receive github.token"),
+        ("new write-token job is refused", "\n  dispatch-guard:\n", "\n  unreviewed-writer:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: true\n\n  dispatch-guard:\n", False, "unreviewed write-token permissions"),
+        ("new inherited-secret job is refused", "\n  dispatch-guard:\n", "\n  unreviewed-call:\n    uses: owner/repo/.github/workflows/other.yml@main\n    secrets: inherit\n\n  dispatch-guard:\n", False, "inherited publishing secrets"),
+        ("case-insensitive status bypass is refused", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n      Always() &&\n", False, "status function bypasses"),
+        ("AUR auth if cannot move the skip behind OR", "        (inputs.targets == 'all' || inputs.targets == 'aur') &&\n        inputs.source_ref == '' &&\n", "        (inputs.targets == 'all' || inputs.targets == 'aur') ||\n        inputs.source_ref == '' &&\n", 0, "AUR dispatch condition changed"),
+        ("AUR publish if cannot append a dispatch arm", "        !contains(github.event.workflow_run.head_branch, '-')))\n    needs: [aur-auth, aur-validate]", "        !contains(github.event.workflow_run.head_branch, '-'))) ||\n      (github.event_name == 'workflow_dispatch' && inputs.targets == 'aur')\n    needs: [aur-auth, aur-validate]", False, "AUR dispatch condition changed"),
+        ("dispatch guard is required", "  dispatch-guard:\n", "  dispatch-guard-removed:\n", False, "dispatch-guard"),
+        ("dispatch guard validates inputs", validation_if, "- name: Validate branch source inputs\n        if: false", False, "input validation step changed"),
+        ("dispatch guard cannot have a job if", "    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest\n", "    name: Validate downstream dispatch inputs\n    if: false\n    runs-on: ubuntu-latest\n", False, "guard must run unconditionally"),
+        ("dispatch guard cannot mask refusal", '              echo "::error::source_ref requires publish=false"\n              exit 1', '              echo "::error::source_ref requires publish=false"\n              true || exit 1', False, "input validation step changed"),
+        ("dispatch guard live if", validation_if, "- name: Validate branch source inputs\n        # if: ${{ github.event_name == 'workflow_dispatch' }}\n        if: false", False, "input validation step changed"),
+        ("dispatch guard passes input through env", "          SOURCE_REF: ${{ inputs.source_ref }}", "          SOURCE_REF: bad", False, "input validation step changed"),
+        ("dispatch guard checks tag", 'if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then', 'if false; then', False, "input validation step changed"),
+        ("dispatch guard checks targets", 'if [ "$TARGETS" != aur ]; then', 'if false; then', False, "input validation step changed"),
+        ("dispatch guard checks ref namespace", '[[ "$SOURCE_REF" == refs/* ]] ||', 'false ||', False, "input validation step changed"),
+        ("Docker and Cachix depend on dispatch guard", "  context:\n    name: publication context\n    needs: dispatch-guard\n", "  context:\n    name: publication context\n", False, "needs: dispatch-guard"),
+        ("COPR chan depends on dispatch guard", "    name: COPR chan trigger\n    needs: dispatch-guard\n", "    name: COPR chan trigger\n", False, "needs: dispatch-guard"),
+        ("COPR desktop depends on dispatch guard", "    name: COPR chan-desktop trigger\n    needs: dispatch-guard\n", "    name: COPR chan-desktop trigger\n", False, "needs: dispatch-guard"),
+        ("Launchpad depends on dispatch guard", "  launchpad:\n    needs: dispatch-guard\n", "  launchpad:\n", False, "needs: dispatch-guard"),
+        ("Launchpad needs must be live", "  launchpad:\n    needs: dispatch-guard\n", "  launchpad:\n    # needs: dispatch-guard\n", False, "missing live needs: dispatch-guard"),
+        ("AUR auth waits for guard", "    needs: dispatch-guard\n    runs-on: ubuntu-latest\n    outputs:\n", "    runs-on: ubuntu-latest\n    outputs:\n", 0, "missing live needs: dispatch-guard"),
+        ("AUR source waits for input validation", "    needs: dispatch-guard\n    strategy:\n", "    strategy:\n", False, "missing live needs: dispatch-guard"),
+        ("AUR binary waits for input validation", "    needs: dispatch-guard\n    runs-on: ubuntu-latest\n    env:\n", "    runs-on: ubuntu-latest\n    env:\n", False, "missing live needs: dispatch-guard"),
+        ("Homebrew auth waits for guard", "    needs: dispatch-guard\n    runs-on: ubuntu-latest\n    outputs:\n", "    runs-on: ubuntu-latest\n    outputs:\n", -1, "missing live needs: dispatch-guard"),
+        ("Homebrew validation waits for guard", "    needs: dispatch-guard\n    runs-on: macos-latest\n", "    runs-on: macos-latest\n", False, "missing live needs: dispatch-guard"),
+        ("context cannot bypass guard", "  context:\n    name: publication context\n    needs: dispatch-guard\n    if: >-\n", "  context:\n    name: publication context\n    needs: dispatch-guard\n    if: >-\n      always() &&\n", False, "status function bypasses"),
+        ("COPR cannot bypass guard", "    name: COPR chan trigger\n    needs: dispatch-guard\n    if: >-\n", "    name: COPR chan trigger\n    needs: dispatch-guard\n    if: >-\n      !cancelled() &&\n", False, "status function bypasses"),
+        ("Launchpad cannot bypass guard", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n", "  launchpad:\n    needs: dispatch-guard\n    if: >-\n      always() &&\n", False, "status function bypasses"),
+        ("Homebrew cannot bypass guard", "  homebrew-publish:\n    if: >-\n", "  homebrew-publish:\n    if: >-\n      !cancelled() &&\n", False, "status function bypasses"),
+        ("Homebrew depends on dispatch guard", "needs: [dispatch-guard, homebrew-auth, homebrew-validate]", "needs: [homebrew-auth, homebrew-validate]", False, "missing live dispatch-guard need"),
+        ("AUR auth skips branch source", auth_skip, "", 0, "source_ref must only skip"),
+        ("AUR publish skips branch source", auth_skip, "", 1, "source_ref must only skip"),
+        ("AUR binary publish skips branch source", auth_skip, "", 2, "source_ref must only skip"),
+        ("source validator refuses publishing", validator_guard, "- name: Reject branch source when publishing\n        if: false", False, "branch source guard step changed"),
+        ("binary validator refuses publishing", validator_guard, "- name: Reject branch source when publishing\n        if: false", True, "branch source guard step changed"),
+        ("source validator guard must be live", validator_guard, "- name: Reject branch source when publishing\n        # " + guard + "\n        if: false", False, "branch source guard step changed"),
+        ("unreviewed secret job is refused", "\n  dispatch-guard:\n", "\n  unreviewed-secret:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{ secrets.TEST_KEY }}\n\n  dispatch-guard:\n", False, "unreviewed publishing secret"),
+        ("source_ref cannot reach workflow env", "\njobs:\n", "\nenv:\n  SOURCE_REF: ${{ inputs.source_ref }}\n\njobs:\n", False, "workflow-level env"),
+        ("source checkout keeps the publish tag", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}", False, "source_ref"),
+        ("binary checkout reads the branch", checkout, "ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}", True, "source_ref"),
+        ("source build archives the branch", archive, "git archive --format=tar --prefix=chan-$version/ inputs.tag | gzip -n", False, "git archive"),
+        ("binary build archives the branch", archive, "git archive --format=tar --prefix=chan-$version/ inputs.tag | gzip -n", True, "git archive"),
+        ("source build passes its local archive", local_source, "echo AUR_LOCAL_SOURCE= >> \"$GITHUB_ENV\"", False, "AUR_LOCAL_SOURCE"),
+        ("binary build does not reuse a tag asset", reuse, "if: steps.recipe.outputs.present == 'true'", False, "source_ref"),
+        ("publisher cannot read source_ref", "      PKGBASE: ${{ matrix.pkgbase }}\n    steps:\n", "      PKGBASE: ${{ matrix.pkgbase }}\n      SOURCE_REF: ${{ inputs.source_ref }}\n    steps:\n", False, "source_ref must only skip"),
+        ("publisher needs validation", "needs: [aur-auth, aur-validate]", "needs: [aur-auth]", False, "needs:"),
+    )
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="chan-aur-downstream-contract.") as scratch:
+        root = Path(scratch)
+        path = root / relative
+        path.parent.mkdir(parents=True)
+        for label, before, after, occurrence, expected in cases:
+            workflow = original
+            if before is not None:
+                matches = list(re.finditer(re.escape(before), workflow))
+                assert matches, (label, before)
+                index = -1 if occurrence is True else int(occurrence)
+                match = matches[index]
+                workflow = workflow[:match.start()] + after + workflow[match.end():]
+            path.write_text(workflow, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "aur-downstream", str(root)],
+                capture_output=True, text=True, check=False,
+            )
+            output = result.stdout + result.stderr
+            ok = result.returncode == 0 if before is None else result.returncode == 1 and expected in output
+            if ok:
+                print(f"ok - aur-downstream: {label}")
+            else:
+                failures += 1
+                print(f"not ok - aur-downstream: {label}: {output.rstrip()}", file=sys.stderr)
+    return failures, len(cases)
+
+
+def check_aur_dispatch_input_cases() -> tuple[int, int]:
+    if os.name == "nt":
+        print("SKIP AUR dispatch input values: POSIX shell runs in Linux CI")
+        return 0, 0
+    workflow = (ROOT / ".github/workflows/publish-downstream.yml").read_text(encoding="utf-8")
+    match = re.search(
+        r"(?m)^      - name: Validate branch source inputs\n.*?^        run: \|\n(?P<body>(?:^          [^\n]*\n)+)",
+        workflow, re.DOTALL,
+    )
+    assert match, "missing downstream dispatch input validation step"
+    script = "\n".join(line[10:] for line in match.group("body").splitlines())
+    sha = "7f36814644032d8f44bcf10133bcf1e0906455c0"
+    cases = (
+        ("no branch source keeps the old dispatch path", "", "v0.136.0", "all", "true", True),
+        ("branch SHA is accepted", sha, "v0.136.0", "aur", "false", True),
+        ("plain branch is accepted", "v0137/a-packaging", "v0.136.0", "aur", "false", True),
+        ("source_ref refuses publishing", sha, "v0.136.0", "aur", "true", False),
+        ("source_ref refuses other targets", sha, "v0.136.0", "all", "false", False),
+        ("source_ref refuses a multiline tag", sha, "v0.136.0\nINJECTED=1", "aur", "false", False),
+        ("source_ref refuses a prerelease tag", sha, "v0.136.0-rc1", "aur", "false", False),
+        ("source_ref refuses a pull ref", "refs/pull/1/head", "v0.136.0", "aur", "false", False),
+        ("source_ref refuses a leading dash", "-branch", "v0.136.0", "aur", "false", False),
+        ("source_ref refuses an invalid branch", "bad..branch", "v0.136.0", "aur", "false", False),
+        ("source_ref refuses shell text", "$(printf injected)", "v0.136.0", "aur", "false", False),
+    )
+    failures = 0
+    for label, source_ref, tag, targets, publish, accepted in cases:
+        environment = {**os.environ, "SOURCE_REF": source_ref, "RELEASE_TAG": tag, "TARGETS": targets, "PUBLISH": publish}
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=environment, capture_output=True, text=True, check=False)
+        ok = (result.returncode == 0) == accepted
+        if ok:
+            print(f"ok - aur-dispatch: {label}")
+        else:
+            failures += 1
+            print(f"not ok - aur-dispatch: {label}: status {result.returncode}: {result.stdout}{result.stderr}", file=sys.stderr)
+    return failures, len(cases)
+
+
 def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chan-aur-contract.") as scratch:
@@ -763,7 +914,11 @@ def main() -> int:
     failures += pin_failures
     appimage_failures, appimage_total = check_appimage_workflow_cases()
     failures += appimage_failures
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total
+    aur_downstream_failures, aur_downstream_total = check_aur_downstream_cases()
+    failures += aur_downstream_failures
+    aur_dispatch_failures, aur_dispatch_total = check_aur_dispatch_input_cases()
+    failures += aur_dispatch_failures
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + aur_downstream_total + aur_dispatch_total
     if failures:
         print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1
