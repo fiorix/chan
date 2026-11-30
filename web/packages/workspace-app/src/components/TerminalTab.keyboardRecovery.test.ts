@@ -130,6 +130,51 @@ test.each([false, true])("a fresh remount preserves keyboard modes only in the s
   expect.soft(shiftEnter(term, socket)).toEqual([restarted ? "\n" : "\x1b[27;2;13~"]);
 });
 
+test.each([undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN])(
+  "a fresh answer rejects invalid keyboard provenance %s before a cut replay",
+  async (generation) => {
+    const [tab] = seatTerminals([terminalTab({
+      terminalSessionId: SESSION,
+      keyboardProtocol: restoreKeyboardProtocolState({ x: 2, km: 8, ka: 8 }),
+      keyboardProtocolGeneration: generation,
+    })]);
+    const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
+    const socket = TerminalSocket.all.at(-1)!;
+    socket.onopen?.();
+    await receive(socket, session(6, 6));
+    await output(socket, "NE");
+    socket.close();
+    await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+    const next = TerminalSocket.all.at(-1)!;
+    expect(dial(next)).toEqual({ since: "0", generation: null });
+    next.onopen?.();
+    await receive(next, session(6, 6));
+    await output(next, "NEW!\r\n");
+    await ready(next);
+    expect(tab!.keyboardProtocol!.kitty.mainFlags).toBe(0);
+    expect(tab!.keyboardProtocol!.kitty.alternateFlags).toBe(0);
+    expect(tab!.keyboardProtocol!.xtermModifyOtherKeys).toBe(0);
+    expect(shiftEnter(term, next)).toEqual(["\n"]);
+  },
+);
+
+test("a fresh answer for another id rejects an otherwise matching generation", async () => {
+  const view = await openView();
+  await output(view.socket, "\x1b[>4;2m\x1b[>8u");
+  resetTerminals();
+  await tick();
+  const [tab] = seatTerminals([view.tab]);
+  const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
+  const socket = TerminalSocket.all.at(-1)!;
+  socket.onopen?.();
+  await receive(socket, { ...session(0, 0), id: "another-session" });
+  await ready(socket);
+  expect(tab!.keyboardProtocol!.kitty.mainFlags).toBe(0);
+  expect(tab!.keyboardProtocol!.xtermModifyOtherKeys).toBe(0);
+  expect(tab!.keyboardProtocolGeneration).toBe(GENERATION);
+  expect(shiftEnter(term, socket)).toEqual(["\n"]);
+});
+
 test("a fresh answer retains keyboard modes negotiated by the new program", async () => {
   const [tab] = seatTerminals([terminalTab({ terminalSessionId: SESSION })]);
   const { term } = await mountGhosttyTerminal(TerminalTab, tab!);

@@ -24,6 +24,8 @@ import {
   broadcastTerminalInput,
   canReopenClosedTab,
   clearTerminalSession,
+  crossWindowTerminalSnapshot,
+  openMovedTerminalInPane,
   clearRecentlyClosedTabsForTest,
   closePane,
   ensureTerminalKeyboardProtocol,
@@ -3433,6 +3435,7 @@ describe("terminal keyboard-protocol survival", () => {
     const protocol = ensureTerminalKeyboardProtocol(tab, true);
     protocol.xtermModifyOtherKeys = 1;
     protocol.kitty.mainFlags = 8;
+    tab.keyboardProtocolGeneration = 7;
 
     // A controlled restart / brand-new shell resets, keeping the same
     // reference the installed parser handlers hold.
@@ -3441,6 +3444,7 @@ describe("terminal keyboard-protocol survival", () => {
     expect(afterRestart).toBe(protocol);
     expect(afterRestart.xtermModifyOtherKeys).toBe(0);
     expect(afterRestart.kitty.mainFlags).toBe(0);
+    expect(tab.keyboardProtocolGeneration).toBeUndefined();
   });
 });
 
@@ -3559,6 +3563,71 @@ describe("terminal session serialization", () => {
     resetLayout([src]);
     // No tsid -> the kp rides with the live session only; nothing to persist.
     expect(JSON.stringify(serializeLayout({ terminalSessions: true }))).not.toContain("\"kp\"");
+  });
+
+  test.each([0, 7])("round-trips keyboard provenance %s through reload, graft and window move", async (generation) => {
+    const src = terminalTab({ terminalSessionId: "term_protocol" });
+    ensureTerminalKeyboardProtocol(src, true).kitty.mainFlags = 8;
+    src.keyboardProtocolGeneration = generation;
+    resetLayout([src]);
+    const saved = serializeLayout({ terminalSessions: true })!;
+    const shared = serializeLayout()!;
+    expect(JSON.stringify(saved)).toContain(`"kpg":${generation}`);
+    expect(JSON.stringify(shared)).not.toContain('"kpg"');
+    for (const useGraft of [false, true]) {
+      await restoreLayout(useGraft ? shared : saved, useGraft ? { layouts: [saved] } : undefined);
+      const tab = activePane().tabs[0] as TerminalTab;
+      expect(tab.keyboardProtocol?.kitty.mainFlags).toBe(8);
+      expect(tab.keyboardProtocolGeneration).toBe(generation);
+    }
+    const ser = crossWindowTerminalSnapshot(src);
+    const moved = reattachTerminalInPane(layout.activePaneId, { terminalSessionId: "term_protocol", ser })!;
+    expect(moved.keyboardProtocol?.kitty.mainFlags).toBe(8);
+    expect(moved.keyboardProtocolGeneration).toBe(generation);
+    const spawned = openMovedTerminalInPane(layout.activePaneId, { ser })!;
+    expect(spawned.keyboardProtocol).toBeUndefined();
+    expect(spawned.keyboardProtocolGeneration).toBeUndefined();
+    const other = reattachTerminalInPane(layout.activePaneId, { terminalSessionId: "different", ser })!;
+    expect(other.keyboardProtocol?.kitty.mainFlags ?? 0).toBe(0);
+    expect(other.keyboardProtocolGeneration).toBeUndefined();
+    const protocol = moved.keyboardProtocol;
+    clearTerminalSession(moved);
+    expect(moved.keyboardProtocol).toBe(protocol);
+    expect(moved.keyboardProtocol?.kitty.mainFlags).toBe(0);
+    expect(moved.keyboardProtocolGeneration).toBeUndefined();
+  });
+
+  test.each([undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, "7"])(
+    "invalid or legacy keyboard provenance %s stays untrusted",
+    async (generation) => {
+      const pane = resetLayout([]);
+      const moved = reattachTerminalInPane(pane.id, {
+        terminalSessionId: "term_protocol",
+        ser: { k: "t", tsid: "term_protocol", kp: { km: 8 }, kpg: generation as number },
+      })!;
+      expect(moved.keyboardProtocol?.kitty.mainFlags).toBe(8);
+      expect(moved.keyboardProtocolGeneration).toBeUndefined();
+      moved.keyboardProtocolGeneration = generation as number;
+      expect(crossWindowTerminalSnapshot(moved).kpg).toBeUndefined();
+    },
+  );
+
+  test("a legacy snapshot cannot borrow generation provenance from the session graft", async () => {
+    await restoreLayout({ k: "l", t: [{ k: "t", n: "agent", kp: { km: 1 } }] }, {
+      layouts: [{ k: "l", t: [{ k: "t", n: "agent", tsid: "owned", kp: { km: 8 }, kpg: 4 }] }],
+    });
+    const tab = activePane().tabs[0] as TerminalTab;
+    expect(tab.terminalSessionId).toBe("owned");
+    expect(tab.keyboardProtocol?.kitty.mainFlags).toBe(1);
+    expect(tab.keyboardProtocolGeneration).toBeUndefined();
+  });
+
+  test("keyboard provenance is not restored without its snapshot or session", () => {
+    const pane = resetLayout([]);
+    for (const ser of [{ k: "t" as const, tsid: "term_protocol", kpg: 7 }, { k: "t" as const, kp: { km: 8 }, kpg: 7 }]) {
+      const moved = reattachTerminalInPane(pane.id, { terminalSessionId: "term_protocol", ser })!;
+      expect(moved.keyboardProtocolGeneration).toBeUndefined();
+    }
   });
 
   test("hydrates terminal session ids during restore before mount-time reads", async () => {

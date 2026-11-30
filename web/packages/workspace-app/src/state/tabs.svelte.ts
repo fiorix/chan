@@ -605,13 +605,16 @@ export type TerminalTab = {
   /// on reattach to a long-lived PTY would otherwise reset it to zero,
   /// and a long-lived agent never re-announces its protocol after the
   /// reconnect, so modified-Enter (Shift+Enter -> newline) falls through
-  /// to a plain submit. Reset only on a fresh spawn; kept across reattach.
+  /// to a plain submit. A fresh answer validates the source generation;
+  /// unknown or mismatched provenance resets the state before replay.
   /// A compact snapshot is serialized to the session hash (`kp`) so the
   /// state ALSO survives a page reload reattaching to a long-lived agent
   /// whose original negotiation has scrolled out of the reattach replay
   /// ring (the heap is gone on a reload, so the in-memory copy cannot
   /// help; the replay would only re-establish a still-recent negotiation).
   keyboardProtocol?: TerminalKeyboardProtocolState;
+  /// Session generation that owns the snapshot, paired with terminalSessionId.
+  keyboardProtocolGeneration?: number;
   /// Set iff this is a Team Work LEAD terminal with the spawn-agents dialog
   /// open over it (New team, pre-Bootstrap). Holds the live config draft so a
   /// window reload reopens the dialog over the restored lead terminal with
@@ -1064,12 +1067,19 @@ export function ensureTerminalKeyboardProtocol(
   tab: TerminalTab,
   fresh: boolean,
 ): TerminalKeyboardProtocolState {
+  if (fresh || !tab.keyboardProtocol) tab.keyboardProtocolGeneration = undefined;
   if (!tab.keyboardProtocol) {
     tab.keyboardProtocol = createTerminalKeyboardProtocolState();
   } else if (fresh) {
     resetTerminalKeyboardProtocolState(tab.keyboardProtocol);
   }
   return tab.keyboardProtocol;
+}
+
+/// Bind the keyboard snapshot to the generation confirmed by a session answer.
+export function setTerminalKeyboardProtocolGeneration(tab: TerminalTab, generation: number): void {
+  tab.keyboardProtocolGeneration = Number.isSafeInteger(generation) && generation >= 0
+    ? generation : undefined;
 }
 
 /// Walks `state.nodes` defensively because this runs from component teardown
@@ -1609,6 +1619,8 @@ function tabForReopen(src: Tab): Tab {
     tab.cliCommandPending = undefined;
     tab.cliReloadNotice = undefined;
     tab.terminalSessionId = undefined;
+    tab.keyboardProtocol = undefined;
+    tab.keyboardProtocolGeneration = undefined;
     tab.submitAgent = undefined;
     tab.controlledTerminal = undefined;
     tab.terminalEnvTabName = undefined;
@@ -1997,6 +2009,7 @@ export function reattachTerminalInPane(
   // immutable and carried until the same session's attach prelude refreshes
   // it; the working directory mirrors the source so the re-attach replays from
   // where that window left off.
+  if (tab.terminalSessionId !== sessionId) ensureTerminalKeyboardProtocol(tab, true);
   tab.terminalSessionId = sessionId;
   tab.terminalEnvTabName = payload.terminalEnvTabName;
   tab.cwd = payload.cwd?.trim() || undefined;
@@ -2044,6 +2057,7 @@ export function openMovedTerminalInPane(
       };
   tab.terminalSessionId = undefined;
   tab.keyboardProtocol = undefined;
+  tab.keyboardProtocolGeneration = undefined;
   tab.controlledTerminal = undefined;
   // A session snapshot has no slot for the working directory; the payload
   // carries it beside the snapshot, as a re-attach's does.
@@ -2621,6 +2635,7 @@ export function terminalBroadcastTargets(tab: TerminalTab): TerminalBroadcastTar
 
 export function setTerminalSession(tab: TerminalTab, sessionId: string): void {
   const wasFresh = !tab.terminalSessionId || tab.terminalSessionId !== sessionId;
+  if (tab.terminalSessionId !== sessionId) ensureTerminalKeyboardProtocol(tab, true);
   tab.terminalSessionId = sessionId;
   // The session prelude is authoritative even when this was a known-session
   // reattach. Drop one-shot spawn data promptly; env values may be sensitive.
@@ -2876,6 +2891,7 @@ export function clearTerminalSession(tab: TerminalTab, retainProgramStatus = fal
       "Connection closed before the metadata update was confirmed.";
   }
   tab.terminalSessionId = undefined;
+  ensureTerminalKeyboardProtocol(tab, true);
   tab.cliCommandPending = undefined;
   if (!retainProgramStatus) tab.programStatus = undefined;
   // Unlike the final status, the reading never outlives the session: nothing
@@ -4660,6 +4676,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   indexingSelectedId: "carry",
   indexingExpanded: "carry",
   keyboardProtocol: "carry",
+  keyboardProtocolGeneration: "carry",
   kind: "carry",
   loading: "carry",
   mode: "carry",
@@ -7083,6 +7100,8 @@ export type SerTab = {
   /// Shift+Enter -> newline survives a reload reattaching to a long-lived
   /// agent. See `TerminalTab.keyboardProtocol`.
   kp?: SerializedKeyboardProtocolState;
+  /// Valid only beside kp and the session id that owns it.
+  kpg?: number;
   /// Rich Prompt per-terminal draft path (<draftsDir>/<name>/draft.md). Persisted
   /// so a reload rebinds the per-terminal Rich Prompt draft + the close
   /// cleanup deletes the right draft folder. Per-window session payloads only.
@@ -7225,7 +7244,7 @@ export const paneModeConflictFieldSets = {
       // not identity. Which shell a tab was opened with does not make two
       // layouts semantically different -- `tsid` already identifies the live
       // PTY, and a session's shell cannot change without a restart.
-      excluded: ["tc", "tp", "kp", "rpd", "rpi", "rpc", "rph", "pp", "rpv", "rpt", "twk", "o", "iw"],
+      excluded: ["tc", "tp", "kp", "kpg", "rpd", "rpi", "rpc", "rph", "pp", "rpv", "rpt", "twk", "o", "iw"],
     },
     s: { included: ["k", "a"], excluded: [] },
     h: { included: ["k", "a"], excluded: [] },
@@ -7606,7 +7625,11 @@ function serializeTab(
             ...(t.controlledTerminal ? { tc: 1 as const } : {}),
             ...(() => {
               const kp = serializeKeyboardProtocolState(t.keyboardProtocol);
-              return kp ? { kp } : {};
+              const kpg = t.keyboardProtocolGeneration;
+              return kp ? {
+                kp,
+                ...(Number.isSafeInteger(kpg) && kpg! >= 0 ? { kpg } : {}),
+              } : {};
             })(),
           }
         : {}),
@@ -7895,12 +7918,14 @@ function restoreTerminalTabFromSer(
   const terminalSessionId = sertab.tsid ?? savedTerm?.tsid;
   const group = (sertab.tg ?? savedTerm?.tg)?.trim();
   const profile = (sertab.tp ?? savedTerm?.tp)?.trim();
-  // Restore the negotiated keyboard protocol for a reattaching
-  // session so Shift+Enter -> newline survives a reload even when
-  // the agent's original negotiation has scrolled out of replay.
-  const kpSnapshot = terminalSessionId
-    ? (sertab.kp ?? savedTerm?.kp)
+  // Keep the snapshot and its provenance from the same serialized source.
+  // A session answer validates them before replay; a legacy snapshot has
+  // no generation and must not borrow one from the saved-session graft.
+  const kpSource = sertab.kp != null ? sertab : savedTerm;
+  const kpSnapshot = terminalSessionId && (!kpSource?.tsid || kpSource.tsid === terminalSessionId)
+    ? kpSource?.kp
     : undefined;
+  const kpg = kpSource?.kpg;
   // Restore an in-flight Rich Prompt message (GAP 2). It re-locks the
   // bubble on mount; the `session` frame's `queued_prompt_ids` then
   // re-proves it (still queued → keep + position; drained → clear) via
@@ -7932,6 +7957,8 @@ function restoreTerminalTabFromSer(
     keyboardProtocol: kpSnapshot
       ? restoreKeyboardProtocolState(kpSnapshot)
       : undefined,
+    keyboardProtocolGeneration: kpSnapshot && kpSource?.tsid === terminalSessionId &&
+      Number.isSafeInteger(kpg) && kpg! >= 0 ? kpg : undefined,
     richPromptDraftPath: promptDraftOfSer(sertab) ?? promptDraftOfSer(savedTerm),
     ...(Array.isArray(rpc) && rpc.length === 2
       ? { richPromptCaret: { from: rpc[0], to: rpc[1] } }
@@ -8127,6 +8154,7 @@ export const TERMINAL_MOVE_DECISIONS: Record<
   cwd: "carry",
   group: "carry",
   keyboardProtocol: "carry",
+  keyboardProtocolGeneration: "carry",
   kind: "carry",
   inspectorOpen: "carry",
   inspectorWidth: "carry",

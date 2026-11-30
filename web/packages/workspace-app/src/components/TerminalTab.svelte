@@ -57,6 +57,7 @@
     closeTab,
     clearTerminalSession,
     ensureTerminalKeyboardProtocol,
+    setTerminalKeyboardProtocolGeneration,
     dismissTerminalEnvironmentPrompt,
     failTerminalMetadataRename,
     failTerminalSecretMasking,
@@ -1388,11 +1389,9 @@
     // row's descenders. Cursor is a non-blinking block, matching
     // iTerm's defaults.
     //
-    // Reset the negotiated keyboard-protocol state ONLY on a fresh spawn
-    // (no surviving session to reattach to). Reattaching to a long-lived
-    // PTY keeps the protocol the program already announced, since a
-    // running agent won't re-announce after the reconnect; resetting here
-    // would turn Shift+Enter -> newline into a plain submit.
+    // Preserve a reattach's cached state until the session answer can
+    // validate its provenance: negotiation may be outside the replay ring.
+    // A new spawn has no protocol to preserve.
     const keyboardProtocol = ensureTerminalKeyboardProtocol(
       tab,
       !tab.terminalSessionId,
@@ -1905,17 +1904,21 @@
           // replay that starts with a reset clears them again.
           writeParsedPtyOutput(new TextEncoder().encode(trackedModesOffSequence()), "replay");
         }
-        // After a cut, the protocol a reset replay restores is the one its
-        // life had before the cut replay began. An answer in a generation
-        // other than the one the dial echoed is either another life (a
-        // restart whose reset came ahead of this frame) or a lossy restore
-        // (another generation of the same program, with no reset ahead).
-        // Both start from the protocol as it stands: the restart has already
-        // reset it, and a lossy restore's ring may end behind the view, so
-        // its replay may not repeat changes the view already saw.
+        // A fresh dial has no screen cursor proving that its cached keyboard
+        // state belongs to this PTY life. Check before choosing the snapshot
+        // a cut replay can restore, and before any new negotiation arrives.
+        const protocolGeneration = tab.keyboardProtocolGeneration;
+        const resetFreshProtocol = firstOnDial && liveResumeGeneration === undefined &&
+          (frame.id !== priorId || !Number.isSafeInteger(protocolGeneration) ||
+            protocolGeneration! < 0 || protocolGeneration !== frame.generation);
+        if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
+        // A cut replay restores its validated starting protocol. A changed
+        // echoed generation takes the state after the server's reset. An
+        // older server can send a lossy replacement without RIS; preserve
+        // what that peer left, since generation alone is no reset command.
         if (
           tab.keyboardProtocol &&
-          (cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
+          (resetFreshProtocol || cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
         ) {
           keyboardProtocolBeforeReplay = copyTerminalKeyboardProtocolState(tab.keyboardProtocol);
         }
@@ -1948,6 +1951,7 @@
         // the old session's pending proposal can be failed accurately.
         clearTerminalMetadataSink();
         setTerminalSession(tab, frame.id);
+        setTerminalKeyboardProtocolGeneration(tab, frame.generation);
         installTerminalMetadataSink(frame.id);
         applyTerminalSessionMetadata(tab, {
           name: frame.name ?? terminalTabName(tab),
