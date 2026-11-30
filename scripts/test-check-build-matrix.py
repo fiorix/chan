@@ -88,6 +88,16 @@ def passes(name: str, *body: str, pkgname: str = "chan") -> Case:
 CASES = (
     passes("the pinned call alone", pinned()),
     passes("the pinned desktop call alone", pinned("chan-desktop"), pkgname="chan-desktop"),
+    Case(
+        "desktop debug option removed", (pinned("chan-desktop"),), NO_LINE,
+        pkgname="chan-desktop", says="must set `options=(!lto !debug)` once",
+        edit=("options=(!lto !debug)", "options=(!lto)"),
+    ),
+    Case(
+        "desktop debug option overridden", (pinned("chan-desktop"),), NO_LINE,
+        pkgname="chan-desktop", says="must set `options=(!lto !debug)` once",
+        edit=("options=(!lto !debug)", "options=(!lto !debug)\noptions+=(debug)"),
+    ),
     # Words after `--` go to the test binaries, not to cargo.
     passes("test-binary arguments after --", pinned() + " -- --workspace"),
     passes("a whole-line comment", pinned(), "    # cargo test --frozen --release --workspace"),
@@ -326,6 +336,8 @@ def recipe(case: Case) -> str:
         "}",
     )
     text = "\n".join(lines) + "\n"
+    if case.pkgname == "chan-desktop":
+        text += "options=(!lto !debug)\n"
     if case.edit is not None:
         before, after = case.edit
         assert text.count(before) == 1, (case.name, before)
