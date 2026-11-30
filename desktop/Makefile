@@ -91,7 +91,7 @@ dev: tauri-cli web
 build: tauri-cli web
 	@version="$$(node -p 'require("./src-tauri/tauri.conf.json").version')" || exit; \
 	if [ "$$(uname -s)" = Linux ]; then \
-	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" || exit; \
+	    python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)" || exit; \
 	    export XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)"; \
 	fi; \
 	if [ "$$(uname -s)" = Linux ] && [ "$${version#*-}" != "$$version" ]; then \
@@ -123,7 +123,7 @@ ci-linux: ci-linux-prereqs tauri-cli $(CI_WEB_PREREQ)
 	@test "$$(uname -s)" = Linux || { \
 	    echo "error: desktop ci-linux requires a native Linux host"; exit 1; \
 	}
-	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)"
+	python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"
 	cd src-tauri && XDG_CACHE_HOME="$(TAURI_APPIMAGE_CACHE_HOME)" $(TAURI) build --bundles appimage
 	@appimage="$$(find "$(BUNDLE_DIR)/appimage" -name '*.AppImage' \
 	    -type f -print -quit)"; \

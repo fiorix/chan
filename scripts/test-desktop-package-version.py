@@ -75,8 +75,11 @@ with Path(os.environ["TAURI_RECORD"]).open("a") as record:
 """
 
 UNAME = """#!/usr/bin/env bash
-[ "${1:-}" = -s ] || { echo 'expected uname -s' >&2; exit 2; }
-printf '%s\\n' "${TEST_UNAME:-Linux}"
+case "${1:-}" in
+    -s) printf '%s\\n' "${TEST_UNAME:-Linux}" ;;
+    -m) printf '%s\\n' "${TEST_MACHINE:-x86_64}" ;;
+    *) echo 'expected uname -s or -m' >&2; exit 2 ;;
+esac
 """
 
 PINNED_TAURI = r"""#!/usr/bin/env python3
@@ -240,18 +243,21 @@ def seed_fixture(root: Path) -> None:
     shutil.copyfile(ROOT / "packaging/desktop/seed-linuxdeploy-tools.py", script)
     sources = root / "source-tools"
     sources.mkdir()
-    tools = []
-    for name in (
-        "AppRun-x86_64",
-        "linuxdeploy-07333c6-x86_64.AppImage",
-        "linuxdeploy-plugin-appimage.AppImage",
-    ):
-        source = sources / name
-        source.write_bytes(f"fixture {name}".encode())
-        tools.append(
-            {"name": name, "url": source.as_uri(), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
-        )
-    (script.parent / "linuxdeploy-tools.json").write_text(json.dumps({"x86_64": tools}))
+    manifest = {}
+    for arch in ("x86_64", "aarch64"):
+        tools = []
+        for name in (
+            f"AppRun-{arch}",
+            f"linuxdeploy-07333c6-{arch}.AppImage",
+            "linuxdeploy-plugin-appimage.AppImage",
+        ):
+            source = sources / f"{arch}-{name}"
+            source.write_bytes(f"fixture {arch} {name}".encode())
+            tools.append(
+                {"name": name, "url": source.as_uri(), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+            )
+        manifest[arch] = tools
+    (script.parent / "linuxdeploy-tools.json").write_text(json.dumps(manifest))
 
 
 def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
@@ -709,6 +715,33 @@ def check_appimage_seed_failure(makefile: str) -> None:
             raise AssertionError(f"re-seed did not repair Tauri's modified linuxdeploy: {again}")
 
 
+def check_appimage_seed_arch(makefile: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="chan-appimage-seed-arch-") as temporary:
+        root = Path(temporary)
+        desktop, bin_dir = fixture(root, makefile, "0.109.0")
+        record = root / "calls.jsonl"
+        env = os.environ.copy()
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+            TAURI_RECORD=str(record),
+            TEST_UNAME="Linux",
+            TEST_MACHINE="aarch64",
+            EXPECTED_TAURI_VERSION=pinned_tauri_cli_version(makefile),
+        )
+        result = subprocess.run(
+            ["make", "-C", str(desktop), "build"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        tools = root / ".build-tools/tauri-appimage-cache/tauri"
+        if result.returncode or not record.exists() or not (tools / "AppRun-aarch64").is_file():
+            raise AssertionError(f"aarch64 AppImage tools were not seeded before Tauri: {result}")
+        if (tools / "AppRun-x86_64").exists():
+            raise AssertionError("the aarch64 build seeded x86_64 tools")
+
+
 def main() -> None:
     if os.name == "nt":
         print("SKIP desktop package version contract: POSIX shell fixture runs in Linux CI")
@@ -722,6 +755,8 @@ def main() -> None:
     print("PASS Linux candidate, Linux GA and non-Linux candidate")
     check_appimage_seed_failure(makefile)
     print("RED wrong AppImage hash stops before Tauri; PASS verified build and re-seed")
+    check_appimage_seed_arch(makefile)
+    print("PASS aarch64 AppImage tools follow uname -m")
 
     check_pinned_calls(
         makefile,

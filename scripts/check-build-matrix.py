@@ -215,7 +215,7 @@ def check_appimage_tools_contract() -> None:
     require(makefile, ".build-tools/tauri-appimage-cache", "desktop/Makefile")
     for target in ("build", "ci-linux"):
         recipe = make_target(makefile, target)
-        seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)"')
+        seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"')
         bundle = recipe.find("$(TAURI) build")
         if seed < 0 or bundle < seed:
             raise ContractError(f"desktop/Makefile target {target}: seed must precede Tauri bundling")
