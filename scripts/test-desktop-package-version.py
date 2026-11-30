@@ -20,6 +20,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_MAKEFILE = ROOT / "Makefile"
 MAKEFILE = ROOT / "desktop/Makefile"
+APPIMAGE_CONFIG = ROOT / "desktop/src-tauri/tauri.appimage.conf.json"
+APPIMAGE_TEMPLATE = ROOT / "desktop/src-tauri/appimage.desktop"
 STAGER = ROOT / "scripts/stage-candidate-linux-desktop-packages.sh"
 VERSION = "0.109.0-rc0"
 STALE_TAURI_VERSION = "2.13.0"
@@ -27,9 +29,9 @@ STALE_TAURI_VERSION = "2.13.0"
 
 def fixture_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.pop("CARGO", None)
-    # Recursive make otherwise replays the caller's CARGO= override.
-    env.pop("MAKEFLAGS", None)
+    # Recursive make otherwise inherits the caller's overrides and flags.
+    for key in ("CARGO", "MAKEFLAGS", "MAKELEVEL", "MFLAGS"):
+        env.pop(key, None)
     return env
 
 
@@ -60,6 +62,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -80,13 +83,15 @@ config = json.loads(Path("tauri.conf.json").read_text())
 if "--config" in args:
     index = args.index("--config")
     try:
-        override = json.loads(args[index + 1])
-    except (IndexError, ValueError):
-        sys.exit("invalid --config JSON")
+        raw = args[index + 1]
+        override = json.loads(raw if raw.startswith("{") else Path(raw).read_text())
+    except (IndexError, ValueError, OSError):
+        sys.exit("invalid --config JSON or file")
     config.update(override)
 version = config["version"]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
     sys.exit("`tauri.conf.json > version` must be a semver string")
+bundles = []
 if "--bundles" in args:
     index = args.index("--bundles")
     try:
@@ -95,9 +100,11 @@ if "--bundles" in args:
         sys.exit("missing --bundles value")
     if not bundles or any(bundle not in ("deb", "rpm", "appimage") for bundle in bundles):
         sys.exit("invalid --bundles value")
-elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
+elif args[0] == "build" and "--no-bundle" not in args and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
-if os.environ.get("TEST_UNAME") == "Linux" and ("--bundles" not in args or "appimage" in bundles):
+if args[0] == "build" and config.get("productName") != "Chan":
+    sys.exit("the compiled runtime must keep productName Chan")
+if "appimage" in bundles:
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
     if not cache_home.is_absolute():
         sys.exit("missing isolated XDG_CACHE_HOME")
@@ -131,6 +138,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -183,13 +191,15 @@ config = json.loads(Path("tauri.conf.json").read_text())
 if "--config" in args:
     index = args.index("--config")
     try:
-        override = json.loads(args[index + 1])
-    except (IndexError, ValueError):
-        sys.exit("invalid --config JSON")
+        raw = args[index + 1]
+        override = json.loads(raw if raw.startswith("{") else Path(raw).read_text())
+    except (IndexError, ValueError, OSError):
+        sys.exit("invalid --config JSON or file")
     config.update(override)
 version = config["version"]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
     sys.exit("`tauri.conf.json > version` must be a semver string")
+bundles = []
 if "--bundles" in args:
     index = args.index("--bundles")
     try:
@@ -198,9 +208,9 @@ if "--bundles" in args:
         sys.exit("missing --bundles value")
     if not bundles or any(bundle not in ("deb", "rpm", "appimage") for bundle in bundles):
         sys.exit("invalid --bundles value")
-elif args[0] == "build" and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
+elif args[0] == "build" and "--no-bundle" not in args and "-" in version and os.environ.get("TEST_UNAME") == "Linux":
     sys.exit(f'invalid version "{version}": contains invalid character')
-if os.environ.get("TEST_UNAME") == "Linux" and ("--bundles" not in args or "appimage" in bundles):
+if "appimage" in bundles:
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
     if not cache_home.is_absolute():
         sys.exit("missing isolated XDG_CACHE_HOME")
@@ -223,9 +233,7 @@ with Path(os.environ["TAURI_RECORD"]).open("a") as record:
 """
 
 FAKE_BUNDLE = r"""
-if os.environ.get("TEST_UNAME") == "Linux" and args[0] == "build" and (
-    "--bundles" not in args or "appimage" in bundles
-):
+if "appimage" in bundles:
     arch = os.environ.get("TEST_MACHINE", "x86_64")
     cache_home = Path(os.environ["XDG_CACHE_HOME"])
     linuxdeploy = cache_home / "tauri" / f"linuxdeploy-07333c6-{arch}.AppImage"
@@ -240,10 +248,28 @@ if os.environ.get("TEST_UNAME") == "Linux" and args[0] == "build" and (
     elif wrong_runtime in ("1", "tail"):
         runtime[-1] ^= 1
     package_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
-    image = Path.cwd().parents[1] / "target/release/bundle/appimage" / f"Chan_{version}_{package_arch}.AppImage"
-    image.parent.mkdir(parents=True, exist_ok=True)
+    image = Path.cwd().parents[1] / "target/release/bundle/appimage" / f"{config['productName']}_{version}_{package_arch}.AppImage"
+    if image.parent.exists():
+        shutil.rmtree(image.parent)
+    image.parent.mkdir(parents=True)
+    if config["productName"] == "chan-desktop":
+        template = Path(config["bundle"]["linux"]["deb"]["desktopTemplate"]).read_text()
+        if "Name=Chan\n" not in template or "StartupWMClass={{exec}}\n" not in template:
+            sys.exit("AppImage template changed the display name or window class")
     if os.environ.get("TAURI_SKIP_IMAGE") != "1":
         image.write_bytes(runtime + b"fixture bundle")
+    if os.environ.get("TEST_SIGNED", "1") == "1":
+        image.with_suffix(image.suffix + ".sig").write_bytes(b"signature fixture")
+    broken = os.environ.get("TEST_APPIMAGE_BREAK")
+    if broken == "missing":
+        image.unlink()
+    elif broken == "multiple":
+        image.with_name(f"{config['productName']}_{version}_other.AppImage").write_bytes(b"other image")
+    elif broken in ("destination", "signature destination"):
+        name = f"Chan_{version}_{package_arch}.AppImage"
+        if broken == "signature destination":
+            name += ".sig"
+        (image.parent / name).write_bytes(b"existing artifact")
     if os.environ.get("TAURI_ROGUE_CACHE") == "1":
         (cache_home / "tauri" / "rogue.AppImage").write_bytes(b"untracked tool")
 """
@@ -373,7 +399,16 @@ def fixture(root: Path, makefile: str, version: str) -> tuple[Path, Path]:
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
     seed_fixture(root)
-    config.write_text(json.dumps({"version": version}))
+    config.write_text(json.dumps({"version": version, "productName": "Chan"}))
+    for source in (APPIMAGE_CONFIG, APPIMAGE_TEMPLATE):
+        if source.exists():
+            (config.parent / source.name).write_bytes(source.read_bytes())
+    scripts = root / "scripts"
+    scripts.mkdir()
+    for name in ("check-desktop-entries.py", "smoke-built-devserver.sh"):
+        executable(scripts / name, "#!/bin/sh\ntest -f \"${2:-$1}\"\n")
+    for name in ("xdg-open", "xdg-mime"):
+        executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
     executable(bin_dir / "cargo", CARGO)
     executable(bin_dir / "cargo-tauri", TAURI)
     executable(bin_dir / "uname", UNAME)
@@ -389,7 +424,10 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     (desktop / "Makefile").write_text(makefile)
     (root / "Makefile").write_text("web:\n\t@:\n")
     seed_fixture(root)
-    config.write_text(json.dumps({"version": version}))
+    config.write_text(json.dumps({"version": version, "productName": "Chan"}))
+    for source in (APPIMAGE_CONFIG, APPIMAGE_TEMPLATE):
+        if source.exists():
+            (config.parent / source.name).write_bytes(source.read_bytes())
     executable(bin_dir / "cargo", cargo_script)
     executable(bin_dir / "uname", UNAME)
     pinned_src = root / "pinned-src"
@@ -398,7 +436,7 @@ def fixture_pinned(root: Path, makefile: str, version: str, cargo_script: str) -
     return desktop, bin_dir
 
 
-TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod", "curl", "grep")
+TOOLS = ("make", "sh", "bash", "env", "node", "python3", "cp", "mkdir", "chmod", "mv", "curl", "grep")
 IOS_EXTRA_TOOLS = ("rm", "sed", "head")
 
 
@@ -428,6 +466,7 @@ def check_pinned_calls(
     path_version: str | None = None,
     expected_via: str = "pinned",
     expected_installs: int | None = None,
+    target: str = "build",
 ) -> None:
     expected_pin = pinned_tauri_cli_version(makefile)
     with tempfile.TemporaryDirectory(prefix="chan-desktop-pinned-") as temporary:
@@ -472,7 +511,7 @@ def check_pinned_calls(
         if path_version is not None:
             env["PATH_TAURI_VERSION"] = path_version
         result = subprocess.run(
-            ["make", "-C", str(desktop), "build"],
+            ["make", "-C", str(desktop), target],
             env=env,
             capture_output=True,
             text=True,
@@ -729,7 +768,7 @@ def check_ios_targets(root_makefile: str, desktop_makefile: str) -> None:
 
 def expected_dashed() -> list[list[str]]:
     return [
-        ["build", "--bundles", "deb,appimage"],
+        ["build", "--bundles", "deb"],
         [
             "bundle",
             "--bundles",
@@ -737,38 +776,66 @@ def expected_dashed() -> list[list[str]]:
             "--config",
             '{"version":"0.109.0","bundle":{"linux":{"rpm":{"release":"0~rc0"}}}}',
         ],
+        ["bundle", "--bundles", "appimage", "--config", "tauri.appimage.conf.json"],
     ]
 
 
-def check_recipe(makefile: str, version: str, system: str, expected: list[list[str]]) -> None:
+def expected_ga() -> list[list[str]]:
+    return [
+        ["build", "--bundles", "deb,rpm"],
+        ["bundle", "--bundles", "appimage", "--config", "tauri.appimage.conf.json"],
+    ]
+
+
+def check_recipe(makefile: str, version: str, system: str, expected: list[list[str]],
+                 target: str = "build", signed: bool = True,
+                 bundle_break: str = "", refusal: str = "") -> None:
     expected_pin = pinned_tauri_cli_version(makefile)
     with tempfile.TemporaryDirectory(prefix="chan-desktop-bundle-") as temporary:
         root = Path(temporary)
         desktop, bin_dir = fixture(root, makefile, version)
         record = root / "calls.jsonl"
         env = fixture_env()
-        env.pop("LOCAL_TAURI_VERSION", None)
-        env.pop("PATH_TAURI_VERSION", None)
-        env.pop("RECORD_VIA_PATH", None)
+        for key in ("LOCAL_TAURI_VERSION", "PATH_TAURI_VERSION", "RECORD_VIA_PATH"):
+            env.pop(key, None)
         env.update(
             PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
             CARGO_HOME=str(root / "cargo-home"),
             TAURI_RECORD=str(record),
             TEST_UNAME=system,
             EXPECTED_TAURI_VERSION=expected_pin,
+            TEST_SIGNED="1" if signed else "0",
+            TEST_APPIMAGE_BREAK=bundle_break,
         )
         result = subprocess.run(
-            ["make", "-C", str(desktop), "build"],
+            ["make", "-C", str(desktop), target],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
+        if refusal:
+            if not result.returncode or refusal not in result.stderr:
+                raise AssertionError(f"{bundle_break}: missing refusal {refusal!r}: {result}")
+            return
         if result.returncode:
             raise AssertionError(f"make build failed for {system} {version}: {result.stdout}{result.stderr}")
         calls = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
         if calls != expected:
             raise AssertionError(f"{system} {version}: expected {expected!r}, got {calls!r}")
+        if system == "Linux":
+            bundle_dir = root / "target/release/bundle/appimage"
+            image = bundle_dir / f"Chan_{version}_amd64.AppImage"
+            files = {path.name for path in bundle_dir.iterdir()} if bundle_dir.exists() else set()
+            expected_files = {image.name, image.name + ".sig"} if signed else {image.name}
+            if files != expected_files:
+                raise AssertionError(f"artifact names: expected {expected_files}, got {files}")
+            runtime = bytearray((root / ".build-tools/tauri-appimage-cache/runtime/runtime-x86_64").read_bytes())
+            runtime[0xC0:0xD0] = b"x" * 16
+            if image.read_bytes() != runtime + b"fixture bundle":
+                raise AssertionError("AppImage payload changed")
+            if signed and image.with_suffix(image.suffix + ".sig").read_bytes() != b"signature fixture":
+                raise AssertionError("AppImage signature changed")
 
 
 def check_stager() -> None:
@@ -839,14 +906,14 @@ def check_appimage_seed_failure(makefile: str) -> None:
             )
 
         red = build()
-        if red.returncode == 0 or "cannot seed Tauri AppImage tools" not in red.stderr or "does not match pinned" not in red.stderr or record.exists():
+        if red.returncode == 0 or "cannot seed Tauri AppImage tools" not in red.stderr or "does not match pinned" not in red.stderr or any("appimage" in call for call in (json.loads(line) for line in record.read_text().splitlines())):
             raise AssertionError(f"wrong AppImage tool hash reached Tauri or passed: {red}")
         manifest["x86_64"][2]["sha256"] = expected
         runtime_hash = manifest["x86_64"][3]["sha256"]
         manifest["x86_64"][3]["sha256"] = "0" * 64
         manifest_path.write_text(json.dumps(manifest))
         runtime_red = build()
-        if runtime_red.returncode == 0 or "does not match pinned" not in runtime_red.stderr or record.exists():
+        if runtime_red.returncode == 0 or "does not match pinned" not in runtime_red.stderr or any("appimage" in call for call in (json.loads(line) for line in record.read_text().splitlines())):
             raise AssertionError(f"wrong AppImage runtime hash reached Tauri or passed: {runtime_red}")
         manifest["x86_64"][3]["sha256"] = runtime_hash
         manifest_path.write_text(json.dumps(manifest))
@@ -1008,7 +1075,7 @@ def check_missing_appimage_path(makefile: str) -> None:
             check=False,
         )
         expected_dir = root.resolve() / "target/release/bundle/appimage"
-        if result.returncode == 0 or f"under {expected_dir}" not in result.stdout:
+        if result.returncode == 0 or f"under {expected_dir}" not in result.stderr:
             raise AssertionError(f"missing AppImage error did not name the output directory: {result}")
 
 
@@ -1019,7 +1086,7 @@ def check_ci_linux_appimage(makefile: str) -> None:
         for name in ("xdg-open", "xdg-mime"):
             executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
         scripts = root / "scripts"
-        scripts.mkdir()
+        scripts.mkdir(exist_ok=True)
         for name in ("check-desktop-entries.py", "smoke-built-devserver.sh"):
             executable(scripts / name, "#!/bin/sh\ntest -f \"$2\" || test -f \"$1\"\n")
         env = fixture_env()
@@ -1134,11 +1201,16 @@ def main() -> None:
     makefile = MAKEFILE.read_text()
     pinned_version = pinned_tauri_cli_version(makefile)
     check_recipe(makefile, VERSION, "Linux", expected_dashed())
-    check_recipe(makefile, "0.109.0", "Linux", [["build"]])
+    check_recipe(makefile, "0.109.0", "Linux", expected_ga())
     check_recipe(makefile, VERSION, "Darwin", [["build"]])
-    print("PASS Linux candidate, Linux GA and non-Linux candidate")
+    check_recipe(makefile, "0.109.0", "Linux", expected_ga(), signed=False)
+    check_recipe(makefile, VERSION, "Linux", [
+        ["build", "--no-bundle"],
+        ["bundle", "--bundles", "appimage", "--config", "tauri.appimage.conf.json"],
+    ], target="ci-linux")
+    print("PASS Linux candidate/GA, unsigned payload, Linux CI and non-Linux candidate")
     check_appimage_seed_failure(makefile)
-    print("RED wrong AppImage hash stops before Tauri; PASS verified build and re-seed")
+    print("RED wrong AppImage hash stops before Tauri AppImage bundling; PASS verified build and re-seed")
     check_appimage_seed_arch(makefile)
     print("PASS aarch64 AppImage tools follow uname -m")
     check_bundle_failure_propagates(makefile)
@@ -1226,6 +1298,25 @@ def main() -> None:
     )
     print("PASS matching PATH CLI runs directly with zero installs")
 
+    def direct_appimage(recipe: str) -> None:
+        check_pinned_calls(
+            recipe, VERSION,
+            [["bundle", "--bundles", "appimage", "--config", "tauri.appimage.conf.json"]],
+            cargo_script=CARGO_INSTALL, preinstall=True, path_standin=False,
+            label="direct AppImage validates CLI pin", local_version=STALE_TAURI_VERSION,
+            expected_installs=1, target="bundle-appimage",
+        )
+
+    direct_appimage(makefile)
+    try:
+        direct_appimage(makefile.replace("bundle-appimage: tauri-cli", "bundle-appimage:"))
+    except AssertionError as error:
+        if "expected 1 cargo install calls" not in str(error):
+            raise
+        print("MUTANT RED direct AppImage without tauri-cli prerequisite")
+    else:
+        raise AssertionError("direct AppImage missing prerequisite mutant survived")
+
     check_version_comparison_mutant(makefile)
     print("RED mutant dropping --version check fails stale local and PATH cases")
     check_version_comparison_mutant(makefile, patch_only=True)
@@ -1235,6 +1326,47 @@ def main() -> None:
     print("PASS iOS targets and Xcode build phase run pinned tauri-cli")
     check_ios_lookup_mutants(ROOT_MAKEFILE.read_text(), makefile)
     runpy.run_path(str(ROOT / "mobile/android/test_make_targets.py"), run_name="__main__")
+
+    mutations = (
+        ("dash guard", '[ "$${version#*-}" != "$$version" ]', "[ 1 -eq 1 ]", "0.109.0", "Linux", expected_ga(), "expected"),
+        ("Linux guard", '[ "$$(uname -s)" = Linux ]', "[ 1 -eq 1 ]", VERSION, "Darwin", [["build"]], "expected"),
+        ("RPM release", '"release":"0~%s"', '"irrelevant":"0~%s"', VERSION, "Linux", expected_dashed(), "expected"),
+        ("first bundle selector", "$(TAURI) build --bundles deb &&", "$(TAURI) build &&", VERSION, "Linux", expected_dashed(), "invalid version"),
+        ("AppImage config", " --config tauri.appimage.conf.json", "", VERSION, "Linux", expected_dashed(), "AppImage"),
+        ("signature rename", 'mv "$$image.sig" "$$renamed.sig"', ":", VERSION, "Linux", expected_dashed(), "artifact names"),
+        ("artifact rename", 'mv "$$image" "$$renamed"', ":", VERSION, "Linux", expected_dashed(), "cannot verify pinned AppImage runtime"),
+    )
+    for name, old, new, version, system, expected, failure in mutations:
+        if makefile.count(old) != 1:
+            raise AssertionError(f"{name}: mutation site is not unique")
+        try:
+            check_recipe(makefile.replace(old, new, 1), version, system, expected)
+        except AssertionError as error:
+            if failure not in str(error):
+                raise AssertionError(f"{name}: wrong failure: {error}") from error
+            print(f"MUTANT RED {name}: {failure}")
+        else:
+            raise AssertionError(f"{name}: mutant survived")
+
+    refusals = (
+        ("missing", "expected one chan-desktop AppImage", '[ "$$#" -eq 1 ] && [ -f "$$1" ]'),
+        ("multiple", "expected one chan-desktop AppImage", '[ "$$#" -eq 1 ] && [ -f "$$1" ]'),
+        ("destination", "AppImage destination already exists", '[ ! -e "$$renamed" ] && [ ! -e "$$renamed.sig" ]'),
+        ("signature destination", "AppImage destination already exists", '[ ! -e "$$renamed" ] && [ ! -e "$$renamed.sig" ]'),
+    )
+    for name, expected, guard in refusals:
+        check_recipe(makefile, VERSION, "Linux", [], bundle_break=name, refusal=expected)
+        if makefile.count(guard) != 1:
+            raise AssertionError(f"{name}: mutation site is not unique")
+        try:
+            check_recipe(makefile.replace(guard, "true", 1), VERSION, "Linux", [],
+                         bundle_break=name, refusal=expected)
+        except AssertionError as error:
+            if "missing refusal" not in str(error):
+                raise
+            print(f"MUTANT RED {name}: {expected}")
+        else:
+            raise AssertionError(f"{name}: mutant survived")
 
     if sys.platform == "linux":
         check_stager()

@@ -244,10 +244,10 @@ def check_appimage_tools_contract() -> None:
     makefile = read("desktop/Makefile")
     require(makefile, "packaging/desktop/seed-linuxdeploy-tools.py", "desktop/Makefile")
     require(makefile, ".build-tools/tauri-appimage-cache", "desktop/Makefile")
-    for target in ("build", "ci-linux"):
+    for target in ("bundle-appimage",):
         recipe = make_target(makefile, target)
         seed = recipe.find('python3 "$(TAURI_APPIMAGE_SEED)" --cache-home "$(TAURI_APPIMAGE_CACHE_HOME)" --arch "$$(uname -m)"')
-        bundle = recipe.find("$(TAURI) build")
+        bundle = recipe.find("$(TAURI) bundle --bundles appimage")
         verify = recipe.find('--arch "$$(uname -m)" --verify-cache')
         runtime = recipe.find('--arch "$$(uname -m)" --verify-runtime')
         if seed < 0 or bundle < seed:
@@ -402,10 +402,18 @@ def check_desktop_contract() -> None:
             "ci-linux",
             (
                 "ci-linux-prereqs",
-                "--bundles appimage",
+                "bundle-appimage",
                 "$(BUNDLE_DIR)/appimage",
                 "check-desktop-entries.py\" --appimage",
                 "smoke-built-devserver.sh",
+            ),
+        ),
+        (
+            "bundle-appimage",
+            (
+                "bundle --bundles appimage --config tauri.appimage.conf.json",
+                "$(BUNDLE_DIR)/appimage/Chan_",
+                'mv "$$image.sig" "$$renamed.sig"',
             ),
         ),
         (
