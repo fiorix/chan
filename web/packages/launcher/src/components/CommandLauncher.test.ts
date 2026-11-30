@@ -70,6 +70,7 @@ vi.mock("../state/capabilities", async (importOriginal) => ({
   get hostOs() { return actions.hostOs; },
   get isIOS() { return actions.ios; },
   get isMobile() { return actions.mobile; },
+  get isMobileAppShell() { return actions.desktop && actions.mobile; },
 }));
 
 vi.mock("../state/computerActions", () => ({
@@ -2109,4 +2110,24 @@ describe("iOS surface", () => {
     expect(rootOutline).toContain("Workspaces: api");
     expect(rootOutline).toContain("Windows: Window 1 [api shell]");
   });
+
+  it.each([
+    ["Android browser", { desktop: false, ios: false, mobile: true }],
+    ["iPhone browser", { desktop: false, ios: true, mobile: true }],
+  ] as const)(
+    "keeps This machine and local controls when %s opens the devserver surface",
+    async (_label, surface) => {
+      library.devservers = [];
+      library.workspaces = [{ ...workspace }];
+      library.windows = [{ ...windowRecord }, { ...terminalRecord }];
+      remount(surface);
+      open();
+
+      const rootOutline = outline();
+      expect(rootOutline).toContain("Workspaces: Project");
+      expect(rootOutline).toContain(`Windows: ${WINDOW_1}`);
+      expect(rootOutline).toContain("New: New terminal");
+      expect(rootOutline).toContain("New: New workspace");
+    },
+  );
 });

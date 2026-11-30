@@ -186,21 +186,20 @@ export function readWindowTabBarOverride(): WindowTabBarOverride {
   return null;
 }
 
-/// Whether the page wants the bar. `os` and `mobile` (or legacy `ios`) describe
-/// the host, `vocabulary` what the installed app advertises, null when it cannot
-/// say; `preferred` is the desktop's preference.
+/// Whether the page wants the bar. `os` and `mobile` describe the host,
+/// `vocabulary` what the installed app advertises, null when it cannot say;
+/// `preferred` is the desktop's preference.
 export function windowTabBarWanted(input: {
   override: WindowTabBarOverride;
   desktop: boolean;
   os: OS;
   mobile?: boolean;
-  ios?: boolean;
   vocabulary: ReadonlySet<string> | null;
   preferred: boolean;
 }): boolean {
   if (input.override === "on") return true;
   if (input.override === "off") return false;
-  if (input.mobile || input.ios) return true;
+  if (input.mobile) return true;
   return input.preferred && input.desktop && titlebarTabsSupported(input.os, input.vocabulary);
 }
 

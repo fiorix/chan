@@ -289,11 +289,11 @@ describe("the mode", () => {
 
   test("a stored override wins over every host and the preference", () => {
     for (const desktop of [false, true]) {
-      for (const ios of [false, true]) {
+      for (const mobile of [false, true]) {
         for (const os of ["mac", "windows", "linux"] as const) {
           for (const preferred of [false, true]) {
-            expect(windowTabBarWanted({ override: "on", desktop, os, ios, vocabulary: null, preferred })).toBe(true);
-            expect(windowTabBarWanted({ override: "off", desktop, os, ios, vocabulary: both, preferred })).toBe(false);
+            expect(windowTabBarWanted({ override: "on", desktop, os, mobile, vocabulary: null, preferred })).toBe(true);
+            expect(windowTabBarWanted({ override: "off", desktop, os, mobile, vocabulary: both, preferred })).toBe(false);
           }
         }
       }
@@ -302,13 +302,13 @@ describe("the mode", () => {
 
   test("on mobile (iOS and Android) it is wanted by default unless a stored override turns it off", () => {
     expect(
-      windowTabBarWanted({ override: null, desktop: true, os: "mac", ios: true, vocabulary: null, preferred: false }),
+      windowTabBarWanted({ override: null, desktop: true, os: "mac", mobile: true, vocabulary: null, preferred: false }),
     ).toBe(true);
     expect(
-      windowTabBarWanted({ override: null, desktop: false, os: "mac", ios: true, vocabulary: null, preferred: false }),
+      windowTabBarWanted({ override: null, desktop: false, os: "mac", mobile: true, vocabulary: null, preferred: false }),
     ).toBe(true);
     expect(
-      windowTabBarWanted({ override: "off", desktop: true, os: "mac", ios: true, vocabulary, preferred: true }),
+      windowTabBarWanted({ override: "off", desktop: true, os: "mac", mobile: true, vocabulary, preferred: true }),
     ).toBe(false);
     expect(
       windowTabBarWanted({ override: null, desktop: true, os: "linux", mobile: true, vocabulary: null, preferred: false }),

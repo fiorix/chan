@@ -45,8 +45,19 @@ function setNavigatorProfile(profile: {
   });
 }
 
+function setSurfaceMeta(content: string | null): void {
+  document.head.querySelectorAll('meta[name="chan-launcher-surface"]').forEach((el) => el.remove());
+  if (content !== null) {
+    const meta = document.createElement("meta");
+    meta.name = "chan-launcher-surface";
+    meta.content = content;
+    document.head.appendChild(meta);
+  }
+}
+
 afterEach(() => {
   vi.resetModules();
+  setSurfaceMeta(null);
   if (originalUa) Object.defineProperty(Navigator.prototype, "userAgent", originalUa);
   if (originalPlatform) Object.defineProperty(Navigator.prototype, "platform", originalPlatform);
   if (originalTouch) Object.defineProperty(Navigator.prototype, "maxTouchPoints", originalTouch);
@@ -127,17 +138,37 @@ describe("isMobileUserAgent and isIOSUserAgent", () => {
     expect(isIOSUserAgent(ua, platform, touch)).toBe(false);
   });
 
-  it("evaluates boot-time isMobile and isIOS from navigator", async () => {
+  it("evaluates boot-time isMobile, isIOS, and isMobileAppShell from navigator and surface", async () => {
     vi.resetModules();
+    setSurfaceMeta("desktop");
     setNavigatorProfile({ userAgent: ANDROID_WEBVIEW_UA, platform: "Linux armv81", maxTouchPoints: 5 });
-    const androidCaps = await import("./capabilities");
-    expect(androidCaps.isMobile).toBe(true);
-    expect(androidCaps.isIOS).toBe(false);
+    const androidShell = await import("./capabilities");
+    expect(androidShell.isMobile).toBe(true);
+    expect(androidShell.isIOS).toBe(false);
+    expect(androidShell.isMobileAppShell).toBe(true);
 
     vi.resetModules();
+    setSurfaceMeta("devserver");
+    setNavigatorProfile({ userAgent: PIXEL_PHONE_UA, platform: "Linux armv81", maxTouchPoints: 5 });
+    const androidBrowser = await import("./capabilities");
+    expect(androidBrowser.isMobile).toBe(true);
+    expect(androidBrowser.hasDesktopBridge).toBe(false);
+    expect(androidBrowser.isMobileAppShell).toBe(false);
+
+    vi.resetModules();
+    setSurfaceMeta("devserver");
+    setNavigatorProfile({ userAgent: IPHONE_UA, platform: "iPhone", maxTouchPoints: 5 });
+    const iphoneBrowser = await import("./capabilities");
+    expect(iphoneBrowser.isMobile).toBe(true);
+    expect(iphoneBrowser.isIOS).toBe(true);
+    expect(iphoneBrowser.isMobileAppShell).toBe(false);
+
+    vi.resetModules();
+    setSurfaceMeta("desktop");
     setNavigatorProfile({ userAgent: CHROMEBOOK_TOUCH_UA, platform: "Linux x86_64", maxTouchPoints: 10 });
     const chromebookCaps = await import("./capabilities");
     expect(chromebookCaps.isMobile).toBe(false);
     expect(chromebookCaps.isIOS).toBe(false);
+    expect(chromebookCaps.isMobileAppShell).toBe(false);
   });
 });

@@ -107,9 +107,16 @@ export const isIOS: boolean =
     ? false
     : isIOSUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
 
-/** Single-webview mobile surface (iOS or Android): no local Chan host or
- * desktop shortcut bar. Read once at boot like the injected metas. */
+/** Mobile WebView or browser user agent (iOS or Android). Read once at boot
+ * like the injected metas. */
 export const isMobile: boolean =
   typeof navigator === "undefined"
     ? false
     : isMobileUserAgent(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
+
+/** Native single-webview mobile app shell (iOS or Android with the desktop
+ * bridge): has no local Chan host, so "This machine" and local create controls
+ * are omitted. A mobile browser opening a devserver's own launcher has no
+ * bridge (`hasDesktopBridge === false`) and sees that devserver as "This
+ * machine". */
+export const isMobileAppShell: boolean = isMobile && hasDesktopBridge;

@@ -119,7 +119,7 @@
   import { clearControlAttention, hasControlAttention } from "../state/controlAttention.svelte";
   import { demoState } from "../state/demo.svelte";
   import { openEditDevserver, openEditGateway, openNewDialog } from "../state/dialog.svelte";
-  import { hasDesktopBridge, hostOs, readOnly, isMobile } from "../state/capabilities";
+  import { hasDesktopBridge, hostOs, readOnly, isMobileAppShell } from "../state/capabilities";
   import { dsKey, isPending, servedKey, wsKey } from "../state/pending.svelte";
   import { selection, toggleSelectMode } from "../state/selection.svelte";
   import { setThemeChoice, themeState } from "../state/theme.svelte";
@@ -395,7 +395,7 @@
 
     const model: ComputersModel = {
       machines: machineTree.machines
-        .filter((node) => !(isMobile && node.kind === "local"))
+        .filter((node) => !(isMobileAppShell && node.kind === "local"))
         .map(machineModel),
       unplaced: machineTree.orphans.map((window) => windowModel(window)),
       gateways,
@@ -404,16 +404,17 @@
       // devserver or a gateway through, and the demo's hero keeps its New
       // workspace button for resetting the demo.
       may: {
-        // Mobile has no local host for terminals or workspaces; remote
-        // devservers and workspaces keep terminal creation.
-        terminal: !isMobile,
+        // The mobile app shell has no local host for terminals or workspaces;
+        // remote devservers and workspaces keep terminal creation, and mobile
+        // browsers on a devserver's own launcher keep that devserver's actions.
+        terminal: !isMobileAppShell,
         remoteTerminal: hasDesktopBridge,
         window: true,
         terminalWindow: true,
         power: true,
         connect: hasDesktopBridge,
         tmux: true,
-        newWorkspace: !demoState.reset && !isMobile,
+        newWorkspace: !demoState.reset && !isMobileAppShell,
         addDevserver: hasDesktopBridge,
         gateways: hasDesktopBridge,
         addGateway: hasDesktopBridge,

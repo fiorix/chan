@@ -22,6 +22,7 @@ vi.mock("../state/capabilities", () => ({
   hostOs: "other",
   isIOS: true,
   isMobile: true,
+  isMobileAppShell: true,
 }));
 
 vi.mock("../api/backend", async () => {

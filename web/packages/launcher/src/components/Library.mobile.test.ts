@@ -9,17 +9,31 @@ const uaState = vi.hoisted(() => ({
   userAgent: "",
   platform: "",
   maxTouchPoints: 0,
+  hasDesktopBridge: true,
+  selfManagedWindows: false,
 }));
 
 vi.mock("../state/capabilities", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../state/capabilities")>();
   return {
     ...actual,
+    get hasDesktopBridge() {
+      return uaState.hasDesktopBridge;
+    },
+    get selfManagedWindows() {
+      return uaState.selfManagedWindows;
+    },
     get isIOS() {
       return actual.isIOSUserAgent(uaState.userAgent, uaState.platform, uaState.maxTouchPoints);
     },
     get isMobile() {
       return actual.isMobileUserAgent(uaState.userAgent, uaState.platform, uaState.maxTouchPoints);
+    },
+    get isMobileAppShell() {
+      return (
+        uaState.hasDesktopBridge &&
+        actual.isMobileUserAgent(uaState.userAgent, uaState.platform, uaState.maxTouchPoints)
+      );
     },
   };
 });
@@ -53,10 +67,17 @@ const CHROMEBOOK_TOUCH_UA =
 let target: HTMLElement | null = null;
 let mountedApp: Record<string, unknown> | null = null;
 
-function setProfile(userAgent: string, platform: string, maxTouchPoints: number): void {
+function setProfile(
+  userAgent: string,
+  platform: string,
+  maxTouchPoints: number,
+  surface: "desktop" | "devserver" = "desktop",
+): void {
   uaState.userAgent = userAgent;
   uaState.platform = platform;
   uaState.maxTouchPoints = maxTouchPoints;
+  uaState.hasDesktopBridge = surface === "desktop";
+  uaState.selfManagedWindows = surface === "devserver";
 }
 
 beforeEach(async () => {
@@ -119,4 +140,26 @@ describe("Library and App real-UA mobile capability parity", () => {
     expect(target.querySelector('button[aria-label="New local terminal"]')).not.toBeNull();
     expect(target.querySelector('button[aria-label="New local workspace"]')).not.toBeNull();
   });
+
+  it.each([
+    ["Android Chrome", PIXEL_PHONE_UA, "Linux armv81", 5],
+    ["iPhone Safari", IPHONE_UA, "iPhone", 5],
+  ] as const)(
+    "keeps This machine and local devserver controls when %s opens the devserver surface",
+    (_label, userAgent, platform, maxTouchPoints) => {
+      setProfile(userAgent, platform, maxTouchPoints, "devserver");
+      expect(caps.isMobile).toBe(true);
+      expect(caps.hasDesktopBridge).toBe(false);
+
+      target = document.createElement("div");
+      document.body.appendChild(target);
+      mountedApp = mount(App, { target, props: { animatedBackground: false } });
+      flushSync();
+
+      expect(target.textContent).toContain("This machine");
+      expect(target.querySelector('button[aria-label="New local terminal"]')).not.toBeNull();
+      expect(target.querySelector('button[aria-label="New local workspace"]')).not.toBeNull();
+      expect(target.querySelector('button[aria-label="New window of notes"]')).not.toBeNull();
+    },
+  );
 });
