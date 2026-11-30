@@ -46,7 +46,7 @@ impl AndroidPlatform {
         let Ok(mut slot) = self.signin.lock() else {
             return;
         };
-        if !slot.as_ref().is_some_and(|slot| slot.id == id) {
+        if slot.as_ref().is_none_or(|slot| slot.id != id) {
             return;
         }
         slot.take();
