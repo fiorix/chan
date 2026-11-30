@@ -700,7 +700,7 @@ ci-linux: pre-push ## Run the Linux CI validation target.
 # is not root from removing what is inside it. The cleanup restores owner
 # permissions first, reports anything it still cannot remove, and exits with
 # the suites' status either way.
-test-symlink-tmpdir: ## Run CLI, library, server and workspace tests with a noncanonical temp path.
+test-symlink-tmpdir: ## Run build-matrix contracts and Rust tests with a noncanonical temp path.
 	@set -eu; \
 		real="$$(mktemp -d /tmp/chan-tmp-XXXXXX)"; link="$$real-l"; \
 		cleanup() { \
@@ -721,6 +721,7 @@ test-symlink-tmpdir: ## Run CLI, library, server and workspace tests with a nonc
 			echo "error: symlinked TMPDIR must resolve to another directory" >&2; \
 			exit 1; \
 		fi; \
+		TMPDIR="$$link" $(MAKE) build-matrix-check; \
 		TMPDIR="$$link" RUSTFLAGS="-D warnings" $(CARGO) test -p chan -p chan-library -p chan-server -p chan-workspace --no-fail-fast
 
 .PHONY: check-windows-test-target
