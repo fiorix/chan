@@ -1,0 +1,16 @@
+/gen/schemas/
+/gen/android/.gradle/
+/gen/android/.kotlin/
+/gen/android/.idea/
+/gen/android/local.properties
+/gen/android/tauri.settings.gradle
+/gen/android/app/tauri.build.gradle.kts
+/gen/android/app/tauri.properties
+/gen/android/app/proguard-tauri.pro
+/gen/android/app/src/main/jniLibs/
+/gen/android/app/src/main/java/app/chan/android/generated/
+/gen/android/**/build/
+/gen/android/buildSrc/.gradle/
+/gen/android/buildSrc/.kotlin/
+*.jks
+*.keystore

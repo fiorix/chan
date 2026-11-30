@@ -24,6 +24,7 @@ members = [
     "crates/fetch-models",
     "desktop/src-tauri",
     "mobile/ios",
+    "mobile/android",
 ]
 
 [workspace.package]

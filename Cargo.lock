@@ -1041,6 +1041,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chan-android"
+version = "0.136.0"
+dependencies = [
+ "jni 0.21.1",
+ "ndk-context",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+]
+
+[[package]]
 name = "chan-desktop"
 version = "0.136.0"
 dependencies = [
