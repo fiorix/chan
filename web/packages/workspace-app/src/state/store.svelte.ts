@@ -59,7 +59,7 @@ import { applySessionRoster, isFollower, sessionState, showHandover, type Sessio
 import { docSyncRosterChanged } from "./docSync.svelte";
 import { refreshExtensions } from "./extensions.svelte";
 import { sceneSyncRosterChanged } from "./sceneSync.svelte";
-import { clearWindowHidden, isWindowEnded, markWindowClosed, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
+import { clearWindowHidden, isWindowEnded, markWindowClosed, markWindowClosePending, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
 import { applyWindowLabel } from "./windowTitle.svelte";
 import { connectionIsRemote, setConnectionWatchStatus, watchConnectionProbe } from "./connectionHealth.svelte";
 import {
@@ -4719,8 +4719,8 @@ export async function closeEmptiedWindow(opts: {
 /// Close this window after its last pane was explicitly closed (`app.pane.kill`),
 /// on every surface: native desktop and mobile shells close via
 /// `closeEmptiedWindow` (`request_close_window`), and browser windows discard
-/// their session and library record, raise the closed-window cover for tabs
-/// that ignore `window.close()`, and ask the browser to close the tab.
+/// their session and library record, then raise the closed-window cover for
+/// tabs that ignore `window.close()` and ask the browser to close the tab.
 export async function closeWindowFromLastPane(opts: {
   movedOut: MovedOutTerminal | null;
   discard?: typeof discardWindowSession;
@@ -4729,6 +4729,8 @@ export async function closeWindowFromLastPane(opts: {
     await closeEmptiedWindow(opts);
     return;
   }
+  // The server can echo our discard before either discard request responds.
+  markWindowClosePending();
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({
     reap: opts.movedOut === null,
