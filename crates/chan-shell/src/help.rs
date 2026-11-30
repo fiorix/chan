@@ -69,6 +69,8 @@ SEE ALSO:
 /// `cs dashboard` long help (manpage head).
 pub(crate) const CS_DASHBOARD: &str = r"Open a Dashboard tab in a window and Hybrid side.
 
+The new tab stays behind the active tab. --focus selects it and its pane.
+
 The Dashboard opens on Metrics (slot 3), followed by Workspace (0),
 Search (1, the live indexing graph), and About (2). Standalone windows
 show Metrics and About. Slot IDs stay stable in saved layouts. It advances
@@ -95,7 +97,8 @@ SIDE EFFECTS:
   Queues ONE command to the exact target window; prints "dashboard
   request queued" on stderr, nothing on stdout. The new tab is
   appended at the requested pane and side, or at the active pane and
-  visible side when those coordinates are omitted.
+  visible side when those coordinates are omitted. The active tab and
+  focused pane stay put unless --focus is passed.
 
 CAUTIONS:
   The command refuses an offline target instead of claiming it queued.
@@ -301,6 +304,8 @@ SEE ALSO:
 /// `cs graph` long help (manpage head).
 pub(crate) const CS_GRAPH: &str = r#"Open the workspace graph in a window and Hybrid side.
 
+The new tab stays behind the active tab. --focus selects it and its pane.
+
 The graph is the workspace's link structure. Files, contact notes
 included, are the stored nodes; wiki-links, markdown links, #tag and
 @@mention edges are stored per file as link / tag / mention edges.
@@ -350,8 +355,9 @@ pub(crate) const CS_GRAPH_AFTER: &str = r#"EXAMPLES:
     such a link on the clipboard
 
 SIDE EFFECTS:
-  Opens a Graph tab in the target window. Nothing is written to the
-  workspace. The confirmation line goes to stderr; stdout stays empty.
+  Opens a Graph tab behind the active tab in the target window unless
+  --focus is passed. Nothing is written to the workspace. The
+  confirmation line goes to stderr; stdout stays empty.
 
 CAUTIONS:
   Refuses unless the exact target window is connected. Once queued it
@@ -388,6 +394,8 @@ Save the complete manual to a file:
 
 /// `cs open` long help (manpage head).
 pub(crate) const CS_OPEN: &str = r#"Open a path, directory, or chan://graph link in a window and side.
+
+The tab opens in the background. --focus selects it and its pane.
 
 `chan open` serves a workspace; `chan-files` and `chan-edit` open a path
 in a window, as `cs open` does inside chan.
@@ -429,7 +437,8 @@ pub(crate) const CS_OPEN_AFTER: &str = r#"EXAMPLES:
 
 SIDE EFFECTS:
   Queues ONE command to the exact target window and returns; the tab
-  appears asynchronously. The ack ("open request queued for <rel>")
+  appears asynchronously, behind the active tab unless --focus is used.
+  The ack ("open request queued for <rel>")
   goes to stderr; stdout stays empty.
   A path that does not exist is CREATED as an empty file before it is
   opened.
@@ -460,6 +469,9 @@ CAVEATS:
   pane and visible side at dequeue time, and are dropped on a routed
   open: they name geometry in the window you typed in, not the one the
   file went to.
+  A routed open that mints a standalone window does not request OS
+  focus without --focus. The browser and window manager may still
+  activate a new window under their own rules.
 
 SEE ALSO:
   cs graph, cs search, cs terminal new, chan serve; cs dump-skill --topic
@@ -496,8 +508,8 @@ pub(crate) const CS_PANE_AFTER: &str = r#"EXAMPLES:
 
   right=$(cs pane new right)
   cs terminal new --pane "$right" --side a --tab-name @@Runner
-    creates, focuses, and prints the new pane, then queues the
-    terminal directly into side A
+    creates and prints the new pane without moving focus, then queues
+    the terminal directly into side A
 
   cs pane focus pane-4 --side b
     selects pane-4 and its B side in one operation
@@ -517,6 +529,8 @@ SIDE EFFECTS:
   reload. The close ops discard tabs. The report (or the exec
   summary and its `blocked:` list) goes to stdout; errors go to
   stderr.
+  `new` and its `split` alias leave the focused pane unchanged;
+  --focus selects the new pane. `swap` follows the focused content.
 
 CAUTIONS:
   Every call blocks on the exact target window's reply and gives up
@@ -535,6 +549,8 @@ CAVEATS:
   Closing the last pane clears its tabs instead of removing it: a
   window always keeps one pane.
   Pane ids are runtime window-local handles, not durable names.
+  After `right=$(cs pane new right)`, a target-less `cs terminal new`
+  still uses the focused pane. Pass --pane "$right" for the new pane.
 
 SEE ALSO:
   cs terminal new (accepts --pane and --side), cs window, cs session.
@@ -975,6 +991,10 @@ SEE ALSO:
 /// `cs terminal new` long help (manpage head).
 pub(crate) const CS_TERMINAL_NEW: &str = r#"Open a new terminal tab in a window and Hybrid side.
 
+The tab runs behind the active tab, even in the caller's pane. --focus
+selects it and its pane. A new tab in an empty side becomes that side's
+active tab without changing the pane's visible side or window focus.
+
 The target defaults to the caller's own window ($CHAN_WINDOW_ID),
 active pane, and visible side. `--window`, `--pane`, and `--side a|b`
 address another live destination directly.
@@ -1013,7 +1033,8 @@ pub(crate) const CS_TERMINAL_NEW_AFTER: &str = r#"EXAMPLES:
 SIDE EFFECTS:
   Queues a tab in the target window. The one-line ack ("terminal
   request queued", or "terminal request queued for <path>") goes to
-  stderr; stdout stays empty.
+  stderr; stdout stays empty. The current tab keeps the keyboard unless
+  --focus is passed.
 
 CAUTIONS:
   The ack means the request was queued to the exact connected window,
@@ -1288,6 +1309,9 @@ SEE ALSO:
 /// `cs terminal team` long help (manpage head).
 pub(crate) const CS_TERMINAL_TEAM: &str = r"Create, load and bring up a team of agent terminals from one config.
 
+Surfaced members run in the background; --focus selects the lead's
+pane and tab. The Team Work dialog selects its lead by default.
+
 A team is one workspace-relative directory. `new` validates the config
 you hand it, writes {dir}/config.toml, regenerates {dir}/bootstrap.md,
 creates the tasks/ journals/ followups/ tree, then spawns the members
@@ -1476,6 +1500,9 @@ SEE ALSO:
 /// `cs terminal team load` long help (manpage head).
 pub(crate) const CS_TERMINAL_TEAM_LOAD: &str = r"Bring a team that already exists on disk back up.
 
+Members surface without changing the active pane or tab. --focus
+selects the lead's pane and tab.
+
 Reads and revalidates {dir}/config.toml, then spawns the members exactly
 the way `new` does after its write: lead first, one tab per handle in
 the team's group. Each agent's identity poke waits for its own PTY to
@@ -1549,6 +1576,9 @@ SEE ALSO:
 /// `cs terminal team new` long help (manpage head).
 pub(crate) const CS_TERMINAL_TEAM_NEW: &str = r"Validate a team config, materialize the team directory, and bring the
 team up.
+
+Members surface without changing the active pane or tab. --focus
+selects the lead's pane and tab.
 
 Reads the config from `--config FILE` or `--stdin` (exactly one),
 stamps `created_at` when the config omits it, validates it, then writes
@@ -1919,6 +1949,10 @@ SEE ALSO:
 /// `cs window` long help (manpage head).
 pub(crate) const CS_WINDOW: &str = r"Read the window registry and drive the desktop's OS windows.
 
+`new` mints a window without asking the desktop to raise it. Pass
+--focus to request a raise; the window manager decides whether to
+grant it. `open <id>` requests focus for an existing window.
+
 DESCRIPTION:
 `cs window list` (or `cs w l`) prints the library's authoritative
 window set -- every window across every tenant, with its library,
@@ -1956,7 +1990,7 @@ pub(crate) const CS_WINDOW_AFTER: &str = r#"EXAMPLES:
     a title reads `chan Window 1 [notes]`; status is connected
     or offline
 
-  cs window new
+  cs window new --focus
     -> the connected window id, printed on stdout
 
   w=$(cs window new) && cs open README.md --window "$w"
