@@ -1144,7 +1144,10 @@ describe("window commands", () => {
     });
     const target = layout.nodes["pane-target"] as LeafNode;
     await vi.waitFor(() => expect(target.bTabs).toHaveLength(3));
-    expect(target.bTabs?.find((tab) => tab.id === target.bActiveTabId)?.title).toBe("lead");
+    const active = target.bTabs?.find(
+      (tab): tab is TerminalTab => tab.kind === "terminal" && tab.id === target.bActiveTabId,
+    );
+    expect(active?.title).toBe("lead");
     expect(layout.activePaneId).toBe(target.id);
   });
 
