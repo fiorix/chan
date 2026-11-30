@@ -59,18 +59,12 @@ gethostname = { workspace = true }
 # Cancellation tokens for the gateway roster polls and sign-in attempts.
 tokio-util = { workspace = true }
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-# Host-only test and desktop-compatible fallback; mobile adapters own PAT storage.
-
 [dev-dependencies]
 keyring = { workspace = true }
-ios-test-host = { package = "chan-ios", path = "../ios", features = ["test-support"] }
 # Tests drive real filesystem work in temporary directories.
 tempfile = { workspace = true }
-# The ACL tests parse permissions/app.toml; no non-test code parses TOML.
-toml = { workspace = true }
-# The mock runtime (`tauri::test`) drives real IPC `on_message` dispatch
-# against the generated ACL context without a display server.
+# The mock runtime (`tauri::test`) drives shared behavior without a display;
+# each platform crate checks its generated ACL context separately.
 tauri = { workspace = true, features = ["test"] }
 # test-util gives `start_paused` for the paused-clock tests.
 tokio = { workspace = true, features = ["test-util"] }

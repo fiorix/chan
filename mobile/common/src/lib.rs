@@ -2,10 +2,8 @@
 //!
 //! This crate owns the single-WebView loopback launcher, gateway and devserver flows, WireGuard transport, OAuth settlement, and IPC. Platform crates supply their Tauri context, ACL resources, and native adapters.
 
-// Platform entry points root the runtime call graph only on mobile targets.
-// Host targets exist for workspace checks and tests, so unused runtime paths
-// are expected there without weakening mobile dead-code checks.
-#![cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+// Test-only fixtures cover cross-module behavior and leave some helpers unused.
+#![cfg_attr(test, allow(dead_code))]
 
 pub(crate) mod auth;
 mod boot;
@@ -13,6 +11,7 @@ pub(crate) mod config;
 pub(crate) mod connection_health;
 pub(crate) mod devserver;
 pub(crate) mod embedded;
+mod external_open;
 pub(crate) mod gateway;
 pub mod ios_proxy_floor;
 
@@ -29,8 +28,10 @@ pub(crate) mod window_ops;
 pub(crate) mod wireguard;
 pub(crate) mod wireguard_keys;
 
-pub use auth::signin_attempt_is_current;
 pub use auth::StoredPat;
+pub use auth::{
+    constant_time_state_equal, mobile_pat_label, pkce_s256_challenge, signin_attempt_is_current,
+};
 pub use boot::run;
 pub use gateway::GatewayAttempt;
 pub use mobile_auth::{
@@ -107,6 +108,7 @@ pub(crate) fn app_invoke_handler(
         devserver::gateway_csrf_token,
         // Single-webview workspace-app commands.
         native_vocabulary,
+        open_external_url,
         close_window_refusal,
         request_close_window,
         focus_library_window,
@@ -155,8 +157,8 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Whether the main WebView currently shows this process's local launcher.
-/// Missing state, window, or committed URL is an error so a platform Back
+/// Whether the recorded main URL names this process's local launcher.
+/// Missing state, window, or recorded URL is an error so a platform Back
 /// handler never mistakes a failed lookup for a reason to background the app.
 /// This may run synchronously on Android's Java UI thread: it only takes a
 /// short state lock and never asks the WebView event loop for its URL.
@@ -179,20 +181,21 @@ pub fn main_is_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<
 /// Run post-navigation hooks when `"main"` finishes loading a page.
 pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
-    payload: &tauri::webview::PageLoadPayload<'_>,
+    event: tauri::webview::PageLoadEvent,
+    url: &url::Url,
 ) {
-    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+    if !matches!(event, tauri::webview::PageLoadEvent::Finished) {
         return;
     }
     if webview.label() != "main" {
         return;
     }
     let state = webview.state::<Arc<AppState>>();
-    *state.main_url.lock().unwrap() = Some(payload.url().clone());
+    *state.main_url.lock().unwrap() = Some(url.clone());
     let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
         return;
     };
-    if !same_page(payload.url(), &home) {
+    if !same_page(url, &home) {
         return;
     }
     if state.pending_show_card.lock().unwrap().is_none() {
@@ -251,6 +254,11 @@ pub(crate) fn native_vocabulary_for<R: tauri::Runtime>(
 #[tauri::command]
 fn native_vocabulary(app: tauri::AppHandle) -> NativeVocabulary {
     native_vocabulary_for(&app)
+}
+
+#[tauri::command]
+async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    external_open::open(&app, &url)
 }
 
 async fn devserver_workspace_path(
@@ -1624,6 +1632,24 @@ mod tests {
         });
     }
 
+    #[test]
+    fn cookie_writer_for_origin_holds_only_its_origin_until_guard_drop() {
+        let app = runtime_capability::tests::mock_mobile_app();
+        assert!(cookie_writer_for_origin(app.handle(), "https://a.example")
+            .unwrap_err()
+            .contains("cookie state is unavailable"));
+        let (_dir, state) = test_state();
+        app.manage(state);
+        let first = cookie_writer_for_origin(app.handle(), "https://a.example").unwrap();
+        assert!(cookie_writer_for_origin(app.handle(), "https://a.example")
+            .unwrap_err()
+            .contains("previous gateway cookie write"));
+        let other = cookie_writer_for_origin(app.handle(), "https://b.example").unwrap();
+        drop(first);
+        let same = cookie_writer_for_origin(app.handle(), "https://a.example").unwrap();
+        drop((same, other));
+    }
+
     #[tokio::test]
     async fn fake_platform_installs_cookies_and_failed_page_stop_still_returns_home() {
         let (_dir, state) = test_state();
@@ -1635,7 +1661,7 @@ mod tests {
             .set(fake.clone())
             .map_err(|_| "already installed")
             .unwrap();
-        let app = runtime_capability::tests::mock_ios_app();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         let origin = "https://fake-mobile.example";
@@ -1691,11 +1717,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_is_launcher_uses_committed_url_without_reading_webview() {
+    async fn main_is_launcher_uses_recorded_url_without_reading_webview() {
         let (_dir, state) = test_state();
         let (_library, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
-        let app = runtime_capability::tests::mock_ios_app();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         assert!(main_is_launcher(app.handle())
@@ -1708,20 +1734,118 @@ mod tests {
         assert_eq!(
             main_is_launcher(app.handle()),
             Ok(true),
-            "a WebView URL read would see the uncommitted navigation"
+            "a WebView URL read would see a navigation absent from recorded state"
         );
         *state.main_url.lock().unwrap() = Some("https://example.com/notes".parse().unwrap());
         assert_eq!(main_is_launcher(app.handle()), Ok(false));
 
-        let no_window = runtime_capability::tests::mock_ios_app();
+        let no_window = runtime_capability::tests::mock_mobile_app();
         no_window.manage(Arc::clone(&state));
         assert!(main_is_launcher(no_window.handle())
             .unwrap_err()
             .contains("main WebView"));
-        let no_state = runtime_capability::tests::mock_ios_app();
+        let no_state = runtime_capability::tests::mock_mobile_app();
         assert!(main_is_launcher(no_state.handle())
             .unwrap_err()
             .contains("state"));
+    }
+
+    #[tokio::test]
+    async fn finished_main_page_load_records_its_url() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let other = runtime_capability::tests::window_at(&app, "other", home.as_str());
+
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Started,
+            &remote,
+        );
+        on_main_page_load(
+            other.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &remote,
+        );
+        assert!(state.main_url.lock().unwrap().is_none());
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &remote,
+        );
+        assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+    }
+
+    #[tokio::test]
+    async fn launcher_navigation_records_home_after_a_remote_page() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote);
+
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+    }
+
+    #[tokio::test]
+    async fn wireguard_navigation_records_its_remote_target() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        *state.main_url.lock().unwrap() = Some(home);
+        let conn = devserver::DevserverConn {
+            host: "example.com".into(),
+            port: 443,
+            token: String::new(),
+            name: "remote".into(),
+            gateway: None,
+        };
+
+        wireguard::navigate(
+            app.handle(),
+            &state,
+            "gw:remote",
+            &conn,
+            main.clone(),
+            remote.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+    }
+
+    #[tokio::test]
+    async fn back_to_computers_uses_recorded_state_when_webview_disagrees() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+
+        *state.main_url.lock().unwrap() = Some(remote.clone());
+        back_to_computers(app.handle());
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home.clone()));
+        main.navigate(remote.clone()).unwrap();
+        back_to_computers(app.handle());
+        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
     }
 
     #[tokio::test]
@@ -2785,7 +2909,7 @@ mod tests {
                 expires_at: String::new(),
             },
         );
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
             .await
@@ -3337,7 +3461,7 @@ mod tests {
             .devserver_feed
             .seed_library_id(synth_id.clone(), "lib-reconn".into());
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         let stale_url = format!("{proxy_origin}/notes/index.html?w=w-reopen&lib=lib-reconn");
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -3563,7 +3687,7 @@ mod tests {
         );
         let (_lib_home, _notify) = install_test_embedded(&state).await;
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -3930,75 +4054,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f6_f8_runtime_acl_show_computers_delivery_and_launcher_toggle() {
+    async fn f6_f8_show_computers_card_delivery_and_launcher_toggle() {
+        // Platform crates assert the generated ACL; this shared test owns
+        // navigation and card delivery.
         const EXACT_ORIGIN: &str = "https://alice--f6f8aabbccdd.p1.proxy.chan.app";
         const REMOTE_PAGE: &str =
             "https://alice--f6f8aabbccdd.p1.proxy.chan.app/notes/index.html?w=w-1&lib=lib-1";
 
-        let app = runtime_capability::tests::mock_ios_app();
+        let app = runtime_capability::tests::mock_mobile_app();
         let (_dir, state) = test_state();
         let (_lib_home, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
 
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         let other = runtime_capability::tests::window_at(&app, "other", REMOTE_PAGE);
-
-        assert_eq!(
-            runtime_capability::mint_exact_origin_grant(&app, EXACT_ORIGIN),
-            Ok(true)
-        );
-
-        for allowed in [
-            "show_computers_for_window",
-            "toggle_launcher_panel",
-            "mobile_back_to_computers",
-        ] {
-            assert!(
-                runtime_capability::tests::invoke_from(&main, REMOTE_PAGE, allowed).is_ok(),
-                "remote main must permit {allowed}"
-            );
-        }
-        assert!(
-            runtime_capability::tests::invoke_from(
-                &main,
-                REMOTE_PAGE,
-                "mobile_deliver_pending_show_card"
-            )
-            .is_err(),
-            "remote main must deny loopback card delivery"
-        );
-
-        for allowed in [
-            "toggle_launcher_panel",
-            "mobile_back_to_computers",
-            "mobile_deliver_pending_show_card",
-        ] {
-            assert!(
-                runtime_capability::tests::invoke_from(&main, home.as_str(), allowed).is_ok(),
-                "loopback main must permit {allowed}"
-            );
-        }
-        assert!(
-            runtime_capability::tests::invoke_from(
-                &main,
-                home.as_str(),
-                "show_computers_for_window"
-            )
-            .is_err(),
-            "loopback main must deny show_computers_for_window"
-        );
-
-        for cmd in [
-            "show_computers_for_window",
-            "toggle_launcher_panel",
-            "mobile_back_to_computers",
-            "mobile_deliver_pending_show_card",
-        ] {
-            assert!(
-                runtime_capability::tests::invoke_from(&other, REMOTE_PAGE, cmd).is_err(),
-                "non-main window must deny {cmd}"
-            );
-        }
 
         // Navigate main to remote origin, seed remote tracking + WireGuard selection + feed.
         state
@@ -4074,7 +4143,8 @@ mod tests {
 
     #[tokio::test]
     async fn f1_f9_context_boot_webview_and_embedded_launcher_align() {
-        let app = runtime_capability::tests::mock_ios_app();
+        // The platform crates pin their context identifiers and versions.
+        let app = runtime_capability::tests::mock_mobile_app();
         let (_dir, state) = test_state();
         let lib_home = tempfile::tempdir().unwrap();
         let library = chan_workspace::Library::open_at(lib_home.path().join("library.toml"))
@@ -4095,11 +4165,8 @@ mod tests {
         .build()
         .unwrap();
 
-        assert_eq!(app.package_info().version.to_string(), "0.136.0");
-        assert_eq!(app.config().identifier, "app.chan.ios");
-
         let vocab = native_vocabulary_for(app.handle());
-        assert_eq!(vocab.version, "0.136.0");
+        assert_eq!(vocab.version, app.package_info().version.to_string());
         let expected_cmds: Vec<String> = runtime_capability::GATEWAY_WINDOW_COMMANDS
             .iter()
             .map(|c| (*c).to_string())
@@ -4118,24 +4185,7 @@ mod tests {
         let unauthed = client.get(&windows_url).send().await.unwrap();
         assert_eq!(unauthed.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        for allowed in [
-            "mobile_back_to_computers",
-            "toggle_launcher_panel",
-            "native_vocabulary",
-        ] {
-            assert!(
-                runtime_capability::tests::invoke_from(&main, launcher_url.as_str(), allowed)
-                    .is_ok(),
-                "loopback main must allow {allowed}"
-            );
-        }
-        for denied in ["show_computers_for_window", "focus_library_window"] {
-            assert!(
-                runtime_capability::tests::invoke_from(&main, launcher_url.as_str(), denied)
-                    .is_err(),
-                "loopback main must deny {denied}"
-            );
-        }
+        assert_eq!(main.url().unwrap(), launcher_url);
     }
 
     #[tokio::test]
@@ -4331,7 +4381,7 @@ mod tests {
         let (_lib_home, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -4539,7 +4589,7 @@ mod tests {
             .devserver_feed
             .seed_library_id(synth_id.clone(), "lib-mw".into());
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         let url_without_w = format!("{proxy_origin}/notes/index.html?lib=lib-mw");
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -5104,7 +5154,7 @@ mod tests {
         let (_lib_home, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -5405,7 +5455,7 @@ mod tests {
         let (_lib_home, _notify) = install_test_embedded(&state).await;
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -5746,7 +5796,7 @@ mod tests {
             Arc::clone(&state.gateway_manager),
         );
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         let loopback_fabric = wireguard::tests::fabric().await;
         devserver::with_test_wireguard_http(loopback_fabric.address(), async {
@@ -6076,7 +6126,7 @@ mod tests {
             Arc::clone(&state.gateway_manager),
         );
 
-        let app = runtime_capability::tests::mock_app_with_context();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main =
             tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::External(home))
@@ -6246,7 +6296,7 @@ mod tests {
             .record_for_window_id("w-close-1")
             .is_some());
 
-        let app = runtime_capability::tests::mock_ios_app();
+        let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
 

@@ -27,6 +27,11 @@ description = "Enables the native_vocabulary command (the granted command list p
 commands.allow = ["native_vocabulary"]
 
 [[permission]]
+identifier = "allow-open-external-url"
+description = "Opens an http, https, mailto or tel link with the device's registered application."
+commands.allow = ["open_external_url"]
+
+[[permission]]
 identifier = "allow-focus-library-window"
 description = "Enables the focus_library_window command (focus or unhide a window of the active devserver library)."
 commands.allow = ["focus_library_window"]

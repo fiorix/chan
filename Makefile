@@ -255,8 +255,8 @@ ios-fmt: ## Format the shared mobile and iOS crates.
 	$(CARGO) fmt -p chan-mobile -p chan-ios
 
 .PHONY: ios-clean
-ios-clean: ## Clean the iOS crate's build artifacts.
-	$(CARGO) clean -p chan-ios
+ios-clean: ## Clean the shared mobile and iOS crates' build artifacts.
+	$(CARGO) clean -p chan-mobile -p chan-ios
 	rm -rf $(IOS_DIR)/gen/apple/build
 
 .PHONY: ios-install-sim

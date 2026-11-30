@@ -12,6 +12,7 @@
     "allow-set-terminal-background-opacity",
     "allow-toggle-launcher-panel",
     "allow-native-vocabulary",
+    "allow-open-external-url",
     "allow-mobile-deliver-pending-show-card",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
