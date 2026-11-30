@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use chan_shell::{ControlRequest, ControlResponse};
+use chan_shell::{ControlRequest, ControlResponse, PaneOp};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -691,6 +691,49 @@ async fn window_new_reports_success_timeout_and_refusal_on_the_right_streams() {
     assert_eq!(run.output.status.code(), Some(1));
     assert!(run.output.stdout.is_empty());
     assert_eq!(run.output.stderr, b"Error: window operation timed out\n");
+}
+
+#[tokio::test]
+async fn creator_focus_flags_reach_the_control_socket() {
+    for (args, focused) in [
+        (&["terminal", "new"][..], false),
+        (&["terminal", "new", "--focus"][..], true),
+        (&["pane", "new", "right"][..], false),
+        (&["pane", "new", "right", "--focus"][..], true),
+        (&["pane", "split", "right", "--focus"][..], true),
+        (&["window", "new"][..], false),
+        (&["window", "new", "--focus"][..], true),
+    ] {
+        let case = Case {
+            name: "creator focus",
+            args,
+            noun: "creator focus",
+            env: &[("CHAN_WINDOW_ID", "w-caller")],
+            reply: "",
+            pretty: "",
+            markdown: "",
+            request: |_| true,
+        };
+        let run = run_cs_response(
+            &case,
+            ControlResponse::Ok {
+                message: "w-created".into(),
+            },
+            &[],
+            Answer::AfterClientEof,
+        )
+        .await;
+        let actual = match run.request {
+            ControlRequest::OpenTermNew { focus, .. }
+            | ControlRequest::WindowNew { focus }
+            | ControlRequest::PaneExec {
+                op: PaneOp::Split { focus, .. },
+                ..
+            } => focus,
+            other => panic!("{args:?}: unexpected request {other:?}"),
+        };
+        assert_eq!(actual, focused, "{args:?}");
+    }
 }
 
 #[tokio::test]

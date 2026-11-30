@@ -1403,8 +1403,8 @@ where
                 workspace.root(),
                 &path,
                 &window_id,
-                chan_library::MissingPath::Create,
                 focus,
+                chan_library::MissingPath::Create,
                 session_registry,
                 events_tx,
             )
@@ -5619,8 +5619,8 @@ pub(crate) async fn route_open_if_outside_workspace(
     workspace_root: &Path,
     path: &Path,
     caller_window_id: &str,
-    missing: chan_library::MissingPath,
     focus: bool,
+    missing: chan_library::MissingPath,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<Option<RoutedOpen>, OpenRoutingError> {
@@ -8474,6 +8474,7 @@ mod tests {
         assert_eq!(frame["type"], "window_command");
         assert_eq!(frame["window_id"], "window-a");
         assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], false);
         assert_eq!(frame["path"], "notes/new.md");
         assert_eq!(frame["destination"]["pane_id"], "pane-2");
         assert_eq!(frame["destination"]["side"], "b");
@@ -8510,6 +8511,29 @@ mod tests {
             crate::self_writes::SelfWriteOrigin::Window("window-a".into()),
             "the note did not carry the window it opened into"
         );
+    }
+
+    #[test]
+    fn open_path_forwards_explicit_focus_to_the_file_frame() {
+        let (_cfg, root, workspace) = test_workspace();
+        std::fs::write(root.path().join("note.md"), "hello").expect("note");
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+        open_path(
+            &workspace,
+            &crate::self_writes::SelfWrites::new(),
+            "window-a",
+            &root.path().join("note.md"),
+            None,
+            true,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect("open path");
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], true);
     }
 
     #[test]
@@ -9475,6 +9499,7 @@ mod tests {
         outside: Option<(String, String, bool, Option<String>)>,
         open_in_browser: Option<(String, String)>,
         open_requests: std::sync::Mutex<Vec<(PathBuf, String)>>,
+        open_focus: std::sync::Mutex<Vec<bool>>,
         /// What each open asked the resolving tenant to do with a missing path.
         open_missing: std::sync::Mutex<Vec<chan_library::MissingPath>>,
         refuse_open: std::sync::atomic::AtomicBool,
@@ -9498,6 +9523,7 @@ mod tests {
                 outside: None,
                 open_in_browser: None,
                 open_requests: std::sync::Mutex::new(Vec::new()),
+                open_focus: std::sync::Mutex::new(Vec::new()),
                 open_missing: std::sync::Mutex::new(Vec::new()),
                 refuse_open: std::sync::atomic::AtomicBool::new(false),
                 teardown_refusal: None,
@@ -9516,6 +9542,10 @@ mod tests {
 
         pub(crate) fn open_requests(&self) -> Vec<(PathBuf, String)> {
             self.open_requests.lock().unwrap().clone()
+        }
+
+        pub(crate) fn open_focus(&self) -> Vec<bool> {
+            self.open_focus.lock().unwrap().clone()
         }
 
         pub(crate) fn open_missing(&self) -> Vec<chan_library::MissingPath> {
@@ -9586,13 +9616,14 @@ mod tests {
             requested: &std::path::Path,
             caller_window_id: &str,
             missing: chan_library::MissingPath,
-            _focus: bool,
+            focus: bool,
         ) -> Result<chan_library::OpenOutsideAck, chan_library::Error> {
             self.open_requests
                 .lock()
                 .unwrap()
                 .push((requested.to_path_buf(), caller_window_id.into()));
             self.open_missing.lock().unwrap().push(missing);
+            self.open_focus.lock().unwrap().push(focus);
             if self.refuse_open.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(chan_library::Error::Config(
                     "this host serves no standalone filesystem".into(),
@@ -10249,6 +10280,44 @@ mod tests {
     }
 
     #[test]
+    fn standalone_open_forwards_explicit_focus_to_the_file_frame() {
+        let (dir, fs) = mini_fs();
+        let fs = Arc::new(fs);
+        let scopes = Arc::new(crate::bus::ScopeRegistry::new());
+        let mutations = Arc::new(crate::standalone_mutations::StandaloneMutationBus::new(
+            scopes.clone(),
+        ));
+        let watcher = crate::standalone_watch::ScopedWatchManager::spawn(
+            Arc::new(crate::MiniScopeResolver(fs.clone())),
+            scopes,
+            mutations.clone(),
+        )
+        .expect("watcher");
+        let files = crate::state::StandaloneFilesState {
+            fs,
+            watcher,
+            mutations,
+            drafts: None,
+        };
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+        open_path_standalone(
+            &files,
+            "window-a",
+            &dir.path().join("home/user/notes.md"),
+            None,
+            true,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect("open path");
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], true);
+    }
+
+    #[test]
     fn cs_open_creates_a_name_that_does_not_exist_yet() {
         let (dir, fs) = mini_fs();
         let target = dir.path().join("home/user/fresh.md");
@@ -10328,8 +10397,8 @@ mod tests {
             root.path(),
             std::path::Path::new("/etc/hosts"),
             "w-caller",
-            chan_library::MissingPath::Create,
             false,
+            chan_library::MissingPath::Create,
             &session_registry,
             &events_tx,
         )
@@ -10423,8 +10492,8 @@ mod tests {
                 root.path(),
                 &path,
                 "w-caller",
-                chan_library::MissingPath::Create,
                 false,
+                chan_library::MissingPath::Create,
                 &session_registry,
                 &events_tx,
             )
@@ -10465,8 +10534,8 @@ mod tests {
                         root.path(),
                         &path,
                         "w-caller",
-                        chan_library::MissingPath::Create,
                         false,
+                        chan_library::MissingPath::Create,
                         &sessions,
                         &events
                     )
@@ -10503,8 +10572,8 @@ mod tests {
             root.path(),
             &path,
             "w-caller",
-            chan_library::MissingPath::Create,
             false,
+            chan_library::MissingPath::Create,
             &sessions,
             &events,
         )
@@ -10527,6 +10596,40 @@ mod tests {
             })
         );
         assert!(rx.try_recv().is_err(), "one open queues one frame");
+    }
+
+    #[tokio::test]
+    async fn route_escape_forwards_focus_to_host_and_browser_frame() {
+        let root = private_tempdir().unwrap();
+        let outside = private_tempdir().unwrap();
+        let path = outside.path().join("notes.md");
+        let fake = Arc::new(FakeHost::routing(
+            "notes.md",
+            "w-browser",
+            Some(("/terminal".into(), "browser-token".into())),
+        ));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let scope = UnserveScope::Host(Arc::downgrade(&host));
+        let sessions = Arc::new(SessionRegistry::new());
+        let _guard = sessions.join("w-caller", true, None).guard;
+        let (events, mut rx) = broadcast::channel(4);
+        route_open_if_outside_workspace(
+            &scope,
+            root.path(),
+            &path,
+            "w-caller",
+            true,
+            chan_library::MissingPath::Create,
+            &sessions,
+            &events,
+        )
+        .await
+        .expect("route")
+        .expect("outside");
+        assert_eq!(fake.open_focus(), vec![true]);
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_window");
+        assert_eq!(frame["focus"], true);
     }
 
     #[test]
@@ -13637,7 +13740,7 @@ position = { row = 0, col = 1 }
                 pane_id: Some("pane-2".into()),
                 side: Some(chan_shell::PaneSide::B),
             }),
-            false,
+            true,
             &session_registry,
             &events_tx,
         )
@@ -13648,6 +13751,7 @@ position = { row = 0, col = 1 }
         assert_eq!(frame["type"], "window_command");
         assert_eq!(frame["window_id"], "win-s1");
         assert_eq!(frame["command"], "team_spawned");
+        assert_eq!(frame["focus"], true);
         assert_eq!(frame["group"], "shellsquad");
         assert_eq!(frame["destination"]["pane_id"], "pane-2");
         assert_eq!(frame["destination"]["side"], "b");
@@ -15198,7 +15302,7 @@ position = { row = 0, col = 1 }
             .to_string()
     }
 
-    /// The frame `cs open` sends for `target` from a standalone window with
+    /// The frame `cs open --focus` sends for `target` from a standalone window with
     /// no `--pane` or `--side`: [`open_path_standalone`]'s command.
     pub(crate) fn cs_open_frame(window_id: &str, target: StandaloneOpenTarget) -> String {
         serialize_window_command(window_id, standalone_open_command(target, None, true).0).unwrap()

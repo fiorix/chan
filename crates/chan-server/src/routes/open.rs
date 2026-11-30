@@ -156,8 +156,8 @@ pub async fn api_open(
         workspace.root(),
         &requested,
         &window_id,
-        missing,
         true,
+        missing,
         &state.session_registry,
         &state.events_tx,
     )
@@ -354,6 +354,7 @@ mod tests {
         let frame = next_frame(&mut rx);
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], "notes.md");
+        assert_eq!(frame["focus"], true);
     }
 
     #[tokio::test]
