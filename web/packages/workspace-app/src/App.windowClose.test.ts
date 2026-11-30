@@ -526,5 +526,27 @@ describe("Close pane on the window's last pane", () => {
     expect(await api.getSession(), "the emptied window no longer has a saved session").toBeNull();
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
+
+  test("closes a standalone desktop window exactly once after its last pane closes", async () => {
+    await unmountApp();
+    caps.workspace = false;
+    ui.terminalArmed = false;
+    await mountApp();
+    resetLayout([fileTab({ id: "a-file", path: "README.md", content: "hello", saved: "hello" })]);
+    await settle();
+    expect(ui.terminalArmed).toBe(true);
+    vi.clearAllMocks();
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalled());
+    for (let i = 0; i < 6; i++) await settle();
+
+    expect(hasAnyTab()).toBe(false);
+    expect(discardWindowSession).toHaveBeenCalledTimes(1);
+    expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+
 });
 
