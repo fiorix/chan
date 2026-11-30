@@ -392,3 +392,26 @@ test("an older answer without replay_bytes retains legacy alternate keyboard beh
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
   expect(inputs(socket).at(-1)).toBe("\x1b[?8u");
 });
+
+test("a remount after a live restart keeps the new program's modes", async () => {
+  const view = await openView();
+  await output(view.socket, "\x1b[>4;2mOLD\r\n");
+  await output(view.socket, "\x1bc");
+  await receive(view.socket, session(0, 0, 0, GENERATION + 1));
+  await ready(view.socket);
+  await output(view.socket, "\x1b[>8uNEW\r\n");
+  expect.soft(view.tab.keyboardProtocolGeneration).toBe(GENERATION + 1);
+  resetTerminals();
+  await tick();
+  const [tab] = seatTerminals([view.tab]);
+  const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
+  const socket = TerminalSocket.all.at(-1)!;
+  expect(dial(socket)).toEqual({ since: "0", generation: null });
+  socket.onopen?.();
+  await receive(socket, session(100, 5, 95, GENERATION + 1));
+  await output(socket, "ROW\r\n");
+  await ready(socket);
+  expect(tab!.keyboardProtocol!.xtermModifyOtherKeys).toBe(0);
+  expect(tab!.keyboardProtocol!.kitty.mainFlags).toBe(8);
+  expect(shiftEnter(term, socket)).toEqual(["\x1b[13;2u"]);
+});
