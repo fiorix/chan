@@ -9,8 +9,8 @@
 // open with its draft, hold the keyboard, see no blur and take the next key.
 // A CSV cell commits and closes its edit on blur, so a terminal that took the
 // keyboard even for a moment ends it. Last, a terminal opened in the focused
-// pane takes the keyboard. (`cs terminal new` makes the pane it opens in the
-// focused one, so it is the restore that opens a terminal in the background.)
+// pane takes the keyboard when opened with `--focus`; the restore opens its
+// terminal in the background without selecting it.
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -250,7 +250,7 @@ function checkRestore(result, csvPane, failures) {
   if (result.typed !== "figs-edit!") failures.push(`${arm}: the next key left the draft ${JSON.stringify(result.typed)}`);
 }
 
-/// A terminal opened in the focused pane takes the keyboard from the cell.
+/// A terminal opened with --focus takes the keyboard from the cell.
 async function focusedArm(ctx, page, csvPane, terminals) {
   const arm = "focused";
   await page.click(`.pane[data-pane-id="${csvPane}"] ${CELL}`);
@@ -259,7 +259,7 @@ async function focusedArm(ctx, page, csvPane, terminals) {
   const startFocus = await focusSettled(page, (holder) => holder.startsWith("cell-"));
   const name = `ghostty-open-227-fg-${RUN}`;
   terminals.push(name);
-  await cs(ctx, ["terminal", "new", "--tab-name", name, "--window", WINDOW, "--pane", csvPane]);
+  await cs(ctx, ["terminal", "new", "--tab-name", name, "--window", WINDOW, "--pane", csvPane, "--focus"]);
   await page.waitForSelector(`.pane[data-pane-id="${csvPane}"] .terminal-tab.active ${TERMINAL_SURFACE}`, {
     visible: true,
     timeout: 30_000,
