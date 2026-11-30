@@ -399,6 +399,11 @@ fi
 
 if [ "$PROBE_RED" = 1 ]; then
     if [ "$HARNESS_RC" -ne 0 ]; then
+        if [ "$MODE" != "s5" ] && [ "$HAS_ANDROID_HARNESS" -eq 0 ] && ! grep -Fq 'redeem failed with HTTP 410' "$WORK/harness.log"; then
+            echo "verdict $VERDICT_TIER wg-live-probe-red 2 PREREQ probe-red failed for an unexpected reason (see $WORK/harness.log)" >&2
+            cat "$WORK/harness.log" >&2
+            exit 2
+        fi
         echo "verdict $VERDICT_TIER wg-live-probe-red 1 FAIL red probe correctly detected injected failure ($SHA)"
         cleanup
         trap - EXIT
@@ -465,6 +470,11 @@ if (mode === "s5") {
 
 if [ "$PROBE_RED_LEDGER" = 1 ]; then
     if [ "$LEDGER_RC" -ne 0 ]; then
+        if ! grep -Fq 'wrong peer' "$WORK/ledger-check.log"; then
+            echo "verdict $VERDICT_TIER wg-live-ledger-probe-red 2 PREREQ ledger probe-red failed for an unexpected reason (see $WORK/ledger-check.log)" >&2
+            cat "$WORK/ledger-check.log" >&2
+            exit 2
+        fi
         echo "verdict $VERDICT_TIER wg-live-ledger-probe-red 1 FAIL ledger oracle correctly rejected wrong-peer leak ($SHA)"
         cleanup
         trap - EXIT
