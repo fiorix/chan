@@ -51,6 +51,16 @@ pub(crate) struct TimerState {
     pub(crate) want_handshake: bool,
     pub(crate) want_keepalive: bool,
     pub(crate) since_last_packet_sent: Duration,
+    time_started: Instant,
+    time_current: Duration,
+}
+
+#[cfg(test)]
+impl TimerState {
+    /// Whether `Tunn::update_timers` has advanced `TimeCurrent` to at least `at`.
+    pub(crate) fn ticked_through(self, at: Instant) -> bool {
+        self.time_current >= at.duration_since(self.time_started)
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +117,8 @@ impl Timers {
             want_handshake: self.want_handshake,
             want_keepalive: self.want_keepalive,
             since_last_packet_sent: now.saturating_sub(self[TimeLastPacketSent]),
+            time_started: self.time_started,
+            time_current: self[TimeCurrent],
         }
     }
 }

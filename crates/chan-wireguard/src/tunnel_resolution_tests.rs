@@ -258,39 +258,24 @@ async fn wait_ticks(tunnel: &Tunnel, count: u64) {
     });
 }
 
-async fn wait_pair_ticks(a: &Tunnel, b: &Tunnel, count: u64) {
-    let target_a = a.progress().ticks + count;
-    let target_b = b.progress().ticks + count;
-    let mut rx_a = a.progress_rx();
-    let mut rx_b = b.progress_rx();
-    timeout(PROGRESS_DEADLOCK_CEILING, async {
-        loop {
-            let pa = *rx_a.borrow_and_update();
-            let pb = *rx_b.borrow_and_update();
-            if pa.ticks >= target_a && pb.ticks >= target_b {
-                return;
-            }
-            tokio::select! {
-                changed = rx_a.changed(), if pa.ticks < target_a => {
-                    changed.expect("client driver stayed alive while awaiting ticks");
-                }
-                changed = rx_b.changed(), if pb.ticks < target_b => {
-                    changed.expect("peer driver stayed alive while awaiting ticks");
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "drivers stopped ticking before reaching ({target_a}, {target_b}) \
-             (a={:?}, b={:?}, a_status={:?}, b_status={:?})",
-            *rx_a.borrow(),
-            *rx_b.borrow(),
-            a.status(),
-            b.status(),
-        )
-    });
+/// Advance the shared test clock by `by` and wait until both drivers have
+/// run a timer tick at or after the stepped instant, keeping each peer's
+/// cached `TimeCurrent` aligned before any traffic follows.
+async fn advance_and_tick(a: &Tunnel, b: &Tunnel, by: Duration) {
+    if !by.is_zero() {
+        clock::advance(by);
+    }
+    let stepped_at = Instant::now();
+    until_pair_progress(
+        a,
+        b,
+        PROGRESS_TICKS,
+        "both drivers tick through clock advance",
+        |_, _| {
+            a.timer_state().ticked_through(stepped_at) && b.timer_state().ticked_through(stepped_at)
+        },
+    )
+    .await;
 }
 
 async fn exchange_progress(
@@ -411,22 +396,35 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
     if elapsed < target {
         clock::advance(target - elapsed);
     }
+    let stepped_at = Instant::now();
 
     until_pair_progress(
         a,
         b,
         PROGRESS_TICKS,
         "passive keepalive settles both peers",
-        |pa, pb| is_settled(pa, a.timer_state()) && is_settled(pb, b.timer_state()),
+        |pa, pb| {
+            let ta = a.timer_state();
+            let tb = b.timer_state();
+            is_settled(pa, ta)
+                && is_settled(pb, tb)
+                && ta.ticked_through(stepped_at)
+                && tb.ticked_through(stepped_at)
+        },
     )
     .await;
 }
 
-/// Advance `a`'s live session past `REKEY_AFTER_TIME` in two steps: first
-/// to 105 s with one observed tick on both drivers (keeping the responder's
-/// cached tick clock close to the test clock), then past 121 s.
+/// Advance `a`'s live session past `REKEY_AFTER_TIME` (120 s) in two
+/// tick-synchronized steps: first to 112 s so both drivers refresh their
+/// cached tick clock (`TimeCurrent`) before the rekey, then across 121 s
+/// with both drivers ticking through that final 9 s step before any payload
+/// crosses the tunnel. Keeping the final step well below the 15 s
+/// unanswered-data handshake threshold (`KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`)
+/// ensures a trailing responder tick cannot stamp a received packet old
+/// enough to trigger a responder-initiated handshake.
 async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
-    let pre_target = Duration::from_secs(105);
+    let pre_target = Duration::from_secs(112);
     let rekey_target = Duration::from_secs(121);
     let start_hs = a.progress().initiator_handshakes;
     let age = match a.status().handshake {
@@ -434,8 +432,7 @@ async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
         other => panic!("expected live session before advancing to rekey: {other:?}"),
     };
     if age < pre_target {
-        clock::advance(pre_target - age);
-        wait_pair_ticks(a, b, 1).await;
+        advance_and_tick(a, b, pre_target - age).await;
     }
     let after_pre = a.progress();
     if after_pre.initiator_handshakes > start_hs || a.timer_state().handshake_in_progress {
@@ -446,7 +443,7 @@ async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
         other => panic!("expected live session after pre-rekey tick: {other:?}"),
     };
     if age < rekey_target {
-        clock::advance(rekey_target - age);
+        advance_and_tick(a, b, rekey_target - age).await;
     }
 }
 
@@ -847,8 +844,12 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
     // both drivers tick so any dropped session surfaces before data flows.
     settle_peers(&f.a, &f.b).await;
     let past_reject = Duration::from_secs(190);
-    clock::advance(past_reject.saturating_sub(session_1_started.elapsed()));
-    wait_pair_ticks(&f.a, &f.b, 1).await;
+    advance_and_tick(
+        &f.a,
+        &f.b,
+        past_reject.saturating_sub(session_1_started.elapsed()),
+    )
+    .await;
     assert!(
         matches!(f.a.status().handshake, HandshakeState::Live(_)),
         "client session must survive past the first session's REJECT_AFTER_TIME: {:?}",
