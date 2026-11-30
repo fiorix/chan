@@ -417,6 +417,7 @@ pub enum ShellAction {
     #[command(long_about = help::CS_OPEN)]
     #[command(after_long_help = help::CS_OPEN_AFTER)]
     Open {
+        /// Select the opened tab and pane; default keeps the current focus.
         #[arg(long)]
         focus: bool,
         /// Path or chan://graph link to open; defaults to the current directory.
@@ -429,6 +430,7 @@ pub enum ShellAction {
     #[command(long_about = help::CS_GRAPH)]
     #[command(after_long_help = help::CS_GRAPH_AFTER)]
     Graph {
+        /// Select the graph tab and pane; default keeps the current focus.
         #[arg(long)]
         focus: bool,
         /// File or directory to focus; omit to show the whole graph.
@@ -441,6 +443,7 @@ pub enum ShellAction {
     #[command(long_about = help::CS_DASHBOARD)]
     #[command(after_long_help = help::CS_DASHBOARD_AFTER)]
     Dashboard {
+        /// Select the dashboard tab and pane; default keeps the current focus.
         #[arg(long)]
         focus: bool,
         /// Slot id of the slide the new tab opens on: 3 Metrics,
@@ -622,6 +625,7 @@ pub enum WindowAction {
     /// from a workspace it spawns another window of that workspace.
     #[command(verbatim_doc_comment)]
     New {
+        /// Ask the desktop to raise the new window; the OS may refuse.
         #[arg(long)]
         focus: bool,
     },
@@ -774,6 +778,7 @@ pub enum PaneAction {
     New {
         /// Where the new pane goes: `right` or `bottom`.
         dir: SplitDirArg,
+        /// Select the new pane; default keeps the focused pane.
         #[arg(long)]
         focus: bool,
         /// The pane to split (default: the active pane).
@@ -785,6 +790,7 @@ pub enum PaneAction {
     Split {
         /// Where the new pane goes: `right` or `bottom`.
         dir: SplitDirArg,
+        /// Select the new pane; default keeps the focused pane.
         #[arg(long)]
         focus: bool,
         /// The pane to split (default: the active pane).
@@ -982,6 +988,7 @@ pub enum TerminalAction {
         /// Omit for the workspace root or the standalone spawn default.
         #[arg(value_hint = clap::ValueHint::AnyPath, verbatim_doc_comment)]
         path: Option<PathBuf>,
+        /// Select the new tab and pane; default runs it in the background.
         #[arg(long)]
         focus: bool,
         /// Tab name ($CHAN_TAB_NAME inside the new terminal).
@@ -1147,6 +1154,7 @@ pub enum TeamAction {
         /// Workspace-relative team directory (the team lives at
         /// `{dir}/config.toml`).
         dir: String,
+        /// Select the lead's pane and tab; default keeps the current focus.
         #[arg(long)]
         focus: bool,
         /// Path to the team config.toml to write. Omit with `--stdin`.
@@ -1190,6 +1198,7 @@ pub enum TeamAction {
     Load {
         /// Workspace-relative team directory to load.
         dir: String,
+        /// Select the lead's pane and tab; default keeps the current focus.
         #[arg(long)]
         focus: bool,
         /// Stack the team as tabs in one pane, ignoring the config's member
