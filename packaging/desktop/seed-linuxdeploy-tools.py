@@ -132,7 +132,7 @@ def verify_cache(manifest: Path, cache_home: Path, arch: str) -> None:
             if len(bundled) != len(pristine):
                 raise ValueError(f"{target}: linuxdeploy length differs from its pinned source")
             if bundled == pristine:
-                raise ValueError(f"{target}: tauri-bundler did not patch linuxdeploy; inspect its cache behavior before a tauri-cli bump")
+                raise ValueError(f"{target}: tauri-bundler left linuxdeploy unpatched; it may have used another tools directory or dd may have failed")
             if bundled[:8] != pristine[:8] or bundled[11:] != pristine[11:]:
                 raise ValueError(f"{target}: linuxdeploy changed outside bytes 8-10 of its pinned source")
             if bundled[8:11] != b"\0\0\0":

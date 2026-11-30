@@ -210,7 +210,10 @@ if os.environ.get("TEST_UNAME") == "Linux" and args[0] == "build" and (
     linuxdeploy.write_bytes(bundled_tool)
     runtime = bytearray((cache_home / "runtime" / f"runtime-{arch}").read_bytes())
     runtime[0xC0:0xD0] = b"x" * 16
-    if os.environ.get("TAURI_WRONG_RUNTIME") == "1":
+    wrong_runtime = os.environ.get("TAURI_WRONG_RUNTIME")
+    if wrong_runtime == "head":
+        runtime[20] ^= 1
+    elif wrong_runtime in ("1", "tail"):
         runtime[-1] ^= 1
     package_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
     image = Path.cwd().parents[1] / "target/release/bundle/appimage" / f"Chan_{version}_{package_arch}.AppImage"
@@ -831,6 +834,13 @@ def check_appimage_seed_failure(makefile: str) -> None:
         if replaced.returncode == 0 or "cannot verify Tauri AppImage cache" not in replaced.stderr or "linuxdeploy changed outside bytes 8-10" not in replaced.stderr:
             raise AssertionError(f"post-bundle cache check missed a replaced linuxdeploy: {replaced}")
         tool.write_bytes(bundled_tool)
+        partly_patched = bytearray(bundled_tool)
+        partly_patched[10] = ord("x")
+        tool.write_bytes(partly_patched)
+        bad_patch = verify_cache()
+        if bad_patch.returncode == 0 or "linuxdeploy bytes 8-10 are not zero" not in bad_patch.stderr:
+            raise AssertionError(f"post-bundle cache check missed a partial linuxdeploy patch: {bad_patch}")
+        tool.write_bytes(bundled_tool)
         tool.write_bytes(bundled_tool[:-1])
         wrong_length = verify_cache()
         if wrong_length.returncode == 0 or "linuxdeploy length differs" not in wrong_length.stderr:
@@ -838,14 +848,39 @@ def check_appimage_seed_failure(makefile: str) -> None:
         tool.write_bytes(bundled_tool)
         tool.write_bytes(source.read_bytes())
         unpatched = verify_cache()
-        if unpatched.returncode == 0 or "tauri-bundler did not patch linuxdeploy" not in unpatched.stderr:
+        if unpatched.returncode == 0 or "another tools directory" not in unpatched.stderr or "dd may have failed" not in unpatched.stderr:
             raise AssertionError(f"post-bundle cache check missed an unused linuxdeploy: {unpatched}")
         tool.write_bytes(bundled_tool)
-        env["TAURI_WRONG_RUNTIME"] = "1"
-        wrong_runtime = build()
+        pristine_source = source.read_bytes()
+        source.write_bytes(b"changed pinned source")
+        bad_source = verify_cache()
+        if bad_source.returncode == 0 or "pristine linuxdeploy source does not match pinned SHA-256" not in bad_source.stderr:
+            raise AssertionError(f"post-bundle cache check missed a changed pinned source: {bad_source}")
+        source.write_bytes(pristine_source)
+        runtime_path = cache_home / "runtime/runtime-x86_64"
+        pinned_runtime = runtime_path.read_bytes()
+        runtime_path.write_bytes(b"changed cached runtime")
+        bad_runtime = subprocess.run(
+            [sys.executable, str(seeder), "--cache-home", str(cache_home), "--arch", "x86_64", "--verify-runtime", str(root / "target/release/bundle/appimage/Chan_0.109.0_amd64.AppImage")],
+            capture_output=True, text=True, check=False,
+        )
+        if bad_runtime.returncode == 0 or "runtime does not match pinned SHA-256" not in bad_runtime.stderr:
+            raise AssertionError(f"runtime verifier missed a changed cached runtime: {bad_runtime}")
+        runtime_path.write_bytes(pinned_runtime)
+        short_image = root / "short.AppImage"
+        short_image.write_bytes(pinned_runtime[:-1])
+        short = subprocess.run(
+            [sys.executable, str(seeder), "--cache-home", str(cache_home), "--arch", "x86_64", "--verify-runtime", str(short_image)],
+            capture_output=True, text=True, check=False,
+        )
+        if short.returncode == 0 or "shorter than the pinned runtime" not in short.stderr:
+            raise AssertionError(f"runtime verifier accepted a short image: {short}")
+        for position in ("head", "tail"):
+            env["TAURI_WRONG_RUNTIME"] = position
+            wrong_runtime = build()
+            if wrong_runtime.returncode == 0 or "cannot verify pinned AppImage runtime" not in wrong_runtime.stderr or "embedded runtime differs" not in wrong_runtime.stderr:
+                raise AssertionError(f"bundle with wrong embedded runtime at {position} passed: {wrong_runtime}")
         env.pop("TAURI_WRONG_RUNTIME")
-        if wrong_runtime.returncode == 0 or "cannot verify pinned AppImage runtime" not in wrong_runtime.stderr or "embedded runtime differs" not in wrong_runtime.stderr:
-            raise AssertionError(f"bundle with wrong embedded runtime passed: {wrong_runtime}")
         rogue = cache / "untracked-tool.AppImage"
         rogue.write_bytes(b"unexpected bundler download")
         unexpected = build()
@@ -908,7 +943,7 @@ def check_missing_appimage_path(makefile: str) -> None:
             text=True,
             check=False,
         )
-        expected_dir = root / "target/release/bundle/appimage"
+        expected_dir = root.resolve() / "target/release/bundle/appimage"
         if result.returncode == 0 or f"under {expected_dir}" not in result.stdout:
             raise AssertionError(f"missing AppImage error did not name the output directory: {result}")
 
