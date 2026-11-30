@@ -103,14 +103,40 @@ concurrency:
 # its existing immutable prerelease tag support but never moves `latest`.
 jobs:
   dispatch-guard:
-    name: Reject branch source when publishing
+    name: Validate downstream dispatch inputs
     runs-on: ubuntu-latest
     steps:
-      - name: Reject source_ref with publish=true
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+      - name: Validate branch source inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGETS: ${{ inputs.targets }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          echo "::error::source_ref requires publish=false"
-          exit 1
+          set -euo pipefail
+          if [ -n "$SOURCE_REF" ]; then
+            if [ "$PUBLISH" = true ]; then
+              echo "::error::source_ref requires publish=false"
+              exit 1
+            fi
+            if [ "$TARGETS" != aur ]; then
+              echo "::error::source_ref requires targets=aur"
+              exit 1
+            fi
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::source_ref requires a GA vX.Y.Z tag"
+              exit 1
+            fi
+            if [[ ! "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] ||
+                 [[ "$SOURCE_REF" == refs/* ]] ||
+                 ! git check-ref-format --branch "$SOURCE_REF" >/dev/null 2>&1; then
+                echo "::error::source_ref must be a 40-hex SHA or a plain branch name"
+                exit 1
+              fi
+            fi
+          fi
 
   # Docker and Cachix use release.yml's context contract. Derive the same four
   # values from this workflow's two event shapes. A context/build failure in
@@ -484,11 +510,13 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     outputs:
       credential: ${{ steps.probe.outputs.credential }}
@@ -545,6 +573,7 @@ jobs:
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     strategy:
       fail-fast: false
       matrix:
@@ -598,6 +627,7 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
@@ -658,6 +688,7 @@ jobs:
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
@@ -743,6 +774,7 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
@@ -1001,6 +1033,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     outputs:
       credential: ${{ steps.probe.outputs.credential }}
@@ -1056,6 +1089,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
+    needs: dispatch-guard
     runs-on: macos-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}

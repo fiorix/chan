@@ -156,23 +156,57 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         "(!inputs.publish && inputs.source_ref || inputs.tag) || "
         "github.event.workflow_run.head_sha }}"
     )
-    guard_if = (
-        "if: ${{ github.event_name == 'workflow_dispatch' && "
-        "inputs.source_ref != '' && inputs.publish }}"
-    )
     dispatch_guard = workflow_job(workflow, "dispatch-guard", path)
-    reject = workflow_step(dispatch_guard, "Reject source_ref with publish=true", path)
-    for needle in (guard_if, 'echo "::error::source_ref requires publish=false"', "exit 1"):
-        require(reject, needle, f"{path} job dispatch-guard")
-    if "continue-on-error:" in dispatch_guard:
-        raise ContractError(f"{path} job dispatch-guard: refusal must fail closed")
-    for name in ("context", "copr-chan-trigger", "copr-desktop-trigger", "launchpad"):
-        require(workflow_job(workflow, name, path), "needs: dispatch-guard", f"{path} job {name}")
-    require(
-        workflow_job(workflow, "homebrew-publish", path),
-        "needs: [dispatch-guard, homebrew-auth, homebrew-validate]",
-        f"{path} job homebrew-publish",
+    expected_validation = r"""      - name: Validate branch source inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGETS: ${{ inputs.targets }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SOURCE_REF" ]; then
+            if [ "$PUBLISH" = true ]; then
+              echo "::error::source_ref requires publish=false"
+              exit 1
+            fi
+            if [ "$TARGETS" != aur ]; then
+              echo "::error::source_ref requires targets=aur"
+              exit 1
+            fi
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::source_ref requires a GA vX.Y.Z tag"
+              exit 1
+            fi
+            if [[ ! "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] ||
+                 [[ "$SOURCE_REF" == refs/* ]] ||
+                 ! git check-ref-format --branch "$SOURCE_REF" >/dev/null 2>&1; then
+                echo "::error::source_ref must be a 40-hex SHA or a plain branch name"
+                exit 1
+              fi
+            fi
+          fi"""
+    validation = workflow_step(dispatch_guard, "Validate branch source inputs", path)
+    if validation.split("\n  #", 1)[0].strip() != expected_validation.strip():
+        raise ContractError(f"{path} job dispatch-guard: input validation step changed")
+    guard_header = dispatch_guard.split("\n    steps:", 1)[0]
+    if not guard_header.startswith(
+        "  dispatch-guard:\n    name: Validate downstream dispatch inputs\n    runs-on: ubuntu-latest"
+    ) or re.search(r"(?m)^    if:", guard_header):
+        raise ContractError(f"{path} job dispatch-guard: guard must run unconditionally")
+    guarded = (
+        "context", "copr-chan-trigger", "copr-desktop-trigger", "launchpad",
+        "aur-auth", "aur-validate", "aur-bin-validate", "homebrew-auth", "homebrew-validate",
     )
+    for name in guarded:
+        header = workflow_job(workflow, name, path).split("\n    steps:", 1)[0]
+        if not re.search(r"(?m)^    needs: dispatch-guard$", header):
+            raise ContractError(f"{path} job {name}: missing live needs: dispatch-guard")
+    homebrew_header = workflow_job(workflow, "homebrew-publish", path).split("\n    steps:", 1)[0]
+    if not re.search(r"(?m)^    needs: \[dispatch-guard, homebrew-auth, homebrew-validate\]$", homebrew_header):
+        raise ContractError(f"{path} job homebrew-publish: missing live dispatch-guard need")
     archive_if = (
         "if: ${{ github.event_name == 'workflow_dispatch' && "
         "inputs.source_ref != '' && !inputs.publish }}"
@@ -191,8 +225,14 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
             raise ContractError(
                 f"{where}: branch guard, checkout, and archive must precede the AUR build"
             )
+        expected_guard = """      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1"""
+        if guard.strip() != expected_guard.strip():
+            raise ContractError(f"{where}: branch source guard step changed")
         for block, needles in (
-            (guard, (guard_if, 'echo "::error::source_ref requires publish=false"', "exit 1")),
             (checkout, ("uses: actions/checkout@v6", checkout_ref)),
             (
                 archive,
@@ -207,7 +247,7 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
         ):
             for needle in needles:
                 require(block, needle, where)
-        if "continue-on-error:" in guard or "continue-on-error:" in archive:
+        if "continue-on-error:" in archive:
             raise ContractError(f"{where}: branch source guard and archive must fail closed")
         require(
             job,
@@ -223,9 +263,30 @@ def check_aur_branch_dry_run_workflow(workflow: str) -> None:
     )
     if "\njobs:\n" not in workflow:
         raise ContractError(f"{path}: missing jobs block")
-    jobs = workflow.split("\njobs:\n", 1)[1]
+    before_jobs, jobs = workflow.split("\njobs:\n", 1)
+    for env_block in re.findall(r"(?ms)^env:\s*\n(.*?)(?=^[A-Za-z][A-Za-z0-9_-]*:|\Z)", before_jobs):
+        if "source_ref" in env_block:
+            raise ContractError(f"{path}: source_ref must not reach workflow-level env")
+    secret_jobs = {
+        "copr-chan-trigger", "copr-desktop-trigger", "launchpad", "aur-auth",
+        "aur-publish", "aur-bin-publish", "cachix-build", "homebrew-auth",
+        "homebrew-publish", "docker-build", "docker-manifest",
+    }
+    skip_auth_line = "        inputs.source_ref == '' &&\n"
     for name in re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs, re.MULTILINE):
-        if name not in ("dispatch-guard", "aur-validate", "aur-bin-validate") and "source_ref" in workflow_job(workflow, name, path):
+        job = workflow_job(workflow, name, path)
+        if "secrets." in job and name not in secret_jobs:
+            raise ContractError(f"{path} job {name}: unreviewed publishing secret")
+        header = job.split("\n    steps:", 1)[0]
+        if name != "cachix-substitute" and re.search(r"\b(?:always|failure|cancelled|success)\s*\(", header):
+            raise ContractError(f"{path} job {name}: status function bypasses dispatch guard")
+        if name in ("aur-auth", "aur-publish", "aur-bin-publish"):
+            if job.count(skip_auth_line) != 1 or "source_ref" in job.replace(skip_auth_line, "", 1):
+                raise ContractError(f"{path} job {name}: source_ref must only skip branch dry runs")
+            dispatch_arm = header.split("github.event_name == 'workflow_dispatch' &&", 1)[1].split("github.event.workflow_run.conclusion", 1)[0]
+            if skip_auth_line.strip() not in dispatch_arm:
+                raise ContractError(f"{path} job {name}: source_ref must guard the dispatch arm")
+        elif name not in ("dispatch-guard", "aur-validate", "aur-bin-validate") and "source_ref" in job:
             raise ContractError(
                 f"{path} job {name}: source_ref must not reach a publishing or unrelated job"
             )
