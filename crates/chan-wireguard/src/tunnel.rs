@@ -114,6 +114,27 @@ struct Resolution {
     stalled: bool,
 }
 
+/// Observable driver progress published for tests, so waits can bound on
+/// driver ticks, completed handshakes and stack idleness rather than wall time.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DriverProgress {
+    ticks: u64,
+    initiator_handshakes: u64,
+    stack_idle: bool,
+}
+
+#[cfg(test)]
+impl DriverProgress {
+    fn new() -> Self {
+        Self {
+            ticks: 0,
+            initiator_handshakes: 0,
+            stack_idle: true,
+        }
+    }
+}
+
 struct Inner {
     shared: Arc<Shared>,
     wire: Arc<Mutex<Wire>>,
@@ -122,6 +143,8 @@ struct Inner {
     driver: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     abort: AbortHandle,
     resolution: watch::Receiver<Resolution>,
+    #[cfg(test)]
+    progress: watch::Receiver<DriverProgress>,
 }
 
 impl Drop for Inner {
@@ -179,6 +202,8 @@ impl Tunnel {
         let stack = Stack::new(&config.addresses, mtu)?;
         let shared = Arc::new(Shared::new(stack));
         let index = OsRng.next_u32() & 0x00ff_ffff;
+        #[cfg(test)]
+        let (progress_tx, progress) = watch::channel(DriverProgress::new());
         let tunn = Tunn::new(
             config.private_key,
             config.peer.public_key,
@@ -201,6 +226,8 @@ impl Tunnel {
             allowed_ips: config.peer.allowed_ips.clone(),
             resolver,
             resolution_tx,
+            #[cfg(test)]
+            progress_tx,
             looked_up_at: None,
             last_adopted: endpoint,
             answers: Vec::new(),
@@ -222,6 +249,8 @@ impl Tunnel {
                 driver: tokio::sync::Mutex::new(Some(driver)),
                 abort,
                 resolution,
+                #[cfg(test)]
+                progress,
             }),
         })
     }
@@ -364,6 +393,21 @@ impl Tunnel {
             let _ = task.await;
             *driver = None;
         }
+    }
+
+    #[cfg(test)]
+    fn progress(&self) -> DriverProgress {
+        *self.inner.progress.borrow()
+    }
+
+    #[cfg(test)]
+    fn progress_rx(&self) -> watch::Receiver<DriverProgress> {
+        self.inner.progress.clone()
+    }
+
+    #[cfg(test)]
+    fn timer_state(&self) -> crate::noise::TimerState {
+        self.inner.wire.lock().tunn.timer_state()
     }
 }
 
@@ -519,6 +563,8 @@ struct Driver {
     allowed_ips: Vec<Cidr>,
     resolver: Resolver,
     resolution_tx: watch::Sender<Resolution>,
+    #[cfg(test)]
+    progress_tx: watch::Sender<DriverProgress>,
     /// When the latest lookup ended: an answer, a failure or its deadline.
     looked_up_at: Option<Instant>,
     /// An adopted answer, never a probe: an unchanged record must not
@@ -573,6 +619,8 @@ impl Driver {
                 tokio::task::yield_now().await;
                 continue;
             }
+            #[cfg(test)]
+            self.note_stack_idle(delay.is_none());
 
             let stack_timer = async {
                 match delay {
@@ -696,6 +744,8 @@ impl Driver {
         }
         let mut to_network: Vec<Vec<u8>> = Vec::new();
         let mut to_stack: Vec<Vec<u8>> = Vec::new();
+        #[cfg(test)]
+        let mut completed_initiator = false;
         {
             let mut wire = self.wire.lock();
             let previous_age = wire.tunn.time_since_last_handshake();
@@ -747,6 +797,10 @@ impl Driver {
                     }
                 }
                 if datagram.len() == 92 && datagram[..4] == [2, 0, 0, 0] {
+                    #[cfg(test)]
+                    {
+                        completed_initiator = true;
+                    }
                     self.pending_initiation = false;
                     if self
                         .initiation
@@ -759,14 +813,24 @@ impl Driver {
                 }
             }
         }
+        #[cfg(test)]
+        let pushed_to_stack = !to_stack.is_empty();
         if !to_stack.is_empty() {
             let mut stack = self.shared.stack.lock();
             for packet in to_stack {
                 stack.device.push_inbound(packet);
             }
         }
+        #[cfg(test)]
+        if pushed_to_stack {
+            self.note_stack_idle(false);
+        }
         for sealed in &to_network {
             self.transmit(sealed).await;
+        }
+        #[cfg(test)]
+        if completed_initiator {
+            self.note_initiator_handshake();
         }
     }
 
@@ -840,6 +904,8 @@ impl Driver {
         } else if self.pending_initiation {
             self.resolver.start();
         }
+        #[cfg(test)]
+        self.note_tick();
     }
 
     fn unresolved(&self, error: io::Error) -> io::Error {
@@ -1089,6 +1155,29 @@ impl Driver {
         } else if is_handshake_initiation(datagram) {
             self.transmitted_initiation = true;
         }
+    }
+
+    #[cfg(test)]
+    fn note_stack_idle(&self, idle: bool) {
+        self.progress_tx.send_if_modified(|p| {
+            if p.stack_idle != idle {
+                p.stack_idle = idle;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn note_initiator_handshake(&self) {
+        self.progress_tx
+            .send_modify(|p| p.initiator_handshakes += 1);
+    }
+
+    #[cfg(test)]
+    fn note_tick(&self) {
+        self.progress_tx.send_modify(|p| p.ticks += 1);
     }
 }
 
