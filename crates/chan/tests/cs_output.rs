@@ -695,12 +695,22 @@ async fn window_new_reports_success_timeout_and_refusal_on_the_right_streams() {
 
 #[tokio::test]
 async fn creator_focus_flags_reach_the_control_socket() {
+    let mut failures = Vec::new();
     for (args, focused) in [
         (&["terminal", "new"][..], false),
         (&["terminal", "new", "--focus"][..], true),
         (&["pane", "new", "right"][..], false),
         (&["pane", "new", "right", "--focus"][..], true),
         (&["pane", "split", "right", "--focus"][..], true),
+        (&["open", "notes.md", "--focus"][..], true),
+        (&["open", "chan://graph", "--focus"][..], true),
+        (&["graph", "--focus"][..], true),
+        (&["dashboard", "--focus"][..], true),
+        (
+            &["terminal", "team", "new", "agents", "--stdin", "--focus"][..],
+            true,
+        ),
+        (&["terminal", "team", "load", "agents", "--focus"][..], true),
         (&["window", "new"][..], false),
         (&["window", "new", "--focus"][..], true),
     ] {
@@ -726,14 +736,22 @@ async fn creator_focus_flags_reach_the_control_socket() {
         let actual = match run.request {
             ControlRequest::OpenTermNew { focus, .. }
             | ControlRequest::WindowNew { focus }
+            | ControlRequest::OpenPath { focus, .. }
+            | ControlRequest::OpenGraphLink { focus, .. }
+            | ControlRequest::OpenGraph { focus, .. }
+            | ControlRequest::OpenDashboard { focus, .. }
+            | ControlRequest::TerminalTeam { focus, .. }
             | ControlRequest::PaneExec {
                 op: PaneOp::Split { focus, .. },
                 ..
             } => focus,
             other => panic!("{args:?}: unexpected request {other:?}"),
         };
-        assert_eq!(actual, focused, "{args:?}");
+        if actual != focused {
+            failures.push(format!("{args:?}: focus={actual}, expected {focused}"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[tokio::test]

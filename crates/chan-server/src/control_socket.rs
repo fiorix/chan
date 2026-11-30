@@ -5644,8 +5644,8 @@ pub(crate) async fn route_open_if_outside_workspace(
         .await
     {
         Ok(ack) => {
-            // A browser-origin mint is opened by the page that asked for it: a
-            // tab is what a desktop window is on that surface, and only the
+            // A browser-origin window without a live page is offered by the
+            // page that asked for it: a tab is the browser surface, and only the
             // page knows its own origin (behind a gateway the server does
             // not). Best effort -- the ack already names the window, and the
             // launcher lists it either way.
@@ -5938,6 +5938,135 @@ mod tests {
             "window commands missing background default:\n{}",
             failures.join("\n")
         );
+    }
+
+    async fn focused_workspace_frame(
+        request: impl FnOnce(&Path) -> ControlRequest,
+        expected_command: &str,
+    ) {
+        let (_cfg, root, cell) = bound_empty_cell();
+        std::fs::write(root.path().join("note.md"), "# note\n").expect("note");
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _guard = ctx.session_registry.join("w-focus", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(request(root.path()), &ctx).await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "{expected_command}: {response:?}"
+        );
+        let frame: Value = serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], expected_command);
+        assert_eq!(frame["focus"], true, "{expected_command}: {frame}");
+    }
+
+    #[tokio::test]
+    async fn focused_file_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |root| ControlRequest::OpenPath {
+                window_id: "w-focus".into(),
+                path: root.join("note.md"),
+                focus: true,
+                destination: None,
+            },
+            "open_file",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_graph_link_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenGraphLink {
+                window_id: "w-focus".into(),
+                link: "chan://graph".into(),
+                focus: true,
+                destination: None,
+            },
+            "open_graph_link",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_graph_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenGraph {
+                window_id: "w-focus".into(),
+                path: None,
+                focus: true,
+                destination: None,
+            },
+            "open_graph",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_dashboard_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenDashboard {
+                window_id: "w-focus".into(),
+                carousel_index: None,
+                carousel_off: false,
+                focus: true,
+                destination: None,
+            },
+            "open_dashboard",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_terminal_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenTermNew {
+                window_id: "w-focus".into(),
+                path: None,
+                focus: true,
+                tab_name: Some("build".into()),
+                tab_group: None,
+                command: None,
+                env: BTreeMap::new(),
+                destination: None,
+            },
+            "open_term_new",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_team_handler_sends_focused_frame() {
+        let (_cfg, _root, cell) = bound_empty_cell();
+        let (_terminal_root, registry) = empty_registry();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        ctx.terminal_registry
+            .set(Arc::new(registry))
+            .expect("terminal registry");
+        let _guard = ctx.session_registry.join("w-focus", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(
+            ControlRequest::TerminalTeam {
+                focus: true,
+                dir: "agents".into(),
+                op: TeamOp::New,
+                config_toml: Some(SHELL_TEAM_TOML.into()),
+                brief_content: None,
+                script: false,
+                window_id: Some("w-focus".into()),
+                destination: None,
+                tabs: true,
+            },
+            &ctx,
+        )
+        .await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "team: {response:?}"
+        );
+        let frame: Value =
+            serde_json::from_str(&frames.try_recv().expect("team frame")).expect("json");
+        assert_eq!(frame["command"], "team_spawned");
+        assert_eq!(frame["focus"], true);
     }
 
     fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -8537,6 +8666,44 @@ mod tests {
     }
 
     #[test]
+    fn open_path_keeps_focus_for_each_file_class() {
+        let (_cfg, root, workspace) = test_workspace();
+        let dir = root.path().join("notes");
+        std::fs::create_dir(&dir).expect("dir");
+        let text = root.path().join("note.md");
+        std::fs::write(&text, "hello").expect("text");
+        let image = root.path().join("photo.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").expect("image");
+        let missing = root.path().join("fresh.md");
+        let (tx, mut rx) = broadcast::channel(8);
+        let (sessions, _guard) = live_window("window-a");
+        let writes = crate::self_writes::SelfWrites::new();
+        for (path, command) in [
+            (root.path(), "open_browser"),
+            (dir.as_path(), "open_browser"),
+            (text.as_path(), "open_file"),
+            (image.as_path(), "open_browser"),
+            (missing.as_path(), "open_file"),
+        ] {
+            open_path(
+                &workspace,
+                &writes,
+                "window-a",
+                path,
+                None,
+                true,
+                chan_library::MissingPath::Create,
+                &sessions,
+                &tx,
+            )
+            .expect("open");
+            let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+            assert_eq!(frame["command"], command, "{}: {frame}", path.display());
+            assert_eq!(frame["focus"], true, "{}: {frame}", path.display());
+        }
+    }
+
+    #[test]
     fn open_path_enters_existing_directory() {
         let cfg = private_tempdir().expect("config dir");
         let root = private_tempdir().expect("workspace root");
@@ -10317,6 +10484,74 @@ mod tests {
         assert_eq!(frame["focus"], true);
     }
 
+    async fn focused_standalone_frame(
+        request: impl FnOnce(&Path) -> ControlRequest,
+        expected_command: &str,
+    ) {
+        let (dir, fs) = mini_fs();
+        let fs = Arc::new(fs);
+        let scopes = Arc::new(crate::bus::ScopeRegistry::new());
+        let mutations = Arc::new(crate::standalone_mutations::StandaloneMutationBus::new(
+            scopes.clone(),
+        ));
+        let watcher = crate::standalone_watch::ScopedWatchManager::spawn(
+            Arc::new(crate::MiniScopeResolver(fs.clone())),
+            scopes,
+            mutations.clone(),
+        )
+        .expect("watcher");
+        let files = crate::state::StandaloneFilesState {
+            fs,
+            watcher,
+            mutations,
+            drafts: None,
+        };
+        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        ctx.standalone_files = Some(Arc::new(files));
+        let _guard = ctx.session_registry.join("window-a", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(request(dir.path()), &ctx).await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "{expected_command}: {response:?}"
+        );
+        let frame: Value = serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], expected_command);
+        assert_eq!(frame["focus"], true, "{expected_command}: {frame}");
+    }
+
+    #[tokio::test]
+    async fn focused_standalone_file_handler_sends_focused_frame() {
+        focused_standalone_frame(
+            |root| ControlRequest::OpenPath {
+                window_id: "window-a".into(),
+                path: root.join("home/user/notes.md"),
+                focus: true,
+                destination: None,
+            },
+            "open_file",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_standalone_terminal_handler_sends_focused_frame() {
+        focused_standalone_frame(
+            |_| ControlRequest::OpenTermNew {
+                window_id: "window-a".into(),
+                path: None,
+                focus: true,
+                tab_name: Some("build".into()),
+                tab_group: None,
+                command: None,
+                env: BTreeMap::new(),
+                destination: None,
+            },
+            "open_term_new",
+        )
+        .await;
+    }
+
     #[test]
     fn cs_open_creates_a_name_that_does_not_exist_yet() {
         let (dir, fs) = mini_fs();
@@ -10628,6 +10863,43 @@ mod tests {
         .expect("outside");
         assert_eq!(fake.open_focus(), vec![true]);
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_window");
+        assert_eq!(frame["focus"], true);
+    }
+
+    #[tokio::test]
+    async fn focused_routed_open_handler_forwards_focus() {
+        let (_cfg, _root, cell) = bound_empty_cell();
+        let outside = private_tempdir().expect("outside");
+        let path = outside.path().join("notes.md");
+        std::fs::write(&path, "hello").expect("note");
+        let fake = Arc::new(FakeHost::routing(
+            "notes.md",
+            "w-browser",
+            Some(("/terminal".into(), "browser-token".into())),
+        ));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        let _guard = ctx.session_registry.join("w-caller", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(
+            ControlRequest::OpenPath {
+                window_id: "w-caller".into(),
+                path,
+                focus: true,
+                destination: None,
+            },
+            &ctx,
+        )
+        .await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "{response:?}"
+        );
+        assert_eq!(fake.open_focus(), vec![true]);
+        let frame: Value =
+            serde_json::from_str(&frames.try_recv().expect("browser frame")).expect("json");
         assert_eq!(frame["command"], "open_window");
         assert_eq!(frame["focus"], true);
     }
@@ -15387,8 +15659,9 @@ position = { row = 0, col = 1 }
             b"",
             "created empty"
         );
+        let parked = host.test_take_parked_window_commands(&window);
         assert_eq!(
-            host.test_take_parked_window_commands(&window),
+            parked,
             [
                 cs_open_frame(&window, StandaloneOpenTarget::Browser(machine_path(&dir))),
                 cs_open_frame(&window, StandaloneOpenTarget::Editor(machine_path(&notes))),
@@ -15403,6 +15676,10 @@ position = { row = 0, col = 1 }
                 cs_open_frame(&window, StandaloneOpenTarget::Root),
             ]
         );
+        for frame in parked {
+            let value: Value = serde_json::from_str(&frame).expect("open frame");
+            assert_eq!(value["focus"], true, "handoff path frame: {value}");
+        }
     }
 
     /// A standalone window that is already connected takes the open, and no

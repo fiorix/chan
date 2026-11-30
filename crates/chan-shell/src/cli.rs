@@ -3164,6 +3164,13 @@ mod tests {
             "--focus rejected:\n{}",
             rejected.join("\n")
         );
+        for args in commands {
+            let action = CsCli::try_parse_from(*args).expect("focus command").action;
+            assert!(
+                format!("{action:?}").contains("focus: true"),
+                "{args:?}: {action:?}"
+            );
+        }
     }
 
     /// The title cell is the library's title with the record's caption, as
@@ -3756,7 +3763,10 @@ mod tests {
             out.contains("| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |"),
             "{out}"
         );
-        assert_eq!(out, "| field | value |\n| --- | --- |\n| id | c-home |\n| holder | h-home |\n| name | home |\n| status | live |\n| connected_at | 10 |\n| last_seen | 20 |\n\n| window | kind | tenant | transport | terminal | grid |\n| --- | --- | --- | --- | --- | --- |\n| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |\n");
+        assert_eq!(
+            out,
+            "| field | value |\n| --- | --- |\n| id | c-home |\n| holder | h-home |\n| name | home |\n| status | live |\n| connected_at | 10 |\n| last_seen | 20 |\n\n| window | kind | tenant | transport | terminal | grid |\n| --- | --- | --- | --- | --- | --- |\n| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |\n"
+        );
     }
 
     #[test]
