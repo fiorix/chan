@@ -14,6 +14,8 @@
 # `targets` scopes the run to one publisher so retrying a transient Launchpad
 # ftp 550 costs one job instead of Docker, Nix, and the Arch builds too. The
 # tag-triggered path runs every secondary target.
+# An AUR-only source_ref dispatch validates an untagged branch with publish=false.
+# The tag still supplies package version; publication always reads the tag.
 #
 # Secrets:
 #   COPR_WEBHOOK                  custom-webhook base URL (trailing /)
@@ -51,6 +53,10 @@ on:
       tag:
         description: Existing vX.Y.Z[-rcN] tag; may be planned for Docker/Cachix publish=false
         required: true
+      source_ref:
+        description: Branch or commit SHA to validate for AUR with publish=false
+        required: false
+        type: string
       targets:
         description: Which downstream target to run
         required: true
@@ -96,11 +102,48 @@ concurrency:
 # the AUR, none of which carries a prerelease channel. Docker preserves
 # its existing immutable prerelease tag support but never moves `latest`.
 jobs:
+  dispatch-guard:
+    name: Validate downstream dispatch inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate branch source inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGETS: ${{ inputs.targets }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SOURCE_REF" ]; then
+            if [ "$PUBLISH" = true ]; then
+              echo "::error::source_ref requires publish=false"
+              exit 1
+            fi
+            if [ "$TARGETS" != aur ]; then
+              echo "::error::source_ref requires targets=aur"
+              exit 1
+            fi
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::source_ref requires a GA vX.Y.Z tag"
+              exit 1
+            fi
+            if [[ ! "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] ||
+                 [[ "$SOURCE_REF" == refs/* ]] ||
+                 ! git check-ref-format --branch "$SOURCE_REF" >/dev/null 2>&1; then
+                echo "::error::source_ref must be a 40-hex SHA or a plain branch name"
+                exit 1
+              fi
+            fi
+          fi
+
   # Docker and Cachix use release.yml's context contract. Derive the same four
   # values from this workflow's two event shapes. A context/build failure in
   # either publisher cannot suppress a distro job.
   context:
     name: publication context
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' ||
@@ -139,6 +182,7 @@ jobs:
 
   copr-chan-trigger:
     name: COPR chan trigger
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'copr') &&
@@ -213,6 +257,7 @@ jobs:
 
   copr-desktop-trigger:
     name: COPR chan-desktop trigger
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'copr') &&
@@ -285,6 +330,7 @@ jobs:
   # git archive + prebuilt web bundles + cargo vendor); Launchpad builds
   # offline from it on its own builders.
   launchpad:
+    needs: dispatch-guard
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (inputs.targets == 'all' || inputs.targets == 'launchpad') &&
@@ -464,11 +510,13 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     outputs:
       credential: ${{ steps.probe.outputs.credential }}
@@ -525,6 +573,7 @@ jobs:
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     strategy:
       fail-fast: false
       matrix:
@@ -534,9 +583,25 @@ jobs:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
       AUR_PKGREL: ${{ github.event_name == 'workflow_dispatch' && inputs.aur_pkgrel || '1' }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1
+
+      - name: Check out AUR source
+        uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}
+
+      - name: Prepare branch source archive
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p target/aur-branch-source
+          git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n > "target/aur-branch-source/chan-$version.tar.gz"
+          echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"
 
       - name: Render, build, install, and smoke
         env:
@@ -562,6 +627,7 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
@@ -622,6 +688,7 @@ jobs:
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '-')))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
@@ -629,11 +696,27 @@ jobs:
     outputs:
       recipe: ${{ steps.recipe.outputs.present }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_sha }}
+      - name: Reject branch source when publishing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && inputs.publish }}
+        run: |
+          echo "::error::source_ref requires publish=false"
+          exit 1
 
-      - name: Find the recipe at the tag
+      - name: Check out AUR source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (!inputs.publish && inputs.source_ref || inputs.tag) || github.event.workflow_run.head_sha }}
+
+      - name: Prepare branch source archive
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p target/aur-branch-source
+          git archive --format=tar --prefix="chan-$version/" HEAD | gzip -n > "target/aur-branch-source/chan-$version.tar.gz"
+          echo "AUR_LOCAL_SOURCE=$PWD/target/aur-branch-source/chan-$version.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Find the binary recipe
         id: recipe
         run: |
           if [ -f packaging/distros/arch/aur/chan-desktop-bin/PKGBUILD.in ]; then
@@ -644,7 +727,7 @@ jobs:
           fi
 
       - name: Reuse a published asset
-        if: steps.recipe.outputs.present == 'true'
+        if: steps.recipe.outputs.present == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.source_ref != '' && !inputs.publish)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -691,6 +774,7 @@ jobs:
     if: >-
       ((github.event_name == 'workflow_dispatch' &&
         (inputs.targets == 'all' || inputs.targets == 'aur') &&
+        inputs.source_ref == '' &&
         !contains(inputs.tag, '-')) ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
@@ -949,6 +1033,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
+    needs: dispatch-guard
     runs-on: ubuntu-latest
     outputs:
       credential: ${{ steps.probe.outputs.credential }}
@@ -1004,6 +1089,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
+    needs: dispatch-guard
     runs-on: macos-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
@@ -1068,7 +1154,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v') &&
        !contains(github.event.workflow_run.head_branch, '-'))
-    needs: [homebrew-auth, homebrew-validate]
+    needs: [dispatch-guard, homebrew-auth, homebrew-validate]
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}

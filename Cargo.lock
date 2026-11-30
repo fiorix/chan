@@ -1206,7 +1206,6 @@ version = "0.136.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "chan-ios",
  "chan-server",
  "chan-tls",
  "chan-wireguard",
@@ -1227,7 +1226,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
- "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
  "url",

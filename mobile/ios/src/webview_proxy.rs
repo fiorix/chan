@@ -156,7 +156,6 @@ mod cookies {
         NSHTTPCookiePropertyKey, NSHTTPCookieSecure, NSHTTPCookieValue, NSMutableDictionary,
         NSString,
     };
-    use tauri::Manager;
     use tokio_util::sync::CancellationToken;
 
     struct Request {

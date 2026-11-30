@@ -12,7 +12,7 @@ mod pat_store;
 mod platform;
 #[cfg(test)]
 mod runtime_capability;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub mod test_support;
 #[cfg(any(target_os = "ios", test))]
 mod webview_proxy;

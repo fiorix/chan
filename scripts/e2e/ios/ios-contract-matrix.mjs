@@ -1118,9 +1118,17 @@ function main(argv) {
         check("tier3", "t3-f6-f8-main-edge-gesture-and-toggle-launcher-panel", () => {
             assertTestOk(
                 libResults,
-                "tests::f6_f8_runtime_acl_show_computers_delivery_and_launcher_toggle",
+                "tests::f6_f8_show_computers_card_delivery_and_launcher_toggle",
             );
-            assertTestOk(libResults, "window_ops::tests::ios_setup_spawns_the_window_ops_consumer");
+            assertTestOk(libResults, "window_ops::tests::boot_spawns_the_window_ops_consumer");
+            assertTestOk(
+                libResults,
+                "runtime_capability::tests::mint_exact_origin_grant_resolves_deduplicates_and_enforces_acl",
+            );
+            assertTestOk(
+                libResults,
+                "runtime_capability::tests::ios_boot_keeps_webview_gesture_on_live_scene_windows",
+            );
             return "F6+F8 runtime ACL, show_computers card delivery, toggle_launcher, and edge gesture aligned";
         });
         check("tier3", "t3-f1-f9-ios17-sim-plist-and-webview-boot", () => {

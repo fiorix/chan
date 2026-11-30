@@ -463,9 +463,8 @@ mod tests {
 
     /// Mobile boot takes the bridge receiver and spawns its consumer, or
     /// every gateway bridge op sits unread while its handler awaits a reply.
-    /// The platform entry also keeps its back gesture on the live WebView.
     #[test]
-    fn ios_setup_spawns_the_window_ops_consumer() {
+    fn boot_spawns_the_window_ops_consumer() {
         const BOOT_RS: &str = include_str!("boot.rs");
         for required in [
             "take_window_ops_rx()",
@@ -477,17 +476,6 @@ mod tests {
                 "mobile boot must contain {required}"
             );
         }
-        const IOS_RS: &str = include_str!("../../ios/src/ios.rs");
-        for required in [
-            "with_webview",
-            "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:",
-        ] {
-            assert!(IOS_RS.contains(required), "ios.rs must contain {required}");
-        }
-        assert!(
-            !IOS_RS.contains("[&*app, windows]"),
-            "ios.rs must enumerate scene windows rather than legacy UIApplication.windows"
-        );
     }
 
     fn test_record(library_id: &str, window_id: &str) -> chan_server::WindowRecord {

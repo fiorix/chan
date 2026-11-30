@@ -43,7 +43,7 @@ pub fn workspace_window_prefix(key: &str) -> String {
 /// shared `/terminal` tenant is mounted, then mint the registry row.
 /// Returns the new window's id as the registry stores it, which is
 /// what `cs window new` prints. The desktop's window watcher opens a
-/// native window for the row; on iOS the single webview's launcher
+/// native window for the row; on mobile the single webview's launcher
 /// lists the row and the page navigates, so minting is the whole op.
 pub(crate) async fn spawn_local_terminal_window(state: Arc<AppState>) -> Result<String, String> {
     let Some(embedded) = state.embedded() else {
@@ -114,7 +114,7 @@ pub(crate) fn resolve_label_from(id: &str, candidates: &[String]) -> String {
 
 /// `cs window open`: focus a live window. Errors when the id names
 /// nothing the app can act on. The desktop un-buries watcher windows
-/// through their watcher view; iOS has one webview and no watcher, so
+/// through their watcher view; mobile has one webview and no watcher, so
 /// a live window is shown and focused and anything else is not open.
 pub(crate) fn open_window_by_label(app: &AppHandle, label: &str) -> Result<(), String> {
     let label = resolve_window_label(app, label);

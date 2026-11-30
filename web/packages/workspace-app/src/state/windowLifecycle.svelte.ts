@@ -9,18 +9,26 @@
 export type WindowEndedKind = "discarded" | "closed" | "hidden";
 
 export const windowLifecycle = $state<{ ended: WindowEndedKind | null }>({ ended: null });
+let selfClosePending = false;
 
 /** This window was discarded by the leader (its record is gone server-side).
  * A self-initiated close keeps its own `"closed"` mark. */
 export function markWindowDiscarded(): void {
-  if (windowLifecycle.ended === "closed") return;
+  if (selfClosePending || windowLifecycle.ended === "closed") return;
   windowLifecycle.ended = "discarded";
+}
+
+/** Retain the self-close reason while discard requests are pending without
+ * raising the ended cover before those requests settle. */
+export function markWindowClosePending(): void {
+  if (windowLifecycle.ended !== "discarded") selfClosePending = true;
 }
 
 /** This window closed itself (last pane closed on the web). Terminal like a
  * leader discard, with its own wording on the cover if `window.close()` is
  * ignored by a non-script-opened tab. */
 export function markWindowClosed(): void {
+  selfClosePending = false;
   if (windowLifecycle.ended === "discarded") return;
   windowLifecycle.ended = "closed";
 }
@@ -28,7 +36,7 @@ export function markWindowClosed(): void {
 /** This window was hidden by the leader (its record persists, hidden). A discard
  * or self-close is terminal, so never downgrade it to hidden. */
 export function markWindowHidden(): void {
-  if (windowLifecycle.ended === "discarded" || windowLifecycle.ended === "closed") return;
+  if (selfClosePending || windowLifecycle.ended === "discarded" || windowLifecycle.ended === "closed") return;
   windowLifecycle.ended = "hidden";
 }
 
@@ -45,5 +53,6 @@ export function isWindowEnded(): boolean {
 
 /** Test reset. */
 export function __resetWindowLifecycle(): void {
+  selfClosePending = false;
   windowLifecycle.ended = null;
 }

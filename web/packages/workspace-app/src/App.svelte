@@ -1437,18 +1437,20 @@
   async function killActivePaneAsync(opts?: { force?: boolean }): Promise<void> {
     const paneId = layout.activePaneId;
     const wasOnlyPane = leafPaneCount() <= 1;
-    if (wasOnlyPane && isTauriDesktop()) {
-      const refusal = await closeWindowRefusal();
-      if (refusal) {
-        setTransientStatus(refusal);
-        return;
-      }
-    }
     if (wasOnlyPane) lastPaneCloseInFlight = true;
+    let windowCloseStarted = false;
     try {
+      if (wasOnlyPane && isTauriDesktop()) {
+        const refusal = await closeWindowRefusal();
+        if (refusal) {
+          setTransientStatus(refusal);
+          return;
+        }
+      }
       const closed = await closePane(paneId, opts);
       if (!closed) return;
       if (wasOnlyPane && leafPaneCount() <= 1 && !hasAnyTab()) {
+        windowCloseStarted = true;
         await closeWindowFromLastPane({
           movedOut: consumeLastMovedOutSession(),
           discard: discardWindowSession,
@@ -1457,7 +1459,13 @@
       }
       scheduleSessionSave();
     } finally {
-      if (wasOnlyPane) lastPaneCloseInFlight = false;
+      if (wasOnlyPane) {
+        lastPaneCloseInFlight = false;
+        if (!windowCloseStarted && !windowCaps.workspace && ui.terminalArmed &&
+            !hasAnyTab() && !wasWindowEmptiedByRemoteApply() && isTauriDesktop()) {
+          void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+        }
+      }
     }
   }
   function killActivePane(opts?: { force?: boolean }): void {
@@ -1517,8 +1525,10 @@
   });
 
   $effect(() => {
-    if (windowCaps.workspace || !ui.terminalArmed || lastPaneCloseInFlight) return;
-    if (hasAnyTab() || wasWindowEmptiedByRemoteApply()) return;
+    if (windowCaps.workspace || !ui.terminalArmed) return;
+    // Keep tracking tabs while a last-pane confirmation is pending.
+    const occupied = hasAnyTab();
+    if (lastPaneCloseInFlight || occupied || wasWindowEmptiedByRemoteApply()) return;
     // Last terminal closed (^W / ^D / Cmd+W): the window is empty, which is a
     // discard -- delete its blob before the host destroys the window so it
     // leaves nothing in `cs window list`. But if the window emptied because its
