@@ -1197,6 +1197,7 @@ function placeCreatedTab(p: Pane, side: PaneSide, tabId: string, focus = true): 
     layout.activePaneId = p.id;
   } else if (!paneActiveTabId(p, side)) {
     setPaneActiveTabId(p, tabId, side);
+    if (!paneActiveTabId(p, paneSide(p))) p.side = side;
   }
 }
 
@@ -3780,8 +3781,8 @@ export async function openInPane(
     // so a reopen must re-drive the caret imperatively (an explicit open lands
     // at top; a search/link reopen jumps to its selection). A plain refocus
     // with no caret intent leaves the caret where the user left it.
-    if (opts.landAtTop) issueCaretCommand(existing, 0, 0);
-    else if (opts.initialSelection)
+    if (opts.focus !== false && opts.landAtTop) issueCaretCommand(existing, 0, 0);
+    else if (opts.focus !== false && opts.initialSelection)
       issueCaretCommand(
         existing,
         opts.initialSelection.from,

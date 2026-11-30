@@ -2699,7 +2699,7 @@ function memberPosition(m: SpawnedTeamMember): { row: number; col: number } | nu
 function carveTeamGrid(
   members: SpawnedTeamMember[],
   seedPaneId: string,
-  focus = true,
+  focus: boolean,
 ): ((position: { row: number; col: number } | null) => string) | null {
   const positioned = members
     .map(memberPosition)
@@ -2736,7 +2736,7 @@ function surfaceTeamSpawn(
   group: string,
   members: SpawnedTeamMember[],
   destination: ResolvedTabDestination,
-  focus = true,
+  focus: boolean,
 ): void {
   const paneForPosition = carveTeamGrid(members, destination.paneId, focus);
   let opened = 0;
@@ -3137,6 +3137,7 @@ async function bootstrapStandalone(): Promise<void> {
 /// gesture the browser wanted. Named windows mean a second routed open reuses
 /// the tab rather than stacking another.
 async function openRoutedWindowTab(frame: {
+  focus?: unknown;
   window?: unknown;
   prefix?: unknown;
   token?: unknown;
@@ -3162,6 +3163,7 @@ async function openRoutedWindowTab(frame: {
   url.searchParams.set("h", clientHolder());
   const target = url.toString();
   if (window.open(target, windowId)) return;
+  if (frame.focus !== true) return;
   const confirmed = await uiConfirm({
     title: "Open in a new window?",
     message: `${path || "The file"} opened in another chan window, and this browser blocked the tab.`,
@@ -5372,8 +5374,7 @@ export function revealPathInBrowser(
   tab.showWorkspace = isRoot;
   tab.expanded = expanded.length > 0 ? expanded : undefined;
   const instanceId = `fb-tab-${tab.id}`;
-  const instance = ensureFbTreeInstance(instanceId);
-  fbActivateInstance(instanceId, opts.focus);
+  const instance = fbActivateInstance(instanceId, opts.focus);
   fbSelectSingle(isRoot ? null : path, instance.selection);
   instance.selection.showWorkspace = isRoot;
   const map = treeExpanded.map;
@@ -5657,9 +5658,10 @@ export const browserSelection: BrowserSelectionState = {
   set showWorkspace(value) { activeBrowserSelection().showWorkspace = value; },
 };
 
-export function fbActivateInstance(id: string, focus = true): void {
-  ensureFbTreeInstance(id);
+export function fbActivateInstance(id: string, focus = true): FbTreeInstance {
+  const instance = ensureFbTreeInstance(id);
   if (focus) browserFocus.instanceId = id;
+  return instance;
 }
 
 export function fbActiveInstanceId(): string | null {

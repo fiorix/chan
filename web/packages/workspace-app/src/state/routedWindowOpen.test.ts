@@ -34,6 +34,7 @@ const FRAME = {
   prefix: "/api/terminal",
   token: "tok",
   path: "etc/hosts",
+  focus: true,
 } as const;
 
 beforeEach(async () => {
@@ -92,6 +93,15 @@ describe("a routed open that had to create a window", () => {
     await vi.waitFor(() => expect(uiConfirm).toHaveBeenCalledTimes(1));
     expect(opened).toHaveLength(1);
     expect(store.ui.statusKind).not.toBe("persistent");
+  });
+
+  test("a blocked background open leaves the caller without a dialog", async () => {
+    openResult = null;
+
+    await store.onWatchEvent({ ...FRAME, focus: false } as unknown as Parameters<typeof store.onWatchEvent>[0]);
+
+    expect(opened).toHaveLength(1);
+    expect(uiConfirm).not.toHaveBeenCalled();
   });
 
   test("chan-desktop ignores it: its watcher opens the window natively", async () => {
