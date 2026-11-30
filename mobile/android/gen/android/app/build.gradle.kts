@@ -26,7 +26,7 @@ if (signingConfigured) {
 
 android {
     namespace = "app.chan.android"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "27.2.12479018"
     defaultConfig {
         applicationId = "app.chan.android"
