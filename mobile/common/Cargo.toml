@@ -23,7 +23,6 @@ chan-server = { workspace = true, default-features = false }
 axum = { workspace = true }
 # The app builder and IPC surface; platform crates generate their contexts.
 tauri = { workspace = true, features = ["devtools"] }
-tauri-plugin-dialog = { workspace = true }
 tauri-plugin-opener = { workspace = true }
 
 serde = { workspace = true }
@@ -62,9 +61,9 @@ tokio-util = { workspace = true }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 # Host-only test and desktop-compatible fallback; mobile adapters own PAT storage.
-keyring = { workspace = true }
 
 [dev-dependencies]
+keyring = { workspace = true }
 ios-test-host = { package = "chan-ios", path = "../ios", features = ["test-support"] }
 # Tests drive real filesystem work in temporary directories.
 tempfile = { workspace = true }

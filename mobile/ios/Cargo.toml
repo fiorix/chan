@@ -24,7 +24,8 @@ tauri-build = { workspace = true, features = ["config-json5"] }
 [dependencies]
 chan-mobile = { workspace = true }
 tauri = { workspace = true, features = ["devtools"] }
-tauri-plugin-dialog = { workspace = true }
+# Tauri's ACL generator discovers plugin permission manifests only from
+# direct dependencies of each platform crate, even when chan-mobile owns use.
 tauri-plugin-opener = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }

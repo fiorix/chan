@@ -22,7 +22,6 @@ pub fn run(
     let state = Arc::new(AppState::with_store(store));
     let state_for_setup = Arc::clone(&state);
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .on_page_load(|webview, payload| {
