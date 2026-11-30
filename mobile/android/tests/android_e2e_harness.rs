@@ -79,6 +79,7 @@ fn android_test_sources_expand_generated_context_once() {
     let macro_name = ["generate_", "context!()"].concat();
     let count = [
         include_str!("../src/lib.rs"),
+        include_str!("../src/main.rs"),
         include_str!("../src/android.rs"),
         include_str!("../src/cookies.rs"),
         include_str!("../src/dispatch.rs"),
@@ -223,7 +224,7 @@ fn android_pkce_state_and_pat_label_use_shared_production_functions() {
         assert!(!chan_mobile::constant_time_state_equal(nonce, forged));
     }
     assert_eq!(
-        chan_mobile::mobile_pat_label("chan-android", "pixel.example"),
+        chan_mobile::mobile_pat_label(chan_android::PAT_LABEL_PREFIX, "pixel.example"),
         "chan-android @ pixel.example",
     );
 }
