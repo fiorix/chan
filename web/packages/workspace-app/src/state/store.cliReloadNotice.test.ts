@@ -77,21 +77,24 @@ afterEach(async () => {
 
 test("a CLI command without a session restores a plain tab with a notice owed", async () => {
   const { store, tabs, resetLayout, sessionWindowId } = await app();
-  resetLayout();
-  store.onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "open_term_new", tab_name: "build", spawn_command: "printf sentinel", env: { SENTINEL: "secret" } });
-  const first = tabs.activePane().tabs[0];
-  expect(first?.kind).toBe("terminal");
+  try {
+    resetLayout();
+    store.onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "open_term_new", tab_name: "build", spawn_command: "printf sentinel", env: { SENTINEL: "secret" } });
+    const first = tabs.activePane().tabs[0];
+    expect(first?.kind).toBe("terminal");
 
-  await store.bootstrap();
-  const restored = tabs.activePane().tabs[0];
-  expect(restored?.kind).toBe("terminal");
-  if (restored?.kind !== "terminal") throw new Error("terminal was not restored");
-  expect(restored.cliReloadNotice, "a pre-session reload owes a visible notice").toBe(true);
-  expect(bits(), "an owed notice is carried immediately for a second reload").toEqual([2]);
-  expect(restored.terminalSessionId).toBeUndefined();
-  expect(restored.spawnCommand).toBeUndefined();
-  expect(restored.spawnEnv).toBeUndefined();
-  store.__testResetSessionWrites();
+    await store.bootstrap();
+    const restored = tabs.activePane().tabs[0];
+    expect(restored?.kind).toBe("terminal");
+    if (restored?.kind !== "terminal") throw new Error("terminal was not restored");
+    expect(restored.cliReloadNotice, "a pre-session reload owes a visible notice").toBe(true);
+    expect(bits(), "an owed notice is carried immediately for a second reload").toEqual([2]);
+    expect(restored.terminalSessionId).toBeUndefined();
+    expect(restored.spawnCommand).toBeUndefined();
+    expect(restored.spawnEnv).toBeUndefined();
+  } finally {
+    store.__testResetSessionWrites();
+  }
 });
 
 test("boot writes an owed notice against the restored layout value", async () => {
