@@ -1682,7 +1682,7 @@ fn install_current_gateway_session(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 fn install_gateway_webview_session_values<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     proxy_origin: &str,
@@ -1757,6 +1757,17 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
         access.check(proxy_origin)?;
     }
     Ok(())
+}
+
+#[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+fn install_gateway_webview_session_values<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+    _proxy_origin: &str,
+    _session: &GatewaySession,
+    _preferred_window_label: Option<&str>,
+    _access: Option<&crate::wireguard::AccessGuard>,
+) -> Result<(), String> {
+    Err("native WebView cookie installation is unavailable on this platform".into())
 }
 
 fn gateway_url(gw: &GatewayConn, path: &str) -> String {

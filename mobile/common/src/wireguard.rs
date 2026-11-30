@@ -76,9 +76,9 @@ pub(crate) fn ws_route(
             port,
         })),
         None => {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
+            #[cfg(any(not(test), target_os = "ios", target_os = "android"))]
             return Err("WireGuard: native proxy has not been initialized".into());
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
             Ok(None)
         }
     }
@@ -177,9 +177,9 @@ pub(crate) fn client_builder(
             )
         }
         None => {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
+            #[cfg(any(not(test), target_os = "ios", target_os = "android"))]
             return Err("WireGuard: native proxy has not been initialized".into());
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
             Ok(builder)
         }
     }
