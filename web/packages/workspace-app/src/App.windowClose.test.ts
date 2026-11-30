@@ -459,7 +459,7 @@ describe("Close pane on the window's last pane", () => {
       expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
     );
     document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
-    await settle();
+    for (let i = 0; i < 10; i++) await settle();
 
     expect(hasAnyTab()).toBe(true);
     expect(discardWindowSession).not.toHaveBeenCalled();
@@ -506,7 +506,7 @@ describe("Close pane on the window's last pane", () => {
     pane.tabs.push(fileTab({ id: "arrived", path: "README.md", content: "hello", saved: "hello" }));
     await settle();
     document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
-    await settle();
+    for (let i = 0; i < 10; i++) await settle();
     expect(pane.tabs.map((tab) => tab.id)).toEqual(["live-term", "arrived"]);
     expect(requestCloseWindow).not.toHaveBeenCalled();
 
