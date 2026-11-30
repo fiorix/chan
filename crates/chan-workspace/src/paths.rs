@@ -20,10 +20,23 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "android")]
+static APP_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set Android's private files directory before any chan config is opened.
+/// The caller must resolve `Context.getFilesDir()` before constructing the
+/// app state. A second call is rejected because changing the home after a
+/// config open would split one process's state across directories.
+#[cfg(target_os = "android")]
+pub fn set_app_data_dir(path: PathBuf) -> Result<(), PathBuf> {
+    APP_DATA_DIR.set(path)
+}
+
 /// Per-user config dir. Holds the global `config.toml` (workspace
 /// registry + default-workspace). Uses `.chan` under the OS-provided home
-/// on every platform, and under the app sandbox's Application Support on
-/// iOS (Apple's backed-up home for app data).
+/// on desktop platforms, under the app sandbox's Application Support on iOS
+/// (Apple's backed-up home for app data), and under the private files
+/// directory supplied by Android's `Context.getFilesDir()` on Android.
 ///
 /// `CHAN_HOME` overrides this with the directory to use IN PLACE OF `~/.chan`
 /// (CARGO_HOME / GNUPGHOME semantics -- the dir itself, not a parent): set
@@ -38,40 +51,60 @@ use sha2::{Digest, Sha256};
 /// `.chan` under the working directory; see `resolve_fallback_home`. The
 /// choice is made once per process and logged.
 pub fn config_dir() -> PathBuf {
-    config_dir_with_sources(chan_home_override(), os_home_dir())
+    config_dir_with_sources(chan_home_override(), android_app_data_dir(), os_home_dir())
+}
+
+#[cfg(target_os = "android")]
+fn android_app_data_dir() -> Option<PathBuf> {
+    APP_DATA_DIR.get().cloned()
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_app_data_dir() -> Option<PathBuf> {
+    None
 }
 
 /// The OS home the chan home hangs under: the sandbox's Application
-/// Support on iOS, the login home everywhere else.
+/// Support on iOS, the login home elsewhere when Android has no hook.
 #[cfg(target_os = "ios")]
 fn os_home_dir() -> Option<PathBuf> {
     dirs::data_dir()
 }
 
 /// The OS home the chan home hangs under: the sandbox's Application
-/// Support on iOS, the login home everywhere else.
+/// Support on iOS, the login home elsewhere when Android has no hook.
 #[cfg(not(target_os = "ios"))]
 fn os_home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
-fn config_dir_with_sources(override_dir: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
-    config_dir_from(override_dir, home, home_unavailable_config_dir)
+fn config_dir_with_sources(
+    override_dir: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    config_dir_from(
+        override_dir,
+        app_data_dir,
+        home,
+        home_unavailable_config_dir,
+    )
 }
 
-/// Resolve the chan home from an injected override, OS home and fallback.
+/// Resolve the chan home from an injected override, Android files dir, OS home and fallback.
 /// Keeping these inputs explicit makes the unavailable-home branch testable
 /// without mutating the process environment or touching the host's real
 /// fallback locations.
 fn config_dir_from(
     override_dir: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
     home: Option<PathBuf>,
     fallback: impl FnOnce() -> PathBuf,
 ) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir;
     }
-    default_config_dir(home, fallback)
+    default_config_dir(app_data_dir.or(home), fallback)
 }
 
 fn default_config_dir(home: Option<PathBuf>, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
@@ -1385,18 +1418,55 @@ mod tests {
         let override_dir =
             chan_home_override_from(Some(expected_override.clone().into_os_string()));
         assert_eq!(
-            config_dir_with_sources(override_dir, Some(home.clone())),
+            config_dir_with_sources(override_dir, None, Some(home.clone())),
             expected_override
         );
 
         // Empty is treated as unset: the absolute home-based default, not cwd.
         let empty_override = chan_home_override_from(Some("".into()));
-        let default = config_dir_with_sources(empty_override, Some(home.clone()));
+        let default = config_dir_with_sources(empty_override, None, Some(home.clone()));
         assert!(
             default.is_absolute(),
             "default chan home is absolute: {default:?}"
         );
         assert_eq!(default, home.join(".chan"));
+    }
+
+    #[test]
+    fn chan_home_override_precedes_android_app_data_dir() {
+        let override_dir = test_override_dir();
+        let result = config_dir_from(
+            Some(override_dir.clone()),
+            Some(test_home().join("files")),
+            Some(test_home()),
+            || panic!("fallback must not run"),
+        );
+        assert_eq!(result, override_dir);
+    }
+
+    #[test]
+    fn android_app_data_dir_precedes_os_home_and_fallback() {
+        let files_dir = test_home().join("files");
+        let result = config_dir_from(None, Some(files_dir.clone()), Some(test_home()), || {
+            panic!("fallback must not run")
+        });
+        assert_eq!(result, files_dir.join(".chan"));
+    }
+
+    #[test]
+    fn unset_android_app_data_dir_preserves_os_home_and_fallback() {
+        let home = test_home();
+        assert_eq!(
+            config_dir_from(None, None, Some(home.clone()), || {
+                panic!("fallback must not run")
+            }),
+            home.join(".chan")
+        );
+        let fallback = test_override_dir();
+        assert_eq!(
+            config_dir_from(None, None, None, || fallback.clone()),
+            fallback
+        );
     }
 
     #[cfg(unix)]
@@ -1596,7 +1666,7 @@ mod tests {
     #[test]
     fn config_dir_without_os_home_uses_named_absolute_fallback() {
         let fx = fallback_fixture();
-        let fallback = config_dir_from(None, None, || {
+        let fallback = config_dir_from(None, None, None, || {
             unix_fallback_home(&fx.var_tmp, &fx.temp, Some(&fx.cwd), uid()).path
         });
         assert!(
