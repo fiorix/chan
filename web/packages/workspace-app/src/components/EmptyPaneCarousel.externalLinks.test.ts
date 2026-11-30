@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import EmptyPaneCarousel from "./EmptyPaneCarousel.svelte";
+import { setNotifyHandler } from "../state/notify.svelte";
 
 const pluginScript = readFileSync("src/components/__tests__/fixtures/opener-init-iife.js.txt", "utf8");
 const mounted: Array<Record<string, any>> = [];
@@ -13,6 +14,7 @@ afterEach(() => {
   if (pluginListener) window.removeEventListener("click", pluginListener);
   pluginListener = undefined;
   for (const component of mounted.splice(0)) unmount(component);
+  setNotifyHandler((message) => console.warn(message));
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
@@ -55,6 +57,45 @@ describe("dashboard external links", () => {
         expect(invoke).toHaveBeenLastCalledWith("open_external_url", { url: link.href });
       }
       expect(invoke).toHaveBeenCalledTimes(links.length);
+    },
+  );
+
+  test.each([
+    "Command open_external_url not found",
+    "Command open_external_url not allowed by ACL",
+    "open_external_url not allowed. Command not found",
+  ])("an older shell opens an About link once after %s", async (error) => {
+    const [link] = await aboutLinks();
+    const invoke = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    injectPluginListener();
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    link.querySelector("span")!.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls).toEqual([
+      ["open_external_url", { url: link.href }],
+      ["plugin:opener|open_url", { url: link.href }],
+    ]);
+  });
+
+  test.each(["external links must use http, https, mailto or tel", "opening an external link: no app found"])(
+    "an About opener failure keeps navigation cancelled without invoking the plugin: %s",
+    async (error) => {
+      const [link] = await aboutLinks();
+      const invoke = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined);
+      vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+      injectPluginListener();
+      const notifications: string[] = [];
+      setNotifyHandler((message) => notifications.push(message));
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      await vi.waitFor(() => expect(notifications).toEqual(["Couldn't open link in browser - URL copied to clipboard"]));
+      expect(invoke.mock.calls).toEqual([
+        ["open_external_url", { url: link.href }],
+        ["write_clipboard_text", { text: link.href }],
+      ]);
     },
   );
 

@@ -5157,7 +5157,14 @@ mod tests {
     /// the runtime grant. The loopback classes run the same SPA but stay
     /// ungranted, and the handler's label, origin, and live-connection checks
     /// independently refuse callers outside that gateway binding.
-    const DELIBERATE_EXCLUSIONS: [(&str, &str); 5] = [
+    ///
+    /// plugin:opener|open_url: the page's older-shell compatibility route.
+    /// The current desktop requires the host-environment opener instead.
+    const DELIBERATE_EXCLUSIONS: [(&str, &str); 9] = [
+        ("loopback local window", "plugin:opener|open_url"),
+        ("loopback lib window", "plugin:opener|open_url"),
+        ("official exact-origin lib window", "plugin:opener|open_url"),
+        ("custom exact-origin lib window", "plugin:opener|open_url"),
         ("loopback local window", "gateway_csrf_token"),
         ("loopback lib window", "gateway_csrf_token"),
         ("loopback lib window", "read_dropped_paths"),
@@ -5284,6 +5291,7 @@ mod tests {
     /// call site cannot bypass the walk.
     fn plugin_permission_candidates(invoke: &str) -> Option<&'static [&'static str]> {
         match invoke {
+            "plugin:opener|open_url" => Some(&["opener:default", "opener:allow-open-url"]),
             "plugin:window|set_fullscreen" => Some(&["core:window:allow-set-fullscreen"]),
             // The two invokes Tauri's drag-region script makes, should the
             // page call them itself for its title bar drag space.
@@ -5617,6 +5625,7 @@ mod tests {
             "read_dropped_paths",
             "plugin:window|set_fullscreen",
             "open_external_url",
+            "plugin:opener|open_url",
             "zoom_in",
             "privacy_settings",
             "set_privacy_settings",

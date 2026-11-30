@@ -65,6 +65,8 @@
 
   function openAboutLink(event: MouseEvent & { currentTarget: HTMLAnchorElement }): void {
     if (event.defaultPrevented || event.button !== 0 || !isTauriDesktop()) return;
+    // Cancel before the asynchronous handoff: older shells inject a second
+    // anchor listener, while openExternalUrl owns the compatibility fallback.
     event.preventDefault();
     void openExternalUrl(event.currentTarget.href);
   }

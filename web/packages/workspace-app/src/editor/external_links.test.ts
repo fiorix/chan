@@ -107,6 +107,22 @@ describe("external link helpers", () => {
     expect(invoke).toHaveBeenCalledTimes(4);
   });
 
+  test.each([
+    "Command open_external_url not found",
+    "Command open_external_url not allowed by ACL",
+    "open_external_url not allowed. Command not found",
+  ])("uses the older-shell plugin only after %s", async (message) => {
+    for (const error of [message, new Error(message)]) {
+      const invoke = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(undefined);
+      Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: { invoke } });
+      await expect(openExternalUrl("https://example.com")).resolves.toBe(true);
+      expect(invoke.mock.calls).toEqual([
+        ["open_external_url", { url: "https://example.com" }],
+        ["plugin:opener|open_url", { url: "https://example.com" }],
+      ]);
+    }
+  });
+
   test.each(["javascript:alert(1)", "file:///tmp/private", "ftp://example.com", "notes.md", "#local"])("does not invoke the desktop for %s", async (url) => {
     const invoke = vi.fn();
     Object.defineProperty(window, "__TAURI_INTERNALS__", {
@@ -159,6 +175,60 @@ describe("openExternalUrl no-default-browser fallback", () => {
     expect(notifications).toEqual([
       "Couldn't open link in browser - URL copied to clipboard",
     ]);
+  });
+
+  test.each([
+    "external links must use http, https, mailto or tel",
+    "invalid external URL",
+    "starting the host link opener (tried xdg-open, gio)",
+    "opening an external link: no app found",
+    "opening an external link: Command open_external_url not found",
+    "Command another_command not found",
+    "Command open_external_url_extra not found",
+    "open_external_url not allowed. Permissions associated with this command: allow-open-external-url",
+    "open_external_url explicitly denied on origin local",
+    "not allowed",
+    null,
+    { message: "Command open_external_url not found" },
+  ])("does not use the plugin for a handler failure or unrelated rejection: %j", async (error) => {
+    const invoke = vi.fn().mockRejectedValue(error);
+    Object.defineProperty(window, "__TAURI__", { configurable: true, value: { core: { invoke } } });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const notifications: string[] = [];
+    setNotifyHandler((message) => notifications.push(message));
+
+    await expect(openExternalUrl("https://example.com")).resolves.toBe(false);
+    expect(invoke.mock.calls).toEqual([
+      ["open_external_url", { url: "https://example.com" }],
+      ["write_clipboard_text", { text: "https://example.com" }],
+    ]);
+    expect(writeText).toHaveBeenCalledWith("https://example.com");
+    expect(notifications).toEqual(["Couldn't open link in browser - URL copied to clipboard"]);
+  });
+
+  test("a refused legacy plugin call ends in the clipboard notice without another route", async () => {
+    const invoke = vi.fn()
+      .mockRejectedValueOnce("Command open_external_url not found")
+      .mockRejectedValueOnce("Command plugin:opener|open_url not allowed by ACL")
+      .mockRejectedValueOnce("native clipboard unavailable");
+    Object.defineProperty(window, "__TAURI__", { configurable: true, value: { core: { invoke } } });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const notifications: string[] = [];
+    setNotifyHandler((message) => notifications.push(message));
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    open.mockClear();
+
+    await expect(openExternalUrl("https://example.com")).resolves.toBe(false);
+    expect(invoke.mock.calls).toEqual([
+      ["open_external_url", { url: "https://example.com" }],
+      ["plugin:opener|open_url", { url: "https://example.com" }],
+      ["write_clipboard_text", { text: "https://example.com" }],
+    ]);
+    expect(writeText).toHaveBeenCalledWith("https://example.com");
+    expect(notifications).toEqual(["Couldn't open link in browser - URL copied to clipboard"]);
+    expect(open).not.toHaveBeenCalled();
   });
 
   test("falls back to including the raw URL when clipboard also fails", async () => {

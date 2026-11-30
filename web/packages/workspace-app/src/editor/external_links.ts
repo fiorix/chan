@@ -24,6 +24,16 @@ export function isOpenableExternalUrl(url: string): boolean {
   return scheme ? OPENABLE_SCHEMES.has(scheme) : false;
 }
 
+// Tauri rejects unavailable commands before dispatch. Release builds collapse
+// missing commands and ACL denials into the same message; the current desktop
+// also denies the legacy plugin, so this cannot bypass its host opener.
+function hostOpenerUnavailable(error: unknown): boolean {
+  const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  return message === "Command open_external_url not found"
+    || message === "Command open_external_url not allowed by ACL"
+    || message === "open_external_url not allowed. Command not found";
+}
+
 /// Best-effort handoff to the desktop opener. Returns true when the
 /// call resolved; false when no invoke bridge was present or the call
 /// threw (capability denied, no default browser, no app handler for
@@ -36,7 +46,12 @@ async function tryTauriOpen(w: TauriWindow, url: string): Promise<boolean> {
       w.__TAURI__?.core?.invoke ??
       w.__TAURI__?.invoke;
     if (invoke) {
-      await invoke("open_external_url", { url });
+      try {
+        await invoke("open_external_url", { url });
+      } catch (error) {
+        if (!hostOpenerUnavailable(error)) throw error;
+        await invoke("plugin:opener|open_url", { url });
+      }
       return true;
     }
   } catch (err) {
