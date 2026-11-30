@@ -699,11 +699,15 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
     let plist = std::fs::read_to_string(dir.join("gen/apple/chan-ios_iOS/Info.plist"))
         .expect("read Info.plist");
     assert!(
-        plist.contains(&format!("<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>")),
+        plist.contains(&format!(
+            "<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>"
+        )),
         "Info.plist CFBundleShortVersionString must be {version}"
     );
     assert!(
-        plist.contains(&format!("<key>CFBundleVersion</key>\n\t<string>{version}</string>")),
+        plist.contains(&format!(
+            "<key>CFBundleVersion</key>\n\t<string>{version}</string>"
+        )),
         "Info.plist CFBundleVersion must be {version}"
     );
     assert!(
