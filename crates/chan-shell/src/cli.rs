@@ -3086,6 +3086,34 @@ fn render_terminal_list_markdown(raw: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn creators_and_openers_accept_focus_flag() {
+        let commands: &[&[&str]] = &[
+            &["cs", "pane", "new", "right", "--focus"],
+            &["cs", "pane", "split", "right", "--focus"],
+            &["cs", "terminal", "new", "--focus"],
+            &["cs", "open", "notes.md", "--focus"],
+            &["cs", "graph", "--focus"],
+            &["cs", "dashboard", "--focus"],
+            &["cs", "terminal", "team", "new", "agents", "--stdin", "--focus"],
+            &["cs", "terminal", "team", "load", "agents", "--focus"],
+            &["cs", "window", "new", "--focus"],
+        ];
+        let rejected: Vec<_> = commands
+            .iter()
+            .filter_map(|args| {
+                CsCli::try_parse_from(*args)
+                    .err()
+                    .map(|error| format!("{args:?}: {error}"))
+            })
+            .collect();
+        assert!(
+            rejected.is_empty(),
+            "--focus rejected:\n{}",
+            rejected.join("\n")
+        );
+    }
+
     /// The title cell is the library's title with the record's caption, as
     /// the window's own title ends: a caption in brackets when there is one,
     /// with a `|` in it escaped so the row keeps its cells.

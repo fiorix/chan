@@ -1025,6 +1025,58 @@ mod survey_wire_tests {
     }
 
     #[test]
+    fn creator_requests_round_trip_top_level_focus_flag() {
+        let requests = [
+            serde_json::json!({"type": "open_path", "window_id": "w", "path": "/tmp/a.md"}),
+            serde_json::json!({"type": "open_graph_link", "window_id": "w", "link": "chan://graph"}),
+            serde_json::json!({"type": "open_graph", "window_id": "w"}),
+            serde_json::json!({"type": "open_term_new", "window_id": "w"}),
+            serde_json::json!({"type": "open_dashboard", "window_id": "w"}),
+            serde_json::json!({"type": "terminal_team", "dir": "agents", "op": "new", "script": false, "tabs": true}),
+            serde_json::json!({"type": "terminal_team", "dir": "agents", "op": "load", "script": false, "tabs": true}),
+            serde_json::json!({"type": "pane_exec", "op": {"kind": "split", "dir": "right"}}),
+            serde_json::json!({"type": "window_new"}),
+        ];
+        let mut failures = Vec::new();
+        for request in requests {
+            for focus in [false, true] {
+                let mut input = request.clone();
+                let field = if input["type"] == "pane_exec" {
+                    &mut input["op"]
+                } else {
+                    &mut input
+                };
+                if focus {
+                    field["focus"] = serde_json::json!(true);
+                }
+                let tag = input["type"].as_str().unwrap().to_string();
+                match serde_json::from_value::<ControlRequest>(input) {
+                    Ok(decoded) => {
+                        let output = serde_json::to_value(decoded).unwrap();
+                        let field = if tag == "pane_exec" {
+                            &output["op"]
+                        } else {
+                            &output
+                        };
+                        if field["focus"] != focus {
+                            failures.push(format!(
+                                "{tag} focus={focus}: serialized {}",
+                                field["focus"]
+                            ));
+                        }
+                    }
+                    Err(error) => failures.push(format!("{tag} focus={focus}: {error}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "focus wire failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
     fn window_open_request_tag_and_id() {
         let req = ControlRequest::WindowOpen {
             id: "terminal-win-2".into(),

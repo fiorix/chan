@@ -5803,6 +5803,68 @@ mod tests {
 
     use serde_json::Value;
 
+    #[test]
+    fn creator_window_commands_serialize_background_focus_default() {
+        let commands = [
+            WindowCommand::OpenWindow {
+                window: "w-new".into(),
+                prefix: "/terminal".into(),
+                token: "token".into(),
+                path: "/tmp/a.md".into(),
+            },
+            WindowCommand::OpenFile {
+                path: "a.md".into(),
+                destination: None,
+            },
+            WindowCommand::OpenBrowser {
+                path: "notes".into(),
+                select: None,
+                enter: false,
+                destination: None,
+            },
+            WindowCommand::OpenGraph {
+                path: None,
+                is_dir: false,
+                destination: None,
+            },
+            WindowCommand::OpenGraphLink {
+                link: "chan://graph".into(),
+                destination: None,
+            },
+            WindowCommand::OpenTermNew {
+                cwd: None,
+                tab_name: None,
+                tab_group: None,
+                spawn_command: None,
+                env: BTreeMap::new(),
+                destination: None,
+            },
+            WindowCommand::OpenDashboard {
+                carousel_index: None,
+                carousel_off: false,
+                destination: None,
+            },
+            WindowCommand::TeamSpawned {
+                group: "agents".into(),
+                members: Vec::new(),
+                destination: None,
+            },
+        ];
+        let failures: Vec<_> = commands
+            .into_iter()
+            .filter_map(|command| {
+                let value = serde_json::to_value(command).unwrap();
+                (value["focus"] != false)
+                    .then(|| format!("{}: focus={}", value["command"], value["focus"]))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "window commands missing background default:\n{}",
+            failures.join("\n")
+        );
+    }
+
     fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
