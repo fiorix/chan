@@ -56,6 +56,7 @@ import { closeWindowRefusal, hideWindowFromCloseConfirm, reloadWindow, requestCl
 import { api } from "./api/client";
 import { closeCurrentLibraryWindow, resetScopedLibraryCapability } from "./api/libraryCommand";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
+import { json, recordRequests, stopRecordingRequests } from "./__tests__/fetch";
 import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
@@ -87,6 +88,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  stopRecordingRequests();
   caps.workspace = true;
   resolveCloseConfirm("cancel");
   resolveConfirm(false);
@@ -537,6 +539,7 @@ describe("Close pane on the window's last pane", () => {
     await settle();
     expect(ui.terminalArmed).toBe(true);
     vi.clearAllMocks();
+    const requests = recordRequests(() => json({}));
 
     hostCommand("app.pane.kill");
     await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalled());
@@ -545,6 +548,7 @@ describe("Close pane on the window's last pane", () => {
     expect(hasAnyTab()).toBe(false);
     expect(discardWindowSession).toHaveBeenCalledTimes(1);
     expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+    expect(requests.filter((request) => request.method === "DELETE" && request.path === "/api/session")).toHaveLength(0);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
 
@@ -558,6 +562,7 @@ describe("Close pane on the window's last pane", () => {
     await seatedGhostty();
     expect(ui.terminalArmed).toBe(true);
     vi.clearAllMocks();
+    const requests = recordRequests(() => json({}));
 
     hostCommand("app.pane.kill");
     await vi.waitFor(() =>
@@ -572,8 +577,8 @@ describe("Close pane on the window's last pane", () => {
     await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
     for (let i = 0; i < 6; i++) await settle();
 
-    expect(discardWindowSession).toHaveBeenCalledTimes(1);
-    expect(discardWindowSession).toHaveBeenCalledWith({ reap: true, movedSession: undefined });
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requests.filter((request) => request.method === "DELETE" && request.path === "/api/session")).toHaveLength(1);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
 });
