@@ -454,3 +454,19 @@ test("a lossy recovery of a view already on normal keeps the alternate stack", a
   expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
 });
+
+test("a lossy recovery on the live socket clears the abandoned alternate state", async () => {
+  const view = await alternateView(8);
+  const replay = "RECOVERED\r\n";
+  await receive(view.socket, session(view.cursor + 20 + replay.length, replay.length, 20, GENERATION, "normal"));
+  await output(view.socket, replay);
+  await output(view.socket, NORMAL_SUFFIX);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags, "before ready").toBe(0);
+  await ready(view.socket);
+  expect(ghosttyAlternateScreen(view.term)).toBe(false);
+  await output(view.socket, "\x1b[?1049hNEXT\x1b[?u");
+  expect.soft(inputs(view.socket).at(-1)).toBe("\x1b[?0u");
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
+  expect.soft(view.tab.keyboardProtocol!.kitty.mainFlags).toBe(1);
+  expect.soft(shiftEnter(view.term, view.socket)).toEqual(["\n"]);
+});
