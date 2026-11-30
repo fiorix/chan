@@ -224,7 +224,7 @@ fn android_pkce_state_and_pat_label_use_shared_production_functions() {
         assert!(!chan_mobile::constant_time_state_equal(nonce, forged));
     }
     assert_eq!(
-        chan_mobile::mobile_pat_label("chan-android", "pixel.example"),
+        chan_mobile::mobile_pat_label(chan_android::PAT_LABEL_PREFIX, "pixel.example"),
         "chan-android @ pixel.example",
     );
 }
