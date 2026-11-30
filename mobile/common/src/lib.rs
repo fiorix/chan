@@ -179,20 +179,21 @@ pub fn main_is_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<
 /// Run post-navigation hooks when `"main"` finishes loading a page.
 pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
-    payload: &tauri::webview::PageLoadPayload<'_>,
+    event: tauri::webview::PageLoadEvent,
+    url: &url::Url,
 ) {
-    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+    if !matches!(event, tauri::webview::PageLoadEvent::Finished) {
         return;
     }
     if webview.label() != "main" {
         return;
     }
     let state = webview.state::<Arc<AppState>>();
-    *state.main_url.lock().unwrap() = Some(payload.url().clone());
+    *state.main_url.lock().unwrap() = Some(url.clone());
     let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
         return;
     };
-    if !same_page(payload.url(), &home) {
+    if !same_page(url, &home) {
         return;
     }
     if state.pending_show_card.lock().unwrap().is_none() {
@@ -1722,6 +1723,104 @@ mod tests {
         assert!(main_is_launcher(no_state.handle())
             .unwrap_err()
             .contains("state"));
+    }
+
+    #[tokio::test]
+    async fn finished_main_page_load_records_its_url() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let other = runtime_capability::tests::window_at(&app, "other", home.as_str());
+
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Started,
+            &remote,
+        );
+        on_main_page_load(
+            other.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &remote,
+        );
+        assert!(state.main_url.lock().unwrap().is_none());
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &remote,
+        );
+        assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+    }
+
+    #[tokio::test]
+    async fn launcher_navigation_records_home_after_a_remote_page() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote);
+
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+    }
+
+    #[tokio::test]
+    async fn wireguard_navigation_records_its_remote_target() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        *state.main_url.lock().unwrap() = Some(home);
+        let conn = devserver::DevserverConn {
+            host: "example.com".into(),
+            port: 443,
+            token: String::new(),
+            name: "remote".into(),
+            gateway: None,
+        };
+
+        wireguard::navigate(
+            app.handle(),
+            &state,
+            "gw:remote",
+            &conn,
+            main.clone(),
+            remote.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+    }
+
+    #[tokio::test]
+    async fn back_to_computers_uses_recorded_state_when_webview_disagrees() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+
+        *state.main_url.lock().unwrap() = Some(remote.clone());
+        back_to_computers(app.handle());
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home.clone()));
+        main.navigate(remote.clone()).unwrap();
+        back_to_computers(app.handle());
+        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
     }
 
     #[tokio::test]

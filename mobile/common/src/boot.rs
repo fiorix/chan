@@ -33,7 +33,7 @@ pub fn run(
                         platform.on_main_webview_ready();
                     }
                 }
-                crate::on_main_page_load(webview, payload);
+                crate::on_main_page_load(webview, payload.event(), payload.url());
             }
         })
         .setup(move |app| {
