@@ -158,6 +158,10 @@ fn entry_for(account: &str) -> Result<Entry, String> {
 }
 
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.store_pat(account, pat);
+    }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         crate::platform::global()?.store_pat(account, pat)
@@ -382,6 +386,10 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
         return Ok(Some(pat.clone()));
     }
     let account = gateway_account(identity_origin);
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.load_pat(&account);
+    }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         crate::platform::global()?.load_pat(&account)
@@ -426,6 +434,10 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
         return Ok(());
     }
     let account = gateway_account(identity_origin);
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.clear_pat(&account);
+    }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         crate::platform::global()?.clear_pat(&account)
@@ -463,6 +475,16 @@ pub fn signin_attempt_is_current(id: &str, attempt: &Arc<GatewayAttempt>) -> boo
         .unwrap()
         .as_ref()
         .is_some_and(|slot| slot.gateway.matches(id, attempt))
+}
+
+fn start_signin_with_platform(
+    state: &crate::AppState,
+    url: &str,
+    id: &str,
+    attempt: Arc<GatewayAttempt>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    state.platform()?.start_signin(url, id, attempt, shutdown)
 }
 
 /// Settle a captured mobile callback query against the pending slot: the same
@@ -589,9 +611,13 @@ fn launch_signin<R: tauri::Runtime>(
     }
     tauri::async_runtime::spawn(expire_slot(gateway.clone()));
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    match app_state.platform().and_then(|platform| {
-        platform.start_signin(url.as_str(), id, Arc::clone(attempt), shutdown_rx)
-    }) {
+    match start_signin_with_platform(
+        app_state,
+        url.as_str(),
+        id,
+        Arc::clone(attempt),
+        shutdown_rx,
+    ) {
         Ok(()) => Ok(()),
         Err(error) => {
             clear_gateway_signin(id, attempt);
@@ -1632,12 +1658,88 @@ pub(crate) mod tests {
         settle(app, action)
     }
 
+    #[test]
+    fn fake_platform_handles_pat_calls_and_signin_failure() {
+        let fake = Arc::new(crate::platform::FakePlatform::default());
+        let identity_origin = "https://fake-pat-mobile.example";
+        let account = gateway_account(identity_origin);
+        let pat = StoredPat {
+            id: "pat-fake".into(),
+            secret: "secret-fake".into(),
+            label: "fake".into(),
+            expires_at: String::new(),
+        };
+        crate::platform::with_test_platform(fake.clone(), || {
+            store_for(&account, &pat).unwrap();
+            assert_eq!(
+                load_gateway_pat(identity_origin).unwrap().unwrap().id,
+                pat.id
+            );
+            clear_gateway_pat(identity_origin).unwrap();
+            assert!(load_gateway_pat(identity_origin).unwrap().is_none());
+        });
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            [
+                format!("store:{account}"),
+                format!("load:{account}"),
+                format!("clear:{account}"),
+                format!("load:{account}")
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::with_store(Arc::new(Mutex::new(
+            crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+        )));
+        state
+            .platform
+            .set(fake.clone())
+            .map_err(|_| "already installed")
+            .unwrap();
+        let attempt = Arc::new(GatewayAttempt::default());
+        let (_shutdown, rx) = watch::channel(false);
+        start_signin_with_platform(
+            &state,
+            "https://fake-pat-mobile.example/authorize",
+            "gw:fake",
+            Arc::clone(&attempt),
+            rx,
+        )
+        .unwrap();
+        fake.fail_signin
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_shutdown, rx) = watch::channel(false);
+        assert_eq!(
+            start_signin_with_platform(
+                &state,
+                "https://fake-pat-mobile.example/authorize",
+                "gw:fake",
+                attempt,
+                rx
+            ),
+            Err("fake signin failed".into())
+        );
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "signin:gw:fake")
+                .count(),
+            2
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stale_slot_timer_keeps_the_successor_and_current_timer_stops_it() {
         let _serial = SLOT_TEST_LOCK.lock().await;
         let old = Arc::new(GatewayAttempt::default());
         let current = Arc::new(GatewayAttempt::default());
         let stopped = install_pending_for_test("gw-keychain", &current);
+        assert!(signin_attempt_is_current("gw-keychain", &current));
+        assert!(!signin_attempt_is_current("gw-other", &current));
+        assert!(!signin_attempt_is_current("gw-keychain", &old));
         expire_slot(GatewaySignin {
             id: "gw-keychain".into(),
             attempt: old,
@@ -1653,10 +1755,11 @@ pub(crate) mod tests {
         );
         expire_slot(GatewaySignin {
             id: "gw-keychain".into(),
-            attempt: current,
+            attempt: Arc::clone(&current),
         })
         .await;
         assert!(*stopped.borrow(), "current expiry stops the listener");
+        assert!(!signin_attempt_is_current("gw-keychain", &current));
         assert!(!take_pending_for_test());
     }
 

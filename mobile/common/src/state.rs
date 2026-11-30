@@ -135,6 +135,12 @@ pub struct AppState {
     /// foreground resume, so workspace, window, and tmux caches refresh as
     /// soon as mobile polling unpauses instead of waiting out the poll timer.
     pub(crate) devserver_poll_resync: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) devserver_poll_processed: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) feed_reconnect_delays: Mutex<Vec<std::time::Duration>>,
+    #[cfg(test)]
+    pub(crate) resume_error: Mutex<Option<String>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
     /// poll tasks on disconnect or replacement.
     devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
@@ -171,6 +177,12 @@ impl AppState {
             pending_show_card: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            devserver_poll_processed: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            feed_reconnect_delays: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            resume_error: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
     }

@@ -185,8 +185,22 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
         }
         // Mobile does not open local workspaces through a folder picker.
         DesktopWindowOp::PickFolder { reply } => {
-            let _ = reply.send(Ok(None));
+            answer_pick_folder(reply);
         }
+    }
+}
+
+fn answer_pick_folder(reply: tokio::sync::oneshot::Sender<Result<Option<String>, String>>) {
+    let _ = reply.send(Ok(None));
+}
+
+#[cfg(test)]
+mod mobile_picker_tests {
+    #[tokio::test]
+    async fn pick_folder_answers_no_mobile_folder() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        super::answer_pick_folder(reply);
+        assert_eq!(answer.await.unwrap(), Ok(None));
     }
 }
 

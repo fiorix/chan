@@ -384,6 +384,10 @@ pub(crate) async fn resume_wireguard(
     state: &crate::AppState,
     ticket: Option<u64>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(error) = state.resume_error.lock().unwrap().clone() {
+        return Err(error);
+    }
     let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) else {
         return Ok(());
     };
@@ -511,6 +515,43 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn foreground_resume_reports_complete_and_superseded_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let no_fabric = foreground_resume_ticket(app.handle()).unwrap();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), no_fabric).await,
+            Ok(ResumeOutcome::Complete)
+        );
+
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .map_err(|_| "already installed")
+            .unwrap();
+        let stale = foreground_resume_ticket(app.handle()).unwrap();
+        fabric.suspend();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), stale).await,
+            Ok(ResumeOutcome::Superseded)
+        );
+
+        *state.resume_error.lock().unwrap() = Some("fake recovery failed".into());
+        let retry = foreground_resume_ticket(app.handle()).unwrap();
+        assert!(matches!(
+            complete_mobile_foreground_resume(app.handle(), retry).await,
+            Ok(ResumeOutcome::RecoveryFailed(_))
+        ));
+    }
 
     #[test]
     fn callback_query_pins_the_exact_callback_shape() {

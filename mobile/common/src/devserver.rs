@@ -1691,6 +1691,26 @@ fn install_gateway_webview_session_values<R: tauri::Runtime>(
     access: Option<&crate::wireguard::AccessGuard>,
 ) -> Result<(), String> {
     use tauri::Manager;
+    if let Some(state) = app.try_state::<Arc<crate::AppState>>() {
+        if let Ok(platform) = state.platform() {
+            let webview = preferred_window_label
+                .and_then(|label| app.get_webview_window(label))
+                .or_else(|| app.webview_windows().into_values().next());
+            if webview.is_none() {
+                return if access.is_some() {
+                    Err("WireGuard: no WebView is available for the session".into())
+                } else {
+                    Ok(())
+                };
+            }
+            return platform.install_cookies(
+                proxy_origin,
+                &session.gate,
+                &session.csrf,
+                access.cloned(),
+            );
+        }
+    }
     let allow_test_wireguard = {
         #[cfg(test)]
         {

@@ -1613,6 +1613,74 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tauri::Listener;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn default_filter_enables_shared_info_events() {
+        let subscriber = tracing_subscriber::registry().with(default_log_filter());
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(tracing::Level::INFO));
+            assert!(!tracing::enabled!(target: "unrelated_crate", tracing::Level::INFO));
+        });
+    }
+
+    #[tokio::test]
+    async fn fake_platform_installs_cookies_and_failed_page_stop_still_returns_home() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let fake = Arc::new(platform::FakePlatform::default());
+        state
+            .platform
+            .set(fake.clone())
+            .map_err(|_| "already installed")
+            .unwrap();
+        let app = runtime_capability::tests::mock_ios_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let origin = "https://fake-mobile.example";
+        let gateway = devserver::GatewayConn::new(
+            origin.into(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.into(),
+            "fake-pat".into(),
+        );
+        gateway.seed_fresh_session_for_test("fake-csrf");
+        let conn = devserver::DevserverConn {
+            host: "fake-mobile.example".into(),
+            port: 443,
+            token: String::new(),
+            name: "fake".into(),
+            gateway: Some(Box::new(gateway)),
+        };
+        devserver::install_gateway_webview_session(app.handle(), &conn, Some("main")).unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap()[0],
+            format!("cookies:{origin}:test-gate:fake-csrf")
+        );
+
+        let remote: url::Url = format!("{origin}/notes").parse().unwrap();
+        main.navigate(remote.clone()).unwrap();
+        *state.main_url.lock().unwrap() = Some(remote);
+        wireguard::select_for_test(&state, "gw:fake", origin);
+        state.bump_native_policy_generation("gw:fake");
+        fake.fail_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        wireguard::stop_selected(app.handle(), &state, "gw:fake");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !same_page(&main.url().unwrap(), &home) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed native stop still returns home");
+        assert!(fake
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"stop:main".to_string()));
+        assert_eq!(main_is_launcher(app.handle()), Ok(true));
+    }
 
     fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
