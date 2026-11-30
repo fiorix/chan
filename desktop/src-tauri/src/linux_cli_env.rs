@@ -257,6 +257,56 @@ mod tests {
     }
 
     #[test]
+    fn cli_loader_prepare_reexecs_and_consumes_its_marker() {
+        const CHILD: &str = "CHAN_CLI_REEXEC_TEST_CHILD";
+        let exe = std::env::current_exe().unwrap();
+        let mount = exe.parent().unwrap();
+        let clean = format!("{}/usr/lib", mount.display());
+        match std::env::var(CHILD).as_deref() {
+            Ok("first") => {
+                std::env::set_var(CHILD, "second");
+                prepare(true).unwrap();
+                panic!("prepare returned without replacing the dirty CLI image");
+            }
+            Ok("second") => {
+                assert_eq!(std::env::var("LD_LIBRARY_PATH").unwrap(), clean);
+                assert_eq!(
+                    std::env::var(CLI_REEXEC_MARKER).unwrap(),
+                    std::process::id().to_string()
+                );
+                prepare(true).unwrap();
+                assert!(std::env::var_os(CLI_REEXEC_MARKER).is_none());
+                for name in GUI_STACK_REEXEC_MARKERS {
+                    assert!(std::env::var_os(name).is_none(), "{name}");
+                }
+            }
+            _ => {
+                let output = Command::new(&exe)
+                    .args([
+                        "cli_loader_prepare_reexecs_and_consumes_its_marker",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "first")
+                    .env("APPDIR", mount)
+                    .env("APPIMAGE", mount.join("Chan.AppImage"))
+                    .env("LD_LIBRARY_PATH", format!("{clean}:"))
+                    .env_remove(CLI_REEXEC_MARKER)
+                    .env(GUI_STACK_REEXEC_MARKERS[0], "4242")
+                    .env(GUI_STACK_REEXEC_MARKERS[1], "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+        }
+    }
+
+    #[test]
     fn cli_loader_exec_failure_is_fatal_to_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let command = reexec_command(
