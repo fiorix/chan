@@ -15,6 +15,7 @@ import androidx.webkit.WebViewFeature
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object ChanAndroidBridge {
@@ -25,6 +26,9 @@ object ChanAndroidBridge {
     private var nativeEnabled = false
     private val proxyExecutor = Executor { command ->
         Thread(command, "chan-proxy-confirm").apply { isDaemon = true }.start()
+    }
+    private val cookieExecutor = Executors.newSingleThreadExecutor { command ->
+        Thread(command, "chan-cookie-flush").apply { isDaemon = true }
     }
 
     private fun requireMainThread() {
@@ -60,7 +64,7 @@ object ChanAndroidBridge {
     fun enableNative() {
         requireMainThread()
         nativeEnabled = true
-        if (auth.started) nativeResume(auth.requestResume())
+        auth.enableNative(::nativeResume, ::nativeSuspend)
     }
 
     internal fun onStart() {
@@ -181,7 +185,18 @@ object ChanAndroidBridge {
             override fun set(origin: String, header: String, callback: (Boolean) -> Unit) {
                 manager.setCookie(origin, header) { callback(it == true) }
             }
-            override fun flush() = manager.flush()
+            override fun flush(callback: (Boolean) -> Unit) {
+                cookieExecutor.execute {
+                    val flushed = try {
+                        manager.flush()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    // CookieWrite's state and native completion remain on the UI looper.
+                    ui.post { callback(flushed) }
+                }
+            }
             override fun read(origin: String): String? = manager.getCookie(origin)
         }
         CookieWrite(cookies, store,

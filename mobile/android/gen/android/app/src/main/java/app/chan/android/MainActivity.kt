@@ -13,6 +13,10 @@ import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
     private lateinit var content: View
+    private var webViewReady = false
+    private val chanBack = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = ChanAndroidBridge.onBack()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -25,10 +29,11 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
             if (USE_NATIVE_INSET_PADDING) {
-                val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-                val bars = insets.getInsets(types)
+                val barsAndCutout = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                val types = barsAndCutout or WindowInsetsCompat.Type.ime()
+                val bars = insets.getInsets(barsAndCutout)
                 val padding = InsetPadding(bars.left, bars.top, bars.right, bars.bottom)
-                    .aboveKeyboard(insets.isVisible(WindowInsetsCompat.Type.ime()))
+                    .aboveKeyboard(insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
                 view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
                 WindowInsetsCompat.Builder(insets).setInsets(types, Insets.NONE).setDisplayCutout(null).build()
             } else {
@@ -36,9 +41,6 @@ class MainActivity : TauriActivity() {
                 insets
             }
         }
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = ChanAndroidBridge.onBack()
-        })
         if (savedInstanceState == null) receiveCallback(intent)
         refreshInsets()
     }
@@ -46,6 +48,15 @@ class MainActivity : TauriActivity() {
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         ChanAndroidBridge.attachWebView(webView)
+        webViewReady = true
+        prioritizeChanBack()
+    }
+
+    private fun prioritizeChanBack() {
+        // AppPlugin registers Tauri's history Back callback after onCreate.
+        // Register last, also after lifecycle restart, to keep Back in chan's navigation path.
+        chanBack.remove()
+        onBackPressedDispatcher.addCallback(this, chanBack)
     }
 
     override fun onStart() {
@@ -55,6 +66,7 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (webViewReady) prioritizeChanBack()
         ChanAndroidBridge.onResume()
     }
 

@@ -34,13 +34,18 @@ class SessionCookiesTest {
         val writes = mutableListOf<String>()
         val callbacks = ArrayDeque<(Boolean) -> Unit>()
         var flushed = false
+        var deferFlush = false
+        var finishFlush: ((Boolean) -> Unit)? = null
         var actual: String? = "__Host-devserver_gate=gate-token; __Host-devserver_csrf=csrf-token"
         override fun set(origin: String, header: String, callback: (Boolean) -> Unit) {
             assertEquals("https://gateway.test", origin)
             writes.add(header)
             callbacks.addLast(callback)
         }
-        override fun flush() { flushed = true }
+        override fun flush(callback: (Boolean) -> Unit) {
+            flushed = true
+            if (deferFlush) finishFlush = callback else callback(true)
+        }
         override fun read(origin: String): String? {
             assertTrue("Readback must follow flush", flushed)
             return actual
@@ -91,6 +96,37 @@ class SessionCookiesTest {
             }
             assertEquals(failure, 1, completed.size)
             assertNotNull(failure, completed.single())
+        }
+    }
+
+    @Test
+    fun duplicateNativeRejectionCompletesOnlyOnce() {
+        val store = Store()
+        val completed = mutableListOf<String?>()
+        CookieWrite(cookies, store, { true }, completed::add).start()
+        val callback = store.callbacks.removeFirst()
+        callback(false)
+        callback(false)
+        assertEquals(1, completed.size)
+        assertNotNull(completed.single())
+        assertEquals(1, store.writes.size)
+    }
+
+    @Test
+    fun backgroundFlushMustCompleteBeforeReadbackAndRechecksRevocation() {
+        for (failure in listOf("none", "flush", "epoch")) {
+            val store = Store().apply { deferFlush = true }
+            val completed = mutableListOf<String?>()
+            var current = true
+            CookieWrite(cookies, store, { current }, completed::add).start()
+            store.callbacks.removeFirst()(true)
+            store.callbacks.removeFirst()(true)
+            assertTrue(completed.isEmpty())
+            if (failure == "epoch") current = false
+            store.finishFlush!!(failure != "flush")
+            store.finishFlush!!(true)
+            assertEquals(1, completed.size)
+            if (failure == "none") assertNull(completed.single()) else assertNotNull(completed.single())
         }
     }
 }

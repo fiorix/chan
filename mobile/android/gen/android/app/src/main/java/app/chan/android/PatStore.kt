@@ -2,6 +2,7 @@ package app.chan.android
 
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.ProviderException
 import javax.crypto.SecretKey
 
 internal interface PatStorage {
@@ -20,7 +21,7 @@ internal class PatStore(private val storage: PatStorage) {
         try {
             val encoded = storage.read(alias)
             if (encoded == null) {
-                forget(alias)
+                deleteKey(alias)
                 return null
             }
             val key = storage.key(alias) ?: throw GeneralSecurityException("Missing PAT key")
@@ -30,6 +31,8 @@ internal class PatStore(private val storage: PatStorage) {
         } catch (_: IllegalArgumentException) {
             forget(alias)
         } catch (_: ClassCastException) {
+            forget(alias)
+        } catch (_: ProviderException) {
             forget(alias)
         }
         return null
@@ -52,10 +55,16 @@ internal class PatStore(private val storage: PatStorage) {
 
     private fun forget(alias: String) {
         storage.remove(alias)
+        deleteKey(alias)
+    }
+
+    private fun deleteKey(alias: String) {
         try {
             storage.deleteKey(alias)
         } catch (_: GeneralSecurityException) {
             // Ciphertext is gone even if the platform keystore is unavailable.
+        } catch (_: ProviderException) {
+            // An unavailable provider must not revive an unreadable credential.
         }
     }
 

@@ -8,6 +8,8 @@ use std::time::Duration;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 
+use crate::dispatch::CallDeadline;
+
 pub(crate) const NATIVE_WAIT: Duration = Duration::from_secs(5);
 type UiJob = Box<dyn FnOnce(&mut JNIEnv<'_>) + Send>;
 type StorageJob = Box<dyn FnOnce(&Native) + Send>;
@@ -45,16 +47,16 @@ pub(crate) fn string(env: &mut JNIEnv<'_>, value: JObject<'_>) -> Result<Option<
 impl Native {
     pub(crate) fn new() -> Result<Arc<Self>, String> {
         let android = ndk_context::android_context();
-        // SAFETY: ndk-context supplies the process VM and live Activity reference.
-        // The borrowed Activity is never deleted or retained across this call.
+        // SAFETY: tao initializes ndk-context with the process VM and application context.
+        // This borrowed context is not deleted; retained objects get their own GlobalRef.
         let vm = unsafe { JavaVM::from_raw(android.vm().cast()) }
             .map_err(|_| "Android VM is unavailable")?;
         let mut env = vm
             .attach_current_thread()
             .map_err(|_| "Cannot attach Android thread")?;
-        let activity = unsafe { JObject::from_raw(android.context().cast()) };
+        let application_context = unsafe { JObject::from_raw(android.context().cast()) };
         let result = env.call_method(
-            &activity,
+            &application_context,
             "getApplicationContext",
             "()Landroid/content/Context;",
             &[],
@@ -76,7 +78,7 @@ impl Native {
 
         // Attached Rust threads cannot FindClass in the application's loader.
         let result = env.call_method(
-            &activity,
+            &application_context,
             "getClassLoader",
             "()Ljava/lang/ClassLoader;",
             &[],
@@ -199,18 +201,23 @@ impl Native {
 
     pub(crate) fn on_ui<T: Send + 'static>(
         self: &Arc<Self>,
-        run: impl FnOnce(&Native, &mut JNIEnv<'_>) -> Result<T, String> + Send + 'static,
+        run: impl FnOnce(&Native, &mut JNIEnv<'_>, &CallDeadline) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let (send, recv) = mpsc::sync_channel(1);
         let native = Arc::clone(self);
-        let deadline = std::time::Instant::now() + NATIVE_WAIT;
+        let call = Arc::new(CallDeadline::new(NATIVE_WAIT));
+        let queued = Arc::clone(&call);
         self.post(move |env| {
-            if std::time::Instant::now() < deadline {
-                let _ = send.send(run(&native, env));
+            if queued.start() {
+                let _ = send.send(run(&native, env, &queued));
             }
         })?;
-        recv.recv_timeout(NATIVE_WAIT)
-            .map_err(|_| "Android UI operation timed out")?
+        let result = recv.recv_timeout(call.remaining());
+        if result.is_err() {
+            // Compete with queue admission, rather than relying on two independent timers.
+            call.cancel();
+        }
+        result.map_err(|_| "Android UI operation timed out")?
     }
 
     pub(crate) fn credential(

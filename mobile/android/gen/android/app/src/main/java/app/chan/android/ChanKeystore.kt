@@ -25,6 +25,7 @@ object ChanKeystore {
         }
 
         override fun remove(alias: String) {
+            if (!preferences.contains(alias)) return
             if (!preferences.edit().remove(alias).commit()) {
                 throw IOException("Cannot remove encrypted gateway PAT")
             }

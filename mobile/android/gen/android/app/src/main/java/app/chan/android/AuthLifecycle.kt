@@ -13,6 +13,10 @@ internal class AuthLifecycle {
     private val callbacks = ArrayDeque<String>()
     private var dismissalDelivered = false
 
+    fun enableNative(resume: (Long) -> Unit, suspend: () -> Unit) {
+        if (started) resume(requestResume()) else suspend()
+    }
+
     fun begin(id: Long) {
         require(id > 0) { "Invalid sign-in attempt" }
         attempt = id

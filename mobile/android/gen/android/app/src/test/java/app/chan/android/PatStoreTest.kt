@@ -2,6 +2,7 @@ package app.chan.android
 
 import java.io.IOException
 import java.security.UnrecoverableKeyException
+import java.security.ProviderException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import org.junit.Assert.*
@@ -15,6 +16,7 @@ class PatStoreTest {
         val keys = mutableMapOf<String, SecretKey>()
         val events = mutableListOf<String>()
         var brokenKey = false
+        var providerUnavailable = false
         var failWrite = false
         var failRemove = false
         var generations = 0
@@ -29,6 +31,7 @@ class PatStoreTest {
             entries.remove(alias)
         }
         override fun key(alias: String): SecretKey? {
+            if (providerUnavailable) throw ProviderException("unavailable")
             if (brokenKey) throw UnrecoverableKeyException("invalidated")
             return keys[alias]
         }
@@ -116,5 +119,47 @@ class PatStoreTest {
         assertThrows(IOException::class.java) { store.clear(account) }
         assertEquals(1, storage.entries.size)
         assertEquals("test-secret", store.load(account))
+    }
+
+    @Test
+    fun clearRemovesOnlyTheSelectedAccountsCiphertextAndKey() {
+        val storage = Storage()
+        val store = PatStore(storage)
+        store.store(account, "first")
+        store.store("other", "second")
+        storage.events.clear()
+        store.clear(account)
+        assertEquals(listOf("remove", "deleteKey"), storage.events)
+        assertEquals(1, storage.keys.size)
+        assertEquals(1, storage.entries.size)
+        assertEquals("second", store.load("other"))
+    }
+
+    @Test
+    fun emptyPatDoesNotReplaceTheStoredCredential() {
+        val storage = Storage()
+        val store = PatStore(storage)
+        store.store(account, "original")
+        assertThrows(IllegalArgumentException::class.java) { store.store(account, "") }
+        assertEquals(1, storage.generations)
+        assertEquals("original", store.load(account))
+    }
+
+    @Test
+    fun providerFailureDiscardsTheUnreadableCredential() {
+        val storage = Storage()
+        val store = PatStore(storage)
+        store.store(account, "original")
+        storage.providerUnavailable = true
+        assertNull(store.load(account))
+        assertTrue(storage.entries.isEmpty())
+        assertTrue(storage.keys.isEmpty())
+    }
+
+    @Test
+    fun absentCiphertextDoesNotCommitAnEmptyRemoval() {
+        val storage = Storage().apply { failRemove = true }
+        assertNull(PatStore(storage).load(account))
+        assertFalse(storage.events.contains("remove"))
     }
 }

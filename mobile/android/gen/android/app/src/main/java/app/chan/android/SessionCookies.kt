@@ -32,7 +32,7 @@ internal class SessionCookies(val origin: String, private val gate: String, priv
 
 internal interface SessionCookieStore {
     fun set(origin: String, header: String, callback: (Boolean) -> Unit)
-    fun flush()
+    fun flush(callback: (Boolean) -> Unit)
     fun read(origin: String): String?
 }
 
@@ -62,9 +62,7 @@ internal class CookieWrite(
                 return
             }
             if (index == cookies.headers.size) {
-                store.flush()
-                val retained = cookies.retained(store.read(cookies.origin))
-                finish(if (retained && current()) null else "Session cookies were not retained or the route changed")
+                store.flush(::confirm)
                 return
             }
             store.set(cookies.origin, cookies.headers[index]) { accepted ->
@@ -72,6 +70,16 @@ internal class CookieWrite(
             }
         } catch (_: Exception) {
             // Cookie values and platform exception text can contain credentials.
+            finish("Session cookie store failed")
+        }
+    }
+
+    private fun confirm(flushed: Boolean) {
+        if (finished) return
+        try {
+            val retained = flushed && cookies.retained(store.read(cookies.origin))
+            finish(if (retained && current()) null else "Session cookies were not retained or the route changed")
+        } catch (_: Exception) {
             finish("Session cookie store failed")
         }
     }

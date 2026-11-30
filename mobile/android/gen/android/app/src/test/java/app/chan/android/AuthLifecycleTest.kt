@@ -134,4 +134,71 @@ class AuthLifecycleTest {
         auth.completeResume(resume, true)
         return auth
     }
+
+    @Test
+    fun dismissalNeedsCurrentRecoveryAndResumedActivity() {
+        val auth = returnedFromBrowser()
+        val serial = auth.requestResume()
+        assertNull(auth.dismissalCandidate())
+        assertFalse(auth.dismiss(1))
+        assertTrue(auth.completeResume(serial, true))
+        assertEquals(1L, auth.dismissalCandidate())
+        auth.pause()
+        val whilePaused = auth.requestResume()
+        assertTrue(auth.completeResume(whilePaused, true))
+        assertNull(auth.dismissalCandidate())
+        auth.resume()
+        assertEquals(1L, auth.dismissalCandidate())
+    }
+
+    @Test
+    fun newAttemptMustLeaveForBrowserBeforeDismissal() {
+        val auth = returnedFromBrowser()
+        auth.begin(2)
+        assertNull(auth.dismissalCandidate())
+        assertFalse(auth.dismiss(2))
+    }
+
+    @Test
+    fun finishDropsQueuedCallbacksWithoutWaitingForAnotherAttempt() {
+        val auth = returnedFromBrowser()
+        assertTrue(auth.receive(callback))
+        auth.finish(1)
+        repeat(8) { assertTrue(auth.receive("chan://auth/callback?state=$it")) }
+        assertFalse(auth.receive(callback))
+        assertNull(auth.takeCallback())
+    }
+
+    @Test
+    fun completedRecoveryDeliversCallbackOrDismissalEvenWhenNetworkRecoveryFailed() {
+        // The Rust adapter maps Complete and RecoveryFailed to completedCurrent=true.
+        val callbackAuth = returnedFromBrowser()
+        val callbackSerial = callbackAuth.requestResume()
+        callbackAuth.receive(callback)
+        assertTrue(callbackAuth.completeResume(callbackSerial, true))
+        assertEquals(1L to callback, callbackAuth.takeCallback())
+        val dismissalAuth = returnedFromBrowser()
+        val dismissalSerial = dismissalAuth.requestResume()
+        assertNull(dismissalAuth.dismissalCandidate())
+        assertTrue(dismissalAuth.completeResume(dismissalSerial, true))
+        assertTrue(dismissalAuth.dismiss(1))
+    }
+
+    @Test
+    fun enablingNativeWhileStoppedSuspendsAndWhileStartedRequestsFreshResume() {
+        val auth = AuthLifecycle()
+        var suspended = 0
+        val resumes = mutableListOf<Long>()
+        fun enable() = auth.enableNative(resumes::add) { suspended++ }
+        enable()
+        assertEquals(1, suspended)
+        assertTrue(resumes.isEmpty())
+        val initial = auth.start()
+        enable()
+        assertTrue(resumes.single() > initial)
+        auth.stop()
+        enable()
+        assertEquals(2, suspended)
+        assertEquals(1, resumes.size)
+    }
 }

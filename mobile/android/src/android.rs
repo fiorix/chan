@@ -160,8 +160,10 @@ impl MobilePlatform for AndroidPlatform {
         if window_label != "main" {
             return Err("Unknown Android WebView".into());
         }
-        self.native
-            .on_ui(|native, env| native.bridge(env, "stopLoading", "()V", &[]).map(|_| ()))
+        self.native.on_ui(|native, env, call| {
+            call.check()?;
+            native.bridge(env, "stopLoading", "()V", &[]).map(|_| ())
+        })
     }
 
     fn start_signin(
@@ -174,24 +176,28 @@ impl MobilePlatform for AndroidPlatform {
         let id = self.native.id();
         let gateway = gateway_id.to_string();
         let url = authorize_url.to_string();
-        let result = self.native.on_ui(move |native, env| {
+        let result = self.native.on_ui(move |native, env, call| {
             if !chan_mobile::signin_attempt_is_current(&gateway, &attempt) {
                 return Err("Sign-in attempt was superseded".into());
             }
             // Admission and launch share the Java UI queue. A delayed caller
             // must not overwrite the native holder for a newer browser launch.
             let platform = PLATFORM.get().expect("sign-in follows platform setup");
-            *platform
+            let mut slot = platform
                 .signin
                 .lock()
-                .map_err(|_| "Android sign-in state is unavailable")? = Some(SignIn {
+                .map_err(|_| "Android sign-in state is unavailable")?;
+            call.check()?;
+            *slot = Some(SignIn {
                 id,
                 gateway,
                 attempt,
             });
+            drop(slot);
             let url = env
                 .new_string(url)
                 .map_err(|_| "Cannot encode sign-in URL")?;
+            call.check()?;
             match native.bridge(
                 env,
                 "launchSignIn",
@@ -251,8 +257,13 @@ impl MobilePlatform for AndroidPlatform {
     }
 
     fn install_lifecycle_observer(&self) -> Result<(), String> {
-        self.native
-            .on_ui(|native, env| native.bridge(env, "enableNative", "()V", &[]).map(|_| ()))
+        let native = Arc::clone(&self.native);
+        // First WebView creation can occupy the Java looper. Setup must not wait on it.
+        self.native.post(move |env| {
+            if native.bridge(env, "enableNative", "()V", &[]).is_err() {
+                tracing::error!("Android lifecycle observer installation failed");
+            }
+        })
     }
 }
 
@@ -280,9 +291,8 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeResume(
     let ticket = chan_mobile::foreground_resume_ticket(&platform.app);
     tauri::async_runtime::spawn(async move {
         let completed = match ticket {
-            Ok(ticket) => matches!(
+            Ok(ticket) => crate::lifecycle::resume_completed(
                 chan_mobile::complete_mobile_foreground_resume(&platform.app, ticket).await,
-                Ok(chan_mobile::ResumeOutcome::Complete)
             ),
             Err(_) => false,
         };
@@ -386,8 +396,12 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeBack(
         return JNI_FALSE;
     };
     match chan_mobile::main_is_launcher(&platform.app) {
-        Ok(true) => JNI_TRUE,
+        Ok(true) => {
+            tracing::info!("Android nativeBack: background launcher");
+            JNI_TRUE
+        }
         Ok(false) => {
+            tracing::info!("Android nativeBack: navigate to launcher");
             chan_mobile::back_to_computers(&platform.app);
             JNI_FALSE
         }

@@ -4,6 +4,10 @@
 mod android;
 #[cfg(any(target_os = "android", test))]
 mod cookies;
+#[cfg(any(target_os = "android", test))]
+mod dispatch;
+#[cfg(any(target_os = "android", test))]
+mod lifecycle;
 #[cfg(target_os = "android")]
 mod native;
 

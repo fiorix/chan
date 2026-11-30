@@ -5,9 +5,10 @@ import org.junit.Test
 
 class InsetPaddingTest {
     @Test
-    fun resizedKeyboardDoesNotAddBottomNavigationPadding() {
+    fun nativeResizeReservesTheLargerOfKeyboardAndNavigationBar() {
         val bars = InsetPadding(12, 48, 16, 24)
-        assertEquals(bars, bars.aboveKeyboard(false))
-        assertEquals(InsetPadding(12, 48, 16, 0), bars.aboveKeyboard(true))
+        assertEquals(bars, bars.aboveKeyboard(0))
+        assertEquals(bars, bars.aboveKeyboard(16))
+        assertEquals(InsetPadding(12, 48, 16, 320), bars.aboveKeyboard(320))
     }
 }
