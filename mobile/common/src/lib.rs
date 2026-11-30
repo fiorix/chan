@@ -5863,6 +5863,7 @@ mod tests {
         use chan_server::DevserverRegistry;
 
         let (watch_closed_tx, mut watch_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (watch_open_tx, mut watch_open_rx) = tokio::sync::mpsc::unbounded_channel();
         let ds64 = "7".repeat(64);
         let owner_user_id = uuid::Uuid::from_u128(777);
         let peer_port_cell = Arc::new(std::sync::OnceLock::<u16>::new());
@@ -5929,8 +5930,10 @@ mod tests {
                 "/api/library/windows/watch",
                 axum::routing::get({
                     let watch_closed_tx = watch_closed_tx.clone();
+                    let watch_open_tx = watch_open_tx.clone();
                     move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
                         let watch_closed_tx = watch_closed_tx.clone();
+                        let watch_open_tx = watch_open_tx.clone();
                         async move {
                             let cookie = headers
                                 .get(axum::http::header::COOKIE)
@@ -5939,6 +5942,7 @@ mod tests {
                                 .to_string();
                             assert!(cookie.contains("__Host-devserver_gate=gate-health"));
                             ws.on_upgrade(|mut socket| async move {
+                                let _ = watch_open_tx.send(());
                                 let win = sample_remote_record(
                                     "lib-health",
                                     "w-health",
@@ -6096,6 +6100,33 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
 
+            teardown_devserver_connection(app.handle(), &state, &synth_id).await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), watch_closed_rx.recv())
+                .await
+                .expect("plain teardown closes the watch socket")
+                .expect("plain teardown watch socket closed signal");
+            assert_eq!(reg.list()[0].connection_health, None);
+
+            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("reconnect before invalidation");
+            tokio::time::timeout(std::time::Duration::from_secs(2), watch_open_rx.recv())
+                .await
+                .expect("first watch opened")
+                .expect("first watch open signal");
+            tokio::time::timeout(std::time::Duration::from_secs(2), watch_open_rx.recv())
+                .await
+                .expect("reconnected watch opened")
+                .expect("reconnected watch open signal");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while reg.list()[0].connection_health.is_none() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "reconnected health did not appear"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+
             state.bump_native_policy_generation(&synth_id);
             wireguard::invalidate_native(app.handle(), &state, gateway_id);
             tokio::time::timeout(std::time::Duration::from_secs(2), watch_closed_rx.recv())
@@ -6215,15 +6246,69 @@ mod tests {
         assert!(state.selected_wireguard.lock().unwrap().is_none());
         assert!(state.last_remote_origin.lock().unwrap().is_none());
 
-        // A foreign window id and library hint cannot select a DELETE target.
-        fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
-        let offline_url = format!("{exact_origin}/notes/index.html?w=w-foreign&lib=lib-foreign");
-        main.navigate(offline_url.parse().unwrap()).unwrap();
-        *state.last_remote_origin.lock().unwrap() =
-            Some((exact_origin.clone(), "gw:close".to_string()));
-
+        // A page with no connected origin cannot use its library hint to
+        // discard a window owned by a second, connected devserver.
+        windows.lock().unwrap().push(sample_remote_record(
+            "lib-foreign",
+            "w-foreign",
+            chan_server::WindowKind::Workspace,
+        ));
+        let foreign_origin = format!("http://localhost:{}", addr.port());
+        let foreign_gateway = devserver::GatewayConn::new(
+            foreign_origin.clone(),
+            format!("{foreign_origin}/mobile/v1/devserver/entry"),
+            foreign_origin,
+            "pat-foreign".into(),
+        );
+        foreign_gateway.seed_fresh_session_for_test("csrf-foreign");
+        let mut foreign_conn = conn.clone();
+        foreign_conn.gateway = Some(Box::new(foreign_gateway));
+        state
+            .devservers
+            .set("gw:foreign".into(), foreign_conn.clone());
+        state.devserver_feed.register_windows(
+            "gw:foreign".into(),
+            Arc::new(Mutex::new(Default::default())),
+        );
+        refresh_devserver_windows(&state, "gw:foreign", &foreign_conn)
+            .await
+            .unwrap();
+        assert!(state
+            .devserver_feed
+            .record_for_window_id("w-foreign")
+            .is_some());
+        main.navigate(
+            "https://unconnected.example/notes?w=w-foreign&lib=lib-foreign"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
         request_close_window_impl(&main, &state).await.unwrap();
         assert_eq!(deleted.lock().unwrap().as_slice(), ["w-close-1"]);
+        assert!(state
+            .devserver_feed
+            .record_for_window_id("w-foreign")
+            .is_some());
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        // A failed discard of a window owned by this page's feed still
+        // returns to Computers, leaving that feed entry intact.
+        windows.lock().unwrap().push(sample_remote_record(
+            "lib-close",
+            "w-offline",
+            chan_server::WindowKind::Workspace,
+        ));
+        refresh_devserver_windows(&state, "gw:close", &conn)
+            .await
+            .unwrap();
+        fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+        let offline_url = format!("{exact_origin}/notes/index.html?w=w-offline&lib=lib-close");
+        main.navigate(offline_url.parse().unwrap()).unwrap();
+        request_close_window_impl(&main, &state).await.unwrap();
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            ["w-close-1", "w-offline"]
+        );
         assert!(same_page(&main.url().unwrap(), &home));
 
         server.abort();
