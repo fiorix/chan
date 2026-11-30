@@ -322,3 +322,73 @@ test("a lossy replay starting normal preserves the alternate protocol when its s
   expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
   expect(shiftEnter(view.term, socket)).toEqual(["\x1b[13;2u"]);
 });
+
+test.each([1, 2, 21, NORMAL_SUFFIX.length - 1])("a cut at suffix byte %s re-asks the loss before clearing alternate state", async (split) => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  const replay = "RECOVERED\r\n";
+  const end = view.cursor + 20 + replay.length;
+  await receive(socket, session(end, replay.length, 20, GENERATION, "normal"));
+  await output(socket, replay + NORMAL_SUFFIX.slice(0, split));
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
+  const next = await redial(socket, view.cursor);
+  await receive(next, session(end, replay.length, 20, GENERATION, "normal"));
+  // Repeated raw bytes are skipped; the suffix cancels its partial predecessor.
+  for (const byte of replay + NORMAL_SUFFIX) await output(next, byte);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
+  expect(rows(view.term).filter(row => row === "RECOVERED")).toHaveLength(1);
+  await ready(next);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect(inputs(next).at(-1)).toBe("\x1b[?0u");
+});
+
+test("a completed suffix clears the reset-replay snapshot before a replacement cut", async () => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  const replay = "RECOVERED\r\n";
+  // An older server's lossy predecessor answer carries no RIS. Generation
+  // mismatch alone must not synthesize one, but its suffix still reconciles.
+  await receive(socket, session(replay.length, replay.length, 20, GENERATION + 1, "normal"));
+  await output(socket, replay + NORMAL_SUFFIX);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
+  socket.close();
+  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  const next = TerminalSocket.all.at(-1)!;
+  expect(dial(next)).toEqual({ since: "0", generation: null });
+  next.onopen?.();
+  await receive(next, session(replay.length, replay.length, 0, GENERATION + 1));
+  await output(next, replay);
+  await ready(next);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
+  expect(inputs(next).at(-1)).toBe("\x1b[?0u");
+  expect(shiftEnter(view.term, next)).toEqual(["\n"]);
+});
+
+test("suffix cleanup keeps modifyOtherKeys and runs before following output in the same frame", async () => {
+  const view = await alternateView(8);
+  const mode = "\x1b[>4;2m";
+  await output(view.socket, mode);
+  const cursor = view.cursor + mode.length;
+  const socket = await redial(view.socket, cursor);
+  await receive(socket, session(cursor + 20, 0, 20, GENERATION, "normal"));
+  await output(socket, NORMAL_SUFFIX + "\x1b[?1049h\x1b[>1u");
+  await ready(socket);
+  expect(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(1);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
+  expect(view.tab.keyboardProtocol!.xtermModifyOtherKeys).toBe(2);
+  expect(view.tab.keyboardProtocol!.kitty.mainFlags).toBe(1);
+});
+
+test("an older answer without replay_bytes retains legacy alternate keyboard behavior", async () => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  const { replay_bytes: _replayBytes, ...legacy } = session(view.cursor + 20, 0, 20, GENERATION, "normal");
+  await receive(socket, legacy);
+  await output(socket, NORMAL_SUFFIX);
+  await ready(socket);
+  await output(socket, "\x1b[?1049h\x1b[?u");
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
+  expect(inputs(socket).at(-1)).toBe("\x1b[?8u");
+});

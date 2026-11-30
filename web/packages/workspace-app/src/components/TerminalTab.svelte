@@ -174,7 +174,7 @@
     loadGhosttyKit,
     type GhosttyKit,
   } from "../terminal/backend";
-  import { freshShellResetSequence, trackedModesOffSequence } from "../terminal/freshShellReset";
+  import { FRESH_SHELL_RESET_MODES, freshShellResetSequence, trackedModesOffSequence } from "../terminal/freshShellReset";
   import { replayScreenOf, replayScreenSwitch, type ReplayScreen } from "../terminal/replayScreen";
   import { FindAnnouncer } from "../terminal/findAnnouncer";
   import { GhosttyViewportController } from "../terminal/ghosttyViewport";
@@ -625,6 +625,9 @@
   // the reset write's callback restores once the protocol observer has read
   // the reset and before the first ring byte is parsed.
   let keyboardProtocolBeforeReplay: TerminalKeyboardProtocolState | null = null;
+  // A cut before the suffix must remember the abandoned alternate screen,
+  // even if the replay's starting-screen switch already left it.
+  let pendingAlternateRecovery = false;
   let pendingPromptSeed = "";
   let promptSeedSent = false;
   let terminalCwdAbs: string | null = $state(null);
@@ -1686,6 +1689,49 @@
     // The screen the replay starts on, switched to after the reset that a
     // reset replay starts with.
     let screenBeforeReplay: ReplayScreen | null = null;
+    let recoverySuffix: {
+      rawRemaining: number;
+      head: string;
+      remaining: number | null;
+    } | null = null;
+    // private_mode_recovery_prelude emits one of these heads, then one CSI
+    // per tracked mode. Enable/disable order varies, but their byte count
+    // does not. Count raw bytes before filtering and finish only after the
+    // entire suffix is parsed, including when a WebSocket splits its CSI.
+    const recoveryHeads = ["\x18\x1b7\x1b[?1049;1047;47l", "\x18\x1b[?1047h"];
+    const recoveryModeBytes = FRESH_SHELL_RESET_MODES.reduce((n, mode) => n + `\x1b[?${mode}l`.length, 0);
+    function recoverySuffixEnd(bytes: Uint8Array): number | null {
+      const suffix = recoverySuffix;
+      if (!suffix) return null;
+      let at = Math.min(bytes.length, suffix.rawRemaining);
+      suffix.rawRemaining -= at;
+      while (at < bytes.length && suffix.remaining === null) {
+        suffix.head += String.fromCharCode(bytes[at++]!);
+        if (recoveryHeads.includes(suffix.head)) suffix.remaining = recoveryModeBytes;
+        else if (!recoveryHeads.some(head => head.startsWith(suffix.head))) {
+          recoverySuffix = null;
+          return null;
+        }
+      }
+      if (suffix.remaining === null) return null;
+      const take = Math.min(bytes.length - at, suffix.remaining);
+      suffix.remaining -= take;
+      return suffix.remaining === 0 ? at + take : null;
+    }
+    function finishRecoverySuffix(): void {
+      recoverySuffix = null;
+      if (continuingReplay) continuingReplay.lossFrom = null;
+      if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
+        // Update the reset-replay snapshot as well: a later cut must not
+        // restore the alternate stack that the suffix just abandoned.
+        for (const protocol of [tab.keyboardProtocol, keyboardProtocolBeforeReplay]) {
+          if (!protocol) continue;
+          protocol.kitty.alternateFlags = 0;
+          protocol.kitty.alternateStack = [];
+        }
+      }
+      pendingAlternateRecovery = false;
+    }
     pendingPromptSeed = reattaching ? "" : (tab.seedInput ?? "");
     promptSeedSent = false;
     // On a live socket reconnect the terminal still shows the screen it had
@@ -1768,16 +1814,17 @@
         // generation's reset) are no stream bytes either: a socket that ends
         // before that frame leaves the cursor where the view's stream is.
         if (dialSawSession && !attachReplayActive) receivedSeq += bytes.length;
+        const suffixEnd = recoverySuffixEnd(bytes);
+        let repeated = 0;
         let written = bytes;
         const replay = attachReplayActive ? continuingReplay : null;
         if (replay) {
           const at = replay.start + replay.taken;
           const raw = Math.min(bytes.length, replay.length - replay.taken);
           replay.taken += raw;
-          // What follows the replay's own bytes is the recovery suffix of
-          // what it missed, which the view now parses.
-          if (raw < bytes.length) replay.lossFrom = null;
-          const repeated = Math.min(raw, Math.max(0, replay.parsed - at));
+          // An unmarked older answer retains its existing suffix handling.
+          if (raw < bytes.length && !recoverySuffix) replay.lossFrom = null;
+          repeated = Math.min(raw, Math.max(0, replay.parsed - at));
           if (repeated > 0) written = bytes.subarray(repeated);
           if (written.length === 0) return;
         }
@@ -1802,7 +1849,13 @@
           });
           screenBeforeReplay = null;
         }
-        writePtyOutput(written, attachPtyWriteOrigin());
+        if (suffixEnd !== null) {
+          const end = suffixEnd - repeated;
+          writePtyOutput(written.subarray(0, end), attachPtyWriteOrigin(), finishRecoverySuffix);
+          if (end < written.length) writePtyOutput(written.subarray(end), attachPtyWriteOrigin());
+        } else {
+          writePtyOutput(written, attachPtyWriteOrigin());
+        }
         recordOutputActivity();
         maybeSeedPrompt();
         return;
@@ -1825,6 +1878,8 @@
       if (frame.type === "ready") {
         resetBeforeReplay = false;
         attachReplayActive = false;
+        recoverySuffix = null;
+        pendingAlternateRecovery = false;
         cut = null;
         suppressAttachReplayGeneratedReplies = false;
         statusDetail = `${frame.cols}x${frame.rows}`;
@@ -1877,6 +1932,12 @@
                 ? { since: receivedSeq, parsed: receivedSeq }
                 : undefined;
         const replayLength = frame.replay_bytes;
+        const reconciles = (frame.missed_bytes ?? 0) > 0 && frame.id === priorId &&
+          (firstOnDial ? (liveResumeSince ?? 0) > 0 : receivedSeq > 0);
+        recoverySuffix = reconciles && Number.isSafeInteger(replayLength) && replayLength! >= 0
+          ? { rawRemaining: replayLength!, head: "", remaining: null } : null;
+        pendingAlternateRecovery = recoverySuffix !== null &&
+          (pendingAlternateRecovery || tab.keyboardProtocol?.kitty.screen === "alternate");
         continuingReplay =
           continued && typeof replayLength === "number"
             ? {
@@ -2392,16 +2453,23 @@
     return attachReplayActive && suppressAttachReplayGeneratedReplies ? "replay" : "live";
   }
 
-  function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
+  function writePtyOutput(
+    bytes: Uint8Array,
+    origin: PtyWriteOrigin = "live",
+    onComplete?: () => void,
+  ): void {
     if (!term || !termWriter) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
     // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the
     // server ring cursor / missed_bytes math never sees filtered lengths.
     if (mouseFilter) {
       bytes = mouseFilter.push(bytes);
-      if (bytes.length === 0) return;
+      if (bytes.length === 0) {
+        onComplete?.();
+        return;
+      }
     }
-    writeParsedPtyOutput(bytes, origin);
+    writeParsedPtyOutput(bytes, origin, onComplete);
   }
 
   function writeParsedPtyOutput(
