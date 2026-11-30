@@ -19,6 +19,9 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+vi.mock("./terminal/backend", async (importOriginal) =>
+  (await import("./__tests__/ghosttyTab")).ghosttyBackendModule(importOriginal));
+
 const host = vi.hoisted(() => ({ desktop: true }));
 
 vi.mock("./api/desktop", async (importOriginal) => ({
@@ -45,6 +48,7 @@ import { closeWindowRefusal, hideWindowFromCloseConfirm, reloadWindow, requestCl
 import { closeCurrentLibraryWindow, resetScopedLibraryCapability } from "./api/libraryCommand";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
+import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
 import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
@@ -434,6 +438,7 @@ describe("Close pane on the window's last pane", () => {
   test("keeps the window open when the user cancels a terminal close prompt on the last pane", async () => {
     resetLayout([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
     await settle();
+    await seatedGhostty();
 
     hostCommand("app.pane.kill");
     await vi.waitFor(() =>
