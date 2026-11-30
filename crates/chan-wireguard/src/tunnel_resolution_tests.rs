@@ -325,13 +325,22 @@ async fn settle_peers(a: &Tunnel, b: &Tunnel) {
 /// tick-synchronized steps: first to 112 s so both drivers refresh their
 /// cached tick clock (`TimeCurrent`) before the rekey, then across 121 s
 /// with both drivers ticking through that final 9 s step before any payload
-/// crosses the tunnel. Keeping the final step well below the 15 s
-/// unanswered-data handshake threshold (`KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`)
-/// ensures a trailing responder tick cannot stamp a received packet old
-/// enough to trigger a responder-initiated handshake.
+/// crosses the tunnel. Callers must leave both peers settled with client data
+/// already sent on the current session so `REKEY_AFTER_TIME` is armed on `a`.
+/// Keeping the final step well below the 15 s unanswered-data handshake
+/// threshold (`KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`) ensures a trailing
+/// responder tick cannot stamp a received packet old enough to trigger a
+/// responder-initiated handshake.
 async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
     let pre_target = Duration::from_secs(112);
     let rekey_target = Duration::from_secs(121);
+    let ta = a.timer_state();
+    let tb = b.timer_state();
+    assert!(
+        ta.sent_data_on_session && is_settled(progress_of(a), ta) && is_settled(progress_of(b), tb),
+        "advance_for_rekey requires settled peers with client data sent on the current session ({})",
+        pair_state(a, b),
+    );
     let start_hs = progress_of(a).initiator_handshakes;
     let age = match a.status().handshake {
         HandshakeState::Live(age) => age,
@@ -761,8 +770,21 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
     )
     .await;
 
-    // Settle both peers, advance the live session to REKEY_AFTER_TIME, and
-    // observe the next initiator rekey without starting a second lookup.
+    // Settle both peers, then exchange and settle once more with fresh receive
+    // timestamps. The first exchange after the 190 s step runs with a stale
+    // last-receive stamp and can trip the 15 s unanswered-data handshake; if
+    // that handshake finishes after the final ACK, this exchange ensures the
+    // client has sent data on its current session before advancing to
+    // REKEY_AFTER_TIME.
+    settle_peers(&f.a, &f.b).await;
+    exchange_progress(
+        &f.a,
+        &f.b,
+        &mut a,
+        &mut b,
+        "exchange on current session before second rekey",
+    )
+    .await;
     settle_peers(&f.a, &f.b).await;
     let h_before_rekey_2 = progress_of(&f.a).initiator_handshakes;
     assert!(h_before_rekey_2 >= h1);
