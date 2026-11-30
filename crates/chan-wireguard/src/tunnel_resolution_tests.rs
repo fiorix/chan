@@ -1872,9 +1872,12 @@ async fn session_notice_retains_lost_handshake_age_and_recovers_data() {
     let answers = answer_session_lookups(&mut f, relay.old);
     assert!(events.session_lines().is_empty());
     settle_then_mute(&relay, &mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    // Tick both drivers through the first jump so the peer flushes its passive
+    // keepalive on the still-live session rather than seeing 212 s at once
+    // after the second jump and initiating directly to the client.
+    advance_and_tick(&f.a, &f.b, Duration::from_secs(121)).await;
     until(|| relay.dark_initiations() > 0).await;
-    clock::advance(Duration::from_secs(91));
+    advance_and_tick(&f.a, &f.b, Duration::from_secs(91)).await;
     until(|| f.a.inner.wire.lock().tunn.is_expired()).await;
     assert!(f
         .a
