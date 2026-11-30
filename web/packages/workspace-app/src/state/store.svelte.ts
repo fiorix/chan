@@ -1490,6 +1490,7 @@ type WindowCommandDestination = {
 
 type DestinationWindowCommand = {
   destination?: WindowCommandDestination | null;
+  focus?: boolean;
 };
 
 type WindowCommandFrame =
@@ -1501,6 +1502,7 @@ type WindowCommandFrame =
       type: "window_command";
       window_id: string;
       command: "open_window";
+      focus?: boolean;
       /// The window that was minted, which also names the tab so a second
       /// routed open reuses it.
       window: string;
@@ -1822,7 +1824,7 @@ function paneByIdOrActive(paneId: string | null | undefined): LeafNode | null {
 /// `kind`, mirroring the wire `PaneOp`).
 type PaneExecOp =
   | { kind: "focus"; pane_id: string; side?: PaneSide | null }
-  | { kind: "split"; pane_id?: string | null; dir: "right" | "bottom" }
+  | { kind: "split"; pane_id?: string | null; dir: "right" | "bottom"; focus?: boolean }
   | { kind: "resize"; pane_id?: string | null; delta: number }
   | { kind: "equalize"; pane_id?: string | null }
   | { kind: "swap"; pane_id?: string | null; other_pane_id: string }
@@ -1872,12 +1874,13 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
         p.id,
         op.dir === "right" ? "row" : "column",
         "after",
+        op.focus === true,
       );
       if (!paneId) return { ok: false, summary: "split limit reached", blocked };
       // Same rule as the Hybrid Nav split: a window with no workspace has no
       // welcome surface, so the new pane gets a terminal rather than sitting
       // blank.
-      if (!windowCaps.workspace) openTerminalInPane(paneId);
+      if (!windowCaps.workspace) openTerminalInPane(paneId, { focus: op.focus === true });
       return {
         ok: true,
         summary: `split pane ${p.id} ${op.dir}`,
@@ -2276,6 +2279,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     await openInPane(destination.paneId, frame.path, {
       landAtTop: true,
       side: destination.side,
+      focus: frame.focus === true,
     });
     setTransientStatus(`opened ${frame.path}`);
     return;
@@ -2290,14 +2294,16 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
         enter: true,
         inspectorOpen: true,
         destination,
+        focus: frame.focus === true,
       });
     } else {
       const selected = typeof frame.select === "string" ? frame.select : frame.path;
       revealPathInBrowser(selected, {
         inspectorOpen: true,
         destination,
+        focus: frame.focus === true,
       });
-      if (typeof frame.select === "string") openMediaViewer(frame.select);
+      if (typeof frame.select === "string" && frame.focus === true) openMediaViewer(frame.select);
     }
     setTransientStatus(
       frame.select ? `selected ${frame.select}` : `opened ${frame.path || "/"}`,
@@ -2309,11 +2315,11 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     const destination = resolveWindowCommandDestination(frame);
     if (!destination) return;
     if (typeof frame.path === "string" && frame.path) {
-      if (frame.is_dir) openGraphForDirectory(frame.path, destination);
-      else openGraphForFile(frame.path, destination);
+      if (frame.is_dir) openGraphForDirectory(frame.path, destination, frame.focus === true);
+      else openGraphForFile(frame.path, destination, frame.focus === true);
       setTransientStatus(`graph: ${frame.path}`);
     } else {
-      openGraphForWorkspace(destination);
+      openGraphForWorkspace(destination, frame.focus === true);
       setTransientStatus("opened graph");
     }
     scheduleSessionSave();
@@ -2322,7 +2328,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
   if (frame.command === "open_graph_link" && typeof frame.link === "string") {
     const destination = resolveWindowCommandDestination(frame);
     if (!destination) return;
-    if (openGraphFromLink(frame.link, destination)) {
+    if (openGraphFromLink(frame.link, destination, frame.focus === true)) {
       setTransientStatus("opened graph link");
     } else {
       setTransientStatus("could not open graph link");
@@ -2343,6 +2349,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
           ? { ...frame.env }
           : undefined,
       side: destination.side,
+      focus: frame.focus === true,
     });
     if (tab?.spawnCommand) tab.cliCommandPending = true;
     // A CLI-opened tab can be reloaded before the debounced layout write runs.
@@ -2411,6 +2418,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
       slide,
       autoRotate: frame.carousel_off === true ? false : undefined,
       side: destination.side,
+      focus: frame.focus === true,
     });
     if (!opened) {
       setTransientStatus("no dashboard in a tmux pane");
@@ -2560,6 +2568,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
       typeof frame.group === "string" ? frame.group : "",
       frame.members,
       destination,
+      frame.focus === true,
     );
     return;
   }
@@ -2690,6 +2699,7 @@ function memberPosition(m: SpawnedTeamMember): { row: number; col: number } | nu
 function carveTeamGrid(
   members: SpawnedTeamMember[],
   seedPaneId: string,
+  focus = true,
 ): ((position: { row: number; col: number } | null) => string) | null {
   const positioned = members
     .map(memberPosition)
@@ -2701,7 +2711,9 @@ function carveTeamGrid(
   const seed = layout.nodes[seedPaneId];
   const seedHadTabs =
     seed?.kind === "leaf" && paneTabs(seed, "a").length + paneTabs(seed, "b").length > 0;
+  const focusedPaneId = layout.activePaneId;
   const cells = buildSplitGrid(seedPaneId, rows, cols);
+  if (!focus) layout.activePaneId = focusedPaneId;
   const occupied = new Set(positioned.map((p) => p.row * cols + p.col));
   // An unpositioned member in a positioned team shares cell 0 (the
   // dialog's fallback), so cell 0 counts as occupied for the host move.
@@ -2724,29 +2736,34 @@ function surfaceTeamSpawn(
   group: string,
   members: SpawnedTeamMember[],
   destination: ResolvedTabDestination,
+  focus = true,
 ): void {
-  const paneForPosition = carveTeamGrid(members, destination.paneId);
+  const paneForPosition = carveTeamGrid(members, destination.paneId, focus);
   let opened = 0;
   let leadPaneId: string | null = null;
+  let leadTabId: string | null = null;
   for (const m of members) {
     if (!m || typeof m.session_id !== "string" || !m.session_id) continue;
     const paneId = paneForPosition
       ? paneForPosition(memberPosition(m))
       : destination.paneId;
-    openTerminalInPane(paneId, {
+    const tab = openTerminalInPane(paneId, {
       sessionId: m.session_id,
       title: typeof m.tab_name === "string" && m.tab_name ? m.tab_name : undefined,
       group: group || undefined,
       side: destination.side,
+      focus,
     });
+    if (!tab) continue;
     leadPaneId ??= paneId;
+    leadTabId ??= tab.id;
     opened += 1;
   }
   if (opened > 0) {
     // The server pushes lead-first; a grid build walks the active pane to
     // the bottom-right cell, so land focus back on the lead's pane (the
     // dialog restores focus to the lead the same way).
-    if (paneForPosition && leadPaneId) focusPane(leadPaneId, destination.side);
+    if (focus && leadPaneId && leadTabId) selectTabInPane(leadPaneId, leadTabId);
     setTransientStatus(`team: opened ${opened} terminal(s)`);
     scheduleSessionSave();
   }
@@ -5160,11 +5177,12 @@ export const graphReloadSignal = $state<{ nonce: number; paths: string[] }>({
 function openGraphAtDestination(
   opts: OpenGraphOptions,
   destination?: ResolvedTabDestination,
+  focus = true,
 ): void {
   if (destination) {
-    openGraphInPane(destination.paneId, { ...opts, side: destination.side });
+    openGraphInPane(destination.paneId, { ...opts, side: destination.side, focus });
   } else {
-    openGraphInActivePane(opts);
+    openGraphInActivePane({ ...opts, focus });
   }
 }
 
@@ -5200,8 +5218,9 @@ export function openGraphWithContext(ctx: SpawnContext): void {
 /** Open the graph on the workspace's own node. */
 export function openGraphForWorkspace(
   destination?: ResolvedTabDestination,
+  focus = true,
 ): void {
-  openGraphAtDestination(directorySelection(""), destination);
+  openGraphAtDestination(directorySelection(""), destination, focus);
   scheduleSessionSave();
 }
 
@@ -5218,8 +5237,9 @@ export function openGraphAtNode(nodeId: string): void {
 export function openGraphForFile(
   path: string,
   destination?: ResolvedTabDestination,
+  focus = true,
 ): void {
-  openGraphAtDestination(nodeSelection(path), destination);
+  openGraphAtDestination(nodeSelection(path), destination, focus);
   scheduleSessionSave();
 }
 
@@ -5235,8 +5255,9 @@ export function openFsGraphForFile(path: string): void {
 export function openGraphForDirectory(
   path: string,
   destination?: ResolvedTabDestination,
+  focus = true,
 ): void {
-  openGraphAtDestination(directorySelection(path), destination);
+  openGraphAtDestination(directorySelection(path), destination, focus);
   scheduleSessionSave();
 }
 
@@ -5287,6 +5308,7 @@ export function openGraphForLanguage(language: string): void {
 export function openGraphFromLink(
   link: string,
   destination?: ResolvedTabDestination,
+  focus = true,
 ): boolean {
   const parsed = parseGraphLink(link);
   if (!parsed) return false;
@@ -5295,7 +5317,7 @@ export function openGraphFromLink(
     filters: parsed.filters,
     pendingSelectId: parsed.selectedNodeId,
     expanded: parsed.expanded,
-  }, destination);
+  }, destination, focus);
   scheduleSessionSave();
   return true;
 }
@@ -5320,6 +5342,7 @@ export function revealPathInBrowser(
     enter?: boolean;
     inspectorOpen?: boolean;
     destination?: ResolvedTabDestination;
+    focus?: boolean;
   } = {},
 ): BrowserTab {
   // A workspace's draft has no row to land on: the browser opens on the
@@ -5339,6 +5362,7 @@ export function revealPathInBrowser(
   const browserOpts = {
     ...(isRoot ? {} : { select: path }),
     ...(opts.destination ? { side: opts.destination.side } : {}),
+    focus: opts.focus,
   };
   const tab = opts.destination
     ? openBrowserInPane(opts.destination.paneId, browserOpts)
@@ -5347,9 +5371,11 @@ export function revealPathInBrowser(
   tab.inspectorOpen = opts.inspectorOpen ?? true;
   tab.showWorkspace = isRoot;
   tab.expanded = expanded.length > 0 ? expanded : undefined;
-  fbActivateInstance(`fb-tab-${tab.id}`);
-  fbSelectSingle(isRoot ? null : path);
-  browserSelection.showWorkspace = isRoot;
+  const instanceId = `fb-tab-${tab.id}`;
+  const instance = ensureFbTreeInstance(instanceId);
+  fbActivateInstance(instanceId, opts.focus);
+  fbSelectSingle(isRoot ? null : path, instance.selection);
+  instance.selection.showWorkspace = isRoot;
   const map = treeExpanded.map;
   map[""] = true;
   for (const e of expanded) map[e] = true;
@@ -5631,9 +5657,9 @@ export const browserSelection: BrowserSelectionState = {
   set showWorkspace(value) { activeBrowserSelection().showWorkspace = value; },
 };
 
-export function fbActivateInstance(id: string): void {
+export function fbActivateInstance(id: string, focus = true): void {
   ensureFbTreeInstance(id);
-  browserFocus.instanceId = id;
+  if (focus) browserFocus.instanceId = id;
 }
 
 export function fbActiveInstanceId(): string | null {

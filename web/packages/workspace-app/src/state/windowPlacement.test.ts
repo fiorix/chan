@@ -10,12 +10,18 @@ import {
 } from "./store.svelte";
 import {
   cancelPaneMode,
+  buildSplitGrid,
   layout,
+  openBrowserInPane,
+  openDashboardInPane,
+  openGraphInPane,
+  openTerminalInPane,
   paneActiveTabId,
   paneSide,
   paneTabs,
   resolveTabDestination,
   setTerminalSession,
+  splitActive,
   type DashboardTab,
   type LeafNode,
   type TerminalTab,
@@ -120,13 +126,14 @@ describe("queued window command placement", () => {
     });
 
     const destination = { pane_id: "pane-right", side: "b" };
-    dispatch({ command: "open_file", path: "README.md", destination });
-    dispatch({ command: "open_browser", path: "", destination });
-    dispatch({ command: "open_graph", path: "notes", is_dir: true, destination });
+    dispatch({ command: "open_file", path: "README.md", destination, focus: true });
+    dispatch({ command: "open_browser", path: "", destination, focus: true });
+    dispatch({ command: "open_graph", path: "notes", is_dir: true, destination, focus: true });
     dispatch({
       command: "open_graph_link",
       link: "chan://graph?s=workspace&m=s&f=2ltmaifds",
       destination,
+      focus: true,
     });
     dispatch({
       command: "open_term_new",
@@ -135,12 +142,14 @@ describe("queued window command placement", () => {
       spawn_command: "./run-my-agent.sh",
       env: { CHAN_AGENT: "codex" },
       destination,
+      focus: true,
     });
     dispatch({
       command: "open_dashboard",
       carousel_index: 1,
       carousel_off: true,
       destination,
+      focus: true,
     });
     dispatch({
       command: "team_spawned",
@@ -150,6 +159,7 @@ describe("queued window command placement", () => {
         { tab_name: "worker", session_id: "session-worker" },
       ],
       destination,
+      focus: true,
     });
 
     await vi.waitFor(() => {
@@ -168,10 +178,10 @@ describe("queued window command placement", () => {
     expect(target.tabs).toHaveLength(0);
     expect(paneSide(target)).toBe("b");
     expect(layout.activePaneId).toBe(target.id);
-    expect(paneActiveTabId(target, "b")).toBe(paneTabs(target, "b").at(-1)?.id);
     expect(browserSelection.path).toBeNull();
     const terminals = paneTabs(target, "b").filter((tab) => tab.kind === "terminal");
     expect(terminals.map((tab) => tab.title)).toEqual(["build", "lead", "worker"]);
+    expect(paneActiveTabId(target, "b")).toBe(terminals[1]?.id);
     expect(terminals[0]).toMatchObject({
       spawnCommand: "./run-my-agent.sh",
       spawnEnv: { CHAN_AGENT: "codex" },
@@ -277,6 +287,7 @@ describe("team spawn grid placement", () => {
     seedHostTerminal("pane-reset");
     dispatch({
       command: "team_spawned",
+      focus: true,
       group: "team-1",
       members: [
         { tab_name: "lead", session_id: "s-lead", position: { row: 0, col: 0 } },
@@ -340,6 +351,58 @@ describe("team spawn grid placement", () => {
 });
 
 describe("pane command semantics", () => {
+  test("direct new-tab creators retain their foreground defaults", () => {
+    setTwoPaneLayout();
+    for (const create of [
+      () => openTerminalInPane("pane-right", { side: "b" }),
+      () => openBrowserInPane("pane-right", { side: "b" }),
+      () => openGraphInPane("pane-right", { side: "b" }),
+      () => openDashboardInPane("pane-right", { side: "b" }),
+    ]) {
+      layout.activePaneId = "pane-left";
+      create();
+      const target = leaf("pane-right");
+      expect(layout.activePaneId).toBe(target.id);
+      expect(target.side).toBe("b");
+      expect(paneActiveTabId(target, "b")).toBe(paneTabs(target, "b").at(-1)?.id);
+    }
+  });
+
+  test("direct splitActive and buildSplitGrid keep their foreground defaults", () => {
+    setTwoPaneLayout();
+    splitActive("row");
+    const splitId = layout.activePaneId;
+    expect(splitId).not.toBe("pane-left");
+    const cells = buildSplitGrid(splitId, 2, 2);
+    expect(cells).toHaveLength(4);
+    expect(layout.activePaneId).toBe(cells[3]);
+  });
+
+  test("swap of two unfocused panes leaves the caller's content focused", async () => {
+    window.history.replaceState(null, "", "/?w=window-a");
+    __testSetBootstrapHydrated(false);
+    const panes = ["caller", "source", "other"].map((id) => ({
+      kind: "leaf" as const,
+      id,
+      tabs: [{ kind: "dashboard" as const, id: `tab-${id}`, title: id }],
+      activeTabId: `tab-${id}`,
+    }));
+    layout.nodes = {
+      root: { kind: "split", id: "root", direction: "row", a: "caller", b: "rest", ratio: 0.5 },
+      rest: { kind: "split", id: "rest", direction: "row", a: "source", b: "other", ratio: 0.5 },
+      ...Object.fromEntries(panes.map((pane) => [pane.id, pane])),
+    };
+    layout.rootId = "root";
+    layout.activePaneId = "caller";
+    const reply = vi.spyOn(api, "windowReply").mockResolvedValue(undefined);
+    dispatch({ command: "pane_exec", request_id: "swap-unfocused", op: { kind: "swap", pane_id: "source", other_pane_id: "other" } });
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1));
+    expect(layout.activePaneId).toBe("caller");
+    expect(leaf("caller").activeTabId).toBe("tab-caller");
+    expect(leaf("source").activeTabId).toBe("tab-other");
+    expect(leaf("other").activeTabId).toBe("tab-source");
+  });
+
   test("reports both sides, including an explicit empty side", async () => {
     window.history.replaceState(null, "", "/?w=window-a");
     setTwoPaneLayout();
@@ -464,12 +527,12 @@ describe("pane command semantics", () => {
     expect(paneTabs(leaf("pane-right"), "a").map((tab) => tab.id)).toEqual(["left-tab"]);
     expect(leaf("pane-left").theme).toBe("dark");
     expect(leaf("pane-right").theme).toBe("light");
-    expect(layout.activePaneId).toBe("pane-right");
+    expect(layout.activePaneId).toBe("pane-left");
 
     dispatch({
       command: "pane_exec",
       request_id: "request-split",
-      op: { kind: "split", pane_id: "pane-left", dir: "right" },
+      op: { kind: "split", pane_id: "pane-left", dir: "right", focus: true },
     });
     await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(5));
     const splitReply = reply.mock.calls[4]![0].payload as {
@@ -515,7 +578,7 @@ describe("pane command semantics", () => {
       window_id: "window-a",
       command: "pane_exec",
       request_id: "request-terminal-split",
-      op: { kind: "split", pane_id: "pane-left", dir: "bottom" },
+      op: { kind: "split", pane_id: "pane-left", dir: "bottom", focus: true },
     } as unknown as Parameters<typeof freshStore.onWatchEvent>[0]);
 
     await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1));

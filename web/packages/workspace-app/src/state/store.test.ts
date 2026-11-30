@@ -37,6 +37,7 @@ import {
 import {
   activePane,
   layout,
+  tabFocusPulse,
   paneMode,
   closeFileTabAfterMove,
   closeTab,
@@ -958,6 +959,7 @@ describe("window commands", () => {
 
   test.each(backgroundOpenCases)("%s keeps the pane, tab and visible side with focus omitted", async (command, fields) => {
     setTwoPaneFocusLayout();
+    const pulse = tabFocusPulse.value;
     onWatchEvent({
       type: "window_command", window_id: "window-a", command, ...fields,
       destination: { pane_id: "pane-target", side: "b" },
@@ -971,6 +973,22 @@ describe("window commands", () => {
     expect(target.activeTabId).toBe("target-a");
     expect(target.bActiveTabId).toBe("target-b");
     expect(target.side).toBe("a");
+    expect(tabFocusPulse.value).toBe(pulse);
+  });
+
+  test("a background tab on an empty side is shown there without taking pane focus", async () => {
+    setTwoPaneFocusLayout();
+    const target = layout.nodes["pane-target"] as LeafNode;
+    target.bTabs = [];
+    target.bActiveTabId = null;
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "open_term_new",
+      destination: { pane_id: target.id, side: "b" },
+    });
+    await vi.waitFor(() => expect(target.bTabs).toHaveLength(1));
+    expect(target.bActiveTabId).toBe(target.bTabs?.[0]?.id);
+    expect(target.side).toBe("a");
+    expect(layout.activePaneId).toBe("pane-caller");
   });
 
   test.each(backgroundOpenCases)("%s activates the new tab when focus is true", async (command, fields) => {
@@ -1017,6 +1035,7 @@ describe("window commands", () => {
       command: "open_browser",
       path: "notes/sub",
       enter: true,
+      focus: true,
     });
 
     expect(browserSelection.path).toBe("notes/sub");
@@ -1042,6 +1061,7 @@ describe("window commands", () => {
       command: "open_browser",
       path: "notes",
       select: "notes/archive.bin",
+      focus: true,
     });
 
     expect(viewerSpy).toHaveBeenCalledOnce();
@@ -1063,6 +1083,7 @@ describe("window commands", () => {
       window_id: "window-a",
       command: "open_graph_link",
       link,
+      focus: true,
     });
 
     const tab = activePane().tabs.at(-1);
