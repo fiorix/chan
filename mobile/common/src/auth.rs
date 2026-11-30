@@ -1,4 +1,4 @@
-//! Gateway sign-in plus keychain-backed PAT storage for the mobile
+//! Gateway sign-in plus platform-backed PAT storage for the mobile
 //! leg: the authorize page runs in an authentication session, the
 //! session intercepts the `chan://auth/callback` navigation in-process,
 //! and the captured query settles here.

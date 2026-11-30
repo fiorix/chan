@@ -1,4 +1,4 @@
-//! Connected-devserver window feed (`/api/library/windows/watch`) for `chan-ios`.
+//! Connected-devserver window feed (`/api/library/windows/watch`) for mobile.
 //!
 //! Streams window and tmux updates from a connected gateway devserver and
 //! measures round-trip reply times and missed pings through

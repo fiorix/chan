@@ -1,19 +1,11 @@
-//! Chan for iOS as a library: the Tauri mobile entry point plus the
-//! shared mobile modules live here so both the app binary and the
-//! staticlib the Xcode project links (`libapp.a`) build from one root.
+//! Shared mobile runtime for the iOS and Android app crates.
 //!
-//! The crate is the desktop's loopback stack narrowed to one webview:
-//! the embedded chan-server host and launcher, the gateway and
-//! devserver connection flows, and the OAuth leg, without the desktop's
-//! window watcher, menus, updater, CLI personalities, or handoff
-//! socket. Module docs carry the per-area story.
+//! This crate owns the single-WebView loopback launcher, gateway and devserver flows, WireGuard transport, OAuth settlement, and IPC. Platform crates supply their Tauri context, ACL resources, and native adapters.
 
-// The boot that roots this crate's call graph (`ios::run`, the invoke
-// table, the window-ops consumer) compiles only for iOS, so on host
-// targets - which exist so the workspace check, test, and clippy gates
-// cover the crate - much of the graph has no caller. Keep the host
-// gates quiet without weakening the iOS build's own dead-code checks.
-#![cfg_attr(not(target_os = "ios"), allow(dead_code))]
+// Platform entry points root the runtime call graph only on mobile targets.
+// Host targets exist for workspace checks and tests, so unused runtime paths
+// are expected there without weakening mobile dead-code checks.
+#![cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 
 pub(crate) mod auth;
 mod boot;

@@ -1,4 +1,4 @@
-//! Process-wide state for the iOS app, plus the connected-devserver
+//! Process-wide state for a mobile app, plus the connected-devserver
 //! feed the embedded host merges into the launcher surface.
 //!
 //! One `Arc<AppState>` is built at boot over the shared config store and
@@ -6,7 +6,7 @@
 //! task; background runtime owners need the same handle Tauri commands
 //! get, which is why the state is shared by `Arc` rather than owned by
 //! the builder. The desktop's watcher, window-geometry, handoff, and
-//! updater state has no iOS counterpart (single webview, OS-owned
+//! updater state has no mobile counterpart (single webview, OS-owned
 //! lifecycle) and is not carried here.
 
 use std::collections::{HashMap, HashSet};
