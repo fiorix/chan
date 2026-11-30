@@ -82,6 +82,9 @@ export const FAULT_NAMES = [
     "app-toml-table-syntax",
     "overlay-debug-manifest",
     "overlay-release-netsec",
+    "overlay-main-xml-qualified-netsec",
+    "overlay-debug-xml-qualified-netsec",
+    "overlay-main-xml-qualified-backup",
     "tauri-csp-mismatch",
     "tauri-version-mismatch",
     "tauri-min-sdk-low",
@@ -842,29 +845,35 @@ export function validateAppTomlParity(androidPerms, iosPerms) {
 export function validateSourceSetsNoSecurityOverlays(androidAppSrcDir) {
     assert.ok(existsSync(androidAppSrcDir), `Android app src directory missing at ${androidAppSrcDir}`);
     const forbidden = [];
-    const walk = (dir, relBase) => {
+    const walk = (dir, relBase, isMain) => {
         for (const entry of readdirSync(dir)) {
             const full = join(dir, entry);
             const rel = relBase ? `${relBase}/${entry}` : entry;
             const st = statSync(full);
             if (st.isDirectory()) {
-                walk(full, rel);
-            } else if (entry === "AndroidManifest.xml" || /(?:^|\/)res\/xml\/[^/]+\.xml$/i.test(rel)) {
+                if (/(?:^|\/)res\/xml-[^/]+$/i.test(rel)) {
+                    forbidden.push(rel);
+                    continue;
+                }
+                walk(full, rel, isMain);
+            } else if (
+                !isMain &&
+                (entry === "AndroidManifest.xml" || /(?:^|\/)res\/xml(?:-[^/]+)?\/[^/]+\.xml$/i.test(rel))
+            ) {
                 forbidden.push(rel);
             }
         }
     };
     for (const sourceSet of readdirSync(androidAppSrcDir)) {
-        if (sourceSet === "main") continue;
         const full = join(androidAppSrcDir, sourceSet);
         if (statSync(full).isDirectory()) {
-            walk(full, sourceSet);
+            walk(full, sourceSet, sourceSet === "main");
         }
     }
     assert.deepEqual(
         sortedCopy(forbidden),
         [],
-        `forbidden manifest or res/xml security overlay outside src/main: ${forbidden.join(", ")}`,
+        `forbidden manifest overlay or qualified/non-main res/xml security resource: ${forbidden.join(", ")}`,
     );
 }
 
@@ -1312,6 +1321,38 @@ dependencies {
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>
+`,
+            };
+            break;
+        case "overlay-main-xml-qualified-netsec":
+            extraOverlayFile = {
+                relPath: "gen/android/app/src/main/res/xml-v29/network_security_config.xml",
+                content: `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
+`,
+            };
+            break;
+        case "overlay-debug-xml-qualified-netsec":
+            extraOverlayFile = {
+                relPath: "gen/android/app/src/debug/res/xml-v29/network_security_config.xml",
+                content: `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
+`,
+            };
+            break;
+        case "overlay-main-xml-qualified-backup":
+            extraOverlayFile = {
+                relPath: "gen/android/app/src/main/res/xml-v31/data_extraction_rules.xml",
+                content: `<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="." />
+    </cloud-backup>
+</data-extraction-rules>
 `,
             };
             break;

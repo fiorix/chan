@@ -86,7 +86,7 @@ test("baseline fixture repo passes tiers 1, 2, and 3 cleanly with exit 0", () =>
 });
 
 test("every injected static file fault in FAULT_NAMES makes the contract matrix exit 1", () => {
-    assert.equal(FAULT_NAMES.length, 48, "expected all 48 named static-file faults");
+    assert.equal(FAULT_NAMES.length, 51, "expected all 51 named static-file faults");
     for (const fault of FAULT_NAMES) {
         withTempDir((dir) => {
             writeFixtureRepo(dir, { fault });
