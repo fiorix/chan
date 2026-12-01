@@ -4053,8 +4053,7 @@ export function persistStateToHash({ exiting = false }: { exiting?: boolean } = 
     hashDebounceTimer = null;
   }
   const cliReloadBits: number[] = [];
-  const ser = serializeLayout({ cliReloadBits });
-  if (sessionDiscarded) cliReloadBits.length = 0;
+  const ser = sessionDiscarded ? null : serializeLayout({ cliReloadBits });
   const url = new URL(window.location.href);
   const params = hashParams();
   // Keep shared links limited to the state this app restores.
@@ -4070,7 +4069,7 @@ export function persistStateToHash({ exiting = false }: { exiting?: boolean } = 
   // ---- overlay keys: presence = open ------------------------
   // Search is the only overlay persisted here; graph and browser tabs
   // persist via the layout `s` key above.
-  if (searchPanel.open) {
+  if (!sessionDiscarded && searchPanel.open) {
     const ins = searchPanel.inspectorOpen ? "1" : "0";
     params.set(HASH_SEARCH, `${ins}:${searchPanel.query ?? ""}`);
   } else {
@@ -4810,6 +4809,7 @@ export function discardWindowSessionLocal(): void {
   writeLayoutReloadSnapshot(null);
   writeCliReloadBits("", []);
   seedSessionSnapshot("");
+  persistStateToHash();
 }
 
 /// Keep a window whose native close failed usable; ended terminals stay ended.
