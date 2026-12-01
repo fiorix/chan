@@ -317,7 +317,7 @@ describe("keys", () => {
     },
   );
 
-  test("the handler ghostty calls inverts chan's answer: copy is claimed, paste stays native", async () => {
+  test("the widget's custom key handler claims copy and leaves paste native", async () => {
     const { term, socket } = await mountGhostty();
     await output(socket, "chosen");
     term.select(0, 0, 6);

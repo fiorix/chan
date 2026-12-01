@@ -3596,9 +3596,9 @@ impl Registry {
             // resuming echoes NO generation -- its `since` (the SPA's
             // `Some(0)`) is honored as sent so a ring overflow still surfaces
             // via `missed_bytes`. The session frame does not say which arm
-            // was taken: the workspace app's `TerminalTab.svelte` reads this
-            // rule again to know whether a session frame continues its view
-            // (`continued`), so a change here changes that reading too.
+            // was taken: `web/packages/workspace-app/src/terminal/attachReplay.ts`
+            // reads this rule again to know whether a session frame continues
+            // its view (`continued`), so a change here changes that reading too.
             let resume = |session: &Session| match client_generation {
                 Some(g) if session.generation() == g => match since {
                     Some(cursor) if cursor > 0 => Resume::Live(cursor),
@@ -6481,8 +6481,9 @@ impl Session {
             // a cursor the ring has moved past, or a lossy-restore client's
             // cursor ahead of what the restore kept. A fresh view, dialed
             // at 0, has no such screen.
-            // TerminalTab.svelte's session-frame `reconciles` mirrors this
-            // classification, including a live socket's recovery. Change
+            // The session-frame `reconciles` in
+            // `web/packages/workspace-app/src/terminal/attachReplay.ts` mirrors
+            // this classification, including a live socket's recovery. Change
             // both predicates together when the resume rules change.
             let reconciles = missed_bytes > 0
                 && match resume {
