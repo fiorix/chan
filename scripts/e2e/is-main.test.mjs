@@ -1,14 +1,50 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMain } from "./is-main.mjs";
 
 const E2E_DIR = dirname(fileURLToPath(import.meta.url));
 const SELF_PATH = fileURLToPath(import.meta.url);
+
+const GUARDED_CASES = [
+    { rel: "stub-identity.mjs", args: [], expectedRc: 2, expectText: "usage: stub-identity.mjs" },
+    { rel: "wireguard-enrollment-oracle.mjs", args: [], expectedRc: 1, expectText: "wireguard-enrollment-oracle: usage:" },
+    { rel: "android/android-contract-matrix.mjs", args: ["--bogus"], expectedRc: 2, expectText: "unknown arg: --bogus" },
+    { rel: "android/android-mock-gateway.mjs", args: [], expectedRc: 2, expectText: "--tls-cert and --tls-key are required" },
+    { rel: "android/mock-terminal-server.mjs", args: [], expectedRc: 2, expectText: "--dist directory missing" },
+    { rel: "android/emulator-smoke-oracle.mjs", args: [], expectedRc: 1, expectText: "emulator-smoke-oracle: usage:" },
+    { rel: "android/emulator-cdp-driver.mjs", args: [], expectedRc: 2, expectText: "usage: emulator-cdp-driver.mjs" },
+    { rel: "browser-smoke/lib/terminal-fixture.mjs", args: [], expectedRc: 1, expectText: "terminal fixture: PTY_REQUIRED" },
+    { rel: "ios/mock-gateway.mjs", args: ["--bogus"], expectedRc: 2, expectText: "unknown option: --bogus" },
+    { rel: "ios/sim-smoke-oracle.mjs", args: [], expectedRc: 1, expectText: "sim-smoke-oracle: usage:" },
+    { rel: "ios/ios-wireguard-oracle.mjs", args: [], expectedRc: 1, expectText: "ios-wireguard-oracle: usage:" },
+    { rel: "terminal-pixels/build-ghostty.mjs", args: [], expectedRc: 2, expectText: "usage: build-ghostty.mjs" },
+    { rel: "desktop-observations/terminal-size-reader.mjs", args: ["--preflight"], expectedRc: 0, expectText: '"control":"passed"' },
+    { rel: "desktop-observations/reload-after-network-kill.mjs", args: ["--bogus"], expectedRc: 1, expectText: "Unknown option '--bogus'" },
+    { rel: "desktop-observations/survey-links-native.mjs", args: ["--bogus"], expectedRc: 1, expectText: "Unknown option '--bogus'" },
+];
+
+function findIsMainImporters(dir) {
+    const found = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+            found.push(...findIsMainImporters(full));
+        } else if (entry.isFile() && entry.name.endsWith(".mjs")) {
+            const rel = relative(E2E_DIR, full).split("\\").join("/");
+            if (rel === "is-main.mjs" || rel === "is-main.test.mjs") continue;
+            const text = readFileSync(full, "utf8");
+            if (/\bfrom\s+["'][^"']*\/is-main\.mjs["']/.test(text)) {
+                found.push(rel);
+            }
+        }
+    }
+    return found.sort();
+}
 
 test("isMain matches canonical, symlinked directory, and symlinked file paths", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "chan-is-main-"));
@@ -30,30 +66,19 @@ test("isMain matches canonical, symlinked directory, and symlinked file paths", 
     }
 });
 
-test("e2e scripts run their main entrypoint through a symlinked directory", () => {
-    const cases = [
-        { rel: "stub-identity.mjs", args: [], expectedRc: 2, expectText: "usage: stub-identity.mjs" },
-        { rel: "wireguard-enrollment-oracle.mjs", args: [], expectedRc: 1, expectText: "wireguard-enrollment-oracle: usage:" },
-        { rel: "android/android-contract-matrix.mjs", args: ["--bogus"], expectedRc: 2, expectText: "unknown arg: --bogus" },
-        { rel: "android/android-mock-gateway.mjs", args: [], expectedRc: 2, expectText: "--tls-cert and --tls-key are required" },
-        { rel: "android/mock-terminal-server.mjs", args: [], expectedRc: 2, expectText: "--dist directory missing" },
-        { rel: "android/emulator-smoke-oracle.mjs", args: [], expectedRc: 1, expectText: "emulator-smoke-oracle: usage:" },
-        { rel: "android/emulator-cdp-driver.mjs", args: [], expectedRc: 2, expectText: "usage: emulator-cdp-driver.mjs" },
-        { rel: "ios/mock-gateway.mjs", args: ["--bogus"], expectedRc: 2, expectText: "unknown option: --bogus" },
-        { rel: "ios/sim-smoke-oracle.mjs", args: [], expectedRc: 1, expectText: "sim-smoke-oracle: usage:" },
-        { rel: "ios/ios-wireguard-oracle.mjs", args: [], expectedRc: 1, expectText: "ios-wireguard-oracle: usage:" },
-        { rel: "terminal-pixels/build-ghostty.mjs", args: [], expectedRc: 2, expectText: "usage: build-ghostty.mjs" },
-        { rel: "desktop-observations/terminal-size-reader.mjs", args: ["--preflight"], expectedRc: 0, expectText: '"control":"passed"' },
-        { rel: "desktop-observations/reload-after-network-kill.mjs", args: ["--bogus"], expectedRc: 1, expectText: "Unknown option '--bogus'" },
-        { rel: "desktop-observations/survey-links-native.mjs", args: ["--bogus"], expectedRc: 1, expectText: "Unknown option '--bogus'" },
-    ];
+test("guarded case list matches every script under scripts/e2e importing is-main.mjs", () => {
+    const listed = GUARDED_CASES.map((item) => item.rel).sort();
+    const importers = findIsMainImporters(E2E_DIR);
+    assert.deepEqual(listed, importers);
+});
 
+test("e2e scripts run their main entrypoint through a symlinked directory", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "chan-e2e-symlink-"));
     try {
         const linkedDir = join(tempDir, "e2e-link");
         symlinkSync(E2E_DIR, linkedDir);
 
-        for (const item of cases) {
+        for (const item of GUARDED_CASES) {
             const realRes = spawnSync(process.execPath, [join(E2E_DIR, item.rel), ...item.args], { encoding: "utf8" });
             const symRes = spawnSync(process.execPath, [join(linkedDir, item.rel), ...item.args], { encoding: "utf8" });
             const realOut = `${realRes.stdout}${realRes.stderr}`;

@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { open } from "node:fs/promises";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../../is-main.mjs";
 
 const error = (code) => Object.assign(new Error(code), { code });
 const fixturePath = fileURLToPath(import.meta.url);
@@ -182,7 +183,7 @@ export async function runTerminalFixture({ port, token, logPath, input = process
   }
 }
 
-if (process.argv[1] === fixturePath) {
+if (isMain(import.meta.url)) {
   runTerminalFixture({ port: Number(process.env.TERMINAL_FIXTURE_PORT), token: process.env.TERMINAL_FIXTURE_TOKEN,
     logPath: process.env.TERMINAL_FIXTURE_LOG }).catch((reason) => {
     process.stderr.write(`terminal fixture: ${reason.code ?? "FAILED"}\n`); process.exitCode = 1;
