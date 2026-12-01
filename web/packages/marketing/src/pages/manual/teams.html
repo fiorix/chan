@@ -212,7 +212,7 @@ command = "codex"</code></pre>
     <summary>Details and limits</summary>
     <ul>
       <li>chan asks nothing before an agent writes; writes apply immediately.</li>
-      <li>Every path stays inside the workspace. <code>write_file</code> takes editable text files only, and a new file is capped at 2 MiB.</li>
+      <li>Every path stays inside the workspace. <code>write_file</code> takes editable text files only, up to 2 MiB per write.</li>
       <li>Only your own user account can reach the socket.</li>
       <li>There are no tools for terminals, panes, or windows. <code>cs</code> does that, and <code>cs search</code>, <code>cs open</code>, and the rest work without MCP.</li>
       <li>A draft is out of reach until it is saved to the workspace (see <a href="/manual/prompt/#drafts">drafts</a>).</li>
