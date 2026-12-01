@@ -18,6 +18,8 @@ use std::path::Path;
 pub struct ProcessSupervision {
     #[cfg(target_os = "linux")]
     runtime_parent: Option<u32>,
+    #[cfg(target_os = "linux")]
+    parent_death_thread: Option<std::thread::ThreadId>,
 }
 
 /// The `FileDescriptorStoreMax` the canonical unit renders: two stored fds,

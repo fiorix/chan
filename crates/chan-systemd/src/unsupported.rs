@@ -32,6 +32,11 @@ impl crate::ProcessSupervision {
         Self::default()
     }
 
+    /// Non-Linux: no runtime parent to supervise.
+    pub fn arm_startup_parent_death(self) -> Result<Self> {
+        Ok(self)
+    }
+
     /// Non-Linux: no systemd notification.
     pub fn notify_ready(self) -> Result<()> {
         Ok(())

@@ -3286,7 +3286,8 @@ impl ServeLifetimeTasks {
 /// and serves.
 pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow::Result<()> {
     let supervision =
-        chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref());
+        chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref())
+            .arm_startup_parent_death()?;
     let fdstore_restore = fdstore::StartupRestore::take(supervision);
 
     let store = DevserverStore::at(devserver_config_path());
