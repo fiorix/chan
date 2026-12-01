@@ -25,6 +25,8 @@
 //! any number of requests to any number of destinations, which is why a
 //! transparent splice after the first request line would not do.
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -32,12 +34,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::{Either, Empty};
+use http_body_util::{Either, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1 as client;
 use hyper::ext::ReasonPhrase;
@@ -357,6 +360,7 @@ fn check_route(route: &ProxyRoute) -> io::Result<()> {
 pub struct ConnectProxy {
     local: SocketAddr,
     probe_key: Arc<hmac::Key>,
+    loopback_allowed: Arc<AtomicBool>,
     router: Arc<Router>,
     permits: Arc<Semaphore>,
     incoming: mpsc::UnboundedSender<Accepted>,
@@ -445,12 +449,13 @@ impl ConnectProxy {
         Self::bind_routed_inner(routes, bind, false).await
     }
 
-    /// Bind a routed proxy that always connects exact loopback authorities directly.
+    /// Bind a routed proxy that connects exact loopback authorities directly while loopback destinations are allowed.
     ///
     /// The exception is immutable and precedes routes and protected destinations:
     /// `localhost` (ASCII case-insensitive), `127.0.0.1`, and `::1` remain local.
     /// Other names and addresses are not exempt, even if they resolve or map to
-    /// loopback. Existing local connections keep this exception through updates.
+    /// loopback. Existing local connections keep this exception through route updates.
+    /// [`set_loopback_allowed`](Self::set_loopback_allowed) overrides the exception for subsequent requests.
     pub async fn bind_routed_with_loopback_bypass(
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
@@ -478,6 +483,7 @@ impl ConnectProxy {
             table.push((id, route));
         }
         let probe_key = Arc::new(probe_key(&SystemRandom::new())?);
+        let loopback_allowed = Arc::new(AtomicBool::new(true));
         let listener = TcpListener::bind(bind).await?;
         let local = listener.local_addr()?;
         let count = table.len();
@@ -492,12 +498,15 @@ impl ConnectProxy {
             }),
             #[cfg(test)]
             hooks: test_hooks.clone(),
+            #[cfg(test)]
+            test_resolver: RwLock::new(HashMap::new()),
         });
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let (incoming, incoming_rx) = mpsc::unbounded_channel();
         let supervisor = tokio::spawn(connection_supervisor(
             router.clone(),
             probe_key.clone(),
+            loopback_allowed.clone(),
             incoming_rx,
             #[cfg(test)]
             test_hooks.track_task(false),
@@ -519,6 +528,7 @@ impl ConnectProxy {
         Ok(ConnectProxy {
             local,
             probe_key,
+            loopback_allowed,
             router,
             permits,
             incoming,
@@ -536,7 +546,11 @@ impl ConnectProxy {
     }
 
     /// Allow or refuse loopback destinations on subsequent requests.
-    pub fn set_loopback_allowed(&self, _allowed: bool) {}
+    ///
+    /// This is read once for each request, including requests on existing keep-alive connections. A request already being routed completes under its earlier value; live connections are not closed. The local listener probe remains available while loopback destinations are refused.
+    pub fn set_loopback_allowed(&self, allowed: bool) {
+        self.loopback_allowed.store(allowed, Ordering::Release);
+    }
 
     /// Check that a fresh TCP connection to this proxy's local address is answered by this proxy instance.
     ///
@@ -1300,6 +1314,8 @@ struct Router {
     table: RwLock<Routing>,
     #[cfg(test)]
     hooks: Arc<TestHooks>,
+    #[cfg(test)]
+    test_resolver: RwLock<HashMap<String, Vec<IpAddr>>>,
 }
 
 struct Routing {
@@ -1543,6 +1559,7 @@ async fn accept_loop(mut run: ListenerRun) {
 async fn connection_supervisor(
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
+    loopback_allowed: Arc<AtomicBool>,
     mut incoming: mpsc::UnboundedReceiver<Accepted>,
     #[cfg(test)] _task: TaskGuard,
 ) {
@@ -1557,6 +1574,7 @@ async fn connection_supervisor(
                     connections.spawn(serve(
                         router.clone(),
                         probe_key.clone(),
+                        loopback_allowed.clone(),
                         accepted.socket,
                         accepted.peer,
                         accepted.permit,
@@ -1575,12 +1593,12 @@ async fn connection_supervisor(
     }
 }
 
-/// The body of a response to the client: nothing, for a CONNECT, a 101
+/// The body of a response to the client: local bytes for CONNECT, a 101
 /// or a refusal, or the destination's response body streamed through.
-type ResponseBody = Either<Empty<Bytes>, Incoming>;
+type ResponseBody = Either<Full<Bytes>, Incoming>;
 
 fn empty() -> ResponseBody {
-    Either::Left(Empty::new())
+    Either::Left(Full::new(Bytes::new()))
 }
 
 /// The connection to the destination, through a tunnel or direct, as one
@@ -1596,6 +1614,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 struct Connection {
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
+    loopback_allowed: Arc<AtomicBool>,
     local: SocketAddr,
     peer: SocketAddr,
     side: Mutex<JoinSet<()>>,
@@ -1605,6 +1624,7 @@ struct Connection {
 async fn serve(
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
+    loopback_allowed: Arc<AtomicBool>,
     client: TcpStream,
     peer: SocketAddr,
     _permit: OwnedSemaphorePermit,
@@ -1631,6 +1651,7 @@ async fn serve(
     let connection = Arc::new(Connection {
         router,
         probe_key,
+        loopback_allowed,
         local,
         peer,
         side: Mutex::new(JoinSet::new()),
@@ -1687,10 +1708,11 @@ impl Connection {
         if let Some(response) = self.probe(&request) {
             return response;
         }
+        let loopback_allowed = self.loopback_allowed.load(Ordering::Acquire);
         let result = if request.method() == Method::CONNECT {
-            self.connect(request).await
+            self.connect(request, loopback_allowed).await
         } else {
-            self.forward(request).await
+            self.forward(request, loopback_allowed).await
         };
         result.unwrap_or_else(|status| {
             tracing::debug!(peer = %self.peer, %status, "proxy request refused");
@@ -1767,9 +1789,10 @@ impl Connection {
     async fn connect(
         &self,
         mut request: Request<Incoming>,
+        loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
         let authority = connect_authority(request.uri()).ok_or(StatusCode::BAD_REQUEST)?;
-        let (upstream, target, route) = self.open(&authority).await?;
+        let (upstream, target, route) = self.open(&authority, loopback_allowed).await?;
         let client = hyper::upgrade::on(&mut request);
         let peer = self.peer;
         tracing::debug!(%peer, %target, route, "CONNECT established");
@@ -1794,13 +1817,40 @@ impl Connection {
     async fn forward(
         &self,
         mut request: Request<Incoming>,
+        loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
-        let (authority, origin_form) = forward_target(request.uri())?;
+        let (authority, origin_form) = match forward_target(request.uri()) {
+            Ok(target) => target,
+            Err(status) => {
+                if request.uri().scheme().is_none() && request.uri().authority().is_none() {
+                    if let Some(authority) = request
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| parse_authority(value, Some(80)))
+                    {
+                        if let Err(failure) = destination_policy(
+                            &self.router,
+                            &authority,
+                            self.local,
+                            loopback_allowed,
+                        )
+                        .await
+                        {
+                            if let Some(status) = failure.policy_status() {
+                                return Err(status);
+                            }
+                        }
+                    }
+                }
+                return Err(status);
+            }
+        };
         let version = request.version();
         // The client's upgrade handle is taken before the request moves on
         // to hyper's client, which has no use for it.
         let client_upgrade = wants_upgrade(&request).then(|| hyper::upgrade::on(&mut request));
-        let (upstream, target, route) = self.open(&authority).await?;
+        let (upstream, target, route) = self.open(&authority, loopback_allowed).await?;
         let (mut sender, upstream) = client::handshake(TokioIo::new(upstream))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -1873,17 +1923,26 @@ impl Connection {
     async fn open(
         &self,
         authority: &Authority,
+        loopback_allowed: bool,
     ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), StatusCode> {
         match timeout(
             CONNECT_TIMEOUT,
-            connect(&self.router, authority, &self.control),
+            connect(
+                &self.router,
+                authority,
+                &self.control,
+                self.local,
+                loopback_allowed,
+            ),
         )
         .await
         {
             Ok(Ok(opened)) => Ok(opened),
-            Ok(Err(e)) => {
-                tracing::debug!(peer = %self.peer, error = %e, "proxy destination unreachable");
-                Err(StatusCode::BAD_GATEWAY)
+            Ok(Err(failure)) => {
+                if let ConnectFailure::Io(e) = &failure {
+                    tracing::debug!(peer = %self.peer, error = %e, "proxy destination unreachable");
+                }
+                Err(failure.policy_status().unwrap_or(StatusCode::BAD_GATEWAY))
             }
             Err(_) => Err(StatusCode::GATEWAY_TIMEOUT),
         }
@@ -1904,12 +1963,22 @@ where
     }
 }
 
-/// The response a request is refused with: the status, no body and
-/// `Connection: close`, with nothing from the request in it. hyper adds
-/// the `Content-Length: 0` and closes the connection after it.
+/// The response a request is refused with: policy refusals have a plain
+/// body, other refusals are empty, and all close the client connection.
 fn refusal(status: StatusCode) -> Response<ResponseBody> {
-    let mut response = Response::new(empty());
+    let body = match status {
+        StatusCode::FORBIDDEN => "loopback destination is disabled\n",
+        StatusCode::LOOP_DETECTED => "proxy self-target is refused\n",
+        _ => "",
+    };
+    let mut response = Response::new(Either::Left(Full::new(Bytes::from(body))));
     *response.status_mut() = status;
+    if !body.is_empty() {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+    }
     response
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -2103,7 +2172,10 @@ async fn connect(
     router: &Arc<Router>,
     authority: &Authority,
     control: &Arc<ConnectionControl>,
-) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
+    let resolved = destination_policy(router, authority, local, loopback_allowed).await?;
     let initial = match authority.host {
         Host::Ip(ip) => vec![SocketAddr::new(ip, authority.port)],
         Host::Name(_) => Vec::new(),
@@ -2126,54 +2198,225 @@ async fn connect(
         (route, attempt)
     };
     if let Some(route) = route {
-        return route
+        check_selected_route(&route, authority.port, local, loopback_allowed)?;
+        return Ok(route
             .connect(
                 authority.port,
                 #[cfg(test)]
                 &router.hooks,
             )
-            .await;
+            .await?);
     }
     let attempt = attempt.expect("a possibly direct destination is registered");
     let addresses = match &authority.host {
         Host::Ip(_) => initial,
-        Host::Name(name) => tokio::net::lookup_host((name.as_str(), authority.port))
-            .await?
-            .collect(),
+        Host::Name(name) => match resolved {
+            Some(addresses) => addresses,
+            None => resolve_authority(router, name, authority.port).await?,
+        },
     };
-    connect_resolved(router, attempt, addresses, authority.port).await
+    connect_resolved_checked(
+        router,
+        attempt,
+        addresses,
+        authority.port,
+        Some((local, loopback_allowed)),
+    )
+    .await
 }
 
+#[derive(Debug)]
+enum ConnectFailure {
+    SelfTarget,
+    LoopbackDisabled,
+    Io(io::Error),
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SelfTarget => f.write_str("proxy self-target is refused"),
+            Self::LoopbackDisabled => f.write_str("loopback destination is disabled"),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<io::Error> for ConnectFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl ConnectFailure {
+    fn policy_status(&self) -> Option<StatusCode> {
+        match self {
+            Self::SelfTarget => Some(StatusCode::LOOP_DETECTED),
+            Self::LoopbackDisabled => Some(StatusCode::FORBIDDEN),
+            Self::Io(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Io(error) => error.kind(),
+            _ => io::ErrorKind::PermissionDenied,
+        }
+    }
+}
+
+fn check_selected_route(
+    route: &Routed,
+    port: u16,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<(), ConnectFailure> {
+    let ips: Vec<IpAddr> = match route {
+        Routed::Mapped(_, addresses) => addresses.clone(),
+        Routed::Address(_, address) => vec![address.ip()],
+    };
+    if port == local.port() && ips.iter().any(|ip| same_listener_ip(*ip, local.ip())) {
+        return Err(ConnectFailure::SelfTarget);
+    }
+    if !loopback_allowed && ips.iter().any(|ip| loopback_destination(*ip)) {
+        return Err(ConnectFailure::LoopbackDisabled);
+    }
+    Ok(())
+}
+
+fn loopback_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped()
+                .is_some_and(|mapped| mapped.is_loopback() || mapped.is_unspecified())
+                || ip.is_loopback()
+                || ip.is_unspecified()
+        }
+    }
+}
+
+fn same_listener_ip(target: IpAddr, local: IpAddr) -> bool {
+    fn normalize(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(ip)),
+            other => other,
+        }
+    }
+    let target = normalize(target);
+    target.is_unspecified() || target == normalize(local)
+}
+
+/// Return a single resolver snapshot for routing when policy needs DNS.
+/// Mapped names still work without host DNS, but their configured addresses
+/// are checked because that route can reach them without a host lookup.
+async fn destination_policy(
+    router: &Arc<Router>,
+    authority: &Authority,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
+    let mapped = router
+        .table
+        .read()
+        .mapped(&authority.host)
+        .map(|(_, addresses)| addresses);
+    let resolved = match &authority.host {
+        Host::Ip(ip) => Some(vec![SocketAddr::new(*ip, authority.port)]),
+        Host::Name(name) if !loopback_allowed || authority.port == local.port() => {
+            match resolve_authority(router, name, authority.port).await {
+                Ok(addresses) => Some(addresses),
+                Err(_) if mapped.is_some() => Some(Vec::new()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Host::Name(_) => None,
+    };
+    let targets = resolved
+        .iter()
+        .flat_map(|addresses| addresses.iter().map(|address| address.ip()))
+        .chain(
+            mapped
+                .iter()
+                .flat_map(|addresses| addresses.iter().copied()),
+        );
+    let target_ips: Vec<IpAddr> = targets.collect();
+    if authority.port == local.port()
+        && target_ips
+            .iter()
+            .any(|ip| same_listener_ip(*ip, local.ip()))
+    {
+        return Err(ConnectFailure::SelfTarget);
+    }
+    if !loopback_allowed
+        && (matches!(&authority.host, Host::Name(name) if name.trim_end_matches('.').eq_ignore_ascii_case("localhost"))
+            || target_ips.iter().any(|ip| loopback_destination(*ip)))
+    {
+        return Err(ConnectFailure::LoopbackDisabled);
+    }
+    Ok(resolved.filter(|_| matches!(&authority.host, Host::Name(_))))
+}
+
+async fn resolve_authority(_router: &Router, name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(addresses) = _router.test_resolver.read().get(name).cloned() {
+        return Ok(addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
+    }
+    Ok(tokio::net::lookup_host((name, port)).await?.collect())
+}
+
+#[cfg(test)]
 async fn connect_resolved(
     router: &Arc<Router>,
     attempt: Arc<DirectAttempt>,
     addresses: Vec<SocketAddr>,
     port: u16,
-) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
+) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
+    connect_resolved_checked(router, attempt, addresses, port, None).await
+}
+
+async fn connect_resolved_checked(
+    router: &Arc<Router>,
+    attempt: Arc<DirectAttempt>,
+    addresses: Vec<SocketAddr>,
+    port: u16,
+    policy: Option<(SocketAddr, bool)>,
+) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the authority resolved to no address",
-        ));
+        )
+        .into());
     }
     let route = {
         let table = router.table.write();
         if attempt.connection.cancelled() {
-            return Err(protected_destination());
+            return Err(protected_destination().into());
         }
         let route = table.select(&attempt.host, &addresses)?;
+        if let (Some(route), Some((local, allowed))) = (&route, policy) {
+            check_selected_route(route, port, local, allowed)?;
+        }
         *attempt.addresses.lock() = addresses.clone();
         route
     };
     if let Some(route) = route {
         drop(attempt);
-        return route
+        return Ok(route
             .connect(
                 port,
                 #[cfg(test)]
                 &router.hooks,
             )
-            .await;
+            .await?);
     }
     let connecting = TcpStream::connect(addresses.as_slice());
     tokio::pin!(connecting);
@@ -2533,6 +2776,13 @@ mod tests {
 
         fn available_permits_for_test(&self) -> usize {
             self.permits.available_permits()
+        }
+
+        fn set_resolution_for_test(&self, name: &str, addresses: Vec<IpAddr>) {
+            self.router
+                .test_resolver
+                .write()
+                .insert(name.to_owned(), addresses);
         }
 
         fn try_acquire_permits_for_test(
@@ -2992,7 +3242,7 @@ mod tests {
         }
         // The other occupied slots are simulated with permits so this test
         // runs with the default 256-descriptor limit on macOS.
-        let _held = proxy
+        let held = proxy
             .try_acquire_permits_for_test((MAX_CONNECTIONS - 3) as u32)
             .unwrap();
         assert_eq!(proxy.accepted_count_for_test(), 2);
@@ -3013,7 +3263,7 @@ mod tests {
         );
         assert_eq!(proxy.accepted_count_for_test(), accepted);
         assert_eq!(proxy.bind_attempts_for_test(), binds);
-        drop(pairs.pop());
+        drop(held);
         timeout(WAIT, async {
             while proxy.available_permits_for_test() == 0 {
                 tokio::task::yield_now().await;
@@ -3027,6 +3277,8 @@ mod tests {
             .unwrap());
         let (client, upstream) = &mut pairs[0];
         ping(client, upstream).await;
+        let (client, upstream) = &mut pairs[1];
+        ping(client, upstream).await;
     }
 
     #[tokio::test]
@@ -3034,38 +3286,70 @@ mod tests {
         let (target, _server, mut seen) = recording_server("ok").await;
         let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
         let mut client = http_client::<Full<Bytes>>(proxy.local_addr()).await;
-        let request = || Request::builder().uri(format!("http://{target}/"))
-            .body(Full::default()).unwrap();
-        assert_eq!(client.send_request(request()).await.unwrap().status(), StatusCode::CREATED);
+        let request = || {
+            Request::builder()
+                .uri(format!("http://{target}/"))
+                .body(Full::default())
+                .unwrap()
+        };
+        let first = client.send_request(request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        first.into_body().collect().await.unwrap();
         seen.recv().await.unwrap();
         proxy.set_loopback_allowed(false);
         let response = client.send_request(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(response.headers()[header::CONNECTION], "close");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"loopback destination is disabled\n");
         assert!(seen.try_recv().is_err());
         proxy.set_loopback_allowed(true);
         let mut later = http_client::<Full<Bytes>>(proxy.local_addr()).await;
-        assert_eq!(later.send_request(request()).await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(
+            later.send_request(request()).await.unwrap().status(),
+            StatusCode::CREATED
+        );
         seen.recv().await.unwrap();
     }
 
     #[tokio::test]
     async fn own_address_is_refused_for_connect_and_http_forms() {
         let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        proxy.set_resolution_for_test("onbox.test", vec![proxy.local_addr().ip()]);
         let port = proxy.local_addr().port();
         for allowed in [true, false] {
             proxy.set_loopback_allowed(allowed);
             for target in [
-                format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr(), proxy.local_addr()),
+                format!(
+                    "CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                    proxy.local_addr(),
+                    proxy.local_addr()
+                ),
                 format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
-                format!("GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr(), proxy.local_addr()),
+                format!("CONNECT onbox.test:{port} HTTP/1.1\r\nHost: onbox.test:{port}\r\n\r\n"),
+                format!(
+                    "GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n",
+                    proxy.local_addr(),
+                    proxy.local_addr()
+                ),
                 format!("GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+                format!(
+                    "GET http://onbox.test:{port}/ HTTP/1.1\r\nHost: onbox.test:{port}\r\n\r\n"
+                ),
                 format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr()),
                 format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+                format!("GET / HTTP/1.1\r\nHost: onbox.test:{port}\r\n\r\n"),
             ] {
                 let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
                 stream.write_all(target.as_bytes()).await.unwrap();
-                let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+                let head = timeout(WAIT, read_head(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(status_of(&head), 508, "{target}");
                 assert!(headers_of(&head).contains(&"connection: close".to_owned()));
             }
@@ -3076,19 +3360,57 @@ mod tests {
     async fn loopback_switch_refuses_resolved_names_and_address_spellings() {
         for bypass in [false, true] {
             let proxy = if bypass {
-                ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback()).await.unwrap()
+                ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+                    .await
+                    .unwrap()
             } else {
                 ConnectProxy::bind(Vec::new(), loopback()).await.unwrap()
             };
             proxy.set_loopback_allowed(false);
-            for host in ["127.0.0.1", "127.0.0.2", "localhost", "localhost.", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "[::]"] {
+            proxy.set_resolution_for_test("onbox.test", vec!["127.0.0.1".parse().unwrap()]);
+            for host in [
+                "127.0.0.1",
+                "127.0.0.2",
+                "localhost",
+                "localhost.",
+                "onbox.test",
+                "[::1]",
+                "[::ffff:127.0.0.1]",
+                "0.0.0.0",
+                "[::]",
+            ] {
                 let target = format!("GET http://{host}:9/ HTTP/1.1\r\nHost: {host}:9\r\n\r\n");
                 let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
                 stream.write_all(target.as_bytes()).await.unwrap();
-                let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+                let head = timeout(WAIT, read_head(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(status_of(&head), 403, "{host}, bypass={bypass}");
             }
-            assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+            for host in ["2130706433", "0177.0.0.1", "0x7f000001"] {
+                let Ok(addresses) = tokio::net::lookup_host((host, 9)).await else {
+                    continue;
+                };
+                if !addresses
+                    .into_iter()
+                    .any(|address| address.ip().is_loopback())
+                {
+                    continue;
+                }
+                let target = format!("GET http://{host}:9/ HTTP/1.1\r\nHost: {host}:9\r\n\r\n");
+                let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+                stream.write_all(target.as_bytes()).await.unwrap();
+                let head = timeout(WAIT, read_head(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(status_of(&head), 403, "{host}, bypass={bypass}");
+            }
+            assert!(timeout(WAIT, proxy.probe_listener())
+                .await
+                .unwrap()
+                .unwrap());
         }
     }
 
@@ -3099,9 +3421,144 @@ mod tests {
         let request = "GET ws://localhost:9/socket HTTP/1.1\r\nHost: localhost:9\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
         let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
-        let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+        let head = timeout(WAIT, read_head(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(status_of(&head), 403);
         assert!(headers_of(&head).contains(&"connection: close".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn refused_loopback_does_not_open_a_direct_socket() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        proxy.set_loopback_allowed(false);
+        let mut client = send_connect(&proxy, &target.local_addr().unwrap().to_string()).await;
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head), 403);
+        assert!(timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn redirected_loopback_request_is_refused_after_switch() {
+        let (target, _server) = http_server(|_request: Request<Incoming>| async {
+            let mut response = Response::new(Full::new(Bytes::new()));
+            *response.status_mut() = StatusCode::FOUND;
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_static("http://127.0.0.1:9/next"),
+            );
+            Ok::<_, Infallible>(response)
+        })
+        .await;
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let mut first = http_client::<Full<Bytes>>(proxy.local_addr()).await;
+        let request = Request::builder()
+            .uri(format!("http://{target}/"))
+            .body(Full::default())
+            .unwrap();
+        let response = first.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        response.into_body().collect().await.unwrap();
+        proxy.set_loopback_allowed(false);
+        let mut redirected = http_client::<Full<Bytes>>(proxy.local_addr()).await;
+        let request = Request::builder()
+            .uri(location)
+            .body(Full::default())
+            .unwrap();
+        assert_eq!(
+            redirected.send_request(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn self_target_refuses_at_full_cap_without_a_second_hop() {
+        for bypass in [false, true] {
+            for form in 0..6 {
+                let proxy = if bypass {
+                    ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+                        .await
+                        .unwrap()
+                } else {
+                    ConnectProxy::bind(Vec::new(), loopback()).await.unwrap()
+                };
+                proxy.set_loopback_allowed(false);
+                proxy.set_resolution_for_test("onbox.test", vec![proxy.local_addr().ip()]);
+                let literal = proxy.local_addr().to_string();
+                let name = format!("onbox.test:{}", proxy.local_addr().port());
+                let authority = if form % 2 == 0 { &literal } else { &name };
+                let request = match form / 2 {
+                    0 => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+                    1 => format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+                    _ => format!("GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+                };
+                let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+                let mut probe = TcpStream::connect(proxy.local_addr()).await.unwrap();
+                timeout(WAIT, async {
+                    while proxy.accepted_count_for_test() != 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let _held = proxy
+                    .try_acquire_permits_for_test(proxy.available_permits_for_test() as u32)
+                    .unwrap();
+                assert_eq!(proxy.available_permits_for_test(), 0);
+                client.write_all(request.as_bytes()).await.unwrap();
+                let head = timeout(WAIT, read_head(&mut client))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(status_of(&head), 508, "form={form}, bypass={bypass}");
+                assert_eq!(proxy.accepted_count_for_test(), 2);
+                let probe_request = format!(
+                    "GET {PROBE_PATH} HTTP/1.1\r\nHost: {}\r\nX-Chan-Proxy-Nonce: {}\r\n\r\n",
+                    proxy.local_addr(),
+                    "0".repeat(64)
+                );
+                probe.write_all(probe_request.as_bytes()).await.unwrap();
+                let head = timeout(WAIT, read_head(&mut probe)).await.unwrap().unwrap();
+                assert_eq!(status_of(&head), 200);
+                assert_eq!(proxy.accepted_count_for_test(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_tunnel_route_to_loopback_is_refused_while_off() {
+        let (tunnel, _peer) = full_route_tunnel().await;
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "mapped".into(),
+                mapped(tunnel, vec![host("mapped.chan.invalid", &["127.0.0.1"])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        proxy.set_loopback_allowed(false);
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client
+            .write_all(b"CONNECT mapped.chan.invalid:9 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head), 403);
     }
 
     #[tokio::test]
@@ -4913,6 +5370,8 @@ mod tests {
                     port: 443,
                 },
                 &control,
+                proxy.local_addr(),
+                true,
             )
             .await
             {
