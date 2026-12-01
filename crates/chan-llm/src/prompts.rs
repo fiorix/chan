@@ -16,25 +16,22 @@ past the end returns empty content with the current size. Pass \
 `mtime_ns` back on `write_file` as `expected_mtime_ns` to detect \
 concurrent edits.";
 
-/// Description of the write_file tool. Writes apply immediately
-/// through chan-workspace's sandbox; if the user's intent looks
-/// destructive (batch refactor across many files, etc.) the
-/// model is expected to call `AskUserQuestion` for a numbered
-/// confirmation BEFORE issuing the writes.
+/// Description of the write_file tool. Writes apply immediately through chan-workspace's sandbox.
+///
+/// When a request touches multiple files or looks destructive, the caller should confirm a numbered plan with the user before any write_file call.
 pub const WRITE_FILE_DESC: &str = "\
 Replace the content of a file in the active workspace (creates the \
 parent directory if needed). The path is POSIX-style in chan's \
 public namespace and must be \
 classified by chan-workspace as editable UTF-8 text (.md, .txt, source \
 and config text such as .rs or .json, or known text basenames like \
-Makefile). New files are capped at 2 MiB; existing files can be \
-edited up to their current size. Pass `expected_mtime_ns` (from \
+Makefile). Content over 2 MiB is refused for both new and existing \
+files. Pass `expected_mtime_ns` (from \
 your earlier read_file response) to make the write a \
 compare-and-swap; on conflict the call errors and you can re-read \
 before retrying. Writes apply immediately. When a request touches \
-multiple files or feels destructive, call AskUserQuestion first \
-with a numbered plan and wait for the user's answer before any \
-write_file call.";
+multiple files or looks destructive, present a numbered plan and \
+wait for the user's confirmation before any write_file call.";
 
 /// Description of the list_files tool.
 pub const LIST_FILES_DESC: &str = "\
