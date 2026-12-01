@@ -561,6 +561,29 @@ impl ConnectProxy {
     /// Returns [`io::ErrorKind::WouldBlock`] when admission is observed full or another probe or restart is in progress, [`io::ErrorKind::ConnectionAborted`] after shutdown, and the underlying error for transport failures. EOF before any response is [`io::ErrorKind::UnexpectedEof`]; random-source failure is [`io::ErrorKind::Other`].
     ///
     /// The caller must bound the whole future with a deadline. Saturation and deadline expiry are inconclusive and must not alone trigger a restart. The current admission limit prevents a successful probe while all connection slots are occupied. Cancelling the future drops its client socket and releases its operation lock.
+    ///
+    /// Caller rule: `Ok(true)` proves this proxy answered that exchange,
+    /// though not later connections; `Ok(false)` means a peer on the
+    /// address sent an unauthenticated or invalid response, so ownership is
+    /// not proven and credentials must not be sent.
+    /// [`io::ErrorKind::WouldBlock`] means the proxy is saturated or
+    /// already probing or restarting, which is not a dead listener and
+    /// breaks any timeout streak. A caller deadline timeout is unknown
+    /// because the accept loop retries only after an accept error, so an
+    /// OS-reclaimed descriptor that never becomes readable leaves the task
+    /// alive and idle, and a silent holder on the freed port looks like an
+    /// idle listener; bound consecutive unknowns at three timeouts in a
+    /// row, at least one second apart, with no `WouldBlock` in between,
+    /// then call [`restart_listener`](Self::restart_listener) (where
+    /// [`io::ErrorKind::AddrInUse`] means the port is lost). Other errors
+    /// leave ownership unproven: [`io::ErrorKind::ConnectionAborted`] means
+    /// the proxy has shut down, transport errors (including
+    /// [`io::ErrorKind::UnexpectedEof`]) indicate the listener did not
+    /// complete the exchange and justify restarting, and an
+    /// [`io::ErrorKind::Other`] random-source error does not imply a dead
+    /// listener. After [`restart_listener`](Self::restart_listener) returns
+    /// `Ok`, prove ownership with `probe_listener` again before sending any
+    /// request that carries a credential.
     pub async fn probe_listener(&self) -> io::Result<bool> {
         let _guard = self.restart_lock.try_lock().map_err(|_| {
             io::Error::new(
