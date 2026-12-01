@@ -262,7 +262,10 @@ impl Stack {
     /// advance by `JUMP_STEP` instead of the raw jump, so TCP inactivity
     /// timeouts count polled silence rather than suspended wall time.
     fn advance_clock(&mut self) -> StackInstant {
-        let raw_now = Instant::now();
+        self.advance_clock_at(Instant::now())
+    }
+
+    fn advance_clock_at(&mut self, raw_now: Instant) -> StackInstant {
         let real_delta = raw_now.saturating_duration_since(self.last_raw);
         self.last_raw = raw_now;
         #[cfg(test)]
@@ -584,6 +587,18 @@ pub(crate) async fn advance_and_poll_for_test(by: Duration) {
     .expect("live tunnel stacks did not poll after clock advance");
 }
 
+/// Advance smoltcp's clock on this test thread by `total` in driver-tick
+/// (`TICK`, 250 ms) polls so every step stays below the per-poll cap and counts
+/// in full as polled time.
+#[cfg(test)]
+pub(crate) async fn advance_polled_for_test(mut total: Duration) {
+    while !total.is_zero() {
+        let step = total.min(crate::tunnel::TICK);
+        advance_and_poll_for_test(step).await;
+        total -= step;
+    }
+}
+
 /// Kick every live tunnel driver on this test thread and wait for one fresh
 /// stack poll from each, ensuring already-queued inbound packets are processed.
 #[cfg(test)]
@@ -671,5 +686,83 @@ mod test_clock {
             OFFSET.with(|offset| offset.set(Duration::ZERO));
             STACKS.with(|stacks| stacks.borrow_mut().clear());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{cidr, A_ADDR};
+
+    #[test]
+    fn stack_clock_caps_raw_instant_gaps_and_preserves_sub_cap_steps() {
+        let _guard = test_clock_guard();
+        let mut stack = Stack::new(&[cidr(A_ADDR)], 1420).unwrap();
+        let base = stack.last_raw;
+
+        // Sub-cap raw Instant steps count in full with zero test offset.
+        let t1 = base + Duration::from_millis(250);
+        assert_eq!(
+            stack.advance_clock_at(t1),
+            StackInstant::from_millis(250),
+            "250 ms raw poll gap below cap must count in full"
+        );
+        let t2 = t1 + Duration::from_millis(1500);
+        assert_eq!(
+            stack.advance_clock_at(t2),
+            StackInstant::from_millis(1750),
+            "1500 ms raw poll gap below cap must count in full"
+        );
+        let t3 = t2 + Duration::from_secs(2);
+        assert_eq!(
+            stack.advance_clock_at(t3),
+            StackInstant::from_millis(3750),
+            "exact 2 s cap raw gap must count in full"
+        );
+
+        // Raw Instant gaps past the 2 s cap advance by exactly 2 s (including
+        // small stalls, sub-75 s freezes, and multi-minute freezes).
+        let t4 = t3 + Duration::from_secs(3);
+        assert_eq!(
+            stack.advance_clock_at(t4),
+            StackInstant::from_millis(5750),
+            "3 s raw poll gap must cap at 2 s"
+        );
+        let t5 = t4 + Duration::from_secs(70);
+        assert_eq!(
+            stack.advance_clock_at(t5),
+            StackInstant::from_millis(7750),
+            "70 s raw freeze gap must cap at 2 s"
+        );
+        let t6 = t5 + Duration::from_secs(600);
+        assert_eq!(
+            stack.advance_clock_at(t6),
+            StackInstant::from_millis(9750),
+            "600 s raw freeze gap must cap at 2 s"
+        );
+
+        // A non-monotonic raw Instant saturates at zero advance.
+        assert_eq!(
+            stack.advance_clock_at(base),
+            StackInstant::from_millis(9750),
+            "clock must stay monotonic when raw_now precedes last_raw"
+        );
+        // Reset last_raw forward without adding time, then verify test offset
+        // and combined raw+offset deltas share the same cap.
+        stack.last_raw = t6;
+        let _ = test_clock::advance(Duration::from_secs(70));
+        assert_eq!(
+            stack.advance_clock_at(t6),
+            StackInstant::from_millis(11750),
+            "70 s test-offset freeze gap must cap at 2 s"
+        );
+
+        let _ = test_clock::advance(Duration::from_millis(1500));
+        let t7 = t6 + Duration::from_millis(1500);
+        assert_eq!(
+            stack.advance_clock_at(t7),
+            StackInstant::from_millis(13750),
+            "combined 1.5 s raw + 1.5 s test-offset gap must cap at 2 s"
+        );
     }
 }
