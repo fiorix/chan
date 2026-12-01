@@ -49,6 +49,18 @@ const INBOUND_CAPACITY: usize = 256;
 /// otherwise pin the socket and its port forever.
 const LINGER: Duration = Duration::from_secs(15);
 
+/// Longest elapsed gap between two stack polls that counts as real time for
+/// smoltcp's TCP timers. The driver polls at least every 250 ms while running,
+/// and smoltcp's longest idle keepalive interval is 60 s, so a gap past 75 s
+/// means the process was frozen rather than polling a silent peer.
+const JUMP_THRESHOLD: Duration = Duration::from_secs(75);
+
+/// Virtual advance fed to smoltcp when a poll wakes across a gap wider than
+/// `JUMP_THRESHOLD`. Matching smoltcp's 1 s minimum RTO retransmits any
+/// in-flight data or SYN on the wake poll while leaving live streams to prove
+/// liveness through polled keepalive probes rather than aborting on wake.
+const JUMP_STEP: Duration = Duration::from_secs(1);
+
 const EPHEMERAL_FIRST: u16 = 49152;
 const EPHEMERAL_COUNT: u32 = u16::MAX as u32 - EPHEMERAL_FIRST as u32 + 1;
 
@@ -161,7 +173,10 @@ pub(crate) struct Stack {
     /// backlog shares one).
     ports: HashMap<u16, usize>,
     next_port: u16,
-    epoch: Instant,
+    last_raw: Instant,
+    #[cfg(test)]
+    last_test_offset: Duration,
+    stack_time: Duration,
     /// Set once the driver is gone. Every stream operation then fails
     /// instead of waiting for a poll that never comes.
     pub(crate) closed: bool,
@@ -232,30 +247,48 @@ impl Stack {
             entries: HashMap::new(),
             ports: HashMap::new(),
             next_port,
-            epoch: Instant::now(),
+            last_raw: Instant::now(),
+            #[cfg(test)]
+            last_test_offset: test_clock::current(),
+            stack_time: Duration::ZERO,
             closed: false,
             #[cfg(test)]
             test: None,
         })
     }
 
-    /// smoltcp's own `Instant::now` is the wall clock; its timers want a
-    /// monotonic count, so time is measured from the stack's creation.
-    fn now(&self) -> StackInstant {
+    /// Advance smoltcp's monotonic clock from the last poll. Gaps past
+    /// `JUMP_THRESHOLD` come from a process freeze or sleep without polls and
+    /// advance by `JUMP_STEP` instead of the raw jump, so TCP inactivity
+    /// timeouts count polled silence rather than suspended wall time.
+    fn advance_clock(&mut self) -> StackInstant {
+        let raw_now = Instant::now();
+        let real_delta = raw_now.saturating_duration_since(self.last_raw);
+        self.last_raw = raw_now;
         #[cfg(test)]
-        let elapsed = self.epoch.elapsed() + test_clock::current();
+        let delta = {
+            let offset_now = test_clock::current();
+            let offset_delta = offset_now.saturating_sub(self.last_test_offset);
+            self.last_test_offset = offset_now;
+            real_delta.saturating_add(offset_delta)
+        };
         #[cfg(not(test))]
-        let elapsed = self.epoch.elapsed();
-        StackInstant::from_micros(elapsed.as_micros() as i64)
+        let delta = real_delta;
+        let step = if delta > JUMP_THRESHOLD {
+            JUMP_STEP
+        } else {
+            delta
+        };
+        self.stack_time = self.stack_time.saturating_add(step);
+        let micros = i64::try_from(self.stack_time.as_micros()).unwrap_or(i64::MAX);
+        StackInstant::from_micros(micros)
     }
 
     /// Run the interface over the queued packets and the sockets, release
     /// what finished closing, and say how long the interface can wait
     /// before it needs polling again (`None` for no timer pending).
     pub(crate) fn poll(&mut self) -> Option<Duration> {
-        #[cfg(test)]
-        let polled_offset = test_clock::current();
-        let now = self.now();
+        let now = self.advance_clock();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.reap();
         let delay = self
@@ -264,7 +297,7 @@ impl Stack {
             .map(|delay| Duration::from_micros(delay.total_micros()));
         #[cfg(test)]
         if let Some(test) = &self.test {
-            test.note_poll(polled_offset);
+            test.note_poll(self.last_test_offset);
         }
         delay
     }
