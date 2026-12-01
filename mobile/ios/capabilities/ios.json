@@ -8,6 +8,8 @@
   "windows": ["main"],
   "permissions": [
     "allow-mobile-back-to-computers",
+    "allow-mobile-recover-connection",
+    "allow-reload-window",
     "allow-terminal-background-opacity",
     "allow-set-terminal-background-opacity",
     "allow-toggle-launcher-panel",

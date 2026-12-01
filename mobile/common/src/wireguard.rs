@@ -461,6 +461,20 @@ impl Fabric {
         self.proxy.local_addr()
     }
 
+    /// Foreground listener seam. The proxy owner supplies the same-port
+    /// replacement operation; the common recovery path calls it before any
+    /// tunnel is unparked.
+    pub(crate) async fn restart_proxy_listener(&self) -> Result<(), String> {
+        tracing::info!(
+            port = self.address().port(),
+            "proxy listener restart requested"
+        );
+        #[cfg(test)]
+        return Ok(());
+        #[cfg(not(test))]
+        Err("WireGuard: local proxy listener replacement is unavailable".into())
+    }
+
     pub(crate) fn install_native_proxy(&self) -> Result<(), String> {
         let url = url::Url::parse(&format!("http://{}", self.address()))
             .map_err(|error| error.to_string())?;
@@ -525,6 +539,15 @@ impl Fabric {
     }
 
     pub(crate) fn reconcile(&self, gateway: &Gateway, prepared: Prepared) -> Result<(), String> {
+        self.reconcile_with_fresh(gateway, prepared, false)
+    }
+
+    fn reconcile_with_fresh(
+        &self,
+        gateway: &Gateway,
+        prepared: Prepared,
+        fresh: bool,
+    ) -> Result<(), String> {
         prepared.validate()?;
         let mut current = self.policy.lock().unwrap();
         let mut policy = current.clone();
@@ -562,9 +585,16 @@ impl Fabric {
             Ok(configs) => {
                 let _runtime = self.runtime.enter();
                 for next in configs {
-                    if let Some(ingress) = previous.routes.iter().find(|old| {
-                        old.id == next.id && old.fingerprint == next.fingerprint && !old.is_closed()
-                    }) {
+                    if let Some(ingress) = (!fresh)
+                        .then(|| {
+                            previous.routes.iter().find(|old| {
+                                old.id == next.id
+                                    && old.fingerprint == next.fingerprint
+                                    && !old.is_closed()
+                            })
+                        })
+                        .flatten()
+                    {
                         row.routes.push(ingress.clone());
                         continue;
                     }
@@ -701,6 +731,31 @@ impl Fabric {
             .rows
             .get(id)
             .is_some_and(|row| row.configured)
+    }
+
+    /// Refresh every ingress in parallel without discarding live streams.
+    /// The tunnel owner supplies the authenticated socket refresh operation.
+    pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
+        let tunnels = {
+            let policy = self.policy.lock().unwrap();
+            let row = policy
+                .rows
+                .get(id)
+                .ok_or("WireGuard: gateway route is missing")?;
+            if !row.configured {
+                return Ok(());
+            }
+            if row.routes.is_empty() {
+                return Err("WireGuard: no active ingress to refresh".into());
+            }
+            row.routes
+                .iter()
+                .map(|ingress| ingress.route.tunnel.clone())
+                .collect::<Vec<_>>()
+        };
+        futures::future::try_join_all(tunnels.into_iter().map(refresh_tunnel)).await?;
+        tracing::info!(gateway = %id, "gateway ingress refresh authenticated");
+        Ok(())
     }
 
     pub(crate) fn require_destination(&self, id: &str, origin: &str) -> Result<(), String> {
@@ -867,6 +922,17 @@ impl Fabric {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_retirement_for_test(&self, gateway_id: &str) -> CancellationToken {
+        let fence = CancellationToken::new();
+        self.policy
+            .lock()
+            .unwrap()
+            .retiring
+            .push((gateway_id.into(), fence.clone()));
+        fence
     }
 
     #[cfg(test)]
@@ -1117,7 +1183,25 @@ fn parse_public_key(value: &str) -> Result<chan_wireguard::x25519::PublicKey, ()
 }
 
 /// Persist newly validated policy before admitting its destinations.
+#[cfg(test)]
+async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
+    Err("WireGuard: authenticated tunnel refresh is unavailable".into())
+}
+
 pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), String> {
+    reconcile_saved_impl(state, id, false)
+}
+
+pub(crate) fn reconcile_saved_fresh(state: &crate::AppState, id: &str) -> Result<(), String> {
+    reconcile_saved_impl(state, id, true)
+}
+
+fn reconcile_saved_impl(state: &crate::AppState, id: &str, fresh: bool) -> Result<(), String> {
     let Some(fabric) = state.gateway_manager.fabric.get() else {
         return Ok(());
     };
@@ -1140,12 +1224,12 @@ pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), S
     if changed {
         store.save(&config).map_err(|error| error.to_string())?;
     }
-    if fabric.changes_routes(id, &prepared, gateway.enabled) {
+    if fresh || fabric.changes_routes(id, &prepared, gateway.enabled) {
         if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
             invalidate(id);
         }
     }
-    fabric.reconcile(&gateway, prepared)
+    fabric.reconcile_with_fresh(&gateway, prepared, fresh)
 }
 
 pub(crate) fn invalidate_native<R: tauri::Runtime>(

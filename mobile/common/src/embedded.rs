@@ -37,6 +37,9 @@ pub struct EmbeddedServer {
     extension_runtime: Option<chan_server::ExtensionRuntime>,
     addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    router: Option<Router>,
+    serve_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    restart_lock: tokio::sync::Mutex<()>,
     /// Cached launch URL of the single shared `/terminal` tenant that backs
     /// ALL standalone terminal windows, so their PTYs live in one registry
     /// (cross-window terminal moves work) under one global Terminal-N
@@ -212,22 +215,15 @@ impl EmbeddedServer {
         let _ = addr_cell.set(addr);
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| format!("adopting embedded listener: {e}"))?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let app = chan_server::metrics::with_metrics(host.clone().router());
-        tauri::async_runtime::spawn(async move {
-            let result = serve_router(listener, app, async move {
-                let _ = shutdown_rx.changed().await;
-            })
-            .await;
-            if let Err(e) = result {
-                tracing::warn!(error = %e, "embedded chan server stopped");
-            }
-        });
+        let (shutdown_tx, _) = watch::channel(false);
+        let router = chan_server::metrics::with_metrics(Arc::clone(&host).router());
+        let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
         Ok(Self::assemble(
             host,
             Some(extension_runtime),
             addr,
             shutdown_tx,
+            Some((router, serve_task)),
             Some(window_ops_rx),
             launcher_token,
         ))
@@ -251,16 +247,24 @@ impl EmbeddedServer {
         extension_runtime: Option<chan_server::ExtensionRuntime>,
         addr: SocketAddr,
         shutdown_tx: watch::Sender<bool>,
+        serving: Option<(Router, tokio::task::JoinHandle<()>)>,
         pending_window_ops: Option<mpsc::Receiver<DesktopWindowOp>>,
         launcher_token: String,
     ) -> Self {
         let _root_health =
             chan_server::spawn_root_health_probe(host.clone(), shutdown_tx.subscribe());
+        let (router, serve_task) = match serving {
+            Some((router, task)) => (Some(router), Some(task)),
+            None => (None, None),
+        };
         Self {
             host,
             extension_runtime,
             addr,
             shutdown_tx,
+            router,
+            serve_task: Mutex::new(serve_task),
+            restart_lock: tokio::sync::Mutex::new(()),
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
             launcher_token,
@@ -287,6 +291,7 @@ impl EmbeddedServer {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             shutdown_tx,
             None,
+            None,
             String::new(),
         )
     }
@@ -310,15 +315,18 @@ impl EmbeddedServer {
             .expect("bind test embedded listener");
         let addr = listener.local_addr().expect("read test embedded addr");
         let _ = addr_cell.set(addr);
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let router = host.clone().router();
-        tokio::spawn(async move {
-            let _ = serve_router(listener, router, async move {
-                let _ = shutdown_rx.changed().await;
-            })
-            .await;
-        });
-        Self::assemble(host, None, addr, shutdown_tx, None, launcher_token)
+        let (shutdown_tx, _) = watch::channel(false);
+        let router = chan_server::metrics::with_metrics(Arc::clone(&host).router());
+        let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
+        Self::assemble(
+            host,
+            None,
+            addr,
+            shutdown_tx,
+            Some((router, serve_task)),
+            None,
+            launcher_token,
+        )
     }
 
     /// Install a workspace overlay at `store`, which
@@ -565,6 +573,60 @@ impl EmbeddedServer {
         self.addr
     }
 
+    pub(crate) fn listener_started(&self) -> bool {
+        self.router.is_some()
+    }
+
+    /// Replace the accept socket at the page's existing origin. A failed
+    /// bind is reported to the native caller; changing ports here would
+    /// strand the current page and its origin-scoped storage.
+    pub async fn restart_listener(&self) -> Result<(), String> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or("embedded listener was not started")?;
+        let _guard = self.restart_lock.lock().await;
+        let answered = probe_embedded(self.addr).await;
+        tracing::info!(
+            port = self.addr.port(),
+            answered,
+            "embedded listener before foreground replacement"
+        );
+        let old = self.serve_task.lock().unwrap().take();
+        if let Some(old) = old {
+            old.abort();
+            let _ = old.await;
+        }
+        let listener = match tokio::net::TcpListener::bind(self.addr).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "embedded listener rebind failed");
+                return Err(format!(
+                    "embedded listener at {} cannot be rebound: {error}",
+                    self.addr
+                ));
+            }
+        };
+        let task = spawn_server(listener, router.clone(), self.shutdown_tx.subscribe());
+        *self.serve_task.lock().unwrap() = Some(task);
+        let answered = probe_embedded(self.addr).await;
+        tracing::info!(
+            port = self.addr.port(),
+            answered,
+            "embedded listener replaced"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stop_listener_for_test(&self) {
+        let task = self.serve_task.lock().unwrap().take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// The library's authoritative window set, merging connected devservers'
     /// windows for the launcher.
     #[cfg(test)]
@@ -725,6 +787,9 @@ pub(crate) const LONG_RUNNING_TEST_COMMAND: &str = if cfg!(windows) {
 impl Drop for EmbeddedServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.serve_task.lock().unwrap().take() {
+            task.abort();
+        }
     }
 }
 
@@ -795,6 +860,38 @@ async fn serve_router(
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+fn spawn_server(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = serve_router(listener, app, async move {
+            let _ = shutdown.changed().await;
+        })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "embedded chan server stopped");
+        }
+    })
+}
+
+async fn probe_embedded(addr: SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut head = [0u8; 5];
+        stream.read_exact(&mut head).await?;
+        Ok::<bool, std::io::Error>(&head == b"HTTP/")
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(200), probe)
+        .await
+        .is_ok_and(|answer| answer.unwrap_or(false))
 }
 
 /// Run the test whose full path in the test binary is `test` in a child
@@ -931,6 +1028,62 @@ pub(crate) mod paused_clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_restarts_on_the_same_origin_after_accept_task_dies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(addr: SocketAddr) -> String {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                socket.read_to_end(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            String::from_utf8(response).unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let addr = server.addr();
+        assert!(request(addr).await.starts_with("HTTP/1.1"));
+        let task = server.serve_task.lock().unwrap().take().unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        server.restart_listener().await.unwrap();
+        assert_eq!(server.addr(), addr);
+        assert!(request(addr).await.starts_with("HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn listener_rebind_conflict_reports_error_then_recovers_on_the_same_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let addr = server.addr();
+        let task = server.serve_task.lock().unwrap().take().unwrap();
+        task.abort();
+        let _ = task.await;
+        let blocker = TcpListener::bind(addr).unwrap();
+        let error = server.restart_listener().await.unwrap_err();
+        assert!(error.contains("cannot be rebound"), "{error}");
+        drop(blocker);
+        server.restart_listener().await.unwrap();
+        assert_eq!(server.addr(), addr);
+    }
 
     mod embedded_port {
         use super::*;

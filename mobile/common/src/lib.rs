@@ -103,6 +103,8 @@ pub(crate) fn app_invoke_handler(
         // Back to Computers on the single-webview build: re-navigates
         // to the loopback launcher URL.
         mobile_auth::mobile_back_to_computers,
+        mobile_auth::mobile_recover_connection,
+        reload_window,
         // The gateway CSRF token a tenant page presents on its
         // management calls.
         devserver::gateway_csrf_token,
@@ -130,6 +132,37 @@ pub(crate) fn same_page(left: &url::Url, right: &url::Url) -> bool {
         && left.host_str() == right.host_str()
         && left.port() == right.port()
         && left.path() == right.path()
+}
+
+/// Reload through the native WebView so a stalled page need not fetch its
+/// own reload script before the request reaches the repaired listener.
+#[tauri::command]
+fn reload_window<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: tauri::State<'_, Arc<AppState>>,
+    token_stored: Option<bool>,
+) -> Result<(), String> {
+    let _ = token_stored;
+    reload_window_impl(&window, state.inner())
+}
+
+fn reload_window_impl<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) -> Result<(), String> {
+    let current = window
+        .url()
+        .map_err(|error| format!("reading window URL: {error}"))?;
+    let target = if is_loopback_launcher_page(state, &current) {
+        mobile_auth::mobile_launcher_url(state)?
+    } else {
+        current
+    };
+    window
+        .navigate(target.clone())
+        .map_err(|error| format!("reloading window: {error}"))?;
+    *state.main_url.lock().unwrap() = Some(target);
+    Ok(())
 }
 
 /// Return the main WebView to the local launcher for a platform Back gesture.
@@ -553,7 +586,29 @@ async fn request_close_window(
     request_close_window_impl(&window, state.inner()).await
 }
 
-pub(crate) fn show_computers_for_window_impl<R: tauri::Runtime>(
+async fn ensure_computers_listener(state: &AppState) -> Result<(), String> {
+    mobile_auth::restart_listeners(state).await?;
+    state.cancel_listener_recovery();
+    Ok(())
+}
+
+fn show_computers_unavailable<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) {
+    // This page is native navigation and has no dependency on either local
+    // listener or the remote gateway.
+    let page = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20local%20server%20could%20not%20restart.%20Try%20again%20or%20restart%20the%20app.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
+    state
+        .computers_error_page
+        .store(true, std::sync::atomic::Ordering::Release);
+    if let Err(error) = window.navigate(page.parse().expect("static error page URL")) {
+        tracing::warn!(%error, "native Computers error page navigation failed");
+        let _ = window.eval("document.body.textContent='Computers is unavailable. The local server could not restart. Try again or restart the app.'");
+    }
+}
+
+pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) -> Result<(), String> {
@@ -564,16 +619,24 @@ pub(crate) fn show_computers_for_window_impl<R: tauri::Runtime>(
         return Err("window is not on a devserver page".to_string());
     }
     let card = resolve_devserver_id_for_window(state, &current);
+    if let Err(error) = ensure_computers_listener(state).await {
+        show_computers_unavailable(window, state);
+        return Err(error);
+    }
     *state.pending_show_card.lock().unwrap() = Some(card);
-    mobile_auth::navigate_main_to_launcher(window, state)
+    if let Err(error) = mobile_auth::navigate_main_to_launcher(window, state) {
+        state.pending_show_card.lock().unwrap().take();
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn show_computers_for_window(
+async fn show_computers_for_window(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    show_computers_for_window_impl(&window, state.inner())
+    show_computers_for_window_impl(&window, state.inner()).await
 }
 
 pub(crate) fn mobile_deliver_pending_show_card_impl<R: tauri::Runtime>(
@@ -617,14 +680,39 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
 ) -> Result<(), String> {
+    let id = window
+        .url()
+        .ok()
+        .and_then(|url| resolve_devserver_id_for_window(state, &url));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        reconnect_devserver_for_window_unbounded(app, state, window),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(id) = id {
+                state.cancel_devserver(&id);
+            }
+            Err("restarting the devserver timed out after 30 seconds".into())
+        }
+    }
+}
+
+async fn reconnect_devserver_for_window_unbounded<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
     let current = window
         .url()
         .map_err(|e| format!("reading window URL: {e}"))?;
     let Some(id) = resolve_devserver_id_for_window(state, &current) else {
-        return Ok(());
+        return Err("the active devserver could not be identified".into());
     };
     if state.devserver_connecting.lock().unwrap().contains(&id) {
-        return Ok(());
+        return Err("the devserver is already reconnecting".into());
     }
     let current_window_id = current
         .query_pairs()
@@ -674,16 +762,22 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
         .url()
         .map_err(|e| format!("reading window URL: {e}"))?;
     let Some(id) = resolve_devserver_id_for_window(state, &current) else {
-        return Ok(());
+        return Err("the active devserver could not be identified".into());
     };
-    teardown_devserver_connection(app, state, &id).await;
-    if let Ok(home) = mobile_auth::mobile_launcher_url(state) {
-        if !window.url().is_ok_and(|u| same_page(&u, &home)) {
-            let _ = mobile_auth::navigate_main_to_launcher(window, state);
+    let navigation = match ensure_computers_listener(state).await {
+        Ok(()) => mobile_auth::navigate_main_to_launcher(window, state),
+        Err(error) => {
+            show_computers_unavailable(window, state);
+            Err(error)
         }
-    }
-    let _ = tauri::Emitter::emit(app, "devserver-abandon", id);
-    Ok(())
+    };
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        teardown_devserver_connection(&app, &state, &id).await;
+        let _ = tauri::Emitter::emit(&app, "devserver-abandon", id);
+    });
+    navigation
 }
 
 #[tauri::command]
@@ -3250,17 +3344,16 @@ mod tests {
         .build()
         .unwrap();
 
-        // Loopback: toggle_launcher_panel is a no-op, show_computers refuses,
-        // abandon/reconnect are inert Ok(()).
+        // Loopback: toggle_launcher_panel is a no-op; remote-only commands refuse.
         toggle_launcher_panel_impl(&main, &state).unwrap();
         assert_eq!(main.url().unwrap(), home);
-        assert!(show_computers_for_window_impl(&main, &state).is_err());
+        assert!(show_computers_for_window_impl(&main, &state).await.is_err());
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
-            .unwrap();
+            .expect_err("abandon cannot acknowledge a missing devserver");
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
-            .unwrap();
+            .expect_err("reconnect cannot acknowledge a missing devserver");
 
         // Navigate to a remote origin with ?lib=lib-1 (simulating a disconnected
         // devserver whose library_ids cache still remembers gw:1).
@@ -3274,7 +3367,7 @@ mod tests {
         main.navigate(remote_url.clone()).unwrap();
 
         // show_computers_for_window navigates home and queues pending_show_card.
-        show_computers_for_window_impl(&main, &state).unwrap();
+        show_computers_for_window_impl(&main, &state).await.unwrap();
         assert!(same_page(&main.url().unwrap(), &home));
         assert_eq!(
             *state.pending_show_card.lock().unwrap(),
@@ -3319,9 +3412,15 @@ mod tests {
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), aban_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "\"gw:1\""
+        );
         assert!(!state.devservers.is_connected("gw:1"));
         assert!(same_page(&main.url().unwrap(), &home));
-        assert_eq!(aban_rx.try_recv().unwrap(), "\"gw:1\"");
     }
 
     #[tokio::test]
@@ -4081,7 +4180,7 @@ mod tests {
             .navigation_epoch
             .load(std::sync::atomic::Ordering::Acquire);
 
-        show_computers_for_window_impl(&main, &state).unwrap();
+        show_computers_for_window_impl(&main, &state).await.unwrap();
         assert!(same_page(&main.url().unwrap(), &home));
         assert!(
             state
@@ -4139,6 +4238,57 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             epoch_home
         );
+    }
+
+    #[tokio::test]
+    async fn show_computers_displays_native_error_when_its_origin_is_taken() {
+        let (_dir, state) = test_state();
+        let library_home = tempfile::tempdir().unwrap();
+        let library =
+            chan_workspace::Library::open_at(library_home.path().join("library.toml")).unwrap();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(library).await;
+        let addr = embedded.addr();
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "already installed")
+            .unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        let remote = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1&lib=lib-1";
+        let main = runtime_capability::tests::window_at(&app, "main", remote);
+        *state.last_remote_origin.lock().unwrap() =
+            Some(("https://alice--aaaa.proxy.example".into(), "gw:1".into()));
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let blocker = std::net::TcpListener::bind(addr).unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            show_computers_for_window_impl(&main, &state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("cannot be rebound"), "{error}");
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn native_reload_reissues_the_current_url_without_page_javascript() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        let remote = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1&lib=lib-1";
+        let main = runtime_capability::tests::window_at(&app, "main", remote);
+        reload_window_impl(&main, &state).unwrap();
+        assert_eq!(main.url().unwrap().as_str(), remote);
+        assert_eq!(
+            state.main_url.lock().unwrap().as_ref().unwrap().as_str(),
+            remote
+        );
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        main.navigate(home.clone()).unwrap();
+        reload_window_impl(&main, &state).unwrap();
+        assert_eq!(main.url().unwrap(), home);
     }
 
     #[tokio::test]
@@ -4599,7 +4749,7 @@ mod tests {
         .build()
         .unwrap();
 
-        // Coalescing guard: while devserver_connecting holds id, reconnect is a no-op Ok(()).
+        // An in-flight reconnect refuses explicitly instead of acknowledging a no-op.
         state
             .devserver_connecting
             .lock()
@@ -4607,7 +4757,7 @@ mod tests {
             .insert(synth_id.clone());
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
-            .expect("coalesced reconnect returns Ok(())");
+            .expect_err("in-flight reconnect must report why it did nothing");
         assert_eq!(entry_hits.load(Ordering::Relaxed), 0);
         assert_eq!(main.url().unwrap().as_str(), url_without_w);
         state.devserver_connecting.lock().unwrap().remove(&synth_id);

@@ -23,10 +23,25 @@
 //! instead of waiting out the poll period.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use tauri::Manager;
 
 use crate::gateway::GatewayAttempt;
+
+const RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+pub(crate) type RecoveryAnswer = watch::Receiver<Option<Result<(), String>>>;
+
+pub(crate) struct RecoveryJob {
+    pub(crate) generation: u64,
+    pub(crate) cancel: CancellationToken,
+    first: RecoveryAnswer,
+}
 
 /// The OAuth callback the mobile leg sends to `/mobile/authorize` as
 /// `redirect_uri` and the authentication session intercepts. Exact value,
@@ -353,15 +368,18 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     state: &crate::AppState,
 ) -> Result<(), String> {
     let url = mobile_launcher_url(state)?;
+    window
+        .navigate(url.clone())
+        .map_err(|e| format!("returning to Computers: {e}"))?;
     state
         .navigation_epoch
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     state.selected_wireguard.lock().unwrap().take();
     state.last_remote_origin.lock().unwrap().take();
+    state
+        .computers_error_page
+        .store(false, std::sync::atomic::Ordering::Release);
     state.devserver_feed.ping_now();
-    window
-        .navigate(url.clone())
-        .map_err(|e| format!("returning to Computers: {e}"))?;
     *state.main_url.lock().unwrap() = Some(url);
     Ok(())
 }
@@ -380,17 +398,22 @@ pub(crate) fn mobile_back_to_computers(
 /// Recover saved WireGuard gateways on foreground resume. A failure on one
 /// gateway logs and keeps that gateway parked while healthy gateways still
 /// unpark; an interleaved suspend supersedes the ticket and stops early.
-pub(crate) async fn resume_wireguard(
-    state: &crate::AppState,
+pub(crate) fn start_wireguard_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
     ticket: Option<u64>,
-) -> Result<(), String> {
+    since: std::time::Instant,
+) -> Result<Vec<RecoveryAnswer>, String> {
     #[cfg(test)]
     if let Some(error) = state.resume_error.lock().unwrap().clone() {
         return Err(error);
     }
     let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    if fabric.resume_ticket() != ticket {
+        return Err("WireGuard: foreground attempt superseded".into());
+    }
     let ids = state
         .store
         .lock()
@@ -402,29 +425,177 @@ pub(crate) async fn resume_wireguard(
         .filter(|gateway| gateway.enabled)
         .map(|gateway| gateway.id)
         .collect::<Vec<_>>();
-    let mut refused = None;
+    let mut first_attempts = Vec::with_capacity(ids.len());
     for id in ids {
-        let result = async {
-            fabric.settled_gateway(&id).await?;
-            crate::wireguard::reconcile_saved(state, &id)?;
-            fabric.settled_gateway(&id).await
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                if !fabric.resume_gateway(&id, ticket) {
-                    return Err("WireGuard: foreground attempt superseded".into());
+        let existing = {
+            let mut jobs = state.recovery_jobs.lock().unwrap();
+            if let Some(job) = jobs.get(&id).filter(|job| job.generation == ticket) {
+                Some(job.first.clone())
+            } else {
+                if let Some(old) = jobs.remove(&id) {
+                    old.cancel.cancel();
                 }
+                let cancel = CancellationToken::new();
+                let (first_tx, first_rx) = watch::channel(None);
+                jobs.insert(
+                    id.clone(),
+                    RecoveryJob {
+                        generation: ticket,
+                        cancel: cancel.clone(),
+                        first: first_rx.clone(),
+                    },
+                );
+                let app = app.clone();
+                let state = Arc::clone(state);
+                tauri::async_runtime::spawn(async move {
+                    recover_gateway(app, state, id, ticket, since, cancel, first_tx).await;
+                });
+                Some(first_rx)
             }
-            Err(error) => {
-                tracing::warn!(gateway = %id, %error, "gateway foreground recovery refused");
-                refused = Some(error);
-            }
+        };
+        if let Some(first) = existing {
+            first_attempts.push(first);
         }
     }
-    match refused {
-        Some(error) => Err(error),
-        None => Ok(()),
+    Ok(first_attempts)
+}
+
+async fn wait_first_attempts(first_attempts: Vec<RecoveryAnswer>) -> Result<(), String> {
+    let mut refused = None;
+    for mut first in first_attempts {
+        while first.borrow().is_none() {
+            first.changed().await.map_err(|_| {
+                "WireGuard: recovery task stopped before its first attempt".to_string()
+            })?;
+        }
+        if let Some(Err(error)) = first.borrow().clone() {
+            refused = Some(error);
+        }
+    }
+    refused.map_or(Ok(()), Err)
+}
+
+async fn recover_gateway<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: Arc<crate::AppState>,
+    id: String,
+    ticket: u64,
+    since: std::time::Instant,
+    cancel: CancellationToken,
+    first: watch::Sender<Option<Result<(), String>>>,
+) {
+    let fabric = state
+        .gateway_manager
+        .fabric
+        .get()
+        .expect("recovery fabric exists");
+    let mut delay = RECOVERY_INITIAL_BACKOFF;
+    let mut first_pending = true;
+    let mut replaced_after_timeout = false;
+    loop {
+        if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
+            break;
+        }
+        let enabled = state.store.lock().unwrap().get().is_ok_and(|cfg| {
+            cfg.gateways
+                .iter()
+                .any(|gateway| gateway.id == id && gateway.enabled)
+        });
+        if !enabled {
+            break;
+        }
+        let result = async {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                settled = fabric.settled_gateway(&id) => settled?,
+            }
+            if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
+                return Err("WireGuard: foreground attempt superseded".into());
+            }
+            if !replaced_after_timeout && since.elapsed() >= Duration::from_secs(60) {
+                crate::wireguard::reconcile_saved_fresh(&state, &id)?;
+                replaced_after_timeout = true;
+                tracing::warn!(gateway = %id, "no authenticated refresh for sixty seconds; replaced ingress sockets");
+            } else {
+                crate::wireguard::reconcile_saved(&state, &id)?;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                settled = fabric.settled_gateway(&id) => settled?,
+            }
+            let (_, _, refusal) = fabric.view(&id);
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                result = tokio::time::timeout(Duration::from_secs(12), fabric.refresh_gateway(&id)) => {
+                    result.map_err(|_| "WireGuard: authenticated tunnel refresh timed out".to_string())??;
+                }
+            }
+            let current = fabric.resume_ticket();
+            if current & !1 != ticket & !1 || !fabric.resume_gateway(&id, current) {
+                return Err("WireGuard: foreground attempt superseded".into());
+            }
+            Ok(())
+        }
+        .await;
+        if first_pending {
+            let _ = first.send(Some(result.clone()));
+            first_pending = false;
+        }
+        match result {
+            Ok(()) => {
+                let (status, _, _) = fabric.view(&id);
+                tracing::info!(gateway = %id, status = status.as_deref().unwrap_or("unconfigured"), "gateway transport after foreground attempt");
+                crate::gateway::resync_roster_polls(&app, &state);
+                crate::resync_rostered_devserver_polls(&state);
+                state.devserver_feed.ping_now();
+                let (_, ingresses, _) = fabric.view(&id);
+                if !fabric.is_configured(&id)
+                    || (!ingresses.is_empty()
+                        && ingresses
+                            .iter()
+                            .all(|ingress| ingress.status == "connected"))
+                {
+                    if fabric.resume_ticket() & 1 == 0 {
+                        let _ = tauri::Emitter::emit(
+                            &app,
+                            "mobile-recovery-state",
+                            serde_json::json!({"phase":"ready","gatewayId":id}),
+                        );
+                    }
+                    tracing::info!(gateway = %id, "gateway foreground recovery ready");
+                    break;
+                }
+                if fabric.resume_ticket() & 1 == 0 {
+                    let _ = tauri::Emitter::emit(
+                        &app,
+                        "mobile-recovery-state",
+                        serde_json::json!({"phase":"connecting","gatewayId":id}),
+                    );
+                }
+                delay = Duration::from_secs(10);
+            }
+            Err(error) => {
+                tracing::warn!(gateway = %id, %error, "gateway foreground recovery retry scheduled");
+                if fabric.resume_ticket() & 1 == 0 {
+                    let _ = tauri::Emitter::emit(
+                        &app,
+                        "mobile-recovery-state",
+                        serde_json::json!({"phase":"retrying","gatewayId":id,"error":error}),
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
+    }
+    if first_pending {
+        let _ = first.send(Some(Err("WireGuard: foreground attempt superseded".into())));
     }
 }
 
@@ -450,6 +621,7 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
     if let Some(fabric) = state.gateway_manager.fabric.get() {
         fabric.suspend();
     }
+    state.cancel_recovery_jobs();
     state.devserver_feed.set_focused(false);
     crate::gateway::set_roster_poll_suspended(&state, true);
     Ok(())
@@ -484,6 +656,156 @@ pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     Ok(complete_foreground_resume(app, &state, ticket.0).await)
 }
 
+/// Retry the same native listener, gateway, and stream path used on resume.
+/// Concurrent invokes share one result instead of restarting each other's
+/// tunnel work.
+#[tauri::command]
+pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, Arc<crate::AppState>>,
+) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    let mut answer = {
+        let mut slot = state.recovery_now.lock().unwrap();
+        if let Some(active) = slot.as_ref().filter(|active| active.borrow().is_none()) {
+            active.clone()
+        } else {
+            let (send, receive) = watch::channel(None);
+            *slot = Some(receive.clone());
+            let app = app.clone();
+            let state = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                #[cfg(test)]
+                {
+                    state
+                        .recovery_runs
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let gate = state.recovery_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                }
+                state.cancel_recovery_jobs();
+                let ticket = state
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .map(|fabric| fabric.resume_ticket());
+                let result = match complete_foreground_resume(&app, &state, ticket).await {
+                    ResumeOutcome::Complete => Ok(()),
+                    ResumeOutcome::Superseded => Err(
+                        "mobile recovery was superseded by another background transition".into(),
+                    ),
+                    ResumeOutcome::RecoveryFailed(error) => Err(error),
+                };
+                let _ = send.send(Some(result));
+            });
+            receive
+        }
+    };
+    while answer.borrow().is_none() {
+        answer
+            .changed()
+            .await
+            .map_err(|_| "mobile recovery stopped without an answer".to_string())?;
+    }
+    let result = answer.borrow().clone().expect("recovery answer is set");
+    result
+}
+
+pub(crate) async fn restart_listeners(state: &crate::AppState) -> Result<(), String> {
+    let proxy = match state.gateway_manager.fabric.get() {
+        Some(fabric) => fabric.restart_proxy_listener().await,
+        None => Ok(()),
+    };
+    let embedded = match state.embedded() {
+        Some(server) if server.listener_started() => server.restart_listener().await,
+        _ => Ok(()),
+    };
+    match (proxy, embedded) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(proxy), Ok(())) => Err(proxy),
+        (Ok(()), Err(embedded)) => Err(embedded),
+        (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
+    }
+}
+
+fn retry_listeners<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+) {
+    let generation = ticket.unwrap_or(0);
+    let cancel = {
+        let mut slot = state.listener_recovery.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|(old, cancel)| *old == generation && !cancel.is_cancelled())
+        {
+            return;
+        }
+        if let Some((_, old)) = slot.take() {
+            old.cancel();
+        }
+        let cancel = CancellationToken::new();
+        *slot = Some((generation, cancel.clone()));
+        cancel
+    };
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        let mut delay = RECOVERY_INITIAL_BACKOFF;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if cancel.is_cancelled()
+                || state
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .is_some_and(|fabric| fabric.resume_ticket() & !1 != generation & !1)
+            {
+                break;
+            }
+            match restart_listeners(&state).await {
+                Ok(()) if !cancel.is_cancelled() => {
+                    crate::gateway::resync_roster_polls(&app, &state);
+                    crate::resync_rostered_devserver_polls(&state);
+                    state.devserver_feed.ping_now();
+                    if state
+                        .computers_error_page
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        if let Some(window) = app.get_webview_window("main") {
+                            if let Err(error) = navigate_main_to_launcher(&window, &state) {
+                                tracing::warn!(%error, "restored listener could not return to Computers");
+                            }
+                        }
+                    }
+                    let _ = tauri::Emitter::emit(
+                        &app,
+                        "mobile-recovery-state",
+                        serde_json::json!({"phase":"ready"}),
+                    );
+                    break;
+                }
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "mobile loopback listeners still unavailable");
+                    let _ = tauri::Emitter::emit(
+                        &app,
+                        "mobile-recovery-state",
+                        serde_json::json!({"phase":"retrying","error":error}),
+                    );
+                    delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
+                }
+            }
+        }
+    });
+}
+
 /// Complete the foreground lifecycle transition: reconcile WireGuard gateways,
 /// release the global suspend epoch if still current, and immediately resync
 /// gateway roster and connected-devserver polls.
@@ -492,7 +814,9 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     state: &Arc<crate::AppState>,
     ticket: Option<u64>,
 ) -> ResumeOutcome {
-    let ready = resume_wireguard(state, ticket).await;
+    let since = std::time::Instant::now();
+    let listener_ready = restart_listeners(state).await;
+    let recovery = start_wireguard_recovery(app, state, ticket, since);
     if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
         if fabric.resume_ticket() != ticket {
             return ResumeOutcome::Superseded;
@@ -501,15 +825,57 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
             return ResumeOutcome::Superseded;
         }
     }
-    if let Err(error) = &ready {
-        tracing::warn!(%error, "foreground WireGuard access remains parked");
-    }
     // Public identity polling also serves gateways without WireGuard.
     crate::gateway::set_roster_poll_suspended(state, false);
     state.devserver_feed.set_focused(true);
     crate::gateway::resync_roster_polls(app, state);
     crate::resync_rostered_devserver_polls(state);
-    match ready {
+    if listener_ready.is_err() {
+        retry_listeners(app, state, ticket);
+    } else {
+        state.cancel_listener_recovery();
+    }
+    let _ = tauri::Emitter::emit(
+        app,
+        "mobile-recovery-state",
+        serde_json::json!({"phase":"connecting","error":listener_ready.as_ref().err()}),
+    );
+    let ready = match recovery {
+        Ok(first_attempts) => wait_first_attempts(first_attempts).await,
+        Err(error) => Err(error),
+    };
+    if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
+        if fabric.resume_ticket() & !1 != ticket & !1 {
+            return ResumeOutcome::Superseded;
+        }
+    }
+    if let Err(error) = &ready {
+        tracing::warn!(%error, "foreground WireGuard access remains parked");
+    }
+    let outcome = listener_ready.and(ready);
+    let connecting = state.gateway_manager.fabric.get().is_some_and(|fabric| {
+        state.store.lock().unwrap().get().is_ok_and(|config| {
+            config.gateways.iter().any(|gateway| {
+                if !gateway.enabled || !fabric.is_configured(&gateway.id) {
+                    return false;
+                }
+                let (_, ingresses, _) = fabric.view(&gateway.id);
+                ingresses.is_empty()
+                    || ingresses
+                        .iter()
+                        .any(|ingress| ingress.status != "connected")
+            })
+        })
+    });
+    let _ = tauri::Emitter::emit(
+        app,
+        "mobile-recovery-state",
+        serde_json::json!({
+            "phase": if outcome.is_err() { "retrying" } else if connecting { "connecting" } else { "ready" },
+            "error": outcome.as_ref().err(),
+        }),
+    );
+    match outcome {
         Ok(()) => ResumeOutcome::Complete,
         Err(error) => ResumeOutcome::RecoveryFailed(error),
     }
@@ -518,6 +884,89 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recover_now_coalesces_concurrent_invokes() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *state.recovery_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let release = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while state.recovery_runs.load(Ordering::Relaxed) == 0 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "recovery worker did not start"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gate.notify_one();
+            }
+        });
+        let (first, second, _) = tokio::join!(
+            mobile_recover_connection(app.handle().clone(), app.state()),
+            mobile_recover_connection(app.handle().clone(), app.state()),
+            release,
+        );
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Ok(()));
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn listener_port_collision_retries_until_same_origin_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let library = chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(library).await;
+        let addr = embedded.addr();
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "already installed")
+            .unwrap();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let blocker = std::net::TcpListener::bind(addr).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let outcome = complete_mobile_foreground_resume(
+            app.handle(),
+            foreground_resume_ticket(app.handle()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error.contains("cannot be rebound"))
+        );
+        drop(blocker);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                drop(stream);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener retry did not reclaim its original port"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.embedded().unwrap().addr(), addr);
+        suspend_mobile(app.handle()).unwrap();
+        assert!(state.listener_recovery.lock().unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn foreground_resume_reports_complete_and_superseded_tickets() {
@@ -1993,6 +2442,7 @@ mod tests {
             },
         );
         let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
         crate::gateway::connect_gateway(
             app.handle().clone(),
             Arc::clone(&state),
@@ -2016,12 +2466,49 @@ mod tests {
             guard.save(&cfg).unwrap();
         }
 
+        let healthy_before = fabric.ingress_instances("gw-healthy");
         fabric.suspend();
         crate::gateway::set_roster_poll_suspended(&state, true);
         let hits_before = roster_hits.load(Ordering::Relaxed);
         let ticket = fabric.resume_ticket();
-
-        complete_foreground_resume(app.handle(), &state, Some(ticket)).await;
+        let held = fabric.hold_retirement_for_test("gw-failing");
+        let since = std::time::Instant::now();
+        let first_owner =
+            start_wireguard_recovery(app.handle(), &state, Some(ticket), since).unwrap();
+        let same_owner =
+            start_wireguard_recovery(app.handle(), &state, Some(ticket), since).unwrap();
+        assert_eq!(first_owner.len(), 2);
+        assert!(
+            first_owner
+                .iter()
+                .zip(&same_owner)
+                .all(|(a, b)| a.same_channel(b)),
+            "one foreground generation must keep one worker per gateway"
+        );
+        assert_eq!(state.recovery_jobs.lock().unwrap().len(), 2);
+        let app_for_resume = app.handle().clone();
+        let state_for_resume = Arc::clone(&state);
+        let resume = tokio::spawn(async move {
+            complete_foreground_resume(&app_for_resume, &state_for_resume, Some(ticket)).await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while fabric
+            .require_destination("gw-healthy", "https://box.p1.localtest.me:8080")
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the blocked sibling delayed healthy gateway recovery"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        held.cancel();
+        resume.await.unwrap();
+        assert_eq!(
+            fabric.ingress_instances("gw-healthy"),
+            healthy_before,
+            "an authenticated refresh keeps an open tunnel and its streams"
+        );
 
         assert!(
             fabric
@@ -2054,6 +2541,19 @@ mod tests {
             crate::gateway::CascadeReason::UserDisconnect,
         )
         .await;
+        assert!(
+            !state
+                .recovery_jobs
+                .lock()
+                .unwrap()
+                .contains_key("gw-healthy"),
+            "disconnect must cancel its recovery worker"
+        );
+        suspend_mobile(app.handle()).unwrap();
+        assert!(
+            state.recovery_jobs.lock().unwrap().is_empty(),
+            "backgrounding must cancel all remaining recovery workers"
+        );
         crate::auth::test_gateway_pats()
             .lock()
             .unwrap()
@@ -2117,12 +2617,16 @@ mod tests {
         // Interleaved suspend moves the lifecycle epoch past stale_ticket.
         fabric.suspend();
 
-        let err = resume_wireguard(&state, Some(stale_ticket))
-            .await
-            .expect_err("interleaved suspend must cancel resume_gateway");
+        let app = tauri::test::mock_app();
+        let err = start_wireguard_recovery(
+            app.handle(),
+            &state,
+            Some(stale_ticket),
+            std::time::Instant::now(),
+        )
+        .expect_err("interleaved suspend must cancel recovery before scheduling");
         assert!(err.contains("superseded"), "{err}");
 
-        let app = tauri::test::mock_app();
         complete_foreground_resume(app.handle(), &state, Some(stale_ticket)).await;
         assert!(
             state.gateway_manager.is_roster_poll_suspended(),
@@ -2260,12 +2764,21 @@ mod tests {
             guard.save(&cfg).unwrap();
         }
 
-        // Path 1: direct reconcile_saved unparks gw-repair when fabric is not globally suspended.
-        crate::wireguard::reconcile_saved(&state, "gw-repair").unwrap();
-        fabric.settled_gateway("gw-repair").await.unwrap();
+        // The failed foreground attempt owns a retry after the saved config is repaired.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fabric
+            .require_destination("gw-repair", "https://box.p1.localtest.me:8080")
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed foreground recovery was not retried"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         fabric
             .require_destination("gw-repair", "https://box.p1.localtest.me:8080")
-            .expect("repaired gateway must unpark on foreground reconcile_saved");
+            .expect("repaired gateway must unpark on its retry");
 
         // Path 2: fabric.deny clears row.suspended when not globally suspended, and subsequent
         // reconcile_saved unparks gw-deny cleanly.
