@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
@@ -28,14 +28,15 @@ const GUARDED_CASES = [
     { rel: "desktop-observations/survey-links-native.mjs", args: ["--bogus"], expectedRc: 1, expectText: "Unknown option '--bogus'" },
 ];
 
-function findIsMainImporters(dir) {
+function findIsMainImporters(dir, rootDir = dir) {
     const found = [];
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules") continue;
         const full = join(dir, entry.name);
         if (entry.isDirectory()) {
-            found.push(...findIsMainImporters(full));
+            found.push(...findIsMainImporters(full, rootDir));
         } else if (entry.isFile() && entry.name.endsWith(".mjs")) {
-            const rel = relative(E2E_DIR, full).split("\\").join("/");
+            const rel = relative(rootDir, full).split("\\").join("/");
             if (rel === "is-main.mjs" || rel === "is-main.test.mjs") continue;
             const text = readFileSync(full, "utf8");
             if (/\bfrom\s+["'][^"']*\/is-main\.mjs["']/.test(text)) {
@@ -70,6 +71,35 @@ test("guarded case list matches every script under scripts/e2e importing is-main
     const listed = GUARDED_CASES.map((item) => item.rel).sort();
     const importers = findIsMainImporters(E2E_DIR);
     assert.deepEqual(listed, importers);
+});
+
+test("findIsMainImporters skips node_modules directories while still finding scripts outside them", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "chan-is-main-nm-"));
+    try {
+        const nestedDep = join(tempDir, "browser-smoke", "node_modules", "dep");
+        const topDep = join(tempDir, "node_modules", "dep");
+        const ownScript = join(tempDir, "sub");
+        mkdirSync(nestedDep, { recursive: true });
+        mkdirSync(topDep, { recursive: true });
+        mkdirSync(ownScript, { recursive: true });
+
+        writeFileSync(
+            join(nestedDep, "cli.mjs"),
+            'import { isMain } from "../../../is-main.mjs";\nexport const arg = process.argv[1];\nexport { isMain };\n',
+        );
+        writeFileSync(
+            join(topDep, "cli.mjs"),
+            'import { isMain } from "../../is-main.mjs";\nexport const arg = process.argv[1];\nexport { isMain };\n',
+        );
+        writeFileSync(
+            join(ownScript, "tool.mjs"),
+            'import { isMain } from "../is-main.mjs";\nexport { isMain };\n',
+        );
+
+        assert.deepEqual(findIsMainImporters(tempDir), ["sub/tool.mjs"]);
+    } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+    }
 });
 
 test("e2e scripts run their main entrypoint through a symlinked directory", () => {

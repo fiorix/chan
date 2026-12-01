@@ -12,6 +12,8 @@ files gates nothing.
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -43,13 +45,26 @@ def node() -> str:
     return "node.exe" if sys.platform == "win32" else "node"
 
 
-def collect() -> list[tuple[Path, str]]:
+def collect(root: Path = ROOT) -> list[tuple[Path, str]]:
     found: list[tuple[Path, str]] = []
     for relative, pattern, what in SOURCES:
-        directory = ROOT / relative
+        directory = root / relative
         if not directory.is_dir():
             raise SystemExit(f"error: {relative} is missing; the tree moved")
-        matched = sorted(p for p in directory.glob(pattern) if p.is_file())
+        name_pattern = pattern.removeprefix("**/")
+        matched: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [d for d in dirnames if d != "node_modules"]
+            base = Path(dirpath)
+            for name in filenames:
+                if not fnmatch.fnmatch(name, name_pattern):
+                    continue
+                path = base / name
+                if "node_modules" in path.relative_to(directory).parts:
+                    continue
+                if path.is_file():
+                    matched.append(path)
+        matched.sort()
         if not matched:
             raise SystemExit(
                 f"error: {relative}/{pattern} matched no files; "
