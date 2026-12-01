@@ -4,7 +4,7 @@ This is the front door to how chan is built: the development process, who does w
 
 ## TL;DR
 
-chan is built by small teams of AI coding assistants coordinated by the project owner, using chan's own Team Work tooling: each assistant runs in an embedded terminal tab, and the team coordinates through task files, append-only journals, and one-line pokes on disk. The owner sets scope, reviews, and is the source of strategic decisions. The work lands as real commits on `main`, behind the same gate a human contributor runs.
+chan is built by small teams of AI coding agents coordinated by the project owner, using chan's own Team Work tooling: each agent runs in an embedded terminal tab, and the team coordinates through task files, append-only journals, and one-line pokes on disk. The owner sets scope, reviews, and is the source of strategic decisions. The work lands as real commits on `main`, behind the same gate a human contributor runs.
 
 This is unusual enough that it can look confusing without context. Hence this doc.
 
@@ -87,5 +87,5 @@ You do not need to join the agent team. Contributions follow the standard GitHub
 
 * [`roadmap/`](roadmap/README.md) - active development scope by target version, plus a flat `done/` archive of closed items.
 * [`release/`](release/README.md) - one consolidated report per release era: its roadmap, rounds, and retrospective. The front door to the project history.
-* `../.agents/` - the operational playbook the assistants work from: coordination, gating, verification, commit discipline, and the executable release skill.
+* `../.agents/` - the operational playbook the agents work from: coordination, gating, verification, commit discipline, and the executable release skill.
 * While a round is active, its working directory (config, bootstrap, tasks, journals) is the live coordination bus; it is distilled into the release report at close.
