@@ -4,7 +4,6 @@ import { GhosttyVt } from "@chan/ghostty-web-ng/vt";
 import { afterEach, beforeAll, expect, test, vi } from "vitest";
 import { ghosttyCellMetrics, ghosttyCore, installSoftwareCanvas } from "../__tests__/ghosttyTab";
 import { expectPixel, sourceOver } from "../__tests__/softwareCanvas";
-import { GhosttyViewportController } from "./ghosttyViewport";
 
 let vendored: WebAssembly.Module;
 
@@ -37,12 +36,6 @@ test("fractional output keeps the scrollbar visible and repaints every row until
     const context = paint.context(host);
     const clears = vi.spyOn(context, "clearRect");
     const { width, height } = ghosttyCellMetrics(term);
-    const viewport = new GhosttyViewportController(term, {
-      os: () => "mac",
-      hasMouseTracking: () => false,
-      isAlternateScreen: () => false,
-      cellHeight: () => height,
-    });
     const background = { r: 16, g: 16, b: 16, a: 1 };
     const track = sourceOver({ r: 128, g: 128, b: 128, a: 0.1 }, background);
     const trackPixel = () => context.pixelAt(20 * width - 8, 5);
@@ -53,7 +46,7 @@ test("fractional output keeps the scrollbar visible and repaints every row until
       return clears.mock.calls;
     };
 
-    viewport.write("\x1b[?25l" + Array.from({ length: 32 }, (_, i) => `line ${i}`).join("\r\n"));
+    term.write("\x1b[?25l" + Array.from({ length: 32 }, (_, i) => `line ${i}`).join("\r\n"));
     paint.frame();
     expect(term.getScrollbackLength()).toBeGreaterThan(8);
     expect(frame(), "a clean bottom frame has no rows to repaint").toEqual([]);
@@ -70,7 +63,7 @@ test("fractional output keeps the scrollbar visible and repaints every row until
     // accepted overlay cost, independent of output scrolling the screen.
     for (let i = 0; i < 6; i++) {
       vi.advanceTimersByTime(500);
-      viewport.write(`\x1b[3;1H\x1b[48;2;17;34;${50 + i}mX\x1b[0m`);
+      term.write(`\x1b[3;1H\x1b[48;2;17;34;${50 + i}mX\x1b[0m`);
       expect(term.getViewportY(), `write ${i} retains the fractional offset`).toBe(0.5);
       expect(ghosttyCore(term)!.getScrollbackLength()).toBe(24);
       expect(frame(), `write ${i} repaints every row`).toEqual(allRows);

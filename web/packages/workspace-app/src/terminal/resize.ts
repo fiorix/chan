@@ -1,3 +1,4 @@
+/// Host measurement stays separate from resizing because tmux panes measure their host without resizing the widget.
 export type FitLike = {
   fit(): void;
   /// The grid the host would hold. Nothing while the host cannot be measured,

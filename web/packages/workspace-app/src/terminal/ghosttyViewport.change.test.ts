@@ -45,7 +45,7 @@ async function fixture() {
     os: () => "mac", hasMouseTracking: () => false,
     isAlternateScreen: () => term.buffer.active.type === "alternate", cellHeight: () => 20,
   });
-  controller.write(Array.from({ length: 40 }, (_, n) => `history ${n}\r\n`).join(""));
+  term.write(Array.from({ length: 40 }, (_, n) => `history ${n}\r\n`).join(""));
   return { term, controller };
 }
 

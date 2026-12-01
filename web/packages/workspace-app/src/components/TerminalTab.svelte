@@ -162,7 +162,6 @@
     handleTerminalClipboardChord,
     isTerminalCopyChord,
     isTerminalPasteChord,
-    terminalClipboardKeyHandlerResult,
   } from "../terminal/clipboardChord";
   import { MouseModeFilter } from "../terminal/mouseModeFilter";
   import { installTerminalPrimarySelection, isPrimarySelectionDesktop } from "../terminal/primarySelection";
@@ -188,7 +187,7 @@
   } from "@chan/ghostty-web-ng";
   import {
     createRepaintScheduler,
-    refreshTerminalRows as refreshTerminalRowsImpl,
+    refreshTerminalRows,
   } from "../terminal/renderer";
   import { watchDevicePixelRatio } from "../terminal/pixelRatio";
   import { resolveReadyTerminalFont } from "../terminal/font";
@@ -933,6 +932,10 @@
       foreground: text,
       cursor,
       selectionBackground: "rgba(88, 166, 255, 0.35)",
+      ...terminalSearchColors(),
+      minimumContrastRatio: terminalMinimumContrastRatio(),
+      // Contrast uses the tint behind a transparent canvas.
+      contrastBackdrop: transparentWindow ? terminalBackground(styles) : undefined,
     };
     const effective = effectiveTerminalTheme();
     if (effective === "light") {
@@ -1017,31 +1020,10 @@
         };
   }
 
-  /// The widget's theme: the colours plus the contrast floor, which it
-  /// takes only there. The widget measures a cell on the default background
-  /// against the background it paints. In a window built transparent that
-  /// background is clear and `.terminal-tab` paints the tint behind it, so
-  /// the tint is named as the backdrop to measure against; below 100%
-  /// opacity the floor is off and the backdrop is not read.
-  function ghosttyTerminalTheme() {
-    return {
-      ...terminalTheme(),
-      ...terminalSearchColors(),
-      minimumContrastRatio: terminalMinimumContrastRatio(),
-      contrastBackdrop: transparentWindow
-        ? terminalBackground(getComputedStyle(host ?? document.documentElement))
-        : undefined,
-    };
-  }
-
   function applyTerminalTheme(): void {
     if (!opened) return;
-    applyGhosttyTheme(opened.term, ghosttyTerminalTheme());
+    applyGhosttyTheme(opened.term, terminalTheme());
     opened.secretMasker.setColor(terminalSecretMaskColor());
-  }
-
-  function refreshTerminalRows(): void {
-    refreshTerminalRowsImpl(opened?.term ?? null);
   }
 
   // Repaint the visible rows for the focus / blur / active-flip / wake
@@ -1056,7 +1038,7 @@
   // would otherwise queue until it comes back.
   const rendererRepaint = createRepaintScheduler(() => {
     if (!opened) return;
-    refreshTerminalRows();
+    refreshTerminalRows(opened.term);
   });
   function refreshTerminalRenderer(): void {
     if (!opened) return;
@@ -1348,7 +1330,7 @@
       // calibrated pixel gestures accumulate directly in the widget's
       // fractional viewport.
       smoothScrollDuration: 0,
-      theme: ghosttyTerminalTheme(),
+      theme: terminalTheme(),
     });
     const rollback: Array<() => void> = [() => ghosttyTerm.dispose()];
     try {
@@ -1399,8 +1381,8 @@
       // equivalent (see osc52Bridge.ts). Applied in writePtyOutput.
       const osc52Bridge = new Osc52Bridge();
       const ghosttyStatusGuard = new GhosttyStatusGuard();
-      // The widget owns output following; the adapter forwards the tab's
-      // writes and calibrates macOS pixel travel.
+      // The widget owns output following; the adapter calibrates macOS
+      // pixel travel through the public viewport.
       const viewport = new GhosttyViewportController(ghosttyTerm, {
         os: currentOS,
         hasMouseTracking: () => ghosttyTerm.hasMouseTracking(),
@@ -1474,15 +1456,9 @@
       rollback.push(() => secretMasker.dispose());
       const stopHostResume = installHostResumeListeners();
       rollback.push(stopHostResume);
-      // The widget skips a keystroke when its custom key handler returns
-      // TRUE. handleTerminalKeyEvent returns FALSE for a key chan took and
-      // TRUE for one the widget may type, with the native paste result
-      // prepared for this inversion, so it is wrapped: "chan consumed this
-      // chord" maps to the widget's "handled", while paste still reaches the
-      // widget's native-paste early-return. The widget does not cancel a key
-      // the handler takes from it, so every path in handleTerminalKeyEvent
-      // that acts on a key cancels it itself.
-      ghosttyTerm.attachCustomKeyEventHandler((e) => !handleTerminalKeyEvent(e));
+      // The widget skips a key the handler claims; the handler cancels any
+      // browser action it owns and preserves native paste.
+      ghosttyTerm.attachCustomKeyEventHandler(handleTerminalKeyEvent);
       ghosttyTerm.onData(handleGhosttyData);
       ghosttyTerm.onResize(({ cols, rows }) => publishLocalSize(cols, rows));
       const resizeObserver = new ResizeObserver(queueFit);
@@ -2257,7 +2233,7 @@
   /// widget counts it in an open find bar's search and keeps a scrolled-back
   /// viewport where it is.
   function writeChanLine(line: string): void {
-    opened?.ghosttyViewport.write(`${line}\r\n`);
+    opened?.term.write(`${line}\r\n`);
   }
 
   /// OS file dropped on this terminal: type the dropped files' absolute
@@ -2333,12 +2309,8 @@
     } else if (mouseReport === "sgr") {
       sendUserInput(data);
     } else {
-      handleTerminalData(data);
+      routeTerminalData(data, writeOrigin, sendInput, sendUserInput);
     }
-  }
-
-  function handleTerminalData(data: string): void {
-    routeTerminalData(data, writeOrigin, sendInput, sendUserInput);
   }
 
   function staysWithinTerminalInput(target: EventTarget | null): boolean {
@@ -3094,15 +3066,13 @@
   }
 
   function handleTerminalKeyEvent(e: KeyboardEvent): boolean {
-    if (closeExitedTabFromKey(e)) return false;
+    if (closeExitedTabFromKey(e)) return true;
     // Copy/paste chords act on the terminal's selection / system clipboard,
     // not the PTY. Resolve them here (the custom handler runs before the
     // widget processes the key) so no bytes reach the shell and Ctrl+Shift+C
-    // does not raise SIGINT. `false` means chan took the keystroke. Paste
-    // leaves the browser's native event to travel to the tab's capture
-    // listener (onTerminalPasteCapture); its pre-inversion result is true so
-    // the wrapper passes the key through without suppressing that native
-    // event.
+    // does not raise SIGINT. Copy is claimed; paste reaches the widget's
+    // native-paste early return, preserving the browser paste event for
+    // onTerminalPasteCapture.
     if (
       handleTerminalClipboardChord(e, {
         os: currentOS(),
@@ -3116,18 +3086,18 @@
       // acted on, and its work is the native paste event's listener, so it
       // keeps travelling.
       if (isTerminalCopyChord(e, currentOS())) e.stopPropagation();
-      return terminalClipboardKeyHandlerResult(e, currentOS());
+      return isTerminalCopyChord(e, currentOS());
     }
     // Chord-escape registry. When the incoming event matches a shortcut
-    // flagged `escapeTerminal: true` in shortcuts.ts, return false so the
+    // flagged `escapeTerminal: true` in shortcuts.ts, return true so the
     // widget does not consume the keystroke. It leaves the widget with its
     // default intact: the handler that acts on it (this tab's root for find,
     // the app's window keymap for the rest) cancels it there, and a chord
     // the app declines is still the browser's.
-    if (shouldEscapeTerminal(e)) return false;
+    if (shouldEscapeTerminal(e)) return true;
     // Every other key was decided before the widget saw it (ghosttyKeys.ts);
     // what reaches here is plain typing, which the widget types itself.
-    return true;
+    return false;
   }
 
   function descendantOwnsCopy(e: KeyboardEvent): boolean {

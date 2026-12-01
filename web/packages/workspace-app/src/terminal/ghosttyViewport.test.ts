@@ -47,68 +47,7 @@ function context(overrides: Partial<GhosttyViewportContext> = {}) {
   };
 }
 
-describe("GhosttyViewportController writes", () => {
-  test("a bottom viewport keeps following output across repeated writes", () => {
-    const { state, term } = fakeGhostty(0, 20);
-    term.appendedByWrite.push(3, 4);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("chunk1");
-    controller.write("chunk2");
-
-    expect(term.write).toHaveBeenCalledTimes(2);
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(term.viewport.scrollBy).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(0);
-    expect(state.scrollback).toBe(27);
-  });
-
-  test("an anchored viewport rebases by the appended scrollback", () => {
-    const { state, term } = fakeGhostty(7, 20);
-    term.appendedByWrite.push(3);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("output");
-
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(10);
-  });
-
-  // A pixel scroll leaves the offset a fraction of a row back. Less than a
-  // row back the view shows no history row: the bottom view, its prompt and
-  // cursor, which follows output as at the bottom, while the fraction the
-  // gesture gathered is kept for the next wheel delta to add to. A whole
-  // row or more back the view is anchored.
-  test("a view at the bottom follows output natively", () => {
-    const { state, term } = fakeGhostty(0, 20);
-    term.appendedByWrite.push(3, 1);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("line\r\n");
-    controller.write("more\r\n");
-
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(0);
-    expect(state.scrollback).toBe(24);
-  });
-
-  test.each([0.3, 0.999])("a view %s rows back follows output and keeps its fraction", (offset) => {
-    const { state, term } = fakeGhostty(offset, 20);
-    term.appendedByWrite.push(3, 1);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("line\r\n");
-    expect(state.viewportY).toBe(offset);
-    controller.write("more\r\n");
-
-    // The same fraction, not the bottom and not the fraction plus the
-    // appended rows: the view still shows no history row.
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(offset);
-    expect(Math.floor(state.viewportY)).toBe(0);
-    expect(state.scrollback).toBe(24);
-  });
-
+describe("GhosttyViewportController wheel input under streaming output", () => {
   test("a slow gesture under streaming output gathers its fraction until it leaves the bottom", () => {
     const { state, term } = fakeGhostty(0, 20);
     const controller = new GhosttyViewportController(term, context());
@@ -118,54 +57,15 @@ describe("GhosttyViewportController writes", () => {
     for (let i = 1; i <= 5; i++) {
       controller.handleWheel(gentle);
       term.appendedByWrite.push(1);
-      controller.write(`line ${i}\r\n`);
+      term.write(`line ${i}\r\n`);
       if (i < 5) expect(Math.floor(state.viewportY), `after delta ${i}`).toBe(0);
     }
     // Five deltas reach a whole row: that write already anchored the view,
     // and the next one keeps it on its rows as output grows the history.
     expect(state.viewportY).toBe(2);
     term.appendedByWrite.push(2);
-    controller.write("two more\r\n\r\n");
+    term.write("two more\r\n\r\n");
     expect(state.viewportY).toBe(4);
-  });
-
-  test.each([
-    [1, 5],
-    [1.5, 5.5],
-  ])("a view %s rows back stays anchored on its rows under output", (offset, anchored) => {
-    const { state, term } = fakeGhostty(offset, 20);
-    term.appendedByWrite.push(3, 1);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("line\r\n");
-    controller.write("more\r\n");
-
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(anchored);
-  });
-
-  test("in-place redraw chunks that add no lines do not move the viewport", () => {
-    const { state, term } = fakeGhostty(7, 20);
-    term.appendedByWrite.push(0, 0, 0);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("\x1b[2K\rredraw");
-    controller.write("\x1b[2K\rredraw");
-    controller.write("\x1b[2K\rredraw");
-
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(7);
-  });
-
-  test("a scrollback clear or trim clamps the viewport", () => {
-    const { state, term } = fakeGhostty(7, 20);
-    term.appendedByWrite.push(-17);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("\x1b[3J");
-
-    expect(term.viewport.scrollTo).not.toHaveBeenCalled();
-    expect(state.viewportY).toBe(3);
   });
 
   test("output interleaved with an upward gesture moves only by gesture plus anchor rebase", () => {
@@ -177,11 +77,11 @@ describe("GhosttyViewportController writes", () => {
     // 0.5 = 2.5 rows per event) with streaming output between events.
     controller.handleWheel({ deltaY: -100, deltaMode: DOM_DELTA_PIXEL });
     expect(state.viewportY).toBe(2.5);
-    controller.write("stream");
+    term.write("stream");
     expect(state.viewportY).toBe(5.5);
     controller.handleWheel({ deltaY: -100, deltaMode: DOM_DELTA_PIXEL });
     expect(state.viewportY).toBe(8);
-    controller.write("stream");
+    term.write("stream");
     expect(state.viewportY).toBe(11);
 
     // The gesture plus the exact rebase, nothing else: repeated output
@@ -201,22 +101,12 @@ describe("GhosttyViewportController writes", () => {
     expect(state.viewportY).toBe(2.5);
     controller.handleWheel({ deltaY: 100, deltaMode: DOM_DELTA_PIXEL });
     expect(state.viewportY).toBe(0);
-    controller.write("stream");
+    term.write("stream");
 
     // Once the gesture lands on the bottom, following is native again:
     // no restore runs and the live bottom stays reachable under output.
     expect(term.viewport.scrollTo).not.toHaveBeenCalled();
     expect(state.viewportY).toBe(0);
-  });
-
-  test("programmatic writes never enter the user wheel path", () => {
-    const { term } = fakeGhostty(7, 20);
-    term.appendedByWrite.push(2);
-    const controller = new GhosttyViewportController(term, context());
-
-    controller.write("output");
-
-    expect(term.viewport.scrollBy).not.toHaveBeenCalled();
   });
 });
 
