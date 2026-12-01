@@ -660,20 +660,43 @@ impl ConnectProxy {
     /// Close the current loopback listener task and bind the same local
     /// address again.
     ///
+    /// Must be polled on the same tokio runtime that bound the proxy: the
+    /// replacement listener binds on the current reactor and spawns its
+    /// accept task on the runtime polling the call.
+    ///
     /// Returning `Ok(addr)` guarantees that `addr` (equal to
-    /// [`local_addr`](Self::local_addr)) is bound and listening in the
-    /// kernel backlog now, so callers can connect immediately. Live
-    /// connections accepted before the restart remain open until they end
-    /// or the proxy is dropped, and the routing table and any protected
-    /// destinations are never modified; a restart never opens a direct
-    /// route.
+    /// [`local_addr`](Self::local_addr)) is bound and listening, so callers
+    /// can connect immediately. Live connections accepted before the
+    /// restart remain open until they end or the proxy is dropped, and the
+    /// routing table and any protected destinations are never modified; a
+    /// restart never opens a direct route. Closing the old listener resets
+    /// connections that finished their TCP handshake and had not yet been
+    /// accepted. Rebinding beside live accepted connections is proven on
+    /// Linux by the crate's tests, rests on the same `SO_REUSEADDR` rule on
+    /// macOS and iOS (`mio` 1.2.0), and is not established on Windows.
     ///
     /// Every failure returns an [`io::Error`]: [`io::ErrorKind::AddrInUse`]
-    /// when another listener holds the port, [`io::ErrorKind::ConnectionAborted`]
-    /// once the proxy has shut down, or the underlying bind error. After
-    /// any failure the router and live connections remain intact and the
-    /// same call may be repeated. Concurrent calls are serialized and may
-    /// share one successful restart result.
+    /// when another socket holds the address (another listener or any
+    /// socket bound to it, which can last a connection's lifetime plus its
+    /// `TIME_WAIT`), [`io::ErrorKind::ConnectionAborted`] once the proxy
+    /// has shut down, or the underlying bind error. After any `Err` there
+    /// is no listener at all, even where the old one was healthy; the
+    /// router and live connections remain intact and the same call may be
+    /// repeated. Dropping an in-flight call can leave the proxy with no
+    /// listener until the next call completes. Concurrent calls are
+    /// serialized and may share one successful restart result.
+    ///
+    /// A live accept task does not mean the bound address still belongs to
+    /// this proxy. Because the accept loop retries only after an accept
+    /// error, a descriptor the OS reclaimed that never becomes readable
+    /// leaves the task alive and idle, and a silent holder on the freed
+    /// port looks like an idle listener. A caller that treats a timeout as
+    /// unknown needs a bound on unknown before calling `restart_listener`:
+    /// three timeouts in a row, at least one second apart, with no
+    /// `WouldBlock` in between (a full or busy proxy may not answer and is
+    /// not a dead listener); then restart. `AddrInUse` means the port is
+    /// lost. After an `Ok`, prove ownership of the address again before any
+    /// request that carries a credential.
     pub async fn restart_listener(&self) -> io::Result<SocketAddr> {
         let entry_gen = {
             let state = self.state.lock();
@@ -694,6 +717,11 @@ impl ConnectProxy {
             if state.closed {
                 return Err(proxy_closed());
             }
+            // Coalesce only when a replacement listener is currently installed.
+            // A caller preempted after reading `entry_gen` could otherwise see
+            // a higher generation from a completed restart whose listener was
+            // later cleared by a failed or cancelled restart, and return `Ok`
+            // with no listener running.
             if state.generation > entry_gen && state.accept.is_some() {
                 return Ok(self.local);
             }
@@ -709,8 +737,16 @@ impl ConnectProxy {
             state: &self.state,
             handles: to_stop,
         };
+        // Await via `last_mut` before `pop` so dropping this future mid-await
+        // leaves the unfinished handle in `stopping.handles`, where
+        // `StoppingGuard::drop` returns it to `state.stopping` for the next
+        // restart to finish awaiting before rebinding.
         while let Some(handle) = stopping.handles.last_mut() {
-            let _ = handle.await;
+            if let Err(error) = handle.await {
+                if error.is_panic() {
+                    tracing::debug!(local = %self.local, %error, "proxy listener task panicked");
+                }
+            }
             stopping.handles.pop();
         }
         drop(stopping);
@@ -735,6 +771,9 @@ impl ConnectProxy {
 
         {
             let mut state = self.state.lock();
+            // Re-check under the state lock after binding so a shutdown racing
+            // `TcpListener::bind` cannot leave a newly spawned listener task
+            // behind after `close` has already run.
             if state.closed {
                 drop(listener);
                 return Err(proxy_closed());
