@@ -438,6 +438,12 @@ pub(crate) struct Fabric {
     capability: OnceLock<Result<(), String>>,
     policy: Mutex<Policy>,
     lifecycle: AtomicU64,
+    #[cfg(test)]
+    pub(crate) refresh_attempts: AtomicU64,
+    #[cfg(test)]
+    pub(crate) fail_refresh: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Fabric {
@@ -454,6 +460,12 @@ impl Fabric {
             capability: OnceLock::new(),
             policy: Mutex::new(Policy::default()),
             lifecycle: AtomicU64::new(0),
+            #[cfg(test)]
+            refresh_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_refresh: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_suspend: Mutex::new(None),
         }))
     }
 
@@ -681,8 +693,14 @@ impl Fabric {
                 Some(epoch.wrapping_add(2) | 1)
             })
             .expect("infallible lifecycle update");
+        drop(policy);
+        #[cfg(test)]
+        if let Some(hook) = self.on_suspend.lock().unwrap().as_ref() {
+            hook();
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_gateway(&self, id: &str, ticket: u64) -> bool {
         let mut policy = self.policy.lock().unwrap();
         if self.lifecycle.load(Ordering::Acquire) != ticket {
@@ -732,6 +750,13 @@ impl Fabric {
     /// Refresh every ingress in parallel without discarding live streams.
     /// The tunnel owner supplies the authenticated socket refresh operation.
     pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_refresh.load(Ordering::Relaxed) {
+                return Err("WireGuard: test refresh failed".into());
+            }
+        }
         let tunnels = {
             let policy = self.policy.lock().unwrap();
             let row = policy

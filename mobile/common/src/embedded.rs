@@ -38,8 +38,12 @@ pub struct EmbeddedServer {
     addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     router: Option<Router>,
-    serve_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    restart_lock: tokio::sync::Mutex<()>,
+    serve_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    restart_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    restart_pause: Arc<Mutex<Option<RestartPause>>>,
+    #[cfg(test)]
+    _test_listener_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Cached launch URL of the single shared `/terminal` tenant that backs
     /// ALL standalone terminal windows, so their PTYs live in one registry
     /// (cross-window terminal moves work) under one global Terminal-N
@@ -61,6 +65,13 @@ pub struct EmbeddedServer {
 struct ListenerIdentity {
     launcher_bearer: Arc<std::sync::RwLock<String>>,
     listener_proof: Arc<[u8; 32]>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct RestartPause {
+    stopped: Arc<Notify>,
+    resume: Arc<Notify>,
 }
 
 /// Everything the launcher's registries and stores need from the desktop,
@@ -93,7 +104,7 @@ fn bind_embedded_port(saved_port: Option<u16>) -> std::io::Result<(TcpListener, 
         .map(|listener| (listener, false))
 }
 
-fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
@@ -107,6 +118,37 @@ fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let listener: TcpListener = socket.into();
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+#[cfg(test)]
+fn bind_test_embedded_listener() -> TcpListener {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static ALLOCATED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    // Keep the fixture outside the usual ephemeral source-port range so a
+    // test client's just-closed loopback connection cannot occupy the server
+    // port during a same-origin restart. Reserve each chosen port for this
+    // test process's lifetime, including its deliberate close/rebind gap.
+    let first =
+        (u64::from(std::process::id()) * 131 + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
+    let mut allocated = ALLOCATED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap();
+    for step in 0..10_000 {
+        let port = 20_000 + ((first + step) % 10_000) as u16;
+        if allocated.contains(&port) {
+            continue;
+        }
+        match bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+            Ok(listener) => {
+                allocated.insert(port);
+                return listener;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("binding test embedded listener: {error}"),
+        }
+    }
+    panic!("no free test embedded listener port between 20000 and 29999")
 }
 
 fn new_listener_proof_key() -> Result<Arc<[u8; 32]>, String> {
@@ -302,8 +344,12 @@ impl EmbeddedServer {
             addr,
             shutdown_tx,
             router,
-            serve_task: Mutex::new(serve_task),
-            restart_lock: tokio::sync::Mutex::new(()),
+            serve_task: Arc::new(Mutex::new(serve_task)),
+            restart_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            restart_pause: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            _test_listener_guard: None,
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
             launcher_bearer,
@@ -355,11 +401,8 @@ impl EmbeddedServer {
             Some(addr_cell.clone()),
             Arc::clone(&listener_proof),
         );
-        let listener = tokio::net::TcpListener::from_std(
-            bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .expect("bind test embedded listener"),
-        )
-        .expect("adopt test embedded listener");
+        let listener = tokio::net::TcpListener::from_std(bind_test_embedded_listener())
+            .expect("adopt test embedded listener");
         let addr = listener.local_addr().expect("read test embedded addr");
         let _ = addr_cell.set(addr);
         let (shutdown_tx, _) = watch::channel(false);
@@ -377,6 +420,16 @@ impl EmbeddedServer {
                 listener_proof,
             },
         )
+    }
+
+    #[cfg(test)]
+    async fn for_tests_listening_serial(library: chan_workspace::Library) -> Self {
+        static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+        let lock = LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())));
+        let guard = Arc::clone(lock).lock_owned().await;
+        let mut server = Self::for_tests_listening(library).await;
+        server._test_listener_guard = Some(guard);
+        server
     }
 
     /// Install a workspace overlay at `store`, which
@@ -435,6 +488,12 @@ impl EmbeddedServer {
     pub(crate) async fn probe_listener(&self) -> std::io::Result<bool> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _probe_owner = self.restart_lock.try_lock().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "embedded listener restart or proof is in progress",
+            )
+        })?;
         let mut nonce = [0u8; 32];
         getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
         tokio::time::timeout(std::time::Duration::from_millis(500), async {
@@ -713,39 +772,54 @@ impl EmbeddedServer {
         let router = self
             .router
             .as_ref()
-            .ok_or("embedded listener was not started")?;
-        let _guard = self.restart_lock.lock().await;
-        let answered = self.probe_listener().await.unwrap_or(false);
-        tracing::info!(
-            port = self.addr.port(),
-            answered,
-            "embedded listener before foreground replacement"
-        );
-        let old = self.serve_task.lock().unwrap().take();
-        if let Some(old) = old {
-            old.abort();
-            let _ = old.await;
-        }
-        let listener =
-            match bind_embedded_listener(self.addr).and_then(tokio::net::TcpListener::from_std) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    tracing::warn!(%error, "embedded listener rebind failed");
-                    return Err(format!(
-                        "embedded listener at {} cannot be rebound: {error}",
-                        self.addr
-                    ));
+            .ok_or("embedded listener was not started")?
+            .clone();
+        let serve_task = Arc::clone(&self.serve_task);
+        let restart_lock = Arc::clone(&self.restart_lock);
+        let shutdown = self.shutdown_tx.subscribe();
+        let addr = self.addr;
+        #[cfg(test)]
+        let pause = Arc::clone(&self.restart_pause);
+        // The owned task finishes the close/rebind sequence even if a
+        // foreground call is cancelled while it waits for this answer.
+        tokio::spawn(async move {
+            let _guard = restart_lock.lock().await;
+            let old = serve_task.lock().unwrap().take();
+            if let Some(old) = old {
+                old.abort();
+                let _ = old.await;
+            }
+            #[cfg(test)]
+            {
+                let held = pause.lock().unwrap().clone();
+                if let Some(held) = held {
+                    held.stopped.notify_one();
+                    held.resume.notified().await;
+                }
+            }
+            let mut attempts = 0;
+            let listener = loop {
+                match bind_embedded_listener(addr).and_then(tokio::net::TcpListener::from_std) {
+                    Ok(listener) => break listener,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 6 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "embedded listener rebind failed");
+                        return Err(format!(
+                            "embedded listener at {addr} cannot be rebound: {error}"
+                        ));
+                    }
                 }
             };
-        let task = spawn_server(listener, router.clone(), self.shutdown_tx.subscribe());
-        *self.serve_task.lock().unwrap() = Some(task);
-        let answered = self.probe_listener().await.unwrap_or(false);
-        tracing::info!(
-            port = self.addr.port(),
-            answered,
-            "embedded listener replaced"
-        );
-        Ok(())
+            let task = spawn_server(listener, router, shutdown);
+            *serve_task.lock().unwrap() = Some(task);
+            tracing::info!(port = addr.port(), "embedded listener replaced");
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("embedded listener restart task ended: {error}"))?
     }
 
     #[cfg(test)]
@@ -1151,7 +1225,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1172,7 +1246,8 @@ mod tests {
             .unwrap();
         assert_eq!(replay.len(), 32);
         server.stop_listener_for_test().await;
-        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let fake =
+            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
         let impostor = tokio::spawn(async move {
             let (mut socket, _) = fake.accept().await.unwrap();
             let mut buf = [0u8; 2048];
@@ -1198,7 +1273,7 @@ mod tests {
     #[tokio::test]
     async fn listener_probe_rejects_a_relay_to_the_real_router() {
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1213,7 +1288,8 @@ mod tests {
             std::future::pending(),
         ));
         server.stop_listener_for_test().await;
-        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let fake =
+            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
         let relay = tokio::spawn(async move {
             while let Ok((mut inbound, _)) = fake.accept().await {
                 let mut outbound = tokio::net::TcpStream::connect(real_addr).await.unwrap();
@@ -1230,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn launcher_bearer_rotation_invalidates_the_old_page_credential() {
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1267,13 +1343,14 @@ mod tests {
     #[tokio::test]
     async fn listener_probe_bounds_a_silent_port_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
         let addr = server.addr();
         server.stop_listener_for_test().await;
-        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let fake =
+            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
         let holder = tokio::spawn(async move {
             let (_socket, _) = fake.accept().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1287,7 +1364,7 @@ mod tests {
     #[tokio::test]
     async fn reuseaddr_does_not_allow_a_second_listener_on_the_live_origin() {
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1327,7 +1404,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1345,7 +1422,7 @@ mod tests {
     #[tokio::test]
     async fn listener_rebind_conflict_reports_error_then_recovers_on_the_same_port() {
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1353,12 +1430,54 @@ mod tests {
         let task = server.serve_task.lock().unwrap().take().unwrap();
         task.abort();
         let _ = task.await;
-        let blocker = TcpListener::bind(addr).unwrap();
+        let blocker = bind_embedded_listener(addr).unwrap();
         let error = server.restart_listener().await.unwrap_err();
         assert!(error.contains("cannot be rebound"), "{error}");
+        assert!(!server.listener_task_alive());
         drop(blocker);
         server.restart_listener().await.unwrap();
         assert_eq!(server.addr(), addr);
+    }
+
+    #[tokio::test]
+    async fn cancelled_restart_finishes_the_rebind_after_closing_the_old_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(
+            EmbeddedServer::for_tests_listening_serial(
+                chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+            )
+            .await,
+        );
+        let stopped = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        *server.restart_pause.lock().unwrap() = Some(RestartPause {
+            stopped: Arc::clone(&stopped),
+            resume: Arc::clone(&resume),
+        });
+        let call = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move { server.restart_listener().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), stopped.notified())
+            .await
+            .unwrap();
+        assert!(!server.listener_task_alive());
+        assert_eq!(
+            server.probe_listener().await.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        call.abort();
+        let _ = call.await;
+        resume.notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if server.probe_listener().await.is_ok_and(|ours| ours) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(server.listener_task_alive());
     }
 
     #[test]
@@ -1368,10 +1487,98 @@ mod tests {
         let Ok(addr) = std::env::var("CHAN_EMBEDDED_TEST_HOLDER_ADDR") else {
             return;
         };
-        let _listener = TcpListener::bind(addr).unwrap();
+        let _listener = bind_embedded_listener(addr.parse().unwrap()).unwrap();
         println!("embedded port held");
         std::io::stdout().flush().unwrap();
         let _ = std::io::stdin().read(&mut [0u8; 1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_listener_is_close_on_exec_but_a_forked_child_holds_it_until_exec() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        unsafe extern "C" {
+            fn getpid() -> i32;
+            fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+            fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+        }
+
+        let listener = bind_test_embedded_listener();
+        let addr = listener.local_addr().unwrap();
+        let fdinfo =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", listener.as_raw_fd())).unwrap();
+        let flags = fdinfo
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:\t"))
+            .map(|flags| u32::from_str_radix(flags.trim(), 8).unwrap())
+            .unwrap();
+        assert_ne!(
+            flags & 0o2000000,
+            0,
+            "listener must have FD_CLOEXEC at creation"
+        );
+
+        let (mut notice_parent, notice_child) = UnixStream::pair().unwrap();
+        let (mut release_parent, release_child) = UnixStream::pair().unwrap();
+        notice_parent
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut command = Command::new("true");
+            let notice_fd = notice_child.as_raw_fd();
+            let release_fd = release_child.as_raw_fd();
+            // Only raw syscalls are used between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    let pid = getpid();
+                    let bytes = pid.to_ne_bytes();
+                    if write(notice_fd, bytes.as_ptr(), bytes.len()) != bytes.len() as isize {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut byte = 0u8;
+                    if read(release_fd, &mut byte, 1) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let result = command.spawn().and_then(|mut child| child.wait());
+            let _ = done_tx.send(result);
+        });
+        let mut pid_bytes = [0u8; 4];
+        notice_parent.read_exact(&mut pid_bytes).unwrap();
+        let child_pid = i32::from_ne_bytes(pid_bytes);
+        let inherited = std::fs::read_dir(format!("/proc/{child_pid}/fd"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .any(|target| {
+                target
+                    == std::fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+                        .unwrap()
+            });
+        assert!(
+            inherited,
+            "the child must hold the listening socket before exec"
+        );
+        drop(listener);
+        assert_eq!(
+            bind_embedded_listener(addr).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        release_parent.write_all(&[1]).unwrap();
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .success());
+        bind_embedded_listener(addr).unwrap();
     }
 
     #[tokio::test]
@@ -1380,7 +1587,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let dir = tempfile::tempdir().unwrap();
-        let server = EmbeddedServer::for_tests_listening(
+        let server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;
@@ -1451,7 +1658,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let mut server = EmbeddedServer::for_tests_listening(
+        let mut server = EmbeddedServer::for_tests_listening_serial(
             chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
         )
         .await;

@@ -149,12 +149,22 @@ pub struct AppState {
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     pub(crate) listener_recovery_lock: tokio::sync::Mutex<()>,
-    pub(crate) last_listener_restart: Mutex<Option<std::time::Instant>>,
+    /// Proxy and embedded restart throttles are independent.
+    pub(crate) last_listener_restart:
+        Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
+    pub(crate) launcher_origin_proved: std::sync::atomic::AtomicBool,
+    pub(crate) recovery_event_sequence: std::sync::atomic::AtomicU64,
+    pub(crate) recovery_event_lock: Mutex<()>,
     #[cfg(test)]
     pub(crate) recovery_runs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) recovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    #[cfg(test)]
+    pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
+    pub(crate) teardown_observed_urls:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
     /// poll tasks on disconnect or replacement.
     devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
@@ -202,12 +212,19 @@ impl AppState {
             last_reload: Mutex::new(None),
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
-            last_listener_restart: Mutex::new(None),
+            last_listener_restart: Mutex::new((None, None)),
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
+            launcher_origin_proved: std::sync::atomic::AtomicBool::new(true),
+            recovery_event_sequence: std::sync::atomic::AtomicU64::new(0),
+            recovery_event_lock: Mutex::new(()),
             #[cfg(test)]
             recovery_runs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             recovery_gate: Mutex::new(None),
+            #[cfg(test)]
+            reconnect_timeout_for_test: Mutex::new(None),
+            #[cfg(test)]
+            teardown_observed_urls: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
     }

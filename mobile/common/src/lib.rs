@@ -614,7 +614,7 @@ pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
 ) {
     // This page is native navigation and has no dependency on either local
     // listener or the remote gateway.
-    let page = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20local%20server%20could%20not%20restart.%20Try%20again%20or%20restart%20the%20app.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
+    let page = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20app%20is%20reconnecting%20to%20its%20local%20server.%20This%20can%20take%20a%20minute%20or%20more.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
     state
         .computers_error_page
         .store(true, std::sync::atomic::Ordering::Release);
@@ -702,8 +702,13 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
         .url()
         .ok()
         .and_then(|url| resolve_devserver_id_for_window(state, &url));
+    let mut bound = std::time::Duration::from_secs(30);
+    #[cfg(test)]
+    if let Some(test_bound) = *state.reconnect_timeout_for_test.lock().unwrap() {
+        bound = test_bound;
+    }
     match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        bound,
         reconnect_devserver_for_window_unbounded(app, state, window),
     )
     .await
@@ -779,9 +784,7 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
     let current = window
         .url()
         .map_err(|e| format!("reading window URL: {e}"))?;
-    let Some(id) = resolve_devserver_id_for_window(state, &current) else {
-        return Err("the active devserver could not be identified".into());
-    };
+    let id = resolve_devserver_id_for_window(state, &current);
     let navigation = match ensure_computers_listener(window, state).await {
         Ok(()) => mobile_auth::navigate_main_to_launcher(window, state),
         Err(error) => {
@@ -789,12 +792,14 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
             Err(error)
         }
     };
-    let app = app.clone();
-    let state = Arc::clone(state);
-    tauri::async_runtime::spawn(async move {
-        teardown_devserver_connection(&app, &state, &id).await;
-        let _ = tauri::Emitter::emit(&app, "devserver-abandon", id);
-    });
+    if let Some(id) = id {
+        let app = app.clone();
+        let state = Arc::clone(state);
+        tauri::async_runtime::spawn(async move {
+            teardown_devserver_connection(&app, &state, &id).await;
+            let _ = tauri::Emitter::emit(&app, "devserver-abandon", id);
+        });
+    }
     navigation
 }
 
@@ -837,6 +842,13 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     id: &str,
     stop_wireguard_page: bool,
 ) {
+    #[cfg(test)]
+    if let Some(observe) = state.teardown_observed_urls.lock().unwrap().as_ref() {
+        let url = app
+            .get_webview_window("main")
+            .and_then(|window| window.url().ok());
+        let _ = observe.send(url);
+    }
     let removed_wireguard = state.remove_devserver(id).is_some_and(|conn| {
         conn.gateway
             .as_ref()
@@ -1309,16 +1321,31 @@ pub(crate) async fn connect_rostered_devserver<R: tauri::Runtime>(
     {
         let mut connecting = state.devserver_connecting.lock().unwrap();
         if !connecting.insert(id.clone()) {
-            return Ok(());
+            return Err("the devserver is already reconnecting".into());
         }
     }
+    struct ConnectingGuard<R: tauri::Runtime> {
+        app: tauri::AppHandle<R>,
+        state: Arc<AppState>,
+        id: String,
+    }
+    impl<R: tauri::Runtime> Drop for ConnectingGuard<R> {
+        fn drop(&mut self) {
+            self.state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .remove(&self.id);
+            refresh_launcher(&self.app, &self.state);
+        }
+    }
+    let _connecting = ConnectingGuard {
+        app: app.clone(),
+        state: Arc::clone(&state),
+        id: id.clone(),
+    };
     refresh_launcher(&app, &state);
-    let result =
-        connect_rostered_devserver_inner(&app, &state, &id, &gateway_id, &owner, &devserver_id)
-            .await;
-    state.devserver_connecting.lock().unwrap().remove(&id);
-    refresh_launcher(&app, &state);
-    result
+    connect_rostered_devserver_inner(&app, &state, &id, &gateway_id, &owner, &devserver_id).await
 }
 
 async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
@@ -3368,7 +3395,7 @@ mod tests {
         assert!(show_computers_for_window_impl(&main, &state).await.is_err());
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
-            .expect_err("abandon cannot acknowledge a missing devserver");
+            .expect("abandon returns to Computers even when no devserver is resolved");
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect_err("reconnect cannot acknowledge a missing devserver");
@@ -3426,10 +3453,22 @@ mod tests {
                 gateway: None,
             },
         );
+        let (teardown_tx, mut teardown_rx) = tokio::sync::mpsc::unbounded_channel();
+        *state.teardown_observed_urls.lock().unwrap() = Some(teardown_tx);
         main.navigate(remote_url).unwrap();
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
+        let teardown_url =
+            tokio::time::timeout(std::time::Duration::from_secs(2), teardown_rx.recv())
+                .await
+                .expect("Abandon teardown must start")
+                .expect("Abandon teardown must report the current URL")
+                .expect("main URL must be readable during teardown");
+        assert!(
+            same_page(&teardown_url, &home),
+            "Abandon must navigate before teardown"
+        );
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(2), aban_rx.recv())
                 .await
@@ -4274,10 +4313,11 @@ mod tests {
         let app = runtime_capability::tests::mock_mobile_app();
         let remote = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1&lib=lib-1";
         let main = runtime_capability::tests::window_at(&app, "main", remote);
+        app.manage(Arc::clone(&state));
         *state.last_remote_origin.lock().unwrap() =
             Some(("https://alice--aaaa.proxy.example".into(), "gw:1".into()));
         state.embedded().unwrap().stop_listener_for_test().await;
-        let blocker = std::net::TcpListener::bind(addr).unwrap();
+        let blocker = embedded::bind_embedded_listener(addr).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             show_computers_for_window_impl(&main, &state),
@@ -4285,8 +4325,11 @@ mod tests {
         .await
         .unwrap()
         .unwrap_err();
-        assert!(error.contains("cannot be rebound"), "{error}");
+        assert!(error.contains("identity is unknown"), "{error}");
         assert_eq!(main.url().unwrap().scheme(), "data");
+        assert_eq!(*state.last_listener_restart.lock().unwrap(), (None, None));
+        assert!(state.listener_recovery.lock().unwrap().is_some());
+        state.cancel_listener_recovery();
         drop(blocker);
     }
 
@@ -4637,10 +4680,12 @@ mod tests {
     #[tokio::test]
     async fn reconnect_devserver_for_window_coalesces_when_connecting_and_returns_home_without_w_param(
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let entry_hits = Arc::new(AtomicUsize::new(0));
         let entry_hits_r = Arc::clone(&entry_hits);
+        let block_first_entry = Arc::new(AtomicBool::new(true));
+        let block_first_entry_r = Arc::clone(&block_first_entry);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let identity_origin = format!("http://{addr}");
@@ -4655,10 +4700,14 @@ mod tests {
                 "/mobile/v1/devserver/entry",
                 axum::routing::post(move || {
                     let entry_hits = Arc::clone(&entry_hits_r);
+                    let block_first_entry = Arc::clone(&block_first_entry_r);
                     let proxy_origin = proxy_for_entry.clone();
                     let ds64 = ds64_entry.clone();
                     async move {
                         entry_hits.fetch_add(1, Ordering::Relaxed);
+                        if block_first_entry.swap(false, Ordering::AcqRel) {
+                            std::future::pending::<()>().await;
+                        }
                         axum::Json(serde_json::json!({
                             "owner_user_id": uuid::Uuid::from_u128(12),
                             "username": "alice",
@@ -4794,12 +4843,39 @@ mod tests {
             .lock()
             .unwrap()
             .insert(synth_id.clone());
+        assert!(connect_rostered_devserver(
+            app.handle().clone(),
+            Arc::clone(&state),
+            synth_id.clone()
+        )
+        .await
+        .unwrap_err()
+        .contains("already reconnecting"));
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect_err("in-flight reconnect must report why it did nothing");
         assert_eq!(entry_hits.load(Ordering::Relaxed), 0);
         assert_eq!(main.url().unwrap().as_str(), url_without_w);
         state.devserver_connecting.lock().unwrap().remove(&synth_id);
+
+        // A dropped reconnect future must release its connecting entry.
+        *state.reconnect_timeout_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(150));
+        let timeout_error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reconnect_devserver_for_window_impl(app.handle(), &state, &main),
+        )
+        .await
+        .expect("Reconnect must honor its own bound")
+        .unwrap_err();
+        assert!(timeout_error.contains("timed out"), "{timeout_error}");
+        *state.reconnect_timeout_for_test.lock().unwrap() = None;
+        assert_eq!(entry_hits.load(Ordering::Relaxed), 1);
+        assert!(!state
+            .devserver_connecting
+            .lock()
+            .unwrap()
+            .contains(&synth_id));
 
         // Missing ?w= query param reconnects the devserver and returns main home.
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();

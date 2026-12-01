@@ -2867,17 +2867,7 @@ pub(crate) mod tests {
             let ticket = crate::mobile_auth::foreground_resume_ticket(app.handle()).unwrap();
             let resume =
                 crate::mobile_auth::complete_mobile_foreground_resume(app.handle(), ticket).await;
-            if wireguard {
-                assert!(
-                    matches!(
-                        &resume,
-                        Ok(crate::mobile_auth::ResumeOutcome::RecoveryFailed(_))
-                    ),
-                    "{resume:?}"
-                );
-            } else {
-                assert_eq!(resume, Ok(crate::mobile_auth::ResumeOutcome::Complete));
-            }
+            assert_eq!(resume, Ok(crate::mobile_auth::ResumeOutcome::Complete));
             assert_eq!(fabric.resume_ticket() & 1, 0, "foregrounding unparks");
             assert!(!crate::gateway::is_roster_poll_suspended(&state));
             // Redemption runs on Tauri's runtime and uses real loopback I/O.
