@@ -22,6 +22,13 @@ export const REQUIRED_EMU_VERDICTS = [
     "emu-no-crash",
 ];
 
+export const REQUIRED_EMU_RED_VERDICTS = [
+    "emu-red-tampered-oauth-state",
+    "emu-red-broken-host-cookie",
+    "emu-red-retired-wg-route",
+    "emu-red-tampered-keystore",
+];
+
 const REQUIRED_BACKUP_DOMAINS = [
     "root",
     "file",
@@ -389,7 +396,10 @@ export function verifyApkResourceConfigs(resourcesDumpText, xmlTreesByPath) {
     };
 }
 
-export function verifyEmulatorVerdicts(verdictText, { runnerRc = 0, required = REQUIRED_EMU_VERDICTS } = {}) {
+export function verifyEmulatorVerdicts(
+    verdictText,
+    { runnerRc = 0, required = REQUIRED_EMU_VERDICTS, liveRedProbes = false } = {},
+) {
     const text = String(verdictText ?? "");
     assert.ok(text.trim().length > 0, "emu-verdicts.txt is empty");
 
@@ -398,17 +408,21 @@ export function verifyEmulatorVerdicts(verdictText, { runnerRc = 0, required = R
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
 
-    const failLines = lines.filter((line) => /^verdict [^ ]+ [^ ]+ 1 FAIL /.test(line));
+    const failLines = lines.filter((line) => /^verdict [^ ]+ [^ ]+ 1 FAIL(?:\s|$)/.test(line));
     assert.equal(failLines.length, 0, `emulator verdicts contain FAIL: ${failLines.join("; ")}`);
 
-    const prereqLines = lines.filter((line) => /^verdict [^ ]+ [^ ]+ 2 PREREQ /.test(line));
+    const prereqLines = lines.filter((line) => /^verdict [^ ]+ [^ ]+ 2 PREREQ(?:\s|$)/.test(line));
     assert.equal(prereqLines.length, 0, `emulator verdicts contain PREREQ: ${prereqLines.join("; ")}`);
 
     const passLines = lines.filter((line) => /^verdict [^ ]+ [^ ]+ 0 PASS /.test(line));
     assert.ok(passLines.length > 0, "emu-verdicts.txt contains zero PASS verdicts");
 
+    const effectiveRequired = liveRedProbes
+        ? [...new Set([...required, ...REQUIRED_EMU_RED_VERDICTS])]
+        : [...required];
+
     const missing = [];
-    for (const name of required) {
+    for (const name of effectiveRequired) {
         const pattern = new RegExp(`^verdict tier4 ${name} 0 PASS `);
         if (!lines.some((line) => pattern.test(line))) {
             missing.push(name);
@@ -416,7 +430,7 @@ export function verifyEmulatorVerdicts(verdictText, { runnerRc = 0, required = R
     }
     assert.equal(missing.length, 0, `missing required Emulator PASS verdict(s): ${missing.join(", ")}`);
     assert.equal(Number(runnerRc), 0, `emulator runner exited with rc=${runnerRc}`);
-    return { passCount: passLines.length, requiredCount: required.length };
+    return { passCount: passLines.length, requiredCount: effectiveRequired.length };
 }
 
 export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) {
@@ -424,6 +438,7 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
     assert.ok(Array.isArray(ledger.authorizeCalls) && ledger.authorizeCalls.length > 0, "ledger missing authorizeCalls");
     for (const call of ledger.authorizeCalls) {
         assert.equal(call.redirect_uri, "chan://auth/callback", `bad authorize redirect_uri: ${call.redirect_uri}`);
+        assert.equal(call.code_challenge_method, "S256", `authorize must require PKCE S256 (got ${call.code_challenge_method})`);
         assert.ok(
             typeof call.label === "string" && call.label.startsWith("chan-android"),
             `Android authorize label must start with chan-android (got ${call.label})`,
@@ -435,9 +450,24 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
     );
     assert.ok(Array.isArray(ledger.entryCalls) && ledger.entryCalls.length > 0, "ledger missing /_chan/entry calls");
     assert.ok(Array.isArray(ledger.navigations) && ledger.navigations.length > 0, "ledger missing remote navigations");
-    assert.equal(ledger.tenantDirectHits ?? 0, 0, `protected tenant received direct non-WireGuard hits: ${ledger.tenantDirectHits}`);
+    assert.equal(
+        typeof ledger.tenantDirectHits,
+        "number",
+        "ledger missing numeric tenantDirectHits counter",
+    );
+    assert.equal(ledger.tenantDirectHits, 0, `protected tenant received direct non-WireGuard hits: ${ledger.tenantDirectHits}`);
+    assert.ok(
+        typeof ledger.tenantWgHits === "number" && ledger.tenantWgHits > 0,
+        `ledger missing WireGuard tenant arrival hits (got ${ledger.tenantWgHits})`,
+    );
+    assert.ok(
+        Array.isArray(ledger.tenantRequests) &&
+            ledger.tenantRequests.some(
+                (r) => r && r.method === "POST" && r.path === "/_chan/entry" && r.transport === "wireguard",
+            ),
+        "ledger missing WireGuard tenant POST /_chan/entry exchange",
+    );
 
-    let sawHostCookies = false;
     for (const nav of ledger.navigations) {
         assert.ok(nav && typeof nav.url === "string" && nav.url.length > 0, "navigation entry missing url");
         const w = nav.params?.w;
@@ -450,11 +480,11 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
         } else {
             verifyWindowNavigationParams(nav.url, { windowId: w, kind: "terminal", tmux: false, libraryId });
         }
-        if (nav.hasHostGateCookie && nav.hasHostCsrfCookie) {
-            sawHostCookies = true;
-        }
+        assert.ok(
+            nav.hasHostGateCookie && nav.hasHostCsrfCookie,
+            `protected navigation missing __Host-devserver_gate and __Host-devserver_csrf cookies: ${nav.url}`,
+        );
     }
-    assert.ok(sawHostCookies, "ledger missing protected navigation carrying __Host-devserver_gate and __Host-devserver_csrf cookies");
 
     return {
         authorizeCount: ledger.authorizeCalls.length,
@@ -463,6 +493,7 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
 }
 
 export const EXPECTED_IME_CASES = {
+    GboardTap: "g ",
     O2: "\x121%",
     O3: "hel\x12",
     O5: "ls\r1",
@@ -513,10 +544,27 @@ function readText(path, label) {
     return readFileSync(path, "utf8");
 }
 
-function main([cmd, ...args]) {
+function splitFlags(rawArgs) {
+    let liveRedProbes = false;
+    const positional = [];
+    for (const arg of rawArgs) {
+        if (arg === "--live-red-probes") {
+            liveRedProbes = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    return { positional, liveRedProbes };
+}
+
+function main([cmd, ...rawArgs]) {
+    const { positional: args, liveRedProbes } = splitFlags(rawArgs);
     if (cmd === "check-verdicts") {
         const [verdictFile, rcArg = "0"] = args;
-        const res = verifyEmulatorVerdicts(readText(verdictFile, "emu-verdicts.txt"), { runnerRc: Number(rcArg) });
+        const res = verifyEmulatorVerdicts(readText(verdictFile, "emu-verdicts.txt"), {
+            runnerRc: Number(rcArg),
+            liveRedProbes,
+        });
         console.log(`verified ${res.passCount} PASS verdicts covering all ${res.requiredCount} required Emulator checks`);
     } else if (cmd === "check-ledger") {
         const [ledgerFile] = args;
@@ -545,15 +593,18 @@ function main([cmd, ...args]) {
         );
     } else if (cmd === "check-all") {
         const [verdictFile, ledgerFile, ptyFile, rcArg = "0"] = args;
-        const vRes = verifyEmulatorVerdicts(readText(verdictFile, "emu-verdicts.txt"), { runnerRc: Number(rcArg) });
+        const vRes = verifyEmulatorVerdicts(readText(verdictFile, "emu-verdicts.txt"), {
+            runnerRc: Number(rcArg),
+            liveRedProbes,
+        });
         const lRes = verifyEmulatorLedger(JSON.parse(readText(ledgerFile, "ledger.json")));
         const pRes = verifyPtyByteCapture(readText(ptyFile, "pty-bytes.jsonl"));
         console.log(
-            `validated ${vRes.passCount} PASS verdicts, ${lRes.navigationCount} navigation(s), and ${Object.keys(pRes).length} IME PTY byte case(s)`,
+            `validated ${vRes.passCount} PASS verdicts (required ${vRes.requiredCount}), ${lRes.navigationCount} navigation(s), and ${Object.keys(pRes).length} IME PTY byte case(s)`,
         );
     } else {
         throw new Error(
-            "usage: emulator-smoke-oracle.mjs check-verdicts|check-ledger|check-pty|check-apk-manifest|check-apk-resources|check-all ...",
+            "usage: emulator-smoke-oracle.mjs check-verdicts|check-ledger|check-pty|check-apk-manifest|check-apk-resources|check-all [--live-red-probes] ...",
         );
     }
 }

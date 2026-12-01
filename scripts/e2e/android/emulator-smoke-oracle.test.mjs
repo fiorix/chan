@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import https from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createAndroidMockGateway } from "./android-mock-gateway.mjs";
 import {
     EXPECTED_IME_CASES,
+    REQUIRED_EMU_RED_VERDICTS,
     REQUIRED_EMU_VERDICTS,
     verifyApkManifestTree,
     verifyApkResourceConfigs,
@@ -13,6 +18,9 @@ import {
     verifyPtyByteCapture,
 } from "./emulator-smoke-oracle.mjs";
 import { createMockTerminalServer } from "./mock-terminal-server.mjs";
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const ORACLE_BIN = join(THIS_DIR, "emulator-smoke-oracle.mjs");
 
 const GOOD_MANIFEST_TREE = `
 N: android=http://schemas.android.com/apk/res/android (line=2)
@@ -199,25 +207,117 @@ test("verifyApkResourceConfigs accepts default-only security XMLs and rejects qu
     );
 });
 
-test("verifyEmulatorVerdicts requires every Tier 4 verdict and fails closed on missing or FAIL entries", () => {
-    const allPass = REQUIRED_EMU_VERDICTS.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n");
-    const res = verifyEmulatorVerdicts(allPass);
+test("verifyEmulatorVerdicts requires every Tier 4 verdict and enforces red probes under liveRedProbes", () => {
+    const corePass = REQUIRED_EMU_VERDICTS.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n");
+    const allPass = [...REQUIRED_EMU_VERDICTS, ...REQUIRED_EMU_RED_VERDICTS]
+        .map((v) => `verdict tier4 ${v} 0 PASS ok`)
+        .join("\n");
+
+    const res = verifyEmulatorVerdicts(corePass);
     assert.equal(res.passCount, REQUIRED_EMU_VERDICTS.length);
+
+    const redRes = verifyEmulatorVerdicts(allPass, { liveRedProbes: true });
+    assert.equal(redRes.requiredCount, REQUIRED_EMU_VERDICTS.length + REQUIRED_EMU_RED_VERDICTS.length);
+
+    assert.throws(
+        () => verifyEmulatorVerdicts(corePass, { liveRedProbes: true }),
+        /missing required Emulator PASS verdict.*emu-red-tampered-oauth-state/,
+    );
+    for (const redName of REQUIRED_EMU_RED_VERDICTS) {
+        const droppedOne = [...REQUIRED_EMU_VERDICTS, ...REQUIRED_EMU_RED_VERDICTS.filter((x) => x !== redName)]
+            .map((v) => `verdict tier4 ${v} 0 PASS ok`)
+            .join("\n");
+        assert.throws(
+            () => verifyEmulatorVerdicts(droppedOne, { liveRedProbes: true }),
+            new RegExp(`missing required Emulator PASS verdict.*${redName}`),
+        );
+    }
 
     const missingOne = REQUIRED_EMU_VERDICTS.slice(1)
         .map((v) => `verdict tier4 ${v} 0 PASS ok`)
         .join("\n");
     assert.throws(() => verifyEmulatorVerdicts(missingOne), /missing required Emulator PASS verdict/);
 
-    assert.throws(() => verifyEmulatorVerdicts(`${allPass}\nverdict tier4 extra 1 FAIL boom`), /contain FAIL/);
+    assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 1 FAIL boom`), /contain FAIL/);
+    assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 1 FAIL`), /contain FAIL/);
 });
 
-test("verifyEmulatorLedger enforces Android label, __Host- cookies, zero direct tenant hits, and clean window params", () => {
+test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-probe verdicts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "chan-emu-oracle-cli-"));
+    try {
+        const coreFile = join(dir, "core.txt");
+        const fullFile = join(dir, "full.txt");
+        const ledgerFile = join(dir, "ledger.json");
+        const ptyFile = join(dir, "pty.jsonl");
+
+        const corePass = REQUIRED_EMU_VERDICTS.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n") + "\n";
+        const fullPass =
+            [...REQUIRED_EMU_VERDICTS, ...REQUIRED_EMU_RED_VERDICTS]
+                .map((v) => `verdict tier4 ${v} 0 PASS ok`)
+                .join("\n") + "\n";
+        writeFileSync(coreFile, corePass);
+        writeFileSync(fullFile, fullPass);
+        writeFileSync(
+            ledgerFile,
+            JSON.stringify({
+                authorizeCalls: [
+                    { redirect_uri: "chan://auth/callback", code_challenge_method: "S256", label: "chan-android @ emu" },
+                ],
+                redeemCalls: [{ code_present: true, matched: true }],
+                entryCalls: [{ path: "/terminal/index.html", devserver_id: "0123456789abcdef0001" }],
+                tenantWgHits: 2,
+                tenantDirectHits: 0,
+                tenantRequests: [{ transport: "wireguard", method: "POST", path: "/_chan/entry" }],
+                navigations: [
+                    {
+                        url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=control&w=w-ctrl&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
+                        params: {
+                            kind: "control",
+                            w: "w-ctrl",
+                            lib: "lib-e2e001",
+                            h: "0123456789abcdef0123456789abcdef",
+                        },
+                        hasHostGateCookie: true,
+                        hasHostCsrfCookie: true,
+                    },
+                ],
+            }),
+        );
+        writeFileSync(
+            ptyFile,
+            Object.entries(EXPECTED_IME_CASES)
+                .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
+                .join("\n") + "\n",
+        );
+
+        const out = execFileSync(process.execPath, [ORACLE_BIN, "check-all", fullFile, ledgerFile, ptyFile, "0", "--live-red-probes"], {
+            encoding: "utf8",
+        });
+        assert.match(out, /required 18/);
+
+        assert.throws(
+            () =>
+                execFileSync(process.execPath, [ORACLE_BIN, "check-all", coreFile, ledgerFile, ptyFile, "0", "--live-red-probes"], {
+                    encoding: "utf8",
+                    stdio: ["ignore", "pipe", "pipe"],
+                }),
+            (err) => err.status === 1 && /emu-red-tampered-oauth-state/.test(String(err.stderr)),
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("verifyEmulatorLedger enforces Android label, S256, WireGuard tenant arrival, __Host- cookies on every nav, zero direct hits, and clean window params", () => {
     const goodLedger = {
-        authorizeCalls: [{ redirect_uri: "chan://auth/callback", label: "chan-android @ emu" }],
+        authorizeCalls: [
+            { redirect_uri: "chan://auth/callback", code_challenge_method: "S256", label: "chan-android @ emu" },
+        ],
         redeemCalls: [{ code_present: true, matched: true }],
         entryCalls: [{ path: "/terminal/index.html", devserver_id: "0123456789abcdef0001" }],
+        tenantWgHits: 3,
         tenantDirectHits: 0,
+        tenantRequests: [{ transport: "wireguard", method: "POST", path: "/_chan/entry" }],
         navigations: [
             {
                 url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=control&w=w-ctrl&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
@@ -236,21 +336,40 @@ test("verifyEmulatorLedger enforces Android label, __Host- cookies, zero direct 
 
     assert.throws(() => verifyEmulatorLedger({ ...goodLedger, tenantDirectHits: 1 }), /direct non-WireGuard hits/);
     assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, tenantDirectHits: undefined }),
+        /numeric tenantDirectHits/,
+    );
+    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, tenantWgHits: 0 }), /WireGuard tenant arrival hits/);
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, tenantRequests: [] }),
+        /WireGuard tenant POST \/_chan\/entry/,
+    );
+    assert.throws(
         () =>
             verifyEmulatorLedger({
                 ...goodLedger,
-                navigations: [{ ...goodLedger.navigations[0], hasHostGateCookie: false }],
+                navigations: [
+                    goodLedger.navigations[0],
+                    { ...goodLedger.navigations[0], hasHostGateCookie: false },
+                ],
             }),
         /__Host-devserver_gate/,
     );
 });
 
-test("verifyPtyByteCapture enforces exact IME latch byte sequences and catches leaked letters or dropped digits", () => {
+test("verifyPtyByteCapture enforces real GboardTap and exact IME latch byte sequences", () => {
     const goodJsonl = Object.entries(EXPECTED_IME_CASES)
         .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
         .join("\n");
     const res = verifyPtyByteCapture(goodJsonl);
+    assert.equal(res.GboardTap, "6720");
     assert.equal(res.O2, "123125");
+
+    const missingGboard = Object.entries(EXPECTED_IME_CASES)
+        .filter(([k]) => k !== "GboardTap")
+        .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
+        .join("\n");
+    assert.throws(() => verifyPtyByteCapture(missingGboard), /missing case GboardTap/);
 
     const leakedR = goodJsonl.replace('"123125"', JSON.stringify(Buffer.from("\x12r1%", "latin1").toString("hex")));
     assert.throws(() => verifyPtyByteCapture(leakedR), /IME case O2 PTY byte mismatch/);
@@ -266,6 +385,115 @@ test("verifyPtyByteCapture enforces exact IME latch byte sequences and catches l
         JSON.stringify({ case: "O11", hex: "0162" }),
     );
     assert.throws(() => verifyPtyByteCapture(brokenTabLatch), /IME case O11 PTY byte mismatch/);
+});
+
+test("android-mock-gateway counts direct vs WireGuard tenant traffic strictly by arrival socket and keeps retired discovery valid", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chan-mock-gw-arrival-"));
+    try {
+        execFileSync(
+            "openssl",
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                join(dir, "k.pem"),
+                "-out",
+                join(dir, "c.pem"),
+            ],
+            { stdio: "ignore" },
+        );
+        const tls = { key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) };
+        const gw = createAndroidMockGateway({ tls });
+        await Promise.all([
+            new Promise((r) => gw.identityServer.listen(0, "127.0.0.1", r)),
+            new Promise((r) => gw.identityServer2.listen(0, "127.0.0.1", r)),
+            new Promise((r) => gw.identityServer3.listen(0, "127.0.0.1", r)),
+            new Promise((r) => gw.tenantWgServer.listen(0, "127.0.0.1", r)),
+            new Promise((r) => gw.tenantDirectServer.listen(0, "127.0.0.1", r)),
+            new Promise((r) => gw.controlServer.listen(0, "127.0.0.1", r)),
+        ]);
+
+        const httpsGet = (port, path, hostHeader) =>
+            new Promise((resolve, reject) => {
+                const req = https.request(
+                    {
+                        hostname: "127.0.0.1",
+                        port,
+                        path,
+                        method: "GET",
+                        headers: { host: hostHeader },
+                        rejectUnauthorized: false,
+                    },
+                    (res) => {
+                        let body = "";
+                        res.on("data", (c) => {
+                            body += c;
+                        });
+                        res.on("end", () => resolve({ status: res.statusCode, body }));
+                    },
+                );
+                req.on("error", reject);
+                req.end();
+            });
+
+        try {
+            const idPort = gw.identityServer.address().port;
+            const wgPort = gw.tenantWgServer.address().port;
+            const directPort = gw.tenantDirectServer.address().port;
+
+            // Even with wg.active=true, a direct socket hit on a protected host must increment tenantDirectHits.
+            gw.state.wg.active = true;
+            const ctrl = await httpsGet(directPort, "/_probe/direct-control", `public.localtest.me:${directPort}`);
+            assert.equal(ctrl.status, 200);
+            assert.equal(gw.state.ledger.directControlHits, 1);
+            assert.equal(gw.state.ledger.tenantDirectHits, 0);
+
+            const leakedDirect = await httpsGet(directPort, "/probe", `denied.p2.localtest.me:${directPort}`);
+            assert.equal(leakedDirect.status, 200);
+            assert.equal(gw.state.ledger.tenantDirectHits, 1);
+            assert.equal(gw.state.ledger.tenantWgHits, 0);
+
+            // Even with wg.active=false, a tunnel-socket hit increments tenantWgHits (never tenantDirectHits).
+            gw.state.wg.active = false;
+            const tunHit = await httpsGet(wgPort, "/probe", `alice--0123456789ab.p1.localtest.me:${directPort}`);
+            assert.equal(tunHit.status, 200);
+            assert.equal(gw.state.ledger.tenantWgHits, 1);
+            assert.equal(gw.state.ledger.tenantDirectHits, 1);
+
+            // Discovery modes p1-and-p2 -> p1-only -> p2-only stay structurally valid (top-level matches ingresses[0]).
+            for (const [mode, expectedIds] of [
+                ["p1-and-p2", ["p1", "p2"]],
+                ["p1-only", ["p1"]],
+                ["p2-only", ["p2"]],
+            ]) {
+                gw.state.faults.ingressMode = mode;
+                gw.state.faults.retireIngress = mode === "p2-only";
+                const disc = await httpsGet(idPort, "/.well-known/chan-gateway", `localhost:${idPort}`);
+                assert.equal(disc.status, 200);
+                const doc = JSON.parse(disc.body);
+                assert.deepEqual(
+                    doc.wireguard.ingresses.map((i) => i.id),
+                    expectedIds,
+                );
+                assert.equal(doc.wireguard.endpoint, doc.wireguard.ingresses[0].endpoint);
+                assert.equal(doc.wireguard.public_key, doc.wireguard.ingresses[0].public_key);
+            }
+            assert.equal(gw.state.ledger.discoveryCalls.length, 3);
+        } finally {
+            gw.closeAll();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("mock-terminal-server records RFC 6455 WebSocket PTY stdin bytes tagged by marker", async () => {

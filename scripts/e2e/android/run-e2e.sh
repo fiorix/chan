@@ -422,13 +422,23 @@ EOF
         env CARGO_TARGET_DIR="$nested_target" "$SCRIPT_DIR/run-e2e.sh" --tier 9
 
     local bad_verdicts="$RUN_DIR/emu-bad-verdicts.txt"
+    local core_only_verdicts="$RUN_DIR/emu-core-only-verdicts.txt"
     local bad_ledger="$RUN_DIR/emu-bad-ledger.json"
     local bad_pty="$RUN_DIR/emu-bad-pty.jsonl"
     printf 'verdict tier4 emu-boot-sandbox-proxy 0 PASS ok\n' >"$bad_verdicts"
+    node -e '
+const fs = require("node:fs");
+const [outPath, oraclePath] = process.argv.slice(1);
+import(oraclePath).then(({ REQUIRED_EMU_VERDICTS }) => {
+    fs.writeFileSync(outPath, REQUIRED_EMU_VERDICTS.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n") + "\n");
+});
+' "$core_only_verdicts" "$SCRIPT_DIR/emulator-smoke-oracle.mjs"
     printf '{"authorizeCalls":[],"redeemCalls":[],"entryCalls":[],"navigations":[],"tenantDirectHits":1}\n' >"$bad_ledger"
-    printf '{"case":"O2","hex":"12723125"}\n' >"$bad_pty"
+    printf '{"case":"GboardTap","hex":"6720"}\n{"case":"O2","hex":"12723125"}\n' >"$bad_pty"
     expect_red_match probe-emu-oracle-missing-verdicts 'missing required Emulator PASS verdict' \
         node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-verdicts "$bad_verdicts"
+    expect_red_match probe-emu-oracle-missing-red-verdicts 'missing required Emulator PASS verdict.*emu-red-tampered-oauth-state' \
+        node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-verdicts --live-red-probes "$core_only_verdicts"
     expect_red_match probe-emu-oracle-bad-ledger 'authorizeCalls|direct non-WireGuard' \
         node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-ledger "$bad_ledger"
     expect_red_match probe-emu-oracle-leaked-pty 'IME case O2 PTY byte mismatch' \
@@ -469,7 +479,7 @@ run_tier4() {
         echo "verdict tier4 android-emulator-smoke 2 PREREQ set CHAN_ANDROID_E2E_LIVE_EMULATOR=1 and CHAN_ANDROID_E2E_APK=<path> inside the heavy slot to run Tier 4"
         return 0
     fi
-    run_stream_verdicts 0 "$SCRIPT_DIR/run-emulator-smoke.sh" --skip-build
+    run_stream_verdicts 19 "$SCRIPT_DIR/run-emulator-smoke.sh" --skip-build --live-red-probes
 }
 
 case "$MODE" in

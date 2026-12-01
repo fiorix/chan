@@ -1,8 +1,12 @@
-// Android Tier 4 mock gateway + isolated WireGuard tenant TLS server.
+// Android Tier 4 mock gateway + dual-listener WireGuard/direct tenant TLS servers.
 // Identity endpoints listen over HTTPS on localhost:<idPort> (reversed via adb reverse).
-// Tenant endpoints listen on a separate TLS port NOT reversed into the emulator, so the
-// Android WebView can only reach https://alice--0123456789ab.p1.localtest.me:<tenantPort>
-// through ProxyController -> ConnectProxy -> chan-wireguard (10.0.2.2:<wgUdp>) -> wg-peer.
+// Tenant traffic is split across two TLS listeners using the same server certificate:
+// - tenantWgServer listens on an unreversed host port reachable only via wg-peer
+//   (--forward <tenantPort>=127.0.0.1:<tenantWgPort>), proving tunnel traversal.
+// - tenantDirectServer listens on <tenantPort> (reversed via adb reverse) so any
+//   direct non-WireGuard dial from the guest lands here and increments tenantDirectHits
+//   strictly by arrival socket, while public.localtest.me /_probe/direct-control
+//   proves the direct path itself is live.
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -100,6 +104,7 @@ export function createAndroidMockGateway({
         faults: {
             brokenHostCookieDomain: false,
             retireIngress: false,
+            ingressMode: "p1-and-p2",
             failEntry: false,
         },
         wg: {
@@ -160,12 +165,15 @@ export function createAndroidMockGateway({
             },
         ],
         ledger: {
+            discoveryCalls: [],
             authorizeCalls: [],
             consentActions: [],
             redeemCalls: [],
             entryCalls: [],
             navigations: [],
+            tenantWgHits: 0,
             tenantDirectHits: 0,
+            directControlHits: 0,
             tenantRequests: [],
         },
     };
@@ -183,60 +191,65 @@ export function createAndroidMockGateway({
         state.wg.active = false;
     }
 
-    function currentWireguardDoc() {
-        if (state.faults.retireIngress) {
-            return {
-                mobile_enrollment: true,
-                endpoint: state.wg.endpoint,
-                public_key: state.wg.server_public_key,
-                allowed_ips: ["10.7.0.2/32"],
-                persistent_keepalive: 5,
-                ingresses: [],
-            };
-        }
-        const hosts = [
-            { name: "p1.localtest.me", addresses: ["10.7.0.2"] },
-            { name: "*.p1.localtest.me", addresses: ["10.7.0.2"] },
-        ];
-        return {
-            mobile_enrollment: true,
+    const p2Pub = randomPlaceholderPubKey();
+
+    function currentIngresses() {
+        const p1 = {
+            id: "p1",
             endpoint: state.wg.endpoint,
             public_key: state.wg.server_public_key,
+            hosts: [
+                { name: "p1.localtest.me", addresses: ["10.7.0.2"] },
+                { name: "*.p1.localtest.me", addresses: ["10.7.0.2"] },
+            ],
+        };
+        const p2 = {
+            id: "p2",
+            endpoint: `${wgEndpointHost}:9`,
+            public_key: p2Pub,
+            hosts: [
+                { name: "p2.localtest.me", addresses: ["10.7.0.2"] },
+                { name: "*.p2.localtest.me", addresses: ["10.7.0.2"] },
+            ],
+        };
+        if (state.faults.ingressMode === "p2-only" || state.faults.retireIngress) {
+            return [p2];
+        }
+        if (state.faults.ingressMode === "p1-only") {
+            return [p1];
+        }
+        return [p1, p2];
+    }
+
+    function currentWireguardDoc() {
+        const ingresses = currentIngresses();
+        const first = ingresses[0];
+        return {
+            mobile_enrollment: true,
+            endpoint: first.endpoint,
+            public_key: first.public_key,
             allowed_ips: ["10.7.0.2/32"],
             persistent_keepalive: 5,
-            ingresses: [
-                {
-                    id: "p1",
-                    endpoint: state.wg.endpoint,
-                    public_key: state.wg.server_public_key,
-                    hosts,
-                },
-            ],
+            ingresses,
         };
     }
 
     function currentWireguardRedeem() {
-        const hosts = [
-            { name: "p1.localtest.me", addresses: ["10.7.0.2"] },
-            { name: "*.p1.localtest.me", addresses: ["10.7.0.2"] },
-        ];
+        const ingresses = currentIngresses();
+        const first = ingresses[0];
         return {
-            endpoint: state.wg.endpoint,
-            server_public_key: state.wg.server_public_key,
+            endpoint: first.endpoint,
+            server_public_key: first.public_key,
             addresses: ["10.7.0.1/32"],
             allowed_ips: ["10.7.0.2/32"],
             persistent_keepalive: 5,
-            hosts,
-            ingresses: state.faults.retireIngress
-                ? []
-                : [
-                      {
-                          id: "p1",
-                          endpoint: state.wg.endpoint,
-                          server_public_key: state.wg.server_public_key,
-                          hosts,
-                      },
-                  ],
+            hosts: first.hosts,
+            ingresses: ingresses.map((ing) => ({
+                id: ing.id,
+                endpoint: ing.endpoint,
+                server_public_key: ing.public_key,
+                hosts: ing.hosts,
+            })),
         };
     }
 
@@ -244,10 +257,11 @@ export function createAndroidMockGateway({
         if (!wgPeerBin) throw new Error("wgPeerBin not configured");
         if (!validWgPublicKey(clientPubKey)) throw new Error("invalid client_public_key");
         stopWgPeer();
-        const tenantPort = tenantServer.address().port;
+        const tenantPort = tenantDirectServer.address().port;
+        const tenantWgPort = tenantWgServer.address().port;
         const child = spawn(
             wgPeerBin,
-            ["--client-key", clientPubKey, "--port", "18089", "--forward", `${tenantPort}=127.0.0.1:${tenantPort}`],
+            ["--client-key", clientPubKey, "--port", "18089", "--forward", `${tenantPort}=127.0.0.1:${tenantWgPort}`],
             { stdio: ["ignore", "pipe", "pipe"] },
         );
         spawnedWgPeer = child;
@@ -290,7 +304,7 @@ export function createAndroidMockGateway({
 
     function origins(overrideIdPort = null) {
         const idPort = overrideIdPort ?? identityServer.address().port;
-        const tenantPort = tenantServer.address().port;
+        const tenantPort = tenantDirectServer.address().port;
         const identityOrigin = `https://localhost:${idPort}`;
         const apex = `https://localtest.me:${tenantPort}`;
         const proxyOrigin = `https://alice--${DEFAULT_DEVSERVER_ID.slice(0, 12)}.p1.localtest.me:${tenantPort}`;
@@ -321,6 +335,13 @@ export function createAndroidMockGateway({
             const body = await readBody(req);
 
         if (route === "GET /.well-known/chan-gateway") {
+            const wgDoc = currentWireguardDoc();
+            state.ledger.discoveryCalls.push({
+                origin: identityOrigin,
+                ingressMode: state.faults.ingressMode,
+                ingresses: wgDoc.ingresses.map((i) => i.id),
+            });
+            flushLedger();
             return json(res, 200, {
                 kind: "chan-gateway",
                 api_version: 1,
@@ -330,7 +351,7 @@ export function createAndroidMockGateway({
                 mobile_roster_url: `${identityOrigin}/mobile/v1/devservers`,
                 devserver_proxy_origin: apex,
                 devserver_proxy_host_depth: 2,
-                wireguard: currentWireguardDoc(),
+                wireguard: wgDoc,
             });
         }
 
@@ -502,147 +523,172 @@ export function createAndroidMockGateway({
 
     const identityServer = https.createServer({ key: tls.key, cert: tls.cert }, makeIdentityHandler(() => identityServer.address().port));
     const identityServer2 = https.createServer({ key: tls.key, cert: tls.cert }, makeIdentityHandler(() => identityServer2.address().port));
+    const identityServer3 = https.createServer({ key: tls.key, cert: tls.cert }, makeIdentityHandler(() => identityServer3.address().port));
 
-    const tenantServer = https.createServer({ key: tls.key, cert: tls.cert }, async (req, res) => {
-        const { proxyOrigin } = origins();
-        const url = new URL(req.url ?? "/", proxyOrigin);
-        const method = req.method ?? "GET";
-        const route = `${method} ${url.pathname}`;
-        const body = await readBody(req);
-        const cookies = parseCookies(req.headers.cookie);
+    function makeTenantHandler(transport) {
+        return async (req, res) => {
+            const { proxyOrigin } = origins();
+            const url = new URL(req.url ?? "/", proxyOrigin);
+            const method = req.method ?? "GET";
+            const route = `${method} ${url.pathname}`;
+            const body = await readBody(req);
+            const cookies = parseCookies(req.headers.cookie);
+            const rawHost = String(req.headers.host ?? "");
+            const hostName = rawHost.replace(/:\d+$/, "").toLowerCase();
 
-        state.ledger.tenantRequests.push({
-            method,
-            path: url.pathname,
-            host: req.headers.host ?? "",
-            hasHostGateCookie: Boolean(cookies["__Host-devserver_gate"]),
-            hasHostCsrfCookie: Boolean(cookies["__Host-devserver_csrf"]),
-        });
-
-        if (!state.wg.active) {
-            state.ledger.tenantDirectHits += 1;
-        }
-
-        if (route === "POST /_chan/entry") {
-            let cred = "";
-            if (String(req.headers["content-type"] ?? "").includes("application/json")) {
-                try {
-                    cred = JSON.parse(body || "{}").credential ?? "";
-                } catch {}
-            } else {
-                cred = new URLSearchParams(body).get("credential") ?? "";
+            // Unprotected direct-path control endpoint on public.localtest.me: proves
+            // the guest can reach tenantDirectServer over adb reverse when not blocked.
+            if (transport === "direct" && route === "GET /_probe/direct-control" && hostName === "public.localtest.me") {
+                state.ledger.directControlHits += 1;
+                flushLedger();
+                return json(res, 200, { ok: true, transport, host: hostName });
             }
-            const item = state.entryCreds.get(cred);
-            state.entryCreds.delete(cred);
-            if (!item) return json(res, 401, { error: "invalid entry credential" });
-            const gate = `gate-${randomBytes(12).toString("hex")}`;
-            const csrf = `csrf-${randomBytes(12).toString("hex")}`;
-            state.gateSessions.set(gate, { csrf });
-            const cookiesOut = state.faults.brokenHostCookieDomain
-                ? [
-                      `devserver_gate=${gate}; Path=/; Domain=localtest.me; HttpOnly; SameSite=Lax; Secure`,
-                      `devserver_csrf=${csrf}; Path=/; Domain=localtest.me; SameSite=Lax; Secure`,
-                  ]
-                : [
-                      `__Host-devserver_gate=${gate}; Path=/; HttpOnly; SameSite=Lax; Secure`,
-                      `__Host-devserver_csrf=${csrf}; Path=/; SameSite=Lax; Secure`,
-                  ];
-            flushLedger();
-            res.writeHead(303, {
-                location: item.requestedPath,
-                "set-cookie": cookiesOut,
-            });
-            return res.end();
-        }
 
-        const gateCookie = cookies["__Host-devserver_gate"];
-        const csrfCookie = cookies["__Host-devserver_csrf"];
-        const tok = bearerToken(req);
-        const isMutation = method !== "GET" && method !== "HEAD";
-        const hasBearer = Boolean(tok && state.tokens.has(tok));
-        const hasCookieSession = Boolean(gateCookie && state.gateSessions.has(gateCookie));
-        let hasValidSession = hasBearer || hasCookieSession;
-        if (hasValidSession && isMutation && !hasBearer) {
-            const csrfHeader = req.headers["x-chan-csrf"];
-            const expectedCsrf = state.gateSessions.get(gateCookie)?.csrf;
-            if (!csrfHeader || csrfHeader !== expectedCsrf) hasValidSession = false;
-        }
+            if (transport === "wireguard") {
+                state.ledger.tenantWgHits += 1;
+            } else {
+                state.ledger.tenantDirectHits += 1;
+            }
 
-        if (route === "GET /") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            return html(
-                res,
-                200,
-                '<!doctype html><html><head><meta charset="utf-8"><meta name="chan-launcher-host-os" content="linux"></head><body>Launcher Shell</body></html>',
-            );
-        }
-
-        if (route === "GET /api/library/local-color" || route === "GET /api/local-color") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            return json(res, 200, { color: "#3b82f6" });
-        }
-
-        if (route === "GET /api/library/windows") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            return json(res, 200, state.windows);
-        }
-
-        if (route === "POST /api/library/windows") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            const reqBody = JSON.parse(body || "{}");
-            const kind = reqBody.kind === "workspace" ? "workspace" : "terminal";
-            const ordinal = state.windows.length + 1;
-            const win = {
-                window_id: `w-${ordinal}`,
-                library_id: DEFAULT_LIBRARY_ID,
-                kind,
-                title: kind === "workspace" ? `chan Window ${ordinal}` : `Terminal Window ${ordinal}`,
-                ordinal,
-                label: "",
-                workspace_path: kind === "workspace" ? reqBody.workspace_path ?? "/srv/notes" : undefined,
-                prefix: kind === "workspace" ? "/api/notes-1a2b3c" : "/terminal",
-                token: "",
-                persisted: true,
-                connected: false,
-                holders: [],
-                active_transfer: false,
-                control: false,
-                hidden: false,
-                origin: reqBody.origin ?? "native",
-                start_terminal: Boolean(reqBody.start_terminal),
-            };
-            state.windows.push(win);
-            flushLedger();
-            return json(res, 200, win);
-        }
-
-        if (route === "GET /api/library/workspaces" || route === "GET /api/devserver/workspaces") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            return json(res, 200, state.workspaces);
-        }
-
-        if (route === "GET /api/library/tmux") {
-            if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
-            return json(res, 200, []);
-        }
-
-        if (method === "GET" && (url.pathname === "/terminal/index.html" || /^\/api\/[^/]+\/index\.html$/.test(url.pathname))) {
-            if (!hasValidSession) return json(res, 401, { error: "missing __Host-devserver_gate session cookie" });
-            state.ledger.navigations.push({
+            state.ledger.tenantRequests.push({
+                transport,
+                method,
                 path: url.pathname,
-                url: url.toString(),
-                params: Object.fromEntries(url.searchParams.entries()),
-                hasHostGateCookie: Boolean(gateCookie),
-                hasHostCsrfCookie: Boolean(csrfCookie),
+                host: rawHost,
+                hasHostGateCookie: Boolean(cookies["__Host-devserver_gate"]),
+                hasHostCsrfCookie: Boolean(cookies["__Host-devserver_csrf"]),
             });
-            flushLedger();
-            return html(res, 200, renderTenantPage(url));
-        }
 
-        flushLedger();
-        res.writeHead(404);
-        res.end("unknown tenant route");
-    });
+            if (route === "GET /probe") {
+                flushLedger();
+                return json(res, 200, { ok: true, transport, host: hostName });
+            }
+
+            if (route === "POST /_chan/entry") {
+                let cred = "";
+                if (String(req.headers["content-type"] ?? "").includes("application/json")) {
+                    try {
+                        cred = JSON.parse(body || "{}").credential ?? "";
+                    } catch {}
+                } else {
+                    cred = new URLSearchParams(body).get("credential") ?? "";
+                }
+                const item = state.entryCreds.get(cred);
+                state.entryCreds.delete(cred);
+                if (!item) return json(res, 401, { error: "invalid entry credential" });
+                const gate = `gate-${randomBytes(12).toString("hex")}`;
+                const csrf = `csrf-${randomBytes(12).toString("hex")}`;
+                state.gateSessions.set(gate, { csrf });
+                const cookiesOut = state.faults.brokenHostCookieDomain
+                    ? [
+                          `devserver_gate=${gate}; Path=/; Domain=localtest.me; HttpOnly; SameSite=Lax; Secure`,
+                          `devserver_csrf=${csrf}; Path=/; Domain=localtest.me; SameSite=Lax; Secure`,
+                      ]
+                    : [
+                          `__Host-devserver_gate=${gate}; Path=/; HttpOnly; SameSite=Lax; Secure`,
+                          `__Host-devserver_csrf=${csrf}; Path=/; SameSite=Lax; Secure`,
+                      ];
+                flushLedger();
+                res.writeHead(303, {
+                    location: item.requestedPath,
+                    "set-cookie": cookiesOut,
+                });
+                return res.end();
+            }
+
+            const gateCookie = cookies["__Host-devserver_gate"];
+            const csrfCookie = cookies["__Host-devserver_csrf"];
+            const tok = bearerToken(req);
+            const isMutation = method !== "GET" && method !== "HEAD";
+            const hasBearer = Boolean(tok && state.tokens.has(tok));
+            const hasCookieSession = Boolean(gateCookie && state.gateSessions.has(gateCookie));
+            let hasValidSession = hasBearer || hasCookieSession;
+            if (hasValidSession && isMutation && !hasBearer) {
+                const csrfHeader = req.headers["x-chan-csrf"];
+                const expectedCsrf = state.gateSessions.get(gateCookie)?.csrf;
+                if (!csrfHeader || csrfHeader !== expectedCsrf) hasValidSession = false;
+            }
+
+            if (route === "GET /") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                return html(
+                    res,
+                    200,
+                    '<!doctype html><html><head><meta charset="utf-8"><meta name="chan-launcher-host-os" content="linux"></head><body>Launcher Shell</body></html>',
+                );
+            }
+
+            if (route === "GET /api/library/local-color" || route === "GET /api/local-color") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                return json(res, 200, { color: "#3b82f6" });
+            }
+
+            if (route === "GET /api/library/windows") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                return json(res, 200, state.windows);
+            }
+
+            if (route === "POST /api/library/windows") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                const reqBody = JSON.parse(body || "{}");
+                const kind = reqBody.kind === "workspace" ? "workspace" : "terminal";
+                const ordinal = state.windows.length + 1;
+                const win = {
+                    window_id: `w-${ordinal}`,
+                    library_id: DEFAULT_LIBRARY_ID,
+                    kind,
+                    title: kind === "workspace" ? `chan Window ${ordinal}` : `Terminal Window ${ordinal}`,
+                    ordinal,
+                    label: "",
+                    workspace_path: kind === "workspace" ? reqBody.workspace_path ?? "/srv/notes" : undefined,
+                    prefix: kind === "workspace" ? "/api/notes-1a2b3c" : "/terminal",
+                    token: "",
+                    persisted: true,
+                    connected: false,
+                    holders: [],
+                    active_transfer: false,
+                    control: false,
+                    hidden: false,
+                    origin: reqBody.origin ?? "native",
+                    start_terminal: Boolean(reqBody.start_terminal),
+                };
+                state.windows.push(win);
+                flushLedger();
+                return json(res, 200, win);
+            }
+
+            if (route === "GET /api/library/workspaces" || route === "GET /api/devserver/workspaces") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                return json(res, 200, state.workspaces);
+            }
+
+            if (route === "GET /api/library/tmux") {
+                if (!hasValidSession) return json(res, 401, { error: "unauthorized" });
+                return json(res, 200, []);
+            }
+
+            if (method === "GET" && (url.pathname === "/terminal/index.html" || /^\/api\/[^/]+\/index\.html$/.test(url.pathname))) {
+                if (!hasValidSession) return json(res, 401, { error: "missing __Host-devserver_gate session cookie" });
+                state.ledger.navigations.push({
+                    transport,
+                    path: url.pathname,
+                    url: url.toString(),
+                    params: Object.fromEntries(url.searchParams.entries()),
+                    hasHostGateCookie: Boolean(gateCookie),
+                    hasHostCsrfCookie: Boolean(csrfCookie),
+                });
+                flushLedger();
+                return html(res, 200, renderTenantPage(url));
+            }
+
+            flushLedger();
+            res.writeHead(404);
+            res.end("unknown tenant route");
+        };
+    }
+
+    const tenantWgServer = https.createServer({ key: tls.key, cert: tls.cert }, makeTenantHandler("wireguard"));
+    const tenantDirectServer = https.createServer({ key: tls.key, cert: tls.cert }, makeTenantHandler("direct"));
 
     const controlServer = http.createServer(async (req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -683,6 +729,11 @@ export function createAndroidMockGateway({
             }
             if (typeof patch.retireIngress === "boolean") {
                 state.faults.retireIngress = patch.retireIngress;
+                state.faults.ingressMode = patch.retireIngress ? "p2-only" : "p1-only";
+            }
+            if (patch.ingressMode === "p1-and-p2" || patch.ingressMode === "p1-only" || patch.ingressMode === "p2-only") {
+                state.faults.ingressMode = patch.ingressMode;
+                state.faults.retireIngress = patch.ingressMode === "p2-only";
             }
             if (typeof patch.failEntry === "boolean") {
                 state.faults.failEntry = patch.failEntry;
@@ -695,6 +746,7 @@ export function createAndroidMockGateway({
             const pending = consentId ? state.consents.get(consentId) : null;
             if (!pending) return json(res, 404, { error: "no pending consent" });
             state.consents.delete(consentId);
+            state.latestConsentId = null;
             const code = randomBytes(16).toString("hex");
             state.codes.set(code, {
                 challenge: pending.challenge,
@@ -715,11 +767,23 @@ export function createAndroidMockGateway({
         stopWgPeer();
         identityServer.close();
         identityServer2.close();
-        tenantServer.close();
+        identityServer3.close();
+        tenantWgServer.close();
+        tenantDirectServer.close();
         controlServer.close();
     }
 
-    return { identityServer, identityServer2, tenantServer, controlServer, state, closeAll };
+    return {
+        identityServer,
+        identityServer2,
+        identityServer3,
+        tenantWgServer,
+        tenantDirectServer,
+        tenantServer: tenantDirectServer,
+        controlServer,
+        state,
+        closeAll,
+    };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -763,13 +827,19 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
         const idPort = gw.identityServer.address().port;
         gw.identityServer2.listen(0, "127.0.0.1", () => {
             const idPort2 = gw.identityServer2.address().port;
-            gw.tenantServer.listen(0, "127.0.0.1", () => {
-                const tenantPort = gw.tenantServer.address().port;
-                gw.controlServer.listen(0, "127.0.0.1", () => {
-                    const ctrlPort = gw.controlServer.address().port;
-                    console.log(
-                        `android-mock-gateway: ready identity_port=${idPort} identity_port2=${idPort2} tenant_port=${tenantPort} control_port=${ctrlPort}`,
-                    );
+            gw.identityServer3.listen(0, "127.0.0.1", () => {
+                const idPort3 = gw.identityServer3.address().port;
+                gw.tenantWgServer.listen(0, "127.0.0.1", () => {
+                    const tenantWgPort = gw.tenantWgServer.address().port;
+                    gw.tenantDirectServer.listen(0, "127.0.0.1", () => {
+                        const tenantPort = gw.tenantDirectServer.address().port;
+                        gw.controlServer.listen(0, "127.0.0.1", () => {
+                            const ctrlPort = gw.controlServer.address().port;
+                            console.log(
+                                `android-mock-gateway: ready identity_port=${idPort} identity_port2=${idPort2} identity_port3=${idPort3} tenant_port=${tenantPort} tenant_wg_port=${tenantWgPort} control_port=${ctrlPort}`,
+                            );
+                        });
+                    });
                 });
             });
         });

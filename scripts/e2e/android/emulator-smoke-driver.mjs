@@ -20,11 +20,13 @@ function parseArgs(argv) {
         cdpPort: 19229,
         identityPort: 0,
         identityPort2: 0,
+        identityPort3: 0,
         tenantPort: 0,
         controlPort: 0,
         terminalPort: 0,
         devLauncherPort: 0,
         workDir: "",
+        webBundleIdFile: "",
         sha: "unknown",
         runLiveRedProbes: false,
     };
@@ -36,11 +38,13 @@ function parseArgs(argv) {
         else if (a === "--cdp-port") out.cdpPort = Number(argv[++i]);
         else if (a === "--identity-port") out.identityPort = Number(argv[++i]);
         else if (a === "--identity-port-2") out.identityPort2 = Number(argv[++i]);
+        else if (a === "--identity-port-3") out.identityPort3 = Number(argv[++i]);
         else if (a === "--tenant-port") out.tenantPort = Number(argv[++i]);
         else if (a === "--control-port") out.controlPort = Number(argv[++i]);
         else if (a === "--terminal-port") out.terminalPort = Number(argv[++i]);
         else if (a === "--dev-launcher-port") out.devLauncherPort = Number(argv[++i]);
         else if (a === "--work-dir") out.workDir = argv[++i];
+        else if (a === "--web-bundle-id") out.webBundleIdFile = argv[++i];
         else if (a === "--sha") out.sha = argv[++i];
         else if (a === "--live-red-probes") out.runLiveRedProbes = true;
         else throw new Error(`unknown argument: ${a}`);
@@ -338,6 +342,11 @@ async function run() {
 
     const probes = {};
     const imeObs = {};
+    if (cfg.webBundleIdFile && existsSync(cfg.webBundleIdFile)) {
+        const bundleId = JSON.parse(readFileSync(cfg.webBundleIdFile, "utf8"));
+        probes.webBundleIdentity = bundleId;
+        imeObs.webBundleIdentity = bundleId;
+    }
     let failures = 0;
 
     function emitVerdict(name, ok, detail) {
@@ -553,9 +562,14 @@ async function run() {
         });
 
         // Leg 3: Force-stop relaunch reconnects from ChanKeystore without browser sign-in.
+        // Switch discovery from [p1, p2] to [p1] before relaunch so startup discovery
+        // retires p2 cleanly while retaining *.p2.localtest.me as a protected destination
+        // for the fail-closed check in Leg 5.
         await step("emu-relaunch-reconnect", async () => {
             const beforeState = await httpJson(`${ctrlBase}/_test/state`);
             const authCountBefore = beforeState.ledger.authorizeCalls.length;
+            const discCountBefore = beforeState.ledger.discoveryCalls.length;
+            await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { ingressMode: "p1-only" } });
             cdp?.close();
             cdp = null;
             adb.shell(`am force-stop ${PKG}`);
@@ -589,7 +603,11 @@ async function run() {
                 authCountBefore,
                 "relaunch should reconnect from ChanKeystore without new browser sign-in",
             );
-            return `relaunch_pid=${conn.pid} authorize_delta=0`;
+            assert.ok(
+                afterState.ledger.discoveryCalls.length > discCountBefore,
+                "relaunch should re-read gateway discovery to reconcile active ingresses",
+            );
+            return `relaunch_pid=${conn.pid} authorize_delta=0 discovery_delta=${afterState.ledger.discoveryCalls.length - discCountBefore}`;
         });
 
         // Leg 4a: Custom Tab dismissal cancellation (250ms grace window).
@@ -725,20 +743,70 @@ async function run() {
             adb.screencap(join(shotsDir, "leg5-remote-tenant.png"));
 
             const state = await httpJson(`${ctrlBase}/_test/state`);
+            assert.ok(state.ledger.tenantWgHits > 0, `expected WireGuard tenant arrival hits > 0, got ${state.ledger.tenantWgHits}`);
             assert.equal(state.ledger.tenantDirectHits, 0, "tenant received direct non-WireGuard hit");
             const lastNav = state.ledger.navigations[state.ledger.navigations.length - 1];
             assert.ok(lastNav && lastNav.hasHostGateCookie && lastNav.hasHostCsrfCookie, "missing __Host- cookies on remote nav");
 
-            const unroutedErr = await cdp.evalJson(`(async () => {
+            // Control fetch: an unprotected host resolving to 127.0.0.1 on the reversed
+            // tenantPort must succeed over mode: "no-cors" and reach tenantDirectServer,
+            // proving the direct network path and TLS trust work for non-protected hosts.
+            const controlHitsBefore = state.ledger.directControlHits;
+            const controlUrl = `https://public.localtest.me:${cfg.tenantPort}/_probe/direct-control`;
+            const controlProbe = await cdp.evalJson(`(async () => {
                 try {
-                    const r = await fetch("https://unrouted.example.invalid:${cfg.tenantPort}/probe");
-                    return { ok: true, status: r.status };
+                    const r = await fetch(${JSON.stringify(controlUrl)}, { mode: "no-cors" });
+                    return { ok: true, type: r.type, status: r.status };
                 } catch (e) {
                     return { ok: false, err: String(e) };
                 }
             })()`);
-            assert.equal(unroutedErr.ok, false, "unrouted protected destination must fail closed");
-            return `url=${lastNav.path} host_cookies=true direct_hits=0 unrouted_blocked=true`;
+            const afterControlState = await httpJson(`${ctrlBase}/_test/state`);
+            const controlHitsDelta = afterControlState.ledger.directControlHits - controlHitsBefore;
+
+            // Fail-closed fetch: denied.p2.localtest.me resolves to 127.0.0.1 and is directly
+            // reachable on the same reversed tenantPort with a valid SAN cert, but p2 was
+            // retired while *.p2.localtest.me remains protected in ConnectProxy.
+            const deniedUrl = `https://denied.p2.localtest.me:${cfg.tenantPort}/probe`;
+            const deniedProbe = await cdp.evalJson(`(async () => {
+                try {
+                    const r = await fetch(${JSON.stringify(deniedUrl)}, { mode: "no-cors" });
+                    return { ok: true, type: r.type, status: r.status };
+                } catch (e) {
+                    return { ok: false, err: String(e) };
+                }
+            })()`);
+            const afterDeniedState = await httpJson(`${ctrlBase}/_test/state`);
+            probes.leg5FailClosed = {
+                controlUrl,
+                controlProbe,
+                controlHitsDelta,
+                deniedUrl,
+                deniedProbe,
+                tenantWgHits: afterDeniedState.ledger.tenantWgHits,
+                tenantDirectHits: afterDeniedState.ledger.tenantDirectHits,
+            };
+            assert.equal(
+                controlProbe.ok,
+                true,
+                `direct-path control fetch failed (${JSON.stringify(controlProbe)})`,
+            );
+            assert.equal(
+                controlHitsDelta,
+                1,
+                `direct-path control fetch did not reach tenantDirectServer (delta=${controlHitsDelta})`,
+            );
+            assert.equal(
+                deniedProbe.ok,
+                false,
+                `protected unrouted destination ${deniedUrl} must fail closed (${JSON.stringify(deniedProbe)})`,
+            );
+            assert.equal(
+                afterDeniedState.ledger.tenantDirectHits,
+                0,
+                `protected unrouted destination leaked a direct hit (${afterDeniedState.ledger.tenantDirectHits})`,
+            );
+            return `url=${lastNav.path} host_cookies=true wg_hits=${afterDeniedState.ledger.tenantWgHits} direct_hits=0 control_ok=true protected_unrouted_denied=true`;
         });
 
         // Leg 6: Strengthened System Back detectors (ReviewA7 F1 + followup 4).
@@ -776,13 +844,37 @@ async function run() {
             const logOffB = readLogcat(logcatPath).length;
             adb.shell("input keyevent KEYCODE_BACK");
             await waitLogcatMatch(logcatPath, /Android nativeBack: background launcher/, logOffB, 10_000);
+            const bgLogSlice = await waitLogcatMatch(
+                logcatPath,
+                /ActivityTaskManager.*moveTaskToBack:.*app\.chan\.android/,
+                logOffB,
+                10_000,
+            );
+            const moveTaskToBackLine =
+                bgLogSlice
+                    .split(/\r?\n/)
+                    .find((l) => /ActivityTaskManager.*moveTaskToBack:.*app\.chan\.android/.test(l))
+                    ?.trim() ?? null;
             await sleep(700);
             const pidAfter = adb.pidOf(PKG);
             assert.equal(pidAfter, pidBefore, "Back on Computers must keep process alive via moveTaskToBack(true)");
+            const bgFocus = probeNativeFocusState(adb);
             const topDump = adb.shell("dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity' | head -n 3", {
                 allowFail: true,
             });
-            assert.ok(!isMainActivityFocused(topDump), `MainActivity should be backgrounded (top=${topDump})`);
+            probes.backBgEvidence = {
+                moveTaskToBackLine,
+                mCurrentFocus: bgFocus.mCurrentFocus,
+                topDump,
+            };
+            assert.ok(Boolean(moveTaskToBackLine), "missing ActivityTaskManager moveTaskToBack logcat evidence");
+            assert.ok(
+                Boolean(bgFocus.mCurrentFocus) && !isMainActivityFocused(bgFocus.mCurrentFocus),
+                `MainActivity must yield window focus on background (mCurrentFocus=${JSON.stringify(bgFocus.mCurrentFocus)}, top=${JSON.stringify(topDump)})`,
+            );
+            if (topDump.length > 0) {
+                assert.ok(!isMainActivityFocused(topDump), `MainActivity should be backgrounded (top=${topDump})`);
+            }
             const histBg = await cdp.getNavigationHistory();
             probes.backBgHistory = histBg;
             const bgEntryUrl = histBg.entries[histBg.currentIndex]?.url ?? "";
@@ -1044,23 +1136,97 @@ async function run() {
                     return b.getAttribute("data-latch-mode") || "clicked";
                 })()`);
 
-            // Real Gboard tap observation (never adb input text).
-            await setMarker("GboardTap");
-            await focusTextarea();
-            await sleep(300);
-            const barMounted = await cdp.evalJson('Boolean(document.querySelector(".mobile-terminal-bar"))');
-            if (!barMounted && probes.terminalTap) {
+            // Real Gboard soft-keyboard tap by screen coordinates (never adb input text).
+            // Leg 7a dismissed Gboard at the end of its closed-open-restored cycle, so
+            // explicitly re-open Gboard by tapping the terminal canvas and confirm
+            // mInputShown=true before tapping the 'g' key and Spacebar to commit.
+            const ptyLogPath = join(cfg.workDir, "pty-bytes.jsonl");
+            const closedHeight = probes.terminalClosed?.innerHeight ?? 842;
+            const webViewBounds = probes.terminalPreTap?.webViewBounds ?? readWebViewBoundsPx(adb);
+            let imBeforeTap = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+            if (!imBeforeTap.mInputShown) {
+                assert.ok(probes.terminalTap, "terminal tap coordinates missing from keyboard visibility leg");
                 adb.shell(`input tap ${probes.terminalTap.x} ${probes.terminalTap.y}`);
-                await sleep(500);
+                imBeforeTap = await waitUntil(
+                    async () => {
+                        const st = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+                        if (!st.mInputShown) return null;
+                        const vp = await probeViewportAndInsets(cdp);
+                        return vp.innerHeight < closedHeight - 150 ? st : null;
+                    },
+                    { label: "Gboard open before real key tap", timeoutMs: 12_000 },
+                );
+                await sleep(400);
             }
-            adb.shell("input tap 540 1850");
-            await sleep(400);
-            imeObs.afterGboardTap = await cdp.evalJson(`({
+            const gboardOpenVp = await probeViewportAndInsets(cdp);
+            adb.screencap(join(shotsDir, "leg7b-gboard-open.png"));
+            const dpr = gboardOpenVp.dpr || 2.625;
+            const kbdTop = webViewBounds.top + Math.round(gboardOpenVp.innerHeight * dpr);
+            const kbdHeight = Math.max(400, webViewBounds.bottom - kbdTop);
+            const screenW = Math.max(webViewBounds.right, 1080);
+            // Measured on the API 35 portrait Gboard QWERTY layout (1080x2400):
+            // 'g' center sits at x=50%, y=42.7% of keyboard height; Spacebar at x=55%, y=80.8%.
+            const gKey = { x: Math.round(screenW * 0.5), y: Math.round(kbdTop + kbdHeight * 0.427) };
+            const spaceKey = { x: Math.round(screenW * 0.55), y: Math.round(kbdTop + kbdHeight * 0.808) };
+
+            await setMarker("GboardTap");
+            adb.shell(`input tap ${gKey.x} ${gKey.y}`);
+            await sleep(300);
+            const midTapDom = await cdp.evalJson(`({
+                hasFocus: document.hasFocus(),
+                activeTag: document.activeElement?.tagName ?? null,
+                taVal: document.querySelector("textarea")?.value ?? null,
+                eventsSoFar: (window.__u10ImeLog || []).length,
+            })`);
+            adb.shell(`input tap ${spaceKey.x} ${spaceKey.y}`);
+            await sleep(500);
+            const gboardDomEvents = await cdp.evalJson("(window.__u10ImeLog || []).slice()");
+            const afterTapDom = await cdp.evalJson(`({
                 hasFocus: document.hasFocus(),
                 activeTag: document.activeElement?.tagName,
                 taVal: document.querySelector("textarea")?.value ?? null,
                 barMounted: Boolean(document.querySelector(".mobile-terminal-bar")),
             })`);
+            const gboardPtyEntries = existsSync(ptyLogPath)
+                ? readFileSync(ptyLogPath, "utf8")
+                      .split(/\r?\n/)
+                      .map((l) => l.trim())
+                      .filter(Boolean)
+                      .map((l) => JSON.parse(l))
+                      .filter((e) => e.case === "GboardTap")
+                : [];
+            const gboardPtyHex = gboardPtyEntries.map((e) => String(e.hex || "")).join("");
+            const gboardPtyText = Buffer.from(gboardPtyHex, "hex").toString("latin1");
+            imeObs.afterGboardTap = afterTapDom;
+            imeObs.gboardTap = {
+                mInputShownBefore: imBeforeTap.mInputShown,
+                inputTypeHex: imBeforeTap.inputTypeHex,
+                kbdTop,
+                kbdHeight,
+                gKey,
+                spaceKey,
+                midTapDom,
+                afterTapDom,
+                domEventsDuringTap: gboardDomEvents,
+                ptyHex: gboardPtyHex,
+                ptyText: gboardPtyText,
+            };
+            assert.equal(
+                gboardPtyText,
+                "g ",
+                `real Gboard key tap must reach PTY as exact bytes "g " (6720), got ${JSON.stringify(gboardPtyText)} (${gboardPtyHex}) domEvents=${JSON.stringify(gboardDomEvents)}`,
+            );
+
+            // Dismiss Gboard before the CDP composition matrix so O2..O11 start from a clean baseline.
+            adb.shell("input keyevent KEYCODE_BACK");
+            await waitUntil(
+                async () => {
+                    const st = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+                    return !st.mInputShown ? true : null;
+                },
+                { label: "Gboard dismiss after real key tap", timeoutMs: 8_000 },
+            );
+            await sleep(250);
 
             // O2: Ctrl(oneshot) + imeSetComposition("r") + insertText("1") + insertText("%") => "\x121%"
             await setMarker("O2");
@@ -1237,7 +1403,7 @@ async function run() {
             })()`);
             imeObs.domEvents = await cdp.evalJson("window.__u10ImeLog || []");
 
-            return `captured O2/O3/O5/O7/O8/O9/O11 n3_residue=${JSON.stringify(imeObs.n3TextareaValueAfterCommit)}`;
+            return `captured GboardTap(6720)+O2/O3/O5/O7/O8/O9/O11 n3_residue=${JSON.stringify(imeObs.n3TextareaValueAfterCommit)}`;
         });
 
         // Leg 7c: Chrome-on-Android F1 devserver launcher check.
@@ -1293,20 +1459,8 @@ async function run() {
                     .filter((l) => !l.includes("s_glBindAttribLocation"))
                     .slice(-40);
 
-            await step("emu-red-tampered-oauth-state", async () => {
-                const logOff = readLogcat(logcatPath).length;
-                const before = (await httpJson(`${ctrlBase}/_test/state`)).ledger.redeemCalls.length;
-                adb.shell(`am start -a android.intent.action.VIEW -d 'chan://auth/callback?code=deadbeef&state=wrong-state' ${AUTH_ACTIVITY}`);
-                await sleep(1_500);
-                const after = (await httpJson(`${ctrlBase}/_test/state`)).ledger.redeemCalls.length;
-                const rustLines = rustLogLinesSince(logOff);
-                probes.redProbes.tamperedOauthState = { redeemBefore: before, redeemAfter: after, rustLines };
-                assert.equal(after, before, "tampered OAuth state must never trigger redeem");
-                return "tampered_state_rejected=true";
-            });
-
-            await step("emu-red-broken-host-cookie", async () => {
-                assert.ok(devserverId && launcherUrl, "devserver or launcherUrl missing");
+            const ensureLoopbackLauncher = async (label) => {
+                assert.ok(launcherUrl, "launcherUrl missing");
                 adb.shell(`am start -W -n ${MAIN_ACTIVITY}`);
                 await sleep(500);
                 cdp?.close();
@@ -1316,12 +1470,118 @@ async function run() {
                 if (curHost !== "127.0.0.1") {
                     await cdp.navigate(launcherUrl, 15_000);
                     await cdp.waitForCondition('location.hostname === "127.0.0.1"', {
-                        label: "loopback launcher for cookie red probe",
+                        label,
                         timeoutMs: 15_000,
                     });
                 }
-                const authCheck = await launcherFetch(cdp, "/api/library/devservers");
-                assert.equal(authCheck.ok, true, `launcher bearer token invalid before red probes (${authCheck.status})`);
+                const authCheck = await launcherFetch(cdp, "/api/library/gateways");
+                assert.equal(authCheck.ok, true, `launcher bearer token invalid before ${label} (${authCheck.status})`);
+            };
+
+            await step("emu-red-tampered-oauth-state", async () => {
+                assert.ok(cfg.identityPort3 > 0, "--identity-port-3 is required for virgin tampered-state gateway");
+                await ensureLoopbackLauncher("tampered OAuth state probe");
+                const added = await launcherFetch(cdp, "/api/library/gateways", {
+                    method: "POST",
+                    body: { url: `https://localhost:${cfg.identityPort3}`, label: "Tamper State GW" },
+                });
+                assert.ok(added.ok && added.json?.id, `add tamper-state gateway failed: ${JSON.stringify(added)}`);
+                const tamperGwId = added.json.id;
+
+                try {
+                    const logOff = readLogcat(logcatPath).length;
+                    const startPendingSignin = async (phaseLabel) => {
+                        const stBefore = await httpJson(`${ctrlBase}/_test/state`);
+                        const prevAuth = stBefore.ledger.authorizeCalls.length;
+                        const prevRedeem = stBefore.ledger.redeemCalls.length;
+                        const conn = await launcherFetch(cdp, `/api/library/gateways/${encodeURIComponent(tamperGwId)}/connect`, {
+                            method: "POST",
+                        });
+                        assert.ok(conn.ok, `${phaseLabel} connect failed: ${JSON.stringify(conn)}`);
+                        await waitUntil(
+                            async () => {
+                                const st = await httpJson(`${ctrlBase}/_test/state`);
+                                if (st.ledger.authorizeCalls.length <= prevAuth || !st.latestConsentId) {
+                                    dismissChromeFreIfPresent(adb);
+                                    return null;
+                                }
+                                const g = await launcherFetch(cdp, "/api/library/gateways");
+                                const row = (g.json || []).find((x) => x.id === tamperGwId);
+                                return row && row.pending_signin === true ? { st, row } : null;
+                            },
+                            { label: `${phaseLabel} pending_signin=true`, timeoutMs: 25_000, pollMs: 400 },
+                        );
+                        const confirmed = await httpJson(`${ctrlBase}/_test/confirm-latest`, { method: "POST" });
+                        return { prevRedeem, confirmed };
+                    };
+
+                    // Phase A: deliver a real code paired with a wrong state while sign-in is pending.
+                    // Rust classify_callback must ignore the mismatch without redeeming; AuthLifecycle's
+                    // 250ms return-from-browser grace then settles the orphaned sign-in as cancelled.
+                    const phaseA = await startPendingSignin("tampered-only");
+                    const tamperedUrlA = `chan://auth/callback?code=${encodeURIComponent(phaseA.confirmed.code)}&state=wrong-tampered-state`;
+                    adb.shell(`am start -a android.intent.action.VIEW -d '${tamperedUrlA}' ${AUTH_ACTIVITY}`);
+                    await sleep(1_200);
+                    const stateAfterA = await httpJson(`${ctrlBase}/_test/state`);
+                    const gwsAfterA = await launcherFetch(cdp, "/api/library/gateways");
+                    const rowAfterA = (gwsAfterA.json || []).find((x) => x.id === tamperGwId);
+                    assert.equal(
+                        stateAfterA.ledger.redeemCalls.length,
+                        phaseA.prevRedeem,
+                        "real code with tampered state must never trigger redeem",
+                    );
+                    assert.notEqual(rowAfterA?.status, "connected", "tampered state must never connect gateway");
+
+                    // Phase B: on a fresh pending sign-in, deliver real code + wrong state followed
+                    // immediately (inside the 250ms return-from-browser grace window) by the true
+                    // callback, proving the state mismatch does not consume the PendingAuth slot.
+                    const phaseB = await startPendingSignin("tampered-then-true");
+                    const tamperedUrlB = `chan://auth/callback?code=${encodeURIComponent(phaseB.confirmed.code)}&state=wrong-tampered-state`;
+                    adb.shell(
+                        `am start -a android.intent.action.VIEW -d '${tamperedUrlB}' ${AUTH_ACTIVITY} && am start -a android.intent.action.VIEW -d '${phaseB.confirmed.callbackUrl}' ${AUTH_ACTIVITY}`,
+                    );
+                    const rowAfterB = await waitUntil(
+                        async () => {
+                            const g = await launcherFetch(cdp, "/api/library/gateways");
+                            const row = (g.json || []).find((x) => x.id === tamperGwId);
+                            return row && row.status === "connected" && row.pending_signin === false ? row : null;
+                        },
+                        { label: "true callback completes sign-in after ignored wrong state", timeoutMs: 20_000 },
+                    );
+                    const stateAfterB = await httpJson(`${ctrlBase}/_test/state`);
+                    const newRedeems = stateAfterB.ledger.redeemCalls.slice(phaseB.prevRedeem);
+                    const rustLines = rustLogLinesSince(logOff);
+                    probes.redProbes.tamperedOauthState = {
+                        gatewayId: tamperGwId,
+                        phaseA: {
+                            pendingBeforeTamper: true,
+                            redeemDelta: stateAfterA.ledger.redeemCalls.length - phaseA.prevRedeem,
+                            statusAfter: rowAfterA?.status ?? null,
+                            pendingAfter: rowAfterA?.pending_signin ?? null,
+                            lastErrorAfter: rowAfterA?.last_error ?? null,
+                        },
+                        phaseB: {
+                            pendingBeforeTamper: true,
+                            redeemDelta: newRedeems.length,
+                            redeems: newRedeems,
+                            statusAfter: rowAfterB.status,
+                            pendingAfter: rowAfterB.pending_signin,
+                        },
+                        rustLines,
+                    };
+                    assert.equal(newRedeems.length, 1, `expected exactly 1 redeem after tampered+true callbacks, got ${newRedeems.length}`);
+                    assert.equal(newRedeems[0]?.matched, true, `true callback redeem must match PKCE (${JSON.stringify(newRedeems[0])})`);
+                    return `pending_tamper_redeem_delta=0 mismatch_preserves_slot=true true_callback_matched_redeems=1`;
+                } finally {
+                    await launcherFetch(cdp, `/api/library/gateways/${encodeURIComponent(tamperGwId)}`, {
+                        method: "DELETE",
+                    }).catch(() => {});
+                }
+            });
+
+            await step("emu-red-broken-host-cookie", async () => {
+                assert.ok(devserverId && launcherUrl, "devserver or launcherUrl missing");
+                await ensureLoopbackLauncher("broken __Host- cookie probe");
                 const disc = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(devserverId)}/disconnect`, {
                     method: "POST",
                 });
@@ -1335,10 +1595,16 @@ async function run() {
                     { label: "devserver disconnected before broken cookie probe", timeoutMs: 15_000 },
                 );
 
+                const countWgTenantEntries = (st) =>
+                    (st.ledger.tenantRequests || []).filter(
+                        (r) => r && r.method === "POST" && r.path === "/_chan/entry" && r.transport === "wireguard",
+                    ).length;
+
                 await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { brokenHostCookieDomain: true } });
                 const logOff = readLogcat(logcatPath).length;
                 const beforeState = await httpJson(`${ctrlBase}/_test/state`);
                 const beforeEntries = beforeState.ledger.entryCalls.length;
+                const beforeTenantEntries = countWgTenantEntries(beforeState);
                 const beforeNavs = beforeState.ledger.navigations.length;
                 const connRes = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(devserverId)}/connect`, {
                     method: "POST",
@@ -1347,12 +1613,12 @@ async function run() {
                 await waitUntil(
                     async () => {
                         const st = await httpJson(`${ctrlBase}/_test/state`);
-                        if (st.ledger.entryCalls.length <= beforeEntries) return null;
+                        if (countWgTenantEntries(st) <= beforeTenantEntries) return null;
                         const r = await launcherFetch(cdp, "/api/library/devservers");
                         const row = (r.json || []).find((d) => d.id === devserverId);
                         return row && row.status !== "connecting" ? row : null;
                     },
-                    { label: "broken __Host- cookie entry rejection", timeoutMs: 20_000 },
+                    { label: "broken __Host- cookie tenant POST /_chan/entry rejection", timeoutMs: 20_000 },
                 );
                 const rowsAfter = await launcherFetch(cdp, "/api/library/devservers");
                 const rowAfter = (rowsAfter.json || []).find((d) => d.id === devserverId);
@@ -1360,59 +1626,160 @@ async function run() {
                     method: "POST",
                 });
                 const afterState = await httpJson(`${ctrlBase}/_test/state`);
+                const tenantEntryDelta = countWgTenantEntries(afterState) - beforeTenantEntries;
                 const rustLines = rustLogLinesSince(logOff);
                 probes.redProbes.brokenHostCookie = {
                     entryDelta: afterState.ledger.entryCalls.length - beforeEntries,
+                    tenantEntryDelta,
                     connStatus: connRes.status,
                     connText: connRes.text,
                     rowAfter,
                     openStatus: openRes.status,
                     openText: openRes.text,
+                    tenantDirectHits: afterState.ledger.tenantDirectHits,
                     rustLines,
                 };
                 await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { brokenHostCookieDomain: false } });
-                assert.ok(afterState.ledger.entryCalls.length > beforeEntries, "broken cookie probe did not hit /_chan/entry");
+                assert.equal(
+                    tenantEntryDelta,
+                    1,
+                    `broken cookie probe must hit WireGuard tenant POST /_chan/entry exactly once (delta=${tenantEntryDelta})`,
+                );
+                assert.equal(connRes.status, 409, `expected HTTP 409 on broken cookie refusal, got ${connRes.status}`);
+                assert.match(
+                    connRes.text,
+                    /gateway did not return a devserver session cookie/,
+                    `unexpected broken-cookie refusal text: ${connRes.text}`,
+                );
                 assert.notEqual(rowAfter?.status, "connected", "broken non-__Host- cookie must not connect devserver");
                 assert.equal(openRes.ok, false, `broken non-__Host- cookie unexpectedly allowed terminal open (${openRes.status})`);
                 assert.notEqual(openRes.status, 401, "open refusal must be devserver rejection, not stale launcher token");
+                assert.equal(afterState.ledger.tenantDirectHits, 0, "broken cookie probe must not dial direct");
                 assert.equal(afterState.ledger.navigations.length, beforeNavs, "broken non-__Host- cookie must fail closed");
-                return `broken_host_cookie_rejected=true entry_delta=${afterState.ledger.entryCalls.length - beforeEntries} devserver_status=${rowAfter?.status} open_status=${openRes.status}`;
+                return `broken_host_cookie_rejected=true tenant_entry_delta=${tenantEntryDelta} conn_status=${connRes.status} devserver_status=${rowAfter?.status} open_status=${openRes.status}`;
             });
 
             await step("emu-red-retired-wg-route", async () => {
-                assert.ok(devserverId && cdp, "devserver or CDP missing");
+                assert.ok(primaryGatewayId && devserverId && cdp, "gateway, devserver, or CDP missing");
                 const logOff = readLogcat(logcatPath).length;
-                const beforeNavs = (await httpJson(`${ctrlBase}/_test/state`)).ledger.navigations.length;
-                await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { retireIngress: true } });
-                await httpJson(`${ctrlBase}/_test/stop-wg-peer`, { method: "POST" });
-                const connRes = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(devserverId)}/connect`, {
+                const beforeState = await httpJson(`${ctrlBase}/_test/state`);
+                assert.equal(beforeState.wg.active, true, "wg-peer must remain running during ingress retirement probe");
+                const beforeDisc = beforeState.ledger.discoveryCalls.length;
+                const beforeWgHits = beforeState.ledger.tenantWgHits;
+                const beforeNavs = beforeState.ledger.navigations.length;
+                const beforeControlHits = beforeState.ledger.directControlHits;
+
+                // Retire p1 in discovery while leaving wg-peer running and tenantPort reversed to
+                // tenantDirectServer. Reconnect the gateway so it reads updated discovery ([p2]).
+                await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { ingressMode: "p2-only" } });
+                const gwDisc = await launcherFetch(cdp, `/api/library/gateways/${encodeURIComponent(primaryGatewayId)}/disconnect`, {
+                    method: "POST",
+                });
+                assert.equal(gwDisc.ok, true, `disconnect primary gateway failed (${gwDisc.status})`);
+                await waitUntil(
+                    async () => {
+                        const g = await launcherFetch(cdp, "/api/library/gateways");
+                        const row = (g.json || []).find((x) => x.id === primaryGatewayId);
+                        return row && row.status === "disconnected" ? row : null;
+                    },
+                    { label: "primary gateway disconnected before discovery re-read", timeoutMs: 15_000 },
+                );
+                const gwConn = await launcherFetch(cdp, `/api/library/gateways/${encodeURIComponent(primaryGatewayId)}/connect`, {
+                    method: "POST",
+                });
+                assert.equal(gwConn.ok, true, `reconnect primary gateway failed (${gwConn.status})`);
+                const refreshedRoster = await waitUntil(
+                    async () => {
+                        const st = await httpJson(`${ctrlBase}/_test/state`);
+                        if (st.ledger.discoveryCalls.length <= beforeDisc) return null;
+                        const g = await launcherFetch(cdp, "/api/library/gateways");
+                        const gwRow = (g.json || []).find((x) => x.id === primaryGatewayId);
+                        if (!gwRow || gwRow.status !== "connected") return null;
+                        const r = await launcherFetch(cdp, "/api/library/devservers");
+                        return (r.json || []).find((d) => d.label === "e2e-box" && d.gateway_id === primaryGatewayId) || null;
+                    },
+                    { label: "gateway reconnected after reading discovery without p1", timeoutMs: 25_000 },
+                );
+                const retiredDevId = refreshedRoster.id;
+
+                // Prove the direct TCP+TLS path on tenantPort is live right now via public.localtest.me.
+                const controlUrl = `https://public.localtest.me:${cfg.tenantPort}/_probe/direct-control`;
+                const controlProbe = await cdp.evalJson(`(async () => {
+                    try {
+                        const r = await fetch(${JSON.stringify(controlUrl)}, { mode: "no-cors" });
+                        return { ok: true, type: r.type, status: r.status };
+                    } catch (e) {
+                        return { ok: false, err: String(e) };
+                    }
+                })()`);
+
+                // Attempt to connect the devserver hosted on retired p1 while wg-peer is still running.
+                const connRes = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(retiredDevId)}/connect`, {
                     method: "POST",
                 });
                 assert.notEqual(connRes.status, 401, "retired-route connect must not fail on stale launcher bearer token");
-                await sleep(2_500);
                 const rowsAfter = await launcherFetch(cdp, "/api/library/devservers");
-                const rowAfter = (rowsAfter.json || []).find((d) => d.id === devserverId);
-                const openRes = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(devserverId)}/terminal`, {
+                const rowAfter = (rowsAfter.json || []).find((d) => d.id === retiredDevId);
+                const openRes = await launcherFetch(cdp, `/api/library/devservers/${encodeURIComponent(retiredDevId)}/terminal`, {
                     method: "POST",
                 });
+
+                // Also verify WebView cannot dial the retired p1 host directly via reversed tenantPort.
+                const retiredUrl = `https://alice--0123456789ab.p1.localtest.me:${cfg.tenantPort}/probe`;
+                const retiredWebViewProbe = await cdp.evalJson(`(async () => {
+                    try {
+                        const r = await fetch(${JSON.stringify(retiredUrl)}, { mode: "no-cors" });
+                        return { ok: true, type: r.type, status: r.status };
+                    } catch (e) {
+                        return { ok: false, err: String(e) };
+                    }
+                })()`);
+
                 const st = await httpJson(`${ctrlBase}/_test/state`);
                 const rustLines = rustLogLinesSince(logOff);
                 probes.redProbes.retiredWgRoute = {
+                    wgPeerStillActive: st.wg.active,
+                    discoveryDelta: st.ledger.discoveryCalls.length - beforeDisc,
+                    lastDiscovery: st.ledger.discoveryCalls[st.ledger.discoveryCalls.length - 1] ?? null,
+                    directControlProbe: controlProbe,
+                    directControlDelta: st.ledger.directControlHits - beforeControlHits,
                     connStatus: connRes.status,
                     connText: connRes.text,
                     rowAfter,
                     openStatus: openRes.status,
                     openText: openRes.text,
+                    retiredWebViewProbe,
+                    tenantWgHitsDelta: st.ledger.tenantWgHits - beforeWgHits,
                     tenantDirectHits: st.ledger.tenantDirectHits,
                     rustLines,
                 };
-                await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { retireIngress: false } });
+                await httpJson(`${ctrlBase}/_test/fault`, { method: "POST", body: { ingressMode: "p1-only" } });
+
+                assert.equal(st.wg.active, true, "wg-peer must stay active throughout retired-route probe");
+                assert.equal(controlProbe.ok, true, `direct control probe failed (${JSON.stringify(controlProbe)})`);
+                assert.equal(
+                    st.ledger.directControlHits - beforeControlHits,
+                    1,
+                    "direct control probe must hit tenantDirectServer",
+                );
+                assert.equal(connRes.status, 409, `expected HTTP 409 on retired route connect, got ${connRes.status}`);
+                assert.match(
+                    connRes.text,
+                    /WireGuard: no active ingress for this destination/,
+                    `expected product ingress-retirement refusal, got ${connRes.text}`,
+                );
                 assert.notEqual(rowAfter?.status, "connected", "retired WireGuard route must not connect devserver");
                 assert.equal(openRes.ok, false, `retired WireGuard route unexpectedly opened (${openRes.status})`);
                 assert.notEqual(openRes.status, 401, "retired-route open refusal must not be stale launcher token");
+                assert.equal(
+                    retiredWebViewProbe.ok,
+                    false,
+                    `WebView fetch to retired p1 host must fail closed (${JSON.stringify(retiredWebViewProbe)})`,
+                );
                 assert.equal(st.ledger.tenantDirectHits, 0, "retired WireGuard route must never dial direct");
+                assert.equal(st.ledger.tenantWgHits, beforeWgHits, "retired p1 route must not send traffic to running wg-peer");
                 assert.equal(st.ledger.navigations.length, beforeNavs, "retired WireGuard route must never navigate");
-                return `retired_wg_direct_hits=0 devserver_status=${rowAfter?.status} open_status=${openRes.status}`;
+                return `peer_active=true direct_control_ok=true conn_status=409 refusal=no_active_ingress direct_hits=0 wg_delta=0`;
             });
 
             await step("emu-red-tampered-keystore", async () => {

@@ -22,7 +22,7 @@ AVD_NAME="${ANDROID_AVD:-chan-api35-x86_64}"
 ADB_PORT="${ANDROID_ADB_SERVER_PORT:-5047}"
 EMU_PORT="${ANDROID_EMU_PORT:-5580}"
 CDP_PORT="${ANDROID_CDP_PORT:-19229}"
-EVIDENCE_DIR=""
+EVIDENCE_DIR="${CHAN_ANDROID_E2E_EVIDENCE_DIR:-}"
 LIVE_RED_PROBES=0
 CHECK_APK_MODE=0
 CHECK_VERDICTS_MODE=0
@@ -147,8 +147,11 @@ if [ "$CHECK_VERDICTS_MODE" = 1 ]; then
         echo "verdict tier4 emu-prereq 2 PREREQ missing command node"
         exit 2
     fi
-    node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-all \
-        "$CHECK_VERDICT_FILE" "$CHECK_LEDGER_FILE" "$CHECK_PTY_FILE" "$CHECK_RUNNER_RC"
+    CHECK_ARGS=(check-all "$CHECK_VERDICT_FILE" "$CHECK_LEDGER_FILE" "$CHECK_PTY_FILE" "$CHECK_RUNNER_RC")
+    if [ "$LIVE_RED_PROBES" = 1 ]; then
+        CHECK_ARGS+=(--live-red-probes)
+    fi
+    node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" "${CHECK_ARGS[@]}"
     exit 0
 fi
 
@@ -208,6 +211,12 @@ fi
 
 if [ ! -f "$REPO/web/dist/index.html" ] || [ ! -f "$REPO/web-launcher/dist/index.html" ]; then
     echo "verdict tier4 emu-prereq 2 PREREQ web/dist or web-launcher/dist missing; run make web-launcher and web build"
+    exit 2
+fi
+
+# Never target the default ADB server port (5037).
+if [ "$ADB_PORT" = "5037" ]; then
+    echo "verdict tier4 emu-prereq 2 PREREQ refusing default ADB port 5037; use a private port"
     exit 2
 fi
 
@@ -301,13 +310,72 @@ wait_for_line() {
     return 1
 }
 
-if [ -n "$EXPECTED_SHA256" ]; then
-    ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
-    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-        echo "verdict tier4 emu-prereq 2 PREREQ APK SHA-256 mismatch: expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
-        exit 2
-    fi
+ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "verdict tier4 emu-prereq 2 PREREQ APK SHA-256 mismatch: expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
+    exit 2
 fi
+
+# Record exact harness file hashes and web bundle build identity for the evidence set.
+(cd "$SCRIPT_DIR" && find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum) >"$WORK/harness-sha256.txt"
+node -e '
+const { execFileSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const { readdirSync, readFileSync, statSync, writeFileSync } = require("node:fs");
+const { join, relative } = require("node:path");
+const [repo, apkPath, apkSha, outPath] = process.argv.slice(1);
+const git = (...args) => {
+    try { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
+    catch { return null; }
+};
+const hashDist = (dir) => {
+    const files = [];
+    const walk = (d) => {
+        for (const ent of readdirSync(d, { withFileTypes: true })) {
+            const full = join(d, ent.name);
+            if (ent.isDirectory()) walk(full);
+            else if (ent.isFile()) files.push(full);
+        }
+    };
+    walk(dir);
+    files.sort();
+    const manifest = createHash("sha256");
+    let indexHtmlSha256 = null;
+    let indexHtmlMtimeIso = null;
+    for (const f of files) {
+        const rel = relative(dir, f);
+        const h = createHash("sha256").update(readFileSync(f)).digest("hex");
+        manifest.update(`${h}  ${rel}\n`);
+        if (rel === "index.html") {
+            indexHtmlSha256 = h;
+            indexHtmlMtimeIso = statSync(f).mtime.toISOString();
+        }
+    }
+    return {
+        path: relative(repo, dir),
+        fileCount: files.length,
+        indexHtmlSha256,
+        indexHtmlMtimeIso,
+        manifestSha256: manifest.digest("hex"),
+    };
+};
+const dirtyRaw = git("status", "--porcelain", "--", "web");
+const doc = {
+    recordedAt: new Date().toISOString(),
+    repoHead: git("rev-parse", "HEAD"),
+    webTreeGitHash: git("rev-parse", "HEAD:web"),
+    webLastCommit: git("log", "-1", "--format=%H %cI %s", "--", "web"),
+    webWorkingTreeDirty: dirtyRaw ? dirtyRaw.split(/\r?\n/).filter(Boolean) : [],
+    apk: {
+        path: apkPath,
+        sha256: apkSha,
+        sizeBytes: statSync(apkPath).size,
+    },
+    workspaceDist: hashDist(join(repo, "web", "dist")),
+    launcherDist: hashDist(join(repo, "web-launcher", "dist")),
+};
+writeFileSync(outPath, JSON.stringify(doc, null, 2) + "\n");
+' "$REPO" "$APK_PATH" "$ACTUAL_SHA256" "$WORK/web-bundle-identity.json"
 
 # Step 0: Built APK manifest and all-resource-config verification.
 APK_CHECK_RC=0
@@ -328,7 +396,7 @@ cat >"$WORK/ext.cnf" <<'EOF'
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:localtest.me,DNS:*.localtest.me,DNS:*.p1.localtest.me,DNS:alice--0123456789ab.p1.localtest.me
+subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:localtest.me,DNS:*.localtest.me,DNS:public.localtest.me,DNS:p1.localtest.me,DNS:*.p1.localtest.me,DNS:alice--0123456789ab.p1.localtest.me,DNS:p2.localtest.me,DNS:*.p2.localtest.me,DNS:denied.p2.localtest.me
 EOF
 
 openssl x509 -req -in "$WORK/server.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" \
@@ -356,6 +424,7 @@ fi
 GW_LINE="$(grep -m1 '^android-mock-gateway: ready ' "$WORK/mock-gateway.log")"
 ID_PORT="$(sed -n 's/.*identity_port=\([0-9]*\).*/\1/p' <<<"$GW_LINE")"
 ID_PORT2="$(sed -n 's/.*identity_port2=\([0-9]*\).*/\1/p' <<<"$GW_LINE")"
+ID_PORT3="$(sed -n 's/.*identity_port3=\([0-9]*\).*/\1/p' <<<"$GW_LINE")"
 TENANT_PORT="$(sed -n 's/.*tenant_port=\([0-9]*\).*/\1/p' <<<"$GW_LINE")"
 CTRL_PORT="$(sed -n 's/.*control_port=\([0-9]*\).*/\1/p' <<<"$GW_LINE")"
 
@@ -491,6 +560,31 @@ cp /data/local/tmp/${CA_HASH}.der /data/misc/user/0/cacerts-added/${CA_HASH}.0
 chown 1000:1000 /data/misc/user/0/cacerts-added/${CA_HASH}.0 2>/dev/null || true
 chmod 644 /data/misc/user/0/cacerts-added/${CA_HASH}.0
 restorecon /data/misc/user/0/cacerts-added/${CA_HASH}.0 2>/dev/null || true
+# Bind-mount an ephemeral RAM-only /system/etc/hosts so localtest.me test hostnames
+# resolve deterministically to 127.0.0.1 offline inside the throwaway guest.
+cp /system/etc/hosts /data/local/tmp/chan-hosts
+{
+    echo '127.0.0.1 public.localtest.me'
+    echo '127.0.0.1 denied.p2.localtest.me'
+    echo '127.0.0.1 alice--0123456789ab.p1.localtest.me'
+} >> /data/local/tmp/chan-hosts
+chmod 644 /data/local/tmp/chan-hosts
+chcon u:object_r:system_file:s0 /data/local/tmp/chan-hosts 2>/dev/null || true
+mount --bind /data/local/tmp/chan-hosts /system/etc/hosts
+run_nsenter_hosts() {
+    local pid=\"\$1\"
+    nsenter --mount=\"/proc/\$pid/ns/mnt\" -- mount --bind /data/local/tmp/chan-hosts /system/etc/hosts 2>/dev/null \
+        || nsenter -t \"\$pid\" -m -- mount --bind /data/local/tmp/chan-hosts /system/etc/hosts 2>/dev/null \
+        || true
+}
+run_nsenter_hosts 1
+for zname in netd zygote64 zygote webview_zygote system_server; do
+    for zpid in \$(pidof \"\$zname\" 2>/dev/null || true); do
+        run_nsenter_hosts \"\$zpid\"
+    done
+done
+cat /system/etc/hosts
+ping -c 1 -W 1 public.localtest.me >/dev/null 2>&1 && echo 'hosts_resolve_ok=public.localtest.me' || echo 'hosts_resolve_check=ping_unavailable'
 am force-stop com.android.chrome 2>/dev/null || true
 ls -l /system/etc/security/cacerts/${CA_HASH}.0 /data/misc/user/0/cacerts-added/${CA_HASH}.0
 mount | grep cacerts || true
@@ -500,9 +594,12 @@ mount | grep cacerts || true
 # and the Chrome-on-Android devserver check load their target URLs directly.
 adb -P "$ADB_PORT" -s "$SERIAL" shell "printf '_ --disable-fre --no-default-browser-check --no-first-run\n' > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line"
 
-# Wire adb reverse ONLY for identity gateways, terminal mock, and devserver launcher (NOT tenant port!).
+# Wire adb reverse for identity gateways, terminal/devserver mocks, and tenantDirectServer
+# (tenantWgServer listens on a separate unreversed host port reachable only via wg-peer).
 adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$ID_PORT" "tcp:$ID_PORT"
 adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$ID_PORT2" "tcp:$ID_PORT2"
+adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$ID_PORT3" "tcp:$ID_PORT3"
+adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$TENANT_PORT" "tcp:$TENANT_PORT"
 adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$TERM_PORT" "tcp:$TERM_PORT"
 adb -P "$ADB_PORT" -s "$SERIAL" reverse "tcp:$DEVL_PORT" "tcp:$DEVL_PORT"
 
@@ -524,11 +621,13 @@ DRIVER_ARGS=(
     --cdp-port "$CDP_PORT"
     --identity-port "$ID_PORT"
     --identity-port-2 "$ID_PORT2"
+    --identity-port-3 "$ID_PORT3"
     --tenant-port "$TENANT_PORT"
     --control-port "$CTRL_PORT"
     --terminal-port "$TERM_PORT"
     --dev-launcher-port "$DEVL_PORT"
     --work-dir "$WORK"
+    --web-bundle-id "$WORK/web-bundle-identity.json"
     --sha "$SHA"
 )
 if [ "$LIVE_RED_PROBES" = 1 ]; then
@@ -538,9 +637,14 @@ fi
 DRIVER_RC=0
 node "$SCRIPT_DIR/emulator-smoke-driver.mjs" "${DRIVER_ARGS[@]}" || DRIVER_RC="$?"
 
+ORACLE_ARGS=(check-all "$VERDICT_FILE" "$LEDGER_FILE" "$PTY_LOG_FILE" "$DRIVER_RC")
+if [ "$LIVE_RED_PROBES" = 1 ]; then
+    ORACLE_ARGS+=(--live-red-probes)
+fi
+
 ORACLE_RC=0
 ORACLE_OUT=""
-ORACLE_OUT="$(node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-all "$VERDICT_FILE" "$LEDGER_FILE" "$PTY_LOG_FILE" "$DRIVER_RC" 2>&1)" || ORACLE_RC="$?"
+ORACLE_OUT="$(node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" "${ORACLE_ARGS[@]}" 2>&1)" || ORACLE_RC="$?"
 if [ "$ORACLE_RC" -eq 0 ]; then
     echo "verdict tier4 emu-oracle-gate 0 PASS $ORACLE_OUT ($SHA)"
 else
