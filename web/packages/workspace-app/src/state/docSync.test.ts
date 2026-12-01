@@ -1079,6 +1079,188 @@ describe("resync", () => {
     expect(sock.frames("push")).toHaveLength(1); // no re-push of applied text
     cleanup();
   });
+
+  test("typing and flushing after open but before a fresh dial's initial snapshot holds all pushes and preserves push identity", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { session, sock, view, cleanup } = await attached(tab, "hello");
+
+    // Push A on sock is never accepted before sock drops -> unresolved fresh dial.
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).not.toContain("version=");
+
+    // Replacement opens and sends hello, before its initial snapshot lands.
+    replacement.open();
+    hello(replacement);
+    await flushMicro();
+
+    // Typing B and calling flush() before the initial snapshot must send nothing.
+    type(view, "B");
+    const flushing = session.flush();
+    await flushMicro();
+    expect(
+      replacement.frames("push"),
+      "every pump entry point holds until the fresh socket's initial snapshot is adopted",
+    ).toHaveLength(0);
+
+    // Server still at "hello" v0; once snapshot lands, one push with the fresh
+    // clientID carries "AB" and confirms cleanly without duplication.
+    replacement.frame(snap("hello", 0));
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 0);
+    replacement.frame({ type: "flush", dirty: false, mtime_ns: MTIME, size: 7 });
+    await flushMicro();
+    await expect(flushing).resolves.toBe(true);
+
+    expect(view.state.doc.toString()).toBe("helloAB");
+    expect(tab.saved).toBe("helloAB");
+    cleanup();
+  });
+
+  test("typing after open on a version-gap hardResync holds pushes until the replacement snapshot arrives", async () => {
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).not.toContain("version=");
+
+    replacement.open();
+    expect(tab.doc?.state).toBe("attached");
+    type(view, "Z");
+    await flushMicro();
+    expect(
+      replacement.frames("push"),
+      "hardResync holds pushes until its replacement snapshot is adopted",
+    ).toHaveLength(0);
+
+    hello(replacement);
+    replacement.frame(snap("hello!", 6));
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(1);
+    expect(replacement.frames("push")[0]!.version).toBe(6);
+    await ackLastPush(replacement, 6);
+
+    expect(view.state.doc.toString()).toBe("hello!Z");
+    expect(tab.saved).toBe("hello!Z");
+    cleanup();
+  });
+
+  test("an incremental-resume socket's own in-flight push is not retired by a later snapshot on that socket", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    // Drop with no unresolved push -> incremental resume (?version=0).
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).toContain("version=0");
+
+    replacement.open();
+    await flushMicro();
+    type(view, "X");
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(1);
+
+    // Server answers attach with a snapshot (version fell behind log base)
+    // before refusing the client's v0 push with push-stale.
+    hello(replacement);
+    replacement.frame(snap("Phello", 7));
+    await flushMicro();
+    expect(
+      replacement.frames("push"),
+      "snapshot on replacement must not retire replacement's own in-flight push",
+    ).toHaveLength(1);
+
+    replacement.frame({ type: "push-stale", version: 7 });
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(2);
+    expect(replacement.frames("push")[1]!.version).toBe(7);
+    await ackLastPush(replacement, 7);
+
+    expect(view.state.doc.toString()).toBe("PhelloX");
+    expect(tab.saved).toBe("PhelloX");
+    cleanup();
+  });
+
+  test("flush() during a fresh redial waits for the replacement snapshot even with no local edits", async () => {
+    const tab = fileTab();
+    const { session, sock, cleanup } = await attached(tab, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    expect(tab.doc?.state).toBe("attached");
+
+    let settled: boolean | undefined;
+    const flushing = session.flush().then((ok) => {
+      settled = ok;
+      return ok;
+    });
+    await flushMicro();
+    expect(settled, "flush() must wait for the fresh dial's initial snapshot").toBeUndefined();
+
+    hello(replacement);
+    replacement.frame(snap("hello!", 6));
+    await flushMicro();
+    await expect(flushing).resolves.toBe(true);
+    cleanup();
+  });
+
+  test("a fresh socket without an in-flight push ignores stray push-ok and push-stale frames", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { session, sock, view, cleanup } = await attached(tab, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement.url).not.toContain("version=");
+    replacement.open();
+    hello(replacement);
+    await flushMicro();
+
+    replacement.frame({ type: "push-ok", version: 9 });
+    replacement.frame({ type: "push-stale", version: 9 });
+    await flushMicro();
+
+    expect(replacement.frames("push")).toHaveLength(0);
+    expect(session.fallbackSettlement()).toBe("unresolved");
+    expect(tab.authorityVersion).toBe(0);
+
+    replacement.frame(snap("hello", 0));
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 0);
+    expect(view.state.doc.toString()).toBe("helloA");
+    expect(tab.saved).toBe("helloA");
+    cleanup();
+  });
 });
 
 // ---- degradation ------------------------------------------------------------
