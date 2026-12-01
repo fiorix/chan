@@ -299,6 +299,7 @@ pub(crate) static TERMINAL_TENANT: RouteTable = &[
 /// legs. That gate classifies the leg caller, not who sent the window-addressed
 /// trigger; a grantee reaches every other route the owner does.
 pub(crate) static LAUNCHER: RouteTable = &[
+    (Post, "/_chan/mobile/listener-proof", Public),
     // The serving process's readings, by the handler the tenants mount.
     (Get, "/api/metrics", NonOwner),
     (Get, "/api/library/windows", NonOwner),

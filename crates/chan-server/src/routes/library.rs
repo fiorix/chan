@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, FromRequestParts, RawQuery, State};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, RawQuery, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -31,6 +31,7 @@ use axum::Router;
 use chan_library::{registered_workspace_prefix, ServeConfig};
 use chan_workspace::KnownWorkspace;
 use futures::future::BoxFuture;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Notify};
 
@@ -291,11 +292,15 @@ pub(crate) fn installed_launcher_router(
     admission: Option<MountAdmission>,
     removal: Option<WorkspaceRemoval>,
     feed_gate: Option<WindowFeedGate>,
+    listener_proof: Option<Arc<[u8; 32]>>,
 ) -> Router {
     build_launcher_router(
         LauncherHost::Installed(Arc::downgrade(host)),
         host.has_desktop_bridge(),
-        bearer,
+        LauncherSecurity {
+            bearer,
+            listener_proof,
+        },
         serve_addr,
         admission,
         removal,
@@ -328,7 +333,10 @@ fn admitting_launcher_router(
     build_launcher_router(
         LauncherHost::Direct(host),
         desktop_bridge,
-        bearer,
+        LauncherSecurity {
+            bearer,
+            listener_proof: None,
+        },
         serve_addr,
         admission,
         removal,
@@ -336,15 +344,24 @@ fn admitting_launcher_router(
     )
 }
 
+struct LauncherSecurity {
+    bearer: Option<LauncherBearer>,
+    listener_proof: Option<Arc<[u8; 32]>>,
+}
+
 fn build_launcher_router(
     host: LauncherHost,
     desktop_bridge: bool,
-    bearer: Option<LauncherBearer>,
+    security: LauncherSecurity,
     serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
     admission: Option<MountAdmission>,
     removal: Option<WorkspaceRemoval>,
     feed_gate: Option<WindowFeedGate>,
 ) -> Router {
+    let LauncherSecurity {
+        bearer,
+        listener_proof,
+    } = security;
     // The launcher surface descriptor the injected meta advertises: no serve
     // address is the read-only surface; a serve address plus a desktop bridge is
     // the desktop loopback; a serve address without one is a devserver
@@ -483,6 +500,7 @@ fn build_launcher_router(
             gate: feed_gate,
         }));
     // The workspace, config, gateway and devserver routes share one state.
+    let proof_addr = serve_addr.clone();
     let launcher_state = Arc::new(LauncherState {
         host: host.clone(),
         serve_addr,
@@ -649,10 +667,54 @@ fn build_launcher_router(
     // devserver session, and a grant carries the owner's authority.
     let app = Router::new()
         .merge(api)
+        .route(
+            "/_chan/mobile/listener-proof",
+            post(move |req: Request<Body>| {
+                let listener_proof = listener_proof.clone();
+                let proof_addr = proof_addr.clone();
+                async move {
+                    let Some(key) = listener_proof else {
+                        return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error":"listener proof is unavailable"}))).into_response();
+                    };
+                    let (Some(ConnectInfo(crate::metrics::MeteredPeerAddr(peer))), Some(local)) = (req.extensions().get::<ConnectInfo<crate::metrics::MeteredPeerAddr>>(), proof_addr.and_then(|cell| cell.get().copied())) else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    let peer = *peer;
+                    let Ok(nonce) = axum::body::to_bytes(req.into_body(), 32).await else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let Ok(nonce) = <[u8; 32]>::try_from(nonce.as_ref()) else {
+                        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error":"listener proof nonce must be 32 bytes"}))).into_response();
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        launcher_listener_proof_mac(&key, &nonce, peer, local).to_vec(),
+                    )
+                        .into_response()
+                }
+            }),
+        )
         .fallback(move |req: Request<Body>| serve_launcher(req.uri().clone(), surface));
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
     app
+}
+
+/// Dedicated identity MAC for the mobile loopback listener. This key is
+/// independent of the launcher bearer and a probe chooses a fresh nonce.
+pub fn launcher_listener_proof_mac(
+    key: &[u8; 32],
+    nonce: &[u8; 32],
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> [u8; 32] {
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("fixed HMAC key size");
+    mac.update(b"chan-mobile-listener-v1\0");
+    mac.update(nonce);
+    mac.update(peer.to_string().as_bytes());
+    mac.update(b"\0");
+    mac.update(local.to_string().as_bytes());
+    mac.finalize().into_bytes().into()
 }
 
 /// Gate `/api/library/*` on the surface's launcher token. Tunnel-origin
@@ -3034,14 +3096,16 @@ mod command_capability_tests;
 
 #[cfg(test)]
 mod launcher_host_lifetime_tests {
-    use std::sync::{Arc, RwLock};
+    use std::net::SocketAddr;
+    use std::sync::{Arc, OnceLock, RwLock};
 
     use axum::body::{to_bytes, Body};
+    use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
     use chan_workspace::Library;
     use tower::ServiceExt;
 
-    use super::{installed_launcher_router, launcher_router};
+    use super::{installed_launcher_router, launcher_listener_proof_mac, launcher_router};
     use crate::WorkspaceHost;
 
     fn host() -> (tempfile::TempDir, Arc<WorkspaceHost>) {
@@ -3049,6 +3113,66 @@ mod launcher_host_lifetime_tests {
         let library = Library::open_at(cfg.path().join("config.toml")).unwrap();
         let host = Arc::new(WorkspaceHost::new(library, crate::route_builder()));
         (cfg, host)
+    }
+
+    #[tokio::test]
+    async fn listener_proof_answers_only_on_mobile_installs() {
+        let (_cfg, host) = host();
+        let nonce = [9u8; 32];
+        let peer: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:47002".parse().unwrap();
+        let request = || {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/_chan/mobile/listener-proof")
+                .body(Body::from(nonce.to_vec()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(crate::metrics::MeteredPeerAddr(peer)));
+            request
+        };
+        let remote = launcher_router(Arc::clone(&host), None, None);
+        assert_eq!(
+            remote.oneshot(request()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let key = Arc::new([7u8; 32]);
+        let addr = Arc::new(OnceLock::new());
+        addr.set(local).unwrap();
+        let mobile = installed_launcher_router(
+            &host,
+            None,
+            Some(addr),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&key)),
+        );
+        let response = mobile.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = to_bytes(response.into_body(), 32).await.unwrap();
+        assert_eq!(
+            answer.as_ref(),
+            launcher_listener_proof_mac(&key, &nonce, peer, local)
+        );
+        assert_ne!(
+            answer.as_ref(),
+            launcher_listener_proof_mac(&key, &nonce, "127.0.0.1:47003".parse().unwrap(), local)
+        );
+        let mut short = Request::builder()
+            .method("POST")
+            .uri("/_chan/mobile/listener-proof")
+            .body(Body::from(vec![0u8; 31]))
+            .unwrap();
+        short
+            .extensions_mut()
+            .insert(ConnectInfo(crate::metrics::MeteredPeerAddr(peer)));
+        assert_eq!(
+            mobile.oneshot(short).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     async fn assert_stopped(router: &axum::Router, method: &str, path: &str) {
@@ -3104,7 +3228,7 @@ mod launcher_host_lifetime_tests {
     async fn a_gone_installed_host_refuses_each_launcher_state() {
         let (_cfg, host) = host();
         let released = Arc::downgrade(&host);
-        let router = installed_launcher_router(&host, None, None, None, None, None);
+        let router = installed_launcher_router(&host, None, None, None, None, None, None);
         drop(host);
         assert!(
             released.upgrade().is_none(),
@@ -3128,6 +3252,7 @@ mod launcher_host_lifetime_tests {
         let router = installed_launcher_router(
             &host,
             Some(Arc::new(RwLock::new("launcher-secret".into()))),
+            None,
             None,
             None,
             None,

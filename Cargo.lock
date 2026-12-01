@@ -1285,6 +1285,7 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "futures",
+ "hmac",
  "notify",
  "open",
  "portable-pty",

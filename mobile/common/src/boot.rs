@@ -98,7 +98,7 @@ pub fn run(
                     .map_err(std::io::Error::other)?;
             tracing::info!(addr = %server.addr(), "mobile WebView loading loopback launcher");
             let url =
-                crate::mobile_auth::launcher_url_for_addr(server.addr(), server.launcher_token())
+                crate::mobile_auth::launcher_url_for_addr(server.addr(), &server.launcher_token())
                     .expect("the loopback launcher URL is always valid");
             if state_for_setup.embedded.set(server).is_err() {
                 tracing::warn!("embedded local server initialized more than once");

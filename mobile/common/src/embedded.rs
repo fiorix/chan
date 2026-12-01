@@ -52,10 +52,15 @@ pub struct EmbeddedServer {
     /// consumer task. `None` once taken, so a double-take can't spawn two
     /// consumers. The sender lives inside the host's [`DesktopBridge`].
     pending_window_ops: tokio::sync::Mutex<Option<mpsc::Receiver<DesktopWindowOp>>>,
-    /// Per-launch bearer minted at startup. The launcher main window carries it
-    /// in its URL as `?t=`, and the SPA presents it on every `/api/library/*`
-    /// call; it gates that loopback surface (see [`launcher_token`](Self::launcher_token)).
-    launcher_token: String,
+    /// The launcher's rotatable bearer is shared with chan-server's route gate.
+    launcher_bearer: Arc<std::sync::RwLock<String>>,
+    /// Private MAC key used only to identify this loopback listener.
+    listener_proof: Arc<[u8; 32]>,
+}
+
+struct ListenerIdentity {
+    launcher_bearer: Arc<std::sync::RwLock<String>>,
+    listener_proof: Arc<[u8; 32]>,
 }
 
 /// Everything the launcher's registries and stores need from the desktop,
@@ -102,6 +107,13 @@ fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let listener: TcpListener = socket.into();
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+fn new_listener_proof_key() -> Result<Arc<[u8; 32]>, String> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|error| format!("generating listener proof: {error}"))?;
+    Ok(Arc::new(key))
 }
 
 impl EmbeddedServer {
@@ -197,15 +209,16 @@ impl EmbeddedServer {
         // every data call), and `serve_addr` lets the workspace-mount path read
         // this server's own listen address. The install runs before the bind, so
         // the address is delivered through a cell filled right after `local_addr()`.
-        let launcher_token = uuid::Uuid::new_v4().to_string();
+        let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
+        let listener_proof = new_listener_proof_key()?;
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
-        // The bearer parameter is a shared cell (the devserver rotates its
-        // token live through it); this per-launch token never rotates, so
-        // the cell is written once here.
-        chan_server::install_launcher_root_fallback(
+        // The bearer parameter is a shared cell so recovery can invalidate
+        // a launcher page's old credential before loading it again.
+        chan_server::install_mobile_launcher_root_fallback(
             &host,
-            Some(Arc::new(std::sync::RwLock::new(launcher_token.clone()))),
+            Some(Arc::clone(&launcher_bearer)),
             Some(addr_cell.clone()),
+            Arc::clone(&listener_proof),
         );
         let (listener, fell_back) = bind_embedded_port(saved_port)
             .map_err(|e| format!("binding embedded chan server: {e}"))?;
@@ -244,7 +257,10 @@ impl EmbeddedServer {
             shutdown_tx,
             Some((router, serve_task)),
             Some(window_ops_rx),
-            launcher_token,
+            ListenerIdentity {
+                launcher_bearer,
+                listener_proof,
+            },
         ))
     }
 
@@ -268,8 +284,12 @@ impl EmbeddedServer {
         shutdown_tx: watch::Sender<bool>,
         serving: Option<(Router, tokio::task::JoinHandle<()>)>,
         pending_window_ops: Option<mpsc::Receiver<DesktopWindowOp>>,
-        launcher_token: String,
+        identity: ListenerIdentity,
     ) -> Self {
+        let ListenerIdentity {
+            launcher_bearer,
+            listener_proof,
+        } = identity;
         let _root_health =
             chan_server::spawn_root_health_probe(host.clone(), shutdown_tx.subscribe());
         let (router, serve_task) = match serving {
@@ -286,7 +306,8 @@ impl EmbeddedServer {
             restart_lock: tokio::sync::Mutex::new(()),
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
-            launcher_token,
+            launcher_bearer,
+            listener_proof,
         }
     }
 
@@ -311,7 +332,10 @@ impl EmbeddedServer {
             shutdown_tx,
             None,
             None,
-            String::new(),
+            ListenerIdentity {
+                launcher_bearer: Arc::new(std::sync::RwLock::new(String::new())),
+                listener_proof: new_listener_proof_key().unwrap(),
+            },
         )
     }
 
@@ -322,12 +346,14 @@ impl EmbeddedServer {
             chan_server::route_builder(),
         ));
         host.install_self();
-        let launcher_token = uuid::Uuid::new_v4().to_string();
+        let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
+        let listener_proof = new_listener_proof_key().unwrap();
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
-        chan_server::install_launcher_root_fallback(
+        chan_server::install_mobile_launcher_root_fallback(
             &host,
-            Some(Arc::new(std::sync::RwLock::new(launcher_token.clone()))),
+            Some(Arc::clone(&launcher_bearer)),
             Some(addr_cell.clone()),
+            Arc::clone(&listener_proof),
         );
         let listener = tokio::net::TcpListener::from_std(
             bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -346,7 +372,10 @@ impl EmbeddedServer {
             shutdown_tx,
             Some((router, serve_task)),
             None,
-            launcher_token,
+            ListenerIdentity {
+                launcher_bearer,
+                listener_proof,
+            },
         )
     }
 
@@ -393,8 +422,70 @@ impl EmbeddedServer {
     /// The per-launch launcher bearer. The app bakes it into the URL the
     /// launcher webview loads as `?t=`, so the loopback `/api/library/*`
     /// surface accepts the launcher's calls.
-    pub fn launcher_token(&self) -> &str {
-        &self.launcher_token
+    pub fn launcher_token(&self) -> String {
+        self.launcher_bearer.read().unwrap().clone()
+    }
+
+    pub(crate) fn rotate_launcher_bearer(&self) {
+        *self.launcher_bearer.write().unwrap() = uuid::Uuid::new_v4().to_string();
+    }
+
+    /// Prove that the address currently answers under this process's key and
+    /// on this TCP connection. A relay has different endpoint tuples.
+    pub(crate) async fn probe_listener(&self) -> std::io::Result<bool> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut nonce = [0u8; 32];
+        getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let mut socket = tokio::net::TcpStream::connect(self.addr).await?;
+            let client_addr = socket.local_addr()?;
+            let server_addr = socket.peer_addr()?;
+            let request = format!(
+                "POST /_chan/mobile/listener-proof HTTP/1.1\r\nHost: {}\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
+                self.addr
+            );
+            socket.write_all(request.as_bytes()).await?;
+            socket.write_all(&nonce).await?;
+            let mut response = [0u8; 2048];
+            let mut used = 0;
+            let body_at = loop {
+                if let Some(end) = response[..used].windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+                if used == response.len() {
+                    return Ok(false);
+                }
+                let read = socket.read(&mut response[used..]).await?;
+                if read == 0 {
+                    return Ok(false);
+                }
+                used += read;
+            };
+            if !response.starts_with(b"HTTP/1.1 200 ") {
+                return Ok(false);
+            }
+            if body_at + 32 > response.len() {
+                return Ok(false);
+            }
+            while used < body_at + 32 {
+                let read = socket.read(&mut response[used..]).await?;
+                if read == 0 {
+                    return Ok(false);
+                }
+                used += read;
+            }
+            use subtle::ConstantTimeEq;
+            let expected = chan_server::launcher_listener_proof_mac(
+                &self.listener_proof,
+                &nonce,
+                client_addr,
+                server_addr,
+            );
+            Ok(bool::from(expected.ct_eq(&response[body_at..body_at + 32])))
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "embedded listener probe timed out"))?
     }
 
     /// Take the `cs window <op>` receiver exactly once (in Tauri
@@ -598,6 +689,23 @@ impl EmbeddedServer {
         self.router.is_some()
     }
 
+    pub(crate) fn listener_task_alive(&self) -> bool {
+        self.serve_task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener_task_id(&self) -> Option<tokio::task::Id> {
+        self.serve_task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|task| task.id())
+    }
+
     /// Replace the accept socket at the page's existing origin. A failed
     /// bind is reported to the native caller; changing ports here would
     /// strand the current page and its origin-scoped storage.
@@ -607,7 +715,7 @@ impl EmbeddedServer {
             .as_ref()
             .ok_or("embedded listener was not started")?;
         let _guard = self.restart_lock.lock().await;
-        let answered = probe_embedded(self.addr).await;
+        let answered = self.probe_listener().await.unwrap_or(false);
         tracing::info!(
             port = self.addr.port(),
             answered,
@@ -631,7 +739,7 @@ impl EmbeddedServer {
             };
         let task = spawn_server(listener, router.clone(), self.shutdown_tx.subscribe());
         *self.serve_task.lock().unwrap() = Some(task);
-        let answered = probe_embedded(self.addr).await;
+        let answered = self.probe_listener().await.unwrap_or(false);
         tracing::info!(
             port = self.addr.port(),
             answered,
@@ -878,10 +986,13 @@ async fn serve_router(
     app: Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), std::io::Error> {
-    axum::serve(chan_server::metrics::MeteredListener(listener), app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))
+    axum::serve(
+        chan_server::metrics::MeteredListener(listener),
+        app.into_make_service_with_connect_info::<chan_server::metrics::MeteredPeerAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 fn spawn_server(
@@ -898,22 +1009,6 @@ fn spawn_server(
             tracing::warn!(%error, "embedded chan server stopped");
         }
     })
-}
-
-async fn probe_embedded(addr: SocketAddr) -> bool {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let probe = async {
-        let mut stream = tokio::net::TcpStream::connect(addr).await?;
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await?;
-        let mut head = [0u8; 5];
-        stream.read_exact(&mut head).await?;
-        Ok::<bool, std::io::Error>(&head == b"HTTP/")
-    };
-    tokio::time::timeout(std::time::Duration::from_millis(200), probe)
-        .await
-        .is_ok_and(|answer| answer.unwrap_or(false))
 }
 
 /// Run the test whose full path in the test binary is `test` in a child
@@ -1050,6 +1145,165 @@ pub(crate) mod paused_clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_probe_rejects_a_replayed_answer_from_another_port_owner() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        assert!(server.probe_listener().await.unwrap());
+        let addr = server.addr();
+        let token = server.launcher_token();
+        let replay = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/_chan/mobile/listener-proof"))
+            .body(vec![7u8; 32])
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(replay.len(), 32);
+        server.stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let impostor = tokio::spawn(async move {
+            let (mut socket, _) = fake.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let read = socket.read(&mut buf).await.unwrap();
+            let head_end = buf[..read]
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap();
+            let headers = String::from_utf8_lossy(&buf[..head_end]);
+            assert!(!headers.contains("Authorization:"));
+            assert!(!headers.contains("Cookie:"));
+            assert!(!headers.contains(&token));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&replay).await.unwrap();
+        });
+        assert!(!server.probe_listener().await.unwrap());
+        impostor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_probe_rejects_a_relay_to_the_real_router() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let addr = server.addr();
+        let real_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let real_addr = real_listener.local_addr().unwrap();
+        let real = tokio::spawn(serve_router(
+            real_listener,
+            server.router.as_ref().unwrap().clone(),
+            std::future::pending(),
+        ));
+        server.stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let relay = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = fake.accept().await {
+                let mut outbound = tokio::net::TcpStream::connect(real_addr).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+            }
+        });
+        assert!(!server.probe_listener().await.unwrap());
+        relay.abort();
+        real.abort();
+    }
+
+    #[tokio::test]
+    async fn launcher_bearer_rotation_invalidates_the_old_page_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let old = server.launcher_token();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{}/api/library/devservers", server.addr());
+        let before = client.get(&url).bearer_auth(&old).send().await.unwrap();
+        assert_ne!(before.status(), reqwest::StatusCode::UNAUTHORIZED);
+        server.rotate_launcher_bearer();
+        let new = server.launcher_token();
+        assert_ne!(old, new);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&old)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_ne!(
+            client
+                .get(&url)
+                .bearer_auth(&new)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_probe_bounds_a_silent_port_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let addr = server.addr();
+        server.stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let holder = tokio::spawn(async move {
+            let (_socket, _) = fake.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+        let started = std::time::Instant::now();
+        assert!(server.probe_listener().await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_millis(900));
+        holder.abort();
+    }
+
+    #[tokio::test]
+    async fn reuseaddr_does_not_allow_a_second_listener_on_the_live_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let other = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        other.set_reuse_address(true).unwrap();
+        let result = other
+            .bind(&socket2::SockAddr::from(server.addr()))
+            .and_then(|()| other.listen(1024));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(server.probe_listener().await.unwrap());
+    }
 
     #[tokio::test]
     async fn listener_restarts_on_the_same_origin_after_accept_task_dies() {

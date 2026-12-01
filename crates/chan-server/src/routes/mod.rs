@@ -163,6 +163,7 @@ pub use index::{
     api_semantic_models, api_semantic_state,
 };
 pub use inspector::api_inspector;
+pub use library::launcher_listener_proof_mac;
 #[cfg(test)]
 pub(crate) use library::launcher_router;
 pub use library::LauncherBearer;

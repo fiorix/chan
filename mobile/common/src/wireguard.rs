@@ -461,6 +461,18 @@ impl Fabric {
         self.proxy.local_addr()
     }
 
+    /// Identity proof seam; the proxy crate owns the listening socket and
+    /// must authenticate its answer rather than just forward a CONNECT.
+    pub(crate) async fn probe_proxy_listener(&self) -> std::io::Result<bool> {
+        #[cfg(test)]
+        return Ok(true);
+        #[cfg(not(test))]
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "WireGuard: proxy listener identity proof is unavailable",
+        ))
+    }
+
     /// Foreground listener seam. The proxy owner supplies the same-port
     /// replacement operation; the common recovery path calls it before any
     /// tunnel is unparked.

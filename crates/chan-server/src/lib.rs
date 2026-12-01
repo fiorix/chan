@@ -1764,9 +1764,30 @@ pub fn install_launcher_root_fallback(
     serve_addr: Option<Arc<std::sync::OnceLock<std::net::SocketAddr>>>,
 ) {
     host.install_root_fallback(routes::installed_launcher_router(
-        host, bearer, serve_addr, None, None, None,
+        host, bearer, serve_addr, None, None, None, None,
     ));
 }
+
+/// Install the mobile loopback launcher with a private listener identity key.
+/// Other launcher surfaces answer 404 on the proof route.
+pub fn install_mobile_launcher_root_fallback(
+    host: &Arc<WorkspaceHost>,
+    bearer: Option<routes::LauncherBearer>,
+    serve_addr: Option<Arc<std::sync::OnceLock<std::net::SocketAddr>>>,
+    listener_proof: Arc<[u8; 32]>,
+) {
+    host.install_root_fallback(routes::installed_launcher_router(
+        host,
+        bearer,
+        serve_addr,
+        None,
+        None,
+        None,
+        Some(listener_proof),
+    ));
+}
+
+pub use routes::launcher_listener_proof_mac;
 
 /// Request-extension marker inserted by the devserver's tunnel layer on every
 /// request that arrived over the gateway tunnel (not the loopback bind). It

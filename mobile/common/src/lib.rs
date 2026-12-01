@@ -596,13 +596,19 @@ async fn request_close_window(
     request_close_window_impl(&window, state.inner()).await
 }
 
-async fn ensure_computers_listener(state: &AppState) -> Result<(), String> {
-    mobile_auth::restart_listeners(state).await?;
+async fn ensure_computers_listener<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) -> Result<(), String> {
+    if let Err(error) = mobile_auth::restart_listeners(window.app_handle(), state).await {
+        mobile_auth::schedule_listener_recovery(window.app_handle());
+        return Err(error);
+    }
     state.cancel_listener_recovery();
     Ok(())
 }
 
-fn show_computers_unavailable<R: tauri::Runtime>(
+pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) {
@@ -614,7 +620,9 @@ fn show_computers_unavailable<R: tauri::Runtime>(
         .store(true, std::sync::atomic::Ordering::Release);
     if let Err(error) = window.navigate(page.parse().expect("static error page URL")) {
         tracing::warn!(%error, "native Computers error page navigation failed");
-        let _ = window.eval("document.body.textContent='Computers is unavailable. The local server could not restart. Try again or restart the app.'");
+        if let Err(close_error) = window.close() {
+            tracing::warn!(%close_error, "closing unsafe mobile webview failed");
+        }
     }
 }
 
@@ -629,7 +637,7 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
         return Err("window is not on a devserver page".to_string());
     }
     let card = resolve_devserver_id_for_window(state, &current);
-    if let Err(error) = ensure_computers_listener(state).await {
+    if let Err(error) = ensure_computers_listener(window, state).await {
         show_computers_unavailable(window, state);
         return Err(error);
     }
@@ -774,7 +782,7 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
     let Some(id) = resolve_devserver_id_for_window(state, &current) else {
         return Err("the active devserver could not be identified".into());
     };
-    let navigation = match ensure_computers_listener(state).await {
+    let navigation = match ensure_computers_listener(window, state).await {
         Ok(()) => mobile_auth::navigate_main_to_launcher(window, state),
         Err(error) => {
             show_computers_unavailable(window, state);

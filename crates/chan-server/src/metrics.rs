@@ -532,6 +532,18 @@ fn now_ms() -> u64 {
 /// userspace socket bytes, including HTTP framing, not packet/TLS overhead.
 pub struct MeteredListener(pub tokio::net::TcpListener);
 
+/// Peer address supplied to routes served through the metered listener.
+#[derive(Clone, Copy)]
+pub struct MeteredPeerAddr(pub std::net::SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, MeteredListener>>
+    for MeteredPeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, MeteredListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
 impl axum::serve::Listener for MeteredListener {
     type Io = chan_metrics::MeteredIo<tokio::net::TcpStream>;
     type Addr = std::net::SocketAddr;

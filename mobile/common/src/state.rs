@@ -148,6 +148,8 @@ pub struct AppState {
     /// Last native reload target and time; another page can reload immediately.
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
+    pub(crate) listener_recovery_lock: tokio::sync::Mutex<()>,
+    pub(crate) last_listener_restart: Mutex<Option<std::time::Instant>>,
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) recovery_runs: std::sync::atomic::AtomicUsize,
@@ -199,6 +201,8 @@ impl AppState {
             recovery_now: Mutex::new(None),
             last_reload: Mutex::new(None),
             listener_recovery: Mutex::new(None),
+            listener_recovery_lock: tokio::sync::Mutex::new(()),
+            last_listener_restart: Mutex::new(None),
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             recovery_runs: std::sync::atomic::AtomicUsize::new(0),
