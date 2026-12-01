@@ -4261,7 +4261,7 @@ impl WorkspaceHost {
                 return Err(Error::BadRequest(message));
             }
         };
-        if focus {
+        if focus && !minted {
             if let Some(registry) = self.window_registry() {
                 registry.request_focus(&window_id);
             }
@@ -17892,6 +17892,18 @@ mod tests {
             held.open_in_browser.is_none(),
             "a held window needs no new browser offer"
         );
+        host.discard_window(&held.window_id)
+            .expect("discard reused window");
+        let focused_mint = host
+            .open_in_standalone_window_as(&file, WindowOrigin::Browser, MissingPath::Refuse, true)
+            .await
+            .expect("focused mint");
+        assert!(focused_mint.minted);
+        assert_ne!(focused_mint.window_id, held.window_id);
+        assert!(host
+            .window_registry()
+            .expect("window registry")
+            .requests_initial_focus(&focused_mint.window_id));
     }
 
     #[cfg(target_os = "linux")]

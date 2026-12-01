@@ -144,10 +144,12 @@ export default {
             const selected = selections(state);
             await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
             const expectedFocusedPane = index === 1 ? caller : index === 4 || index === 5 ? empty : right;
-            const focusedTabStep = [1, 2, 3, 5, 6, 7, 8, 9].includes(index);
+            const caretStep = [1, 2, 3, 5, 6, 9].includes(index);
             const terminalStep = [1, 2, 3, 5, 9].includes(index);
-            const active = focused && focusedTabStep
-              ? await poll(() => keyboard(page), (value) => value.pane === expectedFocusedPane && (!terminalStep || value.terminal), `keyboard after --focus step ${index}`, 5_000)
+            const active = focused && index < 10
+              ? await poll(() => keyboard(page), (value) => caretStep
+                ? value.pane === expectedFocusedPane && (!terminalStep || value.terminal)
+                : !value.terminal && value.pane === null, `keyboard after --focus step ${index}`, 5_000)
               : await keyboard(page);
             readings.push({ focused, index, active, activePaneId: state.activePaneId, selected });
             if (!focused && index < 10) {
@@ -155,13 +157,15 @@ export default {
               for (const [paneId, before] of Object.entries(previous)) {
                 const after = selected[paneId];
                 const newlyVisibleEmptySide = index === 2 && paneId === right && before.b == null && after?.side === "b" && after.b != null;
+                if ((index === 5 && paneId === empty || index === 6 && paneId === right) && before.a == null && after?.a == null) throw new Error(`background step ${index} left side A empty in ${paneId}: ${JSON.stringify(readings.at(-1))}`);
                 if (!after || (!newlyVisibleEmptySide && after.side !== before.side) || (before.a && after.a !== before.a) || (before.b && after.b !== before.b)) throw new Error(`background step ${index} changed selection in ${paneId}: ${JSON.stringify(readings.at(-1))}`);
               }
             }
             if (focused && index < 10) {
               const expected = index === 1 ? caller : index === 4 || index === 5 ? empty : right;
               if (state.activePaneId !== expected) throw new Error(`--focus step ${index} selected ${state.activePaneId}, expected ${expected}`);
-              if (focusedTabStep && active.pane !== expected) throw new Error(`--focus step ${index} left keyboard in ${active.pane}, expected ${expected}`);
+              if (caretStep && active.pane !== expected) throw new Error(`--focus step ${index} left keyboard in ${active.pane}, expected ${expected}`);
+              if (!caretStep && (active.terminal || active.pane !== null)) throw new Error(`--focus step ${index} kept the prior keyboard: ${JSON.stringify(readings.at(-1))}`);
               if (terminalStep && !active.terminal) throw new Error(`--focus step ${index} did not focus its terminal`);
               if ([1, 2, 3, 5, 6, 7, 8, 9].includes(index)) {
                 const side = index === 2 || index === 3 ? "b" : "a";

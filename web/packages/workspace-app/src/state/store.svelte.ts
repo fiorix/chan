@@ -1503,8 +1503,8 @@ type WindowCommandFrame =
       window_id: string;
       command: "open_window";
       focus?: boolean;
-      /// The window that was minted, which also names the tab so a second
-      /// routed open reuses it.
+      /// The target window, newly minted or reused while unheld, which also
+      /// names the tab so a later routed open can reuse it.
       window: string;
       prefix: string;
       token?: string | null;
@@ -3151,9 +3151,8 @@ async function openRoutedWindowTab(frame: {
   if (token) url.searchParams.set("t", token);
   url.searchParams.set("kind", "terminal");
   url.searchParams.set("lib", windowLibraryId());
-  // Same contract as the desktop watcher: this window was minted BY this
-  // routed open, so it must not seed a default terminal -- the tab it is about
-  // to be handed IS its content.
+  // Same contract as the desktop watcher: a newly minted or reused unheld
+  // window must not seed a default terminal; the handed tab is its content.
   url.searchParams.set("seed", "0");
   // The child presents this client's holder on its socket, so Focus can find
   // its page among the holders of this window's record.

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 //
 // A `cs open` whose path left the workspace lands in a standalone window, and
-// when the server had to CREATE that window the surface that asked is the one
-// that has to open it: on chan-desktop the window watcher does it natively and
+// when the target is newly minted or reused while unheld, the asking surface
+// has to open it: on chan-desktop the window watcher does it natively and
 // this command never arrives, in a browser the page opens a tab, which is what
 // a window is there.
 //

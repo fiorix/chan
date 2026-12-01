@@ -1061,8 +1061,6 @@ fn build_workspace_window_with_completion(
         kind,
         start_terminal,
     } = spec;
-    let initial_focus =
-        requested_initial_focus(app.state::<Arc<AppState>>().inner(), library_id, session_id);
     if !library_id.is_empty() {
         let pane = app
             .state::<Arc<AppState>>()
@@ -1142,6 +1140,7 @@ fn build_workspace_window_with_completion(
     // Captured owned so the 'static main-thread closure can hold it.
     let kind_owned = kind.unwrap_or("workspace").to_string();
     let caption_owned = caption.to_string();
+    let library_owned = library_id.to_string();
     let res = app.run_on_main_thread(move || {
         // Defensive: window labels are unique-per-instance now, so
         // a collision shouldn't happen. If it ever does (e.g. some
@@ -1151,6 +1150,7 @@ fn build_workspace_window_with_completion(
             let _ = old.destroy();
         }
         let state = app_owned.state::<Arc<AppState>>();
+        let initial_focus = requested_initial_focus(state.inner(), &library_owned, &session_owned);
         // The composed "{base} [caption]" title. It is registered below once
         // the window builds, so `GET /api/windows` reports what the title bar
         // shows.

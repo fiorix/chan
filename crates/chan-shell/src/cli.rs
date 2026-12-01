@@ -1187,7 +1187,7 @@ pub enum TeamAction {
         /// Emit the paste-and-run bootstrap shell script to stdout instead
         /// of writing the team. A pure preview: it mutates nothing.
         #[arg(long, verbatim_doc_comment)]
-        #[arg(conflicts_with_all = ["window", "pane", "side", "tabs"])]
+        #[arg(conflicts_with_all = ["window", "pane", "side", "tabs", "focus"])]
         script: bool,
         #[command(flatten)]
         destination: TabDestinationArgs,
@@ -1208,7 +1208,7 @@ pub enum TeamAction {
         #[arg(long, verbatim_doc_comment)]
         tabs: bool,
         /// Emit the paste-and-run bootstrap shell script to stdout.
-        #[arg(long, conflicts_with_all = ["window", "pane", "side", "tabs"])]
+        #[arg(long, conflicts_with_all = ["window", "pane", "side", "tabs", "focus"])]
         script: bool,
         #[command(flatten)]
         destination: TabDestinationArgs,
@@ -4094,6 +4094,16 @@ mod tests {
             "cs", "terminal", "team", "load", "alpha", "--script", "--pane", "pane-4",
         ])
         .is_err());
+        for args in [
+            &[
+                "cs", "terminal", "team", "new", "alpha", "--script", "--focus",
+            ][..],
+            &[
+                "cs", "terminal", "team", "load", "alpha", "--script", "--focus",
+            ][..],
+        ] {
+            assert!(CsCli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

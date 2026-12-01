@@ -5960,6 +5960,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_workspace_handlers_send_background_frames() {
+        let (_cfg, root, cell) = bound_empty_cell();
+        let note = root.path().join("note.md");
+        std::fs::write(&note, "# note\n").expect("note");
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _guard = ctx.session_registry.join("w-default", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let requests = [
+            (
+                ControlRequest::OpenPath {
+                    window_id: "w-default".into(),
+                    path: note,
+                    focus: false,
+                    destination: None,
+                },
+                "open_file",
+            ),
+            (
+                ControlRequest::OpenGraphLink {
+                    window_id: "w-default".into(),
+                    link: "chan://graph".into(),
+                    focus: false,
+                    destination: None,
+                },
+                "open_graph_link",
+            ),
+            (
+                ControlRequest::OpenGraph {
+                    window_id: "w-default".into(),
+                    path: None,
+                    focus: false,
+                    destination: None,
+                },
+                "open_graph",
+            ),
+            (
+                ControlRequest::OpenDashboard {
+                    window_id: "w-default".into(),
+                    carousel_index: None,
+                    carousel_off: false,
+                    focus: false,
+                    destination: None,
+                },
+                "open_dashboard",
+            ),
+            (
+                ControlRequest::OpenTermNew {
+                    window_id: "w-default".into(),
+                    path: None,
+                    focus: false,
+                    tab_name: Some("build".into()),
+                    tab_group: None,
+                    command: None,
+                    env: BTreeMap::new(),
+                    destination: None,
+                },
+                "open_term_new",
+            ),
+        ];
+        for (request, expected_command) in requests {
+            let response = handle_request(request, &ctx).await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "{expected_command}: {response:?}"
+            );
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+            assert_eq!(frame["command"], expected_command);
+            assert_eq!(frame["focus"], false, "{expected_command}: {frame}");
+        }
+    }
+
+    #[tokio::test]
     async fn focused_file_handler_sends_focused_frame() {
         focused_workspace_frame(
             |root| ControlRequest::OpenPath {
@@ -6035,38 +6108,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn focused_team_handler_sends_focused_frame() {
-        let (_cfg, _root, cell) = bound_empty_cell();
-        let (_terminal_root, registry) = empty_registry();
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        ctx.terminal_registry
-            .set(Arc::new(registry))
-            .expect("terminal registry");
-        let _guard = ctx.session_registry.join("w-focus", true, None).guard;
-        let mut frames = ctx.events_tx.subscribe();
-        let response = handle_request(
-            ControlRequest::TerminalTeam {
-                focus: true,
-                dir: "agents".into(),
-                op: TeamOp::New,
-                config_toml: Some(SHELL_TEAM_TOML.into()),
-                brief_content: None,
-                script: false,
-                window_id: Some("w-focus".into()),
-                destination: None,
-                tabs: true,
-            },
-            &ctx,
-        )
-        .await;
-        assert!(
-            matches!(response, ControlResponse::Ok { .. }),
-            "team: {response:?}"
-        );
-        let frame: Value =
-            serde_json::from_str(&frames.try_recv().expect("team frame")).expect("json");
-        assert_eq!(frame["command"], "team_spawned");
-        assert_eq!(frame["focus"], true);
+    async fn team_handler_forwards_focus_for_new_and_load() {
+        for (op, focus) in [
+            (TeamOp::New, true),
+            (TeamOp::New, false),
+            (TeamOp::Load, true),
+            (TeamOp::Load, false),
+        ] {
+            let (_cfg, _root, cell) = bound_cell_with_shell_team("saved-team");
+            let (_terminal_root, registry) = empty_registry();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            ctx.terminal_registry
+                .set(Arc::new(registry))
+                .expect("terminal registry");
+            let _guard = ctx.session_registry.join("w-focus", true, None).guard;
+            let mut frames = ctx.events_tx.subscribe();
+            let response = handle_request(
+                ControlRequest::TerminalTeam {
+                    focus,
+                    dir: if op == TeamOp::New {
+                        "agents"
+                    } else {
+                        "saved-team"
+                    }
+                    .into(),
+                    op,
+                    config_toml: (op == TeamOp::New).then(|| SHELL_TEAM_TOML.into()),
+                    brief_content: None,
+                    script: false,
+                    window_id: Some("w-focus".into()),
+                    destination: None,
+                    tabs: true,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "team: {response:?}"
+            );
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("team frame")).expect("json");
+            assert_eq!(frame["command"], "team_spawned");
+            assert_eq!(frame["focus"], focus, "{op:?}: {frame}");
+        }
     }
 
     fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -10487,6 +10572,7 @@ mod tests {
     async fn focused_standalone_frame(
         request: impl FnOnce(&Path) -> ControlRequest,
         expected_command: &str,
+        expected_focus: bool,
     ) {
         let (dir, fs) = mini_fs();
         let fs = Arc::new(fs);
@@ -10517,39 +10603,48 @@ mod tests {
         );
         let frame: Value = serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
         assert_eq!(frame["command"], expected_command);
-        assert_eq!(frame["focus"], true, "{expected_command}: {frame}");
+        assert_eq!(
+            frame["focus"], expected_focus,
+            "{expected_command}: {frame}"
+        );
     }
 
     #[tokio::test]
     async fn focused_standalone_file_handler_sends_focused_frame() {
-        focused_standalone_frame(
-            |root| ControlRequest::OpenPath {
-                window_id: "window-a".into(),
-                path: root.join("home/user/notes.md"),
-                focus: true,
-                destination: None,
-            },
-            "open_file",
-        )
-        .await;
+        for focus in [false, true] {
+            focused_standalone_frame(
+                |root| ControlRequest::OpenPath {
+                    window_id: "window-a".into(),
+                    path: root.join("home/user/notes.md"),
+                    focus,
+                    destination: None,
+                },
+                "open_file",
+                focus,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
     async fn focused_standalone_terminal_handler_sends_focused_frame() {
-        focused_standalone_frame(
-            |_| ControlRequest::OpenTermNew {
-                window_id: "window-a".into(),
-                path: None,
-                focus: true,
-                tab_name: Some("build".into()),
-                tab_group: None,
-                command: None,
-                env: BTreeMap::new(),
-                destination: None,
-            },
-            "open_term_new",
-        )
-        .await;
+        for focus in [false, true] {
+            focused_standalone_frame(
+                |_| ControlRequest::OpenTermNew {
+                    window_id: "window-a".into(),
+                    path: None,
+                    focus,
+                    tab_name: Some("build".into()),
+                    tab_group: None,
+                    command: None,
+                    env: BTreeMap::new(),
+                    destination: None,
+                },
+                "open_term_new",
+                focus,
+            )
+            .await;
+        }
     }
 
     #[test]
@@ -10869,39 +10964,41 @@ mod tests {
 
     #[tokio::test]
     async fn focused_routed_open_handler_forwards_focus() {
-        let (_cfg, _root, cell) = bound_empty_cell();
-        let outside = private_tempdir().expect("outside");
-        let path = outside.path().join("notes.md");
-        std::fs::write(&path, "hello").expect("note");
-        let fake = Arc::new(FakeHost::routing(
-            "notes.md",
-            "w-browser",
-            Some(("/terminal".into(), "browser-token".into())),
-        ));
-        let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
-        let _guard = ctx.session_registry.join("w-caller", true, None).guard;
-        let mut frames = ctx.events_tx.subscribe();
-        let response = handle_request(
-            ControlRequest::OpenPath {
-                window_id: "w-caller".into(),
-                path,
-                focus: true,
-                destination: None,
-            },
-            &ctx,
-        )
-        .await;
-        assert!(
-            matches!(response, ControlResponse::Ok { .. }),
-            "{response:?}"
-        );
-        assert_eq!(fake.open_focus(), vec![true]);
-        let frame: Value =
-            serde_json::from_str(&frames.try_recv().expect("browser frame")).expect("json");
-        assert_eq!(frame["command"], "open_window");
-        assert_eq!(frame["focus"], true);
+        for focus in [false, true] {
+            let (_cfg, _root, cell) = bound_empty_cell();
+            let outside = private_tempdir().expect("outside");
+            let path = outside.path().join("notes.md");
+            std::fs::write(&path, "hello").expect("note");
+            let fake = Arc::new(FakeHost::routing(
+                "notes.md",
+                "w-browser",
+                Some(("/terminal".into(), "browser-token".into())),
+            ));
+            let host: Arc<dyn chan_library::HostControl> = fake.clone();
+            let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            let _guard = ctx.session_registry.join("w-caller", true, None).guard;
+            let mut frames = ctx.events_tx.subscribe();
+            let response = handle_request(
+                ControlRequest::OpenPath {
+                    window_id: "w-caller".into(),
+                    path,
+                    focus,
+                    destination: None,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "{response:?}"
+            );
+            assert_eq!(fake.open_focus(), vec![focus]);
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("browser frame")).expect("json");
+            assert_eq!(frame["command"], "open_window");
+            assert_eq!(frame["focus"], focus);
+        }
     }
 
     #[test]
