@@ -16,6 +16,7 @@ import { trackTimers, type TimerTrack } from "../demo/timers";
 import { docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
 import { layout, setMode, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { bufferKey, flushPendingBufferWrites, readEditorBuffer } from "../state/editorBuffer";
 
 class TestResizeObserver {
   observe() {}
@@ -214,6 +215,72 @@ afterEach(async () => {
 });
 
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
+  test("known gap: a clean same-path tab clears the ordinary recovery entry", async () => {
+    const { tab, target } = await mountAttachedTab();
+    typeAtEnd(editorView(target), "A"); await settle();
+    typeAtEnd(editorView(target), "B"); await settle();
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
+    localStorage.setItem("chan.docsync", "0");
+    const sibling = makeTab();
+    sibling.id = "clean-sibling";
+    const next = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: next, props: { tab: sibling, active: true, focused: false } }));
+    await settle();
+    expect(editorView(target).state.doc.toString()).toBe("helloAB");
+    expect(tab.content).toBe("helloAB");
+    // The ordinary buffer has one path key. This pins its limitation for
+    // callers; it cannot promise retention independently for each editor.
+    expect(readEditorBuffer(PATH)).toBeNull();
+  });
+
+  test.each(["divergent", "missing-lineage", "rebase-error"])("%s retains the editor and offers its ordinary buffer on a later page", async kind => {
+    const { tab, target, s0 } = await mountAttachedTab();
+    const early = kind === "rebase-error" ? triggerHardResync(s0) : null;
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const replacement = early ?? triggerHardResync(s0);
+    if (kind === "missing-lineage") {
+      setMode(tab, "wysiwyg");
+      await settle();
+    }
+    if (kind === "rebase-error") {
+      vi.spyOn(ChangeSet.prototype, "map").mockImplementationOnce(() => { throw new Error("mapping failed"); });
+    }
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    replacement.frame(snap(kind === "missing-lineage" ? "hello" : "PhelloA", kind === "missing-lineage" ? 0 : 7));
+    await settle();
+    expect(editorView(target).state.doc.toString()).toBe("helloAB");
+    expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(replacement.frames("push")).toHaveLength(0);
+    flushPendingBufferWrites();
+    const stored = readEditorBuffer(PATH);
+    expect(stored?.content).toBe("helloAB");
+
+    // The persisted bytes are unchanged; only the page identity differs on
+    // the next load, as in the ordinary editor recovery tests.
+    for (const app of mounted.splice(0)) unmount(app);
+    resetDocSyncForTests();
+    localStorage.setItem(bufferKey(PATH), JSON.stringify({ ...stored, sessionId: "previous-page" }));
+    localStorage.setItem("chan.docsync", "0");
+    const fresh = makeTab();
+    fresh.saved = "PhelloA";
+    fresh.content = "PhelloA";
+    layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [fresh], activeTabId: fresh.id } };
+    const current = (layout.nodes[PANE_A] as LeafNode).tabs[0] as FileTab;
+    const next = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: next, props: { tab: current, active: true, focused: false } }));
+    await settle();
+    const restore = next.querySelector<HTMLButtonElement>(".recovery-banner-restore");
+    expect(restore).not.toBeNull();
+    restore!.click();
+    await settle();
+    expect(editorView(next).state.doc.toString()).toBe("helloAB");
+  });
+
   test("toggling source -> wysiwyg -> source during the hold mints a fresh extension bundle per mode and preserves remote snapshot text with no push", async () => {
     const { tab, target, s0 } = await mountAttachedTab("source");
     const session = docSessionFor(tab.id)!;

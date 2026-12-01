@@ -1,0 +1,793 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { ChangeSet, EditorState, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { history, undo, redo } from "@codemirror/commands";
+import { api } from "../api/client";
+import { setSocketFactory } from "../api/transport";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import {
+  acquireDocSession, DOC_RELEASE_LINGER_MS, DOC_SNAPSHOT_TIMEOUT_MS,
+  releaseDocSession, resetDocSyncForTests, type DocSession,
+} from "./docSync.svelte";
+import {
+  activeLayout, cancelPaneMode, commitPaneMode, conflictDialog, enterPaneMode,
+  isDirty, liveFileTabById, rekeyTabsForRename, saveTab, type FileTab,
+} from "./tabs.svelte";
+
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+
+type Update = { clientID: string; changes: unknown };
+type Push = { type: "push"; version: number; updates: Update[] };
+type Frame = { type: string; [key: string]: unknown };
+
+// Each direction has its own FIFO. Closing the browser's socket neither
+// retracts its queued request nor removes the authority's attachment.
+class Socket {
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  inbound: Frame[] = [];
+  outbound: Frame[] = [];
+  sent: Frame[] = [];
+  constructor(readonly url: string) { sockets.push(this); }
+  send(data: string) {
+    const frame = JSON.parse(data) as Frame;
+    this.sent.push(frame);
+    this.outbound.push(frame);
+  }
+  close() { this.readyState = 3; }
+  drop() { this.readyState = 3; this.onclose?.(); }
+  open() { this.readyState = 1; this.onopen?.(); }
+  deliver() {
+    const frame = this.inbound.shift();
+    if (!frame) throw new Error("empty server queue");
+    if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+  async drain() {
+    while (this.inbound.length) { this.deliver(); await micro(); }
+  }
+  pushes(): Push[] { return this.sent.filter(f => f.type === "push") as unknown as Push[]; }
+}
+
+class Authority {
+  text = Text.of(["hello"]);
+  disk = "hello";
+  version = 0;
+  log: Update[] = [];
+  attachments = new Set<Socket>();
+  accepted: Push[] = [];
+  refused: Push[] = [];
+  constructor(initial = "hello") { this.text = Text.of([initial]); this.disk = initial; }
+  snapshot() {
+    return { type: "snapshot", path: "notes/a.md", version: this.version,
+      doc: this.text.toString(), dirty: this.disk !== this.text.toString(),
+      mtime_ns: "1000000000", size: this.disk.length, cursors: [] };
+  }
+  attach(socket: Socket, snapshot = false) {
+    socket.open();
+    socket.inbound.push({ type: "hello" });
+    const raw = new URL(socket.url).searchParams.get("version");
+    const version = raw === null ? undefined : Number(raw);
+    if (snapshot || version === undefined || version > this.version || this.log.length !== this.version) {
+      socket.inbound.push(this.snapshot());
+    } else if (version < this.version) {
+      socket.inbound.push({ type: "updates", version, updates: this.log.slice(version) });
+    }
+    socket.inbound.push({ type: "conflict", active: false },
+      { type: "flush", dirty: this.disk !== this.text.toString(), mtime_ns: "1000000000" });
+    this.attachments.add(socket);
+  }
+  broadcast(frame: Frame) {
+    for (const socket of this.attachments) socket.inbound.push(frame);
+  }
+  process(socket: Socket) {
+    const frame = socket.outbound.shift();
+    if (!frame) throw new Error("empty client queue");
+    if (frame.type !== "push") return;
+    const push = frame as unknown as Push;
+    if (push.version !== this.version) {
+      this.refused.push(push);
+      socket.inbound.push({ type: "push-stale", version: this.version });
+      return;
+    }
+    let next = this.text;
+    // Validate/apply the entire batch before changing the authority or log.
+    for (const update of push.updates) next = ChangeSet.fromJSON(update.changes).apply(next);
+    this.accepted.push(push);
+    this.text = next;
+    this.log.push(...push.updates);
+    this.broadcast({ type: "updates", version: this.version, updates: push.updates });
+    this.version += push.updates.length;
+    socket.inbound.push({ type: "push-ok", version: this.version });
+  }
+  flush() {
+    this.disk = this.text.toString();
+    this.broadcast({ type: "flush", dirty: false, mtime_ns: "2000000000", size: this.disk.length });
+  }
+  async settle() {
+    for (let i = 0; i < 30; i++) {
+      for (const socket of this.attachments) {
+        while (socket.outbound.length) this.process(socket);
+        await socket.drain();
+      }
+      if ([...this.attachments].every(s => !s.outbound.length && !s.inbound.length)) {
+        this.flush();
+        for (const socket of this.attachments) await socket.drain();
+        return;
+      }
+    }
+    throw new Error("authority failed to quiesce");
+  }
+}
+
+const sockets: Socket[] = [];
+const editors: EditorView[] = [];
+const last = () => sockets.at(-1)!;
+const text = (view: EditorView) => view.state.doc.toString();
+async function micro() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
+function append(view: EditorView, insert: string) {
+  view.dispatch({ changes: { from: view.state.doc.length, insert } });
+}
+function mount(tab: FileTab, session: DocSession) {
+  const view = new EditorView({ parent: document.body.appendChild(document.createElement("div")),
+    state: EditorState.create({ doc: tab.content, extensions: [history(), session.extension(),
+      EditorView.updateListener.of(u => {
+        if (!u.docChanged) return;
+        const node = Object.values(activeLayout().nodes).find(n => n.kind === "leaf" && n.tabs.some(t => t.id === tab.id));
+        const shown = node?.kind === "leaf" ? node.tabs.find(t => t.id === tab.id) : undefined;
+        (shown?.kind === "file" ? shown : liveFileTabById(tab.id) ?? tab).content = u.state.doc.toString();
+      })] }) });
+  editors.push(view);
+  return view;
+}
+async function setup(initial = "hello") {
+  resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: initial, saved: initial })));
+  const authority = new Authority(initial);
+  const tab = readTab("writer")!;
+  const session = acquireDocSession(tab)!;
+  const socket = last();
+  const view = mount(tab, session);
+  const observerTab = readTab("observer")!;
+  const observerSession = acquireDocSession(observerTab)!;
+  const observerSocket = last();
+  const observer = mount(observerTab, observerSession);
+  await micro();
+  for (const s of [socket, observerSocket]) { authority.attach(s); await s.drain(); }
+  return { authority, tab, session, socket, view, observer, observerSocket };
+}
+type Fixture = Awaited<ReturnType<typeof setup>>;
+async function drop(socket: Socket) {
+  const count = sockets.length;
+  socket.drop();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(sockets.length).toBe(count + 1);
+  return last();
+}
+async function pending(f: Fixture, count = 1, tail = "B") {
+  for (let i = 0; i < count; i++) append(f.view, String.fromCharCode(65 + i));
+  await micro();
+  expect(f.socket.pushes()[0]?.updates).toHaveLength(count);
+  if (tail) { append(f.view, tail); await micro(); }
+}
+function held(f: Fixture, expected: string) {
+  expect(text(f.view)).toBe(expected);
+  expect((readTab(f.tab.id) ?? f.tab).content).toBe(expected);
+  expect(isDirty(readTab(f.tab.id) ?? f.tab)).toBe(true);
+  expect(api.write).not.toHaveBeenCalled();
+}
+function converged(f: Fixture, expected: string) {
+  expect([text(f.view), text(f.observer), f.authority.text.toString(), f.authority.disk]).toEqual(Array(4).fill(expected));
+  expect(api.write).not.toHaveBeenCalled();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  sockets.length = 0;
+  localStorage.setItem("chan.docsync", "1");
+  setSocketFactory(url => new Socket(url) as unknown as WebSocket);
+  vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(() => {
+  for (const view of editors.splice(0)) view.destroy();
+  resetDocSyncForTests();
+  cancelPaneMode();
+  setSocketFactory(null);
+  conflictDialog.open = false;
+  document.body.replaceChildren();
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe("judging a disconnected batch", () => {
+  test.each(["history", "snapshot", "foreign"] as const)("two editors with lost echo, peer edit and tail: %s", async mode => {
+    const f = await setup();
+    await pending(f);
+    f.authority.process(f.socket);
+    await f.observerSocket.drain();
+    f.observer.dispatch({ changes: { from: 0, insert: "P" } });
+    await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain();
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, mode === "snapshot");
+    if (mode === "foreign") {
+      const updates = replacement.inbound.find(frame => frame.type === "updates");
+      if (updates) updates.updates = f.authority.log.map(u => ({ ...u, clientID: "foreign" }));
+    }
+    // No tentative frame may overwrite or publish the still-local tail.
+    while (replacement.inbound.length > 1) {
+      replacement.deliver(); await micro();
+      held(f, "helloAB");
+      expect(replacement.pushes()).toHaveLength(0);
+    }
+    await replacement.drain();
+    if (mode === "history") {
+      await f.authority.settle();
+      converged(f, "PhelloAB");
+      expect(replacement.pushes()).toHaveLength(1);
+      expect(replacement.pushes()[0]?.updates).toHaveLength(1);
+    } else {
+      if (last() !== replacement) { f.authority.attach(last(), true); await last().drain(); }
+      held(f, "helloAB");
+      expect(f.session.firstAttachChoicePending()).toBe(true);
+      expect([text(f.observer), f.authority.text.toString()]).toEqual(["PhelloA", "PhelloA"]);
+      expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
+    }
+  });
+
+  test.each(["empty", "cursor", "alias", "partial", "wrong-base", "own-later", "wrong-changes", "malformed", "cursor-first", "$http", "window", "flush-only"])(
+    "%s cannot authorize replay or consume the local prefix", async kind => {
+      const f = await setup();
+      await pending(f, 2, "C");
+      const batch = f.socket.pushes()[0]!;
+      const replacement = await drop(f.socket);
+      replacement.open();
+      const updates = structuredClone(batch.updates);
+      let frames: Frame[] = [];
+      if (kind === "cursor") frames = [{ type: "cursor", id: 9, w: "peer", anchor: 0, head: 0, version: 0 }];
+      if (kind === "partial") frames = [{ type: "updates", version: 0, updates: updates.slice(0, 1) }];
+      if (kind === "malformed") frames = [{ type: "updates", version: 0, updates: [{ clientID: updates[0]!.clientID, changes: "invalid" }] }];
+      if (kind === "cursor-first") frames = [{ type: "cursor", id: 9, w: "peer", anchor: 0, head: 0, version: 0 }, { type: "updates", version: 0, updates }];
+      if (kind === "wrong-base") frames = [{ type: "updates", version: 1, updates }];
+      if (kind === "wrong-changes") {
+        updates[0]!.changes = ChangeSet.of({ from: 5, insert: "Z" }, 5).toJSON();
+        frames = [{ type: "updates", version: 0, updates }];
+      }
+      if (["alias", "own-later", "$http", "window"].includes(kind)) {
+        updates[0]!.clientID = kind === "$http" ? "$http" : kind === "window" ? new URL(replacement.url).searchParams.get("w")! : "peer";
+        frames = [{ type: "updates", version: 0, updates }];
+      }
+      replacement.inbound.push({ type: "hello" }, ...frames);
+      if (kind !== "flush-only") replacement.inbound.push({ type: "conflict", active: false });
+      replacement.inbound.push({ type: "flush", dirty: false });
+      await replacement.drain();
+      held(f, "helloABC");
+      expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
+      expect(f.authority.text.toString()).toBe("hello");
+      expect(text(f.observer)).toBe("hello");
+      if (kind !== "flush-only") expect(last()).not.toBe(replacement);
+    },
+  );
+
+  test.each([0, 1, 2, 3, 4])("a second drop after catch-up frame %i retains the undecided editor", async boundary => {
+    const f = await setup();
+    await pending(f);
+    f.authority.process(f.socket);
+    await f.observerSocket.drain();
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement);
+    for (let i = 0; i < boundary; i++) { replacement.deliver(); await micro(); }
+    held(f, "helloAB");
+    replacement.drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    const retry = last();
+    expect(retry).not.toBe(replacement);
+    f.authority.attach(retry);
+    await retry.drain();
+    if (last() !== retry) { f.authority.attach(last(), true); await last().drain(); }
+    await f.authority.settle();
+    converged(f, "helloAB");
+  });
+
+  test("a complete echo before a lost ack confirms only the original batch", async () => {
+    const f = await setup();
+    await pending(f);
+    f.authority.process(f.socket);
+    f.socket.deliver();
+    await micro();
+    const replacement = await drop(f.socket);
+    expect(new URL(replacement.url).searchParams.get("version")).toBe("1");
+    f.authority.attach(replacement);
+    await replacement.drain();
+    await f.authority.settle();
+    converged(f, "helloAB");
+  });
+
+  test("saving during judgment withholds PUT past four seconds and resumes after the verdict", async () => {
+    const f = await setup(); await pending(f);
+    f.authority.process(f.socket);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement);
+    replacement.deliver(); await micro();
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    held(f, "helloAB");
+    expect(replacement.pushes()).toHaveLength(0);
+    await replacement.drain();
+    await f.authority.settle();
+    await saveTab(readTab(f.tab.id)!);
+    converged(f, "helloAB");
+    expect(isDirty(readTab(f.tab.id)!)).toBe(false);
+  });
+
+  test("accepted history with a disk conflict stays unflushed without replay", async () => {
+    const f = await setup();
+    await pending(f, 1, "");
+    f.authority.process(f.socket);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement);
+    replacement.inbound.find(frame => frame.type === "conflict")!.active = true;
+    await replacement.drain();
+    await f.observerSocket.drain();
+    expect([text(f.view), text(f.observer), f.authority.text.toString()]).toEqual(Array(3).fill("helloA"));
+    expect(f.authority.disk).toBe("hello");
+    expect(f.tab.diskConflicted).toBe(true);
+    expect(isDirty(f.tab)).toBe(true);
+    expect(replacement.pushes()).toHaveLength(0);
+    expect(api.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("late pushes from retired attachments", () => {
+  for (const timing of ["before-answer", "before-retry", "after-retry"] as const) {
+    test.each(["tail", "multiple", "undo", "net-zero", "independent"] as const)(`${timing}: %s keeps exact update identity`, async shape => {
+      const f = await setup();
+      if (shape === "net-zero") {
+        append(f.view, "A"); expect(undo(f.view)).toBe(true); await micro();
+        expect(f.socket.pushes()[0]!.updates).toHaveLength(2);
+        append(f.view, "C"); await micro();
+      } else await pending(f, shape === "multiple" ? 2 : 1, shape === "undo" ? "" : "C");
+      if (shape === "undo") { expect(undo(f.view)).toBe(true); await micro(); }
+      const expected = text(f.view);
+      const original = f.socket.pushes()[0]!;
+      let replacement = await drop(f.socket);
+      if (timing === "before-answer") f.authority.process(f.socket);
+      f.authority.attach(replacement);
+      await replacement.drain();
+      if (timing !== "before-answer") {
+        // An empty catch-up is unknown, so ask for a fresh snapshot.
+        expect(last()).not.toBe(replacement);
+        replacement = last();
+        f.authority.attach(replacement, true);
+        await replacement.drain();
+        if (timing === "before-retry") f.authority.process(f.socket);
+        else f.authority.process(replacement);
+        await replacement.drain();
+        expect(text(f.view)).toBe(expected);
+        if (timing === "before-retry") f.authority.process(replacement);
+        else f.authority.process(f.socket);
+      }
+      await f.authority.settle();
+      converged(f, expected);
+      if (timing !== "before-answer") expect(replacement.pushes()[0]).toEqual(original);
+      expect(f.authority.accepted.filter(p => p.version === 0)).toHaveLength(1);
+      if (shape === "independent") {
+        append(f.observer, "P"); await micro();
+        const peer = f.observerSocket.pushes().at(-1)!;
+        expect(peer.updates[0]!.clientID).not.toBe(original.updates[0]!.clientID);
+        await f.authority.settle();
+        converged(f, expected + "P");
+        expect(undo(f.view)).toBe(true); await micro();
+        await f.authority.settle(); converged(f, "helloP");
+        expect(redo(f.view)).toBe(true); await micro();
+        await f.authority.settle(); converged(f, expected + "P");
+      }
+      if (shape === "undo") {
+        expect(redo(f.view)).toBe(true); await micro();
+        await f.authority.settle();
+        converged(f, "helloA");
+      }
+    });
+  }
+});
+
+describe("snapshot decisions", () => {
+  test.each([false, true])("destroyed lineage with a newer accepted snapshot progresses without a choice, tail=%s", async tail => {
+    const f = await setup(); await pending(f, 1, tail ? "B" : "");
+    f.authority.process(f.socket);
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    releaseDocSession(f.tab.id, { immediate: true });
+    const session = acquireDocSession(f.tab)!;
+    const replacement = last();
+    f.view = mount(f.tab, session); await micro();
+    f.authority.attach(replacement, true); await replacement.drain();
+    expect(session.firstAttachChoicePending()).toBe(false);
+    expect(replacement.pushes()).toHaveLength(tail ? 1 : 0);
+    await f.authority.settle(); converged(f, tail ? "helloAB" : "helloA");
+  });
+
+  test.each(["version", "sent text"])("destroyed lineage without its %s is held rather than guessed", async missing => {
+    const f = await setup(); await pending(f);
+    f.authority.process(f.socket);
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    releaseDocSession(f.tab.id, { immediate: true });
+    if (missing === "version") f.tab.authorityVersion = null;
+    else f.tab.lastLivePushText = undefined;
+    const session = acquireDocSession(f.tab)!;
+    const replacement = last();
+    f.view = mount(f.tab, session); await micro();
+    f.authority.attach(replacement, true); await replacement.drain();
+    held(f, "helloAB");
+    expect(session.firstAttachChoicePending()).toBe(true);
+    expect(replacement.pushes()).toHaveLength(0);
+  });
+
+  test("independent replacements retain the order of the sent prefix before the tail", async () => {
+    const f = await setup("abc");
+    f.view.dispatch({ changes: { from: 0, to: 1, insert: "A" } });
+    f.view.dispatch({ changes: { from: 1, to: 2, insert: "B" } });
+    await micro();
+    expect(f.socket.pushes()[0]!.updates).toHaveLength(2);
+    f.view.dispatch({ changes: { from: 2, to: 3, insert: "C" } }); await micro();
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, true); await replacement.drain();
+    f.authority.process(f.socket);
+    await replacement.drain();
+    await f.authority.settle();
+    converged(f, "ABC");
+  });
+
+  test.each(["judge", "fresh", "choice"] as const)("remount during %s cannot compose an unresolved prefix", async stage => {
+    const f = await setup(); await pending(f, 2, "C");
+    let replacement = await drop(f.socket);
+    if (stage !== "judge") {
+      replacement.open();
+      replacement.inbound.push({ type: "hello" }, { type: "conflict", active: false }, { type: "flush", dirty: false });
+      await replacement.drain();
+      replacement = last();
+    }
+    if (stage === "choice") {
+      f.authority.version = 3;
+      f.authority.text = Text.of(["peer"]);
+      f.authority.attach(replacement, true); await replacement.drain();
+    }
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    f.view = mount(f.tab, f.session); await micro();
+    if (stage !== "choice") { f.authority.attach(replacement, true); await replacement.drain(); }
+    held(f, "helloABC");
+    expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+  });
+
+  test.each(["rename", "offline", "read-only", "CRLF"] as const)("%s preserves an unresolved local buffer without PUT", async kind => {
+    const f = await setup(); await pending(f);
+    let replacement = await drop(f.socket);
+    if (kind === "rename") {
+      rekeyTabsForRename("notes/a.md", "notes/b.md");
+      f.tab = readTab(f.tab.id)!;
+      const session = acquireDocSession(f.tab)!;
+      replacement = last();
+      f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+      f.view = mount(f.tab, session); await micro();
+    }
+    if (kind === "read-only") f.tab.readMode = true;
+    if (kind === "offline") {
+      replacement.drop(); await vi.advanceTimersByTimeAsync(1000);
+      last().drop(); await vi.advanceTimersByTimeAsync(2000);
+      last().drop();
+    } else {
+      replacement.open();
+      replacement.inbound.push({ type: "hello" }, { ...f.authority.snapshot(), doc: kind === "CRLF" ? "hello\r\n" : "hello" });
+      await replacement.drain();
+    }
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(6001); await saving;
+    held(f, "helloAB");
+    expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
+  });
+
+  test("reseed after an accepted-text snapshot preserves the original undo action", async () => {
+    const f = await setup(); await pending(f);
+    f.authority.process(f.socket);
+    await f.observerSocket.drain();
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, true); await replacement.drain();
+    expect(replacement.pushes()[0]!.updates[0]!.clientID).not.toBe(f.socket.pushes()[0]!.updates[0]!.clientID);
+    await f.authority.settle();
+    converged(f, "helloAB");
+    expect(undo(f.view)).toBe(true); await micro();
+    await f.authority.settle();
+    converged(f, "hello");
+    expect(redo(f.view)).toBe(true); await micro();
+    await f.authority.settle(); converged(f, "helloAB");
+  });
+
+  test("a newer snapshot at the base text rebuilds with a fresh id and sends the complete local text", async () => {
+    const f = await setup(); await pending(f);
+    const replacement = await drop(f.socket);
+    f.authority.version = 2;
+    f.authority.attach(replacement, true); await replacement.drain();
+    const retry = replacement.pushes()[0]!;
+    expect(retry.updates[0]!.clientID).not.toBe(f.socket.pushes()[0]!.updates[0]!.clientID);
+    await f.authority.settle();
+    expect([text(f.view), f.authority.text.toString(), f.authority.disk]).toEqual(Array(3).fill("helloAB"));
+  });
+
+  test("discarding a held batch keeps its classic-save guard until a version advance", async () => {
+    const f = await setup(); await pending(f);
+    const replacement = await drop(f.socket);
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    f.view = mount(f.tab, f.session); await micro();
+    f.authority.attach(replacement, true); await replacement.drain();
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    expect(f.session.chooseFirstAttach("reload")).toBe(true);
+    expect(text(f.view)).toBe("hello");
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    expect(api.write).not.toHaveBeenCalled();
+    append(f.view, "B"); await micro();
+    f.authority.process(f.socket);
+    await replacement.drain();
+    await f.authority.settle();
+    converged(f, "helloAB");
+  });
+
+  test("a same-version snapshot preserves undo history through a pending retry", async () => {
+    const f = await setup(); await pending(f, 1, "");
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, true); await replacement.drain();
+    await f.authority.settle(); converged(f, "helloA");
+    expect(undo(f.view)).toBe(true); await micro();
+    await f.authority.settle(); converged(f, "hello");
+    expect(redo(f.view)).toBe(true); await micro();
+    await f.authority.settle(); converged(f, "helloA");
+  });
+
+  test.each(["local", "base", "sent", "divergent", "remount"] as const)("snapshot matching %s preserves the local text", async kind => {
+    const f = await setup();
+    await pending(f);
+    const replacement = await drop(f.socket);
+    const value = kind === "local" ? "helloAB" : kind === "sent" ? "helloA" : kind === "divergent" ? "PhelloA" : "hello";
+    const version = value === "hello" ? 0 : 3;
+    f.authority.text = Text.of([value]);
+    f.authority.version = version;
+    if (kind === "remount") {
+      f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+      f.view = mount(f.tab, f.session); await micro();
+    }
+    replacement.open();
+    replacement.inbound.push({ type: "hello" }, f.authority.snapshot());
+    await replacement.drain();
+    expect(text(f.view)).toBe("helloAB");
+    expect(api.write).not.toHaveBeenCalled();
+    if (kind === "divergent" || kind === "remount") {
+      held(f, "helloAB");
+      expect(f.session.firstAttachChoicePending()).toBe(true);
+      expect(replacement.pushes()).toHaveLength(0);
+      append(f.view, "D"); await micro();
+      await saveTab(f.tab);
+      held(f, "helloABD");
+      expect(replacement.pushes()).toHaveLength(0);
+    } else if (kind === "local") expect(replacement.pushes()).toHaveLength(0);
+    else {
+      const push = replacement.pushes()[0]!;
+      expect(push.updates).toHaveLength(1);
+      let result = Text.of([value]);
+      for (const u of push.updates) result = ChangeSet.fromJSON(u.changes).apply(result);
+      expect(result.toString()).toBe(kind === "base" ? "helloA" : "helloAB");
+      if (kind === "base") expect(push).toEqual(f.socket.pushes()[0]);
+      else expect(push.updates[0]!.clientID).not.toBe(f.socket.pushes()[0]!.updates[0]!.clientID);
+    }
+  });
+
+  test.each(["judge", "snapshot", "choice"] as const)("pane settlement during %s preserves the current tab and tail", async state => {
+    const f = await setup();
+    enterPaneMode();
+    await pending(f);
+    f.authority.process(f.socket);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, state !== "judge");
+    if (state === "choice") replacement.inbound.find(frame => frame.type === "snapshot")!.doc = "PhelloA";
+    if (state !== "judge") await replacement.drain();
+    commitPaneMode();
+    await micro();
+    expect(readTab(f.tab.id)!.content).toBe("helloAB");
+    if (state === "judge") { await replacement.drain(); await f.authority.settle(); converged(f, "helloAB"); }
+    else expect(api.write).not.toHaveBeenCalled();
+  });
+
+  test("a snapshot after pane settlement uses the session's sent text", async () => {
+    const f = await setup();
+    enterPaneMode();
+    await pending(f);
+    f.authority.process(f.socket);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, true);
+    commitPaneMode(); await micro();
+    await replacement.drain();
+    await f.authority.settle();
+    converged(f, "helloAB");
+    expect(readTab(f.tab.id)!.content).toBe("helloAB");
+  });
+
+  test("linger expiry with a queued push holds a reopened editor at the unchanged base", async () => {
+    const f = await setup();
+    await pending(f);
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    releaseDocSession(f.tab.id);
+    await vi.advanceTimersByTimeAsync(DOC_RELEASE_LINGER_MS);
+    const session = acquireDocSession(f.tab)!;
+    const replacement = last();
+    f.view = mount(f.tab, session); await micro();
+    f.authority.attach(replacement, true); await replacement.drain();
+    held(f, "helloAB");
+    expect(session.firstAttachChoicePending()).toBe(true);
+    expect(replacement.pushes()).toHaveLength(0);
+  });
+});
+
+describe("initial answer deadline", () => {
+  test.each(["hello-close", "constructor", "timeout"])("a required snapshot still recovers the tail after %s", async interruption => {
+    const f = await setup(); await pending(f);
+    if (interruption === "constructor") {
+      let failed = false;
+      setSocketFactory(url => {
+        if (!failed) { failed = true; throw new Error("dial failed"); }
+        return new Socket(url) as unknown as WebSocket;
+      });
+    }
+    f.socket.inbound.push({ type: "updates", version: 9, updates: [] }); await f.socket.drain();
+    if (interruption === "constructor") await vi.advanceTimersByTimeAsync(500);
+    else {
+      const attempt = last();
+      attempt.open(); attempt.inbound.push({ type: "hello" }); await attempt.drain();
+      if (interruption === "timeout") await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS);
+      else attempt.drop();
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    const replacement = last();
+    f.authority.attach(replacement); await replacement.drain();
+    await f.authority.settle(); converged(f, "helloAB");
+  });
+
+  test("a retired acknowledgment cannot settle the replacement's pending tail", async () => {
+    const f = await setup(); await pending(f);
+    const stale = f.socket.onmessage!;
+    f.authority.process(f.socket);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement); await replacement.drain();
+    expect(replacement.pushes()).toHaveLength(1);
+    stale({ data: JSON.stringify({ type: "push-ok", version: 1 }) });
+    await micro();
+    expect(replacement.pushes()).toHaveLength(1);
+    held(f, "helloAB");
+    await f.authority.settle(); converged(f, "helloAB");
+  });
+
+  test("a retired close cannot retire the recovered socket", async () => {
+    const f = await setup();
+    const staleClose = f.socket.onclose!;
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement); await replacement.drain();
+    await f.authority.settle(); converged(f, "hello");
+    staleClose();
+    append(f.view, "C"); await micro();
+    await f.authority.settle(); converged(f, "helloC");
+    expect(replacement.readyState).toBe(1);
+  });
+
+  test("a complete snapshot cancels its answer deadline", async () => {
+    const f = await setup(); await pending(f);
+    const replacement = await drop(f.socket);
+    replacement.open(); replacement.inbound.push({ type: "hello" }); await replacement.drain();
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 1);
+    f.authority.attachments.add(replacement);
+    replacement.inbound.push(f.authority.snapshot()); await replacement.drain();
+    await f.authority.settle(); converged(f, "helloAB");
+    const count = sockets.length;
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(replacement.readyState).toBe(1);
+    expect(sockets).toHaveLength(count);
+    append(f.view, "C"); await micro();
+    await f.authority.settle(); converged(f, "helloABC");
+  });
+
+  test("without an unresolved batch the snapshot bound keeps the socket open and permits classic PUT", async () => {
+    const f = await setup();
+    f.socket.inbound.push({ type: "updates", version: 9, updates: [] }); await f.socket.drain();
+    const replacement = last();
+    replacement.open(); replacement.inbound.push({ type: "hello" }); await replacement.drain();
+    append(f.view, "X"); await micro();
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    expect(api.write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 4001);
+    expect(replacement.readyState).toBe(1);
+    await saveTab(f.tab);
+    expect(api.write).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.write).mock.calls[0]?.[1]).toBe("helloX");
+    expect(text(f.view)).toBe("helloX");
+  });
+
+  test("hello-only attempts close at the bound and back off until a complete answer", async () => {
+    const f = await setup();
+    await pending(f);
+    let replacement = await drop(f.socket);
+    for (const delay of [1000, 2000, 4000, 8000, 8000]) {
+      replacement.open();
+      replacement.inbound.push({ type: "hello" }); await replacement.drain();
+      const stale = replacement.onmessage!;
+      await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 1);
+      expect(replacement.readyState).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(replacement.readyState).toBe(3);
+      held(f, "helloAB");
+      expect(f.tab.doc?.state).toBe("degraded");
+      await saveTab(f.tab);
+      expect(api.write).not.toHaveBeenCalled();
+      const count = sockets.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(sockets).toHaveLength(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sockets).toHaveLength(count + 1);
+      replacement = last();
+      expect(new URL(replacement.url).searchParams.has("version")).toBe(false);
+      stale({ data: JSON.stringify({ ...f.authority.snapshot(), doc: "late" }) });
+      held(f, "helloAB");
+    }
+    f.authority.attach(replacement, true); await replacement.drain();
+    await f.authority.settle();
+    converged(f, "helloAB");
+    await drop(replacement);
+  });
+
+  test("presence and an incomplete end marker do not cancel the answer deadline", async () => {
+    const f = await setup(); await pending(f);
+    const replacement = await drop(f.socket);
+    replacement.open(); replacement.inbound.push({ type: "hello" }); await replacement.drain();
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(5000);
+      replacement.inbound.push({ type: "cursor", id: 8, w: "peer", anchor: 0, head: 0, version: 0 });
+      await replacement.drain();
+    }
+    replacement.inbound.push({ type: "conflict", active: false }); await replacement.drain();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(replacement.readyState).toBe(3);
+    held(f, "helloAB");
+  });
+
+  test("a required snapshot survives constructor failure, close, hello and timeout", async () => {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    let failed = false;
+    setSocketFactory(url => {
+      if (!failed) { failed = true; throw new Error("dial failed"); }
+      return new Socket(url) as unknown as WebSocket;
+    });
+    f.socket.inbound.push({ type: "updates", version: 9, updates: [] });
+    await f.socket.drain();
+    await vi.advanceTimersByTimeAsync(500);
+    let replacement = last();
+    expect(new URL(replacement.url).searchParams.has("version")).toBe(false);
+    replacement.drop(); await vi.advanceTimersByTimeAsync(1000);
+    replacement = last();
+    expect(new URL(replacement.url).searchParams.has("version")).toBe(false);
+    replacement.open(); replacement.inbound.push({ type: "hello" }); await replacement.drain();
+    append(f.view, "X"); await micro();
+    const saving = saveTab(f.tab);
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    held(f, "helloAX");
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 4001 + 2000);
+    replacement = last();
+    expect(new URL(replacement.url).searchParams.has("version")).toBe(false);
+    f.authority.attach(replacement, true); await replacement.drain();
+    await f.authority.settle(); converged(f, "helloAX");
+  });
+});

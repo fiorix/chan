@@ -863,12 +863,12 @@ describe("unanswered earlier push", () => {
     cleanup();
   });
 
-  test("a snapshot at the old base retries the still-local edit once", async () => {
+  test("a snapshot at the old base holds when the exact pending lineage was destroyed", async () => {
     const { tab, sock, cleanup } = await retryAfterUnansweredPush("hello");
-    expect(tab.doc?.firstAttachChoice).toBe(false);
-    expect(tab.unresolvedLivePush).toBe(false);
-    expect(sock.frames("push")).toHaveLength(1);
-    expect(authorityAfterPushes(sock, "hello")).toBe("hello!");
+    expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.content).toBe("hello!");
+    expect(isDirty(tab)).toBe(true);
+    expect(sock.frames("push")).toHaveLength(0);
     cleanup();
   });
 
@@ -1096,7 +1096,7 @@ describe("resync", () => {
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
     expect(replacement).not.toBe(sock);
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
 
     // Replacement opens and sends hello, before its initial snapshot lands.
     replacement.open();
@@ -1112,12 +1112,13 @@ describe("resync", () => {
       "every pump entry point holds until the fresh socket's initial snapshot is adopted",
     ).toHaveLength(0);
 
-    // Server still at "hello" v0; once snapshot lands, one push with the fresh
-    // clientID carries "AB" and confirms cleanly without duplication.
+    // The original batch confirms before the later tail can be sent.
     replacement.frame(snap("hello", 0));
     await flushMicro();
     expect(replacement.frames("push")).toHaveLength(1);
     await ackLastPush(replacement, 0);
+    expect(replacement.frames("push")).toHaveLength(2);
+    await ackLastPush(replacement, 1);
     replacement.frame({ type: "flush", dirty: false, mtime_ns: MTIME, size: 7 });
     await flushMicro();
     await expect(flushing).resolves.toBe(true);
@@ -1242,7 +1243,7 @@ describe("resync", () => {
     sock.drop();
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
     await flushMicro();
@@ -1284,7 +1285,7 @@ describe("resync", () => {
     expect(tab.unresolvedLivePush).toBe(true);
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
     await flushMicro();
@@ -1471,6 +1472,73 @@ describe("resync", () => {
     expect(view.state.doc.toString()).toBe("hello there!Z");
     expect(live.saved).toBe("hello there!Z");
     expect(live.doc?.state).toBe("attached");
+    cleanup();
+  });
+
+  test("an accepted push whose echo was lost before a drop does not duplicate when a later local edit is outstanding", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+
+    // Authority accepts A as "helloA" (v1), but its echo and push-ok are lost
+    // before the socket drops. Meanwhile the user types B locally.
+    type(view, "B");
+    await flushMicro();
+    expect(view.state.doc.toString()).toBe("helloAB");
+    expect(sock.frames("push")).toHaveLength(1);
+
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).toContain("version=0");
+
+    replacement.open();
+    hello(replacement);
+    replacement.frame(snap("helloA", 1));
+    await flushMicro();
+
+    const docAfterSnapshot = view.state.doc.toString();
+    const authorityDoc = authorityAfterPushes(replacement, "helloA");
+    cleanup();
+
+    expect(docAfterSnapshot).toBe("helloAB");
+    expect(["helloA", "helloAB"]).toContain(authorityDoc);
+  });
+
+  test("an accepted push whose own-clientID echo arrived before a drop keeps a later edit without duplicating", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+    await ackLastPush(sock, 0);
+
+    sock.drop();
+    type(view, "B");
+    await flushMicro();
+    expect(view.state.doc.toString()).toBe("helloAB");
+
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).toContain("version=1");
+
+    replacement.open();
+    hello(replacement);
+    replacement.frame({ type: "flush", dirty: false, mtime_ns: MTIME, size: 6 });
+    await flushMicro();
+
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 1);
+    expect(view.state.doc.toString()).toBe("helloAB");
+    expect(tab.saved).toBe("helloAB");
     cleanup();
   });
 });
@@ -1901,12 +1969,12 @@ describe("connection-outage suppression", () => {
     scheduleAutosave(pane.id, t.id);
     await vi.advanceTimersByTimeAsync(1000);
     expect(writeSpy).not.toHaveBeenCalled();
-    // Heal: an unresolved old push requires a fresh authority snapshot
-    // before the buffered edit is offered again.
+    // Heal with the original pending lineage intact; the versioned dial
+    // can still receive the authority snapshot below.
     await vi.advanceTimersByTimeAsync(2000);
     const healed = lastSocket();
     healed.open();
-    expect(healed.url).not.toContain("version=");
+    expect(healed.url).toContain("version=0");
     healed.frame(snap("hello"));
     await flushMicro();
     expect(t.doc?.state).toBe("attached");
@@ -2147,7 +2215,7 @@ describe("save funnel", () => {
     expect(write, "socket close cannot settle the claim").not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(500);
     const back = lastSocket();
-    expect(back.url).not.toContain("version=");
+    expect(back.url).toContain("version=0");
     back.open();
     back.frame(snap("hello", 0));
     await flushMicro();
@@ -2474,7 +2542,7 @@ describe("save funnel", () => {
     sock.drop();
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
 
