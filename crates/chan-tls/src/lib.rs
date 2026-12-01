@@ -1,20 +1,8 @@
 //! The TLS trust decision chan's Rust clients share.
 //!
-//! [`client_config`] supplies certificate verification for the desktop's HTTP
-//! clients, its WebSocket feeds and `cs tunnel` sockets, its updater, the
-//! devserver's tunnel dial, the CLI's self-update and `chan metrics --url`,
-//! the model downloader and the gateway's WireGuard agent. A server one of
-//! them trusts is trusted by all of them.
+//! [`client_config`] supplies certificate verification for the desktop's HTTP clients, WebSocket feeds, `cs tunnel` sockets and updater, the devserver's tunnel dial, the mobile app's gateway clients and window feeds, the CLI's self-update and `chan metrics --url`, the model downloader and the gateway's WireGuard agent. A server one of them trusts is trusted by all of them.
 //!
-//! The decision depends on the platform. On macOS and Windows the operating
-//! system verifies each chain, through `rustls-platform-verifier`, so a CA
-//! installed in the keychain or the certificate store verifies and a root the
-//! system distrusts is distrusted. Elsewhere WebPKI verifies against system
-//! roots beside the Mozilla roots `webpki-roots` carries. Android reads its
-//! system CA directory and checks removal markers, excluding user-added
-//! CAs; other Unixes use `rustls-native-certs`. The bundled roots remain the
-//! floor even when the system bundle is empty or missing. Nothing here can
-//! turn verification off or pin a certificate.
+//! The decision depends on the platform. On iOS, macOS and Windows the operating system verifies each chain through `rustls-platform-verifier`, so a CA fully trusted in Apple's trust settings or installed in the Windows certificate store verifies, and system distrust applies. Elsewhere WebPKI verifies against system roots beside the Mozilla roots `webpki-roots` carries. Android reads its system CA directory and checks removal markers, excluding user-added CAs; other Unixes use `rustls-native-certs`. The bundled roots remain the floor even when the system bundle is empty or missing. Nothing here can turn verification off or pin a certificate.
 
 use std::sync::{Arc, OnceLock};
 
@@ -24,7 +12,10 @@ use rustls::ClientConfig;
 
 #[cfg(any(
     target_os = "android",
-    all(test, not(any(target_os = "macos", target_os = "windows")))
+    all(
+        test,
+        not(any(target_os = "ios", target_os = "macos", target_os = "windows"))
+    )
 ))]
 mod android;
 
@@ -99,7 +90,7 @@ fn verifier() -> Result<Arc<dyn ServerCertVerifier>, Error> {
     Ok(Arc::clone(VERIFIER.get_or_init(|| built)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))]
 mod platform {
     use std::sync::Arc;
 
@@ -124,7 +115,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
 mod platform {
     use std::sync::Arc;
 
@@ -431,17 +422,17 @@ mod tests {
     use crate::support;
 
     #[test]
-    fn a_server_under_a_ca_in_neither_store_fails_the_handshake() {
+    fn a_server_under_an_untrusted_ca_fails_the_handshake() {
         let ca = support::ca("chan-tls refused test CA");
         let leaf = support::leaf(&ca);
         let error = support::handshake(client_config().unwrap(), &leaf)
             .expect_err("the config client_config returns refuses an unknown CA");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
         assert_eq!(
             error,
             TlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
         );
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))]
         assert!(
             matches!(error, TlsError::InvalidCertificate(_)),
             "{error:?}"
@@ -459,13 +450,13 @@ mod tests {
                 &[],
                 UnixTime::now(),
             )
-            .expect_err("a CA in neither store verifies nothing");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            .expect_err("an untrusted CA verifies nothing");
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
         assert_eq!(
             error,
             TlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
         );
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))]
         assert!(
             matches!(error, TlsError::InvalidCertificate(_)),
             "{error:?}"
@@ -489,7 +480,7 @@ mod tests {
         assert_eq!(sink.alpn_offers(), [["h2", "http/1.1"]]);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
     mod system_bundle {
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Duration;
