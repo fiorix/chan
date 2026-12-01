@@ -58,7 +58,6 @@
     clearTerminalSession,
     ensureTerminalKeyboardProtocol,
     setTerminalKeyboardProtocolGeneration,
-    isTerminalKeyboardProtocolGeneration,
     dismissTerminalEnvironmentPrompt,
     failTerminalMetadataRename,
     failTerminalSecretMasking,
@@ -1938,7 +1937,7 @@
         // a cut replay can restore, and before any new negotiation arrives.
         const protocolGeneration = tab.keyboardProtocolGeneration;
         const resetFreshProtocol = firstOnDial && liveResumeGeneration === undefined &&
-          (!isTerminalKeyboardProtocolGeneration(protocolGeneration) || protocolGeneration !== frame.generation);
+          protocolGeneration !== frame.generation;
         if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
         // A cut replay restores its validated starting protocol. A changed
         // echoed generation takes the state after the server's reset. A
