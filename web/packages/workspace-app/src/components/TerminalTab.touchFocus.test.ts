@@ -4,17 +4,22 @@
 // Mobile activation needs the input; mounting alone keeps the host target.
 
 import { mount, tick, unmount } from "svelte";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 vi.mock("../terminal/backend", async (importOriginal) =>
   (await import("../__tests__/ghosttyTab")).ghosttyBackendModule(importOriginal));
 
 import TerminalTab from "./TerminalTab.svelte";
+import Terminals from "./Terminals.svelte";
 import { ghosttyTextarea, holdGhosttyLoads, openedGhostty } from "../__tests__/ghosttyTab";
-import { installTerminalDom, resetTerminals, seatTerminals, terminalTab } from "../__tests__/terminalTab";
+import {
+  attach, installTerminalDom, output, receive, resetTerminals, seatTerminals,
+  sentFrames, TerminalSocket, terminalTab,
+} from "../__tests__/terminalTab";
 import { terminalStatusProps } from "../__tests__/terminalStatusProps.svelte";
 import { bumpTabFocusPulse, type TerminalTab as TerminalTabState } from "../state/tabs.svelte";
 import { resetSurveysForTest, showSurvey } from "../state/survey.svelte";
+import { terminalLayer, terminalRelocations } from "../state/terminalDock.svelte";
 
 installTerminalDom();
 
@@ -90,19 +95,162 @@ describe("terminal activation focus", () => {
     else expect(focusInput).not.toHaveBeenCalled();
   });
 
-  test.each(["tab", "pane", "pulse"] as const)("touch %s selection while loading focuses the input when ready", async (selection) => {
+  test.each(["tab", "pane"] as const)("touch %s selection while loading focuses the input when ready", async (selection) => {
     const release = holdGhosttyLoads();
     const [tab] = seatTerminals([terminalTab()]);
-    const live = mountTab(tab!, { active: selection !== "tab", focused: selection === "pulse" });
+    const live = mountTab(tab!, { active: selection !== "tab", focused: false });
     await settle();
     expect(live.host.querySelector("textarea"), "the widget is still loading").toBeNull();
-    if (selection === "pulse") bumpTabFocusPulse();
-    else Object.assign(live.props, { active: true, focused: true });
+    Object.assign(live.props, { active: true, focused: true });
     await settle();
     release();
     const term = await openedGhostty(live.target);
     await settle();
     expect(document.activeElement).toBe(ghosttyTextarea(term));
+  });
+
+  test("a touch cover pulse while loading keeps the cold mount on the host", async () => {
+    const release = holdGhosttyLoads();
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!);
+    await settle();
+    bumpTabFocusPulse();
+    await settle();
+    release();
+    await openedGhostty(live.target);
+    await settle();
+    expect(document.activeElement).toBe(live.host);
+  });
+
+  test("a second non-activation ask while loading keeps the input preference", async () => {
+    const release = holdGhosttyLoads();
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!, { active: false, focused: false });
+    await settle();
+    Object.assign(live.props, { active: true, focused: true });
+    await settle();
+    // A layout update clones the tab without activating it again.
+    live.props.tab = { ...live.props.tab };
+    await settle();
+    expect(live.host.querySelector("textarea")).toBeNull();
+    release();
+    const term = await openedGhostty(live.target);
+    await settle();
+    expect(document.activeElement).toBe(ghosttyTextarea(term));
+  });
+
+  test.each([true, false])("host resume preserves the input only on touch: %s", async (touch) => {
+    if (!touch) vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!);
+    const term = await openedGhostty(live.target);
+    await settle();
+    const input = ghosttyTextarea(term);
+    input.focus();
+    const blurred = vi.fn();
+    input.addEventListener("blur", blurred);
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect(blurred).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(touch ? input : live.host);
+  });
+
+  test("a seeded prompt's after-wait keeps the touch input", async () => {
+    const [tab] = seatTerminals([terminalTab({ seedInput: "notes.md" })]);
+    const live = mountTab(tab!);
+    const term = await openedGhostty(live.target);
+    await vi.waitFor(() => expect(TerminalSocket.all).toHaveLength(1));
+    const socket = TerminalSocket.all[0]!;
+    await attach(socket);
+    await receive(socket, { type: "ready", cols: 80, rows: 24 });
+    await settle();
+    const input = ghosttyTextarea(term);
+    input.focus();
+    await output(socket, "$ ");
+    await vi.waitFor(() => expect(sentFrames(socket)).toContainEqual({ type: "input", data: " notes.md\x01" }));
+    await settle();
+    expect(document.activeElement).toBe(input);
+  });
+
+  test("a pane relocation returns the keyboard to the touch input", async () => {
+    const firstLayer = document.createElement("div");
+    const nextLayer = document.createElement("div");
+    document.body.append(firstLayer, nextLayer);
+    const releaseFirst = terminalLayer("terminal-test-pane")(firstLayer);
+    if (releaseFirst) onTestFinished(releaseFirst);
+    const [tab] = seatTerminals([terminalTab()]);
+    const target = document.createElement("div");
+    document.body.append(target);
+    mounted.push(mount(Terminals, { target }));
+    const term = await openedGhostty(firstLayer);
+    await settle();
+    const input = ghosttyTextarea(term);
+    input.focus();
+    const before = terminalRelocations(tab!.id);
+    // Browsers drop focus on reparenting; jsdom needs the blur explicitly.
+    input.blur();
+    const releaseNext = terminalLayer("terminal-test-pane")(nextLayer);
+    if (releaseNext) onTestFinished(releaseNext);
+    await settle();
+    expect(nextLayer.contains(term.element!)).toBe(true);
+    expect(terminalRelocations(tab!.id)).toBe(before + 1);
+    expect(document.activeElement).toBe(input);
+  });
+
+  test("an in-window tab clone keeps the touch input", async () => {
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!);
+    const term = await openedGhostty(live.target);
+    await settle();
+    const input = ghosttyTextarea(term);
+    input.focus();
+    live.props.tab = { ...live.props.tab };
+    await settle();
+    expect(document.activeElement).toBe(input);
+  });
+
+  test.each(["cold", "hidden", "input", "host"] as const)("a touch cover pulse restores the last target: %s", async (last) => {
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!);
+    const term = await openedGhostty(live.target);
+    await settle();
+    const input = ghosttyTextarea(term);
+    expect(document.activeElement).toBe(live.host);
+    if (last !== "cold") {
+      input.focus();
+      await settle();
+      if (last === "hidden") {
+        live.target.querySelector<HTMLButtonElement>('[aria-label="Hide keyboard"]')!.click();
+        await settle();
+        expect(document.activeElement).toBe(document.body);
+      } else if (last === "host") live.host.focus();
+    }
+    const cover = document.createElement("button");
+    document.body.append(cover);
+    cover.focus();
+    await settle();
+    cover.remove();
+    bumpTabFocusPulse();
+    await settle();
+    expect(document.activeElement).toBe(last === "input" ? input : live.host);
+  });
+
+  test("a mobile bar key outside the host refocuses the input", async () => {
+    const [tab] = seatTerminals([terminalTab()]);
+    const live = mountTab(tab!);
+    const term = await openedGhostty(live.target);
+    await settle();
+    const input = ghosttyTextarea(term);
+    input.focus();
+    await settle();
+    const ctrl = live.target.querySelector<HTMLButtonElement>('[data-mobile-key="ctrl"]')!;
+    ctrl.focus();
+    await settle();
+    expect(document.activeElement).toBe(ctrl);
+    expect(live.host.contains(document.activeElement)).toBe(false);
+    ctrl.click();
+    await settle();
+    expect(document.activeElement).toBe(input);
   });
 
   test("a touch terminal left in the background never takes focus", async () => {

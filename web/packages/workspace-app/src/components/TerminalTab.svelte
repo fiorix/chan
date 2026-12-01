@@ -260,10 +260,16 @@
     return !mayFocus(host ?? null);
   }
 
+  // Only activation can raise a new keyboard. Other touch refocus requests
+  // keep the input that last held it, until Hide keyboard clears that choice.
+  function shouldFocusTerminalInput(activated = false): boolean {
+    return mobileTouchHost && (activated || terminalInputWasLast);
+  }
+
   function focusTerminal(preferInput = false): void {
     if (keyboardHeld()) return;
     if (opened) {
-      if (preferInput && mobileTouchHost) focusTerminalInput();
+      if (shouldFocusTerminalInput(preferInput)) focusTerminalInput();
       else opened.term.focus();
     } else loadFailureCard?.takeKeyboard();
   }
@@ -627,6 +633,7 @@
   let startAttempt = 0;
   let mobileTouchHost = $state(isMobileTouchHost());
   let terminalInputFocused = $state(false);
+  let terminalInputWasLast = false;
   let ctrlMode = $state<LatchMode>("off");
   let altMode = $state<LatchMode>("off");
   // Rows built up by wheel input the app owns (see handleGhosttyWheel).
@@ -733,9 +740,9 @@
   });
 
   // Mount keeps the host as its focus target so it cannot summon a soft
-  // keyboard. A later pane selection or tab pulse may focus the input.
+  // keyboard. Only a later focused transition activates the input; a pulse
+  // restores whichever terminal target last held the keyboard.
   let wasFocused = untrack(() => focused);
-  let lastFocusPulse = untrack(() => tabFocusPulse.value);
   $effect(() => {
     // Read the global tab-focus pulse so this effect re-runs on
     // chord-driven tab switches (Cmd+Shift+[/], Ctrl+Alt+1..9).
@@ -743,10 +750,9 @@
     // via chord doesn't pull keyboard focus reliably: the editor's
     // contenteditable retains the DOM focus and the next keystroke
     // damages the doc.
-    const pulse = tabFocusPulse.value;
-    const activated = focused && (!wasFocused || pulse !== lastFocusPulse);
+    tabFocusPulse.value;
+    const activated = focused && !wasFocused;
     wasFocused = focused;
-    lastFocusPulse = pulse;
     if (!focused) return;
     // The pane gaining focus runs the same fit + repaint recovery the
     // blur / active-flip paths use so WKWebView redraws any rows left
@@ -1084,6 +1090,7 @@
         return;
       }
       const holder = document.activeElement;
+      const preferInput = shouldFocusTerminalInput();
       // ghostty-web focuses the host element it opened in, and focus() on
       // the element that is already document.activeElement is a DOM no-op,
       // so the refocus below re-arms nothing when WKWebView kept the
@@ -1094,7 +1101,7 @@
       if (holder instanceof HTMLElement && host?.contains(holder)) {
         holder.blur();
       }
-      focusTerminal();
+      focusTerminal(preferInput);
     });
   }
 
@@ -2381,6 +2388,7 @@
     ctrlMode = "off";
     altMode = "off";
     terminalInputFocused = false;
+    terminalInputWasLast = false;
     opened?.term.blur();
   }
 
@@ -2398,6 +2406,7 @@
     // blur.
     untrack(() => {
       if (hasFocus) {
+        terminalInputWasLast = e.target === host?.querySelector("textarea");
         mobileTouchHost = isMobileTouchHost();
         terminalInputFocused = true;
       } else if (!staysWithinTerminalInput(e.relatedTarget)) {
@@ -2629,6 +2638,7 @@
     opened?.dispose();
     opened = null;
     terminalInputFocused = false;
+    terminalInputWasLast = false;
     ctrlMode = "off";
     altMode = "off";
     for (const effect of attachReplay.reset()) applyReplayEffect(effect);
