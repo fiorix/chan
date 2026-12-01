@@ -341,10 +341,16 @@ export class DocSession {
   private firstAttachUnknownPush = false;
   private snapshotSocket: WebSocket | null = null;
   /// True on a fresh dial (`version === undefined`) until that socket's
-  /// initial snapshot has been adopted. Every pump entry point, view attach,
-  /// and flush waiter holds while this is set so edits cannot push before
-  /// snapshot adoption and lose their collab clientID when the snapshot lands.
+  /// initial snapshot has been adopted. Holds every pump entry point,
+  /// first-attach judgment, promotion, and flush waiter so edits cannot push
+  /// before snapshot adoption and lose their collab clientID when the snapshot
+  /// lands. Normal remounts (`firstAttachBase === null`) still bind collab
+  /// against the confirmed shadow so the snapshot can three-way rebase them.
   private awaitingInitialSnapshot = false;
+  /// True when a save during `awaitingInitialSnapshot` withheld the tab's
+  /// classic fallback with no actual unresolved push on the wire, so degrading
+  /// at the snapshot timeout or permanent stop releases that hold-only gate.
+  private holdWithheldSave = false;
   /// Authority-side dirty flag, tracked from snapshot/updates/flush
   /// frames so `flush()` can resolve immediately when there is nothing
   /// unflushed.
@@ -580,11 +586,28 @@ export class DocSession {
     }
   }
 
+  /// True while a fresh dial is waiting for its initial snapshot.
+  isAwaitingInitialSnapshot(): boolean {
+    return this.awaitingInitialSnapshot;
+  }
+
+  /// Remember that the save hold during `awaitingInitialSnapshot` came from
+  /// the snapshot wait rather than an actual unresolved push on the wire.
+  noteHoldWithheldSave(): void {
+    if (!this.pushOutcomeUnresolved && !this.tab.unresolvedLivePush) {
+      this.holdWithheldSave = true;
+    }
+  }
+
   /// Stop the live push pump and consider the classic autosave + CAS
   /// path once any old push is answered. The last flush token is stamped
   /// on the tab. A socket-down degrade heals through background
   /// reconnects; a socket-open degrade heals after a guarded classic save.
   degrade(): void {
+    if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
+      this.holdWithheldSave = false;
+      clearUnresolvedLiveSave(this.tab);
+    }
     if (this.status === "degraded" || this.status === "off") return;
     this.setStatus("degraded");
   }
@@ -783,7 +806,8 @@ export class DocSession {
   }
 
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
-    if (!this.haveSnapshot || this.awaitingInitialSnapshot) return;
+    if (!this.haveSnapshot) return;
+    if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
       if (decision === "hold") return;
@@ -1177,6 +1201,10 @@ export class DocSession {
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume.
+        if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
+          this.holdWithheldSave = false;
+          clearUnresolvedLiveSave(this.tab);
+        }
         this.endFirstAttachChoice();
         this.retryStopped = true;
         this.setStatus("off");
@@ -1257,6 +1285,8 @@ export class DocSession {
     this.haveSnapshot = true;
     this.snapshotSocket = this.ws;
     this.awaitingInitialSnapshot = false;
+    const wasHoldWithheld = this.holdWithheldSave;
+    this.holdWithheldSave = false;
     // A same-socket snapshot or a push owned by this socket precedes or rides
     // on this socket and cannot be retired by its snapshot. A fresh socket
     // starts a new authority epoch; only an earlier socket's unresolved push
@@ -1301,6 +1331,10 @@ export class DocSession {
       // Shadow-only session (editor between mounts): the snapshot is
       // fully absorbed; the next bindView attaches against it.
       this.promoteIfChannelUp();
+    }
+    if (wasHoldWithheld && !this.serverDirty && !this.pushOutcomeUnresolved &&
+        this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
+      clearUnresolvedLiveSave(this.tab);
     }
     this.checkFlushWaiters();
   }
@@ -1443,6 +1477,7 @@ export class DocSession {
     }
     if (!this.serverDirty && !this.pushOutcomeUnresolved && this.allLocalConfirmed() &&
         lf(this.tab.content) === this.shadowText.toString()) {
+      this.holdWithheldSave = false;
       clearUnresolvedLiveSave(this.tab);
     }
     this.checkFlushWaiters();
@@ -1635,6 +1670,10 @@ registerLiveSessionKind({
       return "refused";
     }
     if (await session.flush()) return "saved";
+    if (session.ownsSaves() && session.isAwaitingInitialSnapshot()) {
+      session.noteHoldWithheldSave();
+      return "unresolved";
+    }
     session.degrade();
     // Degrade stops new pushes. Only an answer to the pending push
     // permits a classic PUT; silence leaves the buffer unsaved.
