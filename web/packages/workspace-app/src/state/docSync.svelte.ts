@@ -1384,14 +1384,15 @@ export class DocSession {
     let hold = this.firstAttachChoice;
     try { flushTabEdits([this.tab]); } catch { hold = true; }
     const local = this.view?.state.doc.toString() ?? lf(this.tab.content);
+    // With one authority, a changed base version or text rules out the old batch.
+    const batchBaseChanged = batch !== null &&
+      (f.version !== batch.baseVersion || f.doc !== batch.baseText);
     let pendingOverride: ChangeSet | null | undefined;
     if (batch && !batch.echoed && !sameSocket && !pushOwnedByThisSocket) {
-      if (f.version === batch.baseVersion) {
-        keepState = f.doc === batch.baseText && this.hasBatchLineage();
+      if (!batchBaseChanged) {
+        keepState = this.hasBatchLineage();
         hold ||= !keepState;
       } else if (f.doc === local || f.doc === batch.baseText || f.doc === batch.sentText) {
-        // Versions never decrease within an authority. A lower snapshot
-        // belongs to a new incarnation that cannot receive the old batch.
         pendingOverride = textChange(f.doc, local);
       } else {
         hold = true;
@@ -1427,7 +1428,7 @@ export class DocSession {
       this.discardedVersion = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
-    if (batch && f.version !== batch.baseVersion) this.batch = null;
+    if (batchBaseChanged) this.batch = null;
     this.holdWithheldSave = false;
     // A snapshot cannot acknowledge a request on its own socket. A retired
     // sender may still deliver at the old version, so its unresolved batch
