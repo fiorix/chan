@@ -12,6 +12,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$REPO/$TARGET_DIR" ;;
+esac
 
 SKIP_BUILD=0
 PROBE_RED=0
@@ -136,8 +141,8 @@ if [ -z "$UDID" ]; then
     exit 2
 fi
 
-mkdir -p "$REPO/target/e2e-ios"
-WORK="$(mktemp -d "$REPO/target/e2e-ios/sim-smoke.XXXXXX")"
+mkdir -p "$TARGET_DIR/e2e-ios"
+WORK="$(mktemp -d "$TARGET_DIR/e2e-ios/sim-smoke.XXXXXX")"
 mkdir -p "$WORK/chan-home"
 
 MOCK_PID=""
@@ -275,7 +280,11 @@ if ! (cd "$REPO" && cargo build --manifest-path "$REPO/Cargo.toml" --locked -p c
     echo "verdict tier4 sim-wg-peer 2 PREREQ failed to build wg-peer"
     exit 2
 fi
-WG_PEER_BIN="$REPO/target/debug/examples/wg-peer"
+WG_PEER_BIN="$TARGET_DIR/debug/examples/wg-peer"
+if [ ! -x "$WG_PEER_BIN" ]; then
+    echo "verdict tier4 sim-wg-peer 2 PREREQ wg-peer binary missing at $WG_PEER_BIN"
+    exit 2
+fi
 KEY_PUB="$(node -e '
 const { generateKeyPairSync } = require("node:crypto");
 const { publicKey } = generateKeyPairSync("x25519");

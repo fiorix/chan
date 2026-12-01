@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain } from "./is-main.mjs";
 
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const text = (path) => readFileSync(path, "utf8");
@@ -152,7 +152,7 @@ function main([command, ...args]) {
     }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     try { main(process.argv.slice(2)); } catch (error) {
         // Assertions can contain private bytes; only explicit messages leave the reader.
         console.error(`wireguard-enrollment-oracle: ${error.message.split("\n")[0]}`);

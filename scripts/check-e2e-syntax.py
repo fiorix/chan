@@ -12,12 +12,19 @@ files gates nothing.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# `pathToFileURL(process.argv[1]) === import.meta.url` breaks when invoked
+# through a symlinked path (such as macOS /tmp -> /private/tmp) because Node
+# canonicalizes import.meta.url while process.argv[1] keeps the symlink, making
+# an oracle silently exit 0. Use scripts/e2e/is-main.mjs instead.
+RAW_MAIN_GUARD = re.compile(r"pathToFileURL\([^;\n]*process\.argv\[1\]")
 
 # Each entry is a directory, a glob, and the reason the directory is gated,
 # so a failure names what the file is for rather than only where it sits.
@@ -73,9 +80,20 @@ def main() -> int:
             rel = path.relative_to(ROOT)
             print(f"{rel}: {what}", file=sys.stderr)
             sys.stderr.write(result.stderr)
+        elif path.suffix == ".mjs":
+            text = path.read_text(encoding="utf-8")
+            if RAW_MAIN_GUARD.search(text):
+                failures += 1
+                rel = path.relative_to(ROOT)
+                print(
+                    f"{rel}: raw pathToFileURL(process.argv[1]) main guard breaks "
+                    "through symlinks; use isMain(import.meta.url) from "
+                    "scripts/e2e/is-main.mjs",
+                    file=sys.stderr,
+                )
     if failures:
         print(
-            f"error: node --check failed for {failures} of {len(files)} files",
+            f"error: e2e-check failed for {failures} of {len(files)} files",
             file=sys.stderr,
         )
         return 1

@@ -12,7 +12,7 @@ import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 const DEFAULT_USER_ID = "11111111-1111-4111-8111-111111111111";
 const DEFAULT_DEVSERVER_ID = "0123456789abcdef0001";
@@ -786,7 +786,7 @@ export function createAndroidMockGateway({
     };
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     const args = process.argv.slice(2);
     let tlsCert = null;
     let tlsKey = null;
