@@ -1476,8 +1476,8 @@
           const started = lastPaneCloseStartedWindow;
           lastPaneCloseStartedWindow = false;
           // The empty-window effect skips transitions while any last-pane
-          // close is in flight so it cannot double-close alongside
-          // closeWindowFromLastPane. Re-check once the last one ends in case
+          // close is in flight so it cannot double-close alongside an
+          // explicit close. Re-check once the last one ends in case
           // the window emptied under a cancelled prompt without starting a
           // close. A native refusal must leave the window open.
           if (!started && !refused && shouldCloseEmptiedStandaloneDesktopWindow()) {
@@ -1491,9 +1491,7 @@
     void killActivePaneAsync(opts);
   }
   async function closeEmptyPaneWindow(): Promise<void> {
-    // Capture the close's move-out intent before yielding to the native guard.
     // The empty-window effect must not discard while that answer is pending.
-    const movedOut = consumeLastMovedOutSession();
     lastPaneCloseInFlight += 1;
     try {
       const refusal = await closeWindowRefusal();
@@ -1501,8 +1499,9 @@
         setTransientStatus(refusal);
         return;
       }
+      if (hasAnyTab() || leafPaneCount() !== 1) return;
       lastPaneCloseStartedWindow = true;
-      await closeEmptiedWindow({ movedOut });
+      await closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
     } finally {
       lastPaneCloseInFlight -= 1;
       if (lastPaneCloseInFlight === 0) lastPaneCloseStartedWindow = false;
@@ -1523,8 +1522,8 @@
     if (leafPaneCount() <= 1) {
       if (isTauriDesktop()) {
         // A user-initiated close of an empty window (Cmd+W / ^W / ^D) is an
-        // intentional DISCARD: delete its blob synchronously before the host
-        // destroys the window, so it never lingers in `cs window list`. Suppress
+        // intentional DISCARD: once the native guard allows it, delete its blob
+        // before asking the host to close, so it leaves `cs window list`. Suppress
         // the reap if the window emptied via a terminal move-out (the moved PTY
         // must survive in the target window). (Restored-empty windows survive a
         // RESTART via the persisted record + the native-close bury, not by
