@@ -41,13 +41,6 @@ const REQUIRED_BACKUP_DOMAINS = [
     "device_sharedpref",
 ];
 
-const ALLOWED_EXPORTED_ACTIVITIES = new Set([
-    ".MainActivity",
-    "app.chan.android.MainActivity",
-    ".AuthCallbackActivity",
-    "app.chan.android.AuthCallbackActivity",
-]);
-
 const ALLOWED_DUMP_RECEIVERS = new Set(["androidx.profileinstaller.ProfileInstallReceiver"]);
 const ANDROIDX_DYNAMIC_RECEIVER_PERM = "app.chan.android.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION";
 const SIGNATURE_PROTECTION_LEVEL = 0x2;
@@ -182,7 +175,11 @@ export function verifyApkManifestTree(xmlTreeText, { requireRelease = false } = 
     assert.ok(getAttr(app, "networkSecurityConfig") !== undefined, "built APK missing networkSecurityConfig");
     assert.ok(getAttr(app, "dataExtractionRules") !== undefined, "built APK missing dataExtractionRules");
     if (requireRelease) {
-        assert.notEqual(getAttr(app, "debuggable"), true, "release APK must not set android:debuggable=true");
+        const debuggable = getAttr(app, "debuggable");
+        assert.ok(
+            debuggable === undefined || debuggable === false,
+            `release APK must not set android:debuggable=${JSON.stringify(debuggable)}`,
+        );
     }
 
     let mainActivity = null;
@@ -193,6 +190,10 @@ export function verifyApkManifestTree(xmlTreeText, { requireRelease = false } = 
         if (!["activity", "activity-alias", "service", "receiver", "provider"].includes(tag)) continue;
         const name = String(getAttr(child, "name") ?? "");
         const exported = getAttr(child, "exported");
+        assert.ok(
+            exported === undefined || typeof exported === "boolean",
+            `built APK ${tag} ${name} must declare boolean android:exported, not ${JSON.stringify(exported)}`,
+        );
         const hasIntentFilter = childrenByTag(child, "intent-filter").length > 0;
         const effectivelyExported = exported === true || (exported === undefined && hasIntentFilter);
 
@@ -259,9 +260,6 @@ export function verifyApkManifestTree(xmlTreeText, { requireRelease = false } = 
     const exportedActivities = app.children
         .filter((c) => c.tag === "activity" && getAttr(c, "exported") === true)
         .map((c) => String(getAttr(c, "name")));
-    for (const act of exportedActivities) {
-        assert.ok(ALLOWED_EXPORTED_ACTIVITIES.has(act), `unexpected exported activity: ${act}`);
-    }
 
     return {
         permissions,
@@ -436,6 +434,11 @@ export function verifyEmulatorVerdicts(
 export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) {
     assert.ok(ledger && typeof ledger === "object" && !Array.isArray(ledger), "ledger must be a JSON object");
     assert.ok(Array.isArray(ledger.authorizeCalls) && ledger.authorizeCalls.length > 0, "ledger missing authorizeCalls");
+    assert.equal(
+        ledger.authorizeCalls[0]?.has_wg_key,
+        true,
+        `primary Android authorize call must carry a WireGuard public key (got ${JSON.stringify(ledger.authorizeCalls[0]?.has_wg_key)})`,
+    );
     for (const call of ledger.authorizeCalls) {
         assert.equal(call.redirect_uri, "chan://auth/callback", `bad authorize redirect_uri: ${call.redirect_uri}`);
         assert.equal(call.code_challenge_method, "S256", `authorize must require PKCE S256 (got ${call.code_challenge_method})`);
@@ -445,9 +448,15 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
         );
     }
     assert.ok(
-        Array.isArray(ledger.redeemCalls) && ledger.redeemCalls.some((r) => r && r.matched === true),
+        Array.isArray(ledger.redeemCalls) && ledger.redeemCalls.length > 0,
         "ledger missing successful PKCE redeem",
     );
+    for (const redeem of ledger.redeemCalls) {
+        assert.ok(
+            redeem && redeem.code_present === true && redeem.matched === true,
+            `ledger contains unmatched or forged PKCE redeem: ${JSON.stringify(redeem)}`,
+        );
+    }
     assert.ok(Array.isArray(ledger.entryCalls) && ledger.entryCalls.length > 0, "ledger missing /_chan/entry calls");
     assert.ok(Array.isArray(ledger.navigations) && ledger.navigations.length > 0, "ledger missing remote navigations");
     assert.equal(
@@ -456,20 +465,31 @@ export function verifyEmulatorLedger(ledger, { libraryId = "lib-e2e001" } = {}) 
         "ledger missing numeric tenantDirectHits counter",
     );
     assert.equal(ledger.tenantDirectHits, 0, `protected tenant received direct non-WireGuard hits: ${ledger.tenantDirectHits}`);
-    assert.ok(
-        typeof ledger.tenantWgHits === "number" && ledger.tenantWgHits > 0,
-        `ledger missing WireGuard tenant arrival hits (got ${ledger.tenantWgHits})`,
+    assert.equal(typeof ledger.tenantWgHits, "number", "ledger missing numeric tenantWgHits counter");
+    assert.ok(Array.isArray(ledger.tenantRequests), "ledger missing tenantRequests array");
+    const nonWgTenantReqs = ledger.tenantRequests.filter((r) => !r || r.transport !== "wireguard");
+    assert.equal(
+        nonWgTenantReqs.length,
+        0,
+        `ledger.tenantRequests contains non-WireGuard tenant request(s): ${JSON.stringify(nonWgTenantReqs[0])}`,
     );
     assert.ok(
-        Array.isArray(ledger.tenantRequests) &&
-            ledger.tenantRequests.some(
-                (r) => r && r.method === "POST" && r.path === "/_chan/entry" && r.transport === "wireguard",
-            ),
+        ledger.tenantRequests.some((r) => r.method === "POST" && r.path === "/_chan/entry"),
         "ledger missing WireGuard tenant POST /_chan/entry exchange",
+    );
+    assert.equal(
+        ledger.tenantWgHits,
+        ledger.tenantRequests.length,
+        `ledger.tenantWgHits (${ledger.tenantWgHits}) must match WireGuard tenantRequests count (${ledger.tenantRequests.length})`,
     );
 
     for (const nav of ledger.navigations) {
         assert.ok(nav && typeof nav.url === "string" && nav.url.length > 0, "navigation entry missing url");
+        assert.equal(
+            nav.transport,
+            "wireguard",
+            `protected navigation must arrive over WireGuard transport (got ${JSON.stringify(nav.transport)} for ${nav.url})`,
+        );
         const w = nav.params?.w;
         assert.ok(typeof w === "string" && w.length > 0, `navigation missing w param: ${nav.url}`);
         assert.equal(nav.params?.client_name, undefined, `client_name must be omitted on non-tmux nav: ${nav.url}`);
@@ -503,18 +523,48 @@ export const EXPECTED_IME_CASES = {
     O11: "\x01\x02",
 };
 
-export function verifyPtyByteCapture(jsonlText, { expectedCases = EXPECTED_IME_CASES } = {}) {
+export const ALLOWED_EXTRA_IME_CASES = ["N3-obs"];
+
+const PRIMARY_TAB_IME_CASES = new Set(["GboardTap", "O2", "O3", "O5", "O7", "O8", "O9"]);
+
+export function verifyPtyByteCapture(
+    jsonlText,
+    { expectedCases = EXPECTED_IME_CASES, allowedExtraCases = ALLOWED_EXTRA_IME_CASES } = {},
+) {
     const lines = String(jsonlText ?? "")
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l.length > 0);
     assert.ok(lines.length > 0, "pty-bytes.jsonl is empty");
 
+    const expectedNames = new Set(Object.keys(expectedCases));
+    const allowedExtras = new Set(allowedExtraCases);
+    const entries = lines.map((line) => JSON.parse(line));
+    const hasSessionIds = entries.some((entry) => entry && entry.sessionId !== undefined);
     const byCase = new Map();
-    for (const line of lines) {
-        const entry = JSON.parse(line);
+    const sessionsByCase = new Map();
+    for (const entry of entries) {
         const caseId = String(entry.case ?? "");
-        if (!caseId) continue;
+        assert.ok(
+            caseId.length > 0 && (expectedNames.has(caseId) || allowedExtras.has(caseId)),
+            `pty-bytes.jsonl contains unexpected stray case marker: ${JSON.stringify(caseId)}`,
+        );
+        if (hasSessionIds) {
+            assert.ok(
+                typeof entry.sessionId === "string" && entry.sessionId.length > 0,
+                `pty-bytes.jsonl entry for ${caseId} missing sessionId`,
+            );
+            const prevSession = sessionsByCase.get(caseId);
+            if (prevSession !== undefined) {
+                assert.equal(
+                    entry.sessionId,
+                    prevSession,
+                    `IME case ${caseId} split across multiple PTY sessions (${prevSession} vs ${entry.sessionId})`,
+                );
+            } else {
+                sessionsByCase.set(caseId, entry.sessionId);
+            }
+        }
         let text = "";
         if (typeof entry.hex === "string") {
             text = Buffer.from(entry.hex, "hex").toString("latin1");
@@ -522,6 +572,35 @@ export function verifyPtyByteCapture(jsonlText, { expectedCases = EXPECTED_IME_C
             text = entry.data;
         }
         byCase.set(caseId, (byCase.get(caseId) ?? "") + text);
+    }
+
+    if (hasSessionIds) {
+        let primarySession = undefined;
+        for (const primaryCase of PRIMARY_TAB_IME_CASES) {
+            if (sessionsByCase.has(primaryCase)) {
+                primarySession = sessionsByCase.get(primaryCase);
+                break;
+            }
+        }
+        if (primarySession !== undefined) {
+            for (const caseId of Object.keys(expectedCases)) {
+                const sess = sessionsByCase.get(caseId);
+                if (sess === undefined) continue;
+                if (PRIMARY_TAB_IME_CASES.has(caseId)) {
+                    assert.equal(
+                        sess,
+                        primarySession,
+                        `IME case ${caseId} arrived on unexpected PTY session ${sess} (expected ${primarySession})`,
+                    );
+                } else if (caseId === "O11") {
+                    assert.notEqual(
+                        sess,
+                        primarySession,
+                        `IME case O11 must arrive on the second terminal tab session, not ${primarySession}`,
+                    );
+                }
+            }
+        }
     }
 
     const summary = {};

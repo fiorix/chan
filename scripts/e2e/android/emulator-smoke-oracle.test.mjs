@@ -151,7 +151,7 @@ E: data-extraction-rules (line=2)
       A: path="." (Raw: ".")
 `;
 
-test("verifyApkManifestTree accepts clean debug APK and rejects AAR-merged permissions, weakened/missing dynamic permission, receivers, and release debuggable", () => {
+test("verifyApkManifestTree accepts clean debug APK and enforces permissions, flags, component exports, resource refs, and activity contracts", () => {
     const res = verifyApkManifestTree(GOOD_MANIFEST_TREE);
     assert.deepEqual(res.permissions, [
         "android.permission.INTERNET",
@@ -160,12 +160,28 @@ test("verifyApkManifestTree accepts clean debug APK and rejects AAR-merged permi
     assert.equal(res.debuggable, true);
 
     assert.throws(() => verifyApkManifestTree(GOOD_MANIFEST_TREE, { requireRelease: true }), /debuggable/);
+    const releaseFalse = GOOD_MANIFEST_TREE.replace("debuggable(0x0101000f)=(type 0x12)0xffffffff", "debuggable(0x0101000f)=(type 0x12)0x0");
+    assert.equal(verifyApkManifestTree(releaseFalse, { requireRelease: true }).debuggable, false);
+    const releaseRef = GOOD_MANIFEST_TREE.replace("debuggable(0x0101000f)=(type 0x12)0xffffffff", "debuggable(0x0101000f)=@0x7f040001");
+    assert.throws(() => verifyApkManifestTree(releaseRef, { requireRelease: true }), /debuggable/);
+
+    const missingInternet = GOOD_MANIFEST_TREE.replace(
+        /    E: uses-permission \(line=3\)[\s\S]*?"android\.permission\.INTERNET"\)\n/,
+        "",
+    );
+    assert.throws(() => verifyApkManifestTree(missingInternet), /INTERNET permission/);
 
     const extraPerm = GOOD_MANIFEST_TREE.replace(
         "E: application (line=6)",
         'E: uses-permission (line=5)\n      A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.permission.ACCESS_NETWORK_STATE"\n    E: application (line=6)',
     );
     assert.throws(() => verifyApkManifestTree(extraPerm), /disallowed permission/);
+
+    const extraDeclaredPerm = GOOD_MANIFEST_TREE.replace(
+        "E: application (line=6)",
+        'E: permission (line=5)\n      A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.EXTRA_PERM"\n      A: http://schemas.android.com/apk/res/android:protectionLevel(0x01010009)=(type 0x11)0x2\n    E: application (line=6)',
+    );
+    assert.throws(() => verifyApkManifestTree(extraDeclaredPerm), /unexpected permission/);
 
     const weakenedDynPerm = GOOD_MANIFEST_TREE.replace(
         "protectionLevel(0x01010009)=(type 0x11)0x2",
@@ -179,52 +195,394 @@ test("verifyApkManifestTree accepts clean debug APK and rejects AAR-merged permi
     );
     assert.throws(() => verifyApkManifestTree(missingDynDecl), /without a matching signature <permission>/);
 
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace("allowBackup(0x01010280)=(type 0x12)0x0", "allowBackup(0x01010280)=(type 0x12)0xffffffff")),
+        /allowBackup must be false/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace("usesCleartextTraffic(0x010104ec)=(type 0x12)0x0", "usesCleartextTraffic(0x010104ec)=(type 0x12)0xffffffff"),
+            ),
+        /usesCleartextTraffic must be false/,
+    );
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace(/.*networkSecurityConfig.*\n/, "")),
+        /missing networkSecurityConfig/,
+    );
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace(/.*dataExtractionRules.*\n/, "")),
+        /missing dataExtractionRules/,
+    );
+
+    const addToApp = (snippet) => `${GOOD_MANIFEST_TREE.trimEnd()}\n${snippet}\n`;
+
+    const extraExportedActivity = addToApp(
+        '      E: activity (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.DebugActivity"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+    );
+    assert.throws(() => verifyApkManifestTree(extraExportedActivity), /must not export extra activity/);
+
+    const implicitExportedActivity = addToApp(
+        '      E: activity (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.ImplicitActivity"\n        E: intent-filter (line=51)\n          E: action (line=52)\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.VIEW"',
+    );
+    assert.throws(() => verifyApkManifestTree(implicitExportedActivity), /must not export extra activity/);
+
+    const exportedAlias = addToApp(
+        '      E: activity-alias (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.MainAlias"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+    );
+    assert.throws(() => verifyApkManifestTree(exportedAlias), /must not export activity-alias/);
+
+    const exportedService = addToApp(
+        '      E: service (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.BgService"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+    );
+    assert.throws(() => verifyApkManifestTree(exportedService), /must not export service/);
+
+    const unexportedVpnService = addToApp(
+        '      E: service (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.TunnelService"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0x0\n        E: intent-filter (line=51)\n          E: action (line=52)\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.net.VpnService"',
+    );
+    assert.throws(() => verifyApkManifestTree(unexportedVpnService), /must not declare VpnService/);
+
+    const privateProvider = addToApp(
+        '      E: provider (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="androidx.startup.InitializationProvider"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0x0',
+    );
+    verifyApkManifestTree(privateProvider);
+
+    const exportedProvider = addToApp(
+        '      E: provider (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.LeakProvider"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+    );
+    assert.throws(() => verifyApkManifestTree(exportedProvider), /must not export provider/);
+
+    for (const [tag, refVal] of [
+        ["activity", "@0x7f040001"],
+        ["activity", "(type 0x1)0x7f040001"],
+        ["service", "@0x7f040001"],
+        ["receiver", "@0x7f040001"],
+        ["provider", "@0x7f040001"],
+        ["activity-alias", "@0x7f040001"],
+    ]) {
+        const resRefComponent = addToApp(
+            `      E: ${tag} (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.ResRefComp"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=${refVal}`,
+        );
+        assert.throws(() => verifyApkManifestTree(resRefComponent), /must declare boolean android:exported/);
+    }
+
     const unguardedReceiver = GOOD_MANIFEST_TREE.replace(
         'A: http://schemas.android.com/apk/res/android:permission(0x01010006)="android.permission.DUMP" (Raw: "android.permission.DUMP")',
         "",
     );
     assert.throws(() => verifyApkManifestTree(unguardedReceiver), /exported receiver/);
+
+    const unknownDumpReceiver = addToApp(
+        '      E: receiver (line=50)\n        A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.CustomReceiver"\n        A: http://schemas.android.com/apk/res/android:permission(0x01010006)="android.permission.DUMP"\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+    );
+    assert.throws(() => verifyApkManifestTree(unknownDumpReceiver), /exported receiver/);
+
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace("windowSoftInputMode(0x0101022b)=(type 0x11)0x10", "windowSoftInputMode(0x0101022b)=(type 0x11)0x20")),
+        /adjustResize/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    'A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.MainActivity" (Raw: "app.chan.android.MainActivity")\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+                    'A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.MainActivity" (Raw: "app.chan.android.MainActivity")\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0x0',
+                ),
+            ),
+        /MainActivity must be exported/,
+    );
+
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace("noHistory(0x0101022d)=(type 0x12)0xffffffff", "noHistory(0x0101022d)=(type 0x12)0x0")),
+        /noHistory=true/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    'A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.AuthCallbackActivity" (Raw: "app.chan.android.AuthCallbackActivity")\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0xffffffff',
+                    'A: http://schemas.android.com/apk/res/android:name(0x01010003)="app.chan.android.AuthCallbackActivity" (Raw: "app.chan.android.AuthCallbackActivity")\n        A: http://schemas.android.com/apk/res/android:exported(0x01010010)=(type 0x12)0x0',
+                ),
+            ),
+        /AuthCallbackActivity must be exported/,
+    );
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace('scheme(0x01010027)="chan" (Raw: "chan")', 'scheme(0x01010027)="https" (Raw: "https")')),
+        /scheme must be chan/,
+    );
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace('host(0x01010028)="auth" (Raw: "auth")', 'host(0x01010028)="evil" (Raw: "evil")')),
+        /host must be auth/,
+    );
+    assert.throws(
+        () => verifyApkManifestTree(GOOD_MANIFEST_TREE.replace('path(0x0101002a)="/callback" (Raw: "/callback")', 'path(0x0101002a)="/other" (Raw: "/other")')),
+        /path must be \/callback/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    'path(0x0101002a)="/callback" (Raw: "/callback")',
+                    'path(0x0101002a)="/callback" (Raw: "/callback")\n            A: http://schemas.android.com/apk/res/android:pathPrefix(0x0101002b)="/callback"',
+                ),
+            ),
+        /must not use pathPrefix/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    'path(0x0101002a)="/callback" (Raw: "/callback")',
+                    'path(0x0101002a)="/callback" (Raw: "/callback")\n            A: http://schemas.android.com/apk/res/android:pathPattern(0x0101002c)="/callback.*"',
+                ),
+            ),
+        /must not use pathPattern/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    'E: data (line=34)\n            A: http://schemas.android.com/apk/res/android:scheme(0x01010027)="chan" (Raw: "chan")',
+                    'E: data (line=33)\n            A: http://schemas.android.com/apk/res/android:scheme(0x01010027)="https"\n          E: data (line=34)\n            A: http://schemas.android.com/apk/res/android:scheme(0x01010027)="chan" (Raw: "chan")',
+                ),
+            ),
+        /pin one exact <data>/,
+    );
+    assert.throws(
+        () =>
+            verifyApkManifestTree(
+                GOOD_MANIFEST_TREE.replace(
+                    "E: intent-filter (line=30)",
+                    'E: intent-filter (line=29)\n          E: action (line=29)\n            A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.VIEW"\n        E: intent-filter (line=30)',
+                ),
+            ),
+        /exactly one intent-filter/,
+    );
 });
 
-test("verifyApkResourceConfigs accepts default-only security XMLs and rejects qualified overrides or user CA", () => {
+test("verifyApkResourceConfigs enforces default-only files, network security XML rules, and data extraction rules", () => {
     const trees = {
         "res/xml/network_security_config.xml": GOOD_NETSEC_TREE,
         "res/xml/data_extraction_rules.xml": GOOD_BACKUP_TREE,
     };
     const res = verifyApkResourceConfigs(GOOD_RESOURCES_DUMP, trees);
     assert.equal(res.networkSecurityPath, "res/xml/network_security_config.xml");
+    assert.equal(res.dataExtractionPath, "res/xml/data_extraction_rules.xml");
 
-    const qualifiedDump = GOOD_RESOURCES_DUMP.replace(
+    const qualifiedNetsec = GOOD_RESOURCES_DUMP.replace(
         "() (file) res/xml/network_security_config.xml type=XML",
         "() (file) res/xml/network_security_config.xml type=XML\n      (v28) (file) res/xml-v28/network_security_config.xml type=XML",
     );
-    assert.throws(() => verifyApkResourceConfigs(qualifiedDump, trees), /expected exactly 1/);
+    assert.throws(() => verifyApkResourceConfigs(qualifiedNetsec, trees), /expected exactly 1/);
 
-    const userCaTree = GOOD_NETSEC_TREE.replace('src="system" (Raw: "system")', 'src="user" (Raw: "user")');
+    const qualifiedBackup = GOOD_RESOURCES_DUMP.replace(
+        "() (file) res/xml/data_extraction_rules.xml type=XML",
+        "() (file) res/xml/data_extraction_rules.xml type=XML\n      (v31) (file) res/xml-v31/data_extraction_rules.xml type=XML",
+    );
+    assert.throws(() => verifyApkResourceConfigs(qualifiedBackup, trees), /expected exactly 1/);
+
+    const aliasNetsec = GOOD_RESOURCES_DUMP.replace(
+        "() (file) res/xml/network_security_config.xml type=XML",
+        "() @0x7f130099",
+    );
+    assert.throws(() => verifyApkResourceConfigs(aliasNetsec, trees), /must be a file, not alias/);
+
+    const aliasBackup = GOOD_RESOURCES_DUMP.replace(
+        "() (file) res/xml/data_extraction_rules.xml type=XML",
+        "() @0x7f130098",
+    );
+    assert.throws(() => verifyApkResourceConfigs(aliasBackup, trees), /must be a file, not alias/);
+
+    const withNetsec = (xml) => ({ ...trees, "res/xml/network_security_config.xml": xml });
+    const withBackup = (xml) => ({ ...trees, "res/xml/data_extraction_rules.xml": xml });
+
     assert.throws(
-        () => verifyApkResourceConfigs(GOOD_RESOURCES_DUMP, { ...trees, "res/xml/network_security_config.xml": userCaTree }),
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(GOOD_NETSEC_TREE.replace('src="system" (Raw: "system")', 'src="user" (Raw: "user")')),
+            ),
         /system only/,
     );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(`${GOOD_NETSEC_TREE}  E: debug-overrides (line=20)\n`),
+            ),
+        /debug-overrides/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(GOOD_NETSEC_TREE.replace("cleartextTrafficPermitted=(type 0x12)0x0", "cleartextTrafficPermitted=(type 0x12)0xffffffff")),
+            ),
+        /forbid cleartext/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(GOOD_NETSEC_TREE.replace(/    E: trust-anchors[\s\S]*?src="system" \(Raw: "system"\)\n/, "")),
+            ),
+        /system trust-anchors/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(
+                    GOOD_NETSEC_TREE.replace(
+                        'T: "localhost"',
+                        'T: "localhost"\n    E: domain-config (line=11)\n      E: domain (line=12)\n        A: includeSubdomains=(type 0x12)0x0\n        T: "127.0.0.1"',
+                    ),
+                ),
+            ),
+        /must not nest/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(
+                    GOOD_NETSEC_TREE.replace(
+                        'T: "localhost"',
+                        'T: "localhost"\n    E: trust-anchors (line=11)\n      E: certificates (line=12)\n        A: src="user"',
+                    ),
+                ),
+            ),
+        /must not override trust-anchors/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(GOOD_NETSEC_TREE.replace("includeSubdomains=(type 0x12)0x0", "includeSubdomains=(type 0x12)0xffffffff")),
+            ),
+        /includeSubdomains=false/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(GOOD_NETSEC_TREE.replace('T: "localhost"', 'T: "example.com"')),
+            ),
+        /only 127\.0\.0\.1 and localhost/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withNetsec(
+                    GOOD_NETSEC_TREE.replace(
+                        '    E: domain (line=10)\n      A: includeSubdomains=(type 0x12)0x0\n      T: "localhost"\n',
+                        "",
+                    ),
+                ),
+            ),
+        /only 127\.0\.0\.1 and localhost/,
+    );
+
+    assert.throws(
+        () => verifyApkResourceConfigs(GOOD_RESOURCES_DUMP, withBackup(GOOD_BACKUP_TREE.replace(/  E: device-transfer[\s\S]*/, ""))),
+        /one <device-transfer>/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withBackup(GOOD_BACKUP_TREE.replace("E: cloud-backup (line=3)", 'E: cloud-backup (line=3)\n    E: include (line=3)\n      A: domain="file"\n      A: path="."')),
+            ),
+        /zero <include> rules/,
+    );
+    assert.throws(
+        () =>
+            verifyApkResourceConfigs(
+                GOOD_RESOURCES_DUMP,
+                withBackup(GOOD_BACKUP_TREE.replace('A: path="." (Raw: ".")', 'A: path="subdir" (Raw: "subdir")')),
+            ),
+        /missing exclude domain=root/,
+    );
+    for (const domain of [
+        "root",
+        "file",
+        "database",
+        "sharedpref",
+        "external",
+        "device_root",
+        "device_file",
+        "device_database",
+        "device_sharedpref",
+    ]) {
+        const missingDomain = GOOD_BACKUP_TREE.replace(
+            new RegExp(`    E: exclude \\(line=\\d+\\)\\n      A: domain="${domain}" \\(Raw: "${domain}"\\)\\n      A: path="\\." \\(Raw: "\\."\\)\\n`),
+            "",
+        );
+        assert.throws(
+            () => verifyApkResourceConfigs(GOOD_RESOURCES_DUMP, withBackup(missingDomain)),
+            new RegExp(`missing exclude domain=${domain}`),
+        );
+    }
 });
 
-test("verifyEmulatorVerdicts requires every Tier 4 verdict and enforces red probes under liveRedProbes", () => {
-    const corePass = REQUIRED_EMU_VERDICTS.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n");
-    const allPass = [...REQUIRED_EMU_VERDICTS, ...REQUIRED_EMU_RED_VERDICTS]
+test("verifyEmulatorVerdicts requires every Tier 4 verdict, rejects FAIL/PREREQ/nonzero rc, and enforces red probes under liveRedProbes", () => {
+    const expectedCore = [
+        "emu-apk-manifest",
+        "emu-apk-resources",
+        "emu-boot-sandbox-proxy",
+        "emu-launcher-insets-external-url",
+        "emu-gateway-pkce-keystore",
+        "emu-relaunch-reconnect",
+        "emu-oauth-dismiss-cancel",
+        "emu-process-death-signin",
+        "emu-wireguard-cookies-fail-closed",
+        "emu-back-navigation",
+        "emu-keyboard-visibility",
+        "emu-ime-byte-capture",
+        "emu-chrome-devserver-f1",
+        "emu-no-crash",
+    ];
+    const expectedRed = [
+        "emu-red-tampered-oauth-state",
+        "emu-red-broken-host-cookie",
+        "emu-red-retired-wg-route",
+        "emu-red-tampered-keystore",
+    ];
+    assert.deepEqual(REQUIRED_EMU_VERDICTS, expectedCore);
+    assert.deepEqual(REQUIRED_EMU_RED_VERDICTS, expectedRed);
+
+    const corePass = expectedCore.map((v) => `verdict tier4 ${v} 0 PASS ok`).join("\n");
+    const allPass = [...expectedCore, ...expectedRed]
         .map((v) => `verdict tier4 ${v} 0 PASS ok`)
         .join("\n");
 
     const res = verifyEmulatorVerdicts(corePass);
-    assert.equal(res.passCount, REQUIRED_EMU_VERDICTS.length);
+    assert.equal(res.passCount, expectedCore.length);
 
     const redRes = verifyEmulatorVerdicts(allPass, { liveRedProbes: true });
-    assert.equal(redRes.requiredCount, REQUIRED_EMU_VERDICTS.length + REQUIRED_EMU_RED_VERDICTS.length);
+    assert.equal(redRes.requiredCount, expectedCore.length + expectedRed.length);
+
+    assert.throws(() => verifyEmulatorVerdicts(""), /is empty/);
+    assert.throws(() => verifyEmulatorVerdicts("not a verdict line\n"), /zero PASS verdicts/);
+    assert.throws(() => verifyEmulatorVerdicts(corePass, { runnerRc: 1 }), /runner exited with rc=1/);
+    assert.throws(() => verifyEmulatorVerdicts(corePass, { runnerRc: 2 }), /runner exited with rc=2/);
 
     assert.throws(
         () => verifyEmulatorVerdicts(corePass, { liveRedProbes: true }),
         /missing required Emulator PASS verdict.*emu-red-tampered-oauth-state/,
     );
-    for (const redName of REQUIRED_EMU_RED_VERDICTS) {
-        const droppedOne = [...REQUIRED_EMU_VERDICTS, ...REQUIRED_EMU_RED_VERDICTS.filter((x) => x !== redName)]
+    for (const coreName of expectedCore) {
+        const droppedCore = expectedCore.filter((x) => x !== coreName)
+            .map((v) => `verdict tier4 ${v} 0 PASS ok`)
+            .join("\n");
+        assert.throws(
+            () => verifyEmulatorVerdicts(droppedCore),
+            new RegExp(`missing required Emulator PASS verdict.*${coreName}`),
+        );
+    }
+    for (const redName of expectedRed) {
+        const droppedOne = [...expectedCore, ...expectedRed.filter((x) => x !== redName)]
             .map((v) => `verdict tier4 ${v} 0 PASS ok`)
             .join("\n");
         assert.throws(
@@ -233,16 +591,13 @@ test("verifyEmulatorVerdicts requires every Tier 4 verdict and enforces red prob
         );
     }
 
-    const missingOne = REQUIRED_EMU_VERDICTS.slice(1)
-        .map((v) => `verdict tier4 ${v} 0 PASS ok`)
-        .join("\n");
-    assert.throws(() => verifyEmulatorVerdicts(missingOne), /missing required Emulator PASS verdict/);
-
     assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 1 FAIL boom`), /contain FAIL/);
     assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 1 FAIL`), /contain FAIL/);
+    assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 2 PREREQ missing`), /contain PREREQ/);
+    assert.throws(() => verifyEmulatorVerdicts(`${corePass}\nverdict tier4 extra 2 PREREQ`), /contain PREREQ/);
 });
 
-test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-probe verdicts", () => {
+test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-probe verdicts and nonzero runner rc", () => {
     const dir = mkdtempSync(join(tmpdir(), "chan-emu-oracle-cli-"));
     try {
         const coreFile = join(dir, "core.txt");
@@ -261,15 +616,21 @@ test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-
             ledgerFile,
             JSON.stringify({
                 authorizeCalls: [
-                    { redirect_uri: "chan://auth/callback", code_challenge_method: "S256", label: "chan-android @ emu" },
+                    {
+                        redirect_uri: "chan://auth/callback",
+                        code_challenge_method: "S256",
+                        label: "chan-android @ emu",
+                        has_wg_key: true,
+                    },
                 ],
                 redeemCalls: [{ code_present: true, matched: true }],
                 entryCalls: [{ path: "/terminal/index.html", devserver_id: "0123456789abcdef0001" }],
-                tenantWgHits: 2,
+                tenantWgHits: 1,
                 tenantDirectHits: 0,
                 tenantRequests: [{ transport: "wireguard", method: "POST", path: "/_chan/entry" }],
                 navigations: [
                     {
+                        transport: "wireguard",
                         url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=control&w=w-ctrl&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
                         params: {
                             kind: "control",
@@ -286,7 +647,13 @@ test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-
         writeFileSync(
             ptyFile,
             Object.entries(EXPECTED_IME_CASES)
-                .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
+                .map(([k, v]) =>
+                    JSON.stringify({
+                        case: k,
+                        sessionId: k === "O11" ? "pty-u10-2" : "pty-u10-1",
+                        hex: Buffer.from(v, "latin1").toString("hex"),
+                    }),
+                )
                 .join("\n") + "\n",
         );
 
@@ -303,43 +670,188 @@ test("emulator-smoke-oracle CLI check-all --live-red-probes rejects missing red-
                 }),
             (err) => err.status === 1 && /emu-red-tampered-oauth-state/.test(String(err.stderr)),
         );
+
+        assert.throws(
+            () =>
+                execFileSync(process.execPath, [ORACLE_BIN, "check-all", fullFile, ledgerFile, ptyFile, "1", "--live-red-probes"], {
+                    encoding: "utf8",
+                    stdio: ["ignore", "pipe", "pipe"],
+                }),
+            (err) => err.status === 1 && /runner exited with rc=1/.test(String(err.stderr)),
+        );
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
 });
 
-test("verifyEmulatorLedger enforces Android label, S256, WireGuard tenant arrival, __Host- cookies on every nav, zero direct hits, and clean window params", () => {
+test("verifyEmulatorLedger enforces S256, primary WG key, matched redeems, tunnel-only tenant records matching counters, __Host- cookies, and window params", () => {
+    const ctrlNav = {
+        transport: "wireguard",
+        url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=control&w=w-ctrl&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
+        params: {
+            kind: "control",
+            w: "w-ctrl",
+            lib: "lib-e2e001",
+            h: "0123456789abcdef0123456789abcdef",
+        },
+        hasHostGateCookie: true,
+        hasHostCsrfCookie: true,
+    };
+    const hiddenWsNav = {
+        transport: "wireguard",
+        url: "https://alice--0123456789ab.p1.localtest.me:8443/api/notes/index.html?w=w-hidden-ws&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef&start=terminal",
+        params: {
+            w: "w-hidden-ws",
+            lib: "lib-e2e001",
+            h: "0123456789abcdef0123456789abcdef",
+            start: "terminal",
+        },
+        hasHostGateCookie: true,
+        hasHostCsrfCookie: true,
+    };
+    const termNav = {
+        transport: "wireguard",
+        url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=terminal&w=w-3&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
+        params: {
+            kind: "terminal",
+            w: "w-3",
+            lib: "lib-e2e001",
+            h: "0123456789abcdef0123456789abcdef",
+        },
+        hasHostGateCookie: true,
+        hasHostCsrfCookie: true,
+    };
     const goodLedger = {
         authorizeCalls: [
-            { redirect_uri: "chan://auth/callback", code_challenge_method: "S256", label: "chan-android @ emu" },
+            {
+                redirect_uri: "chan://auth/callback",
+                code_challenge_method: "S256",
+                label: "chan-android @ emu",
+                has_wg_key: true,
+            },
+            {
+                redirect_uri: "chan://auth/callback",
+                code_challenge_method: "S256",
+                label: "chan-android @ emu",
+                has_wg_key: false,
+            },
         ],
         redeemCalls: [{ code_present: true, matched: true }],
         entryCalls: [{ path: "/terminal/index.html", devserver_id: "0123456789abcdef0001" }],
-        tenantWgHits: 3,
+        tenantWgHits: 1,
         tenantDirectHits: 0,
         tenantRequests: [{ transport: "wireguard", method: "POST", path: "/_chan/entry" }],
-        navigations: [
-            {
-                url: "https://alice--0123456789ab.p1.localtest.me:8443/terminal/index.html?kind=control&w=w-ctrl&lib=lib-e2e001&h=0123456789abcdef0123456789abcdef",
-                params: {
-                    kind: "control",
-                    w: "w-ctrl",
-                    lib: "lib-e2e001",
-                    h: "0123456789abcdef0123456789abcdef",
-                },
-                hasHostGateCookie: true,
-                hasHostCsrfCookie: true,
-            },
-        ],
+        navigations: [ctrlNav, hiddenWsNav, termNav],
     };
-    assert.equal(verifyEmulatorLedger(goodLedger).navigationCount, 1);
+    assert.equal(verifyEmulatorLedger(goodLedger).navigationCount, 3);
+
+    assert.throws(() => verifyEmulatorLedger(null), /must be a JSON object/);
+    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, authorizeCalls: [] }), /missing authorizeCalls/);
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [{ ...goodLedger.authorizeCalls[0], has_wg_key: false }],
+            }),
+        /WireGuard public key/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [{ ...goodLedger.authorizeCalls[0], has_wg_key: undefined }],
+            }),
+        /WireGuard public key/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [{ ...goodLedger.authorizeCalls[0], redirect_uri: "https://evil.example/cb" }],
+            }),
+        /bad authorize redirect_uri/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [{ ...goodLedger.authorizeCalls[0], code_challenge_method: "plain" }],
+            }),
+        /PKCE S256/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [
+                    goodLedger.authorizeCalls[0],
+                    { ...goodLedger.authorizeCalls[1], code_challenge_method: undefined },
+                ],
+            }),
+        /PKCE S256/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                authorizeCalls: [{ ...goodLedger.authorizeCalls[0], label: "chan-ios @ phone" }],
+            }),
+        /label must start with chan-android/,
+    );
+
+    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, redeemCalls: [] }), /missing successful PKCE redeem/);
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, redeemCalls: [{ code_present: true, matched: false }] }),
+        /unmatched or forged PKCE redeem/,
+    );
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, redeemCalls: [{ code_present: false, matched: true }] }),
+        /unmatched or forged PKCE redeem/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                redeemCalls: [
+                    { code_present: true, matched: true },
+                    { code_present: true, matched: false },
+                ],
+            }),
+        /unmatched or forged PKCE redeem/,
+    );
+
+    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, entryCalls: [] }), /missing \/_chan\/entry calls/);
+    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, navigations: [] }), /missing remote navigations/);
 
     assert.throws(() => verifyEmulatorLedger({ ...goodLedger, tenantDirectHits: 1 }), /direct non-WireGuard hits/);
     assert.throws(
         () => verifyEmulatorLedger({ ...goodLedger, tenantDirectHits: undefined }),
         /numeric tenantDirectHits/,
     );
-    assert.throws(() => verifyEmulatorLedger({ ...goodLedger, tenantWgHits: 0 }), /WireGuard tenant arrival hits/);
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, tenantWgHits: undefined }),
+        /numeric tenantWgHits/,
+    );
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, tenantWgHits: 0 }),
+        /must match WireGuard tenantRequests count/,
+    );
+    assert.throws(
+        () => verifyEmulatorLedger({ ...goodLedger, tenantWgHits: 2 }),
+        /must match WireGuard tenantRequests count/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                tenantWgHits: 1,
+                tenantRequests: [
+                    { transport: "wireguard", method: "POST", path: "/_chan/entry" },
+                    { transport: "wireguard", method: "GET", path: "/api/library/windows" },
+                ],
+            }),
+        /must match WireGuard tenantRequests count/,
+    );
     assert.throws(
         () => verifyEmulatorLedger({ ...goodLedger, tenantRequests: [] }),
         /WireGuard tenant POST \/_chan\/entry/,
@@ -348,43 +860,220 @@ test("verifyEmulatorLedger enforces Android label, S256, WireGuard tenant arriva
         () =>
             verifyEmulatorLedger({
                 ...goodLedger,
-                navigations: [
-                    goodLedger.navigations[0],
-                    { ...goodLedger.navigations[0], hasHostGateCookie: false },
+                tenantWgHits: 1,
+                tenantDirectHits: 0,
+                tenantRequests: [{ transport: "direct", method: "POST", path: "/_chan/entry" }],
+            }),
+        /non-WireGuard tenant request/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                tenantWgHits: 2,
+                tenantDirectHits: 0,
+                tenantRequests: [
+                    { transport: "wireguard", method: "POST", path: "/_chan/entry" },
+                    { transport: "direct", method: "GET", path: "/probe" },
                 ],
+            }),
+        /non-WireGuard tenant request/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                tenantRequests: [{ transport: "wireguard", method: "GET", path: "/_chan/entry" }],
+            }),
+        /WireGuard tenant POST \/_chan\/entry/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                tenantRequests: [{ transport: "wireguard", method: "POST", path: "/api/library/windows" }],
+            }),
+        /WireGuard tenant POST \/_chan\/entry/,
+    );
+
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [{ ...ctrlNav, transport: "direct" }],
+            }),
+        /must arrive over WireGuard transport/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [{ ...ctrlNav, transport: undefined }],
+            }),
+        /must arrive over WireGuard transport/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [{ ...ctrlNav, url: "" }],
+            }),
+        /missing url/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [{ ...ctrlNav, params: { ...ctrlNav.params, w: "" } }],
+            }),
+        /missing w param/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [{ ...termNav, params: { ...termNav.params, client_name: "leaked" } }],
+            }),
+        /client_name must be omitted/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [
+                    {
+                        ...ctrlNav,
+                        url: ctrlNav.url.replace("kind=control", "kind=terminal"),
+                    },
+                ],
+            }),
+        /control|kind/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [
+                    {
+                        ...hiddenWsNav,
+                        url: hiddenWsNav.url.replace("&start=terminal", ""),
+                    },
+                ],
+            }),
+        /start=terminal/,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [
+                    {
+                        ...termNav,
+                        url: termNav.url.replace("&h=0123456789abcdef0123456789abcdef", ""),
+                    },
+                ],
+            }),
+        /h=|hash|hex/i,
+    );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [ctrlNav, { ...termNav, hasHostGateCookie: false }],
             }),
         /__Host-devserver_gate/,
     );
+    assert.throws(
+        () =>
+            verifyEmulatorLedger({
+                ...goodLedger,
+                navigations: [ctrlNav, { ...termNav, hasHostCsrfCookie: false }],
+            }),
+        /__Host-devserver_csrf/,
+    );
 });
 
-test("verifyPtyByteCapture enforces real GboardTap and exact IME latch byte sequences", () => {
-    const goodJsonl = Object.entries(EXPECTED_IME_CASES)
-        .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
-        .join("\n");
+test("verifyPtyByteCapture enforces exact bytes, every IME case, stray marker rejection, and per-tab session isolation", () => {
+    const expectedIme = {
+        GboardTap: "g ",
+        O2: "\x121%",
+        O3: "hel\x12",
+        O5: "ls\r1",
+        O7: "\x12",
+        O8: "\x12\x12",
+        O9: "\x01\x01\x051",
+        O11: "\x01\x02",
+    };
+    assert.deepEqual(EXPECTED_IME_CASES, expectedIme);
+
+    const makeLine = (caseId, value, sessionId = caseId === "O11" ? "pty-u10-2" : "pty-u10-1") =>
+        JSON.stringify({ case: caseId, sessionId, hex: Buffer.from(value, "latin1").toString("hex") });
+
+    const goodLines = [
+        ...Object.entries(expectedIme).map(([k, v]) => makeLine(k, v)),
+        JSON.stringify({ case: "N3-obs", sessionId: "pty-u10-2", hex: "6c73" }),
+    ];
+    const goodJsonl = goodLines.join("\n");
     const res = verifyPtyByteCapture(goodJsonl);
     assert.equal(res.GboardTap, "6720");
     assert.equal(res.O2, "123125");
+    assert.equal(res.O9, "01010531");
 
-    const missingGboard = Object.entries(EXPECTED_IME_CASES)
-        .filter(([k]) => k !== "GboardTap")
-        .map(([k, v]) => JSON.stringify({ case: k, hex: Buffer.from(v, "latin1").toString("hex") }))
+    const dataFallbackJsonl = Object.entries(expectedIme)
+        .map(([k, v]) => JSON.stringify({ case: k, data: v }))
         .join("\n");
-    assert.throws(() => verifyPtyByteCapture(missingGboard), /missing case GboardTap/);
+    assert.equal(verifyPtyByteCapture(dataFallbackJsonl).O9, "01010531");
+
+    assert.throws(() => verifyPtyByteCapture(""), /is empty/);
+
+    for (const caseId of Object.keys(expectedIme)) {
+        const missingCase = Object.entries(expectedIme)
+            .filter(([k]) => k !== caseId)
+            .map(([k, v]) => makeLine(k, v))
+            .join("\n");
+        assert.throws(() => verifyPtyByteCapture(missingCase), new RegExp(`missing case ${caseId}`));
+    }
+
+    const truncatedPrefix = goodJsonl.replace('"123125"', '"1231"');
+    assert.throws(() => verifyPtyByteCapture(truncatedPrefix), /IME case O2 PTY byte mismatch/);
 
     const leakedR = goodJsonl.replace('"123125"', JSON.stringify(Buffer.from("\x12r1%", "latin1").toString("hex")));
     assert.throws(() => verifyPtyByteCapture(leakedR), /IME case O2 PTY byte mismatch/);
 
-    const strayBs = goodJsonl.replace(
-        JSON.stringify({ case: "O7", hex: "12" }),
-        JSON.stringify({ case: "O7", hex: "0812" }),
-    );
+    const strayBs = goodJsonl.replace(makeLine("O7", "\x12"), makeLine("O7", "\x08\x12"));
     assert.throws(() => verifyPtyByteCapture(strayBs), /IME case O7 PTY byte mismatch/);
 
-    const brokenTabLatch = goodJsonl.replace(
-        JSON.stringify({ case: "O11", hex: "0102" }),
-        JSON.stringify({ case: "O11", hex: "0162" }),
-    );
+    const wrongO9 = goodJsonl.replace(makeLine("O9", "\x01\x01\x051"), makeLine("O9", "\x01\x01\x052"));
+    assert.throws(() => verifyPtyByteCapture(wrongO9), /IME case O9 PTY byte mismatch/);
+
+    const brokenTabLatch = goodJsonl.replace(makeLine("O11", "\x01\x02"), makeLine("O11", "\x01b"));
     assert.throws(() => verifyPtyByteCapture(brokenTabLatch), /IME case O11 PTY byte mismatch/);
+
+    const strayCase = `${goodJsonl}\n${JSON.stringify({ case: "unmarked", sessionId: "pty-u10-1", hex: "61" })}`;
+    assert.throws(() => verifyPtyByteCapture(strayCase), /unexpected stray case marker/);
+
+    const emptyCase = `${goodJsonl}\n${JSON.stringify({ case: "", sessionId: "pty-u10-1", hex: "61" })}`;
+    assert.throws(() => verifyPtyByteCapture(emptyCase), /unexpected stray case marker/);
+
+    assert.throws(
+        () => verifyPtyByteCapture(goodJsonl, { allowedExtraCases: [] }),
+        /unexpected stray case marker.*"N3-obs"/,
+    );
+
+    const missingSessionId = goodJsonl.replace(makeLine("O7", "\x12"), JSON.stringify({ case: "O7", hex: "12" }));
+    assert.throws(() => verifyPtyByteCapture(missingSessionId), /missing sessionId/);
+
+    const splitSession = goodJsonl.replace(
+        makeLine("O2", "\x121%"),
+        `${makeLine("O2", "\x121", "pty-u10-1")}\n${makeLine("O2", "%", "pty-u10-2")}`,
+    );
+    assert.throws(() => verifyPtyByteCapture(splitSession), /split across multiple PTY sessions/);
+
+    const wrongPrimarySession = goodJsonl.replace(makeLine("O3", "hel\x12", "pty-u10-1"), makeLine("O3", "hel\x12", "pty-u10-2"));
+    assert.throws(() => verifyPtyByteCapture(wrongPrimarySession), /arrived on unexpected PTY session/);
+
+    const o11OnPrimarySession = goodJsonl.replace(makeLine("O11", "\x01\x02", "pty-u10-2"), makeLine("O11", "\x01\x02", "pty-u10-1"));
+    assert.throws(() => verifyPtyByteCapture(o11OnPrimarySession), /second terminal tab session/);
 });
 
 test("android-mock-gateway counts direct vs WireGuard tenant traffic strictly by arrival socket and keeps retired discovery valid", async () => {
