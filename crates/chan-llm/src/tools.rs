@@ -761,6 +761,54 @@ mod tests {
     }
 
     #[test]
+    fn write_file_accepts_content_at_the_cap() {
+        let (_cfg, _root, ctx) = fixture();
+        let content = "x".repeat(WRITE_FILE_CONTENT_CAP_BYTES);
+        let result = execute(
+            "write_file",
+            &serde_json::json!({"path": "at-cap.txt", "content": content}),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(result["bytes_written"], WRITE_FILE_CONTENT_CAP_BYTES);
+        assert_eq!(ctx.workspace.read_text("at-cap.txt").unwrap(), content);
+    }
+
+    #[test]
+    fn write_file_rejects_content_over_the_cap_before_creating_parents() {
+        let (_cfg, root, ctx) = fixture();
+        let content = "x".repeat(WRITE_FILE_CONTENT_CAP_BYTES + 1);
+        let error = execute(
+            "write_file",
+            &serde_json::json!({"path": "new/nested/file.txt", "content": content}),
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(matches!(error, LlmError::Tool(_)), "{error:?}");
+        assert!(!root.path().join("new").exists());
+    }
+
+    #[test]
+    fn write_file_rejects_content_over_the_cap_for_a_larger_existing_file() {
+        let (_cfg, root, ctx) = fixture();
+        let original = "x".repeat(WRITE_FILE_CONTENT_CAP_BYTES + 2);
+        std::fs::write(root.path().join("large.txt"), &original).unwrap();
+        let content = "y".repeat(WRITE_FILE_CONTENT_CAP_BYTES + 1);
+        assert!(
+            content.len() as u64
+                <= chan_workspace::semantic_write_budget(Some(original.len() as u64))
+        );
+        let error = execute(
+            "write_file",
+            &serde_json::json!({"path": "large.txt", "content": content}),
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(matches!(error, LlmError::Tool(_)), "{error:?}");
+        assert_eq!(ctx.workspace.read_text("large.txt").unwrap(), original);
+    }
+
+    #[test]
     fn unknown_tool_errors() {
         let (_cfg, _root, ctx) = fixture();
         let err = execute("rm_rf", &serde_json::json!({}), &ctx).unwrap_err();

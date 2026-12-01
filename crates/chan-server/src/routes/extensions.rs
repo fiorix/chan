@@ -888,17 +888,24 @@ mod tests {
     async fn extension_client_close_is_echoed() {
         use crate::routes::ws_close_tests::{assert_reply, close_frames, dial, serve};
 
+        let (closes_tx, mut closes_rx) = tokio::sync::mpsc::unbounded_channel();
         let upstream = Router::new().route(
             "/socket",
-            get(|ws: WebSocketUpgrade| async {
-                ws.on_upgrade(|mut socket| async move {
-                    while let Some(Ok(message)) = socket.recv().await {
-                        if matches!(message, Message::Close(_)) {
-                            let _ = futures::SinkExt::flush(&mut socket).await;
-                            break;
+            get(move |ws: WebSocketUpgrade| {
+                let closes_tx = closes_tx.clone();
+                async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let mut closes = Vec::new();
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if let Message::Close(frame) = message {
+                                closes.push(frame);
+                                let _ = futures::SinkExt::flush(&mut socket).await;
+                                break;
+                            }
                         }
-                    }
-                })
+                        let _ = closes_tx.send(closes);
+                    })
+                }
             }),
         );
         let (upstream_address, _upstream) = serve(upstream).await;
@@ -918,6 +925,12 @@ mod tests {
             )
             .await;
             assert_reply(&mut client, close).await;
+            let closes = tokio::time::timeout(Duration::from_secs(5), closes_rx.recv())
+                .await
+                .expect("upstream Close receipt before deadline")
+                .expect("upstream reports received Close frames");
+            assert_eq!(closes.len(), 1, "one upstream Close per client connection");
+            assert!(closes[0].is_none(), "the proxy strips the Close payload");
         }
     }
 
