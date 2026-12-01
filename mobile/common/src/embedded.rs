@@ -2033,8 +2033,11 @@ mod tests {
                 "/api/library/tunnel/control?tunnel=missing",
             ),
         ] {
-            let (status, _) = request(&router, &bearer, method, path, None).await;
+            let (status, answer) = request(&router, &bearer, method, path, None).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
+            if path.starts_with("/terminal/") || path.starts_with("/workspace-") {
+                assert!(answer["error"].is_string(), "{path}: {answer}");
+            }
         }
     }
 
