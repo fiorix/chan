@@ -539,15 +539,6 @@ impl Fabric {
     }
 
     pub(crate) fn reconcile(&self, gateway: &Gateway, prepared: Prepared) -> Result<(), String> {
-        self.reconcile_with_fresh(gateway, prepared, false)
-    }
-
-    fn reconcile_with_fresh(
-        &self,
-        gateway: &Gateway,
-        prepared: Prepared,
-        fresh: bool,
-    ) -> Result<(), String> {
         prepared.validate()?;
         let mut current = self.policy.lock().unwrap();
         let mut policy = current.clone();
@@ -585,16 +576,9 @@ impl Fabric {
             Ok(configs) => {
                 let _runtime = self.runtime.enter();
                 for next in configs {
-                    if let Some(ingress) = (!fresh)
-                        .then(|| {
-                            previous.routes.iter().find(|old| {
-                                old.id == next.id
-                                    && old.fingerprint == next.fingerprint
-                                    && !old.is_closed()
-                            })
-                        })
-                        .flatten()
-                    {
+                    if let Some(ingress) = previous.routes.iter().find(|old| {
+                        old.id == next.id && old.fingerprint == next.fingerprint && !old.is_closed()
+                    }) {
                         row.routes.push(ingress.clone());
                         continue;
                     }
@@ -1194,14 +1178,6 @@ async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
 }
 
 pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), String> {
-    reconcile_saved_impl(state, id, false)
-}
-
-pub(crate) fn reconcile_saved_fresh(state: &crate::AppState, id: &str) -> Result<(), String> {
-    reconcile_saved_impl(state, id, true)
-}
-
-fn reconcile_saved_impl(state: &crate::AppState, id: &str, fresh: bool) -> Result<(), String> {
     let Some(fabric) = state.gateway_manager.fabric.get() else {
         return Ok(());
     };
@@ -1224,12 +1200,12 @@ fn reconcile_saved_impl(state: &crate::AppState, id: &str, fresh: bool) -> Resul
     if changed {
         store.save(&config).map_err(|error| error.to_string())?;
     }
-    if fresh || fabric.changes_routes(id, &prepared, gateway.enabled) {
+    if fabric.changes_routes(id, &prepared, gateway.enabled) {
         if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
             invalidate(id);
         }
     }
-    fabric.reconcile_with_fresh(&gateway, prepared, fresh)
+    fabric.reconcile(&gateway, prepared)
 }
 
 pub(crate) fn invalidate_native<R: tauri::Runtime>(

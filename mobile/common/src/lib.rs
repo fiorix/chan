@@ -150,18 +150,28 @@ fn reload_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("mobile reload requires the main window".into());
+    }
     let current = window
         .url()
         .map_err(|error| format!("reading window URL: {error}"))?;
+    let mut last = state.last_reload.lock().unwrap();
+    if last.as_ref().is_some_and(|(url, at)| {
+        same_page(url, &current) && at.elapsed() < std::time::Duration::from_secs(2)
+    }) {
+        return Err("mobile reload was requested too recently".into());
+    }
     let target = if is_loopback_launcher_page(state, &current) {
         mobile_auth::mobile_launcher_url(state)?
     } else {
-        current
+        current.clone()
     };
     window
         .navigate(target.clone())
         .map_err(|error| format!("reloading window: {error}"))?;
     *state.main_url.lock().unwrap() = Some(target);
+    *last = Some((current, std::time::Instant::now()));
     Ok(())
 }
 
@@ -4285,10 +4295,31 @@ mod tests {
             state.main_url.lock().unwrap().as_ref().unwrap().as_str(),
             remote
         );
+        assert!(reload_window_impl(&main, &state)
+            .unwrap_err()
+            .contains("too recently"));
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         main.navigate(home.clone()).unwrap();
         reload_window_impl(&main, &state).unwrap();
         assert_eq!(main.url().unwrap(), home);
+    }
+
+    #[tokio::test]
+    async fn native_reload_ignores_remote_token_flag_and_uses_current_page() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        let first = "https://alice--aaaa.proxy.example/notes";
+        let second = "https://bob--bbbb.proxy.example/workspace";
+        let main = runtime_capability::tests::window_at(&app, "main", first);
+        app.manage(Arc::clone(&state));
+        reload_window(main.clone(), app.state(), Some(true)).unwrap();
+        assert_eq!(main.url().unwrap().as_str(), first);
+        main.navigate(second.parse().unwrap()).unwrap();
+        reload_window(main.clone(), app.state(), Some(false)).unwrap();
+        assert_eq!(main.url().unwrap().as_str(), second);
+        assert!(reload_window(main.clone(), app.state(), Some(true))
+            .unwrap_err()
+            .contains("too recently"));
     }
 
     #[tokio::test]

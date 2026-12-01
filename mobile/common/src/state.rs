@@ -144,7 +144,9 @@ pub struct AppState {
     pub(crate) resume_error: Mutex<Option<String>>,
     /// One retry worker per gateway and foreground generation.
     pub(crate) recovery_jobs: Mutex<HashMap<String, crate::mobile_auth::RecoveryJob>>,
-    pub(crate) recovery_now: Mutex<Option<crate::mobile_auth::RecoveryAnswer>>,
+    pub(crate) recovery_now: Mutex<Option<crate::mobile_auth::RecoveryInvocation>>,
+    /// Last native reload target and time; another page can reload immediately.
+    pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -195,6 +197,7 @@ impl AppState {
             resume_error: Mutex::new(None),
             recovery_jobs: Mutex::new(HashMap::new()),
             recovery_now: Mutex::new(None),
+            last_reload: Mutex::new(None),
             listener_recovery: Mutex::new(None),
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

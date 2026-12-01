@@ -1085,6 +1085,99 @@ mod tests {
         assert_eq!(server.addr(), addr);
     }
 
+    #[tokio::test]
+    async fn accepted_websocket_and_slow_response_survive_listener_restart() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new()
+            .route(
+                "/slow",
+                axum::routing::get({
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    move || {
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        async move {
+                            started.notify_one();
+                            release.notified().await;
+                            "slow response survived"
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                axum::routing::get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+        server.router = Some(router);
+        server.restart_listener().await.unwrap();
+        let addr = server.addr();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        ws.send(Message::Text("before".into())).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap().into_text().unwrap(),
+            "before"
+        );
+        let slow = tokio::spawn(async move {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{addr}/slow"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(server.restart_listener(), server.restart_listener());
+        first.unwrap();
+        second.unwrap();
+        ws.send(Message::Text("after".into())).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+            "after"
+        );
+        release.notify_one();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), slow)
+                .await
+                .unwrap()
+                .unwrap(),
+            "slow response survived"
+        );
+    }
+
     mod embedded_port {
         use super::*;
         use std::sync::mpsc;
