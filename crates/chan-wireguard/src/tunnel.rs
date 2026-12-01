@@ -121,6 +121,7 @@ struct Resolution {
 struct DriverProgress {
     ticks: u64,
     initiator_handshakes: u64,
+    refreshes_started: u64,
     stack_idle: bool,
 }
 
@@ -130,6 +131,7 @@ impl DriverProgress {
         Self {
             ticks: 0,
             initiator_handshakes: 0,
+            refreshes_started: 0,
             stack_idle: true,
         }
     }
@@ -237,6 +239,8 @@ impl Tunnel {
             logged_session_loss: false,
             transmitted_initiation: false,
             pending_initiation: false,
+            #[cfg(test)]
+            socket_generation: 0,
         };
         let driver = tokio::spawn(driver.run());
         let abort = driver.abort_handle();
@@ -362,6 +366,14 @@ impl Tunnel {
         }
     }
 
+    /// Rebind the UDP sockets and wait for a response to this call's handshake.
+    pub async fn refresh(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "refresh is not implemented",
+        ))
+    }
+
     /// Whether the driver has stopped. A closed tunnel never carries
     /// traffic again; only a new tunnel does. Reads no lock, so like
     /// [`Self::status`] it never waits on a poll.
@@ -463,11 +475,18 @@ thread_local! {
     /// Makes `Sockets::ensure` fail on this thread, since no real bind of
     /// an ephemeral wildcard port fails on demand.
     static REFUSE_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_BIND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 
     /// Turns the next kick of the tunnel with this stack into a receive
     /// error. Keyed by stack because both tunnels of a test pair share the
     /// thread, and a kick is the one event whose loss changes nothing.
     static RECEIVE_ERROR: std::cell::Cell<Option<(usize, io::ErrorKind)>> =
+        const { std::cell::Cell::new(None) };
+
+    /// A successful send from the old generation that silently loses traffic.
+    static SILENT_SOCKET: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+    static SEND_ERROR: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -520,6 +539,16 @@ impl Sockets {
                 io::ErrorKind::PermissionDenied,
                 "refused by the test",
             ));
+        }
+        #[cfg(test)]
+        if let Some(remaining) = REFUSE_BIND_AFTER.get() {
+            if remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "second bind refused by the test",
+                ));
+            }
+            REFUSE_BIND_AFTER.set(Some(remaining - 1));
         }
         let bind: SocketAddr = if endpoint.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -578,6 +607,8 @@ struct Driver {
     /// An initiation held for want of an endpoint, generated afresh when
     /// a lookup gives one, so its retry clock starts at transmission.
     pending_initiation: bool,
+    #[cfg(test)]
+    socket_generation: u64,
 }
 
 /// The latest core-produced initiation. A retry replaces its bytes, but
@@ -1138,6 +1169,16 @@ impl Driver {
     }
 
     async fn send_to(&mut self, datagram: &[u8], to: SocketAddr) {
+        #[cfg(test)]
+        if SEND_ERROR.get() == Some((Arc::as_ptr(&self.shared) as usize, self.socket_generation)) {
+            tracing::debug!(endpoint = %to, "injected tunnel socket send error");
+            return;
+        }
+        #[cfg(test)]
+        if SILENT_SOCKET.get() == Some((Arc::as_ptr(&self.shared) as usize, self.socket_generation))
+        {
+            return;
+        }
         if let Err(e) = self.sockets.ensure(to) {
             tracing::debug!(error = %e, endpoint = %to, "binding the tunnel socket");
             return;
@@ -1654,5 +1695,512 @@ mod tests {
                 .kind(),
             io::ErrorKind::ConnectionAborted
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::clock;
+    use crate::testing::{b_port, pair, RefreshPeer, WAIT};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    fn call(tunnel: &Tunnel) -> tokio::task::JoinHandle<io::Result<()>> {
+        let tunnel = tunnel.clone();
+        tokio::spawn(async move { tunnel.refresh().await })
+    }
+
+    async fn driver_tick(tunnel: &Tunnel) {
+        let mut progress = tunnel.progress_rx();
+        let first = progress.borrow_and_update().ticks;
+        timeout(WAIT, async {
+            while progress.borrow_and_update().ticks == first {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn still_pending(tunnel: &Tunnel, call: &tokio::task::JoinHandle<io::Result<()>>) {
+        driver_tick(tunnel).await;
+        assert!(!call.is_finished(), "unrelated traffic completed refresh");
+    }
+
+    async fn exchange(a: &mut Stream, b: &mut Stream) {
+        a.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        timeout(WAIT, b.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        b.write_all(b"pong").await.unwrap();
+        timeout(WAIT, a.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"pong");
+    }
+
+    #[tokio::test]
+    async fn refresh_rebinds_and_preserves_a_live_stream() {
+        let _offset = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, a_at, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let (mut client, mut server) = timeout(WAIT, async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        exchange(&mut client, &mut server).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        timeout(WAIT, a.refresh()).await.unwrap().unwrap();
+        assert_ne!(b.status().endpoint, Some(a_at));
+        assert!(matches!(a.status().handshake, HandshakeState::Live(_)));
+        exchange(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_requires_this_calls_authenticated_response() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let first = call(&peer.a);
+        let (init1, from1) = peer.initiation().await;
+        let reply1 = peer.response(&init1, from1);
+        peer.deliver(&reply1, from1).await;
+        timeout(WAIT, first).await.unwrap().unwrap().unwrap();
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let second = call(&peer.a);
+        let (init2, from2) = peer.initiation().await;
+        assert_ne!(from1, from2);
+        peer.deliver(&reply1, from2).await;
+        let mut sealed = [0u8; 256];
+        if let TunnResult::WriteToNetwork(packet) = peer.responder.encapsulate(&[], &mut sealed) {
+            peer.deliver(packet, from2).await;
+        }
+        still_pending(&peer.a, &second).await;
+        let reply2 = peer.response(&init2, from2);
+        peer.deliver(&reply2, from2).await;
+        timeout(WAIT, second).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_retry_obeys_floor_and_uses_a_new_index() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let refreshing = call(&peer.a);
+        let (init1, from1) = peer.initiation().await;
+        let reply1 = peer.response(&init1, from1);
+        clock::advance(REKEY_TIMEOUT - Duration::from_millis(500));
+        driver_tick(&peer.a).await;
+        let mut buf = [0u8; 2048];
+        while let Ok((len, _)) = peer.socket.try_recv_from(&mut buf) {
+            assert!(
+                len != 148 || buf[..4] != [1, 0, 0, 0],
+                "initiation preceded floor: index={}, first={}, elapsed={:?}",
+                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                u32::from_le_bytes(init1[4..8].try_into().unwrap()),
+                peer.a.inner.wire.lock().tunn.time_since_last_handshake(),
+            );
+        }
+        clock::advance(Duration::from_millis(900));
+        let (init2, _from2) = peer.initiation().await;
+        assert_ne!(&init1[4..8], &init2[4..8], "retry sender index must change");
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init3, from3) = peer.initiation().await;
+        assert_ne!(&init2[4..8], &init3[4..8]);
+        // The core retains only current and previous initiation states.
+        peer.deliver(&reply1, from3).await;
+        still_pending(&peer.a, &refreshing).await;
+        let reply3 = peer.response(&init3, from3);
+        peer.deliver(&reply3, from3).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_cancelled_active_and_queued_calls_do_not_block_next() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let first = call(&peer.a);
+        let (init1, from1) = peer.initiation().await;
+        let reply1 = peer.response(&init1, from1);
+        let queued = call(&peer.a);
+        tokio::task::yield_now().await;
+        queued.abort();
+        first.abort();
+        let third = call(&peer.a);
+        let mut progress = peer.a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 2 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init3, from3) = peer.initiation().await;
+        peer.deliver(&reply1, from3).await;
+        still_pending(&peer.a, &third).await;
+        let reply3 = peer.response(&init3, from3);
+        peer.deliver(&reply3, from3).await;
+        timeout(WAIT, third).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_serializes_two_live_calls() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let first = call(&peer.a);
+        let (init1, from1) = peer.initiation().await;
+        let second = call(&peer.a);
+        still_pending(&peer.a, &second).await;
+        let reply1 = peer.response(&init1, from1);
+        peer.deliver(&reply1, from1).await;
+        timeout(WAIT, first).await.unwrap().unwrap().unwrap();
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init2, from2) = peer.initiation().await;
+        assert_ne!(from1, from2);
+        let reply2 = peer.response(&init2, from2);
+        peer.deliver(&reply2, from2).await;
+        timeout(WAIT, second).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_driver_end_is_connection_aborted() {
+        let peer = RefreshPeer::new().await;
+        let active = call(&peer.a);
+        let _ = peer.initiation().await;
+        peer.a.shut_down();
+        assert_eq!(
+            timeout(WAIT, active)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            peer.a.refresh().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_bind_failure_keeps_old_stream_and_can_retry() {
+        let _offset = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let (mut client, mut server) = timeout(WAIT, async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        exchange(&mut client, &mut server).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        REFUSE_BIND.set(true);
+        let failed = a.refresh().await;
+        REFUSE_BIND.set(false);
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        exchange(&mut client, &mut server).await;
+        timeout(WAIT, a.refresh()).await.unwrap().unwrap();
+        exchange(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_second_family_bind_failure_keeps_both_old_sockets() {
+        use crate::resolver::Lookup;
+        use crate::x25519::{PublicKey, StaticSecret};
+        let _offset = clock::test_offset_guard();
+        let a_key = StaticSecret::random_from_rng(OsRng);
+        let b_key = StaticSecret::random_from_rng(OsRng);
+        let a_pub = PublicKey::from(&a_key);
+        let b_pub = PublicKey::from(&b_key);
+        let a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let a_at = a_udp.local_addr().unwrap();
+        let b_at = b_udp.local_addr().unwrap();
+        let mut config = crate::testing::config(a_key, b_pub, "10.7.0.1", "10.7.0.2", b_at);
+        config.peer.endpoint.host = "peer.test".into();
+        let answers = vec![b_at, v6.local_addr().unwrap()];
+        let lookup: Lookup = Arc::new(move |_| {
+            let answers = answers.clone();
+            Box::pin(async move { Ok(answers) })
+        });
+        let resolver = Resolver::with_lookup(config.peer.endpoint.clone(), lookup);
+        let mut sockets = Sockets::default();
+        sockets.insert(a_udp).unwrap();
+        let a = Tunnel::build(config, sockets, Some(b_at), resolver).unwrap();
+        let b = Tunnel::start_on(
+            crate::testing::config(b_key, a_pub, "10.7.0.2", "10.7.0.1", a_at),
+            b_udp,
+            a_at,
+        )
+        .unwrap();
+        let mut listener = b.listen(0).unwrap();
+        let (mut client, mut server) = timeout(WAIT, async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        exchange(&mut client, &mut server).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        timeout(WAIT, a.refresh()).await.unwrap().unwrap();
+        assert_eq!(b.status().endpoint.unwrap().ip(), a_at.ip());
+        REFUSE_BIND_AFTER.set(Some(1));
+        let failed = a.refresh().await;
+        REFUSE_BIND_AFTER.set(None);
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        exchange(&mut client, &mut server).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        timeout(WAIT, a.refresh()).await.unwrap().unwrap();
+        exchange(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_escapes_a_silent_old_socket() {
+        let _offset = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let (mut client, mut server) = timeout(WAIT, async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        exchange(&mut client, &mut server).await;
+        SILENT_SOCKET.set(Some((Arc::as_ptr(&a.inner.shared) as usize, 0)));
+        client.write_all(b"move").await.unwrap();
+        let mut buf = [0u8; 4];
+        assert!(
+            timeout(Duration::from_millis(50), server.read_exact(&mut buf))
+                .await
+                .is_err()
+        );
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let result = timeout(WAIT, a.refresh()).await.unwrap();
+        SILENT_SOCKET.set(None);
+        result.unwrap();
+        timeout(WAIT, server.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"move");
+        exchange(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn refresh_cookie_reply_is_not_success() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::with_cookie_load(true).await;
+        let refreshing = call(&peer.a);
+        let (init1, from1) = peer.initiation().await;
+        let cookie = peer.response(&init1, from1);
+        assert_eq!(cookie.len(), 64);
+        peer.deliver(&cookie, from1).await;
+        still_pending(&peer.a, &refreshing).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init2, from2) = peer.initiation().await;
+        let response = peer.response(&init2, from2);
+        assert_eq!(response.len(), 92, "retry carries the cookie MAC");
+        peer.deliver(&response, from2).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_waits_for_timer_initiation_and_ignores_its_answer() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let connecting = {
+            let a = peer.a.clone();
+            tokio::spawn(async move { a.connect(b_port(80)).await })
+        };
+        let (initial, from) = peer.initiation().await;
+        let answer = peer.response(&initial, from);
+        peer.deliver(&answer, from).await;
+        timeout(WAIT, async {
+            while !peer.a.timer_state().sent_data_on_session {
+                driver_tick(&peer.a).await;
+            }
+        })
+        .await
+        .unwrap();
+        connecting.abort();
+        clock::advance(Duration::from_secs(121));
+        let (timer_init, timer_from) = peer.initiation().await;
+        let timer_answer = peer.response(&timer_init, timer_from);
+        let refreshing = call(&peer.a);
+        peer.deliver(&timer_answer, timer_from).await;
+        still_pending(&peer.a, &refreshing).await;
+        clock::advance(REKEY_TIMEOUT - Duration::from_millis(500));
+        driver_tick(&peer.a).await;
+        let mut buf = [0u8; 2048];
+        while let Ok((len, _)) = peer.socket.try_recv_from(&mut buf) {
+            assert!(
+                len != 148 || buf[..4] != [1, 0, 0, 0],
+                "refresh preceded timer floor"
+            );
+        }
+        clock::advance(Duration::from_millis(900));
+        let (refresh_init, refresh_from) = peer.initiation().await;
+        assert_ne!(&timer_init[4..8], &refresh_init[4..8]);
+        let refresh_answer = peer.response(&refresh_init, refresh_from);
+        peer.deliver(&refresh_answer, refresh_from).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_stays_pending_while_network_is_away_then_retries() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        SILENT_SOCKET.set(Some((Arc::as_ptr(&peer.a.inner.shared) as usize, 1)));
+        let refreshing = call(&peer.a);
+        let mut progress = peer.a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        still_pending(&peer.a, &refreshing).await;
+        SILENT_SOCKET.set(None);
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init, from) = peer.initiation().await;
+        let answer = peer.response(&init, from);
+        peer.deliver(&answer, from).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_cancel_without_endpoint_releases_the_queue() {
+        use crate::resolver::Lookup;
+        use crate::x25519::{PublicKey, StaticSecret};
+        let key = StaticSecret::random_from_rng(OsRng);
+        let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let mut config = crate::testing::config(
+            key,
+            peer,
+            "10.7.0.1",
+            "10.7.0.2",
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        config.peer.endpoint.host = "peer.test".into();
+        let lookup: Lookup = Arc::new(|_| Box::pin(std::future::pending()));
+        let resolver = Resolver::with_lookup(config.peer.endpoint.clone(), lookup);
+        let a = Tunnel::build(config, Sockets::default(), None, resolver).unwrap();
+        let first = call(&a);
+        let mut progress = a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        first.abort();
+        let second = call(&a);
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 2 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        a.shut_down();
+        assert_eq!(
+            timeout(WAIT, second)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_send_failure_is_retried_without_returning_an_error() {
+        let _offset = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        SEND_ERROR.set(Some((Arc::as_ptr(&peer.a.inner.shared) as usize, 1)));
+        let refreshing = call(&peer.a);
+        let mut progress = peer.a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        still_pending(&peer.a, &refreshing).await;
+        SEND_ERROR.set(None);
+        clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+        let (init, from) = peer.initiation().await;
+        let answer = peer.response(&init, from);
+        peer.deliver(&answer, from).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_looks_up_a_recent_name_and_probes_new_ipv6_answer() {
+        use crate::resolver::Lookup;
+        use crate::x25519::{PublicKey, StaticSecret};
+        use tokio::sync::{mpsc, oneshot};
+
+        let _offset = clock::test_offset_guard();
+        let a_key = StaticSecret::random_from_rng(OsRng);
+        let b_key = StaticSecret::random_from_rng(OsRng);
+        let a_pub = PublicKey::from(&a_key);
+        let b_pub = PublicKey::from(&b_key);
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = UdpSocket::bind("[::1]:0").await.unwrap();
+        let old_at = old.local_addr().unwrap();
+        let new_at = new.local_addr().unwrap();
+        let a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = crate::testing::config(a_key, b_pub, "10.7.0.1", "10.7.0.2", old_at);
+        config.peer.endpoint.host = "peer.test".into();
+        let (queries, mut answers) = mpsc::unbounded_channel::<oneshot::Sender<Vec<SocketAddr>>>();
+        let lookup: Lookup = Arc::new(move |_| {
+            let (answer, result) = oneshot::channel();
+            queries.send(answer).unwrap();
+            Box::pin(async move { Ok(result.await.unwrap()) })
+        });
+        let resolver = Resolver::with_lookup(config.peer.endpoint.clone(), lookup);
+        let mut sockets = Sockets::default();
+        sockets.insert(a_udp).unwrap();
+        let a = Tunnel::build(config, sockets, Some(old_at), resolver).unwrap();
+        let mut resolution = a.inner.resolution.clone();
+        answers.recv().await.unwrap().send(vec![old_at]).unwrap();
+        timeout(WAIT, resolution.changed()).await.unwrap().unwrap();
+        let refreshing = call(&a);
+        let mut buf = [0u8; 2048];
+        let (len, _) = timeout(WAIT, old.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 148);
+        let lookup = timeout(WAIT, answers.recv()).await.unwrap().unwrap();
+        lookup.send(vec![new_at]).unwrap();
+        let (len, from) = timeout(WAIT, new.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 148, "refresh probes the IPv6 answer");
+        let mut responder = Tunn::new(b_key, a_pub, None, None, 0x234567, None);
+        let mut work = [0u8; 2048];
+        let response = match responder.decapsulate(Some(from.ip()), &buf[..len], &mut work) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("expected authenticated response, got {other:?}"),
+        };
+        new.send_to(&response, from).await.unwrap();
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+        assert_eq!(a.status().endpoint, Some(new_at));
     }
 }

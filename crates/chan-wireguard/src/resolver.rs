@@ -59,6 +59,12 @@ impl Resolver {
         self.task = Some(tokio::spawn(lookup(name)));
     }
 
+    /// Request a lookup for a refresh even when the last lookup is fresh.
+    /// A name can move within the ordinary initiation freshness window.
+    pub(crate) fn start_for_refresh(&mut self) {
+        // Implemented with the driver command.
+    }
+
     /// When the outstanding lookup stops being waited for; `None` without
     /// one, or once it has timed out.
     pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
@@ -112,4 +118,58 @@ async fn resolve(endpoint: Endpoint) -> io::Result<Vec<SocketAddr>> {
             .await?
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn refresh_lookup_bypasses_freshness_but_never_overlaps() {
+        let (queries, mut received) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let lookup: Lookup = Arc::new(move |_| {
+            let (done, wait) = oneshot::channel();
+            queries.send(done).unwrap();
+            Box::pin(async move {
+                wait.await.unwrap();
+                Ok(vec!["127.0.0.1:1234".parse().unwrap()])
+            })
+        });
+        let mut resolver = Resolver::with_lookup(
+            Endpoint {
+                host: "peer.test".into(),
+                port: 1234,
+            },
+            lookup,
+        );
+        resolver.start();
+        received.recv().await.unwrap().send(()).unwrap();
+        resolver.completed().await.unwrap();
+        resolver.start();
+        tokio::task::yield_now().await;
+        assert!(
+            received.try_recv().is_err(),
+            "ordinary start keeps the throttle"
+        );
+        resolver.start_for_refresh();
+        let in_flight = tokio::time::timeout(crate::testing::WAIT, received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        resolver.start_for_refresh();
+        tokio::task::yield_now().await;
+        assert!(
+            received.try_recv().is_err(),
+            "refresh reuses the in-flight lookup"
+        );
+        in_flight.send(()).unwrap();
+        resolver.completed().await.unwrap();
+        resolver.start();
+        tokio::task::yield_now().await;
+        assert!(
+            received.try_recv().is_err(),
+            "ordinary start remains throttled"
+        );
+    }
 }
