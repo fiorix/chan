@@ -137,13 +137,13 @@
     terminalMessageBytes,
     terminalMouseReport,
   } from "../terminal/connection";
+  import { AttachReplay, type ReplayEffect } from "../terminal/attachReplay";
   import { StreamAck } from "../terminal/streamAck";
   import {
     controlSlashBytes,
     isTerminalInterruptKey,
     copyTerminalKeyboardProtocolState,
     terminalMetaKeyBytes,
-    type TerminalKeyboardProtocolState,
   } from "../terminal/keymap";
   import { KeyboardProtocolObserver } from "../terminal/keyboardProtocolStream";
   import { installGhosttyKeyParity } from "../terminal/ghosttyKeys";
@@ -173,7 +173,7 @@
     type GhosttyKit,
   } from "../terminal/backend";
   import { freshShellResetSequence, trackedModesOffSequence } from "../terminal/freshShellReset";
-  import { replayScreenOf, replayScreenSwitch, type ReplayScreen } from "../terminal/replayScreen";
+  import { replayScreenSwitch, type ReplayScreen } from "../terminal/replayScreen";
   import { FindAnnouncer } from "../terminal/findAnnouncer";
   import { GhosttyViewportController } from "../terminal/ghosttyViewport";
   import { GhosttyWheelRows, ghosttyWheelArrow } from "../terminal/ghosttyWheel";
@@ -534,14 +534,9 @@
   let heldFor: { id: string | undefined; generation: number | null } | null = null;
   // Set while a key press that interrupts is being dispatched.
   let interruptKeyPress = false;
-  // Resume state. `receivedSeq` tracks the server byte cursor (prelude `seq`
-  // + live bytes since) so a redial of the screen this terminal still shows
-  // knows where to resume from. `serverGeneration` is the live session epoch
-  // (null until the first prelude).
-  let receivedSeq = 0;
+  const attachReplay = new AttachReplay();
   // Reports each frame as the core takes it, in the same task as its parse.
   const streamAck = new StreamAck((frame) => send(frame));
-  let serverGeneration: number | null = null;
   // Publication needs a fit since the last visibility change or relocation.
   let gridMeasured = false;
   // The dial may use a host measurement across a hide, but never a grid
@@ -601,63 +596,6 @@
   });
   $effect(() => findAnnouncer.update(findCountText, !findCount?.partial));
   $effect(() => () => findAnnouncer.dispose());
-  // Set by a session frame: this terminal shows the session up to
-  // `receivedSeq`, so a redial resumes from there. A dial that fails before
-  // its own session frame leaves the screen as it was and keeps it; only a
-  // disposed terminal clears it.
-  let sawSessionControl = false;
-  // Set when a socket is closed between a session frame and its `ready`
-  // (closeSocket, which every redial's connect runs first, sets it): the
-  // screen holds part of a replay and `receivedSeq` names the end of it, so
-  // the live cursor is no place to resume from. A cut of a replay that
-  // continued the view keeps where it left the view in `resume`, and the
-  // redial echoes `parsed`, or `lossFrom` while a loss is owed its suffix,
-  // since only a cursor before the lost bytes gets that suffix sent again;
-  // it resumes from there as a redial after a clean close resumes from the
-  // live cursor. After any other cut (`resume` null) the redial asks for
-  // the whole ring: a nonempty replay with a byte count starts on a reset
-  // screen; an empty or unmarked replay keeps it. The next `ready`, or a
-  // session frame that continues the view, clears the cut.
-  let cut: { resume: { parsed: number; lossFrom: number | null } | null } | null = null;
-  // The replay in progress when it continues the view's own screen (the
-  // server resumed the cursor this dial echoed in its live generation, or
-  // recovers this socket's stream), in raw stream positions: its first
-  // byte is at `start`, `taken` of its `length` bytes have arrived, and the
-  // view had parsed up to `parsed` before it, which a replay that starts
-  // earlier repeats and the tab does not write again. `lossFrom` is the
-  // cursor the bytes it missed start at, while their recovery suffix,
-  // which ends the replay, has not been parsed. Read only while
-  // `attachReplayActive`, and set by the session frame that starts it. It
-  // counts its own position rather than reading StreamAck's: on a re-ask
-  // the view stands at the larger of `parsed` and the stream position,
-  // while the acknowledgement follows the stream.
-  let continuingReplay: {
-    start: number;
-    length: number;
-    taken: number;
-    parsed: number;
-    lossFrom: number | null;
-  } | null = null;
-  // The keyboard protocol as it stood when the current replay began, which
-  // the synchronous reset restores once the protocol observer has read
-  // the reset and before the first ring byte is parsed.
-  let keyboardProtocolBeforeReplay: TerminalKeyboardProtocolState | null = null;
-  // A cut before ready must remember the abandoned alternate screen,
-  // even if the replay's starting-screen switch already left it.
-  let pendingAlternateRecovery = false;
-  function finishAlternateRecovery(): void {
-    if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
-      tab.keyboardProtocol.kitty.alternateFlags = 0;
-      tab.keyboardProtocol.kitty.alternateStack = [];
-      // A fresh re-ask after a cut can reset from this same-generation
-      // snapshot. It must not restore the state just abandoned here.
-      if (keyboardProtocolBeforeReplay) {
-        keyboardProtocolBeforeReplay.kitty.alternateFlags = 0;
-        keyboardProtocolBeforeReplay.kitty.alternateStack = [];
-      }
-    }
-    pendingAlternateRecovery = false;
-  }
   let pendingPromptSeed = "";
   let promptSeedSent = false;
   let terminalCwdAbs: string | null = $state(null);
@@ -1237,7 +1175,7 @@
     if (ws?.readyState !== WebSocket.OPEN) return;
     terminalConnection.forgetPingTimings();
     wakeProbe.begin(probeDeadlineMs(terminalConnection.rttMs));
-    if (!inputHold.active) heldFor = { id: tab.terminalSessionId, generation: serverGeneration };
+    if (!inputHold.active) heldFor = { id: tab.terminalSessionId, generation: attachReplay.generation };
     inputHold.begin(INPUT_HOLD_BACKSTOP_MS);
     sendPing();
   }
@@ -1260,9 +1198,6 @@
       interruptKeyPress = false;
     }, 0);
   }
-
-  let attachReplayActive = false;
-  let suppressAttachReplayGeneratedReplies = false;
 
   async function start(): Promise<void> {
     if (!host || opened) return;
@@ -1364,8 +1299,8 @@
   }
 
   /// Construct the terminal over its own instance, open it in `host` (the
-  /// bound host, checked by the caller) and wire it. Throws when the widget
-  /// cannot be constructed or opened, leaving what it wired to teardown().
+  /// bound host, checked by the caller) and wire it. Roll back what it wired
+  /// if the widget cannot be constructed or opened.
   function openTerminal(
     host: HTMLElement,
     ghosttyKit: GhosttyKit,
@@ -1683,39 +1618,13 @@
     closeSocket();
     status = "connecting";
     statusDetail = "";
-    missedBytes = 0;
     const reattaching = Boolean(tab.terminalSessionId);
-    // The cursor this dial echoes and the stream position the view has
-    // parsed, which differ only while a cut replay owes a loss its suffix.
-    const resume: { since: number; parsed: number } | undefined =
-      !reattaching || !sawSessionControl || serverGeneration === null
-        ? undefined
-        : cut === null
-          ? { since: receivedSeq, parsed: receivedSeq }
-          : cut.resume
-            ? { since: cut.resume.lossFrom ?? cut.resume.parsed, parsed: cut.resume.parsed }
-            : undefined;
-    const liveResumeSince = resume?.since;
-    const liveResumeGeneration =
-      liveResumeSince !== undefined ? (serverGeneration ?? undefined) : undefined;
-    // Whether this dial's socket has delivered a session frame yet: its first
-    // one on a reattach carries a replay of history the PTY already had.
-    let dialSawSession = false;
-    let resetBeforeReplay = false;
-    // The screen the replay starts on, switched to after the reset that a
-    // reset replay starts with.
-    let screenBeforeReplay: ReplayScreen | null = null;
+    const { dial, effects } = attachReplay.dial(reattaching);
+    for (const effect of effects) applyReplayEffect(effect);
+    const liveResumeSince = dial.resume?.since;
+    const liveResumeGeneration = dial.generation;
     pendingPromptSeed = reattaching ? "" : (tab.seedInput ?? "");
     promptSeedSent = false;
-    // On a live socket reconnect the terminal still shows the screen it had
-    // before the drop, so the dial resumes from the in-memory cursor, or
-    // from where a cut replay that continued the view left it. On a remount
-    // or reload the terminal is new and empty, so it asks for the whole
-    // ring, as it does after any other cut replay.
-    if (liveResumeSince === undefined) {
-      receivedSeq = 0;
-      serverGeneration = null;
-    }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const declareGrid = active && reattaching ? gridMeasured : hostGridKnown;
     const path = withTokenQuery(
@@ -1771,56 +1680,15 @@
       wakeProbe.frameReceived();
       const bytes = await terminalMessageBytes(event.data);
       if (bytes) {
-        // Count the frame before the terminal takes it. The core parses a
-        // write before anything it then runs (replies, change listeners, a
-        // render), so code inside the write sees the position the core
-        // reached, and a throw from any of it cannot leave the position
-        // short: a short ack stops the server once its window fills, and a
-        // short cursor makes a redial replay what the screen already shows.
-        // It precedes the reset and notice below, whose writes run the same
-        // listeners.
-        streamAck.parsed(bytes.length, attachReplayActive);
-        // Advance the server byte cursor only for LIVE output: replay chunks
-        // (between the `session` and `ready` frames) reconstruct history up to
-        // the prelude `seq` we already adopted, so counting them would double.
-        // Bytes ahead of this dial's first session frame (a stale
-        // generation's reset) are no stream bytes either: a socket that ends
-        // before that frame leaves the cursor where the view's stream is.
-        if (dialSawSession && !attachReplayActive) receivedSeq += bytes.length;
-        let written = bytes;
-        const replay = attachReplayActive ? continuingReplay : null;
-        if (replay) {
-          const at = replay.start + replay.taken;
-          const raw = Math.min(bytes.length, replay.length - replay.taken);
-          replay.taken += raw;
-          // The server sends the suffix in one message after raw replay.
-          if (raw < bytes.length) replay.lossFrom = null;
-          const repeated = Math.min(raw, Math.max(0, replay.parsed - at));
-          if (repeated > 0) written = bytes.subarray(repeated);
-          if (written.length === 0) return;
-        }
-        if (resetBeforeReplay && bytes.length > 0) {
-          resetBeforeReplay = false;
-          const protocol = tab.keyboardProtocol;
-          const beforeReplay = keyboardProtocolBeforeReplay;
-          // RIS resets the observed keyboard state too. Restore each
-          // screen's flags after its parse, keeping the main screen RIS
-          // selected until the replay's starting-screen switch.
-          writeParsedPtyOutput(new TextEncoder().encode("\x1bc"), "replay");
-          if (protocol && beforeReplay) {
-            copyTerminalKeyboardProtocolState(beforeReplay, protocol);
-            protocol.kitty.screen = "main";
+        for (const effect of attachReplay.chunk(dial, bytes.length)) {
+          if (effect.type === "output") {
+            writePtyOutput(bytes.subarray(effect.skip), effect.origin);
+            recordOutputActivity();
+            maybeSeedPrompt();
+          } else {
+            applyReplayEffect(effect);
           }
-          noticeAndReplayScreen(screenBeforeReplay, () => {
-            if (missedBytes > 0) {
-              writeParsedPtyOutput(new TextEncoder().encode(`\r\nterminal replay missed ${missedBytes} bytes\r\n`), "replay");
-            }
-          });
-          screenBeforeReplay = null;
         }
-        writePtyOutput(written, attachPtyWriteOrigin());
-        recordOutputActivity();
-        maybeSeedPrompt();
         return;
       }
       let frame: ServerFrame;
@@ -1834,17 +1702,12 @@
           wakeProbe.answered();
           // Before its session frame a socket has not shown which session it
           // reached; that frame releases the hold instead.
-          if (dialSawSession) inputHold.release();
+          if (dial.sawSession) inputHold.release();
         }
         return;
       }
       if (frame.type === "ready") {
-        resetBeforeReplay = false;
-        attachReplayActive = false;
-        // The synchronous writer has parsed every replay/suffix message.
-        finishAlternateRecovery();
-        cut = null;
-        suppressAttachReplayGeneratedReplies = false;
+        for (const effect of attachReplay.ready(dial, tab.keyboardProtocol?.kitty.screen)) applyReplayEffect(effect);
         statusDetail = `${frame.cols}x${frame.rows}`;
         if (tmuxSized) {
           broadcastGrid = { cols: frame.cols, rows: frame.rows };
@@ -1858,7 +1721,7 @@
         // frame.id that differs is a fresh shell replacing the reaped session,
         // not a same-id live resume.
         const priorId = tab.terminalSessionId;
-        const firstOnDial = !dialSawSession;
+        const firstOnDial = !dial.sawSession;
         if (
           inputHold.active &&
           heldFor &&
@@ -1867,177 +1730,55 @@
         ) {
           inputHold.abandon();
         }
-        // A recovery on the live socket replays what the terminal never
-        // parsed, like a redial's first frame: generated replies to the
-        // replay stay local in both cases. A restart on the live socket has
-        // a new generation: its replay is the new shell's first output, and
-        // the queries in it are waiting for an answer.
-        const duplicateReplay =
-          (reattaching && !dialSawSession) ||
-          (dialSawSession && frame.id === priorId && frame.generation === serverGeneration);
-        // This frame continues the view's screen when the server resumed the
-        // non-zero cursor this dial echoed in the live generation, or
-        // recovers this socket's own stream after its `ready`. The frame
-        // does not say so: this is the server's own rule, read again here
-        // (the resume in `get_or_create_for_ws`, crates/chan-library's
-        // `terminal_sessions.rs`, and the live recovery in chan-server's
-        // `routes/terminal.rs`), so a change to when the server resumes a
-        // view changes this expression too, and the redial tests' stand-in
-        // server, which states the same rule.
-        const continued =
-          frame.id !== priorId
-            ? undefined
-            : firstOnDial
-              ? resume && resume.since > 0 && frame.generation === liveResumeGeneration
-                ? resume
-                : undefined
-              : !attachReplayActive && frame.generation === serverGeneration
-                ? { since: receivedSeq, parsed: receivedSeq }
-                : undefined;
-        const replayLength = frame.replay_bytes;
-        // Mirrors attach_resuming_with_progress's `reconciles` in
-        // chan-library/src/terminal_sessions.rs, and the live recovery
-        // in chan-server/src/routes/terminal.rs. Change both sides together.
-        const reconciles = (frame.missed_bytes ?? 0) > 0 && frame.id === priorId &&
-          (firstOnDial ? (liveResumeSince ?? 0) > 0 : receivedSeq > 0);
-        if (reconciles) {
-          pendingAlternateRecovery ||= tab.keyboardProtocol?.kitty.screen === "alternate";
-        } else {
-          finishAlternateRecovery();
-        }
-        continuingReplay =
-          continued && typeof replayLength === "number"
-            ? {
-                start: frame.seq - replayLength,
-                length: replayLength,
-                taken: 0,
-                parsed: continued.parsed,
-                lossFrom: (frame.missed_bytes ?? 0) > 0 ? continued.since : null,
-              }
-            : null;
-        // The replay goes on from where the cut left the view.
-        if (continuingReplay) cut = null;
-        attachReplayActive = true;
-        suppressAttachReplayGeneratedReplies = duplicateReplay;
-        resetBeforeReplay = cut !== null && typeof frame.replay_bytes === "number" && frame.replay_bytes > 0;
-        if (cut) {
-          // These observers can hold a partial sequence even when the server
-          // sends only its alternate-screen prelude and mode reassert.
-          opened?.mouseFilter?.reset();
-          opened?.osc52Bridge.reset();
-          // An answer with an empty replay is the prelude and a reassert that
-          // only enables, which would leave on the view a mode the program
-          // turned off since the cut. With the tracked modes cleared first,
-          // the reassert leaves on exactly the ones the program has on; a
-          // replay that starts with a reset clears them again.
-          writeParsedPtyOutput(new TextEncoder().encode(trackedModesOffSequence()), "replay");
-        }
-        // A fresh dial has no screen cursor proving that its cached keyboard
-        // state belongs to this PTY life. Check before choosing the snapshot
-        // a cut replay can restore, and before any new negotiation arrives.
-        const protocolGeneration = tab.keyboardProtocolGeneration;
-        const resetFreshProtocol = firstOnDial && liveResumeGeneration === undefined &&
-          protocolGeneration !== frame.generation;
-        if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
-        // A cut replay restores its validated starting protocol. A changed
-        // echoed generation takes the state after the server's reset. A
-        // server can send a lossy answer without RIS; preserve what that
-        // peer left, since generation alone is no reset command.
-        if (
-          tab.keyboardProtocol &&
-          (resetFreshProtocol || cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
-        ) {
-          keyboardProtocolBeforeReplay = copyTerminalKeyboardProtocolState(tab.keyboardProtocol);
-        }
-        dialSawSession = true;
-        sawSessionControl = true;
-        // A successful attach proves the session + path healthy: reset the
-        // backoff ramp.
-        reconnectBackoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-        // Adopt the server's byte cursor + epoch for this incarnation.
-        serverGeneration = frame.generation;
-        receivedSeq = frame.seq;
-        streamAck.adopt(frame);
-        if (frame.tmux_consent) setTerminalTmuxConsent(tab, frame.tmux_consent, true);
-        setTerminalTmuxPane(tab, frame.tmux_pane ?? null);
-        // A fresh shell replacing this tab's session (frame.id changed) starts
-        // with the terminal still holding a dead TUI's negotiated input
-        // modes. Clear every mode in the server's tracked set plus the
-        // alternate-screen exit, and drop the keyboard protocol, before any
-        // replay so that leftover state does not leak into the new shell.
-        // The protocol is reset in place, since the installed parser and key
-        // handlers hold that object. A same-id live resume keeps the running
-        // program's modes untouched, as the start does for a reattach.
-        if (frame.id !== priorId) {
-          ensureTerminalKeyboardProtocol(tab, true);
-          keyboardProtocolBeforeReplay = copyTerminalKeyboardProtocolState(tab.keyboardProtocol!);
-          writeParsedPtyOutput(new TextEncoder().encode(freshShellResetSequence()), "replay");
-        }
-        // A session prelude supersedes any unconfirmed proposal from the
-        // prior connection. Unregister before adopting a replacement id so
-        // the old session's pending proposal can be failed accurately.
-        clearTerminalMetadataSink();
-        setTerminalSession(tab, frame.id);
-        setTerminalKeyboardProtocolGeneration(tab, frame.generation);
-        installTerminalMetadataSink(frame.id);
-        applyTerminalSessionMetadata(tab, {
-          name: frame.name ?? terminalTabName(tab),
-          group: frame.group ?? terminalTabGroup(tab),
-          spawnName: frame.spawn_name ?? null,
-          spawnGroup: frame.spawn_group ?? null,
-        });
-        // Replace, including with undefined, on every session frame. Restart
-        // and reattach preludes are authoritative for the current PTY life.
-        setTerminalSubmitAgent(tab, frame.submit_agent);
-        setTerminalProgram(tab, terminalProgramFromWire(frame.program));
-        setTerminalActivity(tab, !focused && (frame.bytes_since_focus ?? 0) > 0);
-        // Re-sync the queue badge on every (re)attach: the depth is absolute
-        // server truth, never persisted client-side.
-        setTerminalQueueDepth(tab, frame.queue_depth ?? 0);
-        showProgramStatus(frame.program_status ?? { revision: 0, records: [] });
-        queuedMessages = null;
-        send({ type: "queue-details", enabled: active && !!tab.inspectorOpen });
-        if (focused) markProgramCompletionsSeen(tab.programStatus);
-        // Re-prove a RESTORED pending Rich Prompt message against the server's
-        // authoritative queue (reload contract): re-lock + re-show it
-        // with its position if still queued, clear it if it already drained.
-        // Mutates tab state from this event handler (not a $derived); the
-        // bubble's own onMount/$effect re-shows it when the view exists.
-        reproveRestoredPrompt(tab, frame.queued_prompt_ids ?? []);
-        scheduleTerminalSessionSave();
-        // What the view lost past the position it shows. A dial that asked
-        // again for a loss the view already shows lost only what its replay
-        // starts past the position the view parsed: nothing when the replay
-        // starts at or before it, and the view's parser goes on at its own
-        // byte.
-        missedBytes =
-          continued !== undefined && continuingReplay !== null && continued.since < continued.parsed
-            ? Math.max(0, continuingReplay.start - continued.parsed)
-            : Math.max(0, Math.floor(frame.missed_bytes ?? 0));
-        status = "connected";
-        statusDetail = `session ${frame.id.slice(0, 8)}`;
-        // The screen the program had at the replay's first byte, which the
-        // server names on an attach that reconciles a loss, when the view
-        // missed the bytes before that byte. A replay that starts at or
-        // before the byte the view parsed goes on from the view's own
-        // parser, on the screen those bytes left it: it gets no switch,
-        // which would also end a sequence the view holds there, such as a
-        // switch split across two reads that the replay finishes.
-        const replayScreen =
-          continuingReplay === null || continuingReplay.parsed < continuingReplay.start
-            ? replayScreenOf(frame.replay_screen)
-            : null;
-        screenBeforeReplay = resetBeforeReplay ? replayScreen : null;
-        if (!resetBeforeReplay) {
-          // The lost bytes can end inside a sequence whose rest never comes.
-          // CAN on the output path ends it in the core and in every stream
-          // observer, as the server's own recovery suffix does after the
-          // replay, so neither this line nor the replay is read as part of
-          // it. A reset replay starts with RIS, which ends it too.
-          if (missedBytes > 0) writePtyOutput(Uint8Array.of(0x18), "replay");
-          noticeAndReplayScreen(replayScreen, () => {
-            if (missedBytes > 0) writeChanLine(`\r\nterminal replay missed ${missedBytes} bytes`);
-          });
+        for (const effect of attachReplay.session(dial, frame, {
+          priorId,
+          keyboardProtocolGeneration: tab.keyboardProtocolGeneration,
+          keyboardScreen: tab.keyboardProtocol?.kitty.screen,
+          hasKeyboardProtocol: tab.keyboardProtocol !== undefined,
+        })) {
+          if (effect.type === "adoptStream") {
+            reconnectBackoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+            streamAck.adopt(frame);
+            if (frame.tmux_consent) setTerminalTmuxConsent(tab, frame.tmux_consent, true);
+            setTerminalTmuxPane(tab, frame.tmux_pane ?? null);
+          } else if (effect.type === "acceptSession") {
+            // A session prelude supersedes any unconfirmed proposal from the
+            // prior connection. Unregister before adopting a replacement id so
+            // the old session's pending proposal can be failed accurately.
+            clearTerminalMetadataSink();
+            setTerminalSession(tab, frame.id);
+            setTerminalKeyboardProtocolGeneration(tab, frame.generation);
+            installTerminalMetadataSink(frame.id);
+            applyTerminalSessionMetadata(tab, {
+              name: frame.name ?? terminalTabName(tab),
+              group: frame.group ?? terminalTabGroup(tab),
+              spawnName: frame.spawn_name ?? null,
+              spawnGroup: frame.spawn_group ?? null,
+            });
+            // Replace, including with undefined, on every session frame. Restart
+            // and reattach preludes are authoritative for the current PTY life.
+            setTerminalSubmitAgent(tab, frame.submit_agent);
+            setTerminalProgram(tab, terminalProgramFromWire(frame.program));
+            setTerminalActivity(tab, !focused && (frame.bytes_since_focus ?? 0) > 0);
+            // Re-sync the queue badge on every (re)attach: the depth is absolute
+            // server truth, never persisted client-side.
+            setTerminalQueueDepth(tab, frame.queue_depth ?? 0);
+            showProgramStatus(frame.program_status ?? { revision: 0, records: [] });
+            queuedMessages = null;
+            send({ type: "queue-details", enabled: active && !!tab.inspectorOpen });
+            if (focused) markProgramCompletionsSeen(tab.programStatus);
+            // Re-prove a RESTORED pending Rich Prompt message against the server's
+            // authoritative queue (reload contract): re-lock + re-show it
+            // with its position if still queued, clear it if it already drained.
+            // Mutates tab state from this event handler (not a $derived); the
+            // bubble's own onMount/$effect re-shows it when the view exists.
+            reproveRestoredPrompt(tab, frame.queued_prompt_ids ?? []);
+            scheduleTerminalSessionSave();
+            status = "connected";
+            statusDetail = `session ${frame.id.slice(0, 8)}`;
+          } else {
+            applyReplayEffect(effect);
+          }
         }
         // A replacement socket has attached to the same session: what waited
         // for it goes now, unless a wake since its dial has it under a probe
@@ -2074,16 +1815,16 @@
       } else if (frame.type === "program") {
         // A reading from another session or an earlier incarnation of this
         // one describes a program that is not running here.
-        if (frame.id === tab.terminalSessionId && frame.generation === serverGeneration) {
+        if (frame.id === tab.terminalSessionId && frame.generation === attachReplay.generation) {
           setTerminalProgram(tab, terminalProgramFromWire(frame.program));
         }
       } else if (frame.type === "program-status") {
-        if (frame.id === tab.terminalSessionId && frame.generation === serverGeneration) {
+        if (frame.id === tab.terminalSessionId && frame.generation === attachReplay.generation) {
           showProgramStatus(applyProgramStatus(tab.programStatus, frame.program_status));
           if (focused) markProgramCompletionsSeen(tab.programStatus);
         }
       } else if (frame.type === "tmux-consent") {
-        if (frame.id === tab.terminalSessionId && frame.generation === serverGeneration) {
+        if (frame.id === tab.terminalSessionId && frame.generation === attachReplay.generation) {
           setTerminalTmuxConsent(tab, frame.tmux_consent);
         }
       } else if (frame.type === "queue-details") {
@@ -2415,14 +2156,61 @@
     openCommandLauncherFromMenu(row, focusTerminal);
   }
 
-  function attachPtyWriteOrigin(): PtyWriteOrigin {
-    return attachReplayActive && suppressAttachReplayGeneratedReplies ? "replay" : "live";
+  function applyReplayEffect(effect: ReplayEffect): void {
+    switch (effect.type) {
+      case "missedBytes":
+        missedBytes = effect.count;
+        break;
+      case "ack":
+        streamAck.parsed(effect.length, effect.replay);
+        break;
+      case "resetObservers":
+        opened?.mouseFilter?.reset();
+        opened?.osc52Bridge.reset();
+        break;
+      case "trackedModesOff":
+        writeParsedPtyOutput(new TextEncoder().encode(trackedModesOffSequence()), "replay");
+        break;
+      case "resetKeyboard":
+        ensureTerminalKeyboardProtocol(tab, true);
+        break;
+      case "snapshotKeyboard":
+        attachReplay.rememberKeyboard(tab.keyboardProtocol);
+        break;
+      case "clearAlternateKeyboard":
+        if (tab.keyboardProtocol) {
+          tab.keyboardProtocol.kitty.alternateFlags = 0;
+          tab.keyboardProtocol.kitty.alternateStack = [];
+        }
+        break;
+      case "freshShellReset":
+        writeParsedPtyOutput(new TextEncoder().encode(freshShellResetSequence()), "replay");
+        break;
+      case "resetScreen":
+        writeParsedPtyOutput(new TextEncoder().encode("\x1bc"), "replay");
+        break;
+      case "restoreKeyboard":
+        if (tab.keyboardProtocol) copyTerminalKeyboardProtocolState(effect.protocol, tab.keyboardProtocol);
+        break;
+      case "notice": {
+        const line = `\r\nterminal replay missed ${effect.count} bytes`;
+        if (effect.parsed) writeParsedPtyOutput(new TextEncoder().encode(`${line}\r\n`), "replay");
+        else writeChanLine(line);
+        break;
+      }
+      case "screen":
+        switchToReplayScreen(effect.screen);
+        break;
+      case "cancelSequence":
+        writePtyOutput(Uint8Array.of(0x18), "replay");
+        break;
+    }
   }
 
   function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
     if (!opened) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
-    // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the
+    // callsite: the resume cursor counts ORIGINAL frame bytes so the
     // server ring cursor / missed_bytes math never sees filtered lengths.
     if (opened.mouseFilter) {
       bytes = opened.mouseFilter.push(bytes);
@@ -2462,16 +2250,6 @@
     const alternate = t.buffer.active === t.buffer.alternate;
     const bytes = replayScreenSwitch({ alternate, mode1049: t.getMode(1049, false) }, to);
     if (bytes) writeParsedPtyOutput(new TextEncoder().encode(bytes), "replay");
-  }
-
-  /// Write the loss notice and the switch to the replay's screen in the order
-  /// that leaves the notice on the normal screen: after a switch there, and
-  /// before a switch to the alternate screen, whose program paints over
-  /// what it finds.
-  function noticeAndReplayScreen(to: ReplayScreen | null, notice: () => void): void {
-    if (to === "alternate") notice();
-    switchToReplayScreen(to);
-    if (to !== "alternate") notice();
   }
 
   /// A line chan prints in the terminal itself: a replay gap, the session
@@ -2836,16 +2614,7 @@
   }
 
   function closeSocket(): void {
-    if (attachReplayActive) {
-      cut = {
-        resume: continuingReplay && {
-          parsed: Math.max(continuingReplay.parsed, continuingReplay.start + continuingReplay.taken),
-          lossFrom: continuingReplay.lossFrom,
-        },
-      };
-    }
-    attachReplayActive = false;
-    suppressAttachReplayGeneratedReplies = false;
+    for (const effect of attachReplay.close()) applyReplayEffect(effect);
     streamAck.stop();
     clearTerminalMetadataSink();
     // Intentional teardown: stop the heartbeat and any scheduled redial (the
@@ -2890,7 +2659,7 @@
     terminalInputFocused = false;
     ctrlMode = "off";
     altMode = "off";
-    sawSessionControl = false;
+    for (const effect of attachReplay.reset()) applyReplayEffect(effect);
     writeOrigin = null;
     findCount = null;
   }
