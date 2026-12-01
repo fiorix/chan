@@ -12,6 +12,8 @@ pub mod rate_limiter;
 mod session;
 mod timers;
 pub(crate) use timers::REKEY_TIMEOUT;
+#[cfg(test)]
+pub(crate) use timers::{TimerState, KEEPALIVE_TIMEOUT};
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
@@ -175,6 +177,12 @@ impl Tunn {
     #[cfg(test)]
     pub(crate) fn has_cookie(&self) -> bool {
         self.handshake.has_cookie()
+    }
+
+    /// Current handshake and passive-keepalive timer state of the core.
+    #[cfg(test)]
+    pub(crate) fn timer_state(&self) -> TimerState {
+        self.timers.state(self.handshake.is_in_progress())
     }
 
     pub fn dst_address(packet: &[u8]) -> Option<IpAddr> {

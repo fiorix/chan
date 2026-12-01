@@ -43,6 +43,27 @@ pub enum TimerName {
 
 use self::TimerName::*;
 
+/// Core timer and handshake quiescence state exposed for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimerState {
+    pub(crate) handshake_in_progress: bool,
+    pub(crate) want_handshake: bool,
+    pub(crate) want_keepalive: bool,
+    pub(crate) sent_data_on_session: bool,
+    pub(crate) since_last_packet_sent: Duration,
+    time_started: Instant,
+    time_current: Duration,
+}
+
+#[cfg(test)]
+impl TimerState {
+    /// Whether `Tunn::update_timers` has advanced `TimeCurrent` to at least `at`.
+    pub(crate) fn ticked_through(self, at: Instant) -> bool {
+        self.time_current >= at.duration_since(self.time_started)
+    }
+}
+
 #[derive(Debug)]
 pub struct Timers {
     /// Is the owner of the timer the initiator or the responder for the last handshake?
@@ -87,6 +108,20 @@ impl Timers {
         }
         self.want_handshake = false;
         self.want_keepalive = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self, handshake_in_progress: bool) -> TimerState {
+        let now = Instant::now().duration_since(self.time_started);
+        TimerState {
+            handshake_in_progress,
+            want_handshake: self.want_handshake,
+            want_keepalive: self.want_keepalive,
+            sent_data_on_session: self[TimeLastDataPacketSent] >= self[TimeSessionEstablished],
+            since_last_packet_sent: now.saturating_sub(self[TimeLastPacketSent]),
+            time_started: self.time_started,
+            time_current: self[TimeCurrent],
+        }
     }
 }
 

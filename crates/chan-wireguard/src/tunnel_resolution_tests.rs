@@ -1,5 +1,6 @@
 use super::*;
 use crate::clock;
+use crate::noise::{TimerState, KEEPALIVE_TIMEOUT};
 use crate::resolver::{Lookup, RESOLVE_TIMEOUT};
 use crate::testing::*;
 use crate::x25519::{PublicKey, StaticSecret};
@@ -40,6 +41,15 @@ fn controlled_lookup() -> (Lookup, mpsc::UnboundedReceiver<Answer>) {
     });
     (lookup, receiver)
 }
+
+/// Bound on progress-driven waits, counted in observed driver ticks rather
+/// than wall time. Under CPU starvation `MissedTickBehavior::Delay` prevents
+/// bursts, so ticks track actual driver scheduling rather than elapsed time.
+const PROGRESS_TICKS: u64 = 24;
+
+/// Wall-clock ceiling on any progress-bounded wait. Fires if a driver stops
+/// ticking altogether or if `PROGRESS_TICKS` ticks take longer than 60 s.
+const PROGRESS_DEADLOCK_CEILING: Duration = Duration::from_secs(60);
 
 impl Fixture {
     async fn new() -> Self {
@@ -86,7 +96,14 @@ impl Fixture {
     }
 
     async fn query(&mut self) -> Answer {
-        timeout(WAIT, self.queries.recv()).await.unwrap().unwrap()
+        let queries = &mut self.queries;
+        run_with_progress(&self.a, &self.b, "await lookup", async {
+            queries
+                .recv()
+                .await
+                .expect("controlled lookup channel stayed open")
+        })
+        .await
     }
 
     async fn establish(&mut self) -> (Stream, Stream) {
@@ -97,11 +114,10 @@ impl Fixture {
     async fn connect(&self) -> (Stream, Stream) {
         let mut listener = self.b.listen(0).unwrap();
         let port = listener.port();
-        let (a, b) = timeout(WAIT, async {
+        let (a, b) = run_with_progress(&self.a, &self.b, "connect through tunnel", async {
             tokio::join!(self.a.connect(b_port(port)), listener.accept())
         })
-        .await
-        .unwrap();
+        .await;
         (a.unwrap(), b.unwrap())
     }
 }
@@ -114,6 +130,242 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+
+fn progress_of(tunnel: &Tunnel) -> DriverProgress {
+    *tunnel.progress_rx().borrow()
+}
+
+fn pair_state(a: &Tunnel, b: &Tunnel) -> String {
+    format!(
+        "a={:?}, b={:?}, a_timers={:?}, b_timers={:?}, a_status={:?}, b_status={:?}",
+        progress_of(a),
+        progress_of(b),
+        a.timer_state(),
+        b.timer_state(),
+        a.status(),
+        b.status(),
+    )
+}
+
+async fn run_with_progress<T>(
+    a: &Tunnel,
+    b: &Tunnel,
+    label: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let mut rx_a = a.progress_rx();
+    let mut rx_b = b.progress_rx();
+    let start_a = rx_a.borrow_and_update().ticks;
+    let start_b = rx_b.borrow_and_update().ticks;
+    tokio::pin!(fut);
+    timeout(PROGRESS_DEADLOCK_CEILING, async {
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut fut => return out,
+                changed = rx_a.changed() => {
+                    changed.expect("client driver stayed alive while awaiting progress");
+                }
+                changed = rx_b.changed() => {
+                    changed.expect("peer driver stayed alive while awaiting progress");
+                }
+            }
+            let pa = *rx_a.borrow_and_update();
+            let pb = *rx_b.borrow_and_update();
+            let progressed = (pa.ticks - start_a).min(pb.ticks - start_b);
+            assert!(
+                progressed < PROGRESS_TICKS,
+                "{label}: did not complete within {PROGRESS_TICKS} driver ticks ({})",
+                pair_state(a, b),
+            );
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{label}: progress wait exceeded {PROGRESS_DEADLOCK_CEILING:?} ceiling ({})",
+            pair_state(a, b),
+        )
+    })
+}
+
+async fn until_progress(
+    a: &Tunnel,
+    b: &Tunnel,
+    label: &str,
+    mut predicate: impl FnMut(DriverProgress, DriverProgress) -> bool,
+) -> (DriverProgress, DriverProgress) {
+    let mut rx_a = a.progress_rx();
+    let mut rx_b = b.progress_rx();
+    run_with_progress(a, b, label, async {
+        loop {
+            let pa = *rx_a.borrow_and_update();
+            let pb = *rx_b.borrow_and_update();
+            if predicate(pa, pb) {
+                return (pa, pb);
+            }
+            tokio::select! {
+                changed = rx_a.changed() => {
+                    changed.expect("client driver stayed alive while awaiting progress");
+                }
+                changed = rx_b.changed() => {
+                    changed.expect("peer driver stayed alive while awaiting progress");
+                }
+            }
+        }
+    })
+    .await
+}
+
+async fn wait_ticks(a: &Tunnel, b: &Tunnel, count: u64) {
+    assert!(
+        count < PROGRESS_TICKS,
+        "tick wait {count} must stay under PROGRESS_TICKS ({PROGRESS_TICKS})"
+    );
+    let target = progress_of(a).ticks + count;
+    until_progress(a, b, "await driver ticks", |pa, _| pa.ticks >= target).await;
+}
+
+/// Advance the shared test clock by `by` and wait until both drivers have
+/// run a timer tick at or after the stepped instant, keeping each peer's
+/// cached `TimeCurrent` aligned before any traffic follows.
+async fn advance_and_tick(a: &Tunnel, b: &Tunnel, by: Duration) {
+    if !by.is_zero() {
+        clock::advance(by);
+    }
+    let stepped_at = Instant::now();
+    until_progress(a, b, "both drivers tick through clock advance", |_, _| {
+        a.timer_state().ticked_through(stepped_at) && b.timer_state().ticked_through(stepped_at)
+    })
+    .await;
+}
+
+async fn exchange_round_trip(a: &mut Stream, b: &mut Stream) {
+    a.write_all(b"ping").await.unwrap();
+    let mut bytes = [0; 4];
+    b.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"ping");
+    b.write_all(b"pong").await.unwrap();
+    a.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"pong");
+}
+
+async fn exchange_progress(ta: &Tunnel, tb: &Tunnel, a: &mut Stream, b: &mut Stream, label: &str) {
+    run_with_progress(ta, tb, label, exchange_round_trip(a, b)).await;
+}
+
+fn is_settled(progress: DriverProgress, timers: TimerState) -> bool {
+    progress.stack_idle
+        && !timers.handshake_in_progress
+        && !timers.want_handshake
+        && !timers.want_keepalive
+}
+
+/// Drain in-flight TCP acknowledgments and any pending passive keepalive so
+/// neither peer has `want_handshake` or `want_keepalive` armed before a
+/// protocol-clock advance.
+async fn settle_peers(a: &Tunnel, b: &Tunnel) {
+    let (pa, pb) = until_progress(
+        a,
+        b,
+        "peers drain in-flight TCP and handshakes",
+        |pa, pb| {
+            let ta = a.timer_state();
+            let tb = b.timer_state();
+            pa.stack_idle
+                && pb.stack_idle
+                && !ta.handshake_in_progress
+                && !tb.handshake_in_progress
+                && (!ta.want_handshake || !tb.want_handshake)
+        },
+    )
+    .await;
+    let ta = a.timer_state();
+    let tb = b.timer_state();
+    if is_settled(pa, ta) && is_settled(pb, tb) {
+        return;
+    }
+
+    // One side sent the last non-empty IP packet (typically the TCP ACK for
+    // "pong") and expects a reply; the other side owes a passive keepalive
+    // at KEEPALIVE_TIMEOUT (10 s). Advance only to KEEPALIVE_TIMEOUT so the
+    // waiting peer keeps the full REKEY_TIMEOUT (5 s) margin below the 15 s
+    // unanswered-data handshake threshold.
+    let keeper = if tb.want_keepalive {
+        tb
+    } else if ta.want_keepalive {
+        ta
+    } else {
+        until_progress(a, b, "peers settle without passive keepalive", |pa, pb| {
+            is_settled(pa, a.timer_state()) && is_settled(pb, b.timer_state())
+        })
+        .await;
+        return;
+    };
+
+    let step = KEEPALIVE_TIMEOUT.saturating_sub(keeper.since_last_packet_sent);
+    if !step.is_zero() {
+        clock::advance(step);
+    }
+    let stepped_at = Instant::now();
+
+    until_progress(a, b, "passive keepalive settles both peers", |pa, pb| {
+        let ta = a.timer_state();
+        let tb = b.timer_state();
+        is_settled(pa, ta)
+            && is_settled(pb, tb)
+            && ta.ticked_through(stepped_at)
+            && tb.ticked_through(stepped_at)
+    })
+    .await;
+}
+
+/// Advance `a`'s live session past `REKEY_AFTER_TIME` (120 s) in two
+/// tick-synchronized steps: first to 112 s so both drivers refresh their
+/// cached tick clock (`TimeCurrent`) before the rekey, then across 121 s
+/// with both drivers ticking through that final 9 s step before any payload
+/// crosses the tunnel. Callers must leave both peers settled with client data
+/// already sent on the current session so `REKEY_AFTER_TIME` is armed on `a`.
+/// Keeping the final step well below the 15 s unanswered-data handshake
+/// threshold (`KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`) ensures a trailing
+/// responder tick cannot stamp a received packet old enough to trigger a
+/// responder-initiated handshake.
+async fn advance_for_rekey(a: &Tunnel, b: &Tunnel) {
+    let pre_target = Duration::from_secs(112);
+    let rekey_target = Duration::from_secs(121);
+    let ta = a.timer_state();
+    let tb = b.timer_state();
+    assert!(
+        ta.sent_data_on_session && is_settled(progress_of(a), ta) && is_settled(progress_of(b), tb),
+        "advance_for_rekey requires settled peers with client data sent on the current session ({})",
+        pair_state(a, b),
+    );
+    let start_hs = progress_of(a).initiator_handshakes;
+    let age = match a.status().handshake {
+        HandshakeState::Live(age) => age,
+        other => panic!(
+            "expected live session before advancing to rekey: {other:?} ({})",
+            pair_state(a, b)
+        ),
+    };
+    if age < pre_target {
+        advance_and_tick(a, b, pre_target - age).await;
+    }
+    let after_pre = progress_of(a);
+    if after_pre.initiator_handshakes > start_hs || a.timer_state().handshake_in_progress {
+        return;
+    }
+    let age = match a.status().handshake {
+        HandshakeState::Live(age) => age,
+        other => panic!(
+            "expected live session after pre-rekey tick: {other:?} ({})",
+            pair_state(a, b)
+        ),
+    };
+    if age < rekey_target {
+        advance_and_tick(a, b, rekey_target - age).await;
+    }
 }
 
 /// Cancel the client's sole TCP dial and drain its closing reset before
@@ -150,17 +402,7 @@ async fn until_expired(tunnel: &Tunnel, message: &str) {
 }
 
 async fn exchange(a: &mut Stream, b: &mut Stream) {
-    timeout(WAIT, async {
-        a.write_all(b"ping").await.unwrap();
-        let mut bytes = [0; 4];
-        b.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"ping");
-        b.write_all(b"pong").await.unwrap();
-        a.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"pong");
-    })
-    .await
-    .unwrap();
+    timeout(WAIT, exchange_round_trip(a, b)).await.unwrap();
 }
 
 fn is_initiation(datagram: &[u8]) -> bool {
@@ -446,27 +688,131 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
     let _clock = clock::test_offset_guard();
     let mut f = Fixture::new().await;
     let (mut a, mut b) = f.establish().await;
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    let session_1_started = Instant::now();
+
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "initial exchange").await;
+    settle_peers(&f.a, &f.b).await;
+    let h0 = progress_of(&f.a).initiator_handshakes;
+    assert!(
+        h0 >= 1,
+        "initial establish completes an initiator handshake"
+    );
+
+    advance_for_rekey(&f.a, &f.b).await;
     let _hung = f.query().await;
+
+    // Carry traffic across the real-time resolver timeout, then wait by
+    // observable driver ticks for the timeout to land in status.
     let waiting = tokio::time::Instant::now();
-    while waiting.elapsed() < RESOLVE_TIMEOUT + Duration::from_secs(1) {
-        exchange(&mut a, &mut b).await;
-        tokio::time::sleep(TICK).await;
+    let mut ticks_after_deadline = None;
+    loop {
+        exchange_progress(&f.a, &f.b, &mut a, &mut b, "hold exchange").await;
+        if f.a.status().resolution_error.is_some() {
+            break;
+        }
+        if waiting.elapsed() >= RESOLVE_TIMEOUT {
+            let start = *ticks_after_deadline.get_or_insert_with(|| progress_of(&f.a).ticks);
+            assert!(
+                progress_of(&f.a).ticks - start < PROGRESS_TICKS,
+                "lookup timeout did not land within {PROGRESS_TICKS} driver ticks after RESOLVE_TIMEOUT ({})",
+                pair_state(&f.a, &f.b),
+            );
+        }
+        wait_ticks(&f.a, &f.b, 1).await;
     }
-    until(|| fresh_handshake(&f.a, Duration::from_secs(60))).await;
-    let error = f.a.status().resolution_error.unwrap();
+
+    let (after_rekey_1, _) = until_progress(
+        &f.a,
+        &f.b,
+        "first rekey completes beside the hung lookup",
+        |pa, _| pa.initiator_handshakes > h0,
+    )
+    .await;
+    let h1 = after_rekey_1.initiator_handshakes;
+    let status = f.a.status();
+    assert!(
+        matches!(status.handshake, HandshakeState::Live(_)),
+        "session must stay live after the first rekey: {status:?}"
+    );
+    assert!(
+        status.resolution_stalled,
+        "timed-out hung lookup must read as stalled: {status:?}"
+    );
+    let error = status.resolution_error.unwrap();
     assert!(error.contains("lookup timed out"), "{error}");
 
-    clock::advance(Duration::from_secs(60));
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(100));
-    until(|| fresh_handshake(&f.a, REKEY_TIMEOUT)).await;
+    // Advance past the first session's REJECT_AFTER_TIME (180 s) and let
+    // both drivers tick so any dropped session surfaces before data flows.
+    settle_peers(&f.a, &f.b).await;
+    let past_reject = Duration::from_secs(190);
+    advance_and_tick(
+        &f.a,
+        &f.b,
+        past_reject.saturating_sub(session_1_started.elapsed()),
+    )
+    .await;
+    assert!(
+        matches!(f.a.status().handshake, HandshakeState::Live(_)),
+        "client session must survive past the first session's REJECT_AFTER_TIME: {:?}",
+        f.a.status()
+    );
+    assert!(
+        matches!(f.b.status().handshake, HandshakeState::Live(_)),
+        "peer session must survive past the first session's REJECT_AFTER_TIME: {:?}",
+        f.b.status()
+    );
+    exchange_progress(
+        &f.a,
+        &f.b,
+        &mut a,
+        &mut b,
+        "exchange past first session REJECT_AFTER_TIME",
+    )
+    .await;
+
+    // Settle both peers, then exchange and settle once more with fresh receive
+    // timestamps. The first exchange after the 190 s step runs with a stale
+    // last-receive stamp and can trip the 15 s unanswered-data handshake; if
+    // that handshake finishes after the final ACK, this exchange ensures the
+    // client has sent data on its current session before advancing to
+    // REKEY_AFTER_TIME.
+    settle_peers(&f.a, &f.b).await;
+    exchange_progress(
+        &f.a,
+        &f.b,
+        &mut a,
+        &mut b,
+        "exchange on current session before second rekey",
+    )
+    .await;
+    settle_peers(&f.a, &f.b).await;
+    let h_before_rekey_2 = progress_of(&f.a).initiator_handshakes;
+    assert!(h_before_rekey_2 >= h1);
+    advance_for_rekey(&f.a, &f.b).await;
+    until_progress(
+        &f.a,
+        &f.b,
+        "second rekey completes beside the still-hung lookup",
+        |pa, _| pa.initiator_handshakes > h_before_rekey_2,
+    )
+    .await;
+    assert!(
+        matches!(f.a.status().handshake, HandshakeState::Live(_)),
+        "session must stay live after the second rekey: {:?}",
+        f.a.status()
+    );
     assert!(
         f.queries.try_recv().is_err(),
         "one lookup in flight: the hung one"
     );
-    exchange(&mut a, &mut b).await;
+    exchange_progress(
+        &f.a,
+        &f.b,
+        &mut a,
+        &mut b,
+        "final exchange after second rekey",
+    )
+    .await;
 }
 
 /// Walk the clock 190 s in 5 s steps, past `REJECT_AFTER_TIME`, handing
@@ -1234,18 +1580,25 @@ async fn a_changed_answer_gets_only_a_handshake_while_the_session_is_fresh() {
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    clock::advance(Duration::from_secs(121));
+    settle_peers(&f.a, &f.b).await;
+    let h0 = progress_of(&f.a).initiator_handshakes;
+    advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
-    until(|| fresh_handshake(&f.a, REKEY_TIMEOUT)).await;
+    until_progress(&f.a, &f.b, "first rekey completes", |pa, _| {
+        pa.initiator_handshakes > h0
+    })
+    .await;
+    assert!(matches!(f.a.status().handshake, HandshakeState::Live(_)));
     query.send(Ok(dead.local_addr().unwrap())).unwrap();
-    tokio::time::sleep(2 * TICK).await;
+    wait_ticks(&f.a, &f.b, 2).await;
     assert!(drain(&dead).is_empty(), "a late answer starts no handshake");
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange after late answer").await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(relay.old)).unwrap();
     initiation(&dead).await;
     assert_eq!(f.a.status().endpoint, Some(relay.old));
-    exchange(&mut a, &mut b).await;
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange after probe to dead").await;
     for datagram in drain(&dead) {
         assert!(is_initiation(&datagram), "data reached the dead address");
     }
@@ -1519,9 +1872,12 @@ async fn session_notice_retains_lost_handshake_age_and_recovers_data() {
     let answers = answer_session_lookups(&mut f, relay.old);
     assert!(events.session_lines().is_empty());
     settle_then_mute(&relay, &mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    // Tick both drivers through the first jump so the peer flushes its passive
+    // keepalive on the still-live session rather than seeing 212 s at once
+    // after the second jump and initiating directly to the client.
+    advance_and_tick(&f.a, &f.b, Duration::from_secs(121)).await;
     until(|| relay.dark_initiations() > 0).await;
-    clock::advance(Duration::from_secs(91));
+    advance_and_tick(&f.a, &f.b, Duration::from_secs(91)).await;
     until(|| f.a.inner.wire.lock().tunn.is_expired()).await;
     assert!(f
         .a
@@ -1931,18 +2287,21 @@ async fn endpoint_record_can_move_back_while_the_new_path_is_live() {
     let mut f = Fixture::new().await;
     let mut relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
-    settle_then_mute(&relay, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
     relay.set(VIA_NEW);
-    clock::advance(Duration::from_secs(121));
+    let h0 = progress_of(&f.a).initiator_handshakes;
+    advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(relay.new)).unwrap();
-    until(|| f.a.status().endpoint == Some(relay.new)).await;
-    until(|| fresh_handshake(&f.a, REKEY_TIMEOUT)).await;
-    exchange(&mut a, &mut b).await;
-    tokio::time::sleep(4 * TICK).await;
+    until_progress(&f.a, &f.b, "rekey completes on relay.new", |pa, _| {
+        pa.initiator_handshakes > h0 && f.a.status().endpoint == Some(relay.new)
+    })
+    .await;
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "exchange on relay.new").await;
+    settle_peers(&f.a, &f.b).await;
     while relay.dark.try_recv().is_ok() {}
     while relay.from_peer.try_recv().is_ok() {}
     relay.hold_responses.store(true, Ordering::SeqCst);
-    clock::advance(Duration::from_secs(121));
+    advance_for_rekey(&f.a, &f.b).await;
     let attempt = Instant::now();
     f.query().await.send(Ok(relay.old)).unwrap();
     next_response(&mut relay.from_peer).await;

@@ -95,6 +95,9 @@ export const FAULT_NAMES = [
     "gradle-commented-min-sdk",
     "gradle-flavor-min-sdk",
     "gradle-password-fallback",
+    "gradle-version-code-mismatch",
+    "gradle-version-name-mismatch",
+    "gradle-version-code-override",
 ];
 
 function decodeXmlEntities(text) {
@@ -909,8 +912,37 @@ export function validateTauriConfParity(androidConf, iosConf) {
     assert.equal(androidConf.bundle?.android?.minSdkVersion, 28, "Android tauri.conf minSdkVersion must be 28");
 }
 
+export function readWorkspaceVersion(cargoTomlText) {
+    const lines = String(cargoTomlText).split(/\r?\n/);
+    let inWorkspacePackage = false;
+    for (const rawLine of lines) {
+        const line = rawLine.replace(/#.*$/, "").trim();
+        if (!line) continue;
+        if (line.startsWith("[")) {
+            inWorkspacePackage = line === "[workspace.package]";
+            continue;
+        }
+        if (inWorkspacePackage) {
+            const m = /^version\s*=\s*"([^"]+)"$/.exec(line);
+            if (m) return m[1];
+        }
+    }
+    throw new Error("Cargo.toml missing [workspace.package] version");
+}
+
+export function androidVersionCodeFromSemver(version) {
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(version));
+    assert.ok(m, `invalid workspace semver version: ${version}`);
+    const major = Number(m[1]);
+    const minor = Number(m[2]);
+    const patch = Number(m[3]);
+    assert.ok(minor < 1000 && patch < 1000, `minor/patch out of Android versionCode range: ${version}`);
+    return String(major * 1_000_000 + minor * 1_000 + patch);
+}
+
 export function validateBuildGradle(gradleText, expectedVersion, tauriPropertiesText = null) {
     const src = stripKotlinComments(String(gradleText));
+    const expectedVersionCode = androidVersionCodeFromSemver(expectedVersion);
     assert.match(src, /namespace\s*=\s*"app\.chan\.android"/, "build.gradle.kts namespace must be app.chan.android");
     assert.match(
         src,
@@ -946,10 +978,26 @@ export function validateBuildGradle(gradleText, expectedVersion, tauriProperties
         /implementation\("androidx\.browser:browser:1\.8\.0"\)/,
         "build.gradle.kts must pin androidx.browser:browser:1.8.0",
     );
-    assert.ok(
-        src.includes(`"tauri.android.versionName", "${expectedVersion}"`),
-        `build.gradle.kts default versionName must match ${expectedVersion}`,
-    );
+    const versionCodeDecls = [...src.matchAll(/\bversionCode\s*=\s*([^\n;]+)/g)].map((m) => m[1].trim());
+    assert.ok(versionCodeDecls.length > 0, "build.gradle.kts must declare versionCode");
+    for (const rhs of versionCodeDecls) {
+        const m = /^tauriProperties\.getProperty\(\s*"tauri\.android\.versionCode"\s*,\s*"(\d+)"\s*\)\.toInt\(\)$/.exec(
+            rhs,
+        );
+        assert.ok(
+            m && m[1] === expectedVersionCode,
+            `every build.gradle.kts versionCode must default to ${expectedVersionCode} for ${expectedVersion} (got ${rhs})`,
+        );
+    }
+    const versionNameDecls = [...src.matchAll(/\bversionName\s*=\s*([^\n;]+)/g)].map((m) => m[1].trim());
+    assert.ok(versionNameDecls.length > 0, "build.gradle.kts must declare versionName");
+    for (const rhs of versionNameDecls) {
+        const m = /^tauriProperties\.getProperty\(\s*"tauri\.android\.versionName"\s*,\s*"([^"]+)"\s*\)$/.exec(rhs);
+        assert.ok(
+            m && m[1] === expectedVersion,
+            `every build.gradle.kts versionName must default to ${expectedVersion} (got ${rhs})`,
+        );
+    }
     for (const m of src.matchAll(/\b(storePassword|keyPassword)\s*=\s*([^\n;]+)/g)) {
         const rhs = m[2].trim();
         assert.ok(
@@ -962,7 +1010,14 @@ export function validateBuildGradle(gradleText, expectedVersion, tauriProperties
     if (tauriPropertiesText !== null) {
         const m = /^\s*tauri\.android\.versionName\s*=\s*([^\r\n]+)$/m.exec(tauriPropertiesText);
         assert.ok(m, "tauri.properties must declare tauri.android.versionName");
-        assert.equal(m[1].trim(), expectedVersion, "tauri.properties versionName must match tauri.conf.json5");
+        assert.equal(m[1].trim(), expectedVersion, "tauri.properties versionName must match workspace version");
+        const codeMatch = /^\s*tauri\.android\.versionCode\s*=\s*([^\r\n]+)$/m.exec(tauriPropertiesText);
+        assert.ok(codeMatch, "tauri.properties must declare tauri.android.versionCode");
+        assert.equal(
+            codeMatch[1].trim(),
+            expectedVersionCode,
+            `tauri.properties versionCode must match ${expectedVersionCode} for ${expectedVersion}`,
+        );
     }
 }
 
@@ -1079,6 +1134,10 @@ ${REQUIRED_BACKUP_DOMAINS.map((d) => `        <exclude domain="${d}" path="." />
 </manifest>
 `;
 
+    const fixtureVersion = iosConf.version;
+    const fixtureVersionCode = androidVersionCodeFromSemver(fixtureVersion);
+    writeFileSync(join(destDir, "Cargo.toml"), `[workspace.package]\nversion = "${fixtureVersion}"\n`);
+
     let buildGradle = `android {
     namespace = "app.chan.android"
     compileSdk = 35
@@ -1087,8 +1146,8 @@ ${REQUIRED_BACKUP_DOMAINS.map((d) => `        <exclude domain="${d}" path="." />
         applicationId = "app.chan.android"
         minSdk = 28
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "136000").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "${iosConf.version}")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "${fixtureVersionCode}").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "${fixtureVersion}")
     }
 }
 dependencies {
@@ -1097,7 +1156,7 @@ dependencies {
 }
 `;
 
-    let tauriProperties = `tauri.android.versionName=${iosConf.version}\ntauri.android.versionCode=136000\n`;
+    let tauriProperties = `tauri.android.versionName=${fixtureVersion}\ntauri.android.versionCode=${fixtureVersionCode}\n`;
 
     let extraCapFile = null;
     let extraOverlayFile = null;
@@ -1393,6 +1452,24 @@ dependencies {
                 '    signingConfigs {\n        create("release") {\n            storePassword = System.getenv("CHAN_ANDROID_KEYSTORE_PASSWORD") ?: "hunter2"\n        }\n    }\n    defaultConfig {',
             );
             break;
+        case "gradle-version-code-mismatch":
+            buildGradle = buildGradle.replace(
+                `"tauri.android.versionCode", "${fixtureVersionCode}"`,
+                `"tauri.android.versionCode", "${Number(fixtureVersionCode) - 1000}"`,
+            );
+            break;
+        case "gradle-version-name-mismatch":
+            buildGradle = buildGradle.replace(
+                `"tauri.android.versionName", "${fixtureVersion}"`,
+                '"tauri.android.versionName", "0.133.0"',
+            );
+            break;
+        case "gradle-version-code-override":
+            buildGradle = buildGradle.replace(
+                "\n}\ndependencies {",
+                '\n    flavorDimensions += "env"\n    productFlavors {\n        create("legacy") {\n            versionCode = 1\n        }\n    }\n}\ndependencies {',
+            );
+            break;
     }
 
     writeFileSync(join(androidRoot, "tauri.conf.json5"), JSON.stringify(tauriConf, null, 2) + "\n");
@@ -1458,17 +1535,22 @@ export function runMatrix({ repoRoot = defaultRepoRoot, selectedTier = "all", pr
     if (selectedTier === "1" || selectedTier === "all") {
         // Static Android project contracts (13)
         check("tier1", "a1-tauri-version-matches-ios", () => {
+            const workspaceVersion = readWorkspaceVersion(readTarget("Cargo.toml"));
             const androidConf = parseJson5(readTarget("mobile/android/tauri.conf.json5"));
             const iosConf = parseJson5(readTarget("mobile/ios/tauri.conf.json5"));
-            const expectedVersion = probeRed ? "0.133.0" : iosConf.version;
-            assert.equal(androidConf.version, expectedVersion, "Android tauri.conf version pin must match iOS");
+            const expectedVersion = probeRed ? "0.133.0" : workspaceVersion;
+            assert.equal(iosConf.version, workspaceVersion, "iOS tauri.conf version pin must match workspace Cargo.toml");
+            assert.equal(androidConf.version, expectedVersion, "Android tauri.conf version pin must match workspace Cargo.toml and iOS");
             const propsText = tryReadTarget("mobile/android/gen/android/app/tauri.properties");
             if (propsText !== null) {
                 const m = /^\s*tauri\.android\.versionName\s*=\s*([^\r\n]+)$/m.exec(propsText);
                 assert.ok(m, "tauri.properties missing tauri.android.versionName");
                 assert.equal(m[1].trim(), expectedVersion);
+                const codeMatch = /^\s*tauri\.android\.versionCode\s*=\s*([^\r\n]+)$/m.exec(propsText);
+                assert.ok(codeMatch, "tauri.properties missing tauri.android.versionCode");
+                assert.equal(codeMatch[1].trim(), androidVersionCodeFromSemver(expectedVersion));
             }
-            return `tauri.conf.json5 version=${androidConf.version} matches iOS`;
+            return `tauri.conf.json5 version=${androidConf.version} matches workspace and iOS`;
         });
         check("tier1", "a1-tauri-id-and-min-sdk", () => {
             const androidConf = parseJson5(readTarget("mobile/android/tauri.conf.json5"));
@@ -1485,11 +1567,11 @@ export function runMatrix({ repoRoot = defaultRepoRoot, selectedTier = "all", pr
             return "tauri.conf.json5 CSP and security block match iOS";
         });
         check("tier1", "a1-gradle-sdk-and-deps", () => {
-            const androidConf = parseJson5(readTarget("mobile/android/tauri.conf.json5"));
+            const workspaceVersion = readWorkspaceVersion(readTarget("Cargo.toml"));
             const gradleText = readTarget("mobile/android/gen/android/app/build.gradle.kts");
             const propsText = tryReadTarget("mobile/android/gen/android/app/tauri.properties");
-            validateBuildGradle(gradleText, androidConf.version, propsText);
-            return "build.gradle.kts minSdk=28 targetSdk>=35 compileSdk>=targetSdk and webkit/browser pinned";
+            validateBuildGradle(gradleText, workspaceVersion, propsText);
+            return `build.gradle.kts minSdk=28 targetSdk>=35 compileSdk>=targetSdk version=${workspaceVersion} (${androidVersionCodeFromSemver(workspaceVersion)}) and webkit/browser pinned`;
         });
         check("tier1", "a1-network-security-config", () => {
             validateNetworkSecurityConfig(
@@ -1951,11 +2033,12 @@ export function runMatrix({ repoRoot = defaultRepoRoot, selectedTier = "all", pr
     if (selectedTier === "3" || selectedTier === "all") {
         // Tier 3: 5 pairwise cross-feature checks (paired with 2 Vitest checks = 7 total).
         check("tier3", "t3-a1-a2-min-sdk28-network-security-and-wg-enroll", () => {
+            const workspaceVersion = readWorkspaceVersion(readTarget("Cargo.toml"));
             const androidConf = parseJson5(readTarget("mobile/android/tauri.conf.json5"));
             const gradleText = readTarget("mobile/android/gen/android/app/build.gradle.kts");
             const propsText = tryReadTarget("mobile/android/gen/android/app/tauri.properties");
             assert.equal(androidConf.bundle?.android?.minSdkVersion, probeRed ? 24 : 28);
-            validateBuildGradle(gradleText, androidConf.version, propsText);
+            validateBuildGradle(gradleText, workspaceVersion, propsText);
             validateNetworkSecurityConfig(
                 readTarget("mobile/android/gen/android/app/src/main/res/xml/network_security_config.xml"),
             );

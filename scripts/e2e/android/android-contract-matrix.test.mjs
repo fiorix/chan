@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
     FAULT_NAMES,
+    androidVersionCodeFromSemver,
     parseJson5,
     parseXml,
+    readWorkspaceVersion,
     validateAndroidManifest,
+    validateBuildGradle,
     validateNetworkSecurityConfig,
     writeFixtureRepo,
 } from "./android-contract-matrix.mjs";
@@ -86,7 +89,7 @@ test("baseline fixture repo passes tiers 1, 2, and 3 cleanly with exit 0", () =>
 });
 
 test("every injected static file fault in FAULT_NAMES makes the contract matrix exit 1", () => {
-    assert.equal(FAULT_NAMES.length, 51, "expected all 51 named static-file faults");
+    assert.equal(FAULT_NAMES.length, 54, "expected all 54 named static-file faults");
     for (const fault of FAULT_NAMES) {
         withTempDir((dir) => {
             writeFixtureRepo(dir, { fault });
@@ -249,4 +252,60 @@ test("validateAndroidManifest rejects commented-out allowBackup or extra chan sc
 </manifest>`),
         /allowBackup/,
     );
+});
+
+test("build.gradle.kts versionCode and versionName track workspace Cargo.toml version dynamically", () => {
+    assert.equal(androidVersionCodeFromSemver("0.136.0"), "136000");
+    assert.equal(androidVersionCodeFromSemver("0.137.0-rc0"), "137000");
+    assert.equal(androidVersionCodeFromSemver("1.2.3"), "1002003");
+    assert.equal(readWorkspaceVersion('[workspace.package]\nversion = "0.137.0"\n'), "0.137.0");
+
+    withTempDir((dir) => {
+        writeFixtureRepo(dir);
+        const bumpVersion = "0.137.0";
+        const bumpCode = "137000";
+        writeFileSync(join(dir, "Cargo.toml"), `[workspace.package]\nversion = "${bumpVersion}"\n`);
+        for (const rel of ["mobile/ios/tauri.conf.json5", "mobile/android/tauri.conf.json5"]) {
+            const p = join(dir, rel);
+            const old = readFileSync(p, "utf8");
+            writeFileSync(p, old.replace(/"version"\s*:\s*"[^"]+"/, `"version": "${bumpVersion}"`));
+        }
+        writeFileSync(
+            join(dir, "mobile/android/gen/android/app/tauri.properties"),
+            `tauri.android.versionName=${bumpVersion}\ntauri.android.versionCode=${bumpCode}\n`,
+        );
+
+        // Leaving build.gradle.kts behind on the previous version must fail tier 1.
+        const staleRes = spawnSync("node", [matrixScript, "--repo", dir, "--tier", "1"], { encoding: "utf8" });
+        assert.equal(staleRes.status, 1, `stale build.gradle.kts must fail:\n${staleRes.stdout}`);
+        assert.match(staleRes.stdout, /^verdict tier1 a1-gradle-sdk-and-deps 1 FAIL /m);
+
+        // Updating only versionName while leaving versionCode stale must still fail.
+        const gradlePath = join(dir, "mobile/android/gen/android/app/build.gradle.kts");
+        const origGradle = readFileSync(gradlePath, "utf8");
+        const onlyNameUpdated = origGradle.replace(
+            /"tauri\.android\.versionName",\s*"[^"]+"/,
+            `"tauri.android.versionName", "${bumpVersion}"`,
+        );
+        writeFileSync(gradlePath, onlyNameUpdated);
+        const staleCodeRes = spawnSync("node", [matrixScript, "--repo", dir, "--tier", "1"], { encoding: "utf8" });
+        assert.equal(staleCodeRes.status, 1, `stale versionCode must fail:\n${staleCodeRes.stdout}`);
+        assert.match(staleCodeRes.stdout, /^verdict tier1 a1-gradle-sdk-and-deps 1 FAIL /m);
+
+        // Updating both versionName and versionCode to match workspace Cargo.toml must pass.
+        const bothUpdated = onlyNameUpdated.replace(
+            /"tauri\.android\.versionCode",\s*"\d+"/,
+            `"tauri.android.versionCode", "${bumpCode}"`,
+        );
+        writeFileSync(gradlePath, bothUpdated);
+        const greenRes = spawnSync("node", [matrixScript, "--repo", dir, "--tier", "1"], { encoding: "utf8" });
+        assert.equal(greenRes.status, 0, `aligned bump must pass:\n${greenRes.stdout}\n${greenRes.stderr}`);
+
+        // Prerelease suffixes keep the same numeric versionCode formula.
+        const rcGradle = bothUpdated.replace(
+            `"tauri.android.versionName", "${bumpVersion}"`,
+            '"tauri.android.versionName", "0.137.0-rc0"',
+        );
+        assert.doesNotThrow(() => validateBuildGradle(rcGradle, "0.137.0-rc0"));
+    });
 });

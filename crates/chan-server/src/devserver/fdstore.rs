@@ -753,8 +753,8 @@ mod linux {
     }
 
     impl StartupRestore {
-        pub(crate) fn take() -> Self {
-            Self::from_inherited(manifest_path(), chan_systemd::take_listen_fds())
+        pub(crate) fn take(supervision: chan_systemd::ProcessSupervision) -> Self {
+            Self::from_inherited(manifest_path(), supervision.take_listen_fds())
         }
 
         /// Pair the fds a restart handed down with the manifest at
@@ -1108,8 +1108,12 @@ mod linux {
         }
     }
 
-    pub(crate) fn notify_ready() -> anyhow::Result<()> {
-        chan_systemd::notify_ready().context("notifying systemd READY=1")
+    pub(crate) fn notify_ready(
+        supervision: chan_systemd::ProcessSupervision,
+    ) -> anyhow::Result<()> {
+        supervision
+            .notify_ready()
+            .context("notifying systemd READY=1")
     }
 
     /// Systemd watchdog ping loop: when the unit configures
@@ -1120,8 +1124,9 @@ mod linux {
     /// supervision.
     pub(crate) fn spawn_watchdog_pings(
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        supervision: chan_systemd::ProcessSupervision,
     ) -> WatchdogPings {
-        let Some(interval) = chan_systemd::watchdog_interval() else {
+        let Some(interval) = supervision.watchdog_interval() else {
             return WatchdogPings::none();
         };
         WatchdogPings::from_task(tokio::spawn(async move {
@@ -3115,7 +3120,7 @@ mod unsupported {
     pub(crate) struct StartupRestore;
 
     impl StartupRestore {
-        pub(crate) fn take() -> Self {
+        pub(crate) fn take(_supervision: chan_systemd::ProcessSupervision) -> Self {
             Self
         }
 
@@ -3145,13 +3150,18 @@ mod unsupported {
         pub(crate) async fn stop(self) {}
     }
 
-    pub(crate) fn notify_ready() -> anyhow::Result<()> {
-        chan_systemd::notify_ready().context("notifying systemd READY=1")
+    pub(crate) fn notify_ready(
+        supervision: chan_systemd::ProcessSupervision,
+    ) -> anyhow::Result<()> {
+        supervision
+            .notify_ready()
+            .context("notifying systemd READY=1")
     }
 
     /// Non-Linux: no systemd watchdog; never a task.
     pub(crate) fn spawn_watchdog_pings(
         _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        _supervision: chan_systemd::ProcessSupervision,
     ) -> WatchdogPings {
         WatchdogPings::none()
     }

@@ -13,7 +13,7 @@ import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
     private lateinit var content: View
-    private var webViewReady = false
+    private var webView: WebView? = null
     private val chanBack = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() = ChanAndroidBridge.onBack()
     }
@@ -50,8 +50,15 @@ class MainActivity : TauriActivity() {
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         ChanAndroidBridge.attachWebView(webView)
-        webViewReady = true
+        this.webView = webView
+        focusWebView(webView)
         prioritizeChanBack()
+    }
+
+    private fun focusWebView(webView: WebView) {
+        // DOM focus on the terminal's hidden input also needs an Android input target.
+        webView.isFocusableInTouchMode = true
+        webView.requestFocus()
     }
 
     private fun prioritizeChanBack() {
@@ -68,7 +75,10 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (webViewReady) prioritizeChanBack()
+        webView?.let {
+            focusWebView(it)
+            prioritizeChanBack()
+        }
         ChanAndroidBridge.onResume()
     }
 
@@ -101,6 +111,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        webView = null
         ChanAndroidBridge.detach(this)
         super.onDestroy()
     }

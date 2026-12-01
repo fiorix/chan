@@ -1041,10 +1041,16 @@ describe("a reconciling answer that names its replay's start screen", () => {
     // screen.
     const replay = "\x1b[>1u\x1b[1;1Hframe\x1b[?1049l$ ";
     const frame = { ...session(500, 20, replay.length, "alternate"), generation: GENERATION + 1 };
-    await deliver(third, { frame, replay, after: LOST_PLAIN_SUFFIX });
+    await deliver(third, { frame, replay, after: LOST_PLAIN_SUFFIX }, replay.length);
     expect(ghosttyAlternateScreen(term), "the normal screen").toBe(false);
     expect(tab.keyboardProtocol?.kitty, "the program's flags went on the alternate screen's stack").toMatchObject({
       screen: "main", alternateFlags: 1, mainFlags: 0,
+    });
+    await output(third, LOST_PLAIN_SUFFIX);
+    expect(tab.keyboardProtocol?.kitty.alternateFlags, "cleanup waits for ready").toBe(1);
+    await receive(third, READY);
+    expect(tab.keyboardProtocol?.kitty, "ready abandons only the alternate protocol").toMatchObject({
+      screen: "main", alternateFlags: 0, alternateStack: [], mainFlags: 0,
     });
   });
 

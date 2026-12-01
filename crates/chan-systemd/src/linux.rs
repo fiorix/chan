@@ -2,14 +2,18 @@ use std::io::{IoSlice, Read, Result};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
 use std::time::Duration;
+
+use super::ProcessSupervision;
 
 use rustix::fs::{fstat, fstatfs};
 use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
 use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-use rustix::process::{pidfd_open, Pid, PidfdFlags};
+use rustix::process::{getppid, pidfd_open, Pid, PidfdFlags};
 
 const LISTEN_FDS_START: i32 = 3;
 const PID_FS_MAGIC: u64 = 0x5049_4446;
@@ -20,48 +24,108 @@ pub struct NamedFd {
     pub fd: OwnedFd,
 }
 
+impl ProcessSupervision {
+    /// Discover the parent runtime of a caller-verified chan AppImage.
+    ///
+    /// Pass `None` for other installations. The AppImage path must come from
+    /// the caller's own-executable/AppDir check, not an inherited APPIMAGE
+    /// variable alone. File identity must also match the live parent's exe.
+    pub fn for_appimage(own_appimage: Option<&Path>) -> Self {
+        let parent = getppid().map(|pid| pid.as_raw_nonzero().get() as u32);
+        Self {
+            runtime_parent: parent.filter(|pid| {
+                runtime_parent_matches(own_appimage, *pid, Path::new(&format!("/proc/{pid}/exe")))
+            }),
+        }
+    }
+
+    fn accepts_pid(self, pid: u32) -> bool {
+        pid == std::process::id() || self.runtime_parent == Some(pid)
+    }
+
+    /// Announce readiness and, for a verified AppImage runtime child, name
+    /// this server as the main process in the same datagram. Keeping the
+    /// wrapper main until readiness lets systemd observe startup failures.
+    /// Refuse readiness if that runtime parent disappeared during startup.
+    pub fn notify_ready(self) -> Result<()> {
+        if let Some(parent) = self.runtime_parent {
+            if getppid().map(|pid| pid.as_raw_nonzero().get() as u32) != Some(parent) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "AppImage runtime parent exited before readiness",
+                ));
+            }
+            notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
+        } else {
+            notify("READY=1")
+        }
+    }
+
+    /// Adopt descriptors addressed to this process or its verified runtime
+    /// parent. Activation variables are consumed even when adoption refuses.
+    pub fn take_listen_fds(self) -> Vec<NamedFd> {
+        let listen_pid = std::env::var("LISTEN_PID")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok());
+        let pid_ok = listen_pid.is_some_and(|pid| self.accepts_pid(pid));
+        let pidfdid = std::env::var("LISTEN_PIDFDID").ok();
+        let pidfdid_ok =
+            listen_pidfdid_ok(pidfdid.as_deref(), listen_pid.and_then(process_pidfdid));
+        let count = std::env::var("LISTEN_FDS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
+
+        std::env::remove_var("LISTEN_PID");
+        std::env::remove_var("LISTEN_PIDFDID");
+        std::env::remove_var("LISTEN_FDS");
+        std::env::remove_var("LISTEN_FDNAMES");
+
+        if !pid_ok || !pidfdid_ok || count == 0 {
+            return Vec::new();
+        }
+
+        let names: Vec<&str> = names.split(':').collect();
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let raw = LISTEN_FDS_START + idx as i32;
+            let name = names.get(idx).copied().unwrap_or_default().to_string();
+            // SAFETY: systemd's socket activation/fdstore protocol transfers
+            // ownership of descriptors 3..3+LISTEN_FDS to this process when
+            // LISTEN_PID matches our pid or the verified AppImage runtime parent,
+            // whose fork passed these same descriptors into this server. When
+            // systemd supplies LISTEN_PIDFDID, verify the addressed process
+            // through its pidfs-backed pidfd inode too.
+            // We remove the env vars above so children cannot accidentally adopt
+            // the same descriptors.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let _ = fcntl_getfd(&fd).and_then(|flags| fcntl_setfd(&fd, flags | FdFlags::CLOEXEC));
+            out.push(NamedFd { name, fd });
+        }
+        out
+    }
+}
+
+fn runtime_parent_matches(own_appimage: Option<&Path>, parent: u32, parent_exe: &Path) -> bool {
+    let Some(image) = own_appimage else {
+        return false;
+    };
+    if parent <= 1 || parent == std::process::id() {
+        return false;
+    }
+    let (Ok(image), Ok(exe)) = (std::fs::metadata(image), std::fs::metadata(parent_exe)) else {
+        return false;
+    };
+    image.is_file() && (image.dev(), image.ino()) == (exe.dev(), exe.ino())
+}
+
 pub fn take_listen_fds() -> Vec<NamedFd> {
-    let pid_ok = std::env::var("LISTEN_PID")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some_and(|pid| pid == std::process::id());
-    let pidfdid = std::env::var("LISTEN_PIDFDID").ok();
-    let pidfdid_ok = listen_pidfdid_ok(pidfdid.as_deref(), own_pidfdid());
-    let count = std::env::var("LISTEN_FDS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
-
-    std::env::remove_var("LISTEN_PID");
-    std::env::remove_var("LISTEN_PIDFDID");
-    std::env::remove_var("LISTEN_FDS");
-    std::env::remove_var("LISTEN_FDNAMES");
-
-    if !pid_ok || !pidfdid_ok || count == 0 {
-        return Vec::new();
-    }
-
-    let names: Vec<&str> = names.split(':').collect();
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        let raw = LISTEN_FDS_START + idx as i32;
-        let name = names.get(idx).copied().unwrap_or_default().to_string();
-        // SAFETY: systemd's socket activation/fdstore protocol transfers
-        // ownership of descriptors 3..3+LISTEN_FDS to this process when
-        // LISTEN_PID matches our pid. When systemd supplies LISTEN_PIDFDID and
-        // this kernel can expose a pidfs-backed pidfd inode, we verify that too.
-        // We remove the env vars above so children cannot accidentally adopt
-        // the same descriptors.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let _ = fcntl_getfd(&fd).and_then(|flags| fcntl_setfd(&fd, flags | FdFlags::CLOEXEC));
-        out.push(NamedFd { name, fd });
-    }
-    out
+    ProcessSupervision::default().take_listen_fds()
 }
 
 pub fn notify_ready() -> Result<()> {
-    notify("READY=1")
+    ProcessSupervision::default().notify_ready()
 }
 
 pub fn notify_watchdog() -> Result<()> {
@@ -83,17 +147,29 @@ pub fn scrub_child_supervision_env(mut remove_var: impl FnMut(&'static str)) {
 /// `WATCHDOG_PID`, when present, must name this process. None when the
 /// process is not watchdog-supervised, so no ping task is started.
 pub fn watchdog_interval() -> Option<Duration> {
-    match std::env::var("WATCHDOG_PID") {
-        Ok(raw) if raw.parse::<u32>().ok() == Some(std::process::id()) => {}
-        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return None,
-        Err(std::env::VarError::NotPresent) => {}
+    ProcessSupervision::default().watchdog_interval()
+}
+
+impl ProcessSupervision {
+    /// Half the configured watchdog interval when WATCHDOG_PID is absent,
+    /// names this process, or names its verified AppImage runtime parent.
+    pub fn watchdog_interval(self) -> Option<Duration> {
+        match std::env::var("WATCHDOG_PID") {
+            Ok(raw)
+                if raw
+                    .parse::<u32>()
+                    .ok()
+                    .is_some_and(|pid| self.accepts_pid(pid)) => {}
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return None,
+            Err(std::env::VarError::NotPresent) => {}
+        }
+        let raw = std::env::var("WATCHDOG_USEC").ok()?;
+        let usec = raw.parse::<u64>().ok()?;
+        if usec == 0 {
+            return None;
+        }
+        Some(Duration::from_micros(usec) / 2)
     }
-    let raw = std::env::var("WATCHDOG_USEC").ok()?;
-    let usec = raw.parse::<u64>().ok()?;
-    if usec == 0 {
-        return None;
-    }
-    Some(Duration::from_micros(usec) / 2)
 }
 
 pub fn notify_barrier(timeout: Duration) -> Result<()> {
@@ -294,8 +370,8 @@ fn listen_pidfdid_ok(raw: Option<&str>, own: Option<u64>) -> bool {
     own.is_some_and(|actual| actual == expected)
 }
 
-fn own_pidfdid() -> Option<u64> {
-    let raw_pid = i32::try_from(std::process::id()).ok()?;
+fn process_pidfdid(pid: u32) -> Option<u64> {
+    let raw_pid = i32::try_from(pid).ok()?;
     let pid = Pid::from_raw(raw_pid)?;
     let pidfd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
     let statfs = fstatfs(&pidfd).ok()?;
@@ -487,6 +563,206 @@ mod tests {
         {
             let _watchdog_pid = EnvGuard::set("WATCHDOG_PID", "not-a-pid");
             assert_eq!(watchdog_interval(), None);
+        }
+    }
+
+    #[test]
+    fn appimage_supervision_requires_own_image_and_parent_file_identity() {
+        let parent = getppid().unwrap().as_raw_nonzero().get() as u32;
+        let parent_exe = PathBuf::from(format!("/proc/{parent}/exe"));
+        let own_exe = std::env::current_exe().unwrap();
+        assert!(runtime_parent_matches(
+            Some(&parent_exe),
+            parent,
+            &parent_exe
+        ));
+        assert!(!runtime_parent_matches(None, parent, &parent_exe));
+        assert!(!runtime_parent_matches(Some(&own_exe), parent, &parent_exe));
+        assert!(!runtime_parent_matches(Some(&parent_exe), 1, &parent_exe));
+        assert!(!runtime_parent_matches(
+            Some(&parent_exe),
+            std::process::id(),
+            &parent_exe
+        ));
+        assert!(!runtime_parent_matches(
+            Some(Path::new("/absent-runtime")),
+            parent,
+            &parent_exe
+        ));
+        assert_eq!(
+            ProcessSupervision::for_appimage(Some(&parent_exe)).runtime_parent,
+            Some(parent)
+        );
+        assert_eq!(ProcessSupervision::for_appimage(None).runtime_parent, None);
+        assert_eq!(
+            ProcessSupervision::for_appimage(Some(&own_exe)).runtime_parent,
+            None
+        );
+    }
+
+    #[test]
+    fn appimage_supervision_watchdog_accepts_only_self_or_verified_parent() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _usec = EnvGuard::set("WATCHDOG_USEC", "1000000");
+        let parent = getppid().unwrap().as_raw_nonzero().get() as u32;
+        let appimage = ProcessSupervision {
+            runtime_parent: Some(parent),
+        };
+        for (raw, plain_ok, appimage_ok) in [
+            (std::process::id().to_string(), true, true),
+            (parent.to_string(), false, true),
+            ("0".to_string(), false, false),
+            ("4294967295".to_string(), false, false),
+            ("invalid".to_string(), false, false),
+        ] {
+            let _pid = EnvGuard::set("WATCHDOG_PID", &raw);
+            assert_eq!(watchdog_interval().is_some(), plain_ok, "plain {raw}");
+            assert_eq!(
+                appimage.watchdog_interval().is_some(),
+                appimage_ok,
+                "AppImage {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn appimage_supervision_claims_main_together_with_ready_only_for_runtime_child() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "ready-mainpid-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        ));
+        let _guard = SocketPathGuard(path.clone());
+        let socket = UnixDatagram::bind(&path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let _notify = EnvGuard::set("NOTIFY_SOCKET", &path);
+        let mut buffer = [0; 128];
+        ProcessSupervision::default().notify_ready().unwrap();
+        let count = socket.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"READY=1");
+        ProcessSupervision {
+            runtime_parent: Some(getppid().unwrap().as_raw_nonzero().get() as u32),
+        }
+        .notify_ready()
+        .unwrap();
+        let count = socket.recv(&mut buffer).unwrap();
+        assert_eq!(
+            &buffer[..count],
+            format!("MAINPID={}\nREADY=1", std::process::id()).as_bytes()
+        );
+        assert!(
+            socket.recv(&mut buffer).is_err(),
+            "readiness and main PID must be one datagram"
+        );
+    }
+
+    #[test]
+    fn appimage_supervision_refuses_readiness_after_runtime_parent_changes() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "lost-parent-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        ));
+        let _guard = SocketPathGuard(path.clone());
+        let socket = UnixDatagram::bind(&path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let _notify = EnvGuard::set("NOTIFY_SOCKET", &path);
+        // A reparented process no longer has the captured runtime as parent.
+        let supervision = ProcessSupervision {
+            runtime_parent: Some(std::process::id()),
+        };
+        assert_eq!(
+            supervision.notify_ready().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        let mut buffer = [0; 128];
+        assert!(
+            socket.recv(&mut buffer).is_err(),
+            "orphan must not announce readiness"
+        );
+    }
+
+    #[test]
+    fn appimage_supervision_adopts_only_addressed_activation_descriptors() {
+        let exe = std::env::current_exe().unwrap();
+        for (kind, pid, expected) in [
+            ("plain", "self".to_string(), "1"),
+            ("appimage", "self".to_string(), "1"),
+            ("plain", std::process::id().to_string(), "0"),
+            ("appimage", std::process::id().to_string(), "1"),
+            ("appimage-pidfd", std::process::id().to_string(), "1"),
+            ("appimage-bad-pidfd", std::process::id().to_string(), "0"),
+            ("appimage", "0".to_string(), "0"),
+            ("appimage", "4294967295".to_string(), "0"),
+            ("appimage", "invalid".to_string(), "0"),
+        ] {
+            let output = Command::new("/bin/sh")
+                .args(["-c", "exec 3</dev/null; exec \"$1\" linux::tests::appimage_activation_child --exact --nocapture", "sh"])
+                .arg(&exe)
+                .env("CHAN_SYSTEMD_ACTIVATION_TEST", kind)
+                .env("CHAN_SYSTEMD_ACTIVATION_EXPECT", expected)
+                .env("LISTEN_PID", pid)
+                .env_remove("LISTEN_PIDFDID")
+                .env("LISTEN_FDS", "1")
+                .env("LISTEN_FDNAMES", "fixture")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{kind}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn appimage_activation_child() {
+        let Ok(kind) = std::env::var("CHAN_SYSTEMD_ACTIVATION_TEST") else {
+            return;
+        };
+        let context = ProcessSupervision {
+            runtime_parent: kind
+                .starts_with("appimage")
+                .then(|| getppid().unwrap().as_raw_nonzero().get() as u32),
+        };
+        if std::env::var("LISTEN_PID").as_deref() == Ok("self") {
+            std::env::set_var("LISTEN_PID", std::process::id().to_string());
+        }
+        if kind == "appimage-pidfd" {
+            let parent = getppid().unwrap().as_raw_nonzero().get() as u32;
+            let Some(id) = process_pidfdid(parent) else {
+                eprintln!("skipping kernel pidfs identity case: no pidfd inode available");
+                return;
+            };
+            std::env::set_var("LISTEN_PIDFDID", id.to_string());
+        } else if kind == "appimage-bad-pidfd" {
+            std::env::set_var("LISTEN_PIDFDID", "0");
+        }
+        let fds = context.take_listen_fds();
+        let expected: usize = std::env::var("CHAN_SYSTEMD_ACTIVATION_EXPECT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(fds.len(), expected);
+        for fd in fds {
+            assert_eq!(fd.name, "fixture");
+            assert!(fcntl_getfd(&fd.fd).unwrap().contains(FdFlags::CLOEXEC));
+            let mut file = File::from(fd.fd);
+            assert_eq!(file.read(&mut [0]).unwrap(), 0);
+        }
+        for key in [
+            "LISTEN_PID",
+            "LISTEN_PIDFDID",
+            "LISTEN_FDS",
+            "LISTEN_FDNAMES",
+        ] {
+            assert!(std::env::var_os(key).is_none(), "{key} must be consumed");
         }
     }
 

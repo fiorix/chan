@@ -22,8 +22,13 @@ object ChanAndroidBridge {
     private var activity = WeakReference<MainActivity>(null)
     private var webView = WeakReference<WebView>(null)
     private val ui = Handler(Looper.getMainLooper())
-    private val auth = AuthLifecycle()
-    private var nativeEnabled = false
+    private val auth = AuthBridge(
+        nativeResume = ::nativeResume,
+        nativeSuspend = ::nativeSuspend,
+        nativeAuthCallback = ::nativeAuthCallback,
+        nativeAuthDismissed = ::nativeAuthDismissed,
+        postDelayed = { delay, callback -> ui.postDelayed({ callback() }, delay) },
+    )
     private val proxyExecutor = Executor { command ->
         Thread(command, "chan-proxy-confirm").apply { isDaemon = true }.start()
     }
@@ -63,58 +68,38 @@ object ChanAndroidBridge {
     @JvmStatic
     fun enableNative() {
         requireMainThread()
-        nativeEnabled = true
-        auth.enableNative(::nativeResume, ::nativeSuspend)
+        auth.enableNative()
     }
 
     internal fun onStart() {
         requireMainThread()
-        val serial = auth.start()
-        if (nativeEnabled) nativeResume(serial)
+        auth.onStart()
     }
 
     internal fun onResume() {
         requireMainThread()
-        auth.resume()?.let { if (nativeEnabled) nativeResume(it) }
-        deliverAuth()
+        auth.onResume()
     }
 
     internal fun onPause() {
         requireMainThread()
-        auth.pause()
+        auth.onPause()
     }
 
     internal fun onStop() {
         requireMainThread()
-        auth.stop()
-        if (nativeEnabled) nativeSuspend()
+        auth.onStop()
     }
 
     internal fun queueCallback(value: String) {
         requireMainThread()
-        if (auth.receive(value) && auth.started && nativeEnabled) {
-            // onNewIntent can arrive without a new onStart while the activity is foreground.
-            nativeResume(auth.requestResume())
-        }
+        auth.queueCallback(value)
     }
 
     @JvmStatic
     fun completeForegroundResume(serial: Long, completedCurrent: Boolean) {
         requireMainThread()
-        if (auth.completeResume(serial, completedCurrent)) deliverAuth()
-    }
-
-    private fun deliverAuth() {
-        if (!nativeEnabled) return
-        while (true) {
-            val (id, raw) = auth.takeCallback() ?: break
-            nativeAuthCallback(id, raw)
-        }
-        auth.dismissalCandidate()?.let { id ->
-            ui.postDelayed({
-                if (auth.dismiss(id)) nativeAuthDismissed(id)
-            }, 250)
-        }
+        auth.completeForegroundResume(serial, completedCurrent)
     }
 
     @JvmStatic
@@ -128,7 +113,7 @@ object ChanAndroidBridge {
     fun launchSignIn(id: Long, authorizeUrl: String): String? {
         requireMainThread()
         auth.begin(id)
-        if (!nativeEnabled) return "Android authentication is unavailable"
+        if (!auth.nativeEnabled) return "Android authentication is unavailable"
         val current = activity.get() ?: return "Android activity is unavailable"
         val uri = Uri.parse(authorizeUrl)
         if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) {
@@ -178,7 +163,7 @@ object ChanAndroidBridge {
     @JvmStatic
     fun installCookies(requestId: Long, origin: String, gate: String, csrf: String) {
         requireMainThread()
-        check(nativeEnabled) { "Android cookie bridge is unavailable" }
+        check(auth.nativeEnabled) { "Android cookie bridge is unavailable" }
         val cookies = SessionCookies(origin, gate, csrf)
         val manager = CookieManager.getInstance()
         val store = object : SessionCookieStore {
@@ -213,7 +198,7 @@ object ChanAndroidBridge {
 
     internal fun onBack() {
         requireMainThread()
-        if (nativeEnabled && nativeBack()) activity.get()?.moveTaskToBack(true)
+        if (auth.nativeEnabled && nativeBack()) activity.get()?.moveTaskToBack(true)
     }
 
     @JvmStatic

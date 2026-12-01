@@ -23,6 +23,8 @@ import {
   setTabContent,
   tabsForPath,
 } from "./tabs.svelte";
+// Reopening a discarded draft imports the store lazily; load it up front so the first reopen's wait does not pay the cold import.
+import "./store.svelte";
 import { draftPath } from "../__tests__/drafts";
 
 afterEach(() => {

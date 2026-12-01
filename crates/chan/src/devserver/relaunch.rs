@@ -101,7 +101,7 @@ fn running_in_chan_appimage() -> bool {
 
 /// The live filesystem half of the resolver: probe the two `chan` entry points a
 /// desktop install can have.
-fn discover_relaunch_candidates() -> RelaunchCandidates {
+pub(super) fn discover_relaunch_candidates() -> RelaunchCandidates {
     let current_exe = std::env::current_exe().ok();
     let sibling_chan = current_exe
         .as_deref()
