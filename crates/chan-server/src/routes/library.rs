@@ -47,8 +47,8 @@ use crate::{
 };
 
 /// State shared by the `/api/library/workspaces` handlers: a host handle plus
-/// the surface's serve address. `serve_addr` is the read-only/full discriminator
-/// AND the mount enabler:
+/// the surface's serve address and local tenant policy. `serve_addr` is the
+/// read-only/full discriminator AND the mount enabler:
 ///   - `Some(cell)` -- the desktop and devserver surfaces, the devserver's tunnel
 ///     included. Workspace MUTATION (add/on/off/rm) is served; mounting needs
 ///     the listen address, which the embedder fills into the `OnceLock` after it
@@ -57,13 +57,22 @@ use crate::{
 ///   - `None` -- a surface with nowhere to mount a workspace. The mutation
 ///     handlers answer 403 there.
 ///
-/// `admission` is the surface's [`MountAdmission`], if it has one, and
+/// A phone keeps the address for remote management while refusing local
+/// workspaces through `local_workspaces_allowed`. `admission` is the surface's [`MountAdmission`], if it has one, and
 /// `removal` its [`WorkspaceRemoval`].
 struct LauncherState {
     host: LauncherHost,
     serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
+    local_workspaces_allowed: bool,
     admission: Option<MountAdmission>,
     removal: Option<WorkspaceRemoval>,
+}
+
+struct LauncherPolicy {
+    local_workspaces_allowed: bool,
+    admission: Option<MountAdmission>,
+    removal: Option<WorkspaceRemoval>,
+    feed_gate: Option<WindowFeedGate>,
 }
 
 /// A check the launcher's add asks before it registers a root and its on
@@ -297,10 +306,69 @@ pub(crate) fn installed_launcher_router(
         host.has_desktop_bridge(),
         bearer,
         serve_addr,
-        admission,
-        removal,
-        feed_gate,
+        LauncherPolicy {
+            local_workspaces_allowed: true,
+            admission,
+            removal,
+            feed_gate,
+        },
     )
+}
+
+/// Build a phone launcher with remote management but no local workspace surface.
+pub(crate) fn installed_phone_launcher_router(
+    host: &Arc<WorkspaceHost>,
+    bearer: Option<LauncherBearer>,
+    serve_addr: Arc<OnceLock<SocketAddr>>,
+) -> Router {
+    let router = build_launcher_router(
+        LauncherHost::Installed(Arc::downgrade(host)),
+        host.has_desktop_bridge(),
+        bearer,
+        Some(serve_addr),
+        LauncherPolicy {
+            local_workspaces_allowed: false,
+            admission: None,
+            removal: None,
+            feed_gate: None,
+        },
+    );
+    phone_tenant_gate(router)
+}
+
+fn phone_tenant_gate(router: Router) -> Router {
+    router.layer(middleware::from_fn(
+        |req: Request<Body>, next: Next| async move {
+            let first = req
+                .uri()
+                .path()
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let workspace_prefix = first.rsplit_once('-').is_some_and(|(slug, hash)| {
+                !slug.is_empty()
+                    && hash.len() == 8
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            let nested_api = !req.uri().path().starts_with("/api/")
+                && req
+                    .uri()
+                    .path()
+                    .split('/')
+                    .skip(2)
+                    .any(|segment| segment == "api" || segment == "ws");
+            if first == "terminal"
+                || first.starts_with("workspace-")
+                || first.starts_with("control-")
+                || workspace_prefix
+                || nested_api
+            {
+                return crate::error::err(StatusCode::NOT_FOUND, "not found".into());
+            }
+            next.run(req).await
+        },
+    ))
 }
 
 /// The launcher router as a test fixture builds it: it owns `host`, so a
@@ -330,9 +398,12 @@ fn admitting_launcher_router(
         desktop_bridge,
         bearer,
         serve_addr,
-        admission,
-        removal,
-        feed_gate,
+        LauncherPolicy {
+            local_workspaces_allowed: true,
+            admission,
+            removal,
+            feed_gate,
+        },
     )
 }
 
@@ -341,16 +412,20 @@ fn build_launcher_router(
     desktop_bridge: bool,
     bearer: Option<LauncherBearer>,
     serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
-    admission: Option<MountAdmission>,
-    removal: Option<WorkspaceRemoval>,
-    feed_gate: Option<WindowFeedGate>,
+    policy: LauncherPolicy,
 ) -> Router {
+    let LauncherPolicy {
+        local_workspaces_allowed,
+        admission,
+        removal,
+        feed_gate,
+    } = policy;
     // The launcher surface descriptor the injected meta advertises: no serve
     // address is the read-only surface; a serve address plus a desktop bridge is
     // the desktop loopback; a serve address without one is a devserver
     // (browser-managed windows), over its loopback and its tunnel alike. The
-    // mutation handlers still gate on `serve_addr` via `require_mutable`; this
-    // only shapes the meta.
+    // remote mutation handlers still gate on `serve_addr` via `require_mutable`;
+    // this only shapes the meta.
     let surface = if serve_addr.is_none() {
         LauncherSurface::ReadOnly
     } else if desktop_bridge {
@@ -363,9 +438,21 @@ fn build_launcher_router(
         bearer_required: bearer.is_some(),
         capabilities: std::sync::Mutex::new(HashMap::new()),
     });
-    // Windows: list/mint/discard on BOTH surfaces (per-view state, low-risk).
-    let windows = Router::new()
-        .route("/api/library/windows", post(handle_create_library_window))
+    // Window mint is unavailable on the phone; remote view operations remain.
+    let window_mint = if local_workspaces_allowed {
+        Router::new().route("/api/library/windows", post(handle_create_library_window))
+    } else {
+        Router::new().route(
+            "/api/library/windows",
+            post(|| async { local_workspace_refusal() }),
+        )
+    };
+    let window_close = if local_workspaces_allowed {
+        post(handle_close_library_window)
+    } else {
+        post(handle_close_phone_library_window)
+    };
+    let windows = window_mint
         .route(
             "/api/library/windows/{window_id}",
             delete(handle_discard_library_window),
@@ -382,10 +469,7 @@ fn build_launcher_router(
             "/api/library/windows/{window_id}/live-terminals",
             get(handle_library_window_live_terminals),
         )
-        .route(
-            "/api/library/windows/{window_id}/close",
-            post(handle_close_library_window),
-        )
+        .route("/api/library/windows/{window_id}/close", window_close)
         .route(
             "/api/library/windows/{window_id}/label",
             put(handle_set_library_window_label),
@@ -468,8 +552,12 @@ fn build_launcher_router(
         // Native folder picker -- another desktop-bridge dispatch (the launcher's
         // New-Workspace "Browse…"), so it sits with the other bridge ops.
         .route("/api/library/fs/pick-folder", post(handle_pick_folder))
-        .merge(tunnel_legs())
         .with_state(host.clone());
+    let windows = if local_workspaces_allowed {
+        windows.merge(tunnel_legs().with_state(host.clone()))
+    } else {
+        windows
+    };
     // The window set's two reads, the list and the feed, with the surface's
     // gate beside the host.
     let window_feed = Router::new()
@@ -486,12 +574,11 @@ fn build_launcher_router(
     let launcher_state = Arc::new(LauncherState {
         host: host.clone(),
         serve_addr,
+        local_workspaces_allowed,
         admission,
         removal,
     });
-    // Workspaces: list always; the mutation routes are always present but
-    // refuse with 403 on the read-only surface (gated by `serve_addr` inside the
-    // handlers), so a direct call can never escalate to mutation.
+    // Workspaces: list always; mutation refuses on read-only and phone hosts.
     let workspaces = Router::new()
         .route(
             "/api/library/workspaces",
@@ -1951,6 +2038,28 @@ async fn handle_close_library_window(
     }
 }
 
+async fn handle_close_phone_library_window(
+    Host(host): Host,
+    AxumPath(window_id): AxumPath<String>,
+) -> Response {
+    let destroyed = match host
+        .desktop_bridge()
+        .dispatch(|reply| DesktopWindowOp::Close {
+            id: window_id,
+            reply,
+        })
+        .await
+    {
+        Ok(destroyed) => destroyed,
+        Err(msg) => return crate::error::err(StatusCode::CONFLICT, msg),
+    };
+    if destroyed {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        crate::error::err(StatusCode::NOT_FOUND, "window not found".into())
+    }
+}
+
 /// `POST /api/library/devservers/{id}/connect`: connect a registered devserver
 /// through the desktop bridge -- run its connect command in a control terminal,
 /// scrape the token, dial the URL, and open its window. The launcher's Connect
@@ -2195,9 +2304,16 @@ async fn dispatch_window_op(
 /// membership test, so it reads correctly on the desktop -- which mounts tenants
 /// at `workspace-<hash>`, a prefix the slug check would never match. Sorted by
 /// id for a stable list.
-async fn handle_list_workspaces(Host(host): Host) -> Response {
+async fn handle_list_workspaces(
+    Host(host): Host,
+    State(state): State<Arc<LauncherState>>,
+) -> Response {
     let host = &host;
-    let mut rows = scoped_local_workspaces(host);
+    let mut rows = if state.local_workspaces_allowed {
+        scoped_local_workspaces(host)
+    } else {
+        Vec::new()
+    };
     // Append connected devservers' workspaces after the sorted local rows. The
     // feed already tags each with its `devserver_id` + remote `library_id`, and
     // the SPA groups them by `devserver_id`, so local rows stay first.
@@ -2205,6 +2321,21 @@ async fn handle_list_workspaces(Host(host): Host) -> Response {
         rows.extend(feed.workspaces());
     }
     Json(rows).into_response()
+}
+
+fn local_workspace_refusal() -> Response {
+    crate::error::err(
+        StatusCode::FORBIDDEN,
+        "local workspaces and terminals are unavailable on mobile".into(),
+    )
+}
+
+fn require_local_workspace(state: &LauncherState) -> Result<(), Box<Response>> {
+    if state.local_workspaces_allowed {
+        Ok(())
+    } else {
+        Err(Box::new(local_workspace_refusal()))
+    }
 }
 
 /// A workspace's display label: its directory basename. The launcher falls back
@@ -2354,6 +2485,9 @@ async fn handle_add_workspace(
     State(state): State<Arc<LauncherState>>,
     Json(req): Json<AddWorkspace>,
 ) -> Response {
+    if let Err(response) = require_local_workspace(&state) {
+        return *response;
+    }
     let started = tokio::time::Instant::now();
     let addr = match require_mutable(&state) {
         Ok(addr) => addr,
@@ -2487,6 +2621,9 @@ async fn handle_workspace_on(
     State(state): State<Arc<LauncherState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Err(response) = require_local_workspace(&state) {
+        return *response;
+    }
     let started = tokio::time::Instant::now();
     let addr = match require_mutable(&state) {
         Ok(addr) => addr,
@@ -2553,6 +2690,9 @@ async fn handle_workspace_off(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    if let Err(response) = require_local_workspace(&state) {
+        return *response;
+    }
     if let Err(resp) = require_mutable(&state) {
         return *resp;
     }
@@ -2591,6 +2731,9 @@ async fn handle_remove_workspace(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ForceQuery>,
 ) -> Response {
+    if let Err(response) = require_local_workspace(&state) {
+        return *response;
+    }
     if let Err(resp) = require_mutable(&state) {
         return *resp;
     }
@@ -5813,6 +5956,36 @@ mod devserver_route_tests {
     /// A grant is all-or-nothing: a grantee adds, edits and removes devserver
     /// registry rows exactly as the owner and a local caller do.
     #[tokio::test]
+    async fn phone_launcher_keeps_devserver_registry_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let host = Arc::new(WorkspaceHost::new(library, crate::phone_route_builder()));
+        host.install_devserver_registry(Arc::new(FakeRegistry::seeded()));
+        let cell = Arc::new(OnceLock::new());
+        cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let router = super::installed_phone_launcher_router(&host, None, cell);
+        let (status, body) = request(
+            &router,
+            "POST",
+            "/api/library/devservers",
+            Some(r#"{"host":"other","port":9000}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = request(
+            &router,
+            "PUT",
+            "/api/library/devservers/ds1",
+            Some(r#"{"host":"box.example.com","port":8788}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = request(&router, "DELETE", "/api/library/devservers/ds1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
     async fn a_grantee_manages_the_devserver_registry_like_the_owner() {
         for caller in Caller::ALL {
             let router = router_with(Some(Arc::new(FakeRegistry::seeded())), true);
@@ -6402,6 +6575,37 @@ mod gateway_route_tests {
 
     /// A grant is all-or-nothing: a grantee adds, renames and removes gateway
     /// registry rows exactly as the owner and a local caller do.
+    #[tokio::test]
+    async fn phone_launcher_keeps_gateway_registry_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let host = Arc::new(WorkspaceHost::new(library, crate::phone_route_builder()));
+        host.install_gateway_registry(Arc::new(FakeGatewayRegistry::seeded()));
+        let cell = Arc::new(OnceLock::new());
+        cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let router = super::installed_phone_launcher_router(&host, None, cell);
+        let (status, body) = request(
+            &router,
+            "POST",
+            "/api/library/gateways",
+            Some(r#"{"url":"https://other.chan.app"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = request(
+            &router,
+            "PUT",
+            "/api/library/gateways/gw-1a2b3c4d",
+            Some(r#"{"url":"https://gw.chan.app","label":"prod"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) =
+            request(&router, "DELETE", "/api/library/gateways/gw-1a2b3c4d", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
     #[tokio::test]
     async fn a_grantee_manages_the_gateway_registry_like_the_owner() {
         for caller in Caller::ALL {
@@ -9819,5 +10023,178 @@ mod window_feed_ping_tests {
             "a stopping surface answered a ping on its feed"
         );
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod phone_launcher_policy_tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use chan_workspace::Library;
+    use tower::ServiceExt;
+
+    use super::installed_phone_launcher_router;
+    use crate::{DesktopBridge, DesktopWindowOp, LocalColorStore, LocalThemeStore, WorkspaceHost};
+
+    #[derive(Default)]
+    struct StyleStore {
+        color: Mutex<Option<String>>,
+        theme: Mutex<Option<String>>,
+    }
+
+    impl LocalColorStore for StyleStore {
+        fn get(&self) -> Option<String> {
+            self.color.lock().unwrap().clone()
+        }
+
+        fn set(&self, color: Option<String>) -> Result<(), String> {
+            *self.color.lock().unwrap() = color;
+            Ok(())
+        }
+    }
+
+    impl LocalThemeStore for StyleStore {
+        fn get(&self) -> Option<String> {
+            self.theme.lock().unwrap().clone()
+        }
+
+        fn set(&self, theme: Option<String>) -> Result<(), String> {
+            *self.theme.lock().unwrap() = theme;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_launcher_keeps_appearance_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let host = Arc::new(WorkspaceHost::new(library, crate::phone_route_builder()));
+        let store = Arc::new(StyleStore::default());
+        host.install_local_color_store(store.clone());
+        host.install_local_theme_store(store);
+        let cell = Arc::new(OnceLock::new());
+        cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let router = installed_phone_launcher_router(&host, None, cell);
+        for (path, body, field, expected) in [
+            (
+                "/api/library/local-color",
+                r##"{"color":"#123456"}"##,
+                "color",
+                "#123456",
+            ),
+            (
+                "/api/library/local-theme",
+                r#"{"theme":"dark"}"#,
+                "theme",
+                "dark",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+            let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value[field], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_tenant_paths_do_not_reach_launcher_fallback() {
+        let router =
+            super::phone_tenant_gate(axum::Router::new().fallback(|| async { StatusCode::OK }));
+        for path in [
+            "/terminal",
+            "/workspace-a/api/fs/file",
+            "/notes-deadbeef",
+            "/notes-deadbeef/api/fs/file",
+            "/other/api/fs/file",
+            "/control-a/api/terminals",
+        ] {
+            let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let req = Request::builder()
+            .uri("/settings")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn phone_launcher_preserves_remote_window_bridge_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let bridge = DesktopBridge {
+            window_ops: Some(tx),
+            ..DesktopBridge::default()
+        };
+        let host = Arc::new(WorkspaceHost::with_desktop_bridge(
+            library,
+            bridge,
+            crate::phone_route_builder(),
+        ));
+        let cell = Arc::new(OnceLock::new());
+        cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let router = installed_phone_launcher_router(&host, None, cell);
+        tokio::spawn(async move {
+            while let Some(op) = rx.recv().await {
+                match op {
+                    DesktopWindowOp::Open { reply, .. }
+                    | DesktopWindowOp::Hide { reply, .. }
+                    | DesktopWindowOp::ConnectDevserver { reply, .. }
+                    | DesktopWindowOp::DisconnectDevserver { reply, .. }
+                    | DesktopWindowOp::ConnectGateway { reply, .. }
+                    | DesktopWindowOp::DisconnectGateway { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    DesktopWindowOp::Close { reply, .. } => {
+                        let _ = reply.send(Ok(true));
+                    }
+                    _ => panic!("unexpected bridge request"),
+                }
+            }
+        });
+        for path in [
+            "/api/library/windows/remote/open",
+            "/api/library/windows/remote/hide",
+            "/api/library/windows/remote/close",
+            "/api/library/devservers/remote/connect",
+            "/api/library/devservers/remote/disconnect",
+            "/api/library/gateways/remote/connect",
+            "/api/library/gateways/remote/disconnect",
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+        }
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/library/windows")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

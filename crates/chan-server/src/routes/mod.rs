@@ -166,7 +166,9 @@ pub use inspector::api_inspector;
 #[cfg(test)]
 pub(crate) use library::launcher_router;
 pub use library::LauncherBearer;
-pub(crate) use library::{installed_launcher_router, MountAdmission, WindowFeedRefusal};
+pub(crate) use library::{
+    installed_launcher_router, installed_phone_launcher_router, MountAdmission, WindowFeedRefusal,
+};
 pub use mentions::api_get_mentions;
 #[cfg(all(test, unix))]
 pub(crate) use metadata::install_test_session_close_gate;

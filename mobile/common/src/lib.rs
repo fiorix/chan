@@ -1603,19 +1603,6 @@ pub(crate) async fn set_devserver_workspace_on_impl(
     }
 }
 
-/// Ask for focus on a newly minted terminal window. On iOS the single webview
-/// has no watcher and the minted row already renders in the launcher, so there
-/// is nothing to raise.
-pub(crate) fn raise_new_terminal_window(
-    app: tauri::AppHandle,
-    state: std::sync::Arc<AppState>,
-    label: String,
-    startup_id: Option<String>,
-) {
-    let _ = (&app, &state, &label, &startup_id);
-    tracing::debug!(%label, "terminal window minted; the single webview already shows the launcher");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

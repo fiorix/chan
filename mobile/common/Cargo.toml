@@ -63,6 +63,7 @@ gethostname = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+tower = { workspace = true }
 keyring = { workspace = true }
 # Tests drive real filesystem work in temporary directories.
 tempfile = { workspace = true }
