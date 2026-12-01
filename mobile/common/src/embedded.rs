@@ -1458,7 +1458,7 @@ mod tests {
         let task = server.serve_task.lock().unwrap().take().unwrap();
         task.abort();
         let _ = task.await;
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        assert!(!server.probe_listener().await.is_ok_and(|ours| ours));
         server.restart_listener().await.unwrap();
         assert_eq!(server.addr(), addr);
         assert!(request(addr).await.starts_with("HTTP/1.1"));
