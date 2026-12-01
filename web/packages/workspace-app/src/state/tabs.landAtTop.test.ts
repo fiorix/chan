@@ -111,7 +111,7 @@ afterEach(async () => {
 });
 
 describe("an explicit open lands at the top", () => {
-  test("cs open of an open file", async () => {
+  test("cs open --focus of an open file", async () => {
     const { file } = seat();
     // Window commands wait for the boot hydration a mounted app performs.
     __testSetBootstrapHydrated(true);
@@ -121,10 +121,31 @@ describe("an explicit open lands at the top", () => {
       window_id: sessionWindowId(),
       command: "open_file",
       path: "README.md",
+      focus: true,
     });
     await settle();
 
     expect(file.caretCommand).toEqual({ from: 0, to: 0 });
+  });
+
+  test("background cs open keeps an open file's caret", async () => {
+    const { file, browser } = seat({
+      kind: "browser", id: "files", title: "Files", inspectorOpen: false, selected: null,
+    });
+    __testSetBootstrapHydrated(true);
+
+    onWatchEvent({
+      type: "window_command",
+      window_id: sessionWindowId(),
+      command: "open_file",
+      path: "README.md",
+      focus: false,
+    });
+    await settle();
+
+    expect(file.caret).toEqual({ from: 12, to: 12 });
+    expect(file.caretCommand).toBeUndefined();
+    expect((layout.nodes[PANE] as LeafNode).activeTabId).toBe(browser?.id);
   });
 
   test("a double-click on the file's tree row", async () => {

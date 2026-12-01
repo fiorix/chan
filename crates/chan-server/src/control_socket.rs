@@ -63,6 +63,7 @@ enum WindowCommand {
     /// row natively -- so the SPA branches on its own surface, exactly as the
     /// launcher's own window-mint does.
     OpenWindow {
+        focus: bool,
         /// The window that was minted, so the tab can be named for it and a
         /// second command for the same window finds the tab already open.
         /// Named `window`, because the frame's own `window_id` is its TARGET:
@@ -77,11 +78,13 @@ enum WindowCommand {
     },
     OpenFile {
         path: String,
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         destination: Option<TabDestination>,
     },
     OpenBrowser {
         path: String,
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         select: Option<String>,
         #[serde(skip_serializing_if = "is_false")]
@@ -90,6 +93,7 @@ enum WindowCommand {
         destination: Option<TabDestination>,
     },
     OpenGraph {
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<String>,
         is_dir: bool,
@@ -98,10 +102,12 @@ enum WindowCommand {
     },
     OpenGraphLink {
         link: String,
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         destination: Option<TabDestination>,
     },
     OpenTermNew {
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +122,7 @@ enum WindowCommand {
         destination: Option<TabDestination>,
     },
     OpenDashboard {
+        focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         carousel_index: Option<u32>,
         #[serde(skip_serializing_if = "is_false")]
@@ -198,6 +205,7 @@ enum WindowCommand {
     // session), grouped under `group`. Fire-and-forget (no reply / no window
     // bus), like the `open_*` commands.
     TeamSpawned {
+        focus: bool,
         group: String,
         members: Vec<SpawnedMember>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -533,6 +541,7 @@ mod tenant_gate_tests {
 
     fn open_path(p: &str) -> ControlRequest {
         ControlRequest::OpenPath {
+            focus: false,
             window_id: "w".into(),
             path: PathBuf::from(p),
             destination: None,
@@ -540,6 +549,7 @@ mod tenant_gate_tests {
     }
     fn term_new(path: Option<&str>) -> ControlRequest {
         ControlRequest::OpenTermNew {
+            focus: false,
             window_id: "w".into(),
             path: path.map(PathBuf::from),
             tab_name: None,
@@ -579,6 +589,7 @@ mod tenant_gate_tests {
         for op in [TeamOp::New, TeamOp::Load] {
             for script in [false, true] {
                 reqs.push(ControlRequest::TerminalTeam {
+                    focus: false,
                     dir: "team".into(),
                     op,
                     config_toml: None,
@@ -600,11 +611,13 @@ mod tenant_gate_tests {
         let mut reqs = vec![
             open_path("/x/y"),
             ControlRequest::OpenGraphLink {
+                focus: false,
                 window_id: "w".into(),
                 link: "chan://graph?s=workspace".into(),
                 destination: None,
             },
             ControlRequest::OpenGraph {
+                focus: false,
                 window_id: "w".into(),
                 path: None,
                 destination: None,
@@ -649,11 +662,13 @@ mod tenant_gate_tests {
         // about a workspace window, even when it names the filesystem alternative.
         let mut reqs = vec![
             ControlRequest::OpenGraphLink {
+                focus: false,
                 window_id: "w".into(),
                 link: "chan://graph?s=workspace".into(),
                 destination: None,
             },
             ControlRequest::OpenGraph {
+                focus: false,
                 window_id: "w".into(),
                 path: None,
                 destination: None,
@@ -713,6 +728,7 @@ mod tenant_gate_tests {
         // not a workspace.
         for req in [
             ControlRequest::OpenGraph {
+                focus: false,
                 window_id: "w".into(),
                 path: None,
                 destination: None,
@@ -741,6 +757,7 @@ mod tenant_gate_tests {
                 path: PathBuf::from("/x/note.txt"),
             },
             ControlRequest::OpenDashboard {
+                focus: false,
                 window_id: "w".into(),
                 carousel_index: None,
                 carousel_off: false,
@@ -1345,6 +1362,7 @@ where
             window_id,
             path,
             destination,
+            focus,
         } => {
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
@@ -1363,6 +1381,7 @@ where
                     &window_id,
                     &path,
                     destination,
+                    focus,
                     chan_library::MissingPath::Create,
                     session_registry,
                     events_tx,
@@ -1384,6 +1403,7 @@ where
                 workspace.root(),
                 &path,
                 &window_id,
+                focus,
                 chan_library::MissingPath::Create,
                 session_registry,
                 events_tx,
@@ -1411,6 +1431,7 @@ where
                 &window_id,
                 &path,
                 destination,
+                focus,
                 chan_library::MissingPath::Create,
                 session_registry,
                 events_tx,
@@ -1420,6 +1441,7 @@ where
             window_id,
             link,
             destination,
+            focus,
         } => {
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
@@ -1434,6 +1456,7 @@ where
                 &window_id,
                 &link,
                 destination,
+                focus,
                 session_registry,
                 events_tx,
             ))
@@ -1442,6 +1465,7 @@ where
             window_id,
             path,
             destination,
+            focus,
         } => {
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
@@ -1458,6 +1482,7 @@ where
                 &window_id,
                 path.as_deref(),
                 destination,
+                focus,
                 session_registry,
                 events_tx,
             ))
@@ -1465,6 +1490,7 @@ where
         ControlRequest::OpenTermNew {
             window_id,
             path,
+            focus,
             tab_name,
             tab_group,
             command,
@@ -1504,6 +1530,7 @@ where
                             command,
                             env,
                             destination,
+                            focus,
                         },
                         cwd,
                         session_registry,
@@ -1525,6 +1552,7 @@ where
                             command,
                             env,
                             destination,
+                            focus,
                         },
                         session_registry,
                         events_tx,
@@ -1537,6 +1565,7 @@ where
             carousel_index,
             carousel_off,
             destination,
+            focus,
         } => {
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
@@ -1549,6 +1578,7 @@ where
                 carousel_index,
                 carousel_off,
                 destination,
+                focus,
                 session_registry,
                 events_tx,
             ))
@@ -1899,6 +1929,7 @@ where
             .await
         }
         ControlRequest::TerminalTeam {
+            focus,
             dir,
             op,
             config_toml,
@@ -1929,6 +1960,7 @@ where
                     window_id,
                     destination,
                     tabs,
+                    focus,
                 },
                 ctx,
             )
@@ -1973,8 +2005,8 @@ where
         ControlRequest::ClipboardPaste { window_id, prefer } => {
             handle_clipboard_paste(window_id, prefer, events_tx, window_bus).await
         }
-        ControlRequest::WindowNew => {
-            handle_window_new(desktop, workspace_cell, tenant, session_registry).await
+        ControlRequest::WindowNew { focus } => {
+            handle_window_new(desktop, workspace_cell, tenant, session_registry, focus).await
         }
         ControlRequest::WindowOpen { id } => into_response(
             desktop
@@ -2151,6 +2183,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// variant's fields, bundled at the dispatch site. The wire enum itself
 /// stays flat (serde shape frozen).
 struct TeamRequest {
+    focus: bool,
     dir: String,
     op: TeamOp,
     config_toml: Option<String>,
@@ -2190,6 +2223,7 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
     };
 
     let TeamRequest {
+        focus,
         dir,
         op,
         config_toml,
@@ -2297,6 +2331,7 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                 tabs,
                 window_id.as_deref(),
                 destination,
+                focus,
                 &ctx.session_registry,
                 events_tx,
             )
@@ -2357,6 +2392,7 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                 tabs,
                 window_id.as_deref(),
                 destination,
+                focus,
                 &ctx.session_registry,
                 events_tx,
             )
@@ -2609,6 +2645,7 @@ async fn spawn_and_poke_team(
     tabs: bool,
     window_id: Option<&str>,
     destination: Option<TabDestination>,
+    focus: bool,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> ControlResponse {
@@ -2628,6 +2665,7 @@ async fn spawn_and_poke_team(
                 session_registry,
                 window_id,
                 WindowCommand::TeamSpawned {
+                    focus,
                     group: spawn.group.clone(),
                     members: spawn.members.clone(),
                     destination,
@@ -3958,6 +3996,7 @@ async fn handle_window_new(
     workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
     tenant: ControlTenant,
     session_registry: &SessionRegistry,
+    focus: bool,
 ) -> ControlResponse {
     use crate::desktop_window_ops::{DesktopWindowOp, NewWindowKind};
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -3976,7 +4015,7 @@ async fn handle_window_new(
         }
     };
     let window_id = match desktop
-        .dispatch(|reply| DesktopWindowOp::New { kind, reply })
+        .dispatch(|reply| DesktopWindowOp::New { kind, focus, reply })
         .await
     {
         Ok(id) => id,
@@ -4646,6 +4685,7 @@ fn open_graph(
     window_id: &str,
     requested: Option<&Path>,
     destination: Option<TabDestination>,
+    focus: bool,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
@@ -4658,6 +4698,7 @@ fn open_graph(
         session_registry,
         window_id,
         WindowCommand::OpenGraph {
+            focus,
             path: path.clone(),
             is_dir,
             destination,
@@ -4678,6 +4719,7 @@ pub(crate) fn open_graph_link(
     window_id: &str,
     link: &str,
     destination: Option<TabDestination>,
+    focus: bool,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
@@ -4685,6 +4727,7 @@ pub(crate) fn open_graph_link(
         session_registry,
         window_id,
         WindowCommand::OpenGraphLink {
+            focus,
             link: link.to_string(),
             destination,
         },
@@ -4699,6 +4742,7 @@ pub(crate) fn open_graph_link(
 /// lands in. The cwd is not here because each path resolves it against a
 /// different root.
 struct TerminalOpenSpec {
+    focus: bool,
     tab_name: Option<String>,
     tab_group: Option<String>,
     command: Option<String>,
@@ -4717,6 +4761,7 @@ fn open_term_new(
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
     let TerminalOpenSpec {
+        focus,
         tab_name,
         tab_group,
         command,
@@ -4735,6 +4780,7 @@ fn open_term_new(
         session_registry,
         window_id,
         WindowCommand::OpenTermNew {
+            focus,
             cwd: cwd.clone(),
             tab_name,
             tab_group,
@@ -4759,6 +4805,7 @@ fn open_term_new_standalone(
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
     let TerminalOpenSpec {
+        focus,
         tab_name,
         tab_group,
         command,
@@ -4769,6 +4816,7 @@ fn open_term_new_standalone(
         session_registry,
         window_id,
         WindowCommand::OpenTermNew {
+            focus,
             cwd,
             tab_name,
             tab_group,
@@ -4818,6 +4866,7 @@ fn open_dashboard(
     carousel_index: Option<u32>,
     carousel_off: bool,
     destination: Option<TabDestination>,
+    focus: bool,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
@@ -4825,6 +4874,7 @@ fn open_dashboard(
         session_registry,
         window_id,
         WindowCommand::OpenDashboard {
+            focus,
             carousel_index,
             carousel_off,
             destination,
@@ -5301,6 +5351,7 @@ pub(crate) fn open_path(
     window_id: &str,
     requested: &Path,
     destination: Option<TabDestination>,
+    focus: bool,
     missing: chan_library::MissingPath,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
@@ -5311,6 +5362,7 @@ pub(crate) fn open_path(
             session_registry,
             window_id,
             WindowCommand::OpenBrowser {
+                focus,
                 path: String::new(),
                 select: None,
                 enter: true,
@@ -5330,6 +5382,7 @@ pub(crate) fn open_path(
     let command = if let Some(stat) = stat {
         if stat.is_dir {
             WindowCommand::OpenBrowser {
+                focus,
                 path: rel.clone(),
                 select: None,
                 enter: true,
@@ -5342,11 +5395,13 @@ pub(crate) fn open_path(
             // openable text. An extensionless / odd-suffix text file opens;
             // a binary file (image, archive, ...) is revealed in the browser.
             WindowCommand::OpenFile {
+                focus,
                 path: rel.clone(),
                 destination: destination.clone(),
             }
         } else {
             WindowCommand::OpenBrowser {
+                focus,
                 path: parent_rel(&rel),
                 select: Some(rel.clone()),
                 enter: false,
@@ -5365,6 +5420,7 @@ pub(crate) fn open_path(
             .write_text(&rel, "")
             .map_err(|e| format!("create {rel}: {e}"))?;
         WindowCommand::OpenFile {
+            focus,
             path: rel.clone(),
             destination: destination.clone(),
         }
@@ -5474,10 +5530,12 @@ pub(crate) fn standalone_open_target(
 fn standalone_open_command(
     target: StandaloneOpenTarget,
     destination: Option<TabDestination>,
+    focus: bool,
 ) -> (WindowCommand, String) {
     match target {
         StandaloneOpenTarget::Root => (
             WindowCommand::OpenBrowser {
+                focus,
                 path: String::new(),
                 select: None,
                 enter: true,
@@ -5487,6 +5545,7 @@ fn standalone_open_command(
         ),
         StandaloneOpenTarget::Browser(rel) => (
             WindowCommand::OpenBrowser {
+                focus,
                 path: rel.clone(),
                 select: None,
                 enter: true,
@@ -5496,6 +5555,7 @@ fn standalone_open_command(
         ),
         StandaloneOpenTarget::Editor(rel) => (
             WindowCommand::OpenFile {
+                focus,
                 path: rel.clone(),
                 destination,
             },
@@ -5503,6 +5563,7 @@ fn standalone_open_command(
         ),
         StandaloneOpenTarget::Reveal { dir, select } => (
             WindowCommand::OpenBrowser {
+                focus,
                 path: dir,
                 select: Some(select.clone()),
                 enter: false,
@@ -5516,17 +5577,19 @@ fn standalone_open_command(
 /// [`open_path`] over the standalone filesystem surface: the same decision
 /// tree, resolved through the `/`-rooted capability instead of a workspace
 /// root, then sent to the calling window.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_path_standalone(
     files: &crate::state::StandaloneFilesState,
     window_id: &str,
     requested: &Path,
     destination: Option<TabDestination>,
+    focus: bool,
     missing: chan_library::MissingPath,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
     let target = standalone_open_target(&files.fs, requested, missing)?;
-    let (command, summary) = standalone_open_command(target, destination);
+    let (command, summary) = standalone_open_command(target, destination, focus);
     send_window_command_if_live(session_registry, window_id, command, events_tx)?;
     Ok(format!("open request queued for {summary}"))
 }
@@ -5556,6 +5619,7 @@ pub(crate) async fn route_open_if_outside_workspace(
     workspace_root: &Path,
     path: &Path,
     caller_window_id: &str,
+    focus: bool,
     missing: chan_library::MissingPath,
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
@@ -5576,12 +5640,12 @@ pub(crate) async fn route_open_if_outside_workspace(
         return Err(OpenRoutingError::Refused(escape_guidance(path)));
     };
     match host
-        .open_outside_workspace(path, caller_window_id, missing)
+        .open_outside_workspace(path, caller_window_id, missing, focus)
         .await
     {
         Ok(ack) => {
-            // A browser-origin mint is opened by the page that asked for it: a
-            // tab is what a desktop window is on that surface, and only the
+            // A browser-origin window without a live page is offered by the
+            // page that asked for it: a tab is the browser surface, and only the
             // page knows its own origin (behind a gateway the server does
             // not). Best effort -- the ack already names the window, and the
             // launcher lists it either way.
@@ -5590,6 +5654,7 @@ pub(crate) async fn route_open_if_outside_workspace(
                     session_registry,
                     caller_window_id,
                     WindowCommand::OpenWindow {
+                        focus,
                         window: ack.window_id.clone(),
                         prefix: target.prefix.clone(),
                         token: target.token.clone(),
@@ -5681,11 +5746,12 @@ impl chan_library::StandaloneFiles for StandaloneFilesResolver {
         window_id: &str,
         requested: &Path,
         missing: chan_library::MissingPath,
+        focus: bool,
     ) -> Result<chan_library::StandaloneOpenFrame, String> {
         let target = standalone_open_target(&self.0.fs, requested, missing)?;
         // No destination: the caller's pane and side name geometry in the
         // window the command came FROM, which is not the window this lands in.
-        let (command, path) = standalone_open_command(target, None);
+        let (command, path) = standalone_open_command(target, None, focus);
         Ok(chan_library::StandaloneOpenFrame {
             frame: serialize_window_command(window_id, command)?,
             path,
@@ -5697,6 +5763,7 @@ impl chan_library::StandaloneFiles for StandaloneFilesResolver {
         serialize_window_command(
             window_id,
             WindowCommand::OpenTermNew {
+                focus: true,
                 cwd: Some(cwd),
                 tab_name: None,
                 tab_group: None,
@@ -5802,6 +5869,290 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use serde_json::Value;
+
+    #[test]
+    fn creator_window_commands_serialize_background_focus_default() {
+        let commands = [
+            WindowCommand::OpenWindow {
+                focus: false,
+                window: "w-new".into(),
+                prefix: "/terminal".into(),
+                token: "token".into(),
+                path: "/tmp/a.md".into(),
+            },
+            WindowCommand::OpenFile {
+                focus: false,
+                path: "a.md".into(),
+                destination: None,
+            },
+            WindowCommand::OpenBrowser {
+                focus: false,
+                path: "notes".into(),
+                select: None,
+                enter: false,
+                destination: None,
+            },
+            WindowCommand::OpenGraph {
+                focus: false,
+                path: None,
+                is_dir: false,
+                destination: None,
+            },
+            WindowCommand::OpenGraphLink {
+                focus: false,
+                link: "chan://graph".into(),
+                destination: None,
+            },
+            WindowCommand::OpenTermNew {
+                focus: false,
+                cwd: None,
+                tab_name: None,
+                tab_group: None,
+                spawn_command: None,
+                env: BTreeMap::new(),
+                destination: None,
+            },
+            WindowCommand::OpenDashboard {
+                focus: false,
+                carousel_index: None,
+                carousel_off: false,
+                destination: None,
+            },
+            WindowCommand::TeamSpawned {
+                focus: false,
+                group: "agents".into(),
+                members: Vec::new(),
+                destination: None,
+            },
+        ];
+        let failures: Vec<_> = commands
+            .into_iter()
+            .filter_map(|command| {
+                let value = serde_json::to_value(command).unwrap();
+                (value["focus"] != false)
+                    .then(|| format!("{}: focus={}", value["command"], value["focus"]))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "window commands missing background default:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    async fn focused_workspace_frame(
+        request: impl FnOnce(&Path) -> ControlRequest,
+        expected_command: &str,
+    ) {
+        let (_cfg, root, cell) = bound_empty_cell();
+        std::fs::write(root.path().join("note.md"), "# note\n").expect("note");
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _guard = ctx.session_registry.join("w-focus", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(request(root.path()), &ctx).await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "{expected_command}: {response:?}"
+        );
+        let frame: Value = serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], expected_command);
+        assert_eq!(frame["focus"], true, "{expected_command}: {frame}");
+    }
+
+    #[tokio::test]
+    async fn default_workspace_handlers_send_background_frames() {
+        let (_cfg, root, cell) = bound_empty_cell();
+        let note = root.path().join("note.md");
+        std::fs::write(&note, "# note\n").expect("note");
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _guard = ctx.session_registry.join("w-default", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let requests = [
+            (
+                ControlRequest::OpenPath {
+                    window_id: "w-default".into(),
+                    path: note,
+                    focus: false,
+                    destination: None,
+                },
+                "open_file",
+            ),
+            (
+                ControlRequest::OpenGraphLink {
+                    window_id: "w-default".into(),
+                    link: "chan://graph".into(),
+                    focus: false,
+                    destination: None,
+                },
+                "open_graph_link",
+            ),
+            (
+                ControlRequest::OpenGraph {
+                    window_id: "w-default".into(),
+                    path: None,
+                    focus: false,
+                    destination: None,
+                },
+                "open_graph",
+            ),
+            (
+                ControlRequest::OpenDashboard {
+                    window_id: "w-default".into(),
+                    carousel_index: None,
+                    carousel_off: false,
+                    focus: false,
+                    destination: None,
+                },
+                "open_dashboard",
+            ),
+            (
+                ControlRequest::OpenTermNew {
+                    window_id: "w-default".into(),
+                    path: None,
+                    focus: false,
+                    tab_name: Some("build".into()),
+                    tab_group: None,
+                    command: None,
+                    env: BTreeMap::new(),
+                    destination: None,
+                },
+                "open_term_new",
+            ),
+        ];
+        for (request, expected_command) in requests {
+            let response = handle_request(request, &ctx).await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "{expected_command}: {response:?}"
+            );
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+            assert_eq!(frame["command"], expected_command);
+            assert_eq!(frame["focus"], false, "{expected_command}: {frame}");
+        }
+    }
+
+    #[tokio::test]
+    async fn focused_file_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |root| ControlRequest::OpenPath {
+                window_id: "w-focus".into(),
+                path: root.join("note.md"),
+                focus: true,
+                destination: None,
+            },
+            "open_file",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_graph_link_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenGraphLink {
+                window_id: "w-focus".into(),
+                link: "chan://graph".into(),
+                focus: true,
+                destination: None,
+            },
+            "open_graph_link",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_graph_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenGraph {
+                window_id: "w-focus".into(),
+                path: None,
+                focus: true,
+                destination: None,
+            },
+            "open_graph",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_dashboard_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenDashboard {
+                window_id: "w-focus".into(),
+                carousel_index: None,
+                carousel_off: false,
+                focus: true,
+                destination: None,
+            },
+            "open_dashboard",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn focused_terminal_handler_sends_focused_frame() {
+        focused_workspace_frame(
+            |_| ControlRequest::OpenTermNew {
+                window_id: "w-focus".into(),
+                path: None,
+                focus: true,
+                tab_name: Some("build".into()),
+                tab_group: None,
+                command: None,
+                env: BTreeMap::new(),
+                destination: None,
+            },
+            "open_term_new",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn team_handler_forwards_focus_for_new_and_load() {
+        for (op, focus) in [
+            (TeamOp::New, true),
+            (TeamOp::New, false),
+            (TeamOp::Load, true),
+            (TeamOp::Load, false),
+        ] {
+            let (_cfg, _root, cell) = bound_cell_with_shell_team("saved-team");
+            let (_terminal_root, registry) = empty_registry();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            ctx.terminal_registry
+                .set(Arc::new(registry))
+                .expect("terminal registry");
+            let _guard = ctx.session_registry.join("w-focus", true, None).guard;
+            let mut frames = ctx.events_tx.subscribe();
+            let response = handle_request(
+                ControlRequest::TerminalTeam {
+                    focus,
+                    dir: if op == TeamOp::New {
+                        "agents"
+                    } else {
+                        "saved-team"
+                    }
+                    .into(),
+                    op,
+                    config_toml: (op == TeamOp::New).then(|| SHELL_TEAM_TOML.into()),
+                    brief_content: None,
+                    script: false,
+                    window_id: Some("w-focus".into()),
+                    destination: None,
+                    tabs: true,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "team: {response:?}"
+            );
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("team frame")).expect("json");
+            assert_eq!(frame["command"], "team_spawned");
+            assert_eq!(frame["focus"], focus, "{op:?}: {frame}");
+        }
+    }
 
     fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
@@ -7565,6 +7916,7 @@ mod tests {
 
         let response = handle_request(
             ControlRequest::OpenPath {
+                focus: false,
                 window_id: "window-a".to_string(),
                 path: PathBuf::from("/tmp/note.md"),
                 destination: None,
@@ -7671,6 +8023,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_command_beside_a_held_workspace_cell_answers_busy_at_once() {
         let response = answer_beside_a_held_cell(ControlRequest::OpenGraph {
+            focus: false,
             window_id: "window-a".to_string(),
             path: None,
             destination: None,
@@ -7835,6 +8188,7 @@ mod tests {
 
         let response = handle_request(
             ControlRequest::OpenPath {
+                focus: false,
                 window_id: "terminal-win-0".into(),
                 path: PathBuf::from("/home/u/notes"),
                 destination: None,
@@ -8163,6 +8517,7 @@ mod tests {
 
         let response = handle_request(
             ControlRequest::OpenTermNew {
+                focus: false,
                 window_id: "terminal-win-0".into(),
                 path: None,
                 tab_name: None,
@@ -8201,6 +8556,7 @@ mod tests {
 
         let response = handle_request(
             ControlRequest::OpenTermNew {
+                focus: false,
                 window_id: "terminal-win-0".into(),
                 path: Some(std::path::PathBuf::from("notes")),
                 tab_name: None,
@@ -8238,6 +8594,7 @@ mod tests {
 
         let response = handle_request(
             ControlRequest::OpenDashboard {
+                focus: false,
                 window_id: "window-offline".into(),
                 carousel_index: None,
                 carousel_off: false,
@@ -8282,6 +8639,7 @@ mod tests {
             "window-a",
             &root.path().join("fresh.md"),
             None,
+            false,
             chan_library::MissingPath::Refuse,
             &session_registry,
             &tx,
@@ -8316,6 +8674,7 @@ mod tests {
                 pane_id: Some("pane-2".into()),
                 side: Some(chan_shell::PaneSide::B),
             }),
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8329,6 +8688,7 @@ mod tests {
         assert_eq!(frame["type"], "window_command");
         assert_eq!(frame["window_id"], "window-a");
         assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], false);
         assert_eq!(frame["path"], "notes/new.md");
         assert_eq!(frame["destination"]["pane_id"], "pane-2");
         assert_eq!(frame["destination"]["side"], "b");
@@ -8354,6 +8714,7 @@ mod tests {
             "window-a",
             &root.path().join("notes/new.md"),
             None,
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8364,6 +8725,70 @@ mod tests {
             crate::self_writes::SelfWriteOrigin::Window("window-a".into()),
             "the note did not carry the window it opened into"
         );
+    }
+
+    #[test]
+    fn open_path_forwards_explicit_focus_to_the_file_frame() {
+        let (_cfg, root, workspace) = test_workspace();
+        std::fs::write(root.path().join("note.md"), "hello").expect("note");
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+        open_path(
+            &workspace,
+            &crate::self_writes::SelfWrites::new(),
+            "window-a",
+            &root.path().join("note.md"),
+            None,
+            true,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect("open path");
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], true);
+    }
+
+    #[test]
+    fn open_path_keeps_focus_for_each_file_class() {
+        let (_cfg, root, workspace) = test_workspace();
+        let dir = root.path().join("notes");
+        std::fs::create_dir(&dir).expect("dir");
+        let text = root.path().join("note.md");
+        std::fs::write(&text, "hello").expect("text");
+        let image = root.path().join("photo.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").expect("image");
+        let (tx, mut rx) = broadcast::channel(8);
+        let (sessions, _guard) = live_window("window-a");
+        let writes = crate::self_writes::SelfWrites::new();
+        for focus in [false, true] {
+            let missing = root.path().join(format!("fresh-{focus}.md"));
+            for (path, command) in [
+                (root.path(), "open_browser"),
+                (dir.as_path(), "open_browser"),
+                (text.as_path(), "open_file"),
+                (image.as_path(), "open_browser"),
+                (missing.as_path(), "open_file"),
+            ] {
+                open_path(
+                    &workspace,
+                    &writes,
+                    "window-a",
+                    path,
+                    None,
+                    focus,
+                    chan_library::MissingPath::Create,
+                    &sessions,
+                    &tx,
+                )
+                .expect("open");
+                let frame: Value =
+                    serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+                assert_eq!(frame["command"], command, "{}: {frame}", path.display());
+                assert_eq!(frame["focus"], focus, "{}: {frame}", path.display());
+            }
+        }
     }
 
     #[test]
@@ -8386,6 +8811,7 @@ mod tests {
             "window-a",
             &root.path().join("notes/sub"),
             None,
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8426,6 +8852,7 @@ mod tests {
             "window-a",
             &root.path().join("notes.txt"),
             None,
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8461,6 +8888,7 @@ mod tests {
             "window-a",
             &root.path().join("LICENSE"),
             None,
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8499,6 +8927,7 @@ mod tests {
                 pane_id: Some("pane-2".into()),
                 side: Some(chan_shell::PaneSide::B),
             }),
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8538,6 +8967,7 @@ mod tests {
             "window-a",
             &root.path().join("notes/foo.log"),
             None,
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &tx,
@@ -8602,7 +9032,7 @@ mod tests {
     }
 
     #[test]
-    fn open_graph_broadcasts_window_command_for_a_directory() {
+    fn open_graph_focus_is_forwarded_for_a_directory() {
         let (_cfg, root, workspace) = test_workspace();
         std::fs::create_dir_all(root.path().join("notes/sub")).expect("sub dir");
         let (tx, mut rx) = broadcast::channel(4);
@@ -8613,6 +9043,7 @@ mod tests {
             "window-a",
             Some(&root.path().join("notes/sub")),
             None,
+            true,
             &session_registry,
             &tx,
         )
@@ -8624,6 +9055,7 @@ mod tests {
         assert_eq!(frame["command"], "open_graph");
         assert_eq!(frame["path"], "notes/sub");
         assert_eq!(frame["is_dir"], true);
+        assert_eq!(frame["focus"], true);
     }
 
     #[test]
@@ -8632,7 +9064,16 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
-        open_graph(&workspace, "window-a", None, None, &session_registry, &tx).expect("open graph");
+        open_graph(
+            &workspace,
+            "window-a",
+            None,
+            None,
+            false,
+            &session_registry,
+            &tx,
+        )
+        .expect("open graph");
 
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
@@ -8642,12 +9083,12 @@ mod tests {
     }
 
     #[test]
-    fn open_graph_link_broadcasts_window_command() {
+    fn open_graph_link_focus_is_forwarded() {
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
         let link = "chan://graph?s=dir%3Acrates%2Fchan-tunnel-proto%2Fsrc&m=s&f=2ltmaifds&n=crates%2Fchan-tunnel-proto%2Fsrc%2Fh2_duplex.rs";
 
-        let message = open_graph_link("window-a", link, None, &session_registry, &tx)
+        let message = open_graph_link("window-a", link, None, true, &session_registry, &tx)
             .expect("open graph link");
 
         assert_eq!(message, "graph link request queued");
@@ -8655,10 +9096,11 @@ mod tests {
             .expect("window command json");
         assert_eq!(frame["command"], "open_graph_link");
         assert_eq!(frame["link"], link);
+        assert_eq!(frame["focus"], true);
     }
 
     #[test]
-    fn open_term_new_uses_the_parent_directory_for_a_file() {
+    fn open_term_new_focus_is_forwarded_with_parent_directory_for_a_file() {
         let (_cfg, root, workspace) = test_workspace();
         std::fs::create_dir_all(root.path().join("notes")).expect("notes dir");
         std::fs::write(root.path().join("notes/today.md"), "x").expect("write file");
@@ -8670,6 +9112,7 @@ mod tests {
             "window-a",
             Some(&root.path().join("notes/today.md")),
             TerminalOpenSpec {
+                focus: true,
                 tab_name: Some("build".into()),
                 tab_group: Some("foobar".into()),
                 command: Some("codex".into()),
@@ -8689,20 +9132,30 @@ mod tests {
         assert_eq!(frame["tab_group"], "foobar");
         assert_eq!(frame["spawn_command"], "codex");
         assert_eq!(frame["env"]["MODE"], "review");
+        assert_eq!(frame["focus"], true);
     }
 
     #[test]
-    fn open_dashboard_carries_the_carousel_index() {
+    fn open_dashboard_focus_is_forwarded_with_carousel_index() {
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
-        open_dashboard("window-a", Some(2), false, None, &session_registry, &tx)
-            .expect("open dashboard");
+        open_dashboard(
+            "window-a",
+            Some(2),
+            false,
+            None,
+            true,
+            &session_registry,
+            &tx,
+        )
+        .expect("open dashboard");
 
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
         assert_eq!(frame["command"], "open_dashboard");
         assert_eq!(frame["carousel_index"], 2);
+        assert_eq!(frame["focus"], true);
         // carousel_off omitted from the wire when false (is_false skip).
         assert_eq!(frame["carousel_off"], Value::Null);
     }
@@ -8712,7 +9165,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
-        open_dashboard("window-a", None, true, None, &session_registry, &tx)
+        open_dashboard("window-a", None, true, None, false, &session_registry, &tx)
             .expect("open dashboard");
 
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
@@ -9301,6 +9754,7 @@ mod tests {
         outside: Option<(String, String, bool, Option<String>)>,
         open_in_browser: Option<(String, String)>,
         open_requests: std::sync::Mutex<Vec<(PathBuf, String)>>,
+        open_focus: std::sync::Mutex<Vec<bool>>,
         /// What each open asked the resolving tenant to do with a missing path.
         open_missing: std::sync::Mutex<Vec<chan_library::MissingPath>>,
         refuse_open: std::sync::atomic::AtomicBool,
@@ -9324,6 +9778,7 @@ mod tests {
                 outside: None,
                 open_in_browser: None,
                 open_requests: std::sync::Mutex::new(Vec::new()),
+                open_focus: std::sync::Mutex::new(Vec::new()),
                 open_missing: std::sync::Mutex::new(Vec::new()),
                 refuse_open: std::sync::atomic::AtomicBool::new(false),
                 teardown_refusal: None,
@@ -9342,6 +9797,10 @@ mod tests {
 
         pub(crate) fn open_requests(&self) -> Vec<(PathBuf, String)> {
             self.open_requests.lock().unwrap().clone()
+        }
+
+        pub(crate) fn open_focus(&self) -> Vec<bool> {
+            self.open_focus.lock().unwrap().clone()
         }
 
         pub(crate) fn open_missing(&self) -> Vec<chan_library::MissingPath> {
@@ -9412,12 +9871,14 @@ mod tests {
             requested: &std::path::Path,
             caller_window_id: &str,
             missing: chan_library::MissingPath,
+            focus: bool,
         ) -> Result<chan_library::OpenOutsideAck, chan_library::Error> {
             self.open_requests
                 .lock()
                 .unwrap()
                 .push((requested.to_path_buf(), caller_window_id.into()));
             self.open_missing.lock().unwrap().push(missing);
+            self.open_focus.lock().unwrap().push(focus);
             if self.refuse_open.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(chan_library::Error::Config(
                     "this host serves no standalone filesystem".into(),
@@ -9627,10 +10088,32 @@ mod tests {
         match ops_rx.try_recv().expect("new-window operation dispatched") {
             DesktopWindowOp::New {
                 kind: NewWindowKind::Terminal,
+                focus: false,
                 reply,
             } => reply,
             other => panic!("expected a terminal-window mint, got {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn window_new_forwards_explicit_focus_to_the_desktop() {
+        let (ctx, mut ops_rx) = window_new_test_ctx();
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: true },
+            &ctx
+        ));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        match ops_rx.try_recv().expect("new-window operation dispatched") {
+            crate::desktop_window_ops::DesktopWindowOp::New {
+                kind: crate::desktop_window_ops::NewWindowKind::Terminal,
+                focus: true,
+                reply,
+            } => reply.send(Err("mint refused".into())).expect("mint reply"),
+            other => panic!("expected a focused terminal-window mint, got {other:?}"),
+        }
+        assert!(
+            matches!(request.await, ControlResponse::Error { message } if message.contains("mint refused"))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -9644,11 +10127,15 @@ mod tests {
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         match ops_rx.try_recv().expect("new workspace operation") {
             DesktopWindowOp::New {
                 kind: crate::desktop_window_ops::NewWindowKind::Workspace { key },
+                focus: false,
                 reply,
             } => {
                 assert_eq!(key, expected_key);
@@ -9671,7 +10158,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_waits_for_its_window_to_connect() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-new".into()))
@@ -9700,7 +10190,10 @@ mod tests {
     async fn window_new_does_not_accept_another_live_window() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
         let _other = ctx.session_registry.join("w-other", true, None).guard;
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-new".into()))
@@ -9726,7 +10219,10 @@ mod tests {
         assert_eq!(snapshot.participants.len(), 1);
         assert_eq!(snapshot.participants[0].window_id, "w-new");
         assert_ne!(snapshot.participants[0].status, ParticipantState::Live);
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-new".into()))
@@ -9747,7 +10243,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_accepts_a_window_connected_before_the_desktop_reply() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         let reply = window_new_test_reply(&mut ops_rx);
         let _live = ctx.session_registry.join("w-new", true, None).guard;
@@ -9764,7 +10263,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_times_out_at_its_first_deadline_poll_and_names_the_minted_id() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-never-shown".into()))
@@ -9808,7 +10310,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_accepts_a_connection_when_its_deadline_poll_wakes_late() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-at-deadline".into()))
@@ -9834,7 +10339,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_keeps_its_timeout_when_the_window_joins_after_the_final_poll() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Ok("w-late".into()))
@@ -9871,7 +10379,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_connection_bound_starts_after_the_desktop_reply() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         let reply = window_new_test_reply(&mut ops_rx);
 
@@ -9907,7 +10418,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_without_a_desktop_keeps_its_immediate_refusal() {
         let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         match futures::poll!(request.as_mut()) {
             std::task::Poll::Ready(ControlResponse::Error { message }) => {
                 assert_eq!(message, crate::NO_DESKTOP);
@@ -9919,7 +10433,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_preserves_the_desktops_mint_refusal() {
         let (ctx, mut ops_rx) = window_new_test_ctx();
-        let mut request = std::pin::pin!(handle_request(ControlRequest::WindowNew, &ctx));
+        let mut request = std::pin::pin!(handle_request(
+            ControlRequest::WindowNew { focus: false },
+            &ctx
+        ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         window_new_test_reply(&mut ops_rx)
             .send(Err("desktop mint refused".into()))
@@ -10018,6 +10535,122 @@ mod tests {
     }
 
     #[test]
+    fn standalone_open_forwards_explicit_focus_to_the_file_frame() {
+        let (dir, fs) = mini_fs();
+        let fs = Arc::new(fs);
+        let scopes = Arc::new(crate::bus::ScopeRegistry::new());
+        let mutations = Arc::new(crate::standalone_mutations::StandaloneMutationBus::new(
+            scopes.clone(),
+        ));
+        let watcher = crate::standalone_watch::ScopedWatchManager::spawn(
+            Arc::new(crate::MiniScopeResolver(fs.clone())),
+            scopes,
+            mutations.clone(),
+        )
+        .expect("watcher");
+        let files = crate::state::StandaloneFilesState {
+            fs,
+            watcher,
+            mutations,
+            drafts: None,
+        };
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+        open_path_standalone(
+            &files,
+            "window-a",
+            &dir.path().join("home/user/notes.md"),
+            None,
+            true,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect("open path");
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["focus"], true);
+    }
+
+    async fn focused_standalone_frame(
+        request: impl FnOnce(&Path) -> ControlRequest,
+        expected_command: &str,
+        expected_focus: bool,
+    ) {
+        let (dir, fs) = mini_fs();
+        let fs = Arc::new(fs);
+        let scopes = Arc::new(crate::bus::ScopeRegistry::new());
+        let mutations = Arc::new(crate::standalone_mutations::StandaloneMutationBus::new(
+            scopes.clone(),
+        ));
+        let watcher = crate::standalone_watch::ScopedWatchManager::spawn(
+            Arc::new(crate::MiniScopeResolver(fs.clone())),
+            scopes,
+            mutations.clone(),
+        )
+        .expect("watcher");
+        let files = crate::state::StandaloneFilesState {
+            fs,
+            watcher,
+            mutations,
+            drafts: None,
+        };
+        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        ctx.standalone_files = Some(Arc::new(files));
+        let _guard = ctx.session_registry.join("window-a", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let response = handle_request(request(dir.path()), &ctx).await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "{expected_command}: {response:?}"
+        );
+        let frame: Value = serde_json::from_str(&frames.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], expected_command);
+        assert_eq!(
+            frame["focus"], expected_focus,
+            "{expected_command}: {frame}"
+        );
+    }
+
+    #[tokio::test]
+    async fn focused_standalone_file_handler_sends_focused_frame() {
+        for focus in [false, true] {
+            focused_standalone_frame(
+                |root| ControlRequest::OpenPath {
+                    window_id: "window-a".into(),
+                    path: root.join("home/user/notes.md"),
+                    focus,
+                    destination: None,
+                },
+                "open_file",
+                focus,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn focused_standalone_terminal_handler_sends_focused_frame() {
+        for focus in [false, true] {
+            focused_standalone_frame(
+                |_| ControlRequest::OpenTermNew {
+                    window_id: "window-a".into(),
+                    path: None,
+                    focus,
+                    tab_name: Some("build".into()),
+                    tab_group: None,
+                    command: None,
+                    env: BTreeMap::new(),
+                    destination: None,
+                },
+                "open_term_new",
+                focus,
+            )
+            .await;
+        }
+    }
+
+    #[test]
     fn cs_open_creates_a_name_that_does_not_exist_yet() {
         let (dir, fs) = mini_fs();
         let target = dir.path().join("home/user/fresh.md");
@@ -10097,6 +10730,7 @@ mod tests {
             root.path(),
             std::path::Path::new("/etc/hosts"),
             "w-caller",
+            false,
             chan_library::MissingPath::Create,
             &session_registry,
             &events_tx,
@@ -10191,6 +10825,7 @@ mod tests {
                 root.path(),
                 &path,
                 "w-caller",
+                false,
                 chan_library::MissingPath::Create,
                 &session_registry,
                 &events_tx,
@@ -10232,6 +10867,7 @@ mod tests {
                         root.path(),
                         &path,
                         "w-caller",
+                        false,
                         chan_library::MissingPath::Create,
                         &sessions,
                         &events
@@ -10269,6 +10905,7 @@ mod tests {
             root.path(),
             &path,
             "w-caller",
+            false,
             chan_library::MissingPath::Create,
             &sessions,
             &events,
@@ -10287,10 +10924,84 @@ mod tests {
             frame,
             serde_json::json!({
                 "type": "window_command", "window_id": "w-caller", "command": "open_window",
+                "focus": false,
                 "window": "w-browser", "prefix": "/terminal", "token": "browser-token", "path": "notes.md",
             })
         );
         assert!(rx.try_recv().is_err(), "one open queues one frame");
+    }
+
+    #[tokio::test]
+    async fn route_escape_forwards_focus_to_host_and_browser_frame() {
+        let root = private_tempdir().unwrap();
+        let outside = private_tempdir().unwrap();
+        let path = outside.path().join("notes.md");
+        let fake = Arc::new(FakeHost::routing(
+            "notes.md",
+            "w-browser",
+            Some(("/terminal".into(), "browser-token".into())),
+        ));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let scope = UnserveScope::Host(Arc::downgrade(&host));
+        let sessions = Arc::new(SessionRegistry::new());
+        let _guard = sessions.join("w-caller", true, None).guard;
+        let (events, mut rx) = broadcast::channel(4);
+        route_open_if_outside_workspace(
+            &scope,
+            root.path(),
+            &path,
+            "w-caller",
+            true,
+            chan_library::MissingPath::Create,
+            &sessions,
+            &events,
+        )
+        .await
+        .expect("route")
+        .expect("outside");
+        assert_eq!(fake.open_focus(), vec![true]);
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+        assert_eq!(frame["command"], "open_window");
+        assert_eq!(frame["focus"], true);
+    }
+
+    #[tokio::test]
+    async fn focused_routed_open_handler_forwards_focus() {
+        for focus in [false, true] {
+            let (_cfg, _root, cell) = bound_empty_cell();
+            let outside = private_tempdir().expect("outside");
+            let path = outside.path().join("notes.md");
+            std::fs::write(&path, "hello").expect("note");
+            let fake = Arc::new(FakeHost::routing(
+                "notes.md",
+                "w-browser",
+                Some(("/terminal".into(), "browser-token".into())),
+            ));
+            let host: Arc<dyn chan_library::HostControl> = fake.clone();
+            let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            let _guard = ctx.session_registry.join("w-caller", true, None).guard;
+            let mut frames = ctx.events_tx.subscribe();
+            let response = handle_request(
+                ControlRequest::OpenPath {
+                    window_id: "w-caller".into(),
+                    path,
+                    focus,
+                    destination: None,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "{response:?}"
+            );
+            assert_eq!(fake.open_focus(), vec![focus]);
+            let frame: Value =
+                serde_json::from_str(&frames.try_recv().expect("browser frame")).expect("json");
+            assert_eq!(frame["command"], "open_window");
+            assert_eq!(frame["focus"], focus);
+        }
     }
 
     #[test]
@@ -10440,6 +11151,7 @@ agent = "codex"
         let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "   ".to_string(),
                 op: TeamOp::New,
                 config_toml: None,
@@ -10460,6 +11172,7 @@ agent = "codex"
         }
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "/abs/team".to_string(),
                 op: TeamOp::Load,
                 config_toml: None,
@@ -10485,6 +11198,7 @@ agent = "codex"
         let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "new-team-1".to_string(),
                 op: TeamOp::New,
                 config_toml: None,
@@ -10512,6 +11226,7 @@ agent = "codex"
         let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "new-team-1".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(SAMPLE_TEAM_TOML.into()),
@@ -10539,6 +11254,7 @@ agent = "codex"
         let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "new-team-1".to_string(),
                 op: TeamOp::New,
                 config_toml: Some("this is not = = toml".into()),
@@ -10571,6 +11287,7 @@ created_at = "2026-05-29T00:00:00Z"
 "#;
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "new-team-1".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(toml_text.into()),
@@ -13237,6 +13954,7 @@ position = { row = 0, col = 1 }
             false,
             None,
             None,
+            false,
             &SessionRegistry::new(),
             &test_events(),
         )
@@ -13267,6 +13985,7 @@ position = { row = 0, col = 1 }
             false,
             None,
             None,
+            false,
             &SessionRegistry::new(),
             &test_events(),
         )
@@ -13314,6 +14033,7 @@ position = { row = 0, col = 1 }
             false,
             None,
             None,
+            false,
             &SessionRegistry::new(),
             &test_events(),
         )
@@ -13350,6 +14070,7 @@ position = { row = 0, col = 1 }
             false,
             None,
             None,
+            false,
             &SessionRegistry::new(),
             &test_events(),
         )
@@ -13391,6 +14112,7 @@ position = { row = 0, col = 1 }
                 pane_id: Some("pane-2".into()),
                 side: Some(chan_shell::PaneSide::B),
             }),
+            true,
             &session_registry,
             &events_tx,
         )
@@ -13401,6 +14123,7 @@ position = { row = 0, col = 1 }
         assert_eq!(frame["type"], "window_command");
         assert_eq!(frame["window_id"], "win-s1");
         assert_eq!(frame["command"], "team_spawned");
+        assert_eq!(frame["focus"], true);
         assert_eq!(frame["group"], "shellsquad");
         assert_eq!(frame["destination"]["pane_id"], "pane-2");
         assert_eq!(frame["destination"]["side"], "b");
@@ -13432,6 +14155,7 @@ position = { row = 0, col = 1 }
             false,
             Some("win-s1"),
             None,
+            false,
             &session_registry,
             &events_tx,
         )
@@ -13464,6 +14188,7 @@ position = { row = 0, col = 1 }
             false,
             None,
             None,
+            false,
             &SessionRegistry::new(),
             &events_tx,
         )
@@ -13549,6 +14274,7 @@ position = { row = 0, col = 1 }
         );
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "saved-team".to_string(),
                 op: TeamOp::Load,
                 config_toml: None,
@@ -13589,6 +14315,7 @@ position = { row = 0, col = 1 }
         let (_cfg, _root, cell) = bound_cell_with_shell_team("saved-team");
         match handle_team(
             TeamRequest {
+                focus: false,
                 dir: "saved-team".to_string(),
                 op: TeamOp::Load,
                 config_toml: None,
@@ -13677,6 +14404,7 @@ position = { row = 0, col = 1 }
         for dir in ["saved", "fresh"] {
             let response = handle_request(
                 ControlRequest::TerminalTeam {
+                    focus: false,
                     dir: dir.to_string(),
                     op: TeamOp::Load,
                     config_toml: None,
@@ -13712,6 +14440,7 @@ position = { row = 0, col = 1 }
         // over an existing one.
         let response = handle_request(
             ControlRequest::TerminalTeam {
+                focus: false,
                 dir: "saved".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(SHELL_TEAM_TOML.to_string()),
@@ -13751,6 +14480,7 @@ position = { row = 0, col = 1 }
         let ctx = test_ctx(cell, ControlTenant::Workspace);
         let response = handle_request(
             ControlRequest::TerminalTeam {
+                focus: false,
                 dir: dir.to_string(),
                 op: TeamOp::Load,
                 config_toml: None,
@@ -13776,6 +14506,7 @@ position = { row = 0, col = 1 }
         let replacement = SHELL_TEAM_TOML.replace("shellsquad", "replacement");
         let response = handle_request(
             ControlRequest::TerminalTeam {
+                focus: false,
                 dir: dir.to_string(),
                 op: TeamOp::New,
                 config_toml: Some(replacement.clone()),
@@ -13807,6 +14538,7 @@ position = { row = 0, col = 1 }
         let ctx = test_ctx(cell, ControlTenant::Workspace);
         let response = handle_request(
             ControlRequest::TerminalTeam {
+                focus: false,
                 dir: dir.to_string(),
                 op: TeamOp::Load,
                 config_toml: None,
@@ -13856,6 +14588,7 @@ position = { row = 0, col = 1 }
         );
         let team = handle_team(
             TeamRequest {
+                focus: false,
                 dir: "grid-team".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(POSITIONED_TEAM_TOML.to_string()),
@@ -13905,6 +14638,7 @@ position = { row = 0, col = 1 }
         );
         let team = handle_team(
             TeamRequest {
+                focus: false,
                 dir: "grid-team".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(POSITIONED_TEAM_TOML.to_string()),
@@ -13960,6 +14694,7 @@ position = { row = 0, col = 1 }
         );
         let response = handle_team(
             TeamRequest {
+                focus: false,
                 dir: "grid-team".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(POSITIONED_TEAM_TOML.to_string()),
@@ -14004,6 +14739,7 @@ position = { row = 0, col = 1 }
         );
         let response = handle_team(
             TeamRequest {
+                focus: false,
                 dir: "grid-team".to_string(),
                 op: TeamOp::New,
                 config_toml: Some(POSITIONED_TEAM_TOML.to_string()),
@@ -14055,6 +14791,7 @@ position = { row = 0, col = 1 }
                 false,
                 Some("win-s1"),
                 None,
+                false,
                 &session_registry,
                 &events_tx,
             )
@@ -14915,6 +15652,7 @@ position = { row = 0, col = 1 }
                 &unreachable,
                 "w-workspace-caller",
                 chan_library::MissingPath::Create,
+                false,
             )
             .await
             .err()
@@ -14936,10 +15674,10 @@ position = { row = 0, col = 1 }
             .to_string()
     }
 
-    /// The frame `cs open` sends for `target` from a standalone window with
+    /// The frame `cs open --focus` sends for `target` from a standalone window with
     /// no `--pane` or `--side`: [`open_path_standalone`]'s command.
     pub(crate) fn cs_open_frame(window_id: &str, target: StandaloneOpenTarget) -> String {
-        serialize_window_command(window_id, standalone_open_command(target, None).0).unwrap()
+        serialize_window_command(window_id, standalone_open_command(target, None, true).0).unwrap()
     }
 
     fn path_opened(message: String) -> crate::handoff::Response {
@@ -15021,8 +15759,9 @@ position = { row = 0, col = 1 }
             b"",
             "created empty"
         );
+        let parked = host.test_take_parked_window_commands(&window);
         assert_eq!(
-            host.test_take_parked_window_commands(&window),
+            parked,
             [
                 cs_open_frame(&window, StandaloneOpenTarget::Browser(machine_path(&dir))),
                 cs_open_frame(&window, StandaloneOpenTarget::Editor(machine_path(&notes))),
@@ -15037,6 +15776,10 @@ position = { row = 0, col = 1 }
                 cs_open_frame(&window, StandaloneOpenTarget::Root),
             ]
         );
+        for frame in parked {
+            let value: Value = serde_json::from_str(&frame).expect("open frame");
+            assert_eq!(value["focus"], true, "handoff path frame: {value}");
+        }
     }
 
     /// A standalone window that is already connected takes the open, and no

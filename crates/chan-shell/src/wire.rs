@@ -116,17 +116,23 @@ pub enum ControlRequest {
     OpenPath {
         window_id: String,
         path: PathBuf,
+        #[serde(default)]
+        focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<TabDestination>,
     },
     OpenGraphLink {
         window_id: String,
         link: String,
+        #[serde(default)]
+        focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<TabDestination>,
     },
     OpenGraph {
         window_id: String,
+        #[serde(default)]
+        focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +140,8 @@ pub enum ControlRequest {
     },
     OpenTermNew {
         window_id: String,
+        #[serde(default)]
+        focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +157,8 @@ pub enum ControlRequest {
     },
     OpenDashboard {
         window_id: String,
+        #[serde(default)]
+        focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         carousel_index: Option<u32>,
         // Always emitted by the client (no skip) so the wire shape matches
@@ -274,7 +284,10 @@ pub enum ControlRequest {
     // tenant spawns another window of that workspace) and returns the new
     // window id. The id-bearing verbs act on ANY window by id (the single
     // desktop AppHandle is global), so an id need not belong to this tenant.
-    WindowNew,
+    WindowNew {
+        #[serde(default)]
+        focus: bool,
+    },
     // Focus a live window, or un-hide a buried one; best-effort reopens a
     // closed-but-saved workspace window when its workspace is still running.
     WindowOpen {
@@ -482,6 +495,8 @@ pub enum ControlRequest {
     // wire module keeps its chan-workspace-free, serde-only footprint; the
     // server owns the parse / validate / generate.
     TerminalTeam {
+        #[serde(default)]
+        focus: bool,
         /// Workspace-relative team directory (the team lives at
         /// `{dir}/config.toml`).
         dir: String,
@@ -619,6 +634,8 @@ pub enum PaneOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<String>,
         dir: SplitDir,
+        #[serde(default)]
+        focus: bool,
     },
     /// Resize the enclosing split of a pane (the active one when absent) by
     /// `delta` (a ratio step in -1.0..1.0; positive grows the pane). The SPA
@@ -1017,11 +1034,64 @@ mod survey_wire_tests {
 
     #[test]
     fn window_new_request_tag() {
-        // Bare unit variant; the server derives the kind from the tenant.
-        let v: serde_json::Value = serde_json::to_value(ControlRequest::WindowNew).unwrap();
-        assert_eq!(v, serde_json::json!({"type": "window_new"}));
+        // The server derives the kind from the tenant; older senders omit focus.
+        let v: serde_json::Value =
+            serde_json::to_value(ControlRequest::WindowNew { focus: false }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "window_new", "focus": false}));
         let back: ControlRequest = serde_json::from_str(r#"{"type":"window_new"}"#).unwrap();
-        assert!(matches!(back, ControlRequest::WindowNew));
+        assert!(matches!(back, ControlRequest::WindowNew { .. }));
+    }
+
+    #[test]
+    fn creator_requests_round_trip_top_level_focus_flag() {
+        let requests = [
+            serde_json::json!({"type": "open_path", "window_id": "w", "path": "/tmp/a.md"}),
+            serde_json::json!({"type": "open_graph_link", "window_id": "w", "link": "chan://graph"}),
+            serde_json::json!({"type": "open_graph", "window_id": "w"}),
+            serde_json::json!({"type": "open_term_new", "window_id": "w"}),
+            serde_json::json!({"type": "open_dashboard", "window_id": "w"}),
+            serde_json::json!({"type": "terminal_team", "dir": "agents", "op": "new", "script": false, "tabs": true}),
+            serde_json::json!({"type": "terminal_team", "dir": "agents", "op": "load", "script": false, "tabs": true}),
+            serde_json::json!({"type": "pane_exec", "op": {"kind": "split", "dir": "right"}}),
+            serde_json::json!({"type": "window_new", "focus": false}),
+        ];
+        let mut failures = Vec::new();
+        for request in requests {
+            for focus in [false, true] {
+                let mut input = request.clone();
+                let field = if input["type"] == "pane_exec" {
+                    &mut input["op"]
+                } else {
+                    &mut input
+                };
+                if focus {
+                    field["focus"] = serde_json::json!(true);
+                }
+                let tag = input["type"].as_str().unwrap().to_string();
+                match serde_json::from_value::<ControlRequest>(input) {
+                    Ok(decoded) => {
+                        let output = serde_json::to_value(decoded).unwrap();
+                        let field = if tag == "pane_exec" {
+                            &output["op"]
+                        } else {
+                            &output
+                        };
+                        if field["focus"] != focus {
+                            failures.push(format!(
+                                "{tag} focus={focus}: serialized {}",
+                                field["focus"]
+                            ));
+                        }
+                    }
+                    Err(error) => failures.push(format!("{tag} focus={focus}: {error}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "focus wire failures:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]
@@ -1040,6 +1110,7 @@ mod survey_wire_tests {
     #[test]
     fn open_graph_link_request_tag_window_id_and_link() {
         let req = ControlRequest::OpenGraphLink {
+            focus: false,
             window_id: "workspace-aa-0".into(),
             link: "chan://graph?s=dir%3Acrates%2Fchan-tunnel-proto%2Fsrc&m=s".into(),
             destination: None,
@@ -1057,9 +1128,10 @@ mod survey_wire_tests {
     }
 
     #[test]
-    fn open_graph_wire_shape_stays_unchanged() {
+    fn open_graph_wire_shape_includes_focus() {
         assert_eq!(
             serde_json::to_value(ControlRequest::OpenGraph {
+                focus: false,
                 window_id: "workspace-aa-0".into(),
                 path: None,
                 destination: None,
@@ -1067,11 +1139,13 @@ mod survey_wire_tests {
             .unwrap(),
             serde_json::json!({
                 "type": "open_graph",
+                "focus": false,
                 "window_id": "workspace-aa-0"
             })
         );
         assert_eq!(
             serde_json::to_value(ControlRequest::OpenGraph {
+                focus: false,
                 window_id: "workspace-aa-0".into(),
                 path: Some("notes/a.md".into()),
                 destination: None,
@@ -1079,6 +1153,7 @@ mod survey_wire_tests {
             .unwrap(),
             serde_json::json!({
                 "type": "open_graph",
+                "focus": false,
                 "window_id": "workspace-aa-0",
                 "path": "notes/a.md"
             })
@@ -1100,6 +1175,7 @@ mod survey_wire_tests {
 
         let env = BTreeMap::from([("CHAN_AGENT".into(), "codex".into())]);
         let new = serde_json::to_value(ControlRequest::OpenTermNew {
+            focus: false,
             window_id: "win-1".into(),
             path: None,
             tab_name: Some("@@Agent".into()),
@@ -1154,6 +1230,7 @@ mod survey_wire_tests {
         );
         assert_eq!(
             serde_json::to_value(ControlRequest::OpenDashboard {
+                focus: false,
                 window_id: "workspace-aa-0".into(),
                 carousel_index: None,
                 carousel_off: false,
@@ -1165,6 +1242,7 @@ mod survey_wire_tests {
             .unwrap(),
             serde_json::json!({
                 "type": "open_dashboard",
+                "focus": false,
                 "window_id": "workspace-aa-0",
                 "carousel_off": false,
                 "destination": {
@@ -1544,6 +1622,7 @@ mod survey_wire_tests {
             window_id: None,
             tab_name: Some("@@Alice".into()),
             op: PaneOp::Split {
+                focus: false,
                 pane_id: Some("pane-1".into()),
                 dir: SplitDir::Bottom,
             },
@@ -1588,6 +1667,7 @@ mod survey_wire_tests {
         // `new` carries the config TOML; the wire tag is `terminal_team`
         // and the op is the snake_case subcommand name.
         let req = ControlRequest::TerminalTeam {
+            focus: false,
             dir: "new-team-1".into(),
             op: TeamOp::New,
             config_toml: Some("team_name = \"alpha\"\n".into()),
@@ -1614,6 +1694,7 @@ mod survey_wire_tests {
         // `load` omits config_toml + brief_content + window_id
         // (skip_serializing_if) and defaults script to false.
         let load = ControlRequest::TerminalTeam {
+            focus: false,
             dir: "teams/alpha".into(),
             op: TeamOp::Load,
             config_toml: None,
@@ -1642,6 +1723,7 @@ mod survey_wire_tests {
         assert!(matches!(
             back,
             ControlRequest::TerminalTeam {
+                focus: false,
                 op: TeamOp::Load,
                 ..
             }

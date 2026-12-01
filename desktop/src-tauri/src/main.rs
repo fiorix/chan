@@ -7293,6 +7293,9 @@ pub fn unbury_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) 
     // destroyed the native window (the reconcile closed it), so there is nothing
     // to show() -- the reconcile reopens it at its window_id. Counts as shown.
     if label.starts_with("local::") {
+        if let Some(embedded) = state.embedded() {
+            embedded.request_focus(label.strip_prefix("local::").unwrap_or(label));
+        }
         if let Some(view) = state.local_watcher_view() {
             view.unbury(label);
         }
@@ -11307,6 +11310,34 @@ mod tests {
             !next_view.is_suppressed(CLOSED_LABEL),
             "a reopened window remains suppressed"
         );
+    }
+
+    #[tokio::test]
+    async fn local_unbury_clears_pending_background_build() {
+        if !embedded::in_own_chan_home("tests::local_unbury_clears_pending_background_build") {
+            return;
+        }
+        let library = chan_workspace::Library::open_at(
+            chan_workspace::paths::config_dir().join("config.toml"),
+        )
+        .expect("library");
+        let embedded = embedded::EmbeddedServer::for_tests(library).await;
+        embedded.install_local_window_registry_for_tests();
+        let record = embedded
+            .mint_window_with_focus(chan_server::WindowKind::Terminal, None, false)
+            .expect("background window");
+        let state = empty_state();
+        assert!(state.embedded.set(embedded).is_ok(), "fresh state");
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
+        assert!(unbury_window(
+            app.handle(),
+            &format!("local::{}", record.window_id)
+        ));
+        assert!(state
+            .embedded()
+            .expect("embedded")
+            .requests_initial_focus(&record.window_id));
     }
 
     /// A window that left its connecting page for its live page is closed as

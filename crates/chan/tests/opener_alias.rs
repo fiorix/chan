@@ -297,7 +297,7 @@ fn in_a_chan_terminal_each_path_goes_through_cs_open() {
         opens,
         [f.path("docs"), f.path("notes.md")]
             .iter()
-            .map(|path| json!({"type": "open_path", "window_id": "w-test", "path": path}))
+            .map(|path| json!({"type": "open_path", "window_id": "w-test", "path": path, "focus": true}))
             .collect::<Vec<_>>()
     );
     assert_eq!(drain(&desktop), Vec::<Value>::new());

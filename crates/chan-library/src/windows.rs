@@ -504,6 +504,10 @@ pub struct WindowRegistry {
     /// out, and ids are random 64-bit values that a later mint will not
     /// reuse. Locked last, after `windows` when both are held.
     throwaway: Mutex<HashSet<String>>,
+    /// Mints that should not take initial OS focus if built natively. This
+    /// lives only for this process, so restored records use the default.
+    /// Locked after `windows` when both are held.
+    background_mints: Mutex<HashSet<String>>,
     /// The live tmux control-mode connections by id, as the host reports
     /// them from each gate's status: in memory only, since a connection
     /// ends with the process. Locked alone.
@@ -553,6 +557,7 @@ impl WindowRegistry {
             state: Mutex::new(state),
             notify: Arc::new(Notify::new()),
             throwaway: Mutex::new(HashSet::new()),
+            background_mints: Mutex::new(HashSet::new()),
             tmux_connections: Mutex::new(BTreeMap::new()),
         }
     }
@@ -624,6 +629,19 @@ impl WindowRegistry {
         origin: WindowOrigin,
         start_terminal: bool,
     ) -> PersistedWindow {
+        self.create_with_origin_and_start_focus(kind, workspace_path, origin, start_terminal, true)
+    }
+
+    /// Mint with a native initial-focus request. The request is held beside
+    /// the registry row, never written to the window store.
+    pub fn create_with_origin_and_start_focus(
+        &self,
+        kind: WindowKind,
+        workspace_path: Option<String>,
+        origin: WindowOrigin,
+        start_terminal: bool,
+        focus: bool,
+    ) -> PersistedWindow {
         let (row, snapshot) = {
             let mut windows = self.lock();
             let window_id = mint_id(&windows, &self.unreadable);
@@ -644,11 +662,43 @@ impl WindowRegistry {
                 start_terminal,
             };
             windows.push(row.clone());
+            if !focus {
+                self.background_mints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(row.window_id.clone());
+            }
             (row, self.save_snapshot(&windows))
         };
         self.save_best_effort(&snapshot);
         self.notify.notify_waiters();
         row
+    }
+
+    /// Read the local native builder's initial-focus choice without consuming it.
+    /// A failed build must leave a background mint unfocused on retry.
+    pub fn requests_initial_focus(&self, window_id: &str) -> bool {
+        !self
+            .background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(window_id)
+    }
+
+    /// Clear the background choice after the native window builds successfully.
+    pub fn clear_initial_focus_suppression(&self, window_id: &str) {
+        self.background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(window_id);
+    }
+
+    /// A focused request supersedes a background mint before its first build.
+    pub fn request_focus(&self, window_id: &str) {
+        self.background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(window_id);
     }
 
     /// Mint a throwaway terminal window: a native standalone terminal row,
@@ -915,6 +965,10 @@ impl WindowRegistry {
             (windows.len() != before, self.save_snapshot(&windows))
         };
         if removed {
+            self.background_mints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window_id);
             self.save_best_effort(&snapshot);
             self.notify.notify_waiters();
         }
@@ -937,18 +991,22 @@ impl WindowRegistry {
             (windows.len() != before, self.save_snapshot(&windows))
         };
         if removed {
+            self.background_mints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window_id);
             self.save_best_effort(&snapshot);
             self.notify.notify_waiters();
         }
         removed
     }
 
-    /// Set window `window_id`'s persisted visibility. Returns `None` for a
-    /// missing row or whether a matched row changed. An idempotent setting
-    /// still matches, but only a change persists a durable row and fires the
-    /// feed notification. A control row remains in memory.
+    /// Set window `window_id`'s persisted visibility. Returns `None` for a missing row or whether a matched row changed. An idempotent setting still matches, but only a change persists a durable row and fires the feed notification. Showing a matched row also clears pending background focus suppression, even when its visibility was already set. A control row remains in memory.
     pub fn set_hidden(&self, window_id: &str, hidden: bool) -> Option<bool> {
         let (matched, changed) = self.update_row(window_id, |w| {
+            if !hidden {
+                self.clear_initial_focus_suppression(window_id);
+            }
             let changed = w.hidden != hidden;
             w.hidden = hidden;
             changed
@@ -2007,6 +2065,53 @@ mod tests {
     }
 
     #[test]
+    fn initial_focus_is_set_at_mint_and_not_persisted() {
+        let (registry, dir) = registry();
+        let background = registry.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Native,
+            false,
+            false,
+        );
+        let focused = registry.create_with_origin_and_start_focus(
+            WindowKind::Workspace,
+            Some("/notes".into()),
+            WindowOrigin::Native,
+            false,
+            true,
+        );
+        assert!(!registry.requests_initial_focus(&background.window_id));
+        assert!(registry.requests_initial_focus(&focused.window_id));
+        // A failed build only reads the choice; its retry still builds unfocused.
+        assert!(!registry.requests_initial_focus(&background.window_id));
+        registry.clear_initial_focus_suppression(&background.window_id);
+        assert!(registry.requests_initial_focus(&background.window_id));
+
+        let pending = registry.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Native,
+            false,
+            false,
+        );
+        registry.request_focus(&pending.window_id);
+        assert!(registry.requests_initial_focus(&pending.window_id));
+
+        let restored = WindowRegistry::open(dir.path().join("windows.json"));
+        assert!(restored
+            .snapshot()
+            .iter()
+            .any(|row| row.window_id == background.window_id));
+        assert!(restored
+            .snapshot()
+            .iter()
+            .any(|row| row.window_id == focused.window_id));
+        assert!(restored.requests_initial_focus(&background.window_id));
+        assert!(restored.requests_initial_focus(&focused.window_id));
+    }
+
+    #[test]
     fn window_origin_browser_wire() {
         // `native` is skip-if-default (absent on the wire); `browser` is explicit.
         assert_eq!(
@@ -2634,6 +2739,36 @@ mod tests {
         // Unbury.
         assert_eq!(reg.set_hidden(&w.window_id, false), Some(true));
         assert_eq!(hidden_of(&reg, &w.window_id), Some(false));
+    }
+
+    #[test]
+    fn showing_a_background_mint_clears_initial_focus_suppression() {
+        let (reg, _dir) = registry();
+        let window = reg.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Browser,
+            false,
+            false,
+        );
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden("missing", false), None);
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden(&window.window_id, true), Some(true));
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden(&window.window_id, false), Some(true));
+        assert!(reg.requests_initial_focus(&window.window_id));
+
+        let visible = reg.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Browser,
+            false,
+            false,
+        );
+        assert!(!reg.requests_initial_focus(&visible.window_id));
+        assert_eq!(reg.set_hidden(&visible.window_id, false), Some(false));
+        assert!(reg.requests_initial_focus(&visible.window_id));
     }
 
     /// A durable window's hidden state survives a reload (server is the source of

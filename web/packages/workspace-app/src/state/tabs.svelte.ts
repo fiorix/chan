@@ -106,6 +106,7 @@ function id(prefix: string): string {
 export type Mode = "wysiwyg" | "source" | "pretty" | "table" | "canvas";
 export type EditorSelection = { from: number; to: number };
 export type OpenFileOptions = {
+  focus?: boolean;
   initialSelection?: EditorSelection;
   side?: PaneSide;
   /// Force the caret to document top, overriding any persisted/restored
@@ -1204,6 +1205,17 @@ function setPaneActiveTabId(
   else p.activeTabId = tabId;
 }
 
+function placeCreatedTab(p: Pane, side: PaneSide, tabId: string, focus = true): void {
+  if (focus) {
+    setPaneActiveTabId(p, tabId, side);
+    p.side = side;
+    layout.activePaneId = p.id;
+  } else if (!paneActiveTabId(p, side)) {
+    setPaneActiveTabId(p, tabId, side);
+    if (!paneActiveTabId(p, paneSide(p))) p.side = side;
+  }
+}
+
 export function activeTabInPane(p: Pane, side: PaneSide = paneSide(p)): Tab | null {
   const activeId = paneActiveTabId(p, side);
   if (!activeId) return null;
@@ -1885,6 +1897,7 @@ function teamWorkLeadTab(req: TeamDialogRequest): TerminalTab | null {
 }
 
 export type OpenTerminalOptions = {
+  focus?: boolean;
   cwd?: string;
   seedInput?: string;
   spawnCommand?: string;
@@ -1938,9 +1951,7 @@ export function openTerminalInPane(
     group: group && group !== DEFAULT_TERMINAL_GROUP ? group : undefined,
   };
   tabs.push(tab);
-  setPaneActiveTabId(p, tab.id, side);
-  p.side = side;
-  layout.activePaneId = p.id;
+  placeCreatedTab(p, side, tab.id, opts.focus);
   // Mark an unnamed creation label as provisional. The server registry
   // settles it atomically with creation and the attach prelude replaces it.
   if (!title) {
@@ -2111,6 +2122,7 @@ export type OpenGraphOptions = Partial<
   Pick<GraphTab, "depth" | "expanded" | "pendingSelectId" | "title" | "filters">
 > & {
   side?: PaneSide;
+  focus?: boolean;
 };
 
 /// What every graph tab is titled until a node is selected.
@@ -2174,15 +2186,14 @@ export function openGraphInPane(paneId: string, opts: OpenGraphOptions = {}): Gr
     pendingSelectId: opts.pendingSelectId ?? "",
   };
   tabs.push(tab);
-  setPaneActiveTabId(p, tab.id, side);
-  p.side = side;
-  layout.activePaneId = p.id;
+  placeCreatedTab(p, side, tab.id, opts.focus);
   return tab;
 }
 
 export type OpenBrowserOptions = {
   select?: string | null;
   side?: PaneSide;
+  focus?: boolean;
 };
 
 export function openBrowserInActivePane(opts: OpenBrowserOptions = {}): BrowserTab {
@@ -2206,9 +2217,7 @@ export function openBrowserInPane(
     ...(opts.select ? { selected: opts.select } : {}),
   };
   tabs.push(tab);
-  setPaneActiveTabId(p, tab.id, side);
-  p.side = side;
-  layout.activePaneId = p.id;
+  placeCreatedTab(p, side, tab.id, opts.focus);
   return tab;
 }
 
@@ -3776,10 +3785,12 @@ export async function openInPane(
     if (opts.landAtTop) issueCaretCommand(pendingReopen, 0, 0);
     else if (opts.initialSelection)
       pendingReopen.caret = { ...opts.initialSelection };
-    setPaneActiveTabId(p, pendingReopen.id, side);
-    p.side = side;
-    layout.activePaneId = paneId;
-    bumpTabFocusPulse();
+    if (opts.focus !== false) {
+      setPaneActiveTabId(p, pendingReopen.id, side);
+      p.side = side;
+      layout.activePaneId = paneId;
+      bumpTabFocusPulse();
+    }
     await loadTabContent(pendingReopen.id, path);
     return;
   }
@@ -3791,17 +3802,19 @@ export async function openInPane(
     // so a reopen must re-drive the caret imperatively (an explicit open lands
     // at top; a search/link reopen jumps to its selection). A plain refocus
     // with no caret intent leaves the caret where the user left it.
-    if (opts.landAtTop) issueCaretCommand(existing, 0, 0);
-    else if (opts.initialSelection)
+    if (opts.focus !== false && opts.landAtTop) issueCaretCommand(existing, 0, 0);
+    else if (opts.focus !== false && opts.initialSelection)
       issueCaretCommand(
         existing,
         opts.initialSelection.from,
         opts.initialSelection.to,
       );
-    setPaneActiveTabId(p, existing.id, side);
-    p.side = side;
-    layout.activePaneId = paneId;
-    bumpTabFocusPulse();
+    if (opts.focus !== false) {
+      setPaneActiveTabId(p, existing.id, side);
+      p.side = side;
+      layout.activePaneId = paneId;
+      bumpTabFocusPulse();
+    }
     return;
   }
   // Path-based classification picks the initial mode: markdown-class
@@ -3850,14 +3863,12 @@ export async function openInPane(
   if (opts.landAtTop) newTab.caret = { from: 0, to: 0 };
   else if (opts.initialSelection) newTab.caret = { ...opts.initialSelection };
   tabs.push(newTab);
-  setPaneActiveTabId(p, newTab.id, side);
-  p.side = side;
-  layout.activePaneId = paneId;
+  placeCreatedTab(p, side, newTab.id, opts.focus);
   // Pull keyboard focus to the just-opened editor: making it the active tab
   // isn't enough on its own (the editor's focus effect only grabs the live
   // ref on a focus pulse, and the prior terminal keeps DOM focus).
   // This is the `cs open {path}` path too (handleWindowCommand -> openInPane).
-  bumpTabFocusPulse();
+  if (opts.focus !== false) bumpTabFocusPulse();
   await loadTabContent(newTab.id, path);
   // A deck moved from another window keeps the Outline it had there.
   if (opts.outlineOpen === undefined) maybeAutoOpenSlidesOutline(paneId, newTab.id);
@@ -5210,7 +5221,7 @@ export function paneModeSwap(direction: Direction): void {
 
 /// Swap two arbitrary panes' contents by id. The directional
 /// `paneModeSwap` reduces to this once the neighbour resolves. Focus
-/// moves to the destination so subsequent swaps chain naturally.
+/// follows the content that held it.
 export function paneModeSwapWith(sourceId: string, targetId: string): void {
   const draft = ownDraftLayout();
   if (!draft) return;
@@ -5244,7 +5255,8 @@ function swapPaneContentsIn(
   b.bActiveTabId = aBActive;
   b.side = aSide;
   b.theme = aTheme;
-  state.activePaneId = b.id;
+  if (state.activePaneId === a.id) state.activePaneId = b.id;
+  else if (state.activePaneId === b.id) state.activePaneId = a.id;
   // Both panes had their content swapped, so both should
   // wobble so the user's eye tracks where their content
   // landed and which slot now holds whatever was displaced.
@@ -5545,6 +5557,7 @@ export const DASHBOARD_SEARCH_SLIDE = 1;
 /// a carousel slide and/or start with auto-rotation off. Shared by the
 /// `cs dashboard` server command and the indexing-pill shortcut.
 export interface OpenDashboardOptions {
+  focus?: boolean;
   slide?: number;
   autoRotate?: boolean;
   side?: PaneSide;
@@ -5575,9 +5588,7 @@ export function openDashboardInPane(
   const tabs = mutablePaneTabs(node, side);
   const tab = newDashboardTab(opts);
   tabs.push(tab);
-  setPaneActiveTabId(node, tab.id, side);
-  node.side = side;
-  layout.activePaneId = node.id;
+  placeCreatedTab(node, side, tab.id, opts?.focus);
   return true;
 }
 
@@ -5958,6 +5969,7 @@ export function splitPane(
   paneId: string,
   direction: "row" | "column",
   placement: "before" | "after" = "after",
+  focus = true,
 ): string | null {
   if (!canSplit()) return null;
   const original = layout.nodes[paneId];
@@ -5969,7 +5981,7 @@ export function splitPane(
     activeTabId: null,
   };
   insertSiblingPane(original.id, newPane, direction, placement);
-  layout.activePaneId = newPane.id;
+  if (focus) layout.activePaneId = newPane.id;
   requestPaneWobble(original.id);
   requestPaneWobble(newPane.id);
   return newPane.id;
