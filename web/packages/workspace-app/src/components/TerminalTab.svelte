@@ -263,16 +263,16 @@
 
   function focusTerminal(preferInput = false): void {
     if (keyboardHeld()) return;
-    if (term) {
+    if (opened) {
       if (preferInput && mobileTouchHost) focusTerminalInput();
-      else term.focus();
+      else opened.term.focus();
     } else loadFailureCard?.takeKeyboard();
   }
 
   function focusTerminalInput(): void {
     const textarea = host?.querySelector<HTMLTextAreaElement>("textarea");
     if (textarea) textarea.focus({ preventScroll: true });
-    else term?.focus();
+    else opened?.term.focus();
   }
 
   /// Whether nothing outside `within` holds the keyboard: it is on the body,
@@ -303,7 +303,7 @@
   function focusActiveTerminal(preferInput: boolean): void {
     if (!active || !focused) return;
     if (isRichPromptVisible(tab.id)) return;
-    if (!term && !loadFailure) {
+    if (!opened && !loadFailure) {
       keyboardHolderAtLoadingAsk = document.activeElement;
       preferInputAtLoadingAsk ||= preferInput;
       return;
@@ -338,7 +338,7 @@
   // whatever owns it, as the widget's own pointer focus does.
   function focusFromMiddlePress(): void {
     setActivePane(paneId);
-    term?.focus();
+    opened?.term.focus();
   }
 
   // An action on this terminal that waited before handing it the keyboard
@@ -456,12 +456,21 @@
   // The surface inside this terminal that last took the keyboard. A move of
   // the element to another pane drops the keyboard, and it goes back here.
   let keyboardSurface: "terminal" | "find" | "composer" = "terminal";
-  let term: GhosttyTerminal | null = null;
-  let fit: FitLike | null = null;
-  // Visual-only masking owner for this terminal: a painter over the widget's
-  // canvas, disposed with the terminal. Whether it masks is the tab's own
-  // state, which the launcher's toggle reads and flips too.
-  let secretMasker: GhosttySecretMasker | null = null;
+  type OpenTerminal = {
+    term: GhosttyTerminal;
+    fit: FitLike;
+    secretMasker: GhosttySecretMasker;
+    mouseFilter: MouseModeFilter | null;
+    osc52Bridge: Osc52Bridge;
+    ghosttyStatusGuard: GhosttyStatusGuard;
+    keyboardProtocolObserver: KeyboardProtocolObserver;
+    ghosttyViewport: GhosttyViewportController;
+    findSubscription: { dispose(): void } | null;
+    reportedFocus: boolean | null;
+    stopHostResume(): void;
+    dispose(): void;
+  };
+  let opened: OpenTerminal | null = null;
   const effectiveSecretMasking = $derived(terminalSecretMaskingOn(tab));
   // The one place a change of that state reaches the masker, whatever made
   // it: the menu's row, the launcher's, a chord, Privacy mode. The state is
@@ -471,7 +480,7 @@
   // is built (start()).
   $effect(() => {
     const masking = effectiveSecretMasking;
-    untrack(() => secretMasker?.setEnabled(masking));
+    untrack(() => opened?.secretMasker.setEnabled(masking));
   });
   let ws: WebSocket | null = null;
   const terminalConnection = createTerminalConnectionHealth(() => sendPing());
@@ -533,8 +542,6 @@
   // Reports each frame as the core takes it, in the same task as its parse.
   const streamAck = new StreamAck((frame) => send(frame));
   let serverGeneration: number | null = null;
-  let resizeObserver: ResizeObserver | null = null;
-  let stopPixelRatioWatch: (() => void) | null = null;
   // Publication needs a fit since the last visibility change or relocation.
   let gridMeasured = false;
   // The dial may use a host measurement across a hide, but never a grid
@@ -671,11 +678,6 @@
   const seeThrough = $derived(
     effectiveBackgroundOpacity(desktopTerminalOpacity(), transparentWindow) !== null,
   );
-  // Mouse-capture refusal (Settings: terminal.mouse_capture, default on).
-  // Non-null ONLY when the setting was off at start(); with the setting on
-  // the filter does not exist on the write path at all, keeping the default
-  // byte-for-byte identical to an unfiltered terminal.
-  let mouseFilter: MouseModeFilter | null = null;
   // Why the terminal's view did not load, shown in the terminal's place;
   // null while it loads and once it opens. A final failure stays for the
   // page's life (see backend.ts), so it offers a reload and no retry.
@@ -686,41 +688,13 @@
   // the latest when a load settles was overtaken by a restart, a retry or a
   // close and does nothing more.
   let startAttempt = 0;
-  // OSC 52 clipboard observer, non-null while a terminal is open: the VT
-  // core drops OSC 52 and ghostty-web exposes no hook for it, so the
-  // clipboard copy rides this byte observer (see osc52Bridge.ts).
-  let osc52Bridge: Osc52Bridge | null = null;
-  let ghosttyStatusGuard: GhosttyStatusGuard | null = null;
-  // Follows the program's keyboard protocol requests in the output stream,
-  // since the widget exposes no parser hooks. Fed in the synchronous writer, so it
-  // sees the bytes in the order the VT parses them.
-  let keyboardProtocolObserver: KeyboardProtocolObserver | null = null;
-  // Removes the key listener (ghosttyKeys.ts). Non-null while a terminal is
-  // open.
-  let ghosttyKeyParity: (() => void) | null = null;
-  let mobileLatchCleanup: (() => void) | null = null;
   let mobileTouchHost = $state(isMobileTouchHost());
   let terminalInputFocused = $state(false);
   let ctrlMode = $state<LatchMode>("off");
   let altMode = $state<LatchMode>("off");
-  let ghosttyReportedFocus: boolean | null = null;
-  // Owns the calibrated macOS pixel-scroll path and hands PTY output and
-  // writeChanLine to the terminal's write unchanged. Non-null while a
-  // terminal is open and disposed with it.
-  let ghosttyViewport: GhosttyViewportController | null = null;
-  // The find bar's count following the terminal's search, subscribed when
-  // the bar first opens (see terminalSearch) and ended with the terminal.
-  let findSubscription: { dispose(): void } | null = null;
   // Rows built up by wheel input the app owns (see handleGhosttyWheel).
   const ghosttyWheelRows = new GhosttyWheelRows();
-  let primarySelectionCleanup: (() => void) | null = null;
   let hostResumeTimers: ReturnType<typeof setTimeout>[] = [];
-  let hostResumeListenerCleanup: (() => void) | null = null;
-  // Wall-clock-gap sleep/wake detector (shared `installWakeGapDetector`). See
-  // installHostResumeListeners for why focus/pageshow/visibilitychange miss a
-  // macOS display/system sleep in WKWebView; the detector catches it off the
-  // wall clock instead.
-  let disposeWakeGap: (() => void) | null = null;
   const fitFrame = createFitFrameScheduler(fitToHost);
   const trailingFit = createTrailingFitScheduler(fitToHost);
   // While output arrives at an unfocused terminal the unseen-output
@@ -789,7 +763,7 @@
     );
   }
   $effect(() => {
-    if (!host || term) return;
+    if (!host || opened) return;
     void tick().then(start);
     return teardown;
   });
@@ -880,7 +854,7 @@
     // keystrokes instead of the widget's element keeping `document.activeElement`.
     // The load error's actions give it up the same way: under WebKit a hidden
     // tab keeps DOM focus, and a Space typed elsewhere would press Retry.
-    term?.blur();
+    opened?.term.blur();
     untrack(releaseLoadFailureKeyboard);
     recoverTerminalRendererAfterHostResume();
     sendFocusState();
@@ -891,11 +865,11 @@
   // another pane's terminal and types into it while that pane stays
   // inactive. A press still gives it the keyboard: it makes the pane active,
   // and script focus needs no place in the Tab order. `focused` is read
-  // before the widget is asked, since `term` is not reactive and is null
+  // before the widget is asked, since `opened` is not reactive and is null
   // until start() opens one, which takes the value as it is built.
   $effect(() => {
     const sequentiallyFocusable = focused;
-    term?.setSequentiallyFocusable(sequentiallyFocusable);
+    opened?.term.setSequentiallyFocusable(sequentiallyFocusable);
   });
 
   // A split rebuilds this terminal's pane and a move names another; either way
@@ -972,10 +946,10 @@
   // fit + repaint + delayed re-fit recovery used for a host resume, so
   // the terminal converges on its real dimensions and repaints clean.
   // `active` is read first so the effect tracks it;
-  // the `term` gate skips the initial mount (start() already fits).
+  // the `opened` gate skips the initial mount (start() already fits).
   $effect(() => {
     if (!active) return;
-    if (!term) return;
+    if (!opened) return;
     recoverTerminalRendererAfterHostResume();
   });
 
@@ -1123,13 +1097,13 @@
   }
 
   function applyTerminalTheme(): void {
-    if (!term) return;
-    applyGhosttyTheme(term, ghosttyTerminalTheme());
-    secretMasker?.setColor(terminalSecretMaskColor());
+    if (!opened) return;
+    applyGhosttyTheme(opened.term, ghosttyTerminalTheme());
+    opened.secretMasker.setColor(terminalSecretMaskColor());
   }
 
   function refreshTerminalRows(): void {
-    refreshTerminalRowsImpl(term);
+    refreshTerminalRowsImpl(opened?.term ?? null);
   }
 
   // Repaint the visible rows for the focus / blur / active-flip / wake
@@ -1143,16 +1117,16 @@
   // PTY redial, and a window that is off-screen runs none of the frames those
   // would otherwise queue until it comes back.
   const rendererRepaint = createRepaintScheduler(() => {
-    if (!term) return;
+    if (!opened) return;
     refreshTerminalRows();
   });
   function refreshTerminalRenderer(): void {
-    if (!term) return;
+    if (!opened) return;
     rendererRepaint.request();
   }
 
   function recoverTerminalRendererAfterHostResume(): void {
-    if (!term) return;
+    if (!opened) return;
     clearHostResumeTimers();
     queueFit();
     refreshTerminalRenderer();
@@ -1214,8 +1188,7 @@
     hostResumeTimers = [];
   }
 
-  function installHostResumeListeners(): void {
-    if (hostResumeListenerCleanup) return;
+  function installHostResumeListeners(): () => void {
     const onHostResume = () => recoverTerminalAfterHostResume();
     const onVisibility = () => {
       if (document.visibilityState === "visible") onHostResume();
@@ -1237,17 +1210,15 @@
     // "resize any window clears ALL terminals". (Pure display-only sleep that
     // does not freeze timers is not caught here; verify in chan-desktop --
     // WebKit-only.)
-    disposeWakeGap = installWakeGapDetector(() => {
+    const disposeWakeGap = installWakeGapDetector(() => {
       recoverTerminalAfterHostResume();
       probePtySocketAfterWake();
     });
-    hostResumeListenerCleanup = () => {
+    return () => {
       window.removeEventListener("focus", onHostResume);
       window.removeEventListener("pageshow", onHostResume);
       document.removeEventListener("visibilitychange", onVisibility);
-      disposeWakeGap?.();
-      disposeWakeGap = null;
-      hostResumeListenerCleanup = null;
+      disposeWakeGap();
     };
   }
 
@@ -1294,10 +1265,10 @@
   let suppressAttachReplayGeneratedReplies = false;
 
   async function start(): Promise<void> {
-    if (!host || term) return;
+    if (!host || opened) return;
     const attempt = ++startAttempt;
     // A teardown, a restart, a retry or a close since this call began.
-    const overtaken = () => attempt !== startAttempt || !host || term !== null;
+    const overtaken = () => attempt !== startAttempt || !host || opened !== null;
     loadFailure = null;
     const terminalPrefs = currentPreferences()?.terminal;
     const rendererFontSize = terminalPrefs?.font_size ?? 14;
@@ -1311,7 +1282,7 @@
     // contract: read once here, so flipping the setting later affects only
     // newly opened terminals (the hint copy says so). Absent field (older
     // server) means true, today's behavior.
-    mouseFilter = (terminalPrefs?.mouse_capture ?? true)
+    const mouseFilter = (terminalPrefs?.mouse_capture ?? true)
       ? null
       : new MouseModeFilter();
     // The preference and window kind seed each fresh tab. The menu/launcher
@@ -1356,7 +1327,7 @@
       // A terminal that is gone needs no instance.
       if (overtaken()) return;
       ghosttyInstance = await ghosttyKit.instantiate({
-        cellSize: () => term?.getMetrics(),
+        cellSize: () => opened?.term.getMetrics(),
         onResizeReply: sendGeneratedTerminalInput,
       });
     } catch (err) {
@@ -1366,7 +1337,7 @@
     }
     if (overtaken()) return;
     try {
-      openTerminal(host, ghosttyKit, ghosttyInstance, { fontFamily, rendererFontSize, scrollbackBytes, secretMaskSuffixes });
+      openTerminal(host, ghosttyKit, ghosttyInstance, { fontFamily, rendererFontSize, scrollbackBytes, secretMaskSuffixes, mouseFilter });
     } catch (err) {
       // What was built and wired goes as at a restart, and the error takes
       // the terminal's place: the next instance may open.
@@ -1399,11 +1370,12 @@
     host: HTMLElement,
     ghosttyKit: GhosttyKit,
     ghosttyInstance: GhosttyVt,
-    { fontFamily, rendererFontSize, scrollbackBytes, secretMaskSuffixes }: {
+    { fontFamily, rendererFontSize, scrollbackBytes, secretMaskSuffixes, mouseFilter }: {
       fontFamily: string;
       rendererFontSize: number;
       scrollbackBytes: number;
       secretMaskSuffixes: readonly string[];
+      mouseFilter: MouseModeFilter | null;
     },
   ): void {
     // lineHeight is 1.2 (not the widget's 1.0 default) so multi-row
@@ -1443,141 +1415,173 @@
       smoothScrollDuration: 0,
       theme: ghosttyTerminalTheme(),
     });
-    term = ghosttyTerm;
-    ghosttyTerm.onLinkActivate(onGhosttyLink);
-    // Ghostty's auto-hiding scrollbar is painted onto the content without
-    // clearing it, so the columns under
-    // it stay readable and there is no gutter to hold back. Reserving width
-    // here could not help in any case: the overlay is anchored to the canvas,
-    // not to the host, so a narrower grid just moves the content it covers.
-    // This FitLike keeps upstream's measurement and clamp behavior over the
-    // whole content box.
-    const proposeGhosttyGrid = () => {
-      const metrics = ghosttyTerm.getMetrics();
-      if (!metrics) return null;
-      const style = window.getComputedStyle(terminalHost);
-      return proposeGhosttyDimensions(
-        {
-          width: terminalHost.clientWidth,
-          height: terminalHost.clientHeight,
+    const rollback: Array<() => void> = [() => ghosttyTerm.dispose()];
+    try {
+      ghosttyTerm.onLinkActivate(onGhosttyLink);
+      // Ghostty's auto-hiding scrollbar is painted onto the content without
+      // clearing it, so the columns under
+      // it stay readable and there is no gutter to hold back. Reserving width
+      // here could not help in any case: the overlay is anchored to the canvas,
+      // not to the host, so a narrower grid just moves the content it covers.
+      // This FitLike keeps upstream's measurement and clamp behavior over the
+      // whole content box.
+      const proposeGhosttyGrid = () => {
+        const metrics = ghosttyTerm.getMetrics();
+        if (!metrics) return null;
+        const style = window.getComputedStyle(terminalHost);
+        return proposeGhosttyDimensions(
+          {
+            width: terminalHost.clientWidth,
+            height: terminalHost.clientHeight,
+          },
+          {
+            top: Number.parseInt(style.getPropertyValue("padding-top")) || 0,
+            right:
+              Number.parseInt(style.getPropertyValue("padding-right")) || 0,
+            bottom:
+              Number.parseInt(style.getPropertyValue("padding-bottom")) || 0,
+            left: Number.parseInt(style.getPropertyValue("padding-left")) || 0,
+          },
+          metrics,
+        );
+      };
+      const fit: FitLike = {
+        proposeDimensions: proposeGhosttyGrid,
+        fit() {
+          const proposed = proposeGhosttyGrid();
+          if (
+            !proposed ||
+            (proposed.cols === ghosttyTerm.cols &&
+              proposed.rows === ghosttyTerm.rows)
+          ) {
+            return;
+          }
+          ghosttyTerm.resize(proposed.cols, proposed.rows);
         },
-        {
-          top: Number.parseInt(style.getPropertyValue("padding-top")) || 0,
-          right:
-            Number.parseInt(style.getPropertyValue("padding-right")) || 0,
-          bottom:
-            Number.parseInt(style.getPropertyValue("padding-bottom")) || 0,
-          left: Number.parseInt(style.getPropertyValue("padding-left")) || 0,
-        },
-        metrics,
+      };
+      // OSC 52 rides the byte observer: the ghostty VT core drops the
+      // sequence and ghostty-web exposes no registerOscHandler
+      // equivalent (see osc52Bridge.ts). Applied in writePtyOutput.
+      const osc52Bridge = new Osc52Bridge();
+      const ghosttyStatusGuard = new GhosttyStatusGuard();
+      // The widget owns output following; the adapter forwards the tab's
+      // writes and calibrates macOS pixel travel.
+      const viewport = new GhosttyViewportController(ghosttyTerm, {
+        os: currentOS,
+        hasMouseTracking: () => ghosttyTerm.hasMouseTracking(),
+        isAlternateScreen: () =>
+          ghosttyTerm.buffer.active === ghosttyTerm.buffer.alternate,
+        cellHeight: () => ghosttyTerm.getMetrics()?.height ?? 0,
+      });
+      const keyboardProtocolObserver = new KeyboardProtocolObserver(
+        keyboardProtocol,
+        sendGeneratedTerminalInput,
       );
-    };
-    fit = {
-      proposeDimensions: proposeGhosttyGrid,
-      fit() {
-        const proposed = proposeGhosttyGrid();
-        if (
-          !proposed ||
-          (proposed.cols === ghosttyTerm.cols &&
-            proposed.rows === ghosttyTerm.rows)
-        ) {
-          return;
-        }
-        ghosttyTerm.resize(proposed.cols, proposed.rows);
-      },
-    };
-    // OSC 52 rides the byte observer: the ghostty VT core drops the
-    // sequence and ghostty-web exposes no registerOscHandler
-    // equivalent (see osc52Bridge.ts). Applied in writePtyOutput.
-    osc52Bridge = new Osc52Bridge();
-    ghosttyStatusGuard = new GhosttyStatusGuard();
-    // The widget owns output following; the adapter forwards the tab's
-    // writes and calibrates macOS pixel travel.
-    const viewport = new GhosttyViewportController(ghosttyTerm, {
-      os: currentOS,
-      hasMouseTracking: () => ghosttyTerm.hasMouseTracking(),
-      isAlternateScreen: () =>
-        ghosttyTerm.buffer.active === ghosttyTerm.buffer.alternate,
-      cellHeight: () => ghosttyTerm.getMetrics()?.height ?? 0,
-    });
-    ghosttyViewport = viewport;
-    keyboardProtocolObserver = new KeyboardProtocolObserver(
-      keyboardProtocol,
-      sendGeneratedTerminalInput,
-    );
-    // Wheel reporting shim: ghostty-web's capture-phase viewport
-    // scroller stopPropagation()s the wheel before its own
-    // InputHandler can report it, so SGR wheel-over-TUI reporting
-    // never fires upstream (clicks do work). See handleGhosttyWheel.
-    term.attachCustomWheelEventHandler(handleGhosttyWheel);
-    // Given before open() so that a terminal opening outside the active pane,
-    // a retried one among them, never enters the Tab order; the effect on
-    // `focused` keeps it from then on.
-    ghosttyTerm.setSequentiallyFocusable(focused);
-    // The widget's open() does not take the keyboard; a terminal in the
-    // focused pane is focused once start() has wired it, below.
-    term.open(host);
-    host.addEventListener("keydown", noteInterruptKey, true);
-    mobileLatchCleanup = installMobileLatchCapture(host, {
-      getLatches: () => ({ ctrl: ctrlMode !== "off", alt: altMode !== "off" }),
-      consumeOneshot: consumeMobileOneshotLatches,
-      onEncoded: dispatchMobileEncodedInput,
-    });
-    ghosttyKeyParity = installGhosttyKeyParity(host, {
-      terminal: ghosttyTerm,
-      platform: () => ({ isMac: currentOS() === "mac", isWindows: currentOS() === "windows" }),
-      claimed: (e) =>
-        isCloseExitedTabKey(e) ||
-        shouldEscapeTerminal(e) ||
-        isTerminalCopyChord(e, currentOS()) ||
-        isTerminalPasteChord(e, currentOS()),
-      chanBytes: (e) =>
-        controlSlashBytes(e, resolvedEventKey(e)) ??
-        terminalMetaKeyBytes(e, tab.keyboardProtocol),
-      send: sendTypedInput,
-    });
-    mobileTouchHost = isMobileTouchHost();
-    terminalInputFocused = Boolean(document.activeElement && host.contains(document.activeElement));
-    host.addEventListener("focusin", onGhosttyFocusChange);
-    host.addEventListener("focusout", onGhosttyFocusChange);
-    primarySelectionCleanup = installTerminalPrimarySelection(host, ghosttyTerm, onTerminalContextMenu, focusFromMiddlePress);
-    // The masker logged and disabled itself; record it on the tab so the
-    // toggle's check stays truthful, and tell the user visibly.
-    const onSecretMaskingFailure = () => {
-      failTerminalSecretMasking(tab);
-      setTransientStatus("Secret masking stopped working in this terminal");
-    };
-    // After open(): the widget retains a paint layer only once it is open.
-    secretMasker = new GhosttySecretMasker(
-      ghosttyTerm,
-      secretMaskSuffixes,
-      terminalSecretMaskColor(),
-      effectiveSecretMasking,
-      onSecretMaskingFailure,
-    );
+      // Wheel reporting shim: ghostty-web's capture-phase viewport
+      // scroller stopPropagation()s the wheel before its own
+      // InputHandler can report it, so SGR wheel-over-TUI reporting
+      // never fires upstream (clicks do work). See handleGhosttyWheel.
+      ghosttyTerm.attachCustomWheelEventHandler(handleGhosttyWheel);
+      // Given before open() so that a terminal opening outside the active pane,
+      // a retried one among them, never enters the Tab order; the effect on
+      // `focused` keeps it from then on.
+      ghosttyTerm.setSequentiallyFocusable(focused);
+      // The widget's open() does not take the keyboard; a terminal in the
+      // focused pane is focused once start() has wired it, below.
+      ghosttyTerm.open(host);
+      host.addEventListener("keydown", noteInterruptKey, true);
+      const removeHostListeners = () => {
+        host.removeEventListener("keydown", noteInterruptKey, true);
+        host.removeEventListener("focusin", onGhosttyFocusChange);
+        host.removeEventListener("focusout", onGhosttyFocusChange);
+      };
+      rollback.push(removeHostListeners);
+      const mobileLatchCleanup = installMobileLatchCapture(host, {
+        getLatches: () => ({ ctrl: ctrlMode !== "off", alt: altMode !== "off" }),
+        consumeOneshot: consumeMobileOneshotLatches,
+        onEncoded: dispatchMobileEncodedInput,
+      });
+      rollback.push(mobileLatchCleanup);
+      const ghosttyKeyParity = installGhosttyKeyParity(host, {
+        terminal: ghosttyTerm,
+        platform: () => ({ isMac: currentOS() === "mac", isWindows: currentOS() === "windows" }),
+        claimed: (e) =>
+          isCloseExitedTabKey(e) ||
+          shouldEscapeTerminal(e) ||
+          isTerminalCopyChord(e, currentOS()) ||
+          isTerminalPasteChord(e, currentOS()),
+        chanBytes: (e) =>
+          controlSlashBytes(e, resolvedEventKey(e)) ??
+          terminalMetaKeyBytes(e, tab.keyboardProtocol),
+        send: sendTypedInput,
+      });
+      rollback.push(ghosttyKeyParity);
+      mobileTouchHost = isMobileTouchHost();
+      terminalInputFocused = Boolean(document.activeElement && host.contains(document.activeElement));
+      host.addEventListener("focusin", onGhosttyFocusChange);
+      host.addEventListener("focusout", onGhosttyFocusChange);
+      const primarySelectionCleanup = installTerminalPrimarySelection(host, ghosttyTerm, onTerminalContextMenu, focusFromMiddlePress) ?? (() => {});
+      rollback.push(primarySelectionCleanup);
+      // The masker logged and disabled itself; record it on the tab so the
+      // toggle's check stays truthful, and tell the user visibly.
+      const onSecretMaskingFailure = () => {
+        failTerminalSecretMasking(tab);
+        setTransientStatus("Secret masking stopped working in this terminal");
+      };
+      // After open(): the widget retains a paint layer only once it is open.
+      const secretMasker = new GhosttySecretMasker(
+        ghosttyTerm,
+        secretMaskSuffixes,
+        terminalSecretMaskColor(),
+        effectiveSecretMasking,
+        onSecretMaskingFailure,
+      );
+      rollback.push(() => secretMasker.dispose());
+      const stopHostResume = installHostResumeListeners();
+      rollback.push(stopHostResume);
+      // The widget skips a keystroke when its custom key handler returns
+      // TRUE. handleTerminalKeyEvent returns FALSE for a key chan took and
+      // TRUE for one the widget may type, with the native paste result
+      // prepared for this inversion, so it is wrapped: "chan consumed this
+      // chord" maps to the widget's "handled", while paste still reaches the
+      // widget's native-paste early-return. The widget does not cancel a key
+      // the handler takes from it, so every path in handleTerminalKeyEvent
+      // that acts on a key cancels it itself.
+      ghosttyTerm.attachCustomKeyEventHandler((e) => !handleTerminalKeyEvent(e));
+      ghosttyTerm.onData(handleGhosttyData);
+      ghosttyTerm.onResize(({ cols, rows }) => publishLocalSize(cols, rows));
+      const resizeObserver = new ResizeObserver(queueFit);
+      rollback.push(() => resizeObserver.disconnect());
+      resizeObserver.observe(host);
+      const stopPixelRatioWatch = watchDevicePixelRatio(queueFit);
+      rollback.push(stopPixelRatioWatch);
+      opened = {
+        term: ghosttyTerm, fit, secretMasker, mouseFilter, osc52Bridge,
+        ghosttyStatusGuard, keyboardProtocolObserver, ghosttyViewport: viewport,
+        findSubscription: null, reportedFocus: null, stopHostResume,
+        dispose() {
+          resizeObserver.disconnect();
+          stopPixelRatioWatch();
+          primarySelectionCleanup();
+          mobileLatchCleanup();
+          ghosttyKeyParity();
+          removeHostListeners();
+          secretMasker.dispose();
+          this.findSubscription?.dispose();
+          ghosttyTerm.dispose();
+        },
+      };
+    } catch (error) {
+      for (const dispose of rollback.reverse()) dispose();
+      throw error;
+    }
     refreshTerminalRenderer();
-    installHostResumeListeners();
-    // The widget skips a keystroke when its custom key handler returns
-    // TRUE. handleTerminalKeyEvent returns FALSE for a key chan took and
-    // TRUE for one the widget may type, with the native paste result
-    // prepared for this inversion, so it is wrapped: "chan consumed this
-    // chord" maps to the widget's "handled", while paste still reaches the
-    // widget's native-paste early-return. The widget does not cancel a key
-    // the handler takes from it, so every path in handleTerminalKeyEvent
-    // that acts on a key cancels it itself.
-    term.attachCustomKeyEventHandler((e) => !handleTerminalKeyEvent(e));
-    term.onData(handleGhosttyData);
-    term.onResize(({ cols, rows }) => publishLocalSize(cols, rows));
-    resizeObserver = new ResizeObserver(queueFit);
-    resizeObserver.observe(host);
-    stopPixelRatioWatch?.();
-    stopPixelRatioWatch = watchDevicePixelRatio(queueFit);
     // This empty renderer needs its host's grid before parsing replay, even
     // when born hidden. There is no socket to publish to at this one fit.
     broadcastGrid = null;
     gridMeasured = tmuxSized
       ? measureTmuxHost()
-      : runTerminalFit(fit, term, (detail) => {
+      : runTerminalFit(opened.fit, opened.term, (detail) => {
           statusDetail = detail;
         });
     hostGridKnown = gridMeasured;
@@ -1661,7 +1665,7 @@
 
   async function connect(): Promise<void> {
     if (clientDetached()) return;
-    if (!term) return;
+    if (!opened) return;
     // Single-dial guard: an explicit (re)connect -- mount, wake recycle, a
     // restart -- supersedes any scheduled backoff redial, so exactly one dial
     // path is ever in flight for this tab.
@@ -1674,7 +1678,7 @@
     if (!tab.terminalSessionId && tab.pendingGlobalName) {
       setTerminalPendingGlobalName(tab, false);
       await applyGlobalTerminalName(tab);
-      if (!term) return; // torn down during the fetch
+      if (!opened) return; // torn down during the fetch
     }
     closeSocket();
     status = "connecting";
@@ -1716,8 +1720,8 @@
     const declareGrid = active && reattaching ? gridMeasured : hostGridKnown;
     const path = withTokenQuery(
       terminalWsPath({
-        cols: declareGrid && !tmuxSized ? term.cols : undefined,
-        rows: declareGrid && !tmuxSized ? term.rows : undefined,
+        cols: declareGrid && !tmuxSized ? opened.term.cols : undefined,
+        rows: declareGrid && !tmuxSized ? opened.term.rows : undefined,
         sizeIfUnset: !active,
         tabName: terminalTabName(tab),
         tabGroup: terminalTabGroup(tab),
@@ -1744,7 +1748,7 @@
     armConnectDeadline();
     ws.onopen = () => {
       status = "connected";
-      statusDetail = `${term?.cols ?? 0}x${term?.rows ?? 0}`;
+      statusDetail = `${opened?.term.cols ?? 0}x${opened?.term.rows ?? 0}`;
       // This connection's heartbeat: the app-level ping (client
       // `{"type":"ping"}` answered `{"type":"pong"}`, the watcher socket's
       // vocabulary) plus the read-deadline it feeds. `send` carries the
@@ -1757,7 +1761,7 @@
         pingTimer = setInterval(sendPing, WS_PING_MS);
         sendPing();
       }
-      if (term) publishLocalSize(term.cols, term.rows);
+      if (opened) publishLocalSize(opened.term.cols, opened.term.rows);
       sendFocusState();
     };
     ws.onmessage = async (event) => {
@@ -1919,8 +1923,8 @@
         if (cut) {
           // These observers can hold a partial sequence even when the server
           // sends only its alternate-screen prelude and mode reassert.
-          mouseFilter?.reset();
-          osc52Bridge?.reset();
+          opened?.mouseFilter?.reset();
+          opened?.osc52Bridge.reset();
           // An answer with an empty replay is the prelude and a reassert that
           // only enables, which would leave on the view a mode the program
           // turned off since the cut. With the tracked modes cleared first,
@@ -2331,7 +2335,7 @@
   function sendPrompt(data: string, agent?: string, id?: string): boolean {
     // Untagged prompts are the orchestrator's, which retries on a refusal.
     if (id && inputHold.active) {
-      term?.scrollToBottom();
+      opened?.term.scrollToBottom();
       inputHold.offer({
         frame: { type: "prompt", data, ...(agent ? { agent } : {}), id },
         size: data.length,
@@ -2344,7 +2348,7 @@
       if (id && status !== "exited") terminalConnection.inputRefused();
       return false;
     }
-    term?.scrollToBottom();
+    opened?.term.scrollToBottom();
     const sent = send({ type: "prompt", data, ...(agent ? { agent } : {}), ...(id ? { id } : {}) });
     if (sent && id) terminalConnection.inputSent();
     return sent;
@@ -2416,12 +2420,12 @@
   }
 
   function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
-    if (!term) return;
+    if (!opened) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
     // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the
     // server ring cursor / missed_bytes math never sees filtered lengths.
-    if (mouseFilter) {
-      bytes = mouseFilter.push(bytes);
+    if (opened.mouseFilter) {
+      bytes = opened.mouseFilter.push(bytes);
       if (bytes.length === 0) return;
     }
     writeParsedPtyOutput(bytes, origin);
@@ -2431,19 +2435,19 @@
     bytes: Uint8Array,
     origin: PtyWriteOrigin,
   ): void {
-    if (!term) return;
+    if (!opened) return;
     // Observe (never alter) the stream for OSC 52 clipboard copies -- the
     // VT core drops them and exposes no JS hook.
-    osc52Bridge?.push(bytes);
-    if (ghosttyStatusGuard) bytes = ghosttyStatusGuard.push(bytes);
+    opened.osc52Bridge.push(bytes);
+    bytes = opened.ghosttyStatusGuard.push(bytes);
     if (!bytes.length) return;
     // Both observation and the widget parse synchronously. Replies belong
     // to this call even when no animation frame can run in a hidden page.
     const previousOrigin = writeOrigin;
     writeOrigin = origin;
     try {
-      keyboardProtocolObserver?.push(bytes);
-      term.write(bytes);
+      opened.keyboardProtocolObserver.push(bytes);
+      opened.term.write(bytes);
     } finally {
       writeOrigin = previousOrigin;
     }
@@ -2453,7 +2457,7 @@
   /// not there. The switch is the tab's own write, like the tracked-mode
   /// reset: it moves no stream cursor, acknowledgement or replay position.
   function switchToReplayScreen(to: ReplayScreen | null): void {
-    const t = term;
+    const t = opened?.term;
     if (!t || to === null) return;
     const alternate = t.buffer.active === t.buffer.alternate;
     const bytes = replayScreenSwitch({ alternate, mode1049: t.getMode(1049, false) }, to);
@@ -2475,7 +2479,7 @@
   /// widget counts it in an open find bar's search and keeps a scrolled-back
   /// viewport where it is.
   function writeChanLine(line: string): void {
-    ghosttyViewport?.write(`${line}\r\n`);
+    opened?.ghosttyViewport.write(`${line}\r\n`);
   }
 
   /// OS file dropped on this terminal: type the dropped files' absolute
@@ -2498,7 +2502,7 @@
   /// Keys and dropped paths bypass the widget's own input scroll. Mouse
   /// reports and program replies keep the send path without this scroll.
   function sendTypedInput(data: string): void {
-    if (ws?.readyState === WebSocket.OPEN) term?.scrollToBottom();
+    if (ws?.readyState === WebSocket.OPEN) opened?.term.scrollToBottom();
     sendUserInput(data);
   }
 
@@ -2588,7 +2592,7 @@
       void closeTab(paneId, tab.id, { force: true });
       return;
     }
-    term?.clearSelection();
+    opened?.term.clearSelection();
     sendMobileTypedInput(encoded.data, encoded.interrupt);
   }
 
@@ -2613,7 +2617,7 @@
     const encoded = encodeMobileBarKey(key, {
       ctrl: ctrlMode !== "off",
       alt: altMode !== "off",
-      applicationCursorMode: term?.getMode(1) ?? false,
+      applicationCursorMode: opened?.term.getMode(1) ?? false,
       protocol: tab.keyboardProtocol,
     });
     consumeMobileOneshotLatches();
@@ -2627,7 +2631,7 @@
     ctrlMode = "off";
     altMode = "off";
     terminalInputFocused = false;
-    term?.blur();
+    opened?.term.blur();
   }
 
   /// Focus reporting (DECSET 1004). xterm.js sends CSI I and
@@ -2654,18 +2658,19 @@
     if (staysWithinTerminalInput(e.relatedTarget)) {
       return;
     }
-    const t = term;
-    if (!t?.hasFocusEvents()) {
+    if (!opened) return;
+    const t = opened.term;
+    if (!t.hasFocusEvents()) {
       // The program did not hear of this change, so its last report no
       // longer says where the keyboard is: the next change it does hear of
       // is reported whichever way it goes.
-      ghosttyReportedFocus = null;
+      opened.reportedFocus = null;
       return;
     }
     // A resume's blur/refocus and the browser's retained focus events can
     // report the same transition twice.
-    if (hasFocus === ghosttyReportedFocus) return;
-    ghosttyReportedFocus = hasFocus;
+    if (hasFocus === opened.reportedFocus) return;
+    opened.reportedFocus = hasFocus;
     sendInput(hasFocus ? "\x1b[I" : "\x1b[O");
   }
 
@@ -2684,11 +2689,11 @@
   /// SGR as text, with coordinates from the canvas rect / live grid size
   /// (SGR coords are 1-based cells).
   function handleGhosttyWheel(e: WheelEvent): boolean {
-    const t = term;
-    if (!t) return false;
+    if (!opened) return false;
+    const t = opened.term;
     const tracking = t.hasMouseTracking();
     if (!tracking && t.buffer.active !== t.buffer.alternate) {
-      return ghosttyViewport?.handleWheel(e) ?? false;
+      return opened.ghosttyViewport.handleWheel(e);
     }
     if (!tracking) {
       const cellHeight = t.getMetrics()?.height ?? 0;
@@ -2724,8 +2729,8 @@
   }
 
   function adoptBroadcastGrid(): void {
-    if (term && broadcastGrid && (term.cols !== broadcastGrid.cols || term.rows !== broadcastGrid.rows)) {
-      term.resize(broadcastGrid.cols, broadcastGrid.rows);
+    if (opened && broadcastGrid && (opened.term.cols !== broadcastGrid.cols || opened.term.rows !== broadcastGrid.rows)) {
+      opened.term.resize(broadcastGrid.cols, broadcastGrid.rows);
       hostGridKnown = false;
     }
   }
@@ -2750,8 +2755,8 @@
   // listens in the capture phase, so the resize frame goes out before the
   // renderer turns the same key or paste into input.
   function reclaimPtySize(event: Event): void {
-    if (!tmuxSized && term && shouldReclaimPtySize(event, term, broadcastGrid)) {
-      publishLocalSize(term.cols, term.rows, true);
+    if (!tmuxSized && opened && shouldReclaimPtySize(event, opened.term, broadcastGrid)) {
+      publishLocalSize(opened.term.cols, opened.term.rows, true);
     }
   }
 
@@ -2765,7 +2770,7 @@
     reclaimPtySize(event);
     if (!host) return;
     if (!(event.target instanceof Node) || !host.contains(event.target)) return;
-    handleGhosttyPaste(event, term);
+    handleGhosttyPaste(event, opened?.term ?? null);
   }
 
   /// A paste delivered as an input with no paste event before it, which
@@ -2774,7 +2779,7 @@
   function onTerminalBeforeInputCapture(event: InputEvent): void {
     if (!host) return;
     if (!(event.target instanceof Node) || !host.contains(event.target)) return;
-    handleGhosttyPasteInput(event, term);
+    handleGhosttyPasteInput(event, opened?.term ?? null);
   }
 
   /// Measure what a tmux pane's host can show without fitting the renderer
@@ -2783,7 +2788,7 @@
   function measureTmuxHost(): boolean {
     let proposed: { cols: number; rows: number } | null | undefined = null;
     try {
-      proposed = fit?.proposeDimensions();
+      proposed = opened?.fit.proposeDimensions();
     } catch {
       proposed = null;
     }
@@ -2792,7 +2797,7 @@
     );
     setTerminalTmuxHostGrid(tab, measured ? proposed! : null);
     adoptBroadcastGrid();
-    if (term) statusDetail = `${term.cols}x${term.rows}`;
+    if (opened) statusDetail = `${opened.term.cols}x${opened.term.rows}`;
     return measured;
   }
 
@@ -2803,13 +2808,13 @@
       if (gridMeasured) hostGridKnown = true;
       return;
     }
-    gridMeasured = runTerminalFit(fit, term, (detail) => {
+    gridMeasured = runTerminalFit(opened?.fit ?? null, opened?.term ?? null, (detail) => {
       statusDetail = detail;
     });
     if (gridMeasured) hostGridKnown = true;
     // A fit can leave the renderer unchanged while its reveal still owes
     // the PTY a size. The same publisher absorbs the onResize notification.
-    if (term) publishLocalSize(term.cols, term.rows);
+    if (opened) publishLocalSize(opened.term.cols, opened.term.rows);
   }
 
   function queueFit(): void {
@@ -2873,45 +2878,20 @@
     trailingFit.clear();
     clearHostResumeTimers();
     rendererRepaint.cancel();
-    hostResumeListenerCleanup?.();
+    opened?.stopHostResume();
     if (activityPulseTimer) {
       clearTimeout(activityPulseTimer);
       activityPulseTimer = null;
     }
     closeSocket();
     inputHold.abandon();
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    stopPixelRatioWatch?.();
-    stopPixelRatioWatch = null;
-    primarySelectionCleanup?.();
-    primarySelectionCleanup = null;
-    mobileLatchCleanup?.();
-    mobileLatchCleanup = null;
-    ghosttyKeyParity?.();
-    ghosttyKeyParity = null;
+    opened?.dispose();
+    opened = null;
     terminalInputFocused = false;
     ctrlMode = "off";
     altMode = "off";
-    ghosttyReportedFocus = null;
-    host?.removeEventListener("keydown", noteInterruptKey, true);
-    host?.removeEventListener("focusin", onGhosttyFocusChange);
-    host?.removeEventListener("focusout", onGhosttyFocusChange);
-    secretMasker?.dispose();
-    secretMasker = null;
-    // The terminal's disposal frees its search and removes its layers.
-    findSubscription?.dispose();
-    findSubscription = null;
-    term?.dispose();
-    term = null;
     sawSessionControl = false;
     writeOrigin = null;
-    mouseFilter = null;
-    osc52Bridge = null;
-    ghosttyStatusGuard = null;
-    keyboardProtocolObserver = null;
-    ghosttyViewport = null;
-    fit = null;
     findCount = null;
   }
 
@@ -3032,7 +3012,7 @@
   /// and screen as plain text through getScrollbackText(), applying the
   /// current drawn-wrap policy.
   function scrollbackText(): string {
-    return term?.getScrollbackText() ?? "";
+    return opened?.term.getScrollbackText() ?? "";
   }
 
   /// Whether this terminal's session runs Muse, whose cut rows a ghostty
@@ -3068,13 +3048,13 @@
   /// range. Empty with the bar closed and with no match.
   function findMatchText(): string {
     if (!findOpen) return "";
-    const match = term?.highlights.get("search-active")?.ranges[0];
-    return match ? term!.getRangeText(match) : "";
+    const match = opened?.term.highlights.get("search-active")?.ranges[0];
+    return match && opened ? opened.term.getRangeText(match) : "";
   }
 
   async function copySelectionOrScrollback(): Promise<void> {
     closeTabMenu();
-    const text = term?.getSelection() || findMatchText() || scrollbackText();
+    const text = opened?.term.getSelection() || findMatchText() || scrollbackText();
     if (!text) return;
     await copyToClipboard(text);
   }
@@ -3097,7 +3077,7 @@
   async function pasteClipboard(): Promise<void> {
     closeTabMenu();
     const text = await readClipboardText();
-    if (text && term) pasteIntoGhostty(term, text);
+    if (text && opened) pasteIntoGhostty(opened.term, text);
     focusTerminalAfterWait();
   }
 
@@ -3108,7 +3088,7 @@
   // every native terminal. The menu's "Copy" falls back to the find match
   // and then the scrollback because an explicit click wants a result.
   async function copySelectionToClipboard(): Promise<void> {
-    const text = term?.getSelection() ?? "";
+    const text = opened?.term.getSelection() ?? "";
     if (!text) return;
     await copyToClipboard(text);
   }
@@ -3248,17 +3228,17 @@
   /// state from the first use; null while no terminal is open, since a
   /// search reached before open is inert and reports nothing.
   function terminalSearch(): TerminalSearch | null {
-    if (!term) return null;
-    findSubscription ??= term.search.onChange((state) => {
+    if (!opened) return null;
+    opened.findSubscription ??= opened.term.search.onChange((state) => {
       findCount = state;
     });
-    return term.search;
+    return opened.term.search;
   }
 
   /// The bar closed or its query emptied: drop the highlights and the count,
   /// free the search and stop its scan.
   function clearFind(): void {
-    term?.search.close();
+    opened?.term.search.close();
     findCount = null;
   }
 
@@ -3498,7 +3478,7 @@
   /// The rows a link sits on and where the viewport shows them; a change in
   /// either means the menu no longer points at what is on the screen.
   function linkAnchorKey(range: LinkRange): string | null {
-    const t = term;
+    const t = opened?.term;
     if (!t) return null;
     const top = t.getScrollbackLength() - Math.floor(t.getViewportY());
     const rows: string[] = [String(range.start.y - top)];
