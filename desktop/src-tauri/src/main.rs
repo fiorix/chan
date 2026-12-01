@@ -11314,10 +11314,15 @@ mod tests {
 
     #[tokio::test]
     async fn local_unbury_clears_pending_background_build() {
-        let config = tempfile::tempdir().expect("config");
-        let library =
-            chan_workspace::Library::open_at(config.path().join("config.toml")).expect("library");
+        if !embedded::in_own_chan_home("tests::local_unbury_clears_pending_background_build") {
+            return;
+        }
+        let library = chan_workspace::Library::open_at(
+            chan_workspace::paths::config_dir().join("config.toml"),
+        )
+        .expect("library");
         let embedded = embedded::EmbeddedServer::for_tests(library).await;
+        embedded.install_local_window_registry_for_tests();
         let record = embedded
             .mint_window_with_focus(chan_server::WindowKind::Terminal, None, false)
             .expect("background window");
