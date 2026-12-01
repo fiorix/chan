@@ -14,7 +14,7 @@ vi.mock("../terminal/backend", async (importOriginal) =>
 
 import TerminalTab from "./TerminalTab.svelte";
 import { WS_RECONNECT_BACKOFF_MIN_MS } from "../api/transport";
-import { ghosttyLineText, mountGhosttyTerminal } from "../__tests__/ghosttyTab";
+import { ghosttyLineText, mountGhosttyTerminal, pressInGhostty, typeInGhostty } from "../__tests__/ghosttyTab";
 import { terminalPreferences } from "../__tests__/standalone";
 import {
   installTerminalDom,
@@ -27,11 +27,12 @@ import {
   TerminalSocket,
 } from "../__tests__/terminalTab";
 import { __testSetStandalonePreferences } from "../state/store.svelte";
-import type { TerminalTab as TerminalTabState } from "../state/tabs.svelte";
+import { registerTerminalInputSink, type TerminalTab as TerminalTabState } from "../state/tabs.svelte";
 
 const SESSION = "sess-output";
 const LISTENER_FAILURE = "a change listener failed";
 const NOTICE = "terminal replay missed 5 bytes";
+const cleanups: Array<() => void> = [];
 // The head of the server's recovery suffix on the normal screen, sent after
 // the replay: CAN, a cursor save and the alternate-screen exits. The mode
 // resets the server sends after them are left out; no case here reads a
@@ -45,16 +46,22 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
   resetTerminals();
   vi.useRealTimers();
   __testSetStandalonePreferences(null);
   vi.restoreAllMocks();
 });
 
-async function mounted(): Promise<{ tab: TerminalTabState; socket: TerminalSocket; term: Terminal }> {
-  const [tab] = seatTerminals([terminalTab({ terminalSessionId: SESSION })]);
+async function mounted(broadcast = false): Promise<{ tab: TerminalTabState; socket: TerminalSocket; term: Terminal; peerInput: string[] }> {
+  const [tab, peer] = seatTerminals([
+    terminalTab({ terminalSessionId: SESSION, broadcastEnabled: broadcast }),
+    ...(broadcast ? [terminalTab({ id: "term-peer", broadcastEnabled: true })] : []),
+  ]);
+  const peerInput: string[] = [];
+  if (peer) cleanups.push(registerTerminalInputSink(peer.id, (data) => peerInput.push(data)));
   const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
-  return { tab: tab!, socket: TerminalSocket.all.at(-1)!, term };
+  return { tab: tab!, socket: TerminalSocket.all.at(-1)!, term, peerInput };
 }
 
 /// Open the socket on a session frame that advertises a window of eight
@@ -86,10 +93,10 @@ function lastAck(socket: TerminalSocket): Record<string, unknown> | undefined {
 }
 
 /// Drop the socket and return its redial, with the `since` it asked for.
-async function redial(socket: TerminalSocket): Promise<{ next: TerminalSocket; since: string | null }> {
+async function redial(socket: TerminalSocket, delay = WS_RECONNECT_BACKOFF_MIN_MS): Promise<{ next: TerminalSocket; since: string | null }> {
   const before = TerminalSocket.all.length;
   socket.close();
-  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  await vi.advanceTimersByTimeAsync(delay);
   expect(TerminalSocket.all).toHaveLength(before + 1);
   const next = TerminalSocket.all.at(-1)!;
   return { next, since: new URL(next.url, "http://localhost").searchParams.get("since") };
@@ -99,9 +106,19 @@ function screen(term: Terminal): string[] {
   return Array.from({ length: term.rows }, (_, row) => ghosttyLineText(term, row) ?? "");
 }
 
+function expectTypingRoutes(term: Terminal, socket: TerminalSocket, peerInput: string[]): void {
+  socket.sent.splice(0);
+  // Widget-emitted key bytes use the origin route; host arrow keydowns go
+  // through chan's direct key-parity sender instead.
+  typeInGhostty(term, "\x1b[A");
+  pressInGhostty(term, { key: "k", code: "KeyK", keyCode: 75 });
+  expect(sentFrames(socket).filter((frame) => frame.type === "input").map((frame) => frame.data)).toEqual(["\x1b[A", "k"]);
+  expect(peerInput, "typing still reaches the broadcast peer after the failed write").toEqual(["\x1b[A", "k"]);
+}
+
 describe("a frame the terminal throws on while handling it", () => {
   test("still counts when it is live output", async () => {
-    const { socket, term } = await mounted();
+    const { socket, term, peerInput } = await mounted(true);
     await attached(socket, { seq: 0, replay_bytes: 0 });
     await ready(socket);
 
@@ -111,11 +128,12 @@ describe("a frame the terminal throws on while handling it", () => {
 
     expect(screen(term)[0], "the core parsed both frames").toBe("AAAABBBBBB");
     expect(lastAck(socket)).toEqual({ type: "ack", generation: 1, seq: 10 });
+    expectTypingRoutes(term, socket, peerInput);
     expect((await redial(socket)).since).toBe("10");
   });
 
   test("still counts when it is replay", async () => {
-    const { socket, term } = await mounted();
+    const { socket, term, peerInput } = await mounted(true);
     await attached(socket, { seq: 4, replay_bytes: 4 });
 
     failNextWrite(term);
@@ -125,7 +143,28 @@ describe("a frame the terminal throws on while handling it", () => {
 
     expect(screen(term)[0], "the core parsed both frames").toBe("AAAABBBBBB");
     expect(lastAck(socket)).toEqual({ type: "ack", generation: 1, seq: 10 });
+    expectTypingRoutes(term, socket, peerInput);
     expect((await redial(socket)).since).toBe("10");
+  });
+
+  test("does not adopt a session cursor when the cut replay's tracked-mode write throws", async () => {
+    const { socket, term } = await mounted();
+    await attached(socket, { seq: 4, replay_bytes: 4 });
+    await output(socket, "AAAA");
+    const cut = await redial(socket);
+    expect(cut.since).toBe("0");
+
+    failNextWrite(term);
+    await expect(attached(cut.next, { seq: 8, replay_bytes: 8 })).rejects.toThrow(LISTENER_FAILURE);
+    // Later socket frames still arrive after the session handler throws.
+    // Completing that replay cannot validate its unadopted cursor.
+    await output(cut.next, "AAAABBBB");
+    await ready(cut.next);
+
+    // A failed prelude does not reset the reconnect backoff either.
+    const retry = await redial(cut.next, 2 * WS_RECONNECT_BACKOFF_MIN_MS);
+    expect(retry.since, "the failed session did not establish cursor 8").toBe("0");
+    expect(new URL(retry.next.url, "http://localhost").searchParams.get("generation")).toBeNull();
   });
 
   // The throw comes from the reset written before the frame, so the frame

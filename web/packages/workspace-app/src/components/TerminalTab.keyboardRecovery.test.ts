@@ -379,18 +379,20 @@ test("an older peer without a starting screen can retain alternate modes after a
   expect(shiftEnter(view.term, next)).toEqual(["\x1b[13;2u"]);
 });
 
-test("a fresh dial reporting missed bytes keeps the replay's own alternate stack", async () => {
+test.each([false, true])("a fresh dial reporting missed bytes keeps the replay's own alternate stack (post-ready=%s)", async (postReady) => {
   const [tab] = seatTerminals([terminalTab({ terminalSessionId: SESSION })]);
   const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
   const socket = TerminalSocket.all.at(-1)!;
   socket.onopen?.();
   const replay = "\x1b[?1049h\x1b[>8uALT\x1b[?1049lNORMAL\r\n";
-  await receive(socket, session(replay.length, replay.length));
+  await receive(socket, session(postReady ? 0 : replay.length, postReady ? 0 : replay.length));
   await output(socket, "\x1b[?1049h");
+  expect(ghosttyAlternateScreen(term)).toBe(true);
+  if (postReady) await ready(socket);
   socket.close();
   await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
   const next = TerminalSocket.all.at(-1)!;
-  expect(dial(next)).toEqual({ since: "0", generation: null });
+  expect(dial(next)).toEqual({ since: "0", generation: postReady ? String(GENERATION) : null });
   next.onopen?.();
   // A fresh whole-ring answer can report pruned history without a
   // recovery suffix: there is no cursor identifying a kept view.

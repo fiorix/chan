@@ -38,13 +38,3 @@ export function handleTerminalClipboardChord(
   }
   return isTerminalPasteChord(e, options.os);
 }
-
-/// Convert a matched clipboard chord into the chan-level key-handler result
-/// before TerminalTab applies the widget's inverted custom-handler contract.
-/// Copy stays claimed. Native paste returns true so the inversion yields
-/// false and the widget's own KeyV early-return runs without calling
-/// preventDefault, which leaves the browser's paste event to the tab's
-/// capture listener.
-export function terminalClipboardKeyHandlerResult(e: KeyboardEvent, os: string): boolean {
-  return isTerminalPasteChord(e, os);
-}

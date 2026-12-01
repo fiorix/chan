@@ -1,46 +1,4 @@
-export type TerminalByteWriter = {
-  write(data: Uint8Array, callback?: () => void): void;
-};
-
 export type PtyWriteOrigin = "live" | "replay";
-
-export class PtyWriteTracker {
-  #pending: PtyWriteOrigin[] = [];
-
-  get active(): boolean {
-    return this.#pending.length > 0;
-  }
-
-  get currentOrigin(): PtyWriteOrigin | null {
-    return this.#pending[0] ?? null;
-  }
-
-  reset(): void {
-    this.#pending = [];
-  }
-
-  write(
-    writer: TerminalByteWriter,
-    bytes: Uint8Array,
-    origin: PtyWriteOrigin = "live",
-    onComplete?: (origin: PtyWriteOrigin) => void,
-  ): void {
-    this.#pending.push(origin);
-    let pending = true;
-    const done = () => {
-      if (!pending) return;
-      pending = false;
-      this.#pending.shift();
-      onComplete?.(origin);
-    };
-    try {
-      writer.write(bytes, done);
-    } catch (err) {
-      done();
-      throw err;
-    }
-  }
-}
 
 export async function terminalMessageBytes(data: unknown): Promise<Uint8Array | null> {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -65,11 +23,10 @@ export function terminalMouseReport(data: string): "x10" | "sgr" | null {
 /// only this PTY; anything else reaches the whole broadcast group.
 export function routeTerminalData(
   data: string,
-  writes: PtyWriteTracker,
+  origin: PtyWriteOrigin | null,
   sendInput: (data: string) => void,
   sendUserInput: (data: string) => void,
 ): void {
-  const origin = writes.currentOrigin;
   if (origin === "live") {
     // Terminal-generated replies belong only to the PTY that emitted the query.
     sendInput(data);
@@ -89,6 +46,6 @@ export function routeTerminalData(
   sendUserInput(data);
 }
 
-export function shouldForwardGeneratedTerminalInput(writes: PtyWriteTracker): boolean {
-  return writes.currentOrigin !== "replay";
+export function shouldForwardGeneratedTerminalInput(origin: PtyWriteOrigin | null): boolean {
+  return origin !== "replay";
 }
