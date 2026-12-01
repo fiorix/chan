@@ -419,8 +419,8 @@ describe("keys", () => {
 });
 
 describe("output and scrolling", () => {
-  test("PTY output goes through the viewport controller and the OSC 52 observer", async () => {
-    const writes = vi.spyOn(GhosttyViewportController.prototype, "write");
+  test("PTY output reaches the widget and the OSC 52 observer", async () => {
+    const writes = vi.spyOn(Terminal.prototype, "write");
     const osc = vi.spyOn(Osc52Bridge.prototype, "push");
     const { socket, term } = await mountGhostty();
     await output(socket, "hello");

@@ -131,9 +131,7 @@
   import { windowModeSecretMaskingEnabled } from "../state/windowMode";
   import { windowCaps } from "../state/windowCaps";
   import {
-    PtyWriteTracker,
     type PtyWriteOrigin,
-    type TerminalByteWriter,
     routeTerminalData,
     shouldForwardGeneratedTerminalInput,
     terminalMessageBytes,
@@ -634,7 +632,7 @@
     lossFrom: number | null;
   } | null = null;
   // The keyboard protocol as it stood when the current replay began, which
-  // the reset write's callback restores once the protocol observer has read
+  // the synchronous reset restores once the protocol observer has read
   // the reset and before the first ring byte is parsed.
   let keyboardProtocolBeforeReplay: TerminalKeyboardProtocolState | null = null;
   // A cut before ready must remember the abandoned alternate screen,
@@ -657,7 +655,7 @@
   let promptSeedSent = false;
   let terminalCwdAbs: string | null = $state(null);
   let terminalCwdVirtual: string | null = $state(null);
-  const ptyWrites = new PtyWriteTracker();
+  let writeOrigin: PtyWriteOrigin | null = null;
   const customTerminalColors = $derived(
     resolveTerminalColors(currentPreferences()?.terminal_colors),
   );
@@ -673,15 +671,6 @@
   const seeThrough = $derived(
     effectiveBackgroundOpacity(desktopTerminalOpacity(), transparentWindow) !== null,
   );
-  // The writer handed to ptyWrites: a SYNCHRONOUS wrapper. ghostty-web
-  // parses inside write() synchronously and only defers the optional
-  // callback to requestAnimationFrame, which STALLS in a backgrounded or
-  // headless page -- a stalled callback would wedge the tracker's replay-origin
-  // suppression window open and silently eat every ESC-prefixed input
-  // (mouse reports, Alt+keys) until the next frame. ghostty emits its
-  // device replies synchronously during write(), so firing the tracker
-  // callback immediately keeps the origin window correct.
-  let termWriter: TerminalByteWriter | null = null;
   // Mouse-capture refusal (Settings: terminal.mouse_capture, default on).
   // Non-null ONLY when the setting was off at start(); with the setting on
   // the filter does not exist on the write path at all, keeping the default
@@ -703,7 +692,7 @@
   let osc52Bridge: Osc52Bridge | null = null;
   let ghosttyStatusGuard: GhosttyStatusGuard | null = null;
   // Follows the program's keyboard protocol requests in the output stream,
-  // since the widget exposes no parser hooks. Fed in the termWriter, so it
+  // since the widget exposes no parser hooks. Fed in the synchronous writer, so it
   // sees the bytes in the order the VT parses them.
   let keyboardProtocolObserver: KeyboardProtocolObserver | null = null;
   // Removes the key listener (ghosttyKeys.ts). Non-null while a terminal is
@@ -1516,15 +1505,6 @@
       keyboardProtocol,
       sendGeneratedTerminalInput,
     );
-    const protocolObserver = keyboardProtocolObserver;
-    // Sync-callback writer for the origin tracker (see termWriter).
-    termWriter = {
-      write: (bytes, done) => {
-        protocolObserver.push(bytes);
-        viewport.write(bytes);
-        done?.();
-      },
-    };
     // Wheel reporting shim: ghostty-web's capture-phase viewport
     // scroller stopPropagation()s the wheel before its own
     // InputHandler can report it, so SGR wheel-over-TUI reporting
@@ -1819,16 +1799,14 @@
           resetBeforeReplay = false;
           const protocol = tab.keyboardProtocol;
           const beforeReplay = keyboardProtocolBeforeReplay;
-          // RIS resets the observed keyboard state too. Its write callback
-          // runs once the observer has read it, before the replay is written.
-          // It restores each screen's flags, while the screen they apply to
-          // stays the main one RIS left the view on; a replay that starts on
-          // the alternate screen switches the protocol there with the view.
-          writeParsedPtyOutput(new TextEncoder().encode("\x1bc"), "replay", () => {
-            if (!protocol || !beforeReplay) return;
+          // RIS resets the observed keyboard state too. Restore each
+          // screen's flags after its parse, keeping the main screen RIS
+          // selected until the replay's starting-screen switch.
+          writeParsedPtyOutput(new TextEncoder().encode("\x1bc"), "replay");
+          if (protocol && beforeReplay) {
             copyTerminalKeyboardProtocolState(beforeReplay, protocol);
             protocol.kitty.screen = "main";
-          });
+          }
           noticeAndReplayScreen(screenBeforeReplay, () => {
             if (missedBytes > 0) {
               writeParsedPtyOutput(new TextEncoder().encode(`\r\nterminal replay missed ${missedBytes} bytes\r\n`), "replay");
@@ -2329,7 +2307,7 @@
   }
 
   function sendGeneratedTerminalInput(data: string): void {
-    if (!shouldForwardGeneratedTerminalInput(ptyWrites)) return;
+    if (!shouldForwardGeneratedTerminalInput(writeOrigin)) return;
     sendInput(data);
   }
 
@@ -2438,7 +2416,7 @@
   }
 
   function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
-    if (!term || !termWriter) return;
+    if (!term) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
     // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the
     // server ring cursor / missed_bytes math never sees filtered lengths.
@@ -2452,18 +2430,23 @@
   function writeParsedPtyOutput(
     bytes: Uint8Array,
     origin: PtyWriteOrigin,
-    onComplete?: () => void,
   ): void {
-    if (!term || !termWriter) return;
+    if (!term) return;
     // Observe (never alter) the stream for OSC 52 clipboard copies -- the
     // VT core drops them and exposes no JS hook.
     osc52Bridge?.push(bytes);
     if (ghosttyStatusGuard) bytes = ghosttyStatusGuard.push(bytes);
-    if (!bytes.length) {
-      onComplete?.();
-      return;
+    if (!bytes.length) return;
+    // Both observation and the widget parse synchronously. Replies belong
+    // to this call even when no animation frame can run in a hidden page.
+    const previousOrigin = writeOrigin;
+    writeOrigin = origin;
+    try {
+      keyboardProtocolObserver?.push(bytes);
+      term.write(bytes);
+    } finally {
+      writeOrigin = previousOrigin;
     }
-    ptyWrites.write(termWriter, bytes, origin, onComplete);
   }
 
   /// Take the view to the screen a reconciling replay starts on, if it is
@@ -2573,7 +2556,7 @@
   }
 
   function handleTerminalData(data: string): void {
-    routeTerminalData(data, ptyWrites, sendInput, sendUserInput);
+    routeTerminalData(data, writeOrigin, sendInput, sendUserInput);
   }
 
   function staysWithinTerminalInput(target: EventTarget | null): boolean {
@@ -2922,8 +2905,7 @@
     term?.dispose();
     term = null;
     sawSessionControl = false;
-    termWriter = null;
-    ptyWrites.reset();
+    writeOrigin = null;
     mouseFilter = null;
     osc52Bridge = null;
     ghosttyStatusGuard = null;
