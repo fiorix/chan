@@ -659,6 +659,8 @@ describe("Close pane on the window's last pane", () => {
     await seatedGhostty();
     expect(caps.workspace).toBe(true);
     expect(ui.terminalArmed).toBe(false);
+    // The workspace guard must still hold if a stale arming flag is present.
+    ui.terminalArmed = true;
     vi.clearAllMocks();
     const requests = recordRequests(() => json({}));
 
@@ -677,6 +679,58 @@ describe("Close pane on the window's last pane", () => {
     expect(discardWindowSession).not.toHaveBeenCalled();
     expect(sessionDeletes(requests)).toBe(0);
     expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("does not close twice when a second pane close refuses after the first closes", async () => {
+    await mountStandalone([fileTab({ id: "local", path: "README.md", content: "hello", saved: "hello" })]);
+    const requests = recordRequests(() => json({}));
+    let refuseSecond!: (value: string) => void;
+    vi.mocked(closeWindowRefusal)
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => new Promise((resolve) => { refuseSecond = resolve; }));
+
+    hostCommand("app.pane.kill");
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(closeWindowRefusal).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalledTimes(1));
+    refuseSecond(REFUSAL);
+    await drainPaneClose();
+
+    expect(discardWindowSession).toHaveBeenCalledTimes(1);
+    expect(sessionDeletes(requests)).toBe(0);
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+  test("closes an emptied window in a later pane-close wave on the same mount", async () => {
+    await mountStandalone([fileTab({ id: "first", path: "README.md", content: "hello", saved: "hello" })]);
+    const requests = recordRequests(() => json({}));
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(requestCloseWindow).toHaveBeenCalledTimes(1));
+    await drainPaneClose();
+    expect(discardWindowSession).toHaveBeenCalledTimes(1);
+
+    resetLayout([terminalTab({ id: "second", terminalSessionId: "sess-2" })]);
+    await settle();
+    await seatedGhostty();
+    vi.clearAllMocks();
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    removeExplicitlyClosedTerminalTab("second");
+    await drainPaneClose(4);
+    expect(hasAnyTab()).toBe(false);
+    expect(sessionDeletes(requests)).toBe(0);
+
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    await drainPaneClose();
+
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(sessionDeletes(requests)).toBe(1);
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
 
   test("keeps a standalone desktop window emptied by a remote apply open after a refused pane close", async () => {
