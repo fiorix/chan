@@ -633,6 +633,12 @@
     if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
       tab.keyboardProtocol.kitty.alternateFlags = 0;
       tab.keyboardProtocol.kitty.alternateStack = [];
+      // A fresh re-ask after a cut can reset from this same-generation
+      // snapshot. It must not restore the state just abandoned here.
+      if (keyboardProtocolBeforeReplay) {
+        keyboardProtocolBeforeReplay.kitty.alternateFlags = 0;
+        keyboardProtocolBeforeReplay.kitty.alternateStack = [];
+      }
     }
     pendingAlternateRecovery = false;
   }
