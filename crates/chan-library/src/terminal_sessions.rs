@@ -1976,14 +1976,13 @@ pub struct AttachHandle {
     /// continues its view too. Any other attach on the alternate screen
     /// replays nothing and gets [`ALT_SCREEN_ATTACH_PRELUDE`].
     pub continues_view: bool,
-    /// The client echoed a generation that is neither the live one nor the
-    /// one a lossy restore continues. Its screen is taken to show a program
-    /// this life never ran, so it gets a terminal reset ahead of this life's
-    /// session frame, as a live socket gets at a restart. That is most often
-    /// an earlier life's client; a client of the process from before a lossy
-    /// restore and a further restore gets the reset too, while its program
-    /// may still run.
-    pub stale_generation: bool,
+    /// The client's echoed generation requires replacing its kept view:
+    /// another life, or the predecessor of a lossy restore whose whole ring
+    /// cannot be appended to that view. The route resets the terminal ahead
+    /// of the session frame, even for zero missed bytes. A lossy predecessor
+    /// with no replay bytes, whether its ring is empty or its alternate-
+    /// screen replay is skipped, keeps its view without this reset.
+    pub replaces_view: bool,
 }
 
 impl AttachHandle {
@@ -3557,7 +3556,11 @@ impl Registry {
     /// its view ([`AttachHandle::continues_view`]). Any other generation
     /// replays from the start: the generation of the process a lossy
     /// restore came from with a missed count when its cursor is past the
-    /// restore, and any other one marked [`AttachHandle::stale_generation`].
+    /// restore. That predecessor with a cursor, and every other non-live
+    /// generation, are marked [`AttachHandle::replaces_view`] to replace
+    /// the kept view, except a lossy predecessor with no replay bytes:
+    /// an empty ring or a skipped alternate-screen replay. A predecessor
+    /// without a cursor is fresh.
     /// A cursor past the ring's end also replays from the start, with a
     /// missed count. The resume is chosen against the session the attach
     /// takes, so a restart after that choice reaches the handle as
@@ -6478,6 +6481,9 @@ impl Session {
             // a cursor the ring has moved past, or a lossy-restore client's
             // cursor ahead of what the restore kept. A fresh view, dialed
             // at 0, has no such screen.
+            // TerminalTab.svelte's session-frame `reconciles` mirrors this
+            // classification, including a live socket's recovery. Change
+            // both predicates together when the resume rules change.
             let reconciles = missed_bytes > 0
                 && match resume {
                     Resume::Live(_) => true,
@@ -6540,6 +6546,12 @@ impl Session {
             .lock()
             .expect("terminal tmux gate poisoned")
             .subscribe();
+        let replaces_view = match resume {
+            Resume::OtherLife => true,
+            #[cfg(target_os = "linux")]
+            Resume::PastLossyRestore { .. } => !replay.is_empty(),
+            _ => false,
+        };
         AttachHandle {
             id: self.id.clone(),
             session: self,
@@ -6562,7 +6574,7 @@ impl Session {
             mode_reassert,
             replay_screen,
             continues_view: matches!(resume, Resume::Live(_)),
-            stale_generation: matches!(resume, Resume::OtherLife),
+            replaces_view,
         }
     }
 
@@ -13407,9 +13419,9 @@ mod tests {
             mismatched.replay.concat().len() > matched.replay.concat().len(),
             "a mismatched generation must replay more (full ring) than the matched delta"
         );
-        assert!(!matched.stale_generation, "the live generation resumes");
+        assert!(!matched.replaces_view, "the live generation resumes");
         assert!(
-            mismatched.stale_generation,
+            mismatched.replaces_view,
             "another generation is an earlier life's view, which needs a reset"
         );
         registry.close_all(CloseReason::Shutdown);
@@ -16768,6 +16780,146 @@ mod tests {
             (import, pair)
         }
 
+        fn assert_lossy_restore_replaces_view(since: u64) {
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            let tail = b"\x1b[>8uretained row\r\n";
+            let (import, _pair) = ringless_import("replace-view", 5, tail);
+            let report = registry.restore_fdstore_sessions(vec![import]);
+            assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+            let handle = registry
+                .get_or_create_for_ws(
+                    Some("replace-view"),
+                    Some(since),
+                    opts(Some("w1"), None),
+                    TerminalPlacement::default(),
+                    Some(5),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(handle.generation, 5);
+            assert_eq!(handle.replay.concat(), tail);
+            assert_eq!(handle.seq, tail.len() as u64);
+            assert_eq!(handle.missed_bytes, since.saturating_sub(handle.seq));
+            assert!(!handle.continues_view);
+            assert!(
+                handle.replaces_view,
+                "a lossy predecessor's whole-ring answer must reset the kept view"
+            );
+        }
+
+        #[test]
+        fn restore_view_reset_preserves_a_skipped_alternate_screen_replay() {
+            for since in [6, 29, 40] {
+                let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+                let tail = b"history row\r\n\x1b[?1049h\x1b[>8utui";
+                let (mut import, _pair) = ringless_import("alternate-view", 5, tail);
+                import.meta.alt_screen = true;
+                let report = registry.restore_fdstore_sessions(vec![import]);
+                assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+                let handle = registry
+                    .get_or_create_for_ws(
+                        Some("alternate-view"),
+                        Some(since),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        Some(5),
+                        None,
+                    )
+                    .unwrap();
+                assert_ne!(handle.generation, 5);
+                assert!(handle.alt_screen);
+                assert!(handle.replay.is_empty());
+                assert_eq!(handle.seq, tail.len() as u64);
+                assert_eq!(handle.missed_bytes, 0);
+                assert!(!handle.continues_view);
+                assert!(
+                    !handle.replaces_view,
+                    "skipping alternate-screen replay must preserve the kept view and keyboard modes"
+                );
+            }
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_past_the_restored_bound() {
+            assert_lossy_restore_replaces_view(40);
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_at_the_restored_bound() {
+            assert_lossy_restore_replaces_view(b"\x1b[>8uretained row\r\n".len() as u64);
+        }
+
+        #[test]
+        fn restore_view_reset_replaces_a_cursor_before_the_restored_bound() {
+            assert_lossy_restore_replaces_view(6);
+        }
+
+        #[test]
+        fn restore_view_reset_preserves_an_empty_restored_ring() {
+            let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+            let (import, _pair) = ringless_import("empty-restored-view", 5, b"");
+            let report = registry.restore_fdstore_sessions(vec![import]);
+            assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+            let handle = registry
+                .get_or_create_for_ws(
+                    Some("empty-restored-view"),
+                    Some(8),
+                    opts(Some("w1"), None),
+                    TerminalPlacement::default(),
+                    Some(5),
+                    None,
+                )
+                .unwrap();
+            assert_ne!(handle.generation, 5);
+            assert!(handle.replay.is_empty());
+            assert_eq!(handle.seq, 0);
+            assert_eq!(handle.missed_bytes, 8);
+            assert!(
+                !handle.replaces_view,
+                "an empty restored ring has no replay to replace the kept view"
+            );
+        }
+
+        #[test]
+        fn restore_view_reset_preserves_exact_and_current_generation_resumes() {
+            for sealed in [false, true] {
+                let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+                let tail = b"\x1b[>8uretained row\r\n";
+                let (mut import, _pair) = ringless_import("preserve-view", 5, tail);
+                import.sealed_manifest = sealed;
+                let report = registry.restore_fdstore_sessions(vec![import]);
+                assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+                let fresh = registry
+                    .get_or_create_for_ws(
+                        Some("preserve-view"),
+                        Some(0),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert!(!fresh.replaces_view, "a fresh view has no kept screen");
+                let generation = fresh.generation;
+                assert_eq!(generation == 5, sealed);
+                drop(fresh);
+                let resumed = registry
+                    .get_or_create_for_ws(
+                        Some("preserve-view"),
+                        Some(tail.len() as u64),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        Some(generation),
+                        None,
+                    )
+                    .unwrap();
+                assert!(resumed.continues_view);
+                assert!(!resumed.replaces_view);
+                assert_eq!(resumed.missed_bytes, 0);
+                assert!(resumed.replay.is_empty());
+            }
+        }
+
         // Activation gives every session restored without a ring file its
         // ring file and commits the manifest once. The first boot after an
         // upgrade restores every session that way, and a commit per session
@@ -17589,8 +17741,8 @@ mod tests {
                 "the notice counts the bytes past the restore"
             );
             assert!(
-                !ahead.stale_generation,
-                "the restore continues the previous process's program, so its view keeps its screen"
+                ahead.replaces_view,
+                "the whole-ring answer replaces the previous process's kept view"
             );
             drop(ahead);
 
@@ -17625,10 +17777,9 @@ mod tests {
             );
         }
 
-        // A client of the process a lossy restore came from keeps the screen
-        // that process sent it. Past the restore it parsed bytes this process
-        // never had, which can hold the reset of a mode its screen still
-        // shows, so it gets the suffix a live recovery gets; at or before the
+        // A client past the restore parsed bytes this process never had,
+        // which can hold a mode reset missing from its reconstructed view,
+        // so it gets the suffix a live recovery gets. At or before the
         // restore, and with no cursor, nothing it parsed is missing.
         #[test]
         fn a_lossy_restore_client_gets_the_recovery_suffix_only_past_the_restore() {
@@ -17669,7 +17820,7 @@ mod tests {
                 "a cursor past the restore names the screen the restored bytes, which switch \
                  none, leave"
             );
-            assert!(!ahead.stale_generation);
+            assert!(ahead.replaces_view);
             drop(ahead);
 
             let behind = resume(Some(800));
@@ -17686,7 +17837,7 @@ mod tests {
                 behind.replay_screen, None,
                 "a cursor the restore honours names no screen"
             );
-            assert!(!behind.stale_generation);
+            assert!(behind.replaces_view);
             drop(behind);
 
             let bare = resume(None);
@@ -17697,7 +17848,7 @@ mod tests {
                 "the lossy-restore generation with no cursor gets the enables-only prelude"
             );
             assert!(
-                !bare.stale_generation,
+                !bare.replaces_view,
                 "the lossy-restore generation with no cursor is not an earlier life's"
             );
             assert_eq!(bare.replay_screen, None, "no cursor names no screen");

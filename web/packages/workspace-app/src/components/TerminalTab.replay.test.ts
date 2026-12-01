@@ -133,7 +133,11 @@ describe("a cut replay on the real parser", () => {
     expect(before, "the program negotiated its keyboard modes").not.toEqual(initial);
     resetTerminals();
     const [tab] = seatTerminals([
-      terminalTab({ terminalSessionId: SESSION, keyboardProtocol: JSON.parse(JSON.stringify(before)) }),
+      terminalTab({
+        terminalSessionId: SESSION,
+        keyboardProtocol: JSON.parse(JSON.stringify(before)),
+        keyboardProtocolGeneration: negotiating!.keyboardProtocolGeneration,
+      }),
     ]);
     await mountGhosttyTerminal(TerminalTab, tab!);
     const protocol = tab!.keyboardProtocol!;
