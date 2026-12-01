@@ -1,5 +1,5 @@
 <figure class="inline-shot" id="editor-walkthrough">
-  <div class="shot-placeholder-frame" data-shot="editor-open" data-shot-kind="clip">clip to capture<small>a workspace terminal runs cs open notes/plan.md; the note opens rendered in a tab beside it; typing "## Next steps" becomes a heading as it is typed</small></div>
+  <div class="shot-placeholder-frame" data-shot="editor-open" data-shot-kind="clip">clip to capture<small>a workspace terminal runs cs open notes/plan.md --focus; the note opens rendered in a selected tab beside it; typing "## Next steps" becomes a heading as it is typed</small></div>
   <figcaption>A Markdown file opened from a terminal, rendered as you type.</figcaption>
 </figure>
 
@@ -24,7 +24,7 @@
       </thead>
       <tbody>
         <tr><td>The file browser</td><td>Double-click a file, or select it and press <kbd>Enter</kbd>.</td></tr>
-        <tr><td>A terminal</td><td><code>cs open path/to/file</code> opens it in the same window.</td></tr>
+        <tr><td>A terminal</td><td><code>cs open path/to/file</code> opens it in the same window behind the active tab; add <code>--focus</code> to select the editor.</td></tr>
         <tr><td>Search, or a document</td><td>Choose a result, or follow a link.</td></tr>
         <tr><td>Outside chan</td><td><code>chan-edit FILE</code>; see <a href="/manual/standalone/#commands">Standalone commands</a>.</td></tr>
       </tbody>
