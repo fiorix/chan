@@ -1008,10 +1008,20 @@ impl SocketKeepaliveSnapshot {
 }
 
 #[cfg(test)]
+#[derive(Clone)]
+enum TestResolution {
+    Addresses(Vec<IpAddr>),
+    Error(io::ErrorKind),
+    Pending,
+}
+
+#[cfg(test)]
 struct TestHooks {
     current_kill: Mutex<Option<oneshot::Sender<()>>>,
     before_bind_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     before_accept_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    after_policy_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    before_resolved_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     accept_errors: watch::Sender<usize>,
     accept_entries: watch::Sender<usize>,
     accepted_count: AtomicUsize,
@@ -1022,6 +1032,7 @@ struct TestHooks {
     accepted_keepalives: Mutex<Vec<SocketKeepaliveSnapshot>>,
     direct_keepalives: Mutex<Vec<SocketKeepaliveSnapshot>>,
     tunnel_keepalives: Mutex<Vec<(Option<Duration>, Option<Duration>)>>,
+    lookups: Mutex<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -1031,6 +1042,8 @@ impl TestHooks {
             current_kill: Mutex::new(None),
             before_bind_pause: Mutex::new(None),
             before_accept_pause: Mutex::new(None),
+            after_policy_pause: Mutex::new(None),
+            before_resolved_pause: Mutex::new(None),
             accept_errors: watch::channel(0).0,
             accept_entries: watch::channel(0).0,
             accepted_count: AtomicUsize::new(0),
@@ -1041,6 +1054,7 @@ impl TestHooks {
             accepted_keepalives: Mutex::new(Vec::new()),
             direct_keepalives: Mutex::new(Vec::new()),
             tunnel_keepalives: Mutex::new(Vec::new()),
+            lookups: Mutex::new(Vec::new()),
         }
     }
 
@@ -1082,6 +1096,26 @@ impl TestHooks {
             let _ = entered.send(());
             let _ = release.await;
         }
+    }
+
+    async fn maybe_pause_after_policy(&self) {
+        let pause = self.after_policy_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    async fn maybe_pause_before_resolved(&self) {
+        let pause = self.before_resolved_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    fn record_lookup(&self, name: &str) {
+        self.lookups.lock().push(name.to_owned());
     }
 
     fn note_bind_attempt(&self) {
@@ -1338,7 +1372,7 @@ struct Router {
     #[cfg(test)]
     hooks: Arc<TestHooks>,
     #[cfg(test)]
-    test_resolver: RwLock<HashMap<String, Vec<IpAddr>>>,
+    test_resolver: RwLock<HashMap<String, TestResolution>>,
 }
 
 struct Routing {
@@ -2199,6 +2233,8 @@ async fn connect(
     loopback_allowed: bool,
 ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
     let resolved = destination_policy(router, authority, local, loopback_allowed).await?;
+    #[cfg(test)]
+    router.hooks.maybe_pause_after_policy().await;
     let initial = match authority.host {
         Host::Ip(ip) => vec![SocketAddr::new(ip, authority.port)],
         Host::Name(_) => Vec::new(),
@@ -2238,6 +2274,8 @@ async fn connect(
             None => resolve_authority(router, name, authority.port).await?,
         },
     };
+    #[cfg(test)]
+    router.hooks.maybe_pause_before_resolved().await;
     connect_resolved_checked(
         router,
         attempt,
@@ -2384,13 +2422,32 @@ async fn destination_policy(
     Ok(resolved.filter(|_| matches!(&authority.host, Host::Name(_))))
 }
 
-async fn resolve_authority(_router: &Router, name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+async fn resolve_authority(
+    #[cfg_attr(not(test), allow(unused_variables))] router: &Router,
+    name: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
     #[cfg(test)]
-    if let Some(addresses) = _router.test_resolver.read().get(name).cloned() {
-        return Ok(addresses
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect());
+    {
+        router.hooks.record_lookup(name);
+        let entry = router
+            .test_resolver
+            .read()
+            .get(&name.to_ascii_lowercase())
+            .cloned();
+        if let Some(entry) = entry {
+            return match entry {
+                TestResolution::Addresses(addresses) => Ok(addresses
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()),
+                TestResolution::Error(kind) => Err(io::Error::new(
+                    kind,
+                    format!("test resolver failed for {name}"),
+                )),
+                TestResolution::Pending => std::future::pending().await,
+            };
+        }
     }
     Ok(tokio::net::lookup_host((name, port)).await?.collect())
 }
@@ -2802,10 +2859,55 @@ mod tests {
         }
 
         fn set_resolution_for_test(&self, name: &str, addresses: Vec<IpAddr>) {
+            self.router.test_resolver.write().insert(
+                name.to_ascii_lowercase(),
+                TestResolution::Addresses(addresses),
+            );
+        }
+
+        fn set_resolution_error_for_test(&self, name: &str, kind: io::ErrorKind) {
             self.router
                 .test_resolver
                 .write()
-                .insert(name.to_owned(), addresses);
+                .insert(name.to_ascii_lowercase(), TestResolution::Error(kind));
+        }
+
+        fn set_resolution_pending_for_test(&self, name: &str) {
+            self.router
+                .test_resolver
+                .write()
+                .insert(name.to_ascii_lowercase(), TestResolution::Pending);
+        }
+
+        fn lookups_for_test(&self, name: &str) -> usize {
+            self.test_hooks
+                .lookups
+                .lock()
+                .iter()
+                .filter(|seen| seen.eq_ignore_ascii_case(name))
+                .count()
+        }
+
+        fn total_lookups_for_test(&self) -> usize {
+            self.test_hooks.lookups.lock().len()
+        }
+
+        fn pause_next_connect_after_policy_for_test(
+            &self,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.test_hooks.after_policy_pause.lock() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+
+        fn pause_next_connect_before_resolved_for_test(
+            &self,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.test_hooks.before_resolved_pause.lock() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
         }
 
         fn try_acquire_permits_for_test(
@@ -8288,5 +8390,824 @@ mod tests {
         );
         assert_eq!(bypass_proxy.direct_keepalives_for_test().len(), 1);
         assert_eq!(bypass_proxy.tunnel_keepalives_for_test().len(), 1);
+    }
+
+    async fn send_raw_status(proxy: &ConnectProxy, request: &str) -> u16 {
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .expect("proxy response timed out")
+            .expect("proxy closed before response head");
+        status_of(&head)
+    }
+
+    #[tokio::test]
+    async fn mapped_name_never_triggers_host_lookup_or_hijack() {
+        let Pair { a, b, .. } = pair().await;
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("mapped.test", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        let own_port = proxy.local_addr().port();
+        let mut own_port_listener = b.listen(own_port).unwrap();
+        let mut other_listener = b.listen(0).unwrap();
+        let other_port = other_listener.port();
+
+        // Even when the host resolver answers a non-tunnel address, mapped
+        // requests never ask the host resolver in either switch mode or on the
+        // proxy's own port.
+        proxy.set_resolution_for_test("mapped.test", vec!["127.0.0.2".parse().unwrap()]);
+        through_tunnel(
+            &proxy,
+            &format!("mapped.test:{other_port}"),
+            &mut other_listener,
+        )
+        .await;
+        assert_eq!(proxy.lookups_for_test("mapped.test"), 0);
+
+        through_tunnel(
+            &proxy,
+            &format!("mapped.test:{own_port}"),
+            &mut own_port_listener,
+        )
+        .await;
+        assert_eq!(proxy.lookups_for_test("mapped.test"), 0);
+
+        proxy.set_loopback_allowed(false);
+        through_tunnel(
+            &proxy,
+            &format!("mapped.test:{other_port}"),
+            &mut other_listener,
+        )
+        .await;
+        assert_eq!(proxy.lookups_for_test("mapped.test"), 0);
+
+        // Hostile or local host-resolver answers (loopback, 0.0.0.0, listener
+        // address) must never refuse a tunnel route mapped to B_ADDR.
+        let hostile_ips: [IpAddr; 3] = [
+            "127.0.0.1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            proxy.local_addr().ip(),
+        ];
+        for ip in hostile_ips {
+            proxy.set_resolution_for_test("mapped.test", vec![ip]);
+            proxy.set_loopback_allowed(false);
+            through_tunnel(
+                &proxy,
+                &format!("mapped.test:{other_port}"),
+                &mut other_listener,
+            )
+            .await;
+            through_tunnel(
+                &proxy,
+                &format!("mapped.test:{own_port}"),
+                &mut own_port_listener,
+            )
+            .await;
+            proxy.set_loopback_allowed(true);
+            through_tunnel(
+                &proxy,
+                &format!("mapped.test:{own_port}"),
+                &mut own_port_listener,
+            )
+            .await;
+            assert_eq!(proxy.lookups_for_test("mapped.test"), 0, "ip={ip}");
+        }
+
+        // A host resolver that never answers must not delay a tunnel request.
+        proxy.set_resolution_pending_for_test("mapped.test");
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            through_tunnel(
+                &proxy,
+                &format!("mapped.test:{other_port}"),
+                &mut other_listener,
+            )
+            .await;
+            through_tunnel(
+                &proxy,
+                &format!("mapped.test:{own_port}"),
+                &mut own_port_listener,
+            )
+            .await;
+        }
+        assert_eq!(proxy.total_lookups_for_test(), 0);
+
+        // A route mapped to loopback is still judged by its configured
+        // addresses directly in destination_policy with zero host lookups.
+        let (full_tunnel, _peer) = full_route_tunnel().await;
+        let loopback_mapped = ConnectProxy::bind_routed(
+            vec![(
+                "loop".into(),
+                mapped(full_tunnel, vec![host("mapped-loop.test", &["127.0.0.1"])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        loopback_mapped.set_resolution_pending_for_test("mapped-loop.test");
+        let err = destination_policy(
+            &loopback_mapped.router,
+            &Authority {
+                host: Host::Name("mapped-loop.test".into()),
+                port: 9,
+            },
+            loopback_mapped.local_addr(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ConnectFailure::LoopbackDisabled), "{err:?}");
+        let err = destination_policy(
+            &loopback_mapped.router,
+            &Authority {
+                host: Host::Name("mapped-loop.test".into()),
+                port: loopback_mapped.local_addr().port(),
+            },
+            loopback_mapped.local_addr(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ConnectFailure::SelfTarget), "{err:?}");
+        assert_eq!(loopback_mapped.total_lookups_for_test(), 0);
+    }
+
+    #[tokio::test]
+    async fn protected_name_is_refused_before_dns_in_all_modes() {
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        proxy
+            .replace_protected_routes(
+                Vec::new(),
+                protection(&["prot.test", "*.sub.prot.test"], &[]),
+            )
+            .unwrap()
+            .wait()
+            .await;
+        proxy.set_resolution_for_test("prot.test", vec!["127.0.0.1".parse().unwrap()]);
+        proxy.set_resolution_pending_for_test("a.sub.prot.test");
+        let own_port = proxy.local_addr().port();
+
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            for port in [9u16, own_port] {
+                for name in ["prot.test", "prot.test.", "a.sub.prot.test"] {
+                    for request in [
+                        format!("CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n"),
+                        format!(
+                            "GET http://{name}:{port}/ HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n"
+                        ),
+                    ] {
+                        assert_eq!(
+                            send_raw_status(&proxy, &request).await,
+                            502,
+                            "allowed={allowed}, port={port}, name={name}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            proxy.total_lookups_for_test(),
+            0,
+            "protected names must never trigger host DNS"
+        );
+
+        // When the loopback bypass exempts `localhost`, it is still allowed
+        // while the switch is on and refused with 403 (and no lookup) while off.
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let bypass = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        bypass
+            .replace_protected_routes(Vec::new(), protection(&["localhost"], &[]))
+            .unwrap()
+            .wait()
+            .await;
+        bypass.set_resolution_for_test("localhost", vec!["127.0.0.1".parse().unwrap()]);
+        let (mut client, mut server) =
+            open_direct_at(&bypass, &format!("localhost:{target_port}"), &target).await;
+        ping(&mut client, &mut server).await;
+        assert_eq!(bypass.lookups_for_test("localhost"), 1);
+
+        bypass.set_loopback_allowed(false);
+        assert_eq!(
+            send_raw_status(
+                &bypass,
+                &format!("CONNECT localhost:{target_port} HTTP/1.1\r\nHost: localhost:{target_port}\r\n\r\n"),
+            )
+            .await,
+            403
+        );
+        assert_eq!(bypass.lookups_for_test("localhost"), 1);
+    }
+
+    #[tokio::test]
+    async fn literal_localhost_is_refused_before_dns_even_when_resolver_fails() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        proxy.set_resolution_error_for_test("localhost", io::ErrorKind::NotFound);
+        proxy.set_resolution_error_for_test("localhost.", io::ErrorKind::NotFound);
+        let own_port = proxy.local_addr().port();
+
+        proxy.set_loopback_allowed(false);
+        for name in ["localhost", "LOCALHOST", "LocalHost."] {
+            for request in [
+                format!("CONNECT {name}:9 HTTP/1.1\r\nHost: {name}:9\r\n\r\n"),
+                format!("GET http://{name}:9/ HTTP/1.1\r\nHost: {name}:9\r\n\r\n"),
+            ] {
+                assert_eq!(
+                    send_raw_status(&proxy, &request).await,
+                    403,
+                    "failing resolver must not turn 403 into 502 for {name}"
+                );
+            }
+        }
+
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            for name in ["localhost", "LOCALHOST", "LocalHost."] {
+                for request in [
+                    format!(
+                        "CONNECT {name}:{own_port} HTTP/1.1\r\nHost: {name}:{own_port}\r\n\r\n"
+                    ),
+                    format!(
+                        "GET http://{name}:{own_port}/ HTTP/1.1\r\nHost: {name}:{own_port}\r\n\r\n"
+                    ),
+                ] {
+                    assert_eq!(
+                        send_raw_status(&proxy, &request).await,
+                        508,
+                        "allowed={allowed}, name={name}"
+                    );
+                }
+            }
+        }
+        assert_eq!(proxy.total_lookups_for_test(), 0);
+    }
+
+    #[tokio::test]
+    async fn origin_form_and_options_star_judge_literal_host_without_lookup() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let own_port = proxy.local_addr().port();
+        proxy.set_resolution_for_test("origin.test", vec!["127.0.0.1".parse().unwrap()]);
+        proxy.set_resolution_for_test("own.test", vec![proxy.local_addr().ip()]);
+        proxy.set_resolution_pending_for_test("hang.test");
+        proxy.set_resolution_error_for_test("localhost", io::ErrorKind::NotFound);
+        proxy.set_resolution_error_for_test("localhost.", io::ErrorKind::NotFound);
+
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            for target in ["GET / HTTP/1.1", "OPTIONS * HTTP/1.1"] {
+                for host in [
+                    "origin.test:9".to_owned(),
+                    format!("own.test:{own_port}"),
+                    "hang.test:9".to_owned(),
+                    format!("hang.test:{own_port}"),
+                ] {
+                    let request = format!("{target}\r\nHost: {host}\r\n\r\n");
+                    assert_eq!(
+                        send_raw_status(&proxy, &request).await,
+                        400,
+                        "allowed={allowed}, request={request:?}"
+                    );
+                }
+                for host in [
+                    proxy.local_addr().to_string(),
+                    format!("0.0.0.0:{own_port}"),
+                    format!("[::]:{own_port}"),
+                    format!("[::ffff:127.0.0.1]:{own_port}"),
+                    format!("localhost:{own_port}"),
+                    format!("LocalHost.:{own_port}"),
+                ] {
+                    let request = format!("{target}\r\nHost: {host}\r\n\r\n");
+                    assert_eq!(
+                        send_raw_status(&proxy, &request).await,
+                        508,
+                        "allowed={allowed}, request={request:?}"
+                    );
+                }
+                for host in [
+                    "127.0.0.1:9",
+                    "[::1]:9",
+                    "0.0.0.0:9",
+                    "localhost:9",
+                    "LocalHost.:9",
+                ] {
+                    let request = format!("{target}\r\nHost: {host}\r\n\r\n");
+                    let expected = if allowed { 400 } else { 403 };
+                    assert_eq!(
+                        send_raw_status(&proxy, &request).await,
+                        expected,
+                        "allowed={allowed}, request={request:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(proxy.total_lookups_for_test(), 0);
+    }
+
+    #[tokio::test]
+    async fn route_and_policy_transitions_between_steps_never_bypass_checks() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+
+        // 1. Mapped -> Unmapped between policy and select (resolves to loopback, switch off).
+        {
+            let Pair { a, .. } = pair().await;
+            let proxy = ConnectProxy::bind_routed(
+                vec![("gw".into(), mapped(a, vec![host("trans.test", &[B_ADDR])]))],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("trans.test", vec!["127.0.0.1".parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(
+                            format!("CONNECT trans.test:{target_port} HTTP/1.1\r\n\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            assert_eq!(proxy.lookups_for_test("trans.test"), 0);
+            assert!(proxy.remove_route("gw"));
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            assert_eq!(proxy.lookups_for_test("trans.test"), 1);
+            assert!(timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err());
+        }
+
+        // 2. Mapped -> Unmapped between policy and select (resolves to own addr on own port).
+        {
+            let Pair { a, .. } = pair().await;
+            let proxy = ConnectProxy::bind_routed(
+                vec![(
+                    "gw".into(),
+                    mapped(a, vec![host("own-trans.test", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            let own_port = proxy.local_addr().port();
+            proxy.set_resolution_for_test("own-trans.test", vec![proxy.local_addr().ip()]);
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(
+                            format!("CONNECT own-trans.test:{own_port} HTTP/1.1\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            assert!(proxy.remove_route("gw"));
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 508);
+            assert_eq!(proxy.lookups_for_test("own-trans.test"), 1);
+        }
+
+        // 3. Mapped `localhost` -> Unmapped between policy and select with failing resolver.
+        {
+            let Pair { a, .. } = pair().await;
+            let proxy = ConnectProxy::bind_routed(
+                vec![("gw".into(), mapped(a, vec![host("localhost", &[B_ADDR])]))],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_error_for_test("localhost", io::ErrorKind::NotFound);
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(
+                            format!("CONNECT localhost:{target_port} HTTP/1.1\r\n\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            assert!(proxy.remove_route("gw"));
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            assert_eq!(proxy.lookups_for_test("localhost"), 0);
+        }
+
+        // 4. Protected -> Unprotected between policy and select (resolves to loopback, switch off).
+        {
+            let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+            proxy
+                .replace_protected_routes(Vec::new(), protection(&["unprot.test"], &[]))
+                .unwrap()
+                .wait()
+                .await;
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("unprot.test", vec!["127.0.0.1".parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(
+                            format!("CONNECT unprot.test:{target_port} HTTP/1.1\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            assert_eq!(proxy.lookups_for_test("unprot.test"), 0);
+            proxy
+                .replace_protected_routes(Vec::new(), ProtectedDestinations::default())
+                .unwrap()
+                .wait()
+                .await;
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            assert_eq!(proxy.lookups_for_test("unprot.test"), 1);
+            assert!(timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err());
+        }
+
+        // 5. Unmapped -> Mapped-to-loopback between policy and select (kills s-no-recheck-in-connect).
+        {
+            let (full_tunnel, peer) = full_route_tunnel().await;
+            let proxy = ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap();
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("now-mapped.test", vec![B_ADDR.parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT now-mapped.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .add_route(
+                    "loop",
+                    mapped(full_tunnel, vec![host("now-mapped.test", &["127.0.0.1"])]),
+                )
+                .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            let mut buf = [0u8; 64];
+            assert!(timeout(Duration::from_millis(50), peer.recv(&mut buf))
+                .await
+                .is_err());
+        }
+
+        // 6. Mapped (safe) -> Mapped (loopback) between policy and select.
+        {
+            let Pair { a, .. } = pair().await;
+            let (full_tunnel, peer) = full_route_tunnel().await;
+            let proxy = ConnectProxy::bind_routed(
+                vec![("gw".into(), mapped(a, vec![host("swap.test", &[B_ADDR])]))],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_pending_for_test("swap.test");
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT swap.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .replace_route(
+                    "gw",
+                    mapped(full_tunnel, vec![host("swap.test", &["127.0.0.1"])]),
+                )
+                .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            assert_eq!(proxy.lookups_for_test("swap.test"), 0);
+            let mut buf = [0u8; 64];
+            assert!(timeout(Duration::from_millis(50), peer.recv(&mut buf))
+                .await
+                .is_err());
+        }
+
+        // 7. Mapped -> Protected and Unmapped -> Protected between policy and select.
+        {
+            let Pair { a, .. } = pair().await;
+            let proxy = Arc::new(
+                ConnectProxy::bind_routed(
+                    vec![(
+                        "gw".into(),
+                        mapped(a, vec![host("to-prot.test", &[B_ADDR])]),
+                    )],
+                    loopback(),
+                )
+                .await
+                .unwrap(),
+            );
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_pending_for_test("to-prot.test");
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT to-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .replace_protected_routes(Vec::new(), protection(&["to-prot.test"], &[]))
+                .unwrap()
+                .wait()
+                .await;
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
+            assert_eq!(proxy.lookups_for_test("to-prot.test"), 0);
+
+            proxy.set_resolution_for_test("unmapped-to-prot.test", vec![B_ADDR.parse().unwrap()]);
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT unmapped-to-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .replace_protected_routes(
+                    Vec::new(),
+                    protection(&["to-prot.test", "unmapped-to-prot.test"], &[]),
+                )
+                .unwrap()
+                .wait()
+                .await;
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
+        }
+
+        // 8. Protected -> Mapped (safe connects; loopback refuses 403), both with zero lookups.
+        {
+            let Pair { a, b, .. } = pair().await;
+            let mut listener = b.listen(0).unwrap();
+            let port = listener.port();
+            let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+            proxy
+                .replace_protected_routes(Vec::new(), protection(&["prot-map.test"], &[]))
+                .unwrap()
+                .wait()
+                .await;
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_pending_for_test("prot-map.test");
+
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(
+                            format!("CONNECT prot-map.test:{port} HTTP/1.1\r\n\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    (status_of(&head), client)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .replace_protected_routes(
+                    vec![(
+                        "gw".into(),
+                        mapped(a, vec![host("prot-map.test", &[B_ADDR])]),
+                    )],
+                    protection(&["prot-map.test"], &[]),
+                )
+                .unwrap()
+                .wait()
+                .await;
+            release.send(()).unwrap();
+            let (req_res, accepted) = timeout(WAIT, async { tokio::join!(req, listener.accept()) })
+                .await
+                .unwrap();
+            let (status, client) = req_res.unwrap();
+            assert_eq!(status, 200);
+            exchange(client, accepted.unwrap()).await;
+            assert_eq!(proxy.lookups_for_test("prot-map.test"), 0);
+
+            let (full_tunnel, peer) = full_route_tunnel().await;
+            proxy
+                .replace_protected_routes(Vec::new(), protection(&["prot-map.test"], &[]))
+                .unwrap()
+                .wait()
+                .await;
+            let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT prot-map.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .replace_protected_routes(
+                    vec![(
+                        "loop".into(),
+                        mapped(full_tunnel, vec![host("prot-map.test", &["127.0.0.1"])]),
+                    )],
+                    protection(&["prot-map.test"], &[]),
+                )
+                .unwrap()
+                .wait()
+                .await;
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            assert_eq!(proxy.lookups_for_test("prot-map.test"), 0);
+            let mut buf = [0u8; 64];
+            assert!(timeout(Duration::from_millis(50), peer.recv(&mut buf))
+                .await
+                .is_err());
+        }
+
+        // 9. Unmapped -> Mapped-to-loopback between select and connect_resolved_checked
+        //    (kills s-no-recheck-in-resolved).
+        {
+            let (full_tunnel, peer) = full_route_tunnel().await;
+            let proxy = ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap();
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("late-map.test", vec![B_ADDR.parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT late-map.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            proxy
+                .add_route(
+                    "loop",
+                    mapped(full_tunnel, vec![host("late-map.test", &["127.0.0.1"])]),
+                )
+                .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 403);
+            let mut buf = [0u8; 64];
+            assert!(timeout(Duration::from_millis(50), peer.recv(&mut buf))
+                .await
+                .is_err());
+        }
+
+        // 10. Unmapped -> Protected between select and connect_resolved_checked.
+        {
+            let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("late-prot.test", vec![B_ADDR.parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT late-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let head = timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    status_of(&head)
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            let retirement = proxy
+                .replace_protected_routes(Vec::new(), protection(&["late-prot.test"], &[]))
+                .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
+            timeout(WAIT, retirement.wait()).await.unwrap();
+        }
     }
 }
