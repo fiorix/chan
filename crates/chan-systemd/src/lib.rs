@@ -9,6 +9,17 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// The process that receives systemd's startup environment.
+///
+/// A chan AppImage may leave its runtime as the parent while this server
+/// inherits the runtime's watchdog and fd-store descriptors. Discovery only
+/// admits that parent when its executable is the caller-verified AppImage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessSupervision {
+    #[cfg(target_os = "linux")]
+    runtime_parent: Option<u32>,
+}
+
 /// The `FileDescriptorStoreMax` the canonical unit renders: two stored fds,
 /// a PTY master and its ring file, for each of 512 parked terminals.
 pub const DEVSERVER_FDSTORE_MAX: usize = 1024;
@@ -39,6 +50,7 @@ pub enum DevserverUnitClass {
 pub struct DevserverUnit {
     exec_start: String,
     environment: Vec<String>,
+    appimage_runtime: bool,
 }
 
 impl DevserverUnit {
@@ -46,7 +58,14 @@ impl DevserverUnit {
         Self {
             exec_start: exec_start.into(),
             environment: Vec::new(),
+            appimage_runtime: false,
         }
+    }
+
+    /// Allow AppImage child notifications and wait for its graceful stop.
+    pub fn with_appimage_runtime(mut self) -> Self {
+        self.appimage_runtime = true;
+        self
     }
 
     /// Add one already-escaped `NAME=value` assignment in emission order.
@@ -110,6 +129,7 @@ impl DevserverUnit {
         let installed = canonical_unit(installed);
         let recognized = [
             DevserverUnitProfile::Current,
+            DevserverUnitProfile::DirectStopLegacy,
             DevserverUnitProfile::WatchdogLegacy,
             DevserverUnitProfile::NotifyLegacy,
         ]
@@ -163,6 +183,9 @@ impl DevserverUnit {
         Some(Self {
             exec_start: exec_start?,
             environment,
+            appimage_runtime: installed
+                .lines()
+                .any(|line| line.trim() == "NotifyAccess=all"),
         })
     }
 
@@ -173,9 +196,15 @@ impl DevserverUnit {
              After=network.target\n\
              \n\
              [Service]\n\
-             Type=notify\n\
-             NotifyAccess=main\n",
+             Type=notify\n",
         );
+        // An AppImage runtime may fork, leaving the notifying server outside
+        // MainPID. `all` admits any process in this user's service cgroup.
+        unit.push_str(if self.appimage_runtime {
+            "NotifyAccess=all\n"
+        } else {
+            "NotifyAccess=main\n"
+        });
         unit.push_str(&format!("FileDescriptorStoreMax={fdstore_max}\n"));
         unit.push_str("KillMode=process\n");
         for assignment in &self.environment {
@@ -186,7 +215,17 @@ impl DevserverUnit {
         unit.push_str("ExecStart=");
         unit.push_str(&self.exec_start);
         unit.push('\n');
-        if profile == DevserverUnitProfile::Current {
+        if self.appimage_runtime && profile == DevserverUnitProfile::Current {
+            // systemd does not wait for an alien MainPID after signaling it.
+            // A synchronous control child gives the server time to seal its
+            // parked terminals before the manager's final kill step.
+            unit.push_str(APPIMAGE_EXEC_STOP);
+            unit.push_str("\nTimeoutStopSec=40s\n");
+        }
+        if matches!(
+            profile,
+            DevserverUnitProfile::Current | DevserverUnitProfile::DirectStopLegacy
+        ) {
             unit.push_str("TimeoutStartSec=10min\n");
         }
         unit.push_str("Restart=on-failure\n");
@@ -227,6 +266,7 @@ pub fn service_search_path(search_path: &OsStr) -> Option<String> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DevserverUnitProfile {
     Current,
+    DirectStopLegacy,
     WatchdogLegacy,
     NotifyLegacy,
 }
@@ -277,6 +317,10 @@ fn is_chan_devserver_exec(exec_start: &str) -> bool {
     })
 }
 
+// Dollars are escaped for systemd so the shell reads the runtime MAINPID.
+// Thirty one-second polls leave headroom below this unit's forty-second stop timeout.
+const APPIMAGE_EXEC_STOP: &str = r#"ExecStop=/bin/sh -c 'case "$$MAINPID" in ""|0|1|*[!0-9]*) exit 0;; esac; kill -TERM "$$MAINPID" 2>/dev/null || exit 0; n=0; while kill -0 "$$MAINPID" 2>/dev/null; do [ "$$n" -lt 30 ] || exit 1; /bin/sleep 1; n=$$((n + 1)); done'"#;
+
 /// The only `chan devserver` subcommand chan's own unit renderer emits.
 const DEVSERVER_EXEC_VERB: &str = "run";
 
@@ -326,6 +370,86 @@ mod unit_tests {
              [Install]\n\
              WantedBy=default.target\n"
         );
+    }
+
+    #[test]
+    fn appimage_unit_adds_notification_access_and_bounded_graceful_stop() {
+        let plain = DevserverUnit::new("/home/u/.local/bin/chan devserver run")
+            .with_environment("CHAN_HOME=/tmp/chan home")
+            .with_search_path(OsStr::new("/home/u/.local/bin:/usr/bin"));
+        let appimage = plain.clone().with_appimage_runtime();
+        assert_eq!(
+            appimage
+                .render()
+                .lines()
+                .filter(
+                    |line| !line.starts_with("ExecStop=") && !line.starts_with("TimeoutStopSec=")
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+            plain
+                .render()
+                .replace("NotifyAccess=main\n", "NotifyAccess=all\n")
+        );
+        let rendered = appimage.render();
+        assert!(rendered.contains("TimeoutStopSec=40s\n"));
+        assert_eq!(
+            rendered.lines().find(|line| line.starts_with("ExecStop=")),
+            Some(
+                r#"ExecStop=/bin/sh -c 'case "$$MAINPID" in ""|0|1|*[!0-9]*) exit 0;; esac; kill -TERM "$$MAINPID" 2>/dev/null || exit 0; n=0; while kill -0 "$$MAINPID" 2>/dev/null; do [ "$$n" -lt 30 ] || exit 1; /bin/sleep 1; n=$$((n + 1)); done'"#
+            ),
+        );
+        let old = rendered
+            .lines()
+            .filter(|line| !line.starts_with("ExecStop=") && !line.starts_with("TimeoutStopSec="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            appimage.classify_installed(&old),
+            DevserverUnitClass::KnownLegacy
+        );
+        for changed in [
+            rendered.replace("kill -TERM", "kill -KILL"),
+            rendered.replace("TimeoutStopSec=40s", "TimeoutStopSec=20s"),
+            format!("{rendered}ExecStop=/bin/true\n"),
+        ] {
+            assert_eq!(
+                appimage.classify_installed(&changed),
+                DevserverUnitClass::Foreign
+            );
+        }
+    }
+
+    #[test]
+    fn appimage_notify_access_migrates_in_both_directions() {
+        let plain = DevserverUnit::new("/home/u/.local/bin/chan devserver run");
+        let appimage = plain.clone().with_appimage_runtime();
+        for (desired, installed) in [(&appimage, &plain), (&plain, &appimage)] {
+            assert_eq!(
+                desired.classify_installed(&desired.render()),
+                DevserverUnitClass::Current
+            );
+            assert_eq!(
+                desired.classify_installed(&installed.render()),
+                DevserverUnitClass::KnownLegacy
+            );
+            for foreign in [
+                installed
+                    .render()
+                    .replace("NotifyAccess=", "NotifyAccess=exec\n#"),
+                format!("{}NotifyAccess=all\n", installed.render()),
+                installed
+                    .render()
+                    .replace("Restart=on-failure", "Restart=always"),
+            ] {
+                assert_eq!(
+                    desired.classify_installed(&foreign),
+                    DevserverUnitClass::Foreign,
+                    "{foreign}"
+                );
+            }
+        }
     }
 
     #[test]

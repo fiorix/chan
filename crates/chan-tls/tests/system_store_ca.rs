@@ -2,8 +2,8 @@
 //! `SSL_CERT_FILE` names holds a CA made for this run, `client_config()`
 //! reads it as the system store, and a full handshake with a server under
 //! that CA completes. macOS and Windows read no bundle: the platform
-//! verifier decides there.
-#![cfg(not(any(target_os = "macos", target_os = "windows")))]
+//! verifier decides there. Android reads its fixed system directories instead.
+#![cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
 
 mod support;
 

@@ -163,6 +163,7 @@ function loadedTerminalTab(): TerminalTab {
     richPromptHeight: 240,
     group: "ops",
     keyboardProtocol,
+    keyboardProtocolGeneration: 4,
     teamWorkPending: defaultTeamConfig(),
   } satisfies Required<TerminalTab>;
 }
@@ -269,6 +270,7 @@ const NOT_ARRIVING_WITHOUT_A_SESSION: Record<string, string> = {
   terminalSessionId: "the source holds none and the target starts a new shell",
   terminalEnvTabName: "it names a running session's environment, which the exit cleared",
   keyboardProtocol: "a session negotiated it, and the target starts a new one",
+  keyboardProtocolGeneration: "its protocol belongs to the session that ended",
   controlledTerminal: "it travels only with a live session, as the start command and environment it describes do not",
 };
 

@@ -4729,8 +4729,6 @@ export async function closeWindowFromLastPane(opts: {
     await closeEmptiedWindow(opts);
     return;
   }
-  // The server can echo our discard before either discard request responds.
-  markWindowClosePending();
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({
     reap: opts.movedOut === null,
@@ -4740,14 +4738,22 @@ export async function closeWindowFromLastPane(opts: {
     ? Promise.resolve()
     : closeCurrentLibraryWindow();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
+  const settled = Promise.race([
     Promise.allSettled([discarded, libraryDiscard]),
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, MOVE_OUT_DELETE_WAIT_MS);
     }),
   ]);
-  clearTimeout(timer);
-  markWindowClosed();
+  // Mark pending after starting the requests and before yielding, so a
+  // synchronous throw cannot strand the mark while a server echo still lands
+  // under it.
+  markWindowClosePending();
+  try {
+    await settled;
+  } finally {
+    clearTimeout(timer);
+    markWindowClosed();
+  }
   try {
     window.close();
   } catch {

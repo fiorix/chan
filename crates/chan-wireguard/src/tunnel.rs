@@ -117,7 +117,7 @@ struct Resolution {
 /// Observable driver progress published for tests, so waits can bound on
 /// driver ticks, completed handshakes and stack idleness rather than wall time.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 struct DriverProgress {
     ticks: u64,
     initiator_handshakes: u64,
@@ -393,11 +393,6 @@ impl Tunnel {
             let _ = task.await;
             *driver = None;
         }
-    }
-
-    #[cfg(test)]
-    fn progress(&self) -> DriverProgress {
-        *self.inner.progress.borrow()
     }
 
     #[cfg(test)]

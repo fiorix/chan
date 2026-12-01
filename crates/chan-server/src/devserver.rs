@@ -3285,7 +3285,9 @@ impl ServeLifetimeTasks {
 /// echoes the bind+token line, binds the management + discovery surfaces,
 /// and serves.
 pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow::Result<()> {
-    let fdstore_restore = fdstore::StartupRestore::take();
+    let supervision =
+        chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref());
+    let fdstore_restore = fdstore::StartupRestore::take(supervision);
 
     let store = DevserverStore::at(devserver_config_path());
     let mut persisted = store.load_for_start();
@@ -3314,6 +3316,7 @@ pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow:
             store,
             persisted,
             extension_runtime,
+            supervision,
         )
     })
     .await
@@ -3326,6 +3329,7 @@ async fn run_devserver_body(
     store: DevserverStore,
     persisted: PersistedConfig,
     extension_runtime: crate::ExtensionRuntime,
+    supervision: chan_systemd::ProcessSupervision,
 ) -> anyhow::Result<()> {
     let token = persisted.devserver_token.clone();
     let library_id = persisted.library_id.clone();
@@ -3553,7 +3557,7 @@ async fn run_devserver_body(
     };
     let notify_result = if ready {
         ready_banner.print();
-        fdstore::notify_ready()
+        fdstore::notify_ready(supervision)
     } else {
         Ok(())
     };
@@ -3562,7 +3566,7 @@ async fn run_devserver_body(
         let _ = signal_tx.send(true);
     }
     let watchdog_pings = (ready && notify_result.is_ok())
-        .then(|| fdstore::spawn_watchdog_pings(signal_tx.subscribe()));
+        .then(|| fdstore::spawn_watchdog_pings(signal_tx.subscribe(), supervision));
     // A restore that outlived READY's bound still owes the rest of what the
     // restart handed down and the parker's activation. They run once it has
     // ended, beside the serving arm, unless the devserver stops first: a
@@ -4938,6 +4942,105 @@ pub(crate) mod hung_root_support {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervision_ready_reaches_actual_server_notify_call() {
+        use std::process::Stdio;
+        use tokio::net::UnixDatagram;
+
+        let exe = std::env::current_exe().expect("test executable");
+        for appimage in [false, true] {
+            let root = tempfile::tempdir().expect("private server root");
+            for dir in ["home", "chan", "run", "tmp"] {
+                std::fs::create_dir(root.path().join(dir)).unwrap();
+            }
+            let socket_path = root.path().join("notify.sock");
+            let socket = UnixDatagram::bind(&socket_path).expect("private notify socket");
+            let mut command = tokio::process::Command::new(&exe);
+            command
+                .args([
+                    "--exact",
+                    "devserver::tests::supervision_ready_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path().join("home"))
+                .env("CHAN_HOME", root.path().join("chan"))
+                .env("XDG_RUNTIME_DIR", root.path().join("run"))
+                .env("TMPDIR", root.path().join("tmp"))
+                .env("CHAN_TEST_READY_CHILD", "1")
+                .env("NOTIFY_SOCKET", &socket_path)
+                // An exported ceiling avoids any call to the host user manager.
+                .env("FDSTORE", "1024")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if appimage {
+                // The caller and child are this executable: the real parent
+                // identity check and the server's own-image check both run.
+                command
+                    .env("APPIMAGE", &exe)
+                    .env("APPDIR", exe.parent().unwrap());
+            }
+            let mut child = command.spawn().expect("isolated server test process");
+            let pid = child.id().expect("child PID");
+            let mut buffer = [0; 256];
+            let received =
+                tokio::time::timeout(Duration::from_secs(30), socket.recv(&mut buffer)).await;
+            let mut extra = [0; 256];
+            let repeated = received.is_ok()
+                && tokio::time::timeout(Duration::from_millis(100), socket.recv(&mut extra))
+                    .await
+                    .is_ok();
+            // Reap before assertions too, so a failed notification check cannot
+            // leave its private server behind. No product children are started.
+            if child.try_wait().expect("child status").is_none() {
+                child
+                    .kill()
+                    .await
+                    .expect("stop isolated server test process");
+            }
+            child
+                .wait()
+                .await
+                .expect("reap isolated server test process");
+            let count = received
+                .expect("server did not announce readiness")
+                .expect("notify datagram");
+            let expected = if appimage {
+                format!("MAINPID={pid}\nREADY=1")
+            } else {
+                "READY=1".to_owned()
+            };
+            assert_eq!(&buffer[..count], expected.as_bytes(), "AppImage={appimage}");
+            assert!(!repeated, "server split or repeated readiness");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run only through the isolated parent notification test"]
+    async fn supervision_ready_child() {
+        assert_eq!(std::env::var("CHAN_TEST_READY_CHILD").as_deref(), Ok("1"));
+        let home = PathBuf::from(std::env::var_os("CHAN_HOME").expect("private home"));
+        let library = Library::open_at(home.join("config.toml")).expect("private library");
+        run_devserver(
+            library,
+            DevserverConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                host_label: "notify fixture".to_owned(),
+                tunnel: None,
+                listen: false,
+            },
+        )
+        .await
+        .expect("private devserver");
+        panic!("parent must observe readiness before stopping this child");
+    }
+
     #[tokio::test]
     async fn wireguard_start_does_not_wait_for_the_resolver() {
         use std::future::Future;
@@ -23260,7 +23363,8 @@ mod tests {
                     .remove("child_start_time");
             }
             write_manifest_file(home.path(), &manifest);
-            fdstore::StartupRestore::take().apply(&state);
+            fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default())
+                .apply(&state);
             let should_signal = boot_matches && start_matches && !legacy;
             if should_signal {
                 wait_child_dead(&mut child.0).await;
@@ -23400,7 +23504,8 @@ mod tests {
                 }),
             );
 
-            let restore = fdstore::StartupRestore::take();
+            let restore =
+                fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default());
             restore.apply(&state);
 
             wait_child_dead(&mut child).await;
@@ -23459,7 +23564,8 @@ mod tests {
                 }),
             );
 
-            let restore = fdstore::StartupRestore::take();
+            let restore =
+                fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default());
             restore.apply(&state);
 
             tokio::time::sleep(Duration::from_millis(150)).await;

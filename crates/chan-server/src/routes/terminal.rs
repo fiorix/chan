@@ -36,14 +36,13 @@ const DEFAULT_ROWS: u16 = 24;
 const MAX_COLS: u16 = 500;
 const MAX_ROWS: u16 = 200;
 
-/// RIS (ESC c), a full terminal reset, sent ahead of a session frame to a
-/// view whose screen is taken to show a program this life never ran. That
-/// is a view whose session is restarted in place, so the relaunched shell
-/// starts on a clean screen, and a dial whose generation is neither the
-/// live one nor the one a lossy restore continues, which its attach handle
-/// marks [`AttachHandle::stale_generation`]. A fresh SPA reattach gets a
-/// brand-new empty terminal; both of these views keep the terminal they
-/// have, so it is reset here to match.
+/// RIS (ESC c), a full reset ahead of a session frame when the kept view
+/// must be replaced: a live restart, another echoed life, or a lossy
+/// predecessor's whole-ring answer. The attach handle marks the latter
+/// two with [`AttachHandle::replaces_view`], even for zero missed bytes.
+/// A lossy predecessor with an empty ring or skipped alternate-screen
+/// replay gets none. This reset is outside seq, replay_bytes and ack
+/// progress; fresh dials without a generation receive no additional reset.
 const RESET_TERMINAL: &[u8] = b"\x1bc";
 
 #[derive(Debug, Default, Deserialize)]
@@ -1327,10 +1326,9 @@ async fn terminal_ws(
         opts.declared_size,
         opts.size_if_unset,
     );
-    // A client whose generation is neither the live one nor the one a
-    // lossy restore continues gets the reset a live socket gets at the
-    // restart: ahead of this life's session frame, outside its replay.
-    if session.stale_generation
+    // A kept view that cannot continue this answer needs a clean replay
+    // destination: reset before the session frame, outside raw accounting.
+    if session.replaces_view
         && socket
             .send(&session, Message::binary(RESET_TERMINAL))
             .await
@@ -5909,8 +5907,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_replay_bytes_after_import_counts_the_usable_ring() {
+    fn restored_replay_fixture(replay: &[u8], exact: bool) -> (Arc<AppState>, String, u64) {
         use chan_library::terminal_sessions::{FdStorePark, FdStoreParker, FdStoreSessionImport};
         use std::os::fd::{BorrowedFd, OwnedFd};
 
@@ -5939,7 +5936,6 @@ mod tests {
             fn changed(&self) {}
         }
 
-        let _gate = pty_test_lock();
         let original = crate::state::test_support::make_test_state(false);
         let store = Store::default();
         original
@@ -5960,7 +5956,6 @@ mod tests {
             })
             .expect("spawn parked terminal");
         let id = terminal.id().to_owned();
-        let replay = b"__IMPORTED__\xc3\xa9\x1b[?1h";
         assert!(original.terminal_sessions.inject_output(&id, replay));
         let mut entries = original.terminal_sessions.fdstore_manifest_sessions("test");
         assert_eq!(entries.len(), 1);
@@ -5977,14 +5972,14 @@ mod tests {
                     start_time: entry.child_start_time,
                 },
                 master_fd: fds.remove(&entry.fd_name).expect("parked PTY"),
-                ring_fd: Some(
+                ring_fd: exact.then(|| {
                     fds.remove(entry.ring_fd_name.as_ref().expect("ring name"))
-                        .expect("parked ring"),
-                ),
+                        .expect("parked ring")
+                }),
                 meta: entry.meta,
-                // A usable ring supplies replay independently of the manifest tail.
-                replay: Vec::new(),
-                sealed_manifest: true,
+                // An exact import reads the usable ring; a lossy import uses this tail.
+                replay: if exact { Vec::new() } else { replay.to_vec() },
+                sealed_manifest: exact,
             }
         };
         let state = crate::state::test_support::make_test_state(false);
@@ -5993,6 +5988,15 @@ mod tests {
             .restore_fdstore_sessions(vec![import]);
         assert_eq!(restored.restored, 1, "skipped: {:?}", restored.skipped);
         assert!(restored.abandoned_ring_fds.is_empty());
+        (state, id, terminal.generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_replay_bytes_after_import_counts_the_usable_ring() {
+        let _gate = pty_test_lock();
+        let replay = b"__IMPORTED__\xc3\xa9\x1b[?1h";
+        let (state, id, generation) = restored_replay_fixture(replay, true);
         let (address, server) = serve_terminal_route(state.clone()).await;
         let mut socket =
             dial_terminal(address, &format!("cols=80&rows=24&session={id}&since=0")).await;
@@ -6009,12 +6013,150 @@ mod tests {
         let WireFrame::Control(session) = &frames[0] else {
             unreachable!();
         };
-        assert_eq!(session["generation"].as_u64(), Some(terminal.generation));
+        assert_eq!(session["generation"].as_u64(), Some(generation));
         assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
         assert_eq!(session["missed_bytes"].as_u64(), Some(0));
         assert_eq!(session["replay_bytes"].as_u64(), Some(replay.len() as u64));
         state.terminal_sessions.close(&id, CloseReason::Explicit);
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_lossy_restore_prelude(replay: &[u8], since: u64) {
+        let (state, id, generation) = restored_replay_fixture(replay, false);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!("cols=80&rows=24&session={id}&since={since}&generation={generation}"),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+
+        let session_at = frames
+            .iter()
+            .position(|frame| frame.control_type() == Some("session"))
+            .expect("session frame");
+        let WireFrame::Control(session) = &frames[session_at] else {
+            unreachable!();
+        };
+        assert_ne!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(
+            session["missed_bytes"].as_u64(),
+            Some(since.saturating_sub(replay.len() as u64))
+        );
+        let mut expected = Vec::new();
+        if !replay.is_empty() {
+            expected.push(WireFrame::Bytes(RESET_TERMINAL.to_vec()));
+        }
+        expected.push(WireFrame::Control(serde_json::json!({ "type": "session" })));
+        if !replay.is_empty() {
+            expected.push(WireFrame::Bytes(replay.to_vec()));
+        }
+        if since > replay.len() as u64 {
+            expected.push(WireFrame::Bytes(
+                concat!(
+                    "\x18\x1b7\x1b[?1049;1047;47l\x1b[?1l\x1b[?9l",
+                    "\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l",
+                    "\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l"
+                )
+                .as_bytes()
+                .to_vec(),
+            ));
+        }
+        expected.push(WireFrame::Control(serde_json::json!({ "type": "ready" })));
+        assert_eq!(
+            wire_shape(&frames),
+            wire_shape(&expected),
+            "only a nonempty whole-ring replacement resets, exactly once before session"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_preserves_a_skipped_alternate_screen_replay() {
+        let _gate = pty_test_lock();
+        let replay = b"history row\r\n\x1b[?1049h\x1b[>8utui\x1b[?1h";
+        let (state, id, generation) = restored_replay_fixture(replay, false);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!("cols=80&rows=24&session={id}&since=80&generation={generation}"),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+
+        assert_eq!(
+            wire_shape(&frames),
+            wire_shape(&[
+                WireFrame::Control(serde_json::json!({ "type": "session" })),
+                WireFrame::Bytes(ALT_SCREEN_ATTACH_PRELUDE.to_vec()),
+                WireFrame::Bytes(b"\x1b[?1h".to_vec()),
+                WireFrame::Control(serde_json::json!({ "type": "ready" })),
+            ])
+        );
+        let WireFrame::Control(session) = &frames[0] else {
+            unreachable!();
+        };
+        assert_ne!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["seq"].as_u64(), Some(replay.len() as u64));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(0));
+        assert_eq!(session["missed_bytes"].as_u64(), Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_precedes_a_lossy_replacement() {
+        let _gate = pty_test_lock();
+        assert_lossy_restore_prelude(b"\x1b[>8uretained row\r\n", 40).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_precedes_a_zero_missed_replacement() {
+        let _gate = pty_test_lock();
+        let replay = b"\x1b[>8uretained row\r\n";
+        assert_lossy_restore_prelude(replay, replay.len() as u64).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_preserves_an_empty_replay() {
+        let _gate = pty_test_lock();
+        assert_lossy_restore_prelude(b"", 0).await;
+        assert_lossy_restore_prelude(b"", 8).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_view_reset_preserves_an_exact_restore_redial() {
+        let _gate = pty_test_lock();
+        let replay = b"\x1b[>8uretained row\r\n";
+        let (state, id, generation) = restored_replay_fixture(replay, true);
+        let (address, server) = serve_terminal_route(state.clone()).await;
+        let mut socket = dial_terminal(
+            address,
+            &format!(
+                "cols=80&rows=24&session={id}&since={}&generation={generation}",
+                replay.len()
+            ),
+        )
+        .await;
+        let frames = read_prelude(&mut socket).await;
+        state.terminal_sessions.close(&id, CloseReason::Explicit);
+        server.abort();
+        assert_eq!(wire_shape(&frames), vec!["session", "ready"]);
+        let WireFrame::Control(session) = &frames[0] else {
+            unreachable!();
+        };
+        assert_eq!(session["generation"].as_u64(), Some(generation));
+        assert_eq!(session["missed_bytes"].as_u64(), Some(0));
+        assert_eq!(session["replay_bytes"].as_u64(), Some(0));
     }
 
     // A Resize frame resizes the PTY: the session echoes the new size and the
