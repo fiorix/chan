@@ -17,7 +17,6 @@ import {
   uploadTransferName,
   waitForTransferSlot,
 } from "../state/transfers.svelte";
-import { notify } from "../state/notify.svelte";
 import { closeCurrentLibraryWindow, type ScopedWindowKind } from "./libraryCommand";
 import { transferSuffix, type TransferRoot } from "./client";
 import { errorText } from "./errors";
@@ -539,39 +538,34 @@ export async function returnMobileToComputersIfSupported(): Promise<boolean> {
   }
 }
 
-/// Upper bound on best-effort library discard during the legacy mobile close
-/// fallback when `request_close_window` is withheld by ACL.
-const MOBILE_FALLBACK_CLOSE_TIMEOUT_MS = 1500;
-
 /// Close the current workspace window and return focus to the
-/// launcher (the native-desktop workspace list, or Computers on mobile).
-/// Called when the last tab or last pane is closed. No-op
-/// off-desktop: the browser owns its own window/tab lifecycle.
-/// On an older mobile build that withholds `request_close_window`, returns to
-/// Computers first (surfacing any navigation failure) and then runs a bounded
-/// best-effort library discard; any other failed IPC logs and notifies rather
-/// than throwing into the keymap.
-export async function requestCloseWindow(): Promise<void> {
-  if (!isTauriDesktop()) return;
+/// launcher (the native-desktop workspace list, or Computers on chan-ios).
+/// Called when the last tab or last pane is closed. Reports failure off-desktop,
+/// where the browser owns its window/tab lifecycle. An older mobile shell that
+/// withholds `request_close_window` discards the library record and returns to
+/// Computers. Every failure is returned so callers can resume saving; no error
+/// is thrown into the keymap.
+export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!isTauriDesktop()) return { ok: false, reason: "The browser owns this window's lifecycle" };
   try {
     await tauriInvoke("request_close_window");
+    return { ok: true };
   } catch (err) {
+    let reason = errorText(err).trim();
     if (isAclRefusal("request_close_window", errorText(err))) {
       const vocab = await hostVocabulary();
       if (vocab?.has("mobile_back_to_computers")) {
         try {
+          await closeCurrentLibraryWindow();
           await tauriInvoke("mobile_back_to_computers");
-        } catch (backErr) {
-          console.warn("requestCloseWindow: mobile_back_to_computers IPC failed", backErr);
-          notify(`Could not return to Computers: ${errorText(backErr)}`);
-          return;
+          return { ok: true };
+        } catch (fallbackError) {
+          reason = errorText(fallbackError).trim();
         }
-        await closeCurrentLibraryWindow({ timeoutMs: MOBILE_FALLBACK_CLOSE_TIMEOUT_MS });
-        return;
       }
     }
-    console.warn("requestCloseWindow: request_close_window IPC failed", err);
-    notify(`Could not close window: ${errorText(err)}`);
+    console.warn("requestCloseWindow: window close failed", reason);
+    return { ok: false, reason: reason || "Unknown native close error" };
   }
 }
 

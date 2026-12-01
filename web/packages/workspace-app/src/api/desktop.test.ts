@@ -10,7 +10,6 @@ import {
   readDroppedFile,
   readGatewayCsrfToken,
   reloadWindow,
-  requestCloseWindow,
   runDesktopDownload,
   runDesktopUpload,
   saveBytesToDownloads,
@@ -19,13 +18,16 @@ import {
   writeClipboardText,
 } from "./desktop";
 import { readClipboardPayload } from "./clipboard";
-import { resetScopedLibraryCapability } from "./libraryCommand";
 import { hostVocabulary, resetHostVocabularyForTests } from "./nativeVocabulary";
 import { registerBeforeReloadHook } from "./reloadHooks";
-import { setFetchImpl } from "./transport";
 import { sessionWindowId } from "./client";
-import { setNotifyHandler } from "../state/notify.svelte";
 import { transfers } from "../state/transfers.svelte";
+import { closeCurrentLibraryWindow } from "./libraryCommand";
+
+vi.mock("./libraryCommand", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./libraryCommand")>()),
+  closeCurrentLibraryWindow: vi.fn(async () => {}),
+}));
 
 type W = Window & typeof globalThis & {
   __TAURI__?: unknown;
@@ -102,6 +104,54 @@ describe("tauriInvoke", () => {
     setTauriInternals(spy);
     await expect(tauriInvoke("ping")).resolves.toBe("ok");
     expect(spy).toHaveBeenCalledWith("ping", undefined);
+  });
+});
+
+describe("requestCloseWindow outcome", () => {
+  beforeEach(() => {
+    clearTauriGlobals();
+    resetHostVocabularyForTests();
+    vi.mocked(closeCurrentLibraryWindow).mockReset().mockResolvedValue(undefined);
+  });
+  afterEach(clearTauriGlobals);
+
+  test("names the browser-owned lifecycle without attempting a close", async () => {
+    const { requestCloseWindow } = await import("./desktop");
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: false, reason: "The browser owns this window's lifecycle" });
+  });
+
+  test.each(["destroy failed", "Command request_close_window not allowed by ACL"])("reports %s", async (reason) => {
+    setTauriInternals(async () => { throw `  ${reason}  `; });
+    const { requestCloseWindow } = await import("./desktop");
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: false, reason });
+  });
+
+  test("reports a Tauri shell with no invoke bridge", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    const { requestCloseWindow } = await import("./desktop");
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: false, reason: "tauriInvoke(request_close_window): not running under Tauri" });
+  });
+
+  test("reports a native close that succeeded", async () => {
+    setTauriInternals(async () => {});
+    const { requestCloseWindow } = await import("./desktop");
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: true });
+  });
+
+  test.each(["success", "library failure", "navigation failure"])("reports the mobile fallback's %s", async (outcome) => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { commands: ["mobile_back_to_computers"] };
+      if (cmd === "request_close_window") throw "Command request_close_window not allowed by ACL";
+      if (cmd === "mobile_back_to_computers" && outcome === "navigation failure") throw "  navigation failed  ";
+    });
+    setTauriInternals(invoke);
+    if (outcome === "library failure") vi.mocked(closeCurrentLibraryWindow).mockRejectedValueOnce(new Error("  library failed  "));
+    const { requestCloseWindow } = await import("./desktop");
+    await expect(requestCloseWindow()).resolves.toEqual(outcome === "success"
+      ? { ok: true }
+      : { ok: false, reason: outcome === "library failure" ? "library failed" : "navigation failed" });
+    expect(closeCurrentLibraryWindow).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "mobile_back_to_computers")).toBe(outcome !== "library failure");
   });
 });
 
@@ -702,87 +752,5 @@ describe("PRIMARY selection bridge", () => {
     clearTauriGlobals();
     expect(await readPrimarySelection()).toBeNull();
     await expect(writePrimarySelection("selection")).resolves.toBeUndefined();
-  });
-});
-
-describe("requestCloseWindow mobile fallback", () => {
-  afterEach(() => {
-    clearTauriGlobals();
-    resetHostVocabularyForTests();
-    resetScopedLibraryCapability();
-    setFetchImpl(null);
-    setNotifyHandler(() => {});
-    vi.restoreAllMocks();
-  });
-
-  test("returns to Computers before discarding the library record and bounds an offline discard", async () => {
-    vi.useFakeTimers();
-    const order: string[] = [];
-    setTauriInternals(async (cmd: string) => {
-      order.push(cmd);
-      if (cmd === "request_close_window") {
-        throw new Error("request_close_window not allowed on window \"main\"");
-      }
-      if (cmd === "native_vocabulary") {
-        return { version: "0.136.0", build: "test", commands: ["mobile_back_to_computers"] };
-      }
-      if (cmd === "mobile_back_to_computers") {
-        return undefined;
-      }
-      throw new Error(`unexpected ${cmd}`);
-    });
-    setFetchImpl((_url, init) => {
-      order.push("library_fetch");
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          reject(new DOMException("Aborted", "AbortError"));
-        });
-      });
-    });
-
-    let settled = false;
-    const pending = requestCloseWindow().then(() => {
-      settled = true;
-    });
-
-    // Flush microtasks at t=0: mobile_back_to_computers must already have run
-    // before the offline library fetch finishes (or times out).
-    await vi.advanceTimersByTimeAsync(0);
-    expect(order[0]).toBe("request_close_window");
-    expect(order).toContain("mobile_back_to_computers");
-    expect(order).toContain("library_fetch");
-    expect(order.indexOf("mobile_back_to_computers")).toBeLessThan(order.indexOf("library_fetch"));
-    expect(settled).toBe(false);
-
-    // Offline server must not stall requestCloseWindow for the 10s default fetch timeout.
-    await vi.advanceTimersByTimeAsync(1500);
-    await pending;
-    expect(settled).toBe(true);
-  });
-
-  test("surfaces a rejected mobile_back_to_computers instead of swallowing it", async () => {
-    const notices: string[] = [];
-    setNotifyHandler((msg) => notices.push(msg));
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const fetchSpy = vi.fn();
-    setFetchImpl(fetchSpy);
-    setTauriInternals(async (cmd: string) => {
-      if (cmd === "request_close_window") {
-        throw new Error("request_close_window not allowed on window \"main\"");
-      }
-      if (cmd === "native_vocabulary") {
-        return { version: "0.136.0", build: "test", commands: ["mobile_back_to_computers"] };
-      }
-      if (cmd === "mobile_back_to_computers") {
-        throw new Error("embedded loopback listener unavailable");
-      }
-      throw new Error(`unexpected ${cmd}`);
-    });
-
-    await requestCloseWindow();
-
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toMatch(/embedded loopback listener unavailable/);
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
