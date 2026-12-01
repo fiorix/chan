@@ -1,7 +1,7 @@
 // Fail-closed verdict and navigation-ledger oracle for iOS Simulator smoke runs.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 import { verifyWindowNavigationParams } from "./ios-wireguard-oracle.mjs";
 
 export const REQUIRED_SIM_VERDICTS = [
@@ -189,7 +189,7 @@ function main([cmd, ...args]) {
     }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     try {
         main(process.argv.slice(2));
     } catch (error) {

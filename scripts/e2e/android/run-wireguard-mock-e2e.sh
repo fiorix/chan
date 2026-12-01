@@ -16,6 +16,10 @@ REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 IOS_E2E_DIR="$REPO/scripts/e2e/ios"
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$REPO/$TARGET_DIR" ;;
+esac
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 PROBE_RED=0

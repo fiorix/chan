@@ -12,6 +12,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$REPO/$TARGET_DIR" ;;
+esac
 
 PROBE_RED=0
 MODE="matrix"
@@ -44,8 +49,8 @@ for cmd in cargo node; do
     fi
 done
 
-mkdir -p "$REPO/target/e2e-ios"
-WORK="$(mktemp -d "$REPO/target/e2e-ios/wg-mock.XXXXXX")"
+mkdir -p "$TARGET_DIR/e2e-ios"
+WORK="$(mktemp -d "$TARGET_DIR/e2e-ios/wg-mock.XXXXXX")"
 
 MOCK_PID=""
 P1_PID=""
@@ -86,7 +91,7 @@ if ! (cd "$REPO" && cargo build --manifest-path "$REPO/Cargo.toml" --locked -p c
     exit 2
 fi
 
-WG_PEER_BIN="$REPO/target/debug/examples/wg-peer"
+WG_PEER_BIN="$TARGET_DIR/debug/examples/wg-peer"
 if [ ! -x "$WG_PEER_BIN" ]; then
     echo "verdict tier2 wg-peer-bin 2 PREREQ wg-peer binary missing at $WG_PEER_BIN" >&2
     exit 2

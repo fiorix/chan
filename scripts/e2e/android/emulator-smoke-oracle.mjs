@@ -2,7 +2,7 @@
 // navigation/cookie ledger validation, and live WebView 124 IME PTY byte capture.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 import { verifyWindowNavigationParams } from "../ios/ios-wireguard-oracle.mjs";
 
 export const REQUIRED_EMU_VERDICTS = [
@@ -688,7 +688,7 @@ function main([cmd, ...rawArgs]) {
     }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     try {
         main(process.argv.slice(2));
     } catch (error) {

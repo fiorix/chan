@@ -50,7 +50,7 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMain } from "../is-main.mjs";
 import { parseArgs } from "node:util";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 
@@ -1094,4 +1094,4 @@ async function main() {
   process.exit(3);
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();
+if (isMain(import.meta.url)) await main();
