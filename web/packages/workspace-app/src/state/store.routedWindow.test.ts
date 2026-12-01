@@ -112,7 +112,20 @@ describe("a window its opener tagged", () => {
   });
 });
 
-describe("a browser minting a routed window", () => {
+describe("a browser offered a routed window", () => {
+  test("a blocked background open leaves a persistent notice naming its window", async () => {
+    await boot("kind=terminal&w=w-source");
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    store.onWatchEvent({
+      type: "window_command", window_id: "w-source", command: "open_window",
+      focus: false, window: "w-routed", prefix: "/lib/x", token: "secret", path: "notes/a.md",
+    });
+
+    await vi.waitFor(() => expect(store.ui.status).toContain("w-routed"));
+    expect(store.ui.statusKind).toBe("persistent");
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
   test("opens it as a tab marked seed=0", async () => {
     await boot("kind=terminal&w=w-source");
     const open = vi.spyOn(window, "open").mockReturnValue({} as Window);

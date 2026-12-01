@@ -77,11 +77,13 @@ pub trait StandaloneFiles: Send + Sync {
     /// the root, unresolvable, non-UTF-8), or when it names nothing that can
     /// be opened and `missing` refuses to create it -- the caller refuses
     /// rather than opening something other than what was named.
+    /// `focus` controls whether the receiving window activates the tab.
     fn open_frame(
         &self,
         window_id: &str,
         requested: &Path,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<StandaloneOpenFrame, String>;
 
     /// The serialized `/ws` frame that opens a terminal tab in `window_id`
@@ -179,11 +181,13 @@ pub trait HostControl: Send + Sync {
     ///
     /// `missing` says what the resolving tenant does with a path that does
     /// not exist there.
+    /// `focus` controls both tab selection and the host's desktop raise.
     async fn open_outside_workspace(
         &self,
         requested: &Path,
         caller_window_id: &str,
         missing: MissingPath,
+        focus: bool,
     ) -> Result<OpenOutsideAck, Error>;
 }
 
@@ -200,15 +204,14 @@ pub struct OpenOutsideAck {
     /// containing it. Named in the acknowledgement so the user knows an indexed
     /// view exists; the open still lands on the machine surface.
     pub inside_workspace: Option<String>,
-    /// Where the window the file went to can be reached, when it was MINTED by
-    /// a browser-origin caller: the surface that asked for it is the one that
-    /// has to open it, and a browser tab is what a desktop window is there. The
-    /// tenant prefix and bearer, so the calling page can compose a URL against
+    /// Where the window the file went to can be reached, when a browser-origin
+    /// caller has no live page holding it. That surface must offer a tab. This
+    /// carries the tenant prefix and bearer so the calling page can compose a URL against
     /// its own origin (which behind a gateway the server cannot know).
     pub open_in_browser: Option<BrowserWindowTarget>,
 }
 
-/// Enough for a browser tab to be opened onto a freshly minted window.
+/// Enough for a browser tab to open a routed window without a live page.
 pub struct BrowserWindowTarget {
     /// Route prefix of the tenant serving the window.
     pub prefix: String,

@@ -96,6 +96,7 @@ async fn open_in_terminal_window(paths: &[(usize, String)]) -> Vec<(usize, Strin
         let action = chan_shell::ShellAction::Open {
             path: Some(path.clone()),
             destination: chan_shell::TabDestinationArgs::default(),
+            focus: true,
         };
         if let Err(error) = chan_shell::dispatch(action, crate::dump_skill).await {
             failures.push((*at, format!("{path}: {error:#}")));

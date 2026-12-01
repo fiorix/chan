@@ -1,6 +1,6 @@
 <figure class="inline-shot">
   <div class="shot-placeholder-frame" data-shot="cs-drive-terminal" data-shot-kind="clip">clip to capture<small>one terminal; right=$(cs pane new right) splits the window, then cs terminal new --pane "$right" --tab-name build opens the build tab in the right pane; cs terminal write --tab-name build with make test runs it there; cs terminal scrollback prints its last lines on the left</small></div>
-  <figcaption>One terminal opens a named terminal, runs a command in it, and reads its output.</figcaption>
+  <figcaption>One terminal opens a named terminal in another pane without losing the keyboard, runs a command in it, and reads its output.</figcaption>
 </figure>
 
 <section class="manual-block" id="can-do">
@@ -16,13 +16,14 @@
 <section class="manual-block" id="verbs">
   <h2><a class="heading-anchor" href="#verbs">Commands</a></h2>
   <p><code>cs</code>, also <code>chan shell</code>, drives the chan window and terminals it runs in. A prefix that names one command is enough: <code>cs te l</code> is <code>cs terminal list</code>. Add <code>--help</code> to any command for its flags and examples.</p>
+  <p>Commands that create a pane or open a tab leave the focused pane and keyboard in place and preserve any already visible tab. Use <code>--focus</code> with <code>cs pane new</code>, <code>cs terminal new</code>, <code>cs open</code>, <code>cs graph</code>, <code>cs dashboard</code> or <code>cs terminal team new|load</code> to select what they create. A new tab in an empty side becomes that side's active tab; if the pane's visible side has no tab, the new side becomes visible without taking pane focus. <code>cs pane swap</code> follows the content that held focus; the command launcher's Open, keyboard shortcuts, menus, the new-tab button and the Team Work dialog still select what you open through them.</p>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
         <tr><th>Command</th><th>What it does</th><th>More</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
+        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
         <tr><td><code>cs graph [PATH]</code></td><td>Opens the workspace graph, focused on a path.</td><td><a href="/manual/graph/#open-graph">Graph</a></td></tr>
         <tr><td><code>cs dashboard</code></td><td>Opens a Dashboard tab.</td><td><a href="/manual/dashboard/#dashboard">Dashboard</a></td></tr>
         <tr><td><code>cs search QUERY</code></td><td>Searches, browses and traverses the workspace.</td><td><a href="/manual/search/#terminal-search">Search</a></td></tr>
@@ -77,7 +78,8 @@
   <pre><code>cs search --limit 1 x &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo workspace || echo standalone</code></pre>
   <p>In a desktop workspace terminal, open a second window and use its id immediately:</p>
   <pre><code>w=$(cs window new) &amp;&amp; cs open README.md --window "$w"</code></pre>
-  <p><code>new</code> waits up to ten seconds after the desktop creates the window record for the new window to connect. If it does not, the command prints no id on stdout and exits 124 with an error naming the window; the record remains and may connect later. A successful reply confirms the connection, not operating-system focus. A terminal served by a devserver refuses <code>window new</code>, <code>open</code> and <code>hide</code> even when the desktop views it.</p>
+  <p><code>new</code> waits up to ten seconds after the desktop creates the window record for the new window to connect. If it does not, the command prints no id on stdout and exits 124 with an error naming the window; the record remains and may connect later. A successful reply confirms the connection, not operating-system focus. <code>cs window new --focus</code> requests that the desktop raise the new window; the default builds it without requesting initial focus or a later raise. <code>cs window open ID</code> raises an existing window. Browser popup policy and the operating system's window manager can still activate or refuse to activate a window. A terminal served by a devserver refuses <code>window new</code>, <code>open</code> and <code>hide</code> even when the desktop views it.</p>
+  <p>A browser may block a background routed <code>cs open</code> popup. In that case a status names the window for opening from the window list without interrupting the caller. Later opens offer an unheld window again.</p>
   <details class="doc-details">
     <summary>Details and limits</summary>
     <ul>
@@ -88,7 +90,7 @@
       <li>In an ssh session opened from a chan terminal, only <code>cs terminal status</code> and <code>cs dump-skill</code> work, where <code>cs</code> is installed.</li>
       <li>A workspace command in a standalone terminal refuses with <em>this is a standalone terminal</em>.</li>
       <li><code>cs window rm</code> deletes a window and its saved layout, and refuses one with running terminals unless you add <code>--force</code>; a devserver's window removed from a desktop terminal gets no such check. <code>hide</code> keeps a window to reopen.</li>
-      <li>For a standalone terminal, <code>cs window new</code> requests focus for the new window once the desktop has built it. The operating system decides whether to grant focus.</li>
+      <li>For both workspace and standalone windows in the local desktop, <code>cs window new --focus</code> requests focus after the build. The first build of a local window minted without <code>--focus</code> asks for initial focus off; a later rebuild uses the builder default. A devserver window viewed in the desktop also uses the builder default. The operating system decides whether to grant focus.</li>
       <li><code>cs window list</code> is empty under a standalone <code>chan serve</code>, which keeps no windows.</li>
       <li><code>se</code> matches both search and session, and <code>t</code> both terminal and tunnel, so neither is accepted as a prefix.</li>
       <li><code>-v</code>, <code>-vv</code> and <code>-vvv</code> raise logging.</li>
@@ -103,7 +105,7 @@
     <li>
       <h3>Open a named terminal</h3>
       <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs terminal new --tab-name build</b></code>{{copyButton}}</div>
-      <p>The tab opens in the window's active pane, which is the one you typed in. To open it beside you, pass <code>--pane</code> a pane id, as in <a href="#pane">cs pane</a>.</p>
+      <p>The tab runs behind the active tab in the window's focused pane. To open it beside you, pass <code>--pane</code> a pane id, as in <a href="#pane">cs pane</a>. Use <code>--focus</code> to select the new tab and give it the keyboard.</p>
     </li>
     <li>
       <h3>Run a command in it</h3>
@@ -121,7 +123,7 @@
         <tr><th>Command</th><th>Example</th><th>What it does</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>new</code></td><td><code>cs terminal new src --tab-name build --tab-group ci</code></td><td>Opens a terminal tab in this window's active pane, in a directory, with a name and group. <code>--command</code> runs a program instead of the shell.</td></tr>
+        <tr><td><code>new</code></td><td><code>cs terminal new src --tab-name build --tab-group ci</code></td><td>Runs a background terminal tab in this window's active pane, in a directory, with a name and group. <code>--command</code> runs a program instead of the shell; <code>--focus</code> selects the tab.</td></tr>
         <tr><td><code>write</code></td><td><code>cs terminal write --tab-group ci $'git pull\n'</code></td><td>Queues text for every match, delivered when each goes quiet. <code>--submit AGENT</code> also submits it to an agent; <code>--stdin</code> reads the text.</td></tr>
         <tr><td><code>list</code></td><td><code>cs terminal list --json | jq -r '.groups.ci[].name'</code></td><td>Lists live terminals by group, with window, pane, agent, program status, queue and directory.</td></tr>
         <tr><td><code>scrollback</code></td><td><code>cs terminal scrollback --tab-name build &gt; build.log</code></td><td>Prints one terminal's recent output, escape sequences included.</td></tr>
@@ -206,18 +208,18 @@
       </thead>
       <tbody>
         <tr><td><code>cs pane list</code></td><td>Lists every pane and both its sides. Plain <code>cs pane</code> does the same.</td></tr>
-        <tr><td><code>cs pane new right|bottom [--pane P]</code></td><td>Splits the active pane, or P, and prints the new pane's id.</td></tr>
+        <tr><td><code>cs pane new right|bottom [--pane P] [--focus]</code></td><td>Splits the active pane, or P, and prints the new pane's id. <code>--focus</code> selects it.</td></tr>
         <tr><td><code>cs pane focus P [--side a|b]</code></td><td>Selects a pane, and one of its sides.</td></tr>
         <tr><td><code>cs pane resize DELTA [--pane P]</code></td><td>Grows the pane in its split by DELTA, from -1.0 to 1.0. A negative DELTA shrinks it.</td></tr>
         <tr><td><code>cs pane equalize [--pane P]</code></td><td>Sets the pane's nearest split to 50/50.</td></tr>
-        <tr><td><code>cs pane swap OTHER [--pane P]</code></td><td>Swaps everything in two panes, both sides.</td></tr>
+        <tr><td><code>cs pane swap OTHER [--pane P]</code></td><td>Swaps everything in two panes, both sides. Focus follows the content that held it, including when P was not focused; if neither pane held focus, focus stays where it was.</td></tr>
         <tr><td><code>cs pane close [P] [--force]</code></td><td>Closes the active pane, or P.</td></tr>
         <tr><td><code>cs pane close-tab [--pane P] [--tab T] [--force]</code></td><td>Closes one tab, the pane's active one by default.</td></tr>
         <tr><td><code>cs pane close-all [--force]</code></td><td>Closes every tab in every pane.</td></tr>
       </tbody>
     </table>
   </div>
-  <p>To put a named terminal in a new pane, keep the id <code>new</code> prints:</p>
+  <p>To put a named terminal in a new pane, keep the id <code>new</code> prints. A target-less <code>cs terminal new</code> after <code>cs pane new right</code> still targets the pane that held focus, so pass <code>--pane</code>:</p>
   <pre><code>right=$(cs pane new right)
 cs terminal new --pane "$right" --side a --tab-name runner</code></pre>
   <details class="doc-details">
