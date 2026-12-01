@@ -2400,6 +2400,10 @@ mod refresh_tests {
         })
         .await
         .unwrap();
+        assert!(
+            peer.a.progress_rx().borrow().initiator_handshakes >= 1,
+            "initial session was not installed before the clock jump"
+        );
         connecting.abort();
         clock::advance(Duration::from_secs(121));
         let (timer_init, timer_from) = peer.initiation().await;
