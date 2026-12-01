@@ -53,10 +53,10 @@ vi.mock("./state/store.svelte", async (importOriginal) => ({
 }));
 
 import { closeWindowRefusal, hideWindowFromCloseConfirm, reloadWindow, requestCloseWindow } from "./api/desktop";
-import { api } from "./api/client";
+import { api, sessionWindowId } from "./api/client";
 import { closeCurrentLibraryWindow, resetScopedLibraryCapability } from "./api/libraryCommand";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
-import { json, recordRequests, stopRecordingRequests } from "./__tests__/fetch";
+import { json, recordRequests } from "./__tests__/fetch";
 import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
@@ -67,7 +67,16 @@ import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab, setTabC
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
-import { __testResetSessionDiscarded, discardWindowSession, persistLayoutToHash, ui } from "./state/store.svelte";
+import {
+  __testResetSessionDiscarded,
+  __testSetBootstrapHydrated,
+  clearRemoteApplyEmptyWindow,
+  discardWindowSession,
+  onWatchEvent,
+  persistLayoutToHash,
+  stopSessionSyncRefetch,
+  ui,
+} from "./state/store.svelte";
 import { connectionHealth, resetConnectionHealthForTests, setConnectionWatchStatus } from "./state/connectionHealth.svelte";
 import { __resetWindowLifecycle, windowLifecycle } from "./state/windowLifecycle.svelte";
 import { TERMINAL_ONLY_COMMANDS } from "./state/windowMode";
@@ -88,7 +97,6 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
-  stopRecordingRequests();
   caps.workspace = true;
   resolveCloseConfirm("cancel");
   resolveConfirm(false);
@@ -98,7 +106,11 @@ afterEach(async () => {
   ui.terminalArmed = false;
   screensaver.locked = false;
   await settle();
+  // Keep any active request recorder installed through the teardown drains;
+  // unmountApp() always replaces the transport fetch with the post-teardown
+  // leak guard via uninstallDemoWorkspace().
   await unmountApp();
+  clearRemoteApplyEmptyWindow();
   __testResetSessionDiscarded();
 });
 
@@ -406,6 +418,30 @@ describe("Close pane on the window's last pane", () => {
   const REFUSAL =
     "this is chan's last shown window: closing it would quit chan and end 1 other running terminal session(s); show or open another window first";
 
+  // `killActivePaneAsync` chains `closeWindowRefusal`, `closePane` (plus
+  // `runTerminalCloseSinks`), and either `closeWindowFromLastPane` or the
+  // `finally` empty-window re-check. Each `settle()` is two ticks, so
+  // draining several turns ensures an ignored Cancel or an unintended close
+  // has surfaced before asserting that nothing closed.
+  async function drainPaneClose(turns = 10): Promise<void> {
+    for (let i = 0; i < turns; i++) await settle();
+  }
+
+  function sessionDeletes(requests: Array<{ method: string; path: string }>): number {
+    return requests.filter((request) => request.method === "DELETE" && request.path === "/api/session").length;
+  }
+
+  async function mountStandalone(tabs: Parameters<typeof resetLayout>[0]) {
+    await unmountApp();
+    caps.workspace = false;
+    ui.terminalArmed = false;
+    await mountApp();
+    const pane = resetLayout(tabs);
+    await settle();
+    vi.clearAllMocks();
+    return pane;
+  }
+
   test("collapses a split pane without closing the window when another pane remains", async () => {
     resetLayout([]);
     splitActive("row");
@@ -462,7 +498,8 @@ describe("Close pane on the window's last pane", () => {
       expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
     );
     document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
-    for (let i = 0; i < 10; i++) await settle();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    await drainPaneClose();
 
     expect(hasAnyTab()).toBe(true);
     expect(discardWindowSession).not.toHaveBeenCalled();
@@ -509,7 +546,8 @@ describe("Close pane on the window's last pane", () => {
     pane.tabs.push(fileTab({ id: "arrived", path: "README.md", content: "hello", saved: "hello" }));
     await settle();
     document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
-    for (let i = 0; i < 10; i++) await settle();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    await drainPaneClose();
     expect(pane.tabs.map((tab) => tab.id)).toEqual(["live-term", "arrived"]);
     expect(requestCloseWindow).not.toHaveBeenCalled();
 
@@ -580,6 +618,148 @@ describe("Close pane on the window's last pane", () => {
     expect(discardWindowSession).not.toHaveBeenCalled();
     expect(requests.filter((request) => request.method === "DELETE" && request.path === "/api/session")).toHaveLength(1);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+  test("closes an emptied standalone desktop window once when two pane closes were in flight", async () => {
+    await mountStandalone([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+    await seatedGhostty();
+    expect(ui.terminalArmed).toBe(true);
+    const requests = recordRequests(() => json({}));
+
+    hostCommand("app.pane.kill");
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(closeWindowRefusal).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    await drainPaneClose();
+
+    removeExplicitlyClosedTerminalTab("live-term");
+    await drainPaneClose(4);
+    expect(hasAnyTab()).toBe(false);
+    expect(sessionDeletes(requests)).toBe(0);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    await drainPaneClose();
+
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(sessionDeletes(requests)).toBe(1);
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps an emptied workspace desktop window open after its pane-close prompt is cancelled", async () => {
+    resetLayout([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+    await settle();
+    await seatedGhostty();
+    expect(caps.workspace).toBe(true);
+    expect(ui.terminalArmed).toBe(false);
+    vi.clearAllMocks();
+    const requests = recordRequests(() => json({}));
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+    );
+    removeExplicitlyClosedTerminalTab("live-term");
+    await drainPaneClose(4);
+    expect(hasAnyTab()).toBe(false);
+
+    document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+    await drainPaneClose();
+
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(sessionDeletes(requests)).toBe(0);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("keeps a standalone desktop window emptied by a remote apply open after a refused pane close", async () => {
+    await mountStandalone([fileTab({ id: "local", path: "README.md", content: "hello", saved: "hello" })]);
+    expect(ui.terminalArmed).toBe(true);
+    const requests = recordRequests(() => json({}));
+    const getSession = vi.spyOn(api, "getSession").mockResolvedValue({
+      layout: { k: "l", t: [{ k: "t", n: "not yet connected" }] },
+    });
+    try {
+      __testSetBootstrapHydrated(true);
+      stopSessionSyncRefetch();
+      vi.useFakeTimers();
+      onWatchEvent({ kind: "session_changed", w: sessionWindowId(), client: "peer-client" });
+      await vi.advanceTimersByTimeAsync(500);
+      await settle();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settle();
+      vi.useRealTimers();
+      expect(getSession).toHaveBeenCalled();
+      expect(hasAnyTab()).toBe(false);
+      expect(sessionDeletes(requests)).toBe(0);
+      expect(requestCloseWindow).not.toHaveBeenCalled();
+
+      vi.mocked(closeWindowRefusal).mockResolvedValueOnce(REFUSAL);
+      hostCommand("app.pane.kill");
+      await vi.waitFor(() => expect(ui.status).toBe(REFUSAL));
+      await drainPaneClose();
+
+      expect(discardWindowSession).not.toHaveBeenCalled();
+      expect(sessionDeletes(requests)).toBe(0);
+      expect(requestCloseWindow).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      getSession.mockRestore();
+    }
+  });
+
+  test("keeps an unarmed empty standalone desktop window open after a refused pane close", async () => {
+    await mountStandalone([]);
+    ui.terminalArmed = false;
+    await settle();
+    vi.clearAllMocks();
+    expect(ui.terminalArmed).toBe(false);
+    expect(hasAnyTab()).toBe(false);
+    const requests = recordRequests(() => json({}));
+    vi.mocked(closeWindowRefusal).mockResolvedValueOnce(REFUSAL);
+
+    hostCommand("app.pane.kill");
+    await vi.waitFor(() => expect(ui.status).toBe(REFUSAL));
+    await drainPaneClose();
+
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(sessionDeletes(requests)).toBe(0);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+  });
+
+  test("keeps an emptied browser standalone window open after its pane-close prompt is cancelled", async () => {
+    host.desktop = false;
+    const closeSpy = vi.spyOn(window, "close").mockImplementation(() => {});
+    try {
+      await mountStandalone([terminalTab({ id: "live-term", terminalSessionId: "sess-1" })]);
+      await seatedGhostty();
+      expect(ui.terminalArmed).toBe(true);
+      const requests = recordRequests(() => json({}));
+
+      hostCommand("app.pane.kill");
+      await vi.waitFor(() =>
+        expect(document.querySelector(".modal .title")?.textContent).toContain("Close"),
+      );
+      removeExplicitlyClosedTerminalTab("live-term");
+      await drainPaneClose(4);
+      expect(hasAnyTab()).toBe(false);
+
+      document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+      await vi.waitFor(() => expect(document.querySelector(".modal .title")).toBeNull());
+      await drainPaneClose();
+
+      expect(discardWindowSession).not.toHaveBeenCalled();
+      expect(sessionDeletes(requests)).toBe(0);
+      expect(requestCloseWindow).not.toHaveBeenCalled();
+      expect(closeCurrentLibraryWindow).not.toHaveBeenCalled();
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(windowLifecycle.ended).toBeNull();
+    } finally {
+      closeSpy.mockRestore();
+    }
   });
 });
 
