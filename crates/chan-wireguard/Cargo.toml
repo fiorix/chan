@@ -34,8 +34,9 @@ ring = { workspace = true }
 # window) and the task wakers the streams block on. No Ethernet, DHCP, DNS,
 # UDP or ICMP: the tunnel carries only the connections chan opens through it.
 smoltcp = { workspace = true }
-# SO_RCVBUF and SO_SNDBUF on the tunnel socket, which tokio does not expose.
-socket2 = { workspace = true }
+# SO_RCVBUF and SO_SNDBUF on the tunnel socket, plus TCP keepalive options
+# (`with_retries` and test getters sit behind `all`), which tokio does not expose.
+socket2 = { workspace = true, features = ["all"] }
 subtle = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

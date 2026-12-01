@@ -1198,9 +1198,7 @@ fn probe_key_with(
 ) -> io::Result<hmac::Key> {
     let mut bytes = [0; 32];
     fill(&mut bytes).map_err(probe_rng_error)?;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
-    bytes.fill(0);
-    Ok(key)
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
 }
 
 fn probe_nonce(rng: &dyn SecureRandom) -> io::Result<[u8; 32]> {
@@ -3025,8 +3023,6 @@ mod tests {
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
     }
-
-    const PROBE_PATH: &str = "/.well-known/chan-connect-proxy-probe/v1";
 
     async fn probe_head(proxy: &ConnectProxy, target: &str, headers: &str) -> (Vec<u8>, TcpStream) {
         let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
