@@ -485,9 +485,8 @@ impl Fabric {
         ))
     }
 
-    /// Foreground listener seam. The proxy owner supplies the same-port
-    /// replacement operation; the common recovery path calls it before any
-    /// tunnel is unparked.
+    /// Proxy listener seam. The transport supplies the same-port replacement;
+    /// foreground recovery proves the listener before starting gateway work.
     pub(crate) async fn restart_proxy_listener(&self) -> Result<(), String> {
         tracing::info!(
             port = self.address().port(),

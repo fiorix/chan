@@ -3824,7 +3824,7 @@ mod tests {
         assert_eq!(
             fabric.ingress_instances("gw-healthy"),
             healthy_before,
-            "an authenticated refresh keeps an open tunnel and its streams"
+            "a failed refresh leaves the open ingress in place"
         );
 
         assert!(
