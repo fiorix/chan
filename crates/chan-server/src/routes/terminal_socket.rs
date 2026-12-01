@@ -49,6 +49,7 @@ pub(super) struct InputState {
     replies: VecDeque<(usize, Message)>,
     reply_bytes: usize,
     cwd: Option<CwdFuture>,
+    close_received: bool,
 }
 
 impl TerminalSocket {
@@ -74,6 +75,7 @@ impl TerminalSocket {
                 replies: VecDeque::new(),
                 reply_bytes: 0,
                 cwd: None,
+                close_received: false,
             },
             state,
             stalled: false,
@@ -217,16 +219,28 @@ impl TerminalSocket {
     }
 
     pub(super) async fn finish(self, code: u16, reason: Utf8Bytes) {
-        if let Ok(socket) = self.sink.reunite(self.stream) {
-            finish_socket(socket, code, reason).await;
-        }
+        self.close(Some((code, reason))).await;
     }
 
     /// End the socket with `finish`, or with the stall close when a wait
-    /// outside the socket loop ran out its view's stall, or else drop it.
+    /// outside the socket loop ran out its view's stall. A peer Close gets
+    /// its queued reply; other failures drop the socket.
     pub(super) async fn end(self, finish: Option<(u16, &'static str)>) {
-        if let Some((code, reason)) = finish.or(self.stalled.then_some(STALL_CLOSE)) {
-            self.finish(code, reason.into()).await;
+        let finish = finish
+            .or(self.stalled.then_some(STALL_CLOSE))
+            .map(|(code, reason)| (code, reason.into()));
+        self.close(finish).await;
+    }
+
+    async fn close(self, finish: Option<(u16, Utf8Bytes)>) {
+        if let Ok(mut socket) = self.sink.reunite(self.stream) {
+            if self.input.close_received {
+                // Reuniting discards any unsent split-sink slot, which would
+                // fail with SendAfterClosing before flushing the queued echo.
+                super::super::flush_client_close(&mut socket).await;
+            } else if let Some((code, reason)) = finish {
+                finish_socket(socket, code, reason).await;
+            }
         }
     }
 }
@@ -275,7 +289,10 @@ impl InputState {
         };
         let text = match message {
             Message::Text(text) => text,
-            Message::Close(_) => return Err(()),
+            Message::Close(_) => {
+                self.close_received = true;
+                return Err(());
+            }
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => return Ok(()),
         };
         let progress = session.output_progress();

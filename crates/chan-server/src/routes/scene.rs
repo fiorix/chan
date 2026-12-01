@@ -344,7 +344,10 @@ async fn scene_ws(
                         .await;
                         break;
                     }
-                    Ok(Message::Close(_)) => break,
+                    Ok(Message::Close(_)) => {
+                        super::flush_client_close(&mut socket).await;
+                        break;
+                    }
                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
                     Err(e) => {
                         // The client's own limit error, told by name: it is

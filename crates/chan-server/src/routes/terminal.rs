@@ -1334,6 +1334,7 @@ async fn terminal_ws(
             .await
             .is_err()
     {
+        socket.end(None).await;
         return;
     }
     if socket.input.size_conditional {

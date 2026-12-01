@@ -332,6 +332,9 @@ async fn relay_extension_websocket<S>(
                     }
                 };
                 let close = matches!(client_message, ClientMessage::Close(_));
+                if close {
+                    super::flush_client_close(&mut client_tx).await;
+                }
                 if upstream_tx.send(client_to_upstream(client_message)).await.is_err() || close {
                     break;
                 }
@@ -879,6 +882,43 @@ mod tests {
 
         upstream_task.abort();
         let _ = upstream_task.await;
+    }
+
+    #[tokio::test]
+    async fn extension_client_close_is_echoed() {
+        use crate::routes::ws_close_tests::{assert_reply, close_frames, dial, serve};
+
+        let upstream = Router::new().route(
+            "/socket",
+            get(|ws: WebSocketUpgrade| async {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if matches!(message, Message::Close(_)) {
+                            let _ = futures::SinkExt::flush(&mut socket).await;
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+        let (upstream_address, _upstream) = serve(upstream).await;
+        let catalog = ExtensionCatalog::for_test(vec![ExtensionEntry::for_test(
+            "echo",
+            "Echo",
+            &format!("http://{upstream_address}/"),
+            "upstream-secret",
+            CAPABILITY,
+        )]);
+        let (tenant, _shutdown_tx) = tenant();
+        let (address, _proxy) = serve(extension_router(catalog, tenant)).await;
+        for close in close_frames() {
+            let mut client = dial(
+                address,
+                &format!("/_chan/extensions/echo/{CAPABILITY}/socket"),
+            )
+            .await;
+            assert_reply(&mut client, close).await;
+        }
     }
 
     #[tokio::test]
