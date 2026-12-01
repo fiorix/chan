@@ -538,13 +538,18 @@ export async function returnMobileToComputersIfSupported(): Promise<boolean> {
   }
 }
 
+/// Upper bound on best-effort library discard during the legacy mobile close
+/// fallback when `request_close_window` is withheld by ACL.
+const MOBILE_FALLBACK_CLOSE_TIMEOUT_MS = 1500;
+
 /// Close the current workspace window and return focus to the
 /// launcher (the native-desktop workspace list, or Computers on chan-ios).
 /// Called when the last tab or last pane is closed. Reports failure off-desktop,
 /// where the browser owns its window/tab lifecycle. An older mobile shell that
-/// withholds `request_close_window` discards the library record and returns to
-/// Computers. Every failure is returned so callers can resume saving; no error
-/// is thrown into the keymap.
+/// withholds `request_close_window` discards the library record (bounded so an
+/// unresponsive server cannot stall navigation) and returns to Computers. Every
+/// failure is returned so callers can resume saving; no error is thrown into
+/// the keymap.
 export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!isTauriDesktop()) return { ok: false, reason: "The browser owns this window's lifecycle" };
   try {
@@ -556,7 +561,7 @@ export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; 
       const vocab = await hostVocabulary();
       if (vocab?.has("mobile_back_to_computers")) {
         try {
-          await closeCurrentLibraryWindow();
+          await closeCurrentLibraryWindow({ timeoutMs: MOBILE_FALLBACK_CLOSE_TIMEOUT_MS });
           await tauriInvoke("mobile_back_to_computers");
           return { ok: true };
         } catch (fallbackError) {
