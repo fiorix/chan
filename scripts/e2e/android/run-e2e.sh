@@ -23,7 +23,7 @@ MATRIX_SCRIPT="${CHAN_ANDROID_E2E_MATRIX_SCRIPT:-$SCRIPT_DIR/android-contract-ma
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
 
-EXPECTED_FAULT_COUNT=51
+EXPECTED_FAULT_COUNT=54
 EXPECTED_MATRIX_TIER1=19
 EXPECTED_MATRIX_TIER2=23
 EXPECTED_MATRIX_TIER3=5
@@ -420,6 +420,19 @@ EOF
         env CARGO_TARGET_DIR="$nested_target" "$SCRIPT_DIR/run-e2e.sh" --tier 4
     expect_prereq probe-invalid-tier-prereq \
         env CARGO_TARGET_DIR="$nested_target" "$SCRIPT_DIR/run-e2e.sh" --tier 9
+
+    local bad_verdicts="$RUN_DIR/emu-bad-verdicts.txt"
+    local bad_ledger="$RUN_DIR/emu-bad-ledger.json"
+    local bad_pty="$RUN_DIR/emu-bad-pty.jsonl"
+    printf 'verdict tier4 emu-boot-sandbox-proxy 0 PASS ok\n' >"$bad_verdicts"
+    printf '{"authorizeCalls":[],"redeemCalls":[],"entryCalls":[],"navigations":[],"tenantDirectHits":1}\n' >"$bad_ledger"
+    printf '{"case":"O2","hex":"12723125"}\n' >"$bad_pty"
+    expect_red_match probe-emu-oracle-missing-verdicts 'missing required Emulator PASS verdict' \
+        node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-verdicts "$bad_verdicts"
+    expect_red_match probe-emu-oracle-bad-ledger 'authorizeCalls|direct non-WireGuard' \
+        node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-ledger "$bad_ledger"
+    expect_red_match probe-emu-oracle-leaked-pty 'IME case O2 PTY byte mismatch' \
+        node "$SCRIPT_DIR/emulator-smoke-oracle.mjs" check-pty "$bad_pty"
 }
 
 run_tier1() {
@@ -451,8 +464,12 @@ run_tier3() {
 
 run_tier4() {
     echo "=== Tier 4: Live Android Emulator Smoke ($SHA) ==="
-    PREREQ_COUNT=$((PREREQ_COUNT + 1))
-    echo "verdict tier4 android-emulator-smoke 2 PREREQ live KVM emulator smoke harness is not yet implemented; requires built chan-android APK"
+    if [ "${CHAN_ANDROID_E2E_LIVE_EMULATOR:-0}" != "1" ]; then
+        PREREQ_COUNT=$((PREREQ_COUNT + 1))
+        echo "verdict tier4 android-emulator-smoke 2 PREREQ set CHAN_ANDROID_E2E_LIVE_EMULATOR=1 and CHAN_ANDROID_E2E_APK=<path> inside the heavy slot to run Tier 4"
+        return 0
+    fi
+    run_stream_verdicts 0 "$SCRIPT_DIR/run-emulator-smoke.sh" --skip-build
 }
 
 case "$MODE" in
