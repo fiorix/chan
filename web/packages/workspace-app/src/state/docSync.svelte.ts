@@ -586,9 +586,11 @@ export class DocSession {
     }
   }
 
-  /// True while a fresh dial is waiting for its initial snapshot.
-  isAwaitingInitialSnapshot(): boolean {
-    return this.awaitingInitialSnapshot;
+  /// True while a fresh redial over an already-adopted document is waiting
+  /// for its replacement snapshot. Before the first snapshot no collab state
+  /// exists for a classic PUT to duplicate.
+  isAwaitingRedialSnapshot(): boolean {
+    return this.awaitingInitialSnapshot && this.haveSnapshot;
   }
 
   /// Remember that the save hold during `awaitingInitialSnapshot` came from
@@ -599,15 +601,24 @@ export class DocSession {
     }
   }
 
+  /// Release the save gate only when it was withheld for a redial snapshot
+  /// hold rather than an actual unresolved push on the wire. Called on
+  /// terminal transitions (`degrade`, `closed`, `destroy`) and deliberately
+  /// not in `onSocketClosed`: a transient socket drop redials incrementally,
+  /// where letting a classic PUT through would race catch-up.
+  private releaseHoldWithheldSave(): void {
+    if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
+      this.holdWithheldSave = false;
+      clearUnresolvedLiveSave(this.tab);
+    }
+  }
+
   /// Stop the live push pump and consider the classic autosave + CAS
   /// path once any old push is answered. The last flush token is stamped
   /// on the tab. A socket-down degrade heals through background
   /// reconnects; a socket-open degrade heals after a guarded classic save.
   degrade(): void {
-    if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
-      this.holdWithheldSave = false;
-      clearUnresolvedLiveSave(this.tab);
-    }
+    this.releaseHoldWithheldSave();
     if (this.status === "degraded" || this.status === "off") return;
     this.setStatus("degraded");
   }
@@ -1201,10 +1212,7 @@ export class DocSession {
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume.
-        if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
-          this.holdWithheldSave = false;
-          clearUnresolvedLiveSave(this.tab);
-        }
+        this.releaseHoldWithheldSave();
         this.endFirstAttachChoice();
         this.retryStopped = true;
         this.setStatus("off");
@@ -1520,6 +1528,7 @@ export class DocSession {
   }
 
   private mirror(): void {
+    if (this.closedByUs) return;
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),
@@ -1563,6 +1572,8 @@ export class DocSession {
 
   private destroy(): void {
     this.closedByUs = true;
+    this.awaitingInitialSnapshot = false;
+    this.releaseHoldWithheldSave();
     this.disposeWake?.();
     this.disposeWake = null;
     this.disposeTransportReplaced?.();
@@ -1670,7 +1681,7 @@ registerLiveSessionKind({
       return "refused";
     }
     if (await session.flush()) return "saved";
-    if (session.ownsSaves() && session.isAwaitingInitialSnapshot()) {
+    if (session.ownsSaves() && session.isAwaitingRedialSnapshot()) {
       session.noteHoldWithheldSave();
       return "unresolved";
     }

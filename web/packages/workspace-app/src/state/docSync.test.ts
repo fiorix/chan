@@ -1261,6 +1261,13 @@ describe("resync", () => {
     await ackLastPush(replacement, 0);
     expect(view.state.doc.toString()).toBe("helloA");
     expect(tab.saved).toBe("helloA");
+
+    // Once push-ok settles and clears pushSocket, a stray push-ok on the SAME
+    // socket with no push in flight must also be ignored.
+    expect(tab.authorityVersion).toBe(1);
+    replacement.frame({ type: "push-ok", version: 99 });
+    await flushMicro();
+    expect(tab.authorityVersion).toBe(1);
     cleanup();
   });
 
@@ -1442,19 +1449,28 @@ describe("resync", () => {
     const replacement = lastSocket();
     expect(replacement.url).not.toContain("version=");
 
+    // Open the fresh socket before clicking Reload: Reload must apply to the
+    // view immediately without promoting status to "attached" before snapshot.
+    replacement.open();
+    hello(replacement);
     expect(session.chooseFirstAttach("reload")).toBe(true);
     expect(view.state.doc.toString()).toBe("hello there");
     expect(live.doc?.firstAttachChoice).toBe(false);
+    expect(live.doc?.state).toBe("connecting");
 
-    replacement.open();
-    hello(replacement);
+    // Typing after Reload during the hold stays held until the snapshot lands.
+    type(view, "Z");
+    await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(0);
+
     replacement.frame(snap("hello there!", 6));
     await flushMicro();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 6);
 
-    expect(view.state.doc.toString()).toBe("hello there!");
-    expect(live.saved).toBe("hello there!");
+    expect(view.state.doc.toString()).toBe("hello there!Z");
+    expect(live.saved).toBe("hello there!Z");
     expect(live.doc?.state).toBe("attached");
-    expect(replacement.frames("push")).toHaveLength(0);
     cleanup();
   });
 });
@@ -2473,6 +2489,418 @@ describe("save funnel", () => {
     await saveTab(t);
     expect(write).not.toHaveBeenCalled();
     cleanup();
+  });
+
+  test("before the first snapshot arrives, save falls back to classic PUT at 4 s", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ content: "hello", saved: "hello" });
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const session = acquireDocSession(t)!;
+    const { view, cleanup } = mountEditor(t, session);
+    await flushMicro();
+    const s0 = lastSocket();
+    s0.open();
+    hello(s0);
+
+    type(view, "X");
+    await flushMicro();
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await saving;
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    expect(t.doc?.state).toBe("degraded");
+    expect(t.saveError).toBeNull();
+    cleanup();
+  });
+
+  test("before the first snapshot arrives, closing a dirty tab writes via classic PUT and closes without prompting", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ content: "hello", saved: "hello" });
+    const pane = resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const session = acquireDocSession(t)!;
+    const { view, cleanup } = mountEditor(t, session);
+    await flushMicro();
+    const s0 = lastSocket();
+    s0.open();
+    hello(s0);
+
+    type(view, "X");
+    await flushMicro();
+    const closing = closeTab(pane.id, t.id);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    expect(confirmState.open).toBe(false);
+    await closing;
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    expect(readTab(t.id)).toBeUndefined();
+    cleanup();
+  });
+
+  test("a first-attach timeout followed by a refused upgrade before any frame still permits subsequent classic saves", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ content: "hello", saved: "hello" });
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const session = acquireDocSession(t)!;
+    const { view, cleanup } = mountEditor(t, session);
+    await flushMicro();
+
+    // First dial times out with no frames -> redial starts.
+    await vi.advanceTimersByTimeAsync(DOC_ATTACH_TIMEOUT_MS + 600);
+    const s1 = lastSocket();
+    type(view, "X");
+    await flushMicro();
+
+    const firstSave = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await firstSave;
+
+    // Server refuses the second upgrade before any frame -> capability probe sets "off".
+    s1.drop();
+    expect(t.doc?.state).toBe("off");
+    expect(t.unresolvedLivePush ?? false).toBe(false);
+
+    type(view, "Y");
+    await flushMicro();
+    await saveTab(t);
+    expect(write).toHaveBeenLastCalledWith("notes/a.md", "helloXY", expect.anything(), expect.anything(), null);
+    cleanup();
+  });
+
+  test("destroying a session after a hold-withheld save releases the gate so classic save writes", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    type(view, "X");
+    await flushMicro();
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await saving;
+    expect(write).not.toHaveBeenCalled();
+    expect(t.unresolvedLivePush).toBe(true);
+
+    // Session is released (e.g., mode left source/wysiwyg or linger expired).
+    releaseDocSession(t.id, { immediate: true });
+    expect(t.unresolvedLivePush).toBe(false);
+    expect(t.saveError).toBeNull();
+
+    await saveTab(t);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    cleanup();
+  });
+
+  test("destroying a session while a save is awaiting a redial hold releases onto classic PUT without resurrecting tab.doc", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    type(view, "X");
+    await flushMicro();
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(500);
+    releaseDocSession(t.id, { immediate: true });
+    await saving;
+
+    expect(t.doc).toBeUndefined();
+    expect(t.unresolvedLivePush ?? false).toBe(false);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    cleanup();
+  });
+
+  test("saving a clean tab during a redial hold and then re-acquiring a new session does not raise an External edit detected prompt", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const { sock, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    // Save on a clean tab during the hold, then release the session before snapshot.
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await saving;
+    cleanup();
+    releaseDocSession(t.id, { immediate: true });
+
+    // New session attaches and sees a changed authority on a buffer nobody edited:
+    // must adopt quietly with no conflict prompt.
+    const nextSession = acquireDocSession(t)!;
+    const mounted2 = mountEditor(t, nextSession);
+    await flushMicro();
+    const sNext = lastSocket();
+    sNext.open();
+    hello(sNext);
+    sNext.frame(snap("hello!", 6));
+    await flushMicro();
+
+    expect(conflictDialog.open).toBe(false);
+    expect(t.doc?.firstAttachChoice).toBe(false);
+    expect(mounted2.view.state.doc.toString()).toBe("hello!");
+    expect(t.saved).toBe("hello!");
+    mounted2.cleanup();
+  });
+
+  test("a save whose 4 s wait spans the 30 s snapshot bound falls through to classic PUT when the bound degrades", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    type(view, "X");
+    await flushMicro();
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 1_500);
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(1_600);
+    await saving;
+
+    expect(t.doc?.state).toBe("degraded");
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    cleanup();
+  });
+
+  test("a 30 s snapshot bound firing on an already-degraded session still releases a hold-only save gate", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    type(view, "X");
+    await flushMicro();
+    const earlySave = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await earlySave;
+    expect(write).not.toHaveBeenCalled();
+    expect(t.unresolvedLivePush).toBe(true);
+
+    // Unbind the editor (keeping the session alive) and drop past reconnect grace so
+    // onSocketClosed sets status="degraded" without calling degrade(). With no bound
+    // view, the next reconnect's open stays "degraded" and hello arms the 30 s bound.
+    cleanup();
+    replacement.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    lastSocket().drop();
+    await vi.advanceTimersByTimeAsync(1_000);
+    lastSocket().drop();
+    expect(t.doc?.state).toBe("degraded");
+    expect(t.unresolvedLivePush).toBe(true);
+
+    // Next reconnect opens and sends hello (arming 30 s bound while already degraded), then stays silent.
+    await vi.advanceTimersByTimeAsync(2_000);
+    const late = lastSocket();
+    expect(late.closedByClient).toBe(false);
+    late.open();
+    hello(late);
+    expect(t.doc?.state).toBe("degraded");
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS + 50);
+
+    expect(t.unresolvedLivePush).toBe(false);
+    await saveTab(t);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+  });
+
+  test("a closed frame during a redial hold releases a hold-only save gate so classic PUT writes", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    type(view, "X");
+    await flushMicro();
+    const earlySave = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await earlySave;
+    expect(write).not.toHaveBeenCalled();
+    expect(t.unresolvedLivePush).toBe(true);
+
+    replacement.frame({ type: "closed", reason: "reset" });
+    expect(t.doc?.state).toBe("off");
+    expect(t.unresolvedLivePush).toBe(false);
+    await saveTab(t);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("helloX");
+    cleanup();
+  });
+
+  test("a new session degrading before its first snapshot does not clear a prior session's real unresolved push", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { sock, view, cleanup } = await attached(t, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    sock.drop();
+    expect(t.unresolvedLivePush).toBe(true);
+    cleanup();
+    releaseDocSession(t.id, { immediate: true });
+    expect(t.unresolvedLivePush).toBe(true);
+
+    // Acquire a second session whose first dial times out at 30 s before any snapshot:
+    // degrading must NOT wipe out the prior session's unresolvedLivePush claim.
+    acquireDocSession(t);
+    const s2 = lastSocket();
+    s2.open();
+    hello(s2);
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS + 50);
+
+    expect(t.doc?.state).toBe("degraded");
+    expect(t.unresolvedLivePush).toBe(true);
+    await saveTab(t);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  test("a clean non-dirty snapshot clears a hold-withheld save error, while a dirty snapshot keeps it until flush", async () => {
+    vi.useFakeTimers();
+    // Clean tab: snapshot with dirty=false and no local edits clears the hold error with no flush frame.
+    const cleanTab = fileTab({ id: "clean-hold" });
+    resetLayout([cleanTab]);
+    const tc = readTab(cleanTab.id)!;
+    const cleanRes = await attached(tc, "hello");
+    cleanRes.sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const repClean = lastSocket();
+    repClean.open();
+    hello(repClean);
+    const cleanSave = saveTab(tc);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await cleanSave;
+    expect(tc.saveError).toBe("the previous live push has not been confirmed");
+
+    repClean.frame(snap("hello", 6));
+    await flushMicro();
+    expect(tc.saveError).toBeNull();
+    expect(isDirty(tc)).toBe(false);
+    cleanRes.cleanup();
+    resetDocSyncForTests();
+
+    // Dirty tab: snapshot pushes local edit "X", so saveError must remain until ack + flush land.
+    const dirtyTab = fileTab({ id: "dirty-hold" });
+    resetLayout([dirtyTab]);
+    const td = readTab(dirtyTab.id)!;
+    const dirtyRes = await attached(td, "hello");
+    dirtyRes.sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const repDirty = lastSocket();
+    repDirty.open();
+    hello(repDirty);
+    type(dirtyRes.view, "X");
+    await flushMicro();
+    const dirtySave = saveTab(td);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await dirtySave;
+    expect(td.saveError).toBe("the previous live push has not been confirmed");
+
+    repDirty.frame(snap("hello", 6));
+    await flushMicro();
+    expect(repDirty.frames("push")).toHaveLength(1);
+    expect(td.saveError, "must keep saveError while local edit X is still unconfirmed/unflushed").toBe(
+      "the previous live push has not been confirmed",
+    );
+    expect(td.unresolvedLiveSave).toBe(true);
+
+    await ackLastPush(repDirty, 6);
+    repDirty.frame({ type: "flush", dirty: false, mtime_ns: "9999", size: 6 });
+    await flushMicro();
+    expect(td.saveError).toBeNull();
+    expect(td.unresolvedLiveSave).toBe(false);
+    dirtyRes.cleanup();
   });
 });
 
