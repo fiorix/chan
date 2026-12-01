@@ -394,10 +394,12 @@ mod unit_tests {
         );
         let rendered = appimage.render();
         assert!(rendered.contains("TimeoutStopSec=40s\n"));
-        assert!(rendered.contains("kill -TERM \"$$MAINPID\""));
-        assert!(rendered.contains("while kill -0 \"$$MAINPID\""));
-        assert!(rendered.contains("[ \"$$n\" -lt 30 ] || exit 1"));
-        assert!(rendered.contains("/bin/sleep 1"));
+        assert_eq!(
+            rendered.lines().find(|line| line.starts_with("ExecStop=")),
+            Some(
+                r#"ExecStop=/bin/sh -c 'case "$$MAINPID" in ""|0|1|*[!0-9]*) exit 0;; esac; kill -TERM "$$MAINPID" 2>/dev/null || exit 0; n=0; while kill -0 "$$MAINPID" 2>/dev/null; do [ "$$n" -lt 30 ] || exit 1; /bin/sleep 1; n=$$((n + 1)); done'"#
+            ),
+        );
         let old = rendered
             .lines()
             .filter(|line| !line.starts_with("ExecStop=") && !line.starts_with("TimeoutStopSec="))

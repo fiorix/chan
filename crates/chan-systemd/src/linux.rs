@@ -46,8 +46,15 @@ impl ProcessSupervision {
     /// Announce readiness and, for a verified AppImage runtime child, name
     /// this server as the main process in the same datagram. Keeping the
     /// wrapper main until readiness lets systemd observe startup failures.
+    /// Refuse readiness if that runtime parent disappeared during startup.
     pub fn notify_ready(self) -> Result<()> {
-        if self.runtime_parent.is_some() {
+        if let Some(parent) = self.runtime_parent {
+            if getppid().map(|pid| pid.as_raw_nonzero().get() as u32) != Some(parent) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "AppImage runtime parent exited before readiness",
+                ));
+            }
             notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
         } else {
             notify("READY=1")
@@ -637,7 +644,7 @@ mod tests {
         let count = socket.recv(&mut buffer).unwrap();
         assert_eq!(&buffer[..count], b"READY=1");
         ProcessSupervision {
-            runtime_parent: Some(42),
+            runtime_parent: Some(getppid().unwrap().as_raw_nonzero().get() as u32),
         }
         .notify_ready()
         .unwrap();
@@ -649,6 +656,35 @@ mod tests {
         assert!(
             socket.recv(&mut buffer).is_err(),
             "readiness and main PID must be one datagram"
+        );
+    }
+
+    #[test]
+    fn appimage_supervision_refuses_readiness_after_runtime_parent_changes() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "lost-parent-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        ));
+        let _guard = SocketPathGuard(path.clone());
+        let socket = UnixDatagram::bind(&path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let _notify = EnvGuard::set("NOTIFY_SOCKET", &path);
+        // A reparented process no longer has the captured runtime as parent.
+        let supervision = ProcessSupervision {
+            runtime_parent: Some(std::process::id()),
+        };
+        assert_eq!(
+            supervision.notify_ready().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        let mut buffer = [0; 128];
+        assert!(
+            socket.recv(&mut buffer).is_err(),
+            "orphan must not announce readiness"
         );
     }
 
