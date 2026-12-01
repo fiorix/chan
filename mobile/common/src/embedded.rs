@@ -43,6 +43,8 @@ pub struct EmbeddedServer {
     #[cfg(test)]
     restart_pause: Arc<Mutex<Option<RestartPause>>>,
     #[cfg(test)]
+    forced_probe_error: Mutex<Option<std::io::ErrorKind>>,
+    #[cfg(test)]
     _test_listener_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Cached launch URL of the single shared `/terminal` tenant that backs
     /// ALL standalone terminal windows, so their PTYs live in one registry
@@ -118,6 +120,23 @@ pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpLis
     let listener: TcpListener = socket.into();
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+#[cfg(test)]
+pub(crate) fn bind_test_port_with_retry(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match bind_embedded_listener(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +368,8 @@ impl EmbeddedServer {
             #[cfg(test)]
             restart_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            forced_probe_error: Mutex::new(None),
+            #[cfg(test)]
             _test_listener_guard: None,
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
@@ -483,6 +504,11 @@ impl EmbeddedServer {
         *self.launcher_bearer.write().unwrap() = uuid::Uuid::new_v4().to_string();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_probe_for_test(&self, kind: std::io::ErrorKind) {
+        *self.forced_probe_error.lock().unwrap() = Some(kind);
+    }
+
     /// Prove that the address currently answers under this process's key and
     /// on this TCP connection. A relay has different endpoint tuples.
     pub(crate) async fn probe_listener(&self) -> std::io::Result<bool> {
@@ -494,6 +520,10 @@ impl EmbeddedServer {
                 "embedded listener restart or proof is in progress",
             )
         })?;
+        #[cfg(test)]
+        if let Some(kind) = self.forced_probe_error.lock().unwrap().take() {
+            return Err(std::io::Error::new(kind, "injected listener probe error"));
+        }
         let mut nonce = [0u8; 32];
         getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
         tokio::time::timeout(std::time::Duration::from_millis(500), async {
@@ -1247,7 +1277,7 @@ mod tests {
         assert_eq!(replay.len(), 32);
         server.stop_listener_for_test().await;
         let fake =
-            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
+            tokio::net::TcpListener::from_std(bind_test_port_with_retry(addr).unwrap()).unwrap();
         let impostor = tokio::spawn(async move {
             let (mut socket, _) = fake.accept().await.unwrap();
             let mut buf = [0u8; 2048];
@@ -1289,7 +1319,7 @@ mod tests {
         ));
         server.stop_listener_for_test().await;
         let fake =
-            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
+            tokio::net::TcpListener::from_std(bind_test_port_with_retry(addr).unwrap()).unwrap();
         let relay = tokio::spawn(async move {
             while let Ok((mut inbound, _)) = fake.accept().await {
                 let mut outbound = tokio::net::TcpStream::connect(real_addr).await.unwrap();
@@ -1350,7 +1380,7 @@ mod tests {
         let addr = server.addr();
         server.stop_listener_for_test().await;
         let fake =
-            tokio::net::TcpListener::from_std(bind_embedded_listener(addr).unwrap()).unwrap();
+            tokio::net::TcpListener::from_std(bind_test_port_with_retry(addr).unwrap()).unwrap();
         let holder = tokio::spawn(async move {
             let (_socket, _) = fake.accept().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1430,7 +1460,7 @@ mod tests {
         let task = server.serve_task.lock().unwrap().take().unwrap();
         task.abort();
         let _ = task.await;
-        let blocker = bind_embedded_listener(addr).unwrap();
+        let blocker = bind_test_port_with_retry(addr).unwrap();
         let error = server.restart_listener().await.unwrap_err();
         assert!(error.contains("cannot be rebound"), "{error}");
         assert!(!server.listener_task_alive());
@@ -1578,7 +1608,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .success());
-        bind_embedded_listener(addr).unwrap();
+        bind_test_port_with_retry(addr).unwrap();
     }
 
     #[tokio::test]

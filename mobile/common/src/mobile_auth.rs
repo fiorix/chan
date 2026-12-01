@@ -828,6 +828,11 @@ fn listener_probe_failed(proof: &std::io::Result<bool>) -> bool {
         || matches!(proof, Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset))
 }
 
+fn embedded_probe_failed(proof: &std::io::Result<bool>) -> bool {
+    listener_probe_failed(proof)
+        || matches!(proof, Err(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
 pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
@@ -844,7 +849,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         None => Ok(true),
     };
     let proxy_failed = listener_probe_failed(&proxy_proof);
-    let embedded_failed = listener_probe_failed(&embedded_proof);
+    let embedded_failed = embedded_probe_failed(&embedded_proof);
     let proxy_unsafe = proxy_failed
         || matches!(&proxy_proof, Err(error) if error.kind() != std::io::ErrorKind::WouldBlock);
     let embedded_unsafe = embedded_failed
@@ -856,7 +861,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
             .store(false, std::sync::atomic::Ordering::Release);
     }
     if proxy_unsafe || embedded_unsafe {
-        park_for_listener_failure(app, state);
+        park_for_listener_failure(app, state, proxy_unsafe);
     }
     if proxy_failed || embedded_failed {
         let mut last = state.last_listener_restart.lock().unwrap();
@@ -950,12 +955,18 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
 fn park_for_listener_failure<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
+    proxy_unsafe: bool,
 ) {
     if let Some(server) = state.embedded() {
         server.rotate_launcher_bearer();
     }
     if let Some(window) = app.get_webview_window("main") {
-        crate::show_computers_unavailable(&window, state);
+        let remote_page = window
+            .url()
+            .is_ok_and(|url| crate::is_remote_devserver_page(state, &url));
+        if proxy_unsafe || !remote_page {
+            crate::show_computers_unavailable(&window, state);
+        }
     }
 }
 
@@ -1301,15 +1312,7 @@ mod tests {
             .map_err(|_| "already installed")
             .unwrap();
         state.embedded().unwrap().stop_listener_for_test().await;
-        let blocker = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )
-        .unwrap();
-        blocker.set_reuse_address(true).unwrap();
-        blocker.bind(&socket2::SockAddr::from(addr)).unwrap();
-        blocker.listen(1024).unwrap();
+        let blocker = crate::embedded::bind_test_port_with_retry(addr).unwrap();
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let outcome = complete_mobile_foreground_resume(
@@ -1319,9 +1322,9 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error.contains("unknown"))
+            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error.contains("cannot be rebound"))
         );
-        assert_eq!(*state.last_listener_restart.lock().unwrap(), (None, None));
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
         drop(blocker);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1482,6 +1485,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_timeout_with_live_accept_task_rotates_and_rebinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let original_bearer = server.launcher_token();
+        let original_url = mobile_launcher_url(&state).unwrap();
+        assert!(server.listener_task_alive());
+        server.fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", original_url.as_str());
+        app.manage(Arc::clone(&state));
+
+        restart_listeners(app.handle(), &state).await.unwrap();
+
+        assert!(server.listener_task_alive());
+        assert!(server.probe_listener().await.unwrap());
+        assert_ne!(server.launcher_token(), original_bearer);
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
+    }
+
+    #[tokio::test]
+    async fn embedded_only_timeout_keeps_remote_page_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let original_bearer = server.launcher_token();
+        server.fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote = "https://proxy.example.test/page?lib=lib-example";
+        let main = crate::runtime_capability::tests::window_at(&app, "main", remote);
+        app.manage(Arc::clone(&state));
+
+        restart_listeners(app.handle(), &state).await.unwrap();
+
+        assert_eq!(main.url().unwrap().as_str(), remote);
+        assert_ne!(server.launcher_token(), original_bearer);
+        assert!(!state
+            .computers_error_page
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(server.probe_listener().await.unwrap());
+    }
+
+    #[tokio::test]
     async fn foreign_embedded_port_parks_page_rotates_bearer_and_recovers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1506,7 +1577,7 @@ mod tests {
         let addr = state.embedded().unwrap().addr();
         state.embedded().unwrap().stop_listener_for_test().await;
         let fake = tokio::net::TcpListener::from_std(
-            crate::embedded::bind_embedded_listener(addr).unwrap(),
+            crate::embedded::bind_test_port_with_retry(addr).unwrap(),
         )
         .unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1570,7 +1641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silent_foreign_port_is_unknown_and_never_triggers_a_restart() {
+    async fn silent_foreign_port_is_parked_and_rebind_is_attempted() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
@@ -1590,7 +1661,7 @@ mod tests {
         let addr = state.embedded().unwrap().addr();
         state.embedded().unwrap().stop_listener_for_test().await;
         let fake = tokio::net::TcpListener::from_std(
-            crate::embedded::bind_embedded_listener(addr).unwrap(),
+            crate::embedded::bind_test_port_with_retry(addr).unwrap(),
         )
         .unwrap();
         let holder = tokio::spawn(async move {
@@ -1605,7 +1676,7 @@ mod tests {
         state.cancel_listener_recovery();
         assert_eq!(main.url().unwrap().scheme(), "data");
         assert_ne!(state.embedded().unwrap().launcher_token(), old);
-        assert_eq!(*state.last_listener_restart.lock().unwrap(), (None, None));
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
         assert!(!state.embedded().unwrap().listener_task_alive());
         holder.abort();
     }

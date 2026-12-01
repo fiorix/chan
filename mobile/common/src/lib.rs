@@ -702,11 +702,13 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
         .url()
         .ok()
         .and_then(|url| resolve_devserver_id_for_window(state, &url));
-    let mut bound = std::time::Duration::from_secs(30);
+    let bound = std::time::Duration::from_secs(30);
     #[cfg(test)]
-    if let Some(test_bound) = *state.reconnect_timeout_for_test.lock().unwrap() {
-        bound = test_bound;
-    }
+    let bound = state
+        .reconnect_timeout_for_test
+        .lock()
+        .unwrap()
+        .unwrap_or(bound);
     match tokio::time::timeout(
         bound,
         reconnect_devserver_for_window_unbounded(app, state, window),
@@ -4317,7 +4319,7 @@ mod tests {
         *state.last_remote_origin.lock().unwrap() =
             Some(("https://alice--aaaa.proxy.example".into(), "gw:1".into()));
         state.embedded().unwrap().stop_listener_for_test().await;
-        let blocker = embedded::bind_embedded_listener(addr).unwrap();
+        let blocker = embedded::bind_test_port_with_retry(addr).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             show_computers_for_window_impl(&main, &state),
@@ -4325,9 +4327,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap_err();
-        assert!(error.contains("identity is unknown"), "{error}");
+        assert!(error.contains("cannot be rebound"), "{error}");
         assert_eq!(main.url().unwrap().scheme(), "data");
-        assert_eq!(*state.last_listener_restart.lock().unwrap(), (None, None));
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
         assert!(state.listener_recovery.lock().unwrap().is_some());
         state.cancel_listener_recovery();
         drop(blocker);
