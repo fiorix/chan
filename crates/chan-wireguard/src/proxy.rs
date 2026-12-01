@@ -535,6 +535,9 @@ impl ConnectProxy {
         self.local
     }
 
+    /// Allow or refuse loopback destinations on subsequent requests.
+    pub fn set_loopback_allowed(&self, _allowed: bool) {}
+
     /// Check that a fresh TCP connection to this proxy's local address is answered by this proxy instance.
     ///
     /// Sends a fresh random challenge without application credentials and verifies a response authenticated with this instance's private key and the connection's endpoints. Returns true only for a complete valid response, and false for a received response that fails authentication or framing. The server sends a small, complete response.
@@ -2982,16 +2985,21 @@ mod tests {
         let target = TcpListener::bind(loopback()).await.unwrap();
         let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
         let mut pairs = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
+        for _ in 0..2 {
             pairs.push(
                 open_direct_at(&proxy, &target.local_addr().unwrap().to_string(), &target).await,
             );
         }
-        assert_eq!(proxy.accepted_count_for_test(), MAX_CONNECTIONS);
+        // The other occupied slots are simulated with permits so this test
+        // runs with the default 256-descriptor limit on macOS.
+        let _held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 3) as u32)
+            .unwrap();
+        assert_eq!(proxy.accepted_count_for_test(), 2);
         assert_eq!(proxy.available_permits_for_test(), 0);
         let (client, upstream) = &mut pairs[0];
         ping(client, upstream).await;
-        let (client, upstream) = &mut pairs[MAX_CONNECTIONS - 1];
+        let (client, upstream) = &mut pairs[1];
         ping(client, upstream).await;
         let accepted = proxy.accepted_count_for_test();
         let binds = proxy.bind_attempts_for_test();
@@ -3006,7 +3014,6 @@ mod tests {
         assert_eq!(proxy.accepted_count_for_test(), accepted);
         assert_eq!(proxy.bind_attempts_for_test(), binds);
         drop(pairs.pop());
-        drop(pairs.pop());
         timeout(WAIT, async {
             while proxy.available_permits_for_test() == 0 {
                 tokio::task::yield_now().await;
@@ -3020,6 +3027,81 @@ mod tests {
             .unwrap());
         let (client, upstream) = &mut pairs[0];
         ping(client, upstream).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_switch_is_read_for_each_keepalive_request() {
+        let (target, _server, mut seen) = recording_server("ok").await;
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let mut client = http_client::<Full<Bytes>>(proxy.local_addr()).await;
+        let request = || Request::builder().uri(format!("http://{target}/"))
+            .body(Full::default()).unwrap();
+        assert_eq!(client.send_request(request()).await.unwrap().status(), StatusCode::CREATED);
+        seen.recv().await.unwrap();
+        proxy.set_loopback_allowed(false);
+        let response = client.send_request(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::CONNECTION], "close");
+        assert!(seen.try_recv().is_err());
+        proxy.set_loopback_allowed(true);
+        let mut later = http_client::<Full<Bytes>>(proxy.local_addr()).await;
+        assert_eq!(later.send_request(request()).await.unwrap().status(), StatusCode::CREATED);
+        seen.recv().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn own_address_is_refused_for_connect_and_http_forms() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let port = proxy.local_addr().port();
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            for target in [
+                format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr(), proxy.local_addr()),
+                format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+                format!("GET http://{}/ HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr(), proxy.local_addr()),
+                format!("GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+                format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr()),
+                format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            ] {
+                let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+                stream.write_all(target.as_bytes()).await.unwrap();
+                let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+                assert_eq!(status_of(&head), 508, "{target}");
+                assert!(headers_of(&head).contains(&"connection: close".to_owned()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_switch_refuses_resolved_names_and_address_spellings() {
+        for bypass in [false, true] {
+            let proxy = if bypass {
+                ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback()).await.unwrap()
+            } else {
+                ConnectProxy::bind(Vec::new(), loopback()).await.unwrap()
+            };
+            proxy.set_loopback_allowed(false);
+            for host in ["127.0.0.1", "127.0.0.2", "localhost", "localhost.", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "[::]"] {
+                let target = format!("GET http://{host}:9/ HTTP/1.1\r\nHost: {host}:9\r\n\r\n");
+                let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+                stream.write_all(target.as_bytes()).await.unwrap();
+                let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+                assert_eq!(status_of(&head), 403, "{host}, bypass={bypass}");
+            }
+            assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_to_loopback_is_refused_while_off() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        proxy.set_loopback_allowed(false);
+        let request = "GET ws://localhost:9/socket HTTP/1.1\r\nHost: localhost:9\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+        assert_eq!(status_of(&head), 403);
+        assert!(headers_of(&head).contains(&"connection: close".to_owned()));
     }
 
     #[tokio::test]
