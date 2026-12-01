@@ -201,6 +201,8 @@ function converged(f: Fixture, expected: string) {
 
 async function restart(f: Fixture, document: string, version: number, destroyed: boolean) {
   const old = f.authority;
+  const oldText = old.text.toString();
+  const oldVersion = old.version;
   const oldSocket = f.socket;
   const sent = oldSocket.pushes()[0]!;
   if (destroyed) {
@@ -221,8 +223,8 @@ async function restart(f: Fixture, document: string, version: number, destroyed:
   old.process(oldSocket);
   expect(old.refused).toEqual([sent]);
   expect(oldSocket.inbound.at(-1)).toMatchObject({ type: "error", reason: "closed" });
-  expect(old.text.toString()).toBe("hello");
-  expect(old.version).toBe(2);
+  expect(old.text.toString()).toBe(oldText);
+  expect(old.version).toBe(oldVersion);
   expect(f.authority.text.toString()).toBe(document);
   expect(f.authority.version).toBe(version);
   for (const socket of [f.socket, f.observerSocket]) {
@@ -285,24 +287,70 @@ describe("snapshots from a restarted authority", () => {
     await f.authority.settle();
     converged(f, local + "C");
   });
+});
 
-  test.each([false, true].flatMap(destroyed => ["base", "local"].map(row => ({ destroyed, row }))))(
-    "equal recovered version, destroyed=$destroyed, R=$row", async ({ destroyed, row }) => {
-      const f = await setup("hello", 2); await pending(f);
-      const document = row === "base" ? "hello" : "helloAB";
-      const sent = await restart(f, document, 2, destroyed);
-      if (destroyed || row === "local") {
-        expect(conflictDialog.open).toBe(true);
-        expect(f.socket.pushes()).toHaveLength(0);
-        held(f, "helloAB");
-        return;
-      }
-      expect(conflictDialog.open).toBe(false);
-      expect(f.socket.pushes()).toEqual([sent]);
+describe("equal-version snapshots", () => {
+  test.each([false, true].flatMap(destroyed => [0, 2].flatMap(version =>
+    ["local", "sent-tail", "sent-no-tail", "base", "divergent"].map(row => ({ destroyed, version, row })),
+  )))("restart at $version, destroyed=$destroyed, R=$row", async ({ destroyed, version, row }) => {
+    const f = await setup("hello", version);
+    await pending(f, 1, row === "sent-no-tail" ? "" : "B");
+    const local = text(f.view);
+    const document = row === "local" ? local : row.startsWith("sent") ? "helloA" : row === "base" ? "hello" : "peer";
+    const sent = await restart(f, document, version, destroyed);
+    expect(conflictDialog.open).toBe(destroyed || row === "divergent");
+    if (destroyed || row === "divergent") {
       await f.authority.settle();
-      converged(f, "helloAB");
-    },
-  );
+      held(f, local);
+      expect(f.socket.pushes()).toHaveLength(0);
+      expect([text(f.observer), f.authority.text.toString(), f.authority.disk]).toEqual([document, document, document]);
+      if (!destroyed) {
+        expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+        await f.authority.settle();
+        converged(f, local);
+      }
+      return;
+    }
+    if (row === "base") {
+      expect(f.socket.pushes()).toEqual([sent]);
+    } else {
+      expect(f.socket.pushes()).toHaveLength(document === local ? 0 : 1);
+      if (document !== local) {
+        const push = f.socket.pushes()[0]!;
+        expect(push.version).toBe(version);
+        expect(push.updates).toHaveLength(1);
+        expect(push.updates[0]!.changes).toEqual([document.length, [0, "B"]]);
+        expect(push.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
+      }
+    }
+    await f.authority.settle();
+    converged(f, local);
+    expect(isDirty(f.tab)).toBe(false);
+    append(f.view, "C"); await micro();
+    if (row !== "base") expect(f.socket.pushes().at(-1)!.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
+    await f.authority.settle();
+    converged(f, local + "C");
+  });
+
+  test.each([0, 2])("same incarnation at %s retries exactly before the late old push", async version => {
+    const f = await setup("hello", version); await pending(f, 2, "C");
+    const original = f.socket.pushes()[0]!;
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement, true); await replacement.drain();
+    expect(conflictDialog.open).toBe(false);
+    expect(replacement.pushes()).toEqual([original]);
+    f.authority.process(replacement); await replacement.drain();
+    expect(f.authority.text.toString()).toBe("helloAB");
+    expect(text(f.view)).toBe("helloABC");
+    f.authority.process(f.socket);
+    expect(f.authority.refused).toEqual([original]);
+    expect(f.socket.inbound.at(-1)).toMatchObject({ type: "push-stale", version: version + 2 });
+    await f.authority.settle();
+    converged(f, "helloABC");
+    expect(f.authority.accepted.filter(p => p.version === version)).toEqual([original]);
+    expect(replacement.pushes()[1]!.updates[0]!.changes).toEqual([7, [0, "C"]]);
+    expect(api.write).not.toHaveBeenCalled();
+  });
 });
 
 describe("native transaction wire spelling", () => {
