@@ -4210,8 +4210,9 @@ let layoutPersistenceReady = false;
 // disappears from `cs window list` and the server reaps its terminal sessions
 // (it keys the reap on the window label, which is both the WS `window_id` and
 // the blob `?w=` key). Distinct from a BURY, which keeps the blob so the
-// window can be re-surfaced.
+// window can be re-surfaced. A failed native close resumes saving.
 let sessionDiscarded = false;
+let sessionDiscardGeneration = 0;
 
 /// Wrapped session payload. Missing fields use defaults on restore so a field
 /// added to this payload does not invalidate old session.json files.
@@ -4672,6 +4673,7 @@ export function discardWindowSession(opts?: {
 }): Promise<void> {
   const inFlight = sessionWrite;
   discardWindowSessionLocal();
+  const generation = sessionDiscardGeneration;
   // sessionPath() always carries `?w=`, so `&moved=1` is always a valid append.
   let url = withTokenQuery(sessionPath());
   if (opts?.reap === false) {
@@ -4693,9 +4695,21 @@ export function discardWindowSession(opts?: {
     }
   };
   const sent = discard();
-  if (!inFlight) return sent;
-  const again = inFlight.then(discard, discard);
-  return Promise.all([sent, again]).then(() => {});
+  const discardAgain = (): Promise<void> | undefined => {
+    if (sessionDiscarded && sessionDiscardGeneration === generation) return discard();
+  };
+  const settled = inFlight
+    ? Promise.all([sent, inFlight.then(discardAgain, discardAgain)]).then(() => {})
+    : sent;
+  return settled.then(() => {
+    // A DELETE can land after a failed close resumed saving. Save again then,
+    // unless another discard superseded this one, so its late answer cannot
+    // leave the live window without a record.
+    if (!sessionDiscarded && sessionDiscardGeneration === generation) {
+      seedSessionSnapshot(null);
+      scheduleSessionSave();
+    }
+  });
 }
 
 /// How long an emptied window waits for its move-out DELETE before it closes
@@ -4732,7 +4746,8 @@ export async function closeEmptiedWindow(opts: {
     ]);
     clearTimeout(timer);
   }
-  await requestCloseWindow();
+  const result = await requestCloseWindow();
+  if (!result.ok) recoverFailedWindowClose(result.reason);
 }
 
 /// Close this window after its last pane was explicitly closed (`app.pane.kill`),
@@ -4786,6 +4801,7 @@ export async function closeWindowFromLastPane(opts: {
 /// already removed tears down cleanly without a redundant DELETE.
 export function discardWindowSessionLocal(): void {
   sessionDiscarded = true;
+  sessionDiscardGeneration += 1;
   if (sessionTimer) {
     clearTimeout(sessionTimer);
     sessionTimer = null;
@@ -4794,6 +4810,17 @@ export function discardWindowSessionLocal(): void {
   writeLayoutReloadSnapshot(null);
   writeCliReloadBits("", []);
   seedSessionSnapshot("");
+}
+
+/// Keep a window whose native close failed usable; ended terminals stay ended.
+export function recoverFailedWindowClose(reason: string): void {
+  // PUT recreates the record deleted by the discard: the server has no
+  // tombstone, and a still-open window needs its layout saved again.
+  sessionDiscarded = false;
+  seedSessionSnapshot(null);
+  persistStateToHash();
+  scheduleSessionSave();
+  setTransientStatus(`Window could not be closed: ${reason}; its terminals may have ended; saving continues.`);
 }
 
 export function __testSetBootstrapHydrated(value: boolean): void {

@@ -35,7 +35,7 @@ const host = vi.hoisted(() => ({ desktop: true }));
 vi.mock("./api/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api/desktop")>()),
   isTauriDesktop: () => host.desktop,
-  requestCloseWindow: vi.fn(async () => {}),
+  requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
   hideWindowFromCloseConfirm: vi.fn(async () => {}),
   closeWindowRefusal: vi.fn(async (): Promise<string | null> => null),
   reloadWindow: vi.fn(async () => {}),
@@ -492,7 +492,7 @@ describe("closing the last empty pane", () => {
       events.push("guard");
       return new Promise((resolve) => { answer = resolve; });
     });
-    vi.mocked(requestCloseWindow).mockImplementationOnce(async () => { events.push("close"); });
+    vi.mocked(requestCloseWindow).mockImplementationOnce(async () => { events.push("close"); return { ok: true }; });
     const requests = recordRequests((request) => {
       if (request.method === "DELETE" && request.path === "/api/session") events.push("discard");
       return json({});

@@ -1,0 +1,124 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
+import { fileTab, resetLayout } from "../__tests__/tabs";
+import { sessionWindowId } from "../api/client";
+import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, __testSetSessionLoad, closeEmptiedWindow, discardWindowSessionLocal, installSessionFlushHook, onWatchEvent, scheduleSessionSave, stopSessionSyncRefetch, ui } from "./store.svelte";
+import { layout, serializeLayout } from "./tabs.svelte";
+
+let stored: unknown;
+let requests: ReturnType<typeof recordRequests>;
+let holdDelete: (() => void) | null;
+let holdPut: (() => void) | null;
+let delayDelete: boolean;
+let delayPut: boolean;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  __testResetSessionDiscarded();
+  __testResetSessionWrites();
+  __testSetBootstrapHydrated(true);
+  __testSetSessionLoad(true);
+  resetLayout([fileTab()]);
+  stored = null;
+  holdDelete = null;
+  holdPut = null;
+  delayDelete = false;
+  delayPut = false;
+  Object.defineProperty(window, "__TAURI_INTERNALS__", {
+    configurable: true,
+    value: { invoke: async () => { throw "  destroy failed  "; } },
+  });
+  requests = recordRequests((request) => {
+    if (request.path !== "/api/session") return json([]);
+    if (request.method === "GET") return json(stored);
+    if (request.method === "DELETE") {
+      const apply = () => { stored = null; return new Response(null, { status: 204 }); };
+      if (delayDelete) return new Promise((resolve) => { holdDelete = () => resolve(apply()); });
+      return apply();
+    }
+    const apply = () => { stored = request.body; return new Response(null, { status: 204 }); };
+    if (delayPut) return new Promise((resolve) => { holdPut = () => resolve(apply()); });
+    return apply();
+  });
+});
+
+afterEach(async () => {
+  holdDelete?.();
+  holdPut?.();
+  await vi.advanceTimersByTimeAsync(0);
+  stopSessionSyncRefetch();
+  discardWindowSessionLocal();
+  __testResetSessionWrites();
+  __testResetSessionDiscarded();
+  delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  stopRecordingRequests();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+function count(method: string): number {
+  return requests.filter((request) => request.path === "/api/session" && request.method === method).length;
+}
+
+async function save(): Promise<void> {
+  scheduleSessionSave();
+  await vi.advanceTimersByTimeAsync(750);
+}
+
+test("a failed close schedules a real save even without another layout edit", async () => {
+  await save();
+  expect(count("PUT")).toBe(1);
+  await closeEmptiedWindow({ movedOut: null });
+  expect(count("DELETE")).toBe(1);
+  expect(stored).toBeNull();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("PUT")).toBe(2);
+  expect(stored).not.toBeNull();
+  expect(ui.status).toContain("saving continues");
+});
+
+test("a failed close restores exit saving before the debounce fires", async () => {
+  await closeEmptiedWindow({ movedOut: null });
+  installSessionFlushHook();
+  window.dispatchEvent(new Event("pagehide"));
+  expect(count("PUT")).toBe(1);
+  expect(stored).not.toBeNull();
+});
+
+test("a failed close accepts a later peer layout", async () => {
+  await closeEmptiedWindow({ movedOut: null });
+  await vi.advanceTimersByTimeAsync(750);
+  stored = { layout: { ...serializeLayout(), wc: "g" } };
+  onWatchEvent({ kind: "session_changed", w: sessionWindowId(), client: "peer" });
+  await vi.advanceTimersByTimeAsync(250);
+  expect(count("GET")).toBe(1);
+  expect(layout.focusColor).toBe("green");
+});
+
+test("a late discard answer schedules another save after the window recovers", async () => {
+  delayDelete = true;
+  await closeEmptiedWindow({ movedOut: null });
+  await save();
+  expect(stored).not.toBeNull();
+  expect(holdDelete).not.toBeNull();
+  holdDelete!();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("DELETE")).toBe(1);
+  expect(count("PUT")).toBe(2);
+  expect(stored).not.toBeNull();
+});
+
+test("a pre-discard write settling after recovery does not repeat the DELETE", async () => {
+  delayPut = true;
+  await save();
+  await closeEmptiedWindow({ movedOut: null });
+  delayPut = false;
+  expect(holdPut).not.toBeNull();
+  holdPut!();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("DELETE")).toBe(1);
+  expect(count("PUT")).toBe(2);
+  expect(stored).not.toBeNull();
+});

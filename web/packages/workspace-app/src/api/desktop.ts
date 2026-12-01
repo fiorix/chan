@@ -486,25 +486,32 @@ export async function returnMobileToComputersIfSupported(): Promise<boolean> {
 
 /// Close the current workspace window and return focus to the
 /// launcher (the native-desktop workspace list, or Computers on chan-ios).
-/// Called when the last tab or last pane is closed. No-op
-/// off-desktop: the browser owns its own window/tab lifecycle.
-/// Best-effort: an older chan-ios build that withholds `request_close_window`
-/// discards the library record and returns to Computers; any other failed IPC
-/// logs and leaves the window as-is rather than throwing into the keymap.
-export async function requestCloseWindow(): Promise<void> {
-  if (!isTauriDesktop()) return;
+/// Called when the last tab or last pane is closed. Reports failure off-desktop,
+/// where the browser owns its window/tab lifecycle. An older mobile shell that
+/// withholds `request_close_window` discards the library record and returns to
+/// Computers. Every failure is returned so callers can resume saving; no error
+/// is thrown into the keymap.
+export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!isTauriDesktop()) return { ok: false, reason: "The browser owns this window's lifecycle" };
   try {
     await tauriInvoke("request_close_window");
+    return { ok: true };
   } catch (err) {
+    let reason = errorText(err).trim();
     if (isAclRefusal("request_close_window", errorText(err))) {
       const vocab = await hostVocabulary();
       if (vocab?.has("mobile_back_to_computers")) {
-        await closeCurrentLibraryWindow();
-        await tauriInvoke("mobile_back_to_computers").catch(() => {});
-        return;
+        try {
+          await closeCurrentLibraryWindow();
+          await tauriInvoke("mobile_back_to_computers");
+          return { ok: true };
+        } catch (fallbackError) {
+          reason = errorText(fallbackError).trim();
+        }
       }
     }
-    console.warn("requestCloseWindow: request_close_window IPC failed", err);
+    console.warn("requestCloseWindow: window close failed", reason);
+    return { ok: false, reason: reason || "Unknown native close error" };
   }
 }
 
