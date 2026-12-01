@@ -69,6 +69,37 @@ class AuthBridgeTest {
     }
 
     @Test
+    fun dismissalStartsAtOnResumeWhenRecoveryAlreadyCompleted() {
+        val driver = Driver(callback)
+        driver.openBrowser()
+        driver.bridge.onStart()
+        driver.completeResumes()
+        assertTrue(driver.timerDelays.isEmpty())
+        assertTrue(driver.dismissed.isEmpty())
+        driver.bridge.onResume()
+        assertEquals(listOf(250L), driver.timerDelays)
+        driver.runTimers()
+        assertEquals(listOf(1L), driver.dismissed)
+        assertTrue(driver.redeemed.isEmpty())
+    }
+
+    @Test
+    fun stopSuspendsNativeTransportAndInvalidatesItsRecoveryTicket() {
+        val driver = Driver(callback)
+        driver.openBrowser()
+        driver.bridge.onStart()
+        driver.bridge.queueCallback(callback)
+        val suspendsBeforeStop = driver.suspendCalls
+        driver.bridge.onPause()
+        driver.bridge.onStop()
+        assertEquals(suspendsBeforeStop + 1, driver.suspendCalls)
+        driver.completeNextResume()
+        assertFalse(driver.completedResumes.last().second)
+        assertTrue(driver.delivered.isEmpty())
+        assertTrue(driver.redeemed.isEmpty())
+    }
+
+    @Test
     fun callbackAfterPauseWithoutStopRequestsOneRecoveryBeforeOnResume() {
         val driver = Driver(callback)
         driver.ready()
@@ -134,6 +165,9 @@ class AuthBridgeTest {
         private val timers = ArrayDeque<() -> Unit>()
         val timerDelays = mutableListOf<Long>()
         val resumeCalls = mutableListOf<Long>()
+        val completedResumes = mutableListOf<Pair<Long, Boolean>>()
+        var suspendCalls = 0
+            private set
         val delivered = mutableListOf<Pair<Long, String>>()
         val redeemed = mutableListOf<Long>()
         val dismissed = mutableListOf<Long>()
@@ -142,7 +176,10 @@ class AuthBridgeTest {
                 resumeCalls.add(serial)
                 resumes.addLast(serial to epoch)
             },
-            nativeSuspend = { epoch = (epoch + 2) or 1 },
+            nativeSuspend = {
+                suspendCalls++
+                epoch = (epoch + 2) or 1
+            },
             nativeAuthCallback = ::receiveNativeCallback,
             nativeAuthDismissed = { dismissed.add(it) },
             postDelayed = { delay, callback ->
@@ -181,6 +218,7 @@ class AuthBridgeTest {
             // after the first clears its low bit, as in the Rust fabric.
             val completedCurrent = ticket == epoch
             if (completedCurrent) epoch = ticket and -2L
+            completedResumes.add(serial to completedCurrent)
             bridge.completeForegroundResume(serial, completedCurrent)
         }
 
