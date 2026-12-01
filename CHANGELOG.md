@@ -25,7 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Notes
 
-- **After replacing the AppImage by hand while Chan v0.128.0 or older is running, restart Chan once.** That older Chan's New Window starts the new file with `--dir`, an option the desktop app has refused since v0.129.0, so no window opens until Chan restarts. Updating through Chan's own updater restarts it and is not affected.
+- **After updating from v0.128.0 or older, close any default-terminal window that stayed open across the update.** A window the desktop opened as the system's default terminal runs in its own process and keeps the old version, also when Chan's own updater restarts the app. Its New Window starts the updated Chan with `--dir`, which the desktop app has refused since v0.129.0, so no window opens. Close it and open a new terminal; other Chan windows are not affected.
 
 ## [v0.136.0] - 2026-11-29
 
