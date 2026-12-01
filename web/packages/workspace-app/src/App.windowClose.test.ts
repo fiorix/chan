@@ -431,11 +431,15 @@ describe("Close pane on the window's last pane", () => {
     return requests.filter((request) => request.method === "DELETE" && request.path === "/api/session").length;
   }
 
-  async function mountStandalone(tabs: Parameters<typeof resetLayout>[0]) {
+  async function mountStandalone(
+    tabs: Parameters<typeof resetLayout>[0],
+    opts: { armed?: boolean } = {},
+  ) {
     await unmountApp();
     caps.workspace = false;
     ui.terminalArmed = false;
     await mountApp();
+    if (opts.armed === false) ui.terminalArmed = false;
     const pane = resetLayout(tabs);
     await settle();
     vi.clearAllMocks();
@@ -712,10 +716,7 @@ describe("Close pane on the window's last pane", () => {
   });
 
   test("keeps an unarmed empty standalone desktop window open after a refused pane close", async () => {
-    await mountStandalone([]);
-    ui.terminalArmed = false;
-    await settle();
-    vi.clearAllMocks();
+    await mountStandalone([], { armed: false });
     expect(ui.terminalArmed).toBe(false);
     expect(hasAnyTab()).toBe(false);
     const requests = recordRequests(() => json({}));
