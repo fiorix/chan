@@ -36,7 +36,26 @@ impl ProcessSupervision {
             runtime_parent: parent.filter(|pid| {
                 runtime_parent_matches(own_appimage, *pid, Path::new(&format!("/proc/{pid}/exe")))
             }),
+            parent_death_thread: None,
         }
+    }
+
+    /// End an AppImage child promptly if its verified runtime parent exits
+    /// during startup. Call from the thread that later announces readiness.
+    pub fn arm_startup_parent_death(mut self) -> Result<Self> {
+        let Some(parent) = self.runtime_parent else {
+            return Ok(self);
+        };
+        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM))?;
+        self.parent_death_thread = Some(std::thread::current().id());
+        if getppid().map(|pid| pid.as_raw_nonzero().get() as u32) != Some(parent) {
+            rustix::process::set_parent_process_death_signal(None)?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "AppImage runtime parent exited during startup",
+            ));
+        }
+        Ok(self)
     }
 
     fn accepts_pid(self, pid: u32) -> bool {
@@ -48,17 +67,30 @@ impl ProcessSupervision {
     /// wrapper main until readiness lets systemd observe startup failures.
     /// Refuse readiness if that runtime parent disappeared during startup.
     pub fn notify_ready(self) -> Result<()> {
-        if let Some(parent) = self.runtime_parent {
+        if self
+            .parent_death_thread
+            .is_some_and(|thread| thread != std::thread::current().id())
+        {
+            return Err(std::io::Error::other(
+                "AppImage parent-death guard must be cleared on its arming thread",
+            ));
+        }
+        let result = if let Some(parent) = self.runtime_parent {
             if getppid().map(|pid| pid.as_raw_nonzero().get() as u32) != Some(parent) {
-                return Err(std::io::Error::new(
+                Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "AppImage runtime parent exited before readiness",
-                ));
+                ))
+            } else {
+                notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
             }
-            notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
         } else {
             notify("READY=1")
+        };
+        if self.parent_death_thread.is_some() {
+            rustix::process::set_parent_process_death_signal(None)?;
         }
+        result
     }
 
     /// Adopt descriptors addressed to this process or its verified runtime
@@ -607,6 +639,7 @@ mod tests {
         let parent = getppid().unwrap().as_raw_nonzero().get() as u32;
         let appimage = ProcessSupervision {
             runtime_parent: Some(parent),
+            ..ProcessSupervision::default()
         };
         for (raw, plain_ok, appimage_ok) in [
             (std::process::id().to_string(), true, true),
@@ -645,6 +678,7 @@ mod tests {
         assert_eq!(&buffer[..count], b"READY=1");
         ProcessSupervision {
             runtime_parent: Some(getppid().unwrap().as_raw_nonzero().get() as u32),
+            ..ProcessSupervision::default()
         }
         .notify_ready()
         .unwrap();
@@ -676,6 +710,7 @@ mod tests {
         // A reparented process no longer has the captured runtime as parent.
         let supervision = ProcessSupervision {
             runtime_parent: Some(std::process::id()),
+            ..ProcessSupervision::default()
         };
         assert_eq!(
             supervision.notify_ready().unwrap_err().kind(),
@@ -686,6 +721,222 @@ mod tests {
             socket.recv(&mut buffer).is_err(),
             "orphan must not announce readiness"
         );
+    }
+
+    struct ReparentFixture {
+        dir: PathBuf,
+        socket: UnixDatagram,
+        child_pid: u32,
+        child_pidfd: Option<OwnedFd>,
+    }
+
+    impl ReparentFixture {
+        fn start(mode: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "chan-systemd-reparent-{}-{}",
+                std::process::id(),
+                timestamp_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let notify_socket = dir.join("notify.sock");
+            let socket = UnixDatagram::bind(&notify_socket).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let exe = std::env::current_exe().unwrap();
+            // The shell stays alive until its child has captured and checked it.
+            let script = r#""$1" --exact linux::tests::appimage_runtime_reparent_child --ignored --nocapture >"$2/child.log" 2>&1 & child=$!; printf '%s\n' "$child" >"$2/child.pid"; i=0; while [ ! -e "$2/captured" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done; test -e "$2/captured""#;
+            let status = Command::new("/bin/sh")
+                .args(["-c", script, "sh"])
+                .arg(&exe)
+                .arg(&dir)
+                .env("CHAN_SYSTEMD_REPARENT_DIR", &dir)
+                .env("CHAN_SYSTEMD_REPARENT_MODE", mode)
+                .env("NOTIFY_SOCKET", &notify_socket)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "parent fixture failed: {}",
+                std::fs::read_to_string(dir.join("child.log")).unwrap_or_default()
+            );
+            let child_pid = std::fs::read_to_string(dir.join("child.pid"))
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            let child_pidfd = i32::try_from(child_pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+            Self {
+                dir,
+                socket,
+                child_pid,
+                child_pidfd,
+            }
+        }
+
+        fn wait_for_result(&self) -> String {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(result) = std::fs::read_to_string(self.dir.join("result")) {
+                    return result;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "child gave no result: {}",
+                    std::fs::read_to_string(self.dir.join("child.log")).unwrap_or_default()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for ReparentFixture {
+        fn drop(&mut self) {
+            if let Some(pidfd) = &self.child_pidfd {
+                let _ = rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn appimage_supervision_refuses_readiness_after_real_reparenting() {
+        let fixture = ReparentFixture::start("readiness");
+        let mut buffer = [0; 128];
+        let count = fixture.socket.recv(&mut buffer).unwrap();
+        assert_eq!(
+            &buffer[..count],
+            format!("MAINPID={}\nREADY=1", fixture.child_pid).as_bytes()
+        );
+        assert_eq!(fixture.wait_for_result(), "reparented and refused\n");
+        fixture
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            fixture.socket.recv(&mut buffer).is_err(),
+            "reparented child must not send readiness again"
+        );
+    }
+
+    #[test]
+    fn appimage_runtime_parent_death_ends_startup_before_readiness() {
+        let fixture = ReparentFixture::start("signal");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let proc_status = PathBuf::from(format!("/proc/{}/status", fixture.child_pid));
+        loop {
+            let status = std::fs::read_to_string(&proc_status).unwrap_or_default();
+            if status.is_empty() || status.lines().any(|line| line.starts_with("State:\tZ")) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "AppImage child survived its runtime parent: {status}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut buffer = [0; 128];
+        fixture
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            fixture.socket.recv(&mut buffer).is_err(),
+            "orphaned child announced readiness"
+        );
+    }
+
+    #[test]
+    fn appimage_parent_death_signal_is_cleared_at_readiness() {
+        let fixture = ReparentFixture::start("ready");
+        let mut buffer = [0; 128];
+        let count = fixture.socket.recv(&mut buffer).unwrap();
+        assert_eq!(
+            &buffer[..count],
+            format!("MAINPID={}\nREADY=1", fixture.child_pid).as_bytes()
+        );
+        assert_eq!(
+            fixture.wait_for_result(),
+            "ready child survived reparenting\n"
+        );
+    }
+
+    #[test]
+    fn appimage_parent_death_arm_refuses_an_already_reparented_child() {
+        let fixture = ReparentFixture::start("late-arm");
+        assert_eq!(fixture.wait_for_result(), "late arm refused\n");
+        let mut buffer = [0; 128];
+        fixture
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(fixture.socket.recv(&mut buffer).is_err());
+    }
+
+    #[test]
+    #[ignore = "run by the real-reparenting fixtures"]
+    fn appimage_runtime_reparent_child() {
+        let dir = PathBuf::from(std::env::var_os("CHAN_SYSTEMD_REPARENT_DIR").unwrap());
+        let before = getppid().unwrap().as_raw_nonzero().get() as u32;
+        let parent_exe = std::fs::read_link(format!("/proc/{before}/exe")).unwrap();
+        let supervision = ProcessSupervision::for_appimage(Some(&parent_exe));
+        assert_eq!(supervision.runtime_parent, Some(before));
+        let mode = std::env::var("CHAN_SYSTEMD_REPARENT_MODE").unwrap();
+        if mode == "signal" {
+            supervision.arm_startup_parent_death().unwrap();
+            std::fs::write(dir.join("captured"), "").unwrap();
+            thread::sleep(Duration::from_secs(5));
+            panic!("AppImage child survived its runtime parent");
+        }
+        if mode == "ready" {
+            let supervision = supervision.arm_startup_parent_death().unwrap();
+            assert_eq!(
+                rustix::process::parent_process_death_signal().unwrap(),
+                Some(rustix::process::Signal::TERM)
+            );
+            supervision.notify_ready().unwrap();
+            assert_eq!(
+                rustix::process::parent_process_death_signal().unwrap(),
+                None
+            );
+        } else if mode == "readiness" {
+            supervision.notify_ready().unwrap();
+        }
+        std::fs::write(dir.join("captured"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while getppid().map(|pid| pid.as_raw_nonzero().get() as u32) == Some(before)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            getppid().map(|pid| pid.as_raw_nonzero().get() as u32),
+            Some(before)
+        );
+        if mode == "ready" {
+            std::fs::write(dir.join("result"), "ready child survived reparenting\n").unwrap();
+            return;
+        }
+        if mode == "late-arm" {
+            assert_eq!(
+                supervision.arm_startup_parent_death().unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            assert_eq!(
+                rustix::process::parent_process_death_signal().unwrap(),
+                None
+            );
+            std::fs::write(dir.join("result"), "late arm refused\n").unwrap();
+            return;
+        }
+        assert_eq!(
+            supervision.notify_ready().unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        std::fs::write(dir.join("result"), "reparented and refused\n").unwrap();
     }
 
     #[test]
@@ -730,6 +981,7 @@ mod tests {
             runtime_parent: kind
                 .starts_with("appimage")
                 .then(|| getppid().unwrap().as_raw_nonzero().get() as u32),
+            ..ProcessSupervision::default()
         };
         if std::env::var("LISTEN_PID").as_deref() == Ok("self") {
             std::env::set_var("LISTEN_PID", std::process::id().to_string());
