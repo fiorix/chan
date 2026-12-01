@@ -60,12 +60,14 @@ const LINGER: Duration = Duration::from_secs(15);
 ///   unanswered freeze-and-poll cycles require 150 cycles (300 s of capped
 ///   polled time) before aborting rather than letting frozen wall time reap a
 ///   live stream.
-/// - Retransmission timer (1 s initial/minimum RTO, 60 s max): unaffected while
-///   polls stay <= 2 s apart; on wake from any freeze > 2 s, advancing 2 s
-///   triggers immediate retransmission of an unacked segment or SYN on the wake
-///   poll (and bounds a buffered ACK's RTT sample to 2 s); even at wider load
-///   gaps the 1 s initial and 2 s first-backoff RTOs fire on the next poll
-///   while later backed-off RTOs stretch by `gap / 2 s`.
+/// - Retransmission timer (1 s initial/minimum RTO, 60 s max) and zero-window
+///   probe: unaffected while polls stay <= 2 s apart; on wake from a freeze
+///   wider than 2 s, advancing 2 s fires only a pending timer with 2 s or less
+///   remaining (such as the 1 s initial or 2 s first-backoff RTO). A segment
+///   whose retransmission timer had already backed off past 2 s, or a backed-off
+///   zero-window probe, waits out the rest of its timer in polled time after
+///   wake, up to about a minute (smoltcp's 60 s max RTO); under load gaps wider
+///   than 2 s, those later backed-off timers stretch by `gap / 2 s`.
 /// - Delayed ACK (10 ms default): far below 2 s, so normal scheduling is
 ///   unchanged and any stall or freeze >= 10 ms flushes the ACK on wake.
 /// - `poll_delay`: computed from smoltcp's bounded clock (`poll_at - now`), so

@@ -96,23 +96,33 @@ const MAX_CONNECTIONS: usize = 256;
 /// the loop does not spin on the same error.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// TCP keepalive on accepted loopback client sockets: probe after 60 s idle,
-/// then every 10 s for 3 tries (~90 s reap) so a vanished local peer frees its
-/// MAX_CONNECTIONS slot while live idle streams stay open indefinitely.
+/// TCP keepalive on accepted loopback client sockets as belt and braces: probe
+/// after 60 s idle, then every 10 s for 3 tries (~90 s idle reap; a loopback
+/// peer normally closes with FIN or RST short of a kernel fault). Only the
+/// configured option values are verified by the crate's tests on Linux; OS
+/// socket reap and non-Linux platforms are not established by tests here.
 const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const CLIENT_KEEPALIVE_RETRIES: u32 = 3;
 
-/// TCP keepalive on direct upstream sockets: probe after 60 s idle, then every
-/// 60 s for 4 tries (~300 s reap) so outages under 5 minutes survive while
-/// vanished peers release their slots.
+/// TCP keepalive on direct upstream sockets: for an idle socket, probe after
+/// 60 s idle and then every 60 s for 4 tries (~300 s idle reap), so an outage
+/// under 3 minutes always survives and one up to 5 minutes survives depending
+/// on when in the probe period it starts. With unacknowledged data in flight,
+/// the kernel sends no keepalive probes and its own TCP retransmission limit
+/// governs reap. Only the configured option values are verified by the crate's
+/// tests on Linux; OS socket reap and non-Linux platforms are not established
+/// by tests here.
 const DIRECT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const DIRECT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const DIRECT_KEEPALIVE_RETRIES: u32 = 4;
 
-/// smoltcp keepalive interval and abort timeout on proxy-opened tunnel streams,
-/// matching the direct path's 60 s probe cadence and 5-minute reap without
-/// changing Tunnel::connect's default for other callers.
+/// smoltcp keepalive interval and abort timeout on proxy-opened tunnel streams:
+/// 60 s probe cadence and 300 s abort timeout (reap at 300 s of polled time,
+/// idle or with data in flight), so an outage under 3 minutes always survives
+/// and one up to 5 minutes survives depending on when in the probe period it
+/// starts, without enabling keepalive or an idle timeout on `Tunnel::connect`
+/// for other callers.
 const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const TUNNEL_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -449,13 +459,16 @@ impl ConnectProxy {
         Self::bind_routed_inner(routes, bind, false).await
     }
 
-    /// Bind a routed proxy that connects exact loopback authorities directly while loopback destinations are allowed.
+    /// Bind a routed proxy that connects exact loopback authorities directly
+    /// while loopback destinations are allowed.
     ///
-    /// The exception is immutable and precedes routes and protected destinations:
-    /// `localhost` (ASCII case-insensitive), `127.0.0.1`, and `::1` remain local.
-    /// Other names and addresses are not exempt, even if they resolve or map to
-    /// loopback. Existing local connections keep this exception through route updates.
-    /// [`set_loopback_allowed`](Self::set_loopback_allowed) overrides the exception for subsequent requests.
+    /// The exception is immutable and precedes routes and protected
+    /// destinations: `localhost` (ASCII case-insensitive), `127.0.0.1`, and
+    /// `::1` remain local. Other names and addresses are not exempt, even if
+    /// they resolve or map to loopback. Existing local connections keep this
+    /// exception through route updates.
+    /// [`set_loopback_allowed`](Self::set_loopback_allowed) overrides the
+    /// exception for subsequent requests.
     pub async fn bind_routed_with_loopback_bypass(
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
@@ -547,43 +560,66 @@ impl ConnectProxy {
 
     /// Allow or refuse loopback destinations on subsequent requests.
     ///
-    /// This is read once for each request, including requests on existing keep-alive connections. A request already being routed completes under its earlier value; live connections are not closed. The local listener probe remains available while loopback destinations are refused.
+    /// This is read once for each request, including requests on existing
+    /// keep-alive connections. A request already being routed completes under
+    /// its earlier value; live connections are not closed. The local listener
+    /// probe remains available while loopback destinations are refused. The
+    /// switch governs only requests made through this proxy.
     pub fn set_loopback_allowed(&self, allowed: bool) {
         self.loopback_allowed.store(allowed, Ordering::Release);
     }
 
-    /// Check that a fresh TCP connection to this proxy's local address is answered by this proxy instance.
+    /// Check that a fresh TCP connection to this proxy's local address is
+    /// answered by this proxy instance.
     ///
-    /// Sends a fresh random challenge without application credentials and verifies a response authenticated with this instance's private key and the connection's endpoints. Returns true only for a complete valid response, and false for a received response that fails authentication or framing. The server sends a small, complete response.
+    /// Sends a fresh random challenge without application credentials and
+    /// verifies a response authenticated with this instance's private key and
+    /// the connection's endpoints. Returns true only for a complete valid
+    /// response, and false for a received response that fails authentication
+    /// or framing. The server sends a small, complete response.
     ///
-    /// This checks acceptance and the local probe handler during the exchange; it does not check upstream routes or guarantee ownership of later connections. It does not restart the listener, change routing, or close existing connections.
+    /// This checks acceptance and the local probe handler during the exchange;
+    /// it does not check upstream routes or guarantee ownership of later
+    /// connections. It does not restart the listener, change routing, or close
+    /// existing connections.
     ///
-    /// Returns [`io::ErrorKind::WouldBlock`] when admission is observed full or another probe or restart is in progress, [`io::ErrorKind::ConnectionAborted`] after shutdown, and the underlying error for transport failures. EOF before any response is [`io::ErrorKind::UnexpectedEof`]; random-source failure is [`io::ErrorKind::Other`].
+    /// Returns [`io::ErrorKind::WouldBlock`] when no admission permit is free
+    /// or another probe or restart is in progress, and the underlying error
+    /// for transport failures. EOF before any response is
+    /// [`io::ErrorKind::UnexpectedEof`]; random-source failure is
+    /// [`io::ErrorKind::Other`].
     ///
-    /// The caller must bound the whole future with a deadline. Saturation and deadline expiry are inconclusive and must not alone trigger a restart. The current admission limit prevents a successful probe while all connection slots are occupied. Cancelling the future drops its client socket and releases its operation lock.
+    /// The caller must bound the whole future with a deadline. Saturation and
+    /// deadline expiry are inconclusive and must not alone trigger a restart.
+    /// Because the accept task holds one permit while waiting in `accept`,
+    /// `WouldBlock` is conservative and can occur when no free permit remains
+    /// even though the accept task still holds the last permit for one more
+    /// connection. Cancelling the future drops its client socket and releases
+    /// its operation lock.
     ///
     /// Caller rule: `Ok(true)` proves this proxy answered that exchange,
-    /// though not later connections; `Ok(false)` means a peer on the
-    /// address sent an unauthenticated or invalid response, so ownership is
-    /// not proven and credentials must not be sent.
-    /// [`io::ErrorKind::WouldBlock`] means the proxy is saturated or
-    /// already probing or restarting, which is not a dead listener and
-    /// breaks any timeout streak. A caller deadline timeout is unknown
-    /// because the accept loop retries only after an accept error, so an
-    /// OS-reclaimed descriptor that never becomes readable leaves the task
-    /// alive and idle, and a silent holder on the freed port looks like an
-    /// idle listener; bound consecutive unknowns at three timeouts in a
-    /// row, at least one second apart, with no `WouldBlock` in between,
-    /// then call [`restart_listener`](Self::restart_listener) (where
-    /// [`io::ErrorKind::AddrInUse`] means the port is lost). Other errors
-    /// leave ownership unproven: [`io::ErrorKind::ConnectionAborted`] means
-    /// the proxy has shut down, transport errors (including
-    /// [`io::ErrorKind::UnexpectedEof`]) indicate the listener did not
-    /// complete the exchange and justify restarting, and an
-    /// [`io::ErrorKind::Other`] random-source error does not imply a dead
-    /// listener. After [`restart_listener`](Self::restart_listener) returns
-    /// `Ok`, prove ownership with `probe_listener` again before sending any
-    /// request that carries a credential.
+    /// though not later connections; `Ok(false)` means a peer on the address
+    /// sent an unauthenticated or invalid response, so ownership is not proven
+    /// and credentials must not be sent. [`io::ErrorKind::WouldBlock`] means
+    /// no free admission permit is available (conservative, as the accept task
+    /// may still hold the last one) or another probe or restart is in
+    /// progress, which is not a dead listener and breaks any timeout streak. A
+    /// caller deadline timeout is unknown because the accept task learns that
+    /// its socket is gone only from an accept error, and then only retries the
+    /// same socket, so an OS-reclaimed descriptor that never becomes readable
+    /// leaves the task alive and idle, and a silent holder on the freed port
+    /// looks like an idle listener; bound consecutive unknowns at three
+    /// timeouts in a row, at least one second apart, with no `WouldBlock` in
+    /// between, then call [`restart_listener`](Self::restart_listener)
+    /// (treating [`io::ErrorKind::AddrInUse`] as the port being lost until a
+    /// later call returns `Ok`). Other errors leave ownership unproven:
+    /// transport errors (including [`io::ErrorKind::UnexpectedEof`]) indicate
+    /// the listener did not complete the exchange and justify restarting, and
+    /// an [`io::ErrorKind::Other`] random-source error does not imply a dead
+    /// listener. Because [`restart_listener`](Self::restart_listener)
+    /// returning `Ok` guarantees ownership only at the moment of return, prove
+    /// ownership with `probe_listener` again before sending any request that
+    /// carries a credential.
     pub async fn probe_listener(&self) -> io::Result<bool> {
         let _guard = self.restart_lock.try_lock().map_err(|_| {
             io::Error::new(
@@ -848,26 +884,28 @@ impl ConnectProxy {
     /// macOS and iOS (`mio` 1.2.0), and is not established on Windows.
     ///
     /// Every failure returns an [`io::Error`]: [`io::ErrorKind::AddrInUse`]
-    /// when another socket holds the address (another listener or any
-    /// socket bound to it, which can last a connection's lifetime plus its
-    /// `TIME_WAIT`), [`io::ErrorKind::ConnectionAborted`] once the proxy
-    /// has shut down, or the underlying bind error. After any `Err` there
-    /// is no listener at all, even where the old one was healthy; the
-    /// router and live connections remain intact and the same call may be
+    /// when another socket holds the address (another listener or a socket
+    /// bound to it without `SO_REUSEADDR`, which can last a connection's
+    /// lifetime plus its `TIME_WAIT`), [`io::ErrorKind::ConnectionAborted`]
+    /// once the proxy has shut down, or the underlying bind error. After any
+    /// `Err` there is no listener at all, even where the old one was healthy;
+    /// the router and live connections remain intact and the same call may be
     /// repeated. Dropping an in-flight call can leave the proxy with no
-    /// listener until the next call completes. Concurrent calls are
-    /// serialized and may share one successful restart result.
+    /// listener until the next call completes. Concurrent calls are serialized
+    /// and may share one successful restart result.
     ///
     /// A live accept task does not mean the bound address still belongs to
-    /// this proxy. Because the accept loop retries only after an accept
-    /// error, a descriptor the OS reclaimed that never becomes readable
-    /// leaves the task alive and idle, and a silent holder on the freed
-    /// port looks like an idle listener. A caller that treats a timeout as
-    /// unknown needs a bound on unknown before calling `restart_listener`:
-    /// three timeouts in a row, at least one second apart, with no
-    /// `WouldBlock` in between (a full or busy proxy may not answer and is
-    /// not a dead listener); then restart. `AddrInUse` means the port is
-    /// lost. After an `Ok`, prove ownership of the address again before any
+    /// this proxy. Because the accept task learns that its socket is gone only
+    /// from an accept error, and then only retries the same socket, a
+    /// descriptor the OS reclaimed that never becomes readable leaves the task
+    /// alive and idle, and a silent holder on the freed port looks like an
+    /// idle listener. A caller that treats a timeout as unknown needs a bound
+    /// on consecutive unknowns before calling `restart_listener`: three
+    /// timeouts in a row, at least one second apart, with no `WouldBlock` in
+    /// between (a full or busy proxy may not answer and is not a dead
+    /// listener); then restart. Treat `AddrInUse` as the port being lost until
+    /// a later call returns `Ok`. Because `Ok` guarantees ownership only at
+    /// the moment of return, prove ownership of the address again before any
     /// request that carries a credential.
     pub async fn restart_listener(&self) -> io::Result<SocketAddr> {
         let entry_gen = {
