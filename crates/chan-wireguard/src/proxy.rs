@@ -8092,4 +8092,201 @@ mod tests {
             ended(&mut client).await;
         }
     }
+
+    #[tokio::test]
+    async fn keepalive_applies_across_allowed_paths_and_refused_switch_opens_nothing() {
+        let assert_client_ka = |snap: SocketKeepaliveSnapshot| {
+            assert!(snap.enabled, "accepted socket must enable SO_KEEPALIVE");
+            #[cfg(not(windows))]
+            {
+                assert_eq!(snap.time, Duration::from_secs(60));
+                assert_eq!(snap.interval, Duration::from_secs(10));
+            }
+            assert_eq!(snap.retries, 3);
+        };
+        let assert_direct_ka = |snap: SocketKeepaliveSnapshot| {
+            assert!(
+                snap.enabled,
+                "direct/bypass upstream socket must enable SO_KEEPALIVE"
+            );
+            #[cfg(not(windows))]
+            {
+                assert_eq!(snap.time, Duration::from_secs(60));
+                assert_eq!(snap.interval, Duration::from_secs(60));
+            }
+            assert_eq!(snap.retries, 4);
+        };
+
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (http_target, _http_server, mut seen) = recording_server("ok").await;
+
+        // 1. Ordinary routed proxy (no bypass): accepted + direct + mapped while on,
+        //    then refused requests while off open nothing and set no upstream keepalive.
+        let direct_proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        direct_proxy.set_resolution_for_test("direct.test", vec![target_addr.ip()]);
+
+        let (mut client, mut upstream) = open_direct_at(
+            &direct_proxy,
+            &format!("direct.test:{}", target_addr.port()),
+            &target,
+        )
+        .await;
+        ping(&mut client, &mut upstream).await;
+        drop((client, upstream));
+
+        let accepted = direct_proxy.accepted_keepalives_for_test();
+        assert_eq!(accepted.len(), 1);
+        assert_client_ka(accepted[0]);
+        let direct = direct_proxy.direct_keepalives_for_test();
+        assert_eq!(direct.len(), 1);
+        assert_direct_ka(direct[0]);
+        assert!(direct_proxy.tunnel_keepalives_for_test().is_empty());
+
+        through_tunnel(
+            &direct_proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+        assert_eq!(direct_proxy.accepted_keepalives_for_test().len(), 2);
+        assert_client_ka(direct_proxy.accepted_keepalives_for_test()[1]);
+        assert_eq!(direct_proxy.direct_keepalives_for_test().len(), 1);
+        assert_eq!(
+            direct_proxy.tunnel_keepalives_for_test(),
+            vec![(
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(300)),
+            )]
+        );
+
+        let mut keepalive_http = http_client::<Full<Bytes>>(direct_proxy.local_addr()).await;
+        let http_request = || {
+            Request::builder()
+                .uri(format!("http://{http_target}/"))
+                .body(Full::default())
+                .unwrap()
+        };
+        let first = keepalive_http.send_request(http_request()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        first.into_body().collect().await.unwrap();
+        seen.recv().await.unwrap();
+        assert_eq!(direct_proxy.accepted_keepalives_for_test().len(), 3);
+        assert_client_ka(direct_proxy.accepted_keepalives_for_test()[2]);
+        assert_eq!(direct_proxy.direct_keepalives_for_test().len(), 2);
+        assert_direct_ka(direct_proxy.direct_keepalives_for_test()[1]);
+
+        direct_proxy.set_loopback_allowed(false);
+        let refused_http = keepalive_http.send_request(http_request()).await.unwrap();
+        assert_eq!(refused_http.status(), StatusCode::FORBIDDEN);
+        assert!(seen.try_recv().is_err());
+        assert_eq!(direct_proxy.accepted_keepalives_for_test().len(), 3);
+        assert_eq!(direct_proxy.direct_keepalives_for_test().len(), 2);
+        assert_eq!(direct_proxy.tunnel_keepalives_for_test().len(), 1);
+
+        let mut refused_direct = send_connect(
+            &direct_proxy,
+            &format!("direct.test:{}", target_addr.port()),
+        )
+        .await;
+        let head = timeout(WAIT, read_head(&mut refused_direct))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head), 403);
+        assert!(timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err());
+        assert_eq!(direct_proxy.direct_keepalives_for_test().len(), 2);
+        assert_eq!(direct_proxy.tunnel_keepalives_for_test().len(), 1);
+
+        // 2. Loopback-bypass proxy with a 0.0.0.0/0 tunnel route: bypass + mapped
+        //    get keepalives while on; refused bypass and mapped-to-loopback requests
+        //    while off open neither direct sockets nor tunnel streams.
+        let (loopback_tunnel, loopback_peer) = full_route_tunnel().await;
+        let bypass_proxy = ConnectProxy::bind_routed_with_loopback_bypass(
+            vec![
+                (
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                ),
+                (
+                    "all".into(),
+                    mapped(
+                        loopback_tunnel,
+                        vec![host("loopback.mapped.invalid", &["127.0.0.1"])],
+                    ),
+                ),
+            ],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, mut upstream) =
+            open_direct_at(&bypass_proxy, &target_addr.to_string(), &target).await;
+        ping(&mut client, &mut upstream).await;
+        drop((client, upstream));
+
+        let accepted = bypass_proxy.accepted_keepalives_for_test();
+        assert_eq!(accepted.len(), 1);
+        assert_client_ka(accepted[0]);
+        let direct = bypass_proxy.direct_keepalives_for_test();
+        assert_eq!(direct.len(), 1);
+        assert_direct_ka(direct[0]);
+        assert!(bypass_proxy.tunnel_keepalives_for_test().is_empty());
+
+        through_tunnel(
+            &bypass_proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+        assert_eq!(bypass_proxy.accepted_keepalives_for_test().len(), 2);
+        assert_client_ka(bypass_proxy.accepted_keepalives_for_test()[1]);
+        assert_eq!(bypass_proxy.direct_keepalives_for_test().len(), 1);
+        assert_eq!(
+            bypass_proxy.tunnel_keepalives_for_test(),
+            vec![(
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(300)),
+            )]
+        );
+
+        bypass_proxy.set_loopback_allowed(false);
+        for authority in [
+            target_addr.to_string(),
+            format!("localhost:{}", target_addr.port()),
+            "loopback.mapped.invalid:9".to_owned(),
+        ] {
+            let mut client = send_connect(&bypass_proxy, &authority).await;
+            let head = timeout(WAIT, read_head(&mut client))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status_of(&head), 403, "{authority}");
+        }
+        assert!(timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err());
+        let mut udp_buf = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(50), loopback_peer.recv(&mut udp_buf))
+                .await
+                .is_err(),
+            "refused mapped loopback request must not initiate a tunnel dial"
+        );
+        assert_eq!(bypass_proxy.direct_keepalives_for_test().len(), 1);
+        assert_eq!(bypass_proxy.tunnel_keepalives_for_test().len(), 1);
+    }
 }
