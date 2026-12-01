@@ -1886,13 +1886,8 @@ impl Connection {
                         .and_then(|value| value.to_str().ok())
                         .and_then(|value| parse_authority(value, Some(80)))
                     {
-                        if let Err(failure) = destination_policy(
-                            &self.router,
-                            &authority,
-                            self.local,
-                            loopback_allowed,
-                        )
-                        .await
+                        if let Err(failure) =
+                            origin_form_policy(&authority, self.local, loopback_allowed)
                         {
                             if let Some(status) = failure.policy_status() {
                                 return Err(status);
@@ -2271,7 +2266,10 @@ async fn connect(
         Host::Ip(_) => initial,
         Host::Name(name) => match resolved {
             Some(addresses) => addresses,
-            None => resolve_authority(router, name, authority.port).await?,
+            None => {
+                check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)?;
+                resolve_authority(router, name, authority.port).await?
+            }
         },
     };
     #[cfg(test)]
@@ -2333,10 +2331,29 @@ fn check_selected_route(
     local: SocketAddr,
     loopback_allowed: bool,
 ) -> Result<(), ConnectFailure> {
-    let ips: Vec<IpAddr> = match route {
-        Routed::Mapped(_, addresses) => addresses.clone(),
-        Routed::Address(_, address) => vec![address.ip()],
-    };
+    match route {
+        Routed::Mapped(_, addresses) => check_policy_ips(addresses, port, local, loopback_allowed),
+        Routed::Address(_, address) => {
+            check_policy_ips(&[address.ip()], port, local, loopback_allowed)
+        }
+    }
+}
+
+fn is_localhost_name(host: &Host) -> bool {
+    matches!(host, Host::Name(name) if name.trim_end_matches('.').eq_ignore_ascii_case("localhost"))
+}
+
+fn is_localhost_listener(ip: IpAddr) -> bool {
+    same_listener_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), ip)
+        || same_listener_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), ip)
+}
+
+fn check_policy_ips(
+    ips: &[IpAddr],
+    port: u16,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<(), ConnectFailure> {
     if port == local.port() && ips.iter().any(|ip| same_listener_ip(*ip, local.ip())) {
         return Err(ConnectFailure::SelfTarget);
     }
@@ -2344,6 +2361,39 @@ fn check_selected_route(
         return Err(ConnectFailure::LoopbackDisabled);
     }
     Ok(())
+}
+
+fn check_localhost_policy(
+    host: &Host,
+    port: u16,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<(), ConnectFailure> {
+    if is_localhost_name(host) {
+        if port == local.port() && is_localhost_listener(local.ip()) {
+            return Err(ConnectFailure::SelfTarget);
+        }
+        if !loopback_allowed {
+            return Err(ConnectFailure::LoopbackDisabled);
+        }
+    }
+    Ok(())
+}
+
+/// Judge an origin-form or `OPTIONS *` request's literal `Host` without host
+/// DNS or route lookups: the request is refused either way, so only literal
+/// addresses and `localhost` can trigger 508 or 403 over 400.
+fn origin_form_policy(
+    authority: &Authority,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<(), ConnectFailure> {
+    match &authority.host {
+        Host::Ip(ip) => check_policy_ips(&[*ip], authority.port, local, loopback_allowed),
+        Host::Name(_) => {
+            check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)
+        }
+    }
 }
 
 fn loopback_destination(ip: IpAddr) -> bool {
@@ -2372,54 +2422,53 @@ fn same_listener_ip(target: IpAddr, local: IpAddr) -> bool {
     target.is_unspecified() || target == normalize(local)
 }
 
-/// Return a single resolver snapshot for routing when policy needs DNS.
-/// Mapped names still work without host DNS, but their configured addresses
-/// are checked because that route can reach them without a host lookup.
+/// Check destination policy before route selection, returning a single
+/// host-resolver snapshot only when policy needs host DNS.
+///
+/// Mapped names are judged by their configured tunnel addresses only with no
+/// host lookup. Non-bypassed protected names skip host lookup so
+/// `Routing::select` refuses them before DNS. Literal `localhost` is checked
+/// before any lookup so resolver failures cannot turn 403 or 508 into 502.
 async fn destination_policy(
     router: &Arc<Router>,
     authority: &Authority,
     local: SocketAddr,
     loopback_allowed: bool,
 ) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
-    let mapped = router
-        .table
-        .read()
-        .mapped(&authority.host)
-        .map(|(_, addresses)| addresses);
-    let resolved = match &authority.host {
-        Host::Ip(ip) => Some(vec![SocketAddr::new(*ip, authority.port)]),
-        Host::Name(name) if !loopback_allowed || authority.port == local.port() => {
-            match resolve_authority(router, name, authority.port).await {
-                Ok(addresses) => Some(addresses),
-                Err(_) if mapped.is_some() => Some(Vec::new()),
-                Err(e) => return Err(e.into()),
-            }
+    if let Host::Ip(ip) = &authority.host {
+        check_policy_ips(&[*ip], authority.port, local, loopback_allowed)?;
+        return Ok(None);
+    }
+    let (mapped, protected_host) = {
+        let table = router.table.read();
+        if table.bypasses_loopback(&authority.host) {
+            (None, false)
+        } else {
+            let mapped = table
+                .mapped(&authority.host)
+                .map(|(_, addresses)| addresses);
+            let protected_host = mapped.is_none() && table.protects_host(&authority.host);
+            (mapped, protected_host)
         }
-        Host::Name(_) => None,
     };
-    let targets = resolved
-        .iter()
-        .flat_map(|addresses| addresses.iter().map(|address| address.ip()))
-        .chain(
-            mapped
-                .iter()
-                .flat_map(|addresses| addresses.iter().copied()),
-        );
-    let target_ips: Vec<IpAddr> = targets.collect();
-    if authority.port == local.port()
-        && target_ips
-            .iter()
-            .any(|ip| same_listener_ip(*ip, local.ip()))
-    {
-        return Err(ConnectFailure::SelfTarget);
+    if let Some(addresses) = mapped {
+        check_policy_ips(&addresses, authority.port, local, loopback_allowed)?;
+        return Ok(None);
     }
-    if !loopback_allowed
-        && (matches!(&authority.host, Host::Name(name) if name.trim_end_matches('.').eq_ignore_ascii_case("localhost"))
-            || target_ips.iter().any(|ip| loopback_destination(*ip)))
-    {
-        return Err(ConnectFailure::LoopbackDisabled);
+    check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)?;
+    if protected_host {
+        return Ok(None);
     }
-    Ok(resolved.filter(|_| matches!(&authority.host, Host::Name(_))))
+    let Host::Name(name) = &authority.host else {
+        unreachable!("Host::Ip returned above");
+    };
+    if !loopback_allowed || authority.port == local.port() {
+        let addresses = resolve_authority(router, name, authority.port).await?;
+        let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+        check_policy_ips(&ips, authority.port, local, loopback_allowed)?;
+        return Ok(Some(addresses));
+    }
+    Ok(None)
 }
 
 async fn resolve_authority(
@@ -2482,8 +2531,23 @@ async fn connect_resolved_checked(
             return Err(protected_destination().into());
         }
         let route = table.select(&attempt.host, &addresses)?;
-        if let (Some(route), Some((local, allowed))) = (&route, policy) {
-            check_selected_route(route, port, local, allowed)?;
+        if let Some((local, allowed)) = policy {
+            match &route {
+                Some(route @ Routed::Mapped(_, _)) => {
+                    check_selected_route(route, port, local, allowed)?;
+                }
+                Some(route @ Routed::Address(_, _)) => {
+                    check_localhost_policy(&attempt.host, port, local, allowed)?;
+                    check_selected_route(route, port, local, allowed)?;
+                    let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+                    check_policy_ips(&ips, port, local, allowed)?;
+                }
+                None => {
+                    check_localhost_policy(&attempt.host, port, local, allowed)?;
+                    let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+                    check_policy_ips(&ips, port, local, allowed)?;
+                }
+            }
         }
         *attempt.addresses.lock() = addresses.clone();
         route
@@ -3467,7 +3531,6 @@ mod tests {
                 ),
                 format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr()),
                 format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
-                format!("GET / HTTP/1.1\r\nHost: onbox.test:{port}\r\n\r\n"),
             ] {
                 let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
                 stream.write_all(target.as_bytes()).await.unwrap();
@@ -3478,6 +3541,16 @@ mod tests {
                 assert_eq!(status_of(&head), 508, "{target}");
                 assert!(headers_of(&head).contains(&"connection: close".to_owned()));
             }
+            // Origin-form requests judge literal Host values only with no lookup,
+            // so a non-localhost name answers 400 even on the proxy's port.
+            let before = proxy.lookups_for_test("onbox.test");
+            expect_refusal(
+                &proxy,
+                &format!("GET / HTTP/1.1\r\nHost: onbox.test:{port}\r\n\r\n"),
+                400,
+            )
+            .await;
+            assert_eq!(proxy.lookups_for_test("onbox.test"), before);
         }
     }
 
@@ -3622,11 +3695,14 @@ mod tests {
                 proxy.set_resolution_for_test("onbox.test", vec![proxy.local_addr().ip()]);
                 let literal = proxy.local_addr().to_string();
                 let name = format!("onbox.test:{}", proxy.local_addr().port());
-                let authority = if form % 2 == 0 { &literal } else { &name };
-                let request = match form / 2 {
-                    0 => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
-                    1 => format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
-                    _ => format!("GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+                let localhost_self = format!("localhost:{}", proxy.local_addr().port());
+                let request = match form {
+                    0 => format!("CONNECT {literal} HTTP/1.1\r\nHost: {literal}\r\n\r\n"),
+                    1 => format!("CONNECT {name} HTTP/1.1\r\nHost: {name}\r\n\r\n"),
+                    2 => format!("GET http://{literal}/ HTTP/1.1\r\nHost: {literal}\r\n\r\n"),
+                    3 => format!("GET http://{name}/ HTTP/1.1\r\nHost: {name}\r\n\r\n"),
+                    4 => format!("GET / HTTP/1.1\r\nHost: {literal}\r\n\r\n"),
+                    _ => format!("GET / HTTP/1.1\r\nHost: {localhost_self}\r\n\r\n"),
                 };
                 let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
                 let mut probe = TcpStream::connect(proxy.local_addr()).await.unwrap();
@@ -9179,7 +9255,9 @@ mod tests {
                 .is_err());
         }
 
-        // 10. Unmapped -> Protected between select and connect_resolved_checked.
+        // 10a. Unmapped -> Host protected between select and connect_resolved_checked:
+        //      DirectAttempt was registered at select, so publication cancels
+        //      the connection immediately and retirement completes.
         {
             let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
             proxy.set_loopback_allowed(false);
@@ -9194,6 +9272,38 @@ mod tests {
                         .write_all(b"CONNECT late-prot.test:9 HTTP/1.1\r\n\r\n")
                         .await
                         .unwrap();
+                    timeout(WAIT, read_head(&mut client))
+                        .await
+                        .unwrap()
+                        .map(|head| status_of(&head))
+                }
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            let retirement = proxy
+                .replace_protected_routes(Vec::new(), protection(&["late-prot.test"], &[]))
+                .unwrap();
+            let _ = release.send(());
+            assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), None);
+            timeout(WAIT, retirement.wait()).await.unwrap();
+        }
+
+        // 10b. Unmapped -> Resolved address protected between select and
+        //      connect_resolved_checked: table.select catches the protected
+        //      resolved IP and answers 502 without dialing.
+        {
+            let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+            proxy.set_loopback_allowed(false);
+            proxy.set_resolution_for_test("late-ip-prot.test", vec![B_ADDR.parse().unwrap()]);
+
+            let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
+            let req = tokio::spawn({
+                let addr = proxy.local_addr();
+                async move {
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client
+                        .write_all(b"CONNECT late-ip-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
                     let head = timeout(WAIT, read_head(&mut client))
                         .await
                         .unwrap()
@@ -9203,7 +9313,7 @@ mod tests {
             });
             timeout(WAIT, entered).await.unwrap().unwrap();
             let retirement = proxy
-                .replace_protected_routes(Vec::new(), protection(&["late-prot.test"], &[]))
+                .replace_protected_routes(Vec::new(), protection(&[], &[B_ADDR]))
                 .unwrap();
             release.send(()).unwrap();
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
