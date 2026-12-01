@@ -854,11 +854,18 @@ impl EmbeddedServer {
             .map_err(|e| format!("minting a window: {e}"))
     }
 
-    /// Consume the local window's first-build focus choice.
+    /// Read the local window's first-build focus choice without consuming it.
     pub fn requests_initial_focus(&self, window_id: &str) -> bool {
         self.host
             .window_registry()
             .is_none_or(|registry| registry.requests_initial_focus(window_id))
+    }
+
+    /// Clear a background mint's focus choice after its native build succeeds.
+    pub fn clear_initial_focus_suppression(&self, window_id: &str) {
+        if let Some(registry) = self.host.window_registry() {
+            registry.clear_initial_focus_suppression(window_id);
+        }
     }
 
     /// A focused open supersedes a background request while a window is building.

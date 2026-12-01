@@ -500,16 +500,34 @@ mod tests {
         assert!(source.contains("new_workspace_window(state, &key, focus).await"));
         assert!(source.contains("DesktopWindowOp::Open { id, reply } => {\n            request_focus_for_open(&state, &id);"));
         let builder = include_str!("serve.rs")
-            .split_once("let initial_focus =")
-            .expect("native builder")
+            .split_once("let res = app.run_on_main_thread(move || {")
+            .expect("native builder runs on the main thread")
             .1
             .split_once("let result = match builder.build()")
             .expect("native build follows focus choice")
             .0;
         assert!(builder.contains(
-            "requested_initial_focus(app.state::<Arc<AppState>>().inner(), library_id, session_id)"
+            "let initial_focus = requested_initial_focus(state.inner(), &library_owned, &session_owned);"
         ));
         assert!(builder.contains("builder.transparent(true).focused(initial_focus)"));
+        assert!(!builder.contains("clear_initial_focus_suppression"));
+        let native_build = include_str!("serve.rs")
+            .split_once("let result = match builder.build() {\n            Ok(window) => {")
+            .expect("successful native build")
+            .1;
+        let built = native_build
+            .split_once("Err(e) => {")
+            .expect("failed build follows successful build")
+            .0;
+        assert!(built.contains("embedded.clear_initial_focus_suppression(&session_owned)"));
+        let failed = native_build
+            .split_once("Err(e) => {")
+            .expect("failed native build")
+            .1
+            .split_once("completion(result);")
+            .expect("completion follows native build")
+            .0;
+        assert!(!failed.contains("clear_initial_focus_suppression"));
     }
 
     #[test]

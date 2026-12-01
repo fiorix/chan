@@ -17834,10 +17834,6 @@ mod tests {
         .expect("background open");
         assert!(background.minted);
         assert!(background.open_in_browser.is_some());
-        assert!(!host
-            .window_registry()
-            .expect("window registry")
-            .requests_initial_focus(&background.window_id));
         assert!(
             rx.try_recv().is_err(),
             "background open requested an OS raise"
@@ -17875,6 +17871,10 @@ mod tests {
         assert_eq!(focused.window_id, background.window_id);
         assert!(focused.open_in_browser.is_some());
         assert_eq!(reply.await.expect("op task"), background.window_id);
+        assert!(host
+            .window_registry()
+            .expect("window registry")
+            .requests_initial_focus(&focused.window_id));
         let parked = host.test_take_parked_window_commands(&focused.window_id);
         assert_eq!(parked.len(), 1);
         let frame: serde_json::Value = serde_json::from_str(&parked[0]).expect("frame");

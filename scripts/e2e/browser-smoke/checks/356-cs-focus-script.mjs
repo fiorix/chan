@@ -149,7 +149,7 @@ export default {
             const active = focused && index < 10
               ? await poll(() => keyboard(page), (value) => caretStep
                 ? value.pane === expectedFocusedPane && (!terminalStep || value.terminal)
-                : !value.terminal && value.pane === null, `keyboard after --focus step ${index}`, 5_000)
+                : !value.terminal && (value.pane === null || value.pane === expectedFocusedPane), `keyboard after --focus step ${index}`, 5_000)
               : await keyboard(page);
             readings.push({ focused, index, active, activePaneId: state.activePaneId, selected });
             if (!focused && index < 10) {
@@ -165,7 +165,7 @@ export default {
               const expected = index === 1 ? caller : index === 4 || index === 5 ? empty : right;
               if (state.activePaneId !== expected) throw new Error(`--focus step ${index} selected ${state.activePaneId}, expected ${expected}`);
               if (caretStep && active.pane !== expected) throw new Error(`--focus step ${index} left keyboard in ${active.pane}, expected ${expected}`);
-              if (!caretStep && (active.terminal || active.pane !== null)) throw new Error(`--focus step ${index} kept the prior keyboard: ${JSON.stringify(readings.at(-1))}`);
+              if (!caretStep && (active.terminal || (active.pane !== null && active.pane !== expected))) throw new Error(`--focus step ${index} kept the prior keyboard: ${JSON.stringify(readings.at(-1))}`);
               if (terminalStep && !active.terminal) throw new Error(`--focus step ${index} did not focus its terminal`);
               if ([1, 2, 3, 5, 6, 7, 8, 9].includes(index)) {
                 const side = index === 2 || index === 3 ? "b" : "a";

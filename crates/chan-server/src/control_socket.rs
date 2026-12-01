@@ -8763,28 +8763,31 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(8);
         let (sessions, _guard) = live_window("window-a");
         let writes = crate::self_writes::SelfWrites::new();
-        for (path, command) in [
-            (root.path(), "open_browser"),
-            (dir.as_path(), "open_browser"),
-            (text.as_path(), "open_file"),
-            (image.as_path(), "open_browser"),
-            (missing.as_path(), "open_file"),
-        ] {
-            open_path(
-                &workspace,
-                &writes,
-                "window-a",
-                path,
-                None,
-                true,
-                chan_library::MissingPath::Create,
-                &sessions,
-                &tx,
-            )
-            .expect("open");
-            let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
-            assert_eq!(frame["command"], command, "{}: {frame}", path.display());
-            assert_eq!(frame["focus"], true, "{}: {frame}", path.display());
+        for focus in [false, true] {
+            for (path, command) in [
+                (root.path(), "open_browser"),
+                (dir.as_path(), "open_browser"),
+                (text.as_path(), "open_file"),
+                (image.as_path(), "open_browser"),
+                (missing.as_path(), "open_file"),
+            ] {
+                open_path(
+                    &workspace,
+                    &writes,
+                    "window-a",
+                    path,
+                    None,
+                    focus,
+                    chan_library::MissingPath::Create,
+                    &sessions,
+                    &tx,
+                )
+                .expect("open");
+                let frame: Value =
+                    serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
+                assert_eq!(frame["command"], command, "{}: {frame}", path.display());
+                assert_eq!(frame["focus"], focus, "{}: {frame}", path.display());
+            }
         }
     }
 

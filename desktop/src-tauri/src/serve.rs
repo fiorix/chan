@@ -1230,6 +1230,11 @@ fn build_workspace_window_with_completion(
         let builder = builder.transparent(true).focused(initial_focus);
         let result = match builder.build() {
             Ok(window) => {
+                if library_owned == LOCAL_MACHINE {
+                    if let Some(embedded) = state.embedded() {
+                        embedded.clear_initial_focus_suppression(&session_owned);
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 keep_title_bar_opaque(&window);
                 // Apply the restored OS geometry (physical px) and reveal the

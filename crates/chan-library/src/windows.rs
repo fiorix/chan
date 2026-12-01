@@ -675,14 +675,22 @@ impl WindowRegistry {
         row
     }
 
-    /// Consume the local native builder's initial-focus choice for a minted row.
-    /// A rebuilt window uses the builder default.
+    /// Read the local native builder's initial-focus choice without consuming it.
+    /// A failed build must leave a background mint unfocused on retry.
     pub fn requests_initial_focus(&self, window_id: &str) -> bool {
         !self
             .background_mints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(window_id)
+            .contains(window_id)
+    }
+
+    /// Clear the background choice after the native window builds successfully.
+    pub fn clear_initial_focus_suppression(&self, window_id: &str) {
+        self.background_mints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(window_id);
     }
 
     /// A focused request supersedes a background mint before its first build.
@@ -2075,6 +2083,9 @@ mod tests {
         );
         assert!(!registry.requests_initial_focus(&background.window_id));
         assert!(registry.requests_initial_focus(&focused.window_id));
+        // A failed build only reads the choice; its retry still builds unfocused.
+        assert!(!registry.requests_initial_focus(&background.window_id));
+        registry.clear_initial_focus_suppression(&background.window_id);
         assert!(registry.requests_initial_focus(&background.window_id));
 
         let pending = registry.create_with_origin_and_start_focus(
