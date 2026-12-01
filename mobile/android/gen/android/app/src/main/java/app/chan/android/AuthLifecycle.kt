@@ -39,6 +39,10 @@ internal class AuthLifecycle {
 
     fun resume(): Long? {
         resumed = true
+        return requestResumeIfNeeded()
+    }
+
+    fun requestResumeIfNeeded(): Long? {
         return if (started && !resumePending && !foregroundReady) requestResume() else null
     }
 
