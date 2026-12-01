@@ -40,8 +40,9 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
 
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        // `focus` (csfocus) is not read on mobile yet: the single WebView
-        // keeps its previous behaviour and raises the new terminal window.
+        // Mobile has no local window watcher: a minted row creates no view or
+        // live socket. Navigating the one WebView would replace its current
+        // page, so this bridge leaves the native focus request unused.
         DesktopWindowOp::New {
             kind,
             focus: _,
