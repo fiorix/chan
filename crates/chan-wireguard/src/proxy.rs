@@ -50,9 +50,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 #[cfg(test)]
-use tokio::sync::{oneshot, AcquireError, TryAcquireError};
+use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -912,115 +912,6 @@ struct WaiterGuard {
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         self.hooks.restart_waiters.send_modify(|n| *n -= 1);
-    }
-}
-
-#[cfg(test)]
-impl ConnectProxy {
-    async fn kill_listener_for_test(&self) {
-        let mut errors = self.test_hooks.accept_errors.subscribe();
-        let before = *errors.borrow_and_update();
-        let kill = self
-            .test_hooks
-            .current_kill
-            .lock()
-            .take()
-            .expect("active listener kill hook");
-        let _ = kill.send(());
-        timeout(crate::testing::WAIT, async {
-            while *errors.borrow_and_update() <= before {
-                errors.changed().await.expect("accept_errors watch open");
-            }
-        })
-        .await
-        .expect("killed listener must observe an accept error");
-    }
-
-    fn pause_next_restart_before_bind_for_test(
-        &self,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        *self.test_hooks.before_bind_pause.lock() = Some((entered_tx, release_rx));
-        (entered_rx, release_tx)
-    }
-
-    async fn wait_restart_waiters_for_test(&self, count: usize) {
-        let mut waiters = self.test_hooks.restart_waiters.subscribe();
-        timeout(crate::testing::WAIT, async {
-            while *waiters.borrow_and_update() < count {
-                waiters.changed().await.expect("restart_waiters watch open");
-            }
-        })
-        .await
-        .expect("expected restart waiter did not arrive");
-    }
-
-    fn active_listener_tasks_for_test(&self) -> usize {
-        *self.test_hooks.active_listeners.borrow()
-    }
-
-    fn listener_generation_for_test(&self) -> u64 {
-        self.state.lock().generation
-    }
-
-    fn bind_attempts_for_test(&self) -> usize {
-        self.test_hooks.bind_attempts.load(Ordering::SeqCst)
-    }
-
-    fn shut_down_for_test(&self) {
-        self.close();
-    }
-
-    async fn wait_all_tasks_stopped_for_test(&self) {
-        timeout(crate::testing::WAIT, self.stopped_watcher_for_test())
-            .await
-            .expect("proxy tasks did not stop");
-    }
-
-    fn stopped_watcher_for_test(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut live = self.test_hooks.live_tasks.subscribe();
-        async move {
-            while *live.borrow_and_update() > 0 {
-                if live.changed().await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn accept_entries_for_test(&self) -> usize {
-        *self.test_hooks.accept_entries.borrow()
-    }
-
-    async fn wait_accept_entries_for_test(&self, target: usize) {
-        let mut entries = self.test_hooks.accept_entries.subscribe();
-        timeout(crate::testing::WAIT, async {
-            while *entries.borrow_and_update() < target {
-                entries.changed().await.expect("accept_entries watch open");
-            }
-        })
-        .await
-        .expect("listener did not reach accept");
-    }
-
-    fn accepted_count_for_test(&self) -> usize {
-        self.test_hooks.accepted_count.load(Ordering::SeqCst)
-    }
-
-    fn available_permits_for_test(&self) -> usize {
-        self.permits.available_permits()
-    }
-
-    fn try_acquire_permits_for_test(
-        &self,
-        n: u32,
-    ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
-        self.permits.clone().try_acquire_many_owned(n)
-    }
-
-    async fn acquire_permits_for_test(&self, n: u32) -> Result<OwnedSemaphorePermit, AcquireError> {
-        self.permits.clone().acquire_many_owned(n).await
     }
 }
 
@@ -2036,7 +1927,125 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, AcquireError, TryAcquireError};
+
+    impl ConnectProxy {
+        async fn kill_listener_for_test(&self) {
+            let mut errors = self.test_hooks.accept_errors.subscribe();
+            let before = *errors.borrow_and_update();
+            let kill = self
+                .test_hooks
+                .current_kill
+                .lock()
+                .take()
+                .expect("active listener kill hook");
+            let _ = kill.send(());
+            timeout(crate::testing::WAIT, async {
+                while *errors.borrow_and_update() <= before {
+                    errors.changed().await.expect("accept_errors watch open");
+                }
+            })
+            .await
+            .expect("killed listener must observe an accept error");
+        }
+
+        fn pause_next_restart_before_bind_for_test(
+            &self,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.test_hooks.before_bind_pause.lock() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+
+        async fn wait_restart_waiters_for_test(&self, count: usize) {
+            let mut waiters = self.test_hooks.restart_waiters.subscribe();
+            timeout(crate::testing::WAIT, async {
+                while *waiters.borrow_and_update() < count {
+                    waiters.changed().await.expect("restart_waiters watch open");
+                }
+            })
+            .await
+            .expect("expected restart waiter did not arrive");
+        }
+
+        fn active_listener_tasks_for_test(&self) -> usize {
+            *self.test_hooks.active_listeners.borrow()
+        }
+
+        fn listener_generation_for_test(&self) -> u64 {
+            self.state.lock().generation
+        }
+
+        fn bind_attempts_for_test(&self) -> usize {
+            self.test_hooks.bind_attempts.load(Ordering::SeqCst)
+        }
+
+        fn shut_down_for_test(&self) {
+            self.close();
+        }
+
+        async fn wait_all_tasks_stopped_for_test(&self) {
+            timeout(crate::testing::WAIT, self.stopped_watcher_for_test())
+                .await
+                .expect("proxy tasks did not stop");
+        }
+
+        fn stopped_watcher_for_test(&self) -> impl Future<Output = ()> + Send + 'static {
+            let mut live = self.test_hooks.live_tasks.subscribe();
+            async move {
+                while *live.borrow_and_update() > 0 {
+                    if live.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn accept_entries_for_test(&self) -> usize {
+            *self.test_hooks.accept_entries.borrow()
+        }
+
+        async fn wait_accept_entries_for_test(&self, target: usize) {
+            let mut entries = self.test_hooks.accept_entries.subscribe();
+            timeout(crate::testing::WAIT, async {
+                while *entries.borrow_and_update() < target {
+                    entries.changed().await.expect("accept_entries watch open");
+                }
+            })
+            .await
+            .expect("listener did not reach accept");
+        }
+
+        fn accepted_count_for_test(&self) -> usize {
+            self.test_hooks.accepted_count.load(Ordering::SeqCst)
+        }
+
+        fn available_permits_for_test(&self) -> usize {
+            self.permits.available_permits()
+        }
+
+        fn try_acquire_permits_for_test(
+            &self,
+            n: u32,
+        ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+            self.permits.clone().try_acquire_many_owned(n)
+        }
+
+        async fn acquire_permits_for_test(
+            &self,
+            n: u32,
+        ) -> Result<OwnedSemaphorePermit, AcquireError> {
+            self.permits.clone().acquire_many_owned(n).await
+        }
+    }
+
+    fn host_cidr(addr: IpAddr) -> Cidr {
+        Cidr {
+            addr,
+            prefix: if addr.is_ipv4() { 32 } else { 128 },
+        }
+    }
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
@@ -4437,7 +4446,7 @@ mod tests {
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = Arc::new(
-            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+            ConnectProxy::bind_routed(Vec::new(), loopback())
                 .await
                 .unwrap(),
         );
@@ -4445,10 +4454,10 @@ mod tests {
         proxy
             .replace_protected_routes(
                 vec![("gw".into(), mapped(a, vec![host("gw.invalid", &[B_ADDR])]))],
-                protection(
-                    &["*.protected.invalid", "gw.invalid"],
-                    &[&sentinel_addr.ip().to_string()],
-                ),
+                ProtectedDestinations {
+                    hosts: vec!["*.protected.invalid".into(), "gw.invalid".into()],
+                    networks: vec![host_cidr(sentinel_addr.ip())],
+                },
             )
             .unwrap()
             .wait()
@@ -4469,6 +4478,10 @@ mod tests {
                 table.select(&Host::Name("resolved.invalid".into()), &[sentinel_addr]),
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied
             ));
+            assert!(matches!(
+                table.select(&Host::Ip(sentinel_addr.ip()), &[sentinel_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
             assert!(table.mapped(&Host::Name("gw.invalid".into())).is_some());
         };
 
@@ -4482,9 +4495,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         assert_router_denies(&proxy);
-        assert!(timeout(Duration::from_millis(50), sentinel.accept())
-            .await
-            .is_err());
 
         drop(squatter);
         assert_eq!(
@@ -4496,13 +4506,14 @@ mod tests {
         );
         expect_refusal(
             &proxy,
-            "CONNECT api.protected.invalid:443 HTTP/1.1\r\n\r\n",
+            &format!("CONNECT {sentinel_addr} HTTP/1.1\r\n\r\n"),
             502,
         )
         .await;
         assert!(timeout(Duration::from_millis(50), sentinel.accept())
             .await
             .is_err());
+        assert_router_denies(&proxy);
         assert!(!proxy.remove_route("gw"));
         through_tunnel(
             &proxy,
@@ -4514,19 +4525,39 @@ mod tests {
 
     #[tokio::test]
     async fn port_collision_reports_error_opens_no_direct_route_and_retries_cleanly() {
-        let sentinel = TcpListener::bind(loopback()).await.unwrap();
-        let sentinel_port = sentinel.local_addr().unwrap().port();
+        let protected_sentinel = TcpListener::bind("[::1]:0").await.unwrap();
+        let protected_addr = protected_sentinel.local_addr().unwrap();
+        let local_target = TcpListener::bind(loopback()).await.unwrap();
         let proxy = Arc::new(
-            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+            ConnectProxy::bind_routed(Vec::new(), loopback())
                 .await
                 .unwrap(),
         );
         let addr = proxy.local_addr();
         proxy
-            .replace_protected_routes(Vec::new(), protection(&["secret.invalid"], &[]))
+            .replace_protected_routes(
+                Vec::new(),
+                ProtectedDestinations {
+                    hosts: vec!["secret.invalid".into()],
+                    networks: vec![host_cidr(protected_addr.ip())],
+                },
+            )
             .unwrap()
             .wait()
             .await;
+
+        let assert_router_denies = |proxy: &ConnectProxy| {
+            let table = proxy.router.table.read();
+            assert!(table.protected.is_some());
+            assert!(matches!(
+                table.select(&Host::Name("secret.invalid".into()), &[protected_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                table.select(&Host::Ip(protected_addr.ip()), &[protected_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        };
 
         let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
         let restart = tokio::spawn({
@@ -4539,12 +4570,9 @@ mod tests {
 
         let err = timeout(WAIT, restart).await.unwrap().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
-        assert!(proxy.router.table.read().protected.is_some());
+        assert_router_denies(&proxy);
         assert_eq!(proxy.listener_generation_for_test(), 0);
         assert_eq!(proxy.active_listener_tasks_for_test(), 0);
-        assert!(timeout(Duration::from_millis(50), sentinel.accept())
-            .await
-            .is_err());
 
         drop(squatter);
         let rebound = timeout(WAIT, proxy.restart_listener())
@@ -4555,15 +4583,22 @@ mod tests {
         assert_eq!(proxy.listener_generation_for_test(), 1);
         expect_refusal(
             &proxy,
-            &format!("CONNECT secret.invalid:{sentinel_port} HTTP/1.1\r\n\r\n"),
+            &format!("CONNECT {protected_addr} HTTP/1.1\r\n\r\n"),
             502,
         )
         .await;
-        assert!(timeout(Duration::from_millis(50), sentinel.accept())
-            .await
-            .is_err());
-        let (mut client, mut server) =
-            open_direct_at(&proxy, &format!("127.0.0.1:{sentinel_port}"), &sentinel).await;
+        assert!(
+            timeout(Duration::from_millis(50), protected_sentinel.accept())
+                .await
+                .is_err()
+        );
+        assert_router_denies(&proxy);
+        let (mut client, mut server) = open_direct_at(
+            &proxy,
+            &local_target.local_addr().unwrap().to_string(),
+            &local_target,
+        )
+        .await;
         ping(&mut client, &mut server).await;
     }
 
@@ -4741,9 +4776,11 @@ mod tests {
     async fn restart_listener_when_healthy_is_idempotent() {
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
+        let protected_sentinel = TcpListener::bind("[::1]:0").await.unwrap();
+        let protected_addr = protected_sentinel.local_addr().unwrap();
         let local_target = TcpListener::bind(loopback()).await.unwrap();
         let proxy = Arc::new(
-            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+            ConnectProxy::bind_routed(Vec::new(), loopback())
                 .await
                 .unwrap(),
         );
@@ -4751,7 +4788,10 @@ mod tests {
         proxy
             .replace_protected_routes(
                 vec![("gw".into(), mapped(a, vec![host("gw.invalid", &[B_ADDR])]))],
-                protection(&["blocked.invalid"], &[]),
+                ProtectedDestinations {
+                    hosts: vec!["blocked.invalid".into()],
+                    networks: vec![host_cidr(protected_addr.ip())],
+                },
             )
             .unwrap()
             .wait()
@@ -4769,13 +4809,36 @@ mod tests {
             assert_eq!(proxy.routes(), 1);
             assert_eq!(proxy.listener_generation_for_test(), expected_gen);
             assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+            expect_refusal(
+                &proxy,
+                &format!("CONNECT {protected_addr} HTTP/1.1\r\n\r\n"),
+                502,
+            )
+            .await;
+            assert!(
+                timeout(Duration::from_millis(50), protected_sentinel.accept())
+                    .await
+                    .is_err()
+            );
+            {
+                let table = proxy.router.table.read();
+                assert!(table.protected.is_some());
+                assert!(matches!(
+                    table.select(&Host::Name("blocked.invalid".into()), &[protected_addr]),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+                assert!(matches!(
+                    table.select(&Host::Ip(protected_addr.ip()), &[protected_addr]),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+            }
+            assert!(!proxy.remove_route("gw"));
             through_tunnel(
                 &proxy,
                 &format!("gw.invalid:{}", tunnel_listener.port()),
                 &mut tunnel_listener,
             )
             .await;
-            expect_refusal(&proxy, "CONNECT blocked.invalid:443 HTTP/1.1\r\n\r\n", 502).await;
             let (mut client, mut server) = open_direct_at(
                 &proxy,
                 &local_target.local_addr().unwrap().to_string(),
@@ -4784,6 +4847,35 @@ mod tests {
             .await;
             ping(&mut client, &mut server).await;
         }
+    }
+
+    #[tokio::test]
+    async fn restart_listener_dropped_mid_await_still_rebinds_cleanly() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let addr = proxy.local_addr();
+        proxy.wait_accept_entries_for_test(1).await;
+
+        let mut cancelled = Box::pin(proxy.restart_listener());
+        let first_poll = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "first poll must suspend while awaiting the aborted listener task"
+        );
+        drop(cancelled);
+
+        let rebound = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound, addr);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+        assert_eq!(proxy.listener_generation_for_test(), 1);
+        assert!(proxy.state.lock().stopping.is_empty());
+
+        let (mut client, mut server) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut client, &mut server).await;
     }
 
     #[tokio::test]
@@ -4815,11 +4907,15 @@ mod tests {
         ping(&mut c2, &mut s2).await;
         assert_eq!(proxy.available_permits_for_test(), 0);
 
+        let before_gen = proxy.listener_generation_for_test();
+        let before_binds = proxy.bind_attempts_for_test();
         let rebound = timeout(WAIT, proxy.restart_listener())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(rebound, addr);
+        assert_eq!(proxy.listener_generation_for_test(), before_gen + 1);
+        assert_eq!(proxy.bind_attempts_for_test(), before_binds + 1);
         assert_eq!(proxy.active_listener_tasks_for_test(), 1);
         ping(&mut c1, &mut s1).await;
         ping(&mut c2, &mut s2).await;
