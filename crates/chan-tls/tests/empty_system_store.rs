@@ -1,8 +1,11 @@
-//! The real loader under an empty system store. `SSL_CERT_FILE` naming an
-//! empty file makes rustls-native-certs read that file instead of the
-//! platform's bundle, which is how a machine without ca-certificates looks.
-//! macOS and Windows use the platform verifier; Android uses fixed system directories.
-#![cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+//! The real loader under an empty system store. `SSL_CERT_FILE` naming an empty file makes rustls-native-certs read that file instead of the platform's bundle, which is how a machine without ca-certificates looks.
+//! iOS, macOS and Windows use the platform verifier; Android uses fixed system directories.
+#![cfg(not(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+)))]
 
 #[test]
 fn an_empty_system_store_still_builds_the_trust_decision() {
