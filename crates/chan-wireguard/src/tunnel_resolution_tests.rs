@@ -1664,6 +1664,27 @@ async fn a_slow_lookup_does_not_delay_a_rekey_to_the_known_endpoint() {
     assert_eq!(f.a.status().endpoint, Some(f.b_at));
 }
 
+/// Finish the round trip only after B receives A's acknowledgment of pong.
+async fn exchange_and_wait_for_pong_ack(f: &Fixture, a: &mut Stream, b: &mut Stream) {
+    let before_ack = timeout(WAIT, async {
+        a.write_all(b"ping").await.unwrap();
+        let mut bytes = [0; 4];
+        b.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        let before_ack = f.b.status().rx_bytes;
+        b.write_all(b"pong").await.unwrap();
+        a.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        before_ack
+    })
+    .await
+    .unwrap();
+    until_progress(&f.a, &f.b, "B receives pong acknowledgment", |_, _| {
+        f.b.status().rx_bytes > before_ack && !f.b.timer_state().want_handshake
+    })
+    .await;
+}
+
 /// A differing slow answer arrives after the rekey completed. It is
 /// remembered for the next genuine attempt instead of starting another.
 #[tokio::test]
@@ -1680,8 +1701,9 @@ async fn a_differing_slow_answer_waits_for_the_next_attempt() {
         drain(&other).is_empty(),
         "a late answer starts no handshake"
     );
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(f.b_at)).unwrap();
     initiation_within(&other, REKEY_TIMEOUT / 2).await;
     assert_eq!(f.a.status().endpoint, Some(f.b_at));
