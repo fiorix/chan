@@ -57,6 +57,8 @@
     closeTab,
     clearTerminalSession,
     ensureTerminalKeyboardProtocol,
+    setTerminalKeyboardProtocolGeneration,
+    isTerminalKeyboardProtocolGeneration,
     dismissTerminalEnvironmentPrompt,
     failTerminalMetadataRename,
     failTerminalSecretMasking,
@@ -624,6 +626,16 @@
   // the reset write's callback restores once the protocol observer has read
   // the reset and before the first ring byte is parsed.
   let keyboardProtocolBeforeReplay: TerminalKeyboardProtocolState | null = null;
+  // A cut before ready must remember the abandoned alternate screen,
+  // even if the replay's starting-screen switch already left it.
+  let pendingAlternateRecovery = false;
+  function finishAlternateRecovery(): void {
+    if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
+      tab.keyboardProtocol.kitty.alternateFlags = 0;
+      tab.keyboardProtocol.kitty.alternateStack = [];
+    }
+    pendingAlternateRecovery = false;
+  }
   let pendingPromptSeed = "";
   let promptSeedSent = false;
   let terminalCwdAbs: string | null = $state(null);
@@ -1388,11 +1400,9 @@
     // row's descenders. Cursor is a non-blinking block, matching
     // iTerm's defaults.
     //
-    // Reset the negotiated keyboard-protocol state ONLY on a fresh spawn
-    // (no surviving session to reattach to). Reattaching to a long-lived
-    // PTY keeps the protocol the program already announced, since a
-    // running agent won't re-announce after the reconnect; resetting here
-    // would turn Shift+Enter -> newline into a plain submit.
+    // Preserve a reattach's cached state until the session answer can
+    // validate its provenance: negotiation may be outside the replay ring.
+    // A new spawn has no protocol to preserve.
     const keyboardProtocol = ensureTerminalKeyboardProtocol(
       tab,
       !tab.terminalSessionId,
@@ -1769,16 +1779,16 @@
         // generation's reset) are no stream bytes either: a socket that ends
         // before that frame leaves the cursor where the view's stream is.
         if (dialSawSession && !attachReplayActive) receivedSeq += bytes.length;
+        let repeated = 0;
         let written = bytes;
         const replay = attachReplayActive ? continuingReplay : null;
         if (replay) {
           const at = replay.start + replay.taken;
           const raw = Math.min(bytes.length, replay.length - replay.taken);
           replay.taken += raw;
-          // What follows the replay's own bytes is the recovery suffix of
-          // what it missed, which the view now parses.
+          // The server sends the suffix in one message after raw replay.
           if (raw < bytes.length) replay.lossFrom = null;
-          const repeated = Math.min(raw, Math.max(0, replay.parsed - at));
+          repeated = Math.min(raw, Math.max(0, replay.parsed - at));
           if (repeated > 0) written = bytes.subarray(repeated);
           if (written.length === 0) return;
         }
@@ -1826,6 +1836,8 @@
       if (frame.type === "ready") {
         resetBeforeReplay = false;
         attachReplayActive = false;
+        // The synchronous writer has parsed every replay/suffix message.
+        finishAlternateRecovery();
         cut = null;
         suppressAttachReplayGeneratedReplies = false;
         statusDetail = `${frame.cols}x${frame.rows}`;
@@ -1878,6 +1890,16 @@
                 ? { since: receivedSeq, parsed: receivedSeq }
                 : undefined;
         const replayLength = frame.replay_bytes;
+        // Mirrors attach_resuming_with_progress's `reconciles` in
+        // chan-library/src/terminal_sessions.rs, and the live recovery
+        // in chan-server/src/routes/terminal.rs. Change both sides together.
+        const reconciles = (frame.missed_bytes ?? 0) > 0 && frame.id === priorId &&
+          (firstOnDial ? (liveResumeSince ?? 0) > 0 : receivedSeq > 0);
+        if (reconciles) {
+          pendingAlternateRecovery ||= tab.keyboardProtocol?.kitty.screen === "alternate";
+        } else {
+          finishAlternateRecovery();
+        }
         continuingReplay =
           continued && typeof replayLength === "number"
             ? {
@@ -1905,17 +1927,20 @@
           // replay that starts with a reset clears them again.
           writeParsedPtyOutput(new TextEncoder().encode(trackedModesOffSequence()), "replay");
         }
-        // After a cut, the protocol a reset replay restores is the one its
-        // life had before the cut replay began. An answer in a generation
-        // other than the one the dial echoed is either another life (a
-        // restart whose reset came ahead of this frame) or a lossy restore
-        // (another generation of the same program, with no reset ahead).
-        // Both start from the protocol as it stands: the restart has already
-        // reset it, and a lossy restore's ring may end behind the view, so
-        // its replay may not repeat changes the view already saw.
+        // A fresh dial has no screen cursor proving that its cached keyboard
+        // state belongs to this PTY life. Check before choosing the snapshot
+        // a cut replay can restore, and before any new negotiation arrives.
+        const protocolGeneration = tab.keyboardProtocolGeneration;
+        const resetFreshProtocol = firstOnDial && liveResumeGeneration === undefined &&
+          (!isTerminalKeyboardProtocolGeneration(protocolGeneration) || protocolGeneration !== frame.generation);
+        if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
+        // A cut replay restores its validated starting protocol. A changed
+        // echoed generation takes the state after the server's reset. A
+        // server can send a lossy answer without RIS; preserve what that
+        // peer left, since generation alone is no reset command.
         if (
           tab.keyboardProtocol &&
-          (cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
+          (resetFreshProtocol || cut === null || (liveResumeGeneration !== undefined && frame.generation !== liveResumeGeneration))
         ) {
           keyboardProtocolBeforeReplay = copyTerminalKeyboardProtocolState(tab.keyboardProtocol);
         }
@@ -1948,6 +1973,7 @@
         // the old session's pending proposal can be failed accurately.
         clearTerminalMetadataSink();
         setTerminalSession(tab, frame.id);
+        setTerminalKeyboardProtocolGeneration(tab, frame.generation);
         installTerminalMetadataSink(frame.id);
         applyTerminalSessionMetadata(tab, {
           name: frame.name ?? terminalTabName(tab),
@@ -2388,7 +2414,10 @@
     return attachReplayActive && suppressAttachReplayGeneratedReplies ? "replay" : "live";
   }
 
-  function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
+  function writePtyOutput(
+    bytes: Uint8Array,
+    origin: PtyWriteOrigin = "live",
+  ): void {
     if (!term || !termWriter) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
     // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the
