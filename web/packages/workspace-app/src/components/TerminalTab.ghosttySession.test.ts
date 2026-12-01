@@ -3,7 +3,7 @@
 // Session boundaries and mouse input through the real widget and vendored
 // core. The socket records the PTY wire; the software canvas serves jsdom.
 
-import type { Terminal } from "@chan/ghostty-web-ng";
+import { Terminal } from "@chan/ghostty-web-ng";
 import { tick, unmount } from "svelte";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -23,7 +23,6 @@ import {
   attachGhostty, compileGhosttyCore, ghosttyAlternateScreen, ghosttyCellMetrics,
   ghosttyLineText, ghosttyMode, ghosttyMouseTracking, installSoftwareCanvas, mountGhostty,
 } from "../__tests__/ghosttyTab";
-import { GhosttyViewportController } from "../terminal/ghosttyViewport";
 import { WS_RECONNECT_BACKOFF_MIN_MS } from "../api/transport";
 import { TERMINAL_INPUT_PROBE_MS } from "./terminalConnectionHealth.svelte";
 import { terminalPreferences } from "../__tests__/standalone";
@@ -186,7 +185,7 @@ describe("a Ghostty tab reconnecting to a session", () => {
   });
 
   test("clears DEC 1001 for a fresh shell (reads the reset bytes written to ghostty: the core records no highlight-tracking state)", async () => {
-    const spy = vi.spyOn(GhosttyViewportController.prototype, "write");
+    const spy = vi.spyOn(Terminal.prototype, "write");
     try {
       const [tab] = seatTerminals([terminalTab()]);
       const { socket, term } = await openGhostty(tab!);

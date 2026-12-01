@@ -211,7 +211,7 @@ describe("a theme switch on a live ghostty terminal", () => {
     const before = cells(term);
     expect(defaults(term).background).toBe(DARK.background);
 
-    expect(applyGhosttyTheme(term, LIGHT)).toBe(true);
+    applyGhosttyTheme(term, LIGHT);
     const fresh = await openTerminal(LIGHT);
     expect(defaults(term)).toEqual(defaults(fresh));
     expect(defaults(term).background).toBe(LIGHT.background);
@@ -228,7 +228,7 @@ describe("a theme switch on a live ghostty terminal", () => {
       expect(bgRow[2 * i + 1], ANSI_KEYS[8 + i]).toBe(LIGHT[ANSI_KEYS[8 + i]]);
     }
 
-    expect(applyGhosttyTheme(term, DARK)).toBe(true);
+    applyGhosttyTheme(term, DARK);
     expect(cells(term), "switched back, every cell").toEqual(before);
   });
 
@@ -331,7 +331,7 @@ describe("a theme switch on a live ghostty terminal", () => {
     const update = vi.spyOn(term, "setTheme");
     expect(cellPixel(term, COLS - 1, 0), "an unstyled cell before").toBe(opaque(DARK.background!));
 
-    expect(applyGhosttyTheme(term, LIGHT)).toBe(true);
+    applyGhosttyTheme(term, LIGHT);
     expect(update.mock.calls, "one public theme update").toEqual([[LIGHT]]);
     expect(held, "the theme object held before the switch is not rewritten").toEqual(DARK);
     expect(term.options.theme).toEqual(LIGHT);
@@ -342,7 +342,7 @@ describe("a theme switch on a live ghostty terminal", () => {
   test("a terminal not yet open takes the theme when it opens", async () => {
     const vt = new GhosttyVt(await WebAssembly.instantiate(vendored, {}));
     const term = new Terminal({ cols: COLS, rows: ROWS, ghostty: vt, theme: { ...DARK } });
-    expect(applyGhosttyTheme(term, LIGHT)).toBe(false);
+    applyGhosttyTheme(term, LIGHT);
     const host = document.createElement("div");
     document.body.append(host);
     term.open(host);

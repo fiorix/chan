@@ -7,7 +7,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vi
 import { modelPointerCapture, mousePointer } from "../__tests__/pointer";
 import { SoftwareCanvasContext } from "../__tests__/softwareCanvas";
 import { pasteIntoGhostty } from "./ghosttyPaste";
-import { GhosttyViewportController } from "./ghosttyViewport";
 
 const VENDORED = "../ghostty-web-ng/vendor/ghostty-vt/ghostty-vt.wasm";
 const HISTORY_OFFSET = 7;
@@ -44,20 +43,14 @@ async function openTerminal(options: { smoothScrollDuration?: number } = { smoot
   const canvas = host.querySelector("canvas");
   if (!textarea || !canvas) throw new Error("ghostty-web opened no textarea or canvas");
   modelPointerCapture(canvas);
-  const viewport = new GhosttyViewportController(term, {
-    os: () => "linux",
-    hasMouseTracking: () => false,
-    isAlternateScreen: () => false,
-    cellHeight: () => 16,
-  });
-  viewport.write(Array.from({ length: 40 }, (_, row) => `history ${row}\r\n`).join(""));
-  viewport.write("prompt> ");
+  term.write(Array.from({ length: 40 }, (_, row) => `history ${row}\r\n`).join(""));
+  term.write("prompt> ");
   expect(term.getScrollbackLength()).toBeGreaterThan(HISTORY_OFFSET);
   term.viewport.scrollTo(HISTORY_OFFSET);
   expect(term.getViewportY()).toBe(HISTORY_OFFSET);
   const sent: Array<{ data: string; viewport: number }> = [];
   term.onData((data) => sent.push({ data, viewport: term.getViewportY() }));
-  return { term, host, textarea, canvas, viewport, sent };
+  return { term, host, textarea, canvas, sent };
 }
 
 type OpenTerminal = Awaited<ReturnType<typeof openTerminal>>;
@@ -163,7 +156,7 @@ describe("the ghostty widget's input scroll", () => {
     expect(state.sent.map(({ data }) => data)).toEqual([bytes]);
     expect(state.term.getViewportY()).toBe(0);
     expect(state.sent[0].viewport, "the program sees input after the view reaches the cursor").toBe(0);
-    state.viewport.write(bytes);
+    state.term.write(bytes);
     expect(state.term.getViewportY(), "the echo follows the live view").toBe(0);
   });
 
@@ -221,7 +214,7 @@ describe("the ghostty widget's input scroll", () => {
     { name: "chan's paste encoder", send: ({ term }: OpenTerminal) => pasteIntoGhostty(term, "") },
   ])("empty $name under bracketed paste reveals the cursor before sending its frames", async ({ send }) => {
     const state = await openTerminal();
-    state.viewport.write("\x1b[?2004h");
+    state.term.write("\x1b[?2004h");
     expect(state.term.hasBracketedPaste()).toBe(true);
     send(state);
     expect(state.sent.map(({ data }) => data)).toEqual(["\x1b[200~\x1b[201~"]);
@@ -232,7 +225,7 @@ describe("the ghostty widget's input scroll", () => {
   test("output keeps the same history rows visible", async () => {
     const state = await openTerminal();
     const before = state.term.getScrollbackLength();
-    state.viewport.write("background\r\nmore output\r\n");
+    state.term.write("background\r\nmore output\r\n");
     const appended = state.term.getScrollbackLength() - before;
     expect(appended).toBe(2);
     expect(state.term.getViewportY()).toBe(HISTORY_OFFSET + appended);
@@ -241,7 +234,7 @@ describe("the ghostty widget's input scroll", () => {
 
   test("a program's status query replies through onData without becoming user input", async () => {
     const state = await openTerminal();
-    state.viewport.write("\x1b[5n");
+    state.term.write("\x1b[5n");
     expect(state.sent.map(({ data }) => data)).toEqual(["\x1b[0n"]);
     expect(state.sent[0].viewport, "reply emission must not reveal the live cursor").toBe(HISTORY_OFFSET);
     expect(state.term.getViewportY()).toBe(HISTORY_OFFSET);
@@ -253,13 +246,13 @@ describe("the ghostty widget's input scroll", () => {
   ])("output after a $name mouse report never paints the bottom before history is restored", async ({ mode, bytes }) => {
     const scheduler = queueFrames();
     const state = await openTerminal();
-    state.viewport.write("\x1b[?1000h" + mode);
+    state.term.write("\x1b[?1000h" + mode);
     scheduler.advance();
     const layered = observeLayerPaints(state);
     const painted = observePaintedViewports(state);
     mousePointer(state.canvas, "pointerdown", { clientX: 1, clientY: 1 });
     expect(state.sent).toEqual([{ data: bytes, viewport: HISTORY_OFFSET }]);
-    state.viewport.write("\x1b[42mresponse\x1b[0m");
+    state.term.write("\x1b[42mresponse\x1b[0m");
     expect(state.term.getViewportY(), "the controller has restored history").toBe(HISTORY_OFFSET);
     expect(painted, "no bottom frame may paint inside the write before that restore").toEqual([]);
     expect(layered, "nothing paints inside the write").toEqual([]);
@@ -274,7 +267,7 @@ describe("the ghostty widget's input scroll", () => {
   test("a mouse report between typing and its echo keeps the immediate user echo paint", async () => {
     const scheduler = queueFrames();
     const state = await openTerminal();
-    state.viewport.write("\x1b[?1000h\x1b[?1006h");
+    state.term.write("\x1b[?1000h\x1b[?1006h");
     scheduler.advance();
     typeLetter(state);
     mousePointer(state.canvas, "pointerdown", { clientX: 1, clientY: 1 });
@@ -284,7 +277,7 @@ describe("the ghostty widget's input scroll", () => {
     ]);
     const layered = observeLayerPaints(state);
     const painted = observePaintedViewports(state);
-    state.viewport.write("a");
+    state.term.write("a");
     expect(layered, "the user's echo paints once, at the bottom, before a queued frame runs").toEqual([0]);
     expect(painted.length).toBeGreaterThan(0);
     expect(new Set(painted)).toEqual(new Set([0]));
@@ -295,7 +288,7 @@ describe("the ghostty widget's input scroll", () => {
     { name: "X10", mode: "\x1b[?1006l", bytes: "\x1b[M !!" },
   ])("a native $name mouse report sends its coordinates without revealing the live cursor", async ({ mode, bytes }) => {
     const state = await openTerminal();
-    state.viewport.write("\x1b[?1000h" + mode);
+    state.term.write("\x1b[?1000h" + mode);
     expect(state.term.getViewportY()).toBe(HISTORY_OFFSET);
     mousePointer(state.canvas, "pointerdown", { clientX: 1, clientY: 1 });
     expect(state.sent.map(({ data }) => data)).toEqual([bytes]);

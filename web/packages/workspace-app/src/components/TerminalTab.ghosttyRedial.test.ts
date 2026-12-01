@@ -17,6 +17,7 @@ vi.mock("../terminal/backend", async (importOriginal) =>
   (await import("../__tests__/ghosttyTab")).ghosttyBackendModule(importOriginal));
 
 import TerminalTab from "./TerminalTab.svelte";
+import { resumesTerminalView } from "../terminal/attachReplay";
 import { WS_RECONNECT_BACKOFF_MIN_MS } from "../api/transport";
 import {
   ghosttyAlternateScreen,
@@ -261,7 +262,7 @@ function served(socket: TerminalSocket, program: Program): Answer {
   const end = program.at + program.written.length;
   const from = (position: number) => program.written.slice(position - program.at);
   const cursor = Number(since);
-  if (generation === String(GENERATION) && cursor > 0) {
+  if (resumesTerminalView(cursor, generation === null ? undefined : Number(generation), GENERATION)) {
     const start = Math.max(cursor, program.ringStart);
     const missed = Math.max(0, program.ringStart - cursor);
     const suffix = missed === 0 ? "" : program.alternate ? LOST_ALT_SUFFIX : LOST_PLAIN_SUFFIX;
