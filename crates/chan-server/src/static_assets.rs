@@ -280,6 +280,19 @@ pub async fn serve_launcher(uri: axum::http::Uri, surface: LauncherSurface) -> R
     (StatusCode::NOT_FOUND, LAUNCHER_NOT_BUILT).into_response()
 }
 
+/// Phone launcher assets share an origin with a listener whose bearer can
+/// change, so no response from that origin may outlive this launch.
+pub(crate) async fn serve_phone_launcher(
+    uri: axum::http::Uri,
+    surface: LauncherSurface,
+) -> Response {
+    let mut response = serve_launcher(uri, surface).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, SPA_CACHE_CONTROL);
+    response
+}
+
 fn with_static_cache_headers(mut response: Response, spa_shell: bool, candidate: &str) -> Response {
     let headers = response.headers_mut();
     headers.insert(
@@ -827,6 +840,36 @@ mod tests {
         assert_eq!(v["start_url"], "/");
         assert_eq!(v["icons"][0]["src"], "/icon-192.png");
         assert_eq!(v["icons"][1]["src"], "/icon-512.png");
+    }
+
+    #[tokio::test]
+    async fn phone_launcher_assets_are_not_cached() {
+        let manifest = "/manifest.webmanifest".parse().unwrap();
+        let response = serve_phone_launcher(manifest, LauncherSurface::Desktop).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&SPA_CACHE_CONTROL)
+        );
+
+        let asset = LauncherAssets::iter()
+            .find(|name| name.starts_with(HASHED_ASSET_DIR))
+            .map(|name| format!("/{name}"));
+        if let Some(asset) = asset {
+            let uri = asset.parse().unwrap();
+            let desktop = serve_launcher(uri, LauncherSurface::Desktop).await;
+            assert_eq!(
+                desktop.headers().get(header::CACHE_CONTROL),
+                Some(&ASSET_CACHE_CONTROL)
+            );
+            let uri = asset.parse().unwrap();
+            let phone = serve_phone_launcher(uri, LauncherSurface::Desktop).await;
+            assert_eq!(phone.status(), StatusCode::OK);
+            assert_eq!(
+                phone.headers().get(header::CACHE_CONTROL),
+                Some(&SPA_CACHE_CONTROL)
+            );
+        }
     }
 
     #[tokio::test]

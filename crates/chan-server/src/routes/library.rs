@@ -38,7 +38,7 @@ use super::ws::PONG_FRAME;
 use crate::devserver::{bytes_eq, ForceQuery};
 use crate::error::{live_terminals_refusal, workspace_open_elsewhere, workspace_still_releasing};
 use crate::extract::{Bytes, Json, Path as AxumPath, Query};
-use crate::static_assets::{serve_launcher, LauncherSurface};
+use crate::static_assets::{serve_launcher, serve_phone_launcher, LauncherSurface};
 use crate::{
     CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput, GatewayEntry, GatewayInput,
     LauncherWorkspace, SetWorkspaceOnOutcome, TmuxRequest, TmuxWindowMark, WindowKind,
@@ -736,7 +736,13 @@ fn build_launcher_router(
     // devserver session, and a grant carries the owner's authority.
     let app = Router::new()
         .merge(api)
-        .fallback(move |req: Request<Body>| serve_launcher(req.uri().clone(), surface));
+        .fallback(move |req: Request<Body>| async move {
+            if local_workspaces_allowed {
+                serve_launcher(req.uri().clone(), surface).await
+            } else {
+                serve_phone_launcher(req.uri().clone(), surface).await
+            }
+        });
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
     app
@@ -10032,7 +10038,7 @@ mod phone_launcher_policy_tests {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{header, HeaderValue, Request, StatusCode};
     use chan_workspace::Library;
     use tower::ServiceExt;
 
@@ -10134,6 +10140,27 @@ mod phone_launcher_policy_tests {
             .unwrap();
         let response = router.oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn phone_launcher_fallback_does_not_cache_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let host = Arc::new(WorkspaceHost::new(library, crate::phone_route_builder()));
+        let cell = Arc::new(OnceLock::new());
+        cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
+            .unwrap();
+        let phone = installed_phone_launcher_router(&host, None, cell);
+        let request = Request::builder()
+            .uri("/api/not-a-route")
+            .body(Body::empty())
+            .unwrap();
+        let response = phone.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
     }
 
     #[tokio::test]
