@@ -1,7 +1,6 @@
 import type { TerminalViewport } from "@chan/ghostty-web-ng";
 
-/// Chan-specific wheel calibration, and the write chan's output takes to
-/// the terminal. The widget owns output following.
+/// Chan-specific wheel calibration. The widget owns output following.
 
 /// Compatibility constant, not a preference: macOS trackpads deliver pixel
 /// deltas that Ghostty converts to roughly twice xterm.js's travel on the
@@ -15,7 +14,6 @@ const DOM_DELTA_PIXEL = 0;
 
 export type GhosttyViewportTerminal = {
   readonly viewport: Pick<TerminalViewport, "scrollBy">;
-  write(data: string | Uint8Array): void;
 };
 
 export type GhosttyWheelEvent = Pick<WheelEvent, "deltaY" | "deltaMode">;
@@ -35,10 +33,6 @@ export class GhosttyViewportController {
     private readonly terminal: GhosttyViewportTerminal,
     private readonly context: GhosttyViewportContext,
   ) {}
-
-  write(data: string | Uint8Array): void {
-    this.terminal.write(data);
-  }
 
   /// Claim only macOS pixel-mode primary-buffer wheel events with no mouse
   /// tracking and apply the calibrated travel through the public fractional
