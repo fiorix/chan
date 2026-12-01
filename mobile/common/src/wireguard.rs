@@ -700,18 +700,6 @@ impl Fabric {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn resume_gateway(&self, id: &str, ticket: u64) -> bool {
-        let mut policy = self.policy.lock().unwrap();
-        if self.lifecycle.load(Ordering::Acquire) != ticket {
-            return false;
-        }
-        if let Some(row) = policy.rows.get_mut(id) {
-            row.suspended = false;
-        }
-        true
-    }
-
     pub(crate) fn resume_ticket(&self) -> u64 {
         self.lifecycle.load(Ordering::Acquire)
     }
@@ -1573,12 +1561,13 @@ pub(crate) mod tests {
         fabric.suspend();
         assert!(guard.check("https://tenant.private.example").is_err());
         let ticket = fabric.resume_ticket();
-        assert!(fabric.resume_gateway(&gateway.id, ticket));
+        assert!(fabric.resume(ticket));
+        fabric.reconcile(&gateway, prepare(&gateway)).unwrap();
+        fabric.settled_gateway(&gateway.id).await.unwrap();
         let recovered_epoch = guard.epoch().unwrap();
         guard
             .check_epoch("https://tenant.private.example", recovered_epoch)
             .unwrap();
-        assert!(fabric.resume(ticket));
         guard
             .check_epoch("https://tenant.private.example", recovered_epoch)
             .unwrap();
@@ -1791,7 +1780,9 @@ pub(crate) mod tests {
             .retiring
             .push((first.id.clone(), pending.clone()));
         fabric.settled_gateway(&second.id).await.unwrap();
-        assert!(fabric.resume_gateway(&second.id, ticket));
+        assert!(fabric.resume(ticket));
+        fabric.reconcile(&second, prepare(&second)).unwrap();
+        fabric.settled_gateway(&second.id).await.unwrap();
         assert!(fabric
             .require_destination(&second.id, "https://tenant.second.example")
             .is_ok());
@@ -2272,10 +2263,9 @@ pub(crate) mod tests {
         let ticket = fabric.resume_ticket();
         fabric.settled_gateway(&gw.id).await.unwrap();
         while signal_rx.try_recv().is_ok() {}
+        assert!(fabric.resume(ticket));
         reconcile_saved(&state, &gw.id).unwrap();
         fabric.settled_gateway(&gw.id).await.unwrap();
-        assert!(fabric.resume_gateway(&gw.id, ticket));
-        assert!(fabric.resume(ticket));
 
         assert!(!state.devservers.is_connected(&synth_id));
         assert!(state.native_policy_generation(&synth_id) > gen_before);
@@ -3269,10 +3259,9 @@ pub(crate) mod tests {
             let ticket = fabric.resume_ticket();
             fabric.settled_gateway(&gw_id).await.unwrap();
             while signal_rx.try_recv().is_ok() {}
+            assert!(fabric.resume(ticket));
             reconcile_saved(&state, &gw_id).unwrap();
             fabric.settled_gateway(&gw_id).await.unwrap();
-            assert!(fabric.resume_gateway(&gw_id, ticket));
-            assert!(fabric.resume(ticket));
 
             let after_instances: BTreeMap<String, u64> =
                 fabric.ingress_instances(&gw_id).into_iter().collect();

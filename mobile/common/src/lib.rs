@@ -5800,10 +5800,9 @@ mod tests {
 
             // Resume fabric, then fail a subsequent reconnect with 503 (clearing state.devservers
             // and state.devserver_feed for synth_id).
+            assert!(fabric.resume(ticket));
             wireguard::reconcile_saved(&state, gateway_id).unwrap();
             fabric.settled_gateway(gateway_id).await.unwrap();
-            assert!(fabric.resume_gateway(gateway_id, ticket));
-            assert!(fabric.resume(ticket));
 
             reject_entry.store(true, Ordering::Release);
             let reconn_err = reconnect_devserver_for_window_impl(app.handle(), &state, &main)
