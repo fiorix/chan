@@ -400,13 +400,20 @@ export function isMobileUserAgent(): boolean {
   return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
+/// Outcome returned by `mobile_recover_connection` on resolution. Any
+/// resolved outcome (`"recovered"` or `"tooSoon"`) proceeds to reload; only a
+/// rejection stops the reload and surfaces its error.
+export interface MobileRecoverResult {
+  outcome: "recovered" | "tooSoon";
+}
+
 /// Reload the chan window. On mobile shells advertising
 /// `mobile_recover_connection`, flushes non-destructive editor recovery buffers,
-/// invokes core recovery first, and propagates any explicit recovery failure
-/// without running departure hooks or falling through to a doomed
-/// `window.location.reload()`. Only at the actual reload boundary (once
-/// recovery has succeeded, or immediately on desktop/web) runs departure hooks
-/// (editor flush, layout hash, and any registered session exit hooks) before invoking
+/// invokes core recovery first, and propagates any explicit rejection without
+/// running departure hooks or falling through to a doomed
+/// `window.location.reload()`. Any resolved recovery result (`recovered` or
+/// `tooSoon`) proceeds to the reload boundary, running departure hooks (editor
+/// flush, layout hash, and any registered session exit hooks) before invoking
 /// `reload_window` IPC with whether the page still holds its token in session
 /// storage, falling back to `window.location.reload()` on web or IPC failure.
 export async function reloadWindow(): Promise<void> {
@@ -417,7 +424,7 @@ export async function reloadWindow(): Promise<void> {
     if (vocab?.has("mobile_recover_connection")) {
       runPreRecoveryFlushHooks();
       try {
-        await tauriInvoke("mobile_recover_connection");
+        await tauriInvoke<MobileRecoverResult | void>("mobile_recover_connection");
       } catch (err) {
         console.warn("reloadWindow: mobile_recover_connection IPC failed", err);
         throw err instanceof Error ? err : new Error(errorText(err));

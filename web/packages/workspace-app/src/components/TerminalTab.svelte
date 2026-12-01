@@ -27,6 +27,7 @@
     WS_RECONNECT_BACKOFF_MIN_MS,
     WS_RECONNECT_BACKOFF_MAX_MS,
   } from "../api/transport";
+  import { WAKE_GAP_MS } from "@chan/web-shared/wake-gap";
   import { installWakeGapDetector } from "../wakeGap";
   import {
     isTauriDesktop,
@@ -1117,36 +1118,52 @@
 
   function installHostResumeListeners(): () => void {
     let wasHidden = document.visibilityState === "hidden";
+    let hiddenAt: number | null = wasHidden ? Date.now() : null;
     let lastWakeProbeAt = Number.NEGATIVE_INFINITY;
     let lastEventResumeAt = Number.NEGATIVE_INFINITY;
     const WAKE_COALESCE_MS = 250;
     const WAKE_GAP_SUPPRESS_MS = 2500;
-    const triggerWakeProbe = (fromEvent: boolean) => {
+    const triggerWakeProbe = (fromEvent: boolean, holdInput: boolean) => {
       const now = Date.now();
       if (fromEvent) lastEventResumeAt = now;
-      if (now - lastWakeProbeAt < WAKE_COALESCE_MS) return;
+      const sinceLast = now - lastWakeProbeAt;
+      // A negative delta means the wall clock stepped backwards: treat as not recent.
+      if (sinceLast >= 0 && sinceLast < WAKE_COALESCE_MS) {
+        if (holdInput && wakeProbe.active && !inputHold.active) {
+          heldFor = { id: tab.terminalSessionId, generation: attachReplay.generation };
+          inputHold.begin(INPUT_HOLD_BACKSTOP_MS);
+        }
+        return;
+      }
       lastWakeProbeAt = now;
-      probePtySocketAfterWake();
+      probePtySocketAfterWake(holdInput);
     };
     const onHostResume = () => recoverTerminalAfterHostResume();
     const onPageshow = (event: Event) => {
       onHostResume();
-      if ((event as PageTransitionEvent).persisted) triggerWakeProbe(true);
+      if ((event as PageTransitionEvent).persisted) triggerWakeProbe(true, true);
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         wasHidden = true;
+        hiddenAt = Date.now();
         return;
       }
       if (document.visibilityState === "visible") {
         const resumedFromHidden = wasHidden;
+        const hiddenMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
         wasHidden = false;
+        hiddenAt = null;
         onHostResume();
-        if (resumedFromHidden) triggerWakeProbe(true);
+        if (resumedFromHidden) {
+          // Hold typed input only after a hide of at least WAKE_GAP_MS so an
+          // ordinary tab switch pings without adding a round-trip keystroke delay.
+          triggerWakeProbe(true, hiddenMs >= WAKE_GAP_MS);
+        }
       }
     };
     const onOnline = () => {
-      triggerWakeProbe(true);
+      triggerWakeProbe(true, true);
     };
     window.addEventListener("focus", onHostResume);
     window.addEventListener("pageshow", onPageshow);
@@ -1170,8 +1187,9 @@
       recoverTerminalAfterHostResume();
       // If an event-driven wake (visibilitychange / pageshow / online) just
       // probed, suppress the delayed gap tick from sending a duplicate ping.
-      if (Date.now() - lastEventResumeAt <= WAKE_GAP_SUPPRESS_MS) return;
-      triggerWakeProbe(false);
+      const sinceEvent = Date.now() - lastEventResumeAt;
+      if (sinceEvent >= 0 && sinceEvent <= WAKE_GAP_SUPPRESS_MS) return;
+      triggerWakeProbe(false, true);
     });
     return () => {
       window.removeEventListener("focus", onHostResume);
@@ -1188,11 +1206,13 @@
   // same detector over a healthy socket, whose queued output a redial would
   // discard. So a wake pings the socket, and wakeProbe redials through the
   // resume path (sessionId/since/generation) only if neither that ping's pong
-  // nor any other frame arrives for the watcher's RTT-scaled deadline. What the
-  // user sends meanwhile waits in inputHold and goes once to whichever socket
-  // wins. If the socket already closed and is waiting in reconnect backoff,
-  // skip the backoff and dial immediately.
-  function probePtySocketAfterWake(): void {
+  // nor any other frame arrives for the watcher's RTT-scaled deadline. On a
+  // long hide (>= WAKE_GAP_MS), gap-detector wake, persisted pageshow, or
+  // online event, typed input waits in inputHold and goes once to whichever
+  // socket wins; shorter tab switches ping without delaying keystrokes. If the
+  // socket already closed and is waiting in reconnect backoff, skip the backoff
+  // and dial immediately.
+  function probePtySocketAfterWake(holdInput = true): void {
     if (status === "exited" || ui.terminalControl) return;
     if (reconnectTimer !== null && opened !== null) {
       cancelReconnect();
@@ -1204,8 +1224,10 @@
     if (ws?.readyState !== WebSocket.OPEN) return;
     terminalConnection.forgetPingTimings();
     wakeProbe.begin(probeDeadlineMs(terminalConnection.rttMs));
-    if (!inputHold.active) heldFor = { id: tab.terminalSessionId, generation: attachReplay.generation };
-    inputHold.begin(INPUT_HOLD_BACKSTOP_MS);
+    if (holdInput) {
+      if (!inputHold.active) heldFor = { id: tab.terminalSessionId, generation: attachReplay.generation };
+      inputHold.begin(INPUT_HOLD_BACKSTOP_MS);
+    }
     sendPing();
   }
 

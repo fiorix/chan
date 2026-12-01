@@ -124,13 +124,20 @@ export async function hasMobileRecovery(): Promise<boolean> {
   return vocab?.has("mobile_recover_connection") === true;
 }
 
+/** Outcome returned by `mobile_recover_connection` on resolution. Any resolved
+ *  outcome (`"recovered"` or `"tooSoon"`) proceeds; only a rejection stops the
+ *  caller and surfaces why. */
+export interface MobileRecoverResult {
+  outcome: "recovered" | "tooSoon";
+}
+
 /** Ask the mobile core to recover local listeners, proxy, and gateways via
  *  Tauri IPC (which does not depend on the loopback HTTP listener). Returns
- *  `true` when invoked, `false` when the host does not advertise it, and
- *  throws if recovery explicitly fails so the caller can show why. */
+ *  `true` when invoked and resolved (`recovered` or `tooSoon`), `false` when
+ *  the host does not advertise it, and throws only when recovery rejects. */
 export async function recoverMobileConnection(): Promise<boolean> {
   if (!(await hasMobileRecovery())) return false;
-  await tauriInvoke("mobile_recover_connection");
+  await tauriInvoke<MobileRecoverResult | void>("mobile_recover_connection");
   return true;
 }
 

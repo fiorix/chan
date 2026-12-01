@@ -149,7 +149,7 @@ describe("reloadLauncher and recoverMobileConnection", () => {
   });
 
   it("calls reload_window on desktop when mobile_recover_connection is not advertised", async () => {
-    const invoke = vi.fn(async (cmd: string) => {
+    const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_vocabulary") throw new Error("not available in launcher");
       return undefined;
     });
@@ -173,7 +173,7 @@ describe("reloadLauncher and recoverMobileConnection", () => {
       writable: true,
     });
     const order: string[] = [];
-    const invoke = vi.fn(async (cmd: string) => {
+    const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
       order.push(cmd);
       if (cmd === "native_vocabulary") {
         return {
@@ -192,6 +192,21 @@ describe("reloadLauncher and recoverMobileConnection", () => {
       await reloadLauncher();
       expect(order).toEqual(["native_vocabulary", "mobile_recover_connection", "reload_window"]);
       expect(reload).not.toHaveBeenCalled();
+
+      // Any resolved outcome (recovered or tooSoon) must proceed to reload_window.
+      for (const outcome of ["recovered", "tooSoon"] as const) {
+        order.length = 0;
+        invoke.mockImplementation(async (cmd: string) => {
+          order.push(cmd);
+          if (cmd === "mobile_recover_connection") return { outcome };
+          return undefined;
+        });
+        await reloadLauncher();
+        expect(order, `resolved outcome ${outcome} must proceed to reload_window`).toEqual([
+          "mobile_recover_connection",
+          "reload_window",
+        ]);
+      }
 
       invoke.mockImplementation(async (cmd: string) => {
         if (cmd === "mobile_recover_connection") throw new Error("port collision");

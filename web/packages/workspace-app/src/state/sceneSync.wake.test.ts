@@ -132,12 +132,21 @@ function openAttachedBoundScene(path = "board.excalidraw") {
   const session = acquireSceneSession(tab)!;
   const pending: WireElement[] = [];
   const binding: SceneCanvasBinding = {
-    applySnapshot: () => {},
+    applySnapshot: (elements) => {
+      // Remove any pending elements that the authority snapshot already holds
+      // at the same or newer version (mirrors ExcalidrawCanvas reconciliation).
+      for (const el of elements) {
+        const idx = pending.findIndex((p) => p.id === el.id && (p.version ?? 0) <= (el.version ?? 0));
+        if (idx >= 0) pending.splice(idx, 1);
+      }
+    },
     applyUpdate: () => {},
     collaboratorsChanged: () => {},
     hasPendingLocal: () => pending.length > 0,
     forgetBroadcast: (elements) => {
-      for (const el of elements) pending.push(el);
+      for (const el of elements) {
+        if (!pending.some((p) => p.id === el.id)) pending.push(el);
+      }
     },
     flushPendingLocal: () => {
       if (pending.length === 0) return;
@@ -277,6 +286,64 @@ describe("sceneSync narrow post-wake reconnection", () => {
     emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: true });
     expect(s1.closedByClient).toBe(false);
     expect(sockets).toHaveLength(2);
+    releaseSceneSession(tab.id);
+  });
+
+  test("mobile replaced event never closes a scene socket with an unacknowledged stroke; push-ok settles on one socket", () => {
+    const { tab, session, s0 } = openAttachedBoundScene("mobile-inflight-ack.excalidraw");
+    expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
+    expect(s0.frames("push")).toHaveLength(1);
+
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 20, replaced: true, affectsCurrentPage: true });
+    vi.advanceTimersByTime(120_000);
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 21, replaced: true, affectsCurrentPage: true });
+    expect(s0.closedByClient, "must never close scene socket while an unacknowledged stroke is in flight").toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    s0.frame({ type: "push-ok", version: 2, changed: true });
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+    releaseSceneSession(tab.id);
+  });
+
+  test("mobile replaced event lets a scene socket with unacknowledged and queued strokes take its own close and re-offer only unaccepted strokes", () => {
+    const { tab, session, s0, pending } = openAttachedBoundScene("mobile-inflight-close.excalidraw");
+    const s1Elem = elem("stroke-1", 2);
+    const s2Elem = elem("stroke-2", 3);
+    expect(session.pushScene([s1Elem])).toBe(true);
+    expect(session.pushScene([s2Elem])).toBe(true);
+    expect(s0.frames("push")).toHaveLength(1);
+
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 22, replaced: true, affectsCurrentPage: true });
+    vi.advanceTimersByTime(30_000);
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // Only the socket's own close triggers ordinary drop recovery and releases unaccepted claims immediately.
+    s0.drop();
+    expect(pending.map((e) => e.id)).toEqual(["stroke-1", "stroke-2"]);
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    const s1 = sockets[1]!;
+    s1.open();
+    s1.frame({ type: "hello" });
+    // Authority accepted stroke-1 before the drop, did not receive queued stroke-2.
+    s1.frame({
+      type: "snapshot",
+      version: 2,
+      elements: [s1Elem],
+      appState: {},
+      files: {},
+      mtime_ns: "2",
+      size: SCENE_BUFFER.length,
+      conflicted: false,
+      cursors: [],
+    });
+
+    // Only unaccepted stroke-2 is re-offered; accepted stroke-1 is not doubled.
+    const pushes = s1.frames("push");
+    expect(pushes).toHaveLength(1);
+    expect((pushes[0]!.elements as WireElement[]).map((e) => e.id)).toEqual(["stroke-2"]);
     releaseSceneSession(tab.id);
   });
 });

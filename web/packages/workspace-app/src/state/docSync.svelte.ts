@@ -413,9 +413,11 @@ export class DocSession {
   }
 
   /// On mobile, when the native core reports that a listener or tunnel backing
-  /// this page was actually replaced, redial once if already OPEN and synced
-  /// (or expedite backoff), without cancelling a socket still CONNECTING or
-  /// awaiting its initial snapshot.
+  /// this page was actually replaced, redial once if already OPEN, synced, and
+  /// idle with nothing in flight or unresolved (or expedite backoff), without
+  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
+  /// Never close a socket whose push is in flight or unresolved: the ack or
+  /// the socket's own close ends it.
   private recoverAfterTransportReplacement(): void {
     if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
       return;
@@ -426,10 +428,10 @@ export class DocSession {
       return;
     }
     if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
+    if (this.pushInFlight || this.pushOutcomeUnresolved) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-    const fresh = this.pushInFlight || this.pushOutcomeUnresolved;
     if (this.status === "attached") this.setStatus("reconnecting");
-    this.dial(fresh);
+    this.dial(false);
   }
 
   // ---- public surface ------------------------------------------------------

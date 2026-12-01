@@ -13,11 +13,12 @@ vi.mock("../terminal/backend", async (importOriginal) =>
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TerminalTab from "./TerminalTab.svelte";
-import { openedGhostty } from "../__tests__/ghosttyTab";
+import { openedGhostty, typeInGhostty } from "../__tests__/ghosttyTab";
 import { terminalPreferences } from "../__tests__/standalone";
 import {
   attach,
   installTerminalDom,
+  receive,
   resetTerminals,
   seatTerminals,
   sentFrames,
@@ -25,6 +26,7 @@ import {
   terminalTab,
 } from "../__tests__/terminalTab";
 import { __testSetStandalonePreferences } from "../state/store.svelte";
+import { WAKE_GAP_MS } from "../wakeGap";
 
 installTerminalDom();
 
@@ -51,11 +53,11 @@ async function mountAttachedTerminal() {
   mounted.push(component as Record<string, unknown>);
   await tick();
   await tick();
-  await openedGhostty(target);
+  const term = await openedGhostty(target);
   await vi.waitFor(() => expect(TerminalSocket.all.length).toBeGreaterThanOrEqual(1));
   const socket = TerminalSocket.all.at(-1)!;
   await attach(socket);
-  return { tab: tab!, socket };
+  return { tab: tab!, socket, term };
 }
 
 beforeEach(() => {
@@ -133,5 +135,88 @@ describe("TerminalTab post-wake PTY recovery", () => {
 
     const pings = sentFrames(socket).filter((frame) => frame.type === "ping");
     expect(pings, "one wake burst sends one ping, not four").toHaveLength(1);
+  });
+
+  test("short tab switch below WAKE_GAP_MS pings without holding typed input", async () => {
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS - 1);
+    setVisibility("visible");
+    await tick();
+
+    expect(sentFrames(socket).some((frame) => frame.type === "ping")).toBe(true);
+    typeInGhostty(term, "a");
+    expect(
+      sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "a"),
+      "short tab switch must not delay typed input waiting for a pong",
+    ).toBe(true);
+  });
+
+  test("hide at or above WAKE_GAP_MS holds typed input until pong arrives", async () => {
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS);
+    setVisibility("visible");
+    await tick();
+
+    expect(sentFrames(socket).some((frame) => frame.type === "ping")).toBe(true);
+    typeInGhostty(term, "b");
+    expect(
+      sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "b"),
+      "hide >= WAKE_GAP_MS must hold input until pong proves the socket",
+    ).toBe(false);
+
+    await receive(socket, { type: "pong" });
+    expect(
+      sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "b"),
+    ).toBe(true);
+  });
+
+  test("persisted pageshow and online hold typed input until pong arrives", async () => {
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    const ev = new Event("pageshow") as Event & { persisted: boolean };
+    Object.defineProperty(ev, "persisted", { value: true });
+    window.dispatchEvent(ev);
+    await tick();
+
+    typeInGhostty(term, "c");
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "c")).toBe(false);
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "c")).toBe(true);
+
+    vi.setSystemTime(Date.now() + 1_000);
+    socket.sent.splice(0);
+    window.dispatchEvent(new Event("online"));
+    await tick();
+
+    typeInGhostty(term, "d");
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "d")).toBe(false);
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "d")).toBe(true);
+  });
+
+  test("wall clock set backwards does not suppress a subsequent wake probe", async () => {
+    const { socket } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    window.dispatchEvent(new Event("online"));
+    await tick();
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(1);
+
+    // Clock steps backwards by 5 seconds: negative delta is "not recent".
+    vi.setSystemTime(Date.now() - 5_000);
+    window.dispatchEvent(new Event("online"));
+    await tick();
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(2);
   });
 });

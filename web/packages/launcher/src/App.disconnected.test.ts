@@ -72,11 +72,14 @@ describe("launcher disconnected state UI", () => {
     expect(buttons).toEqual(["Retry", "Reload"]);
   });
 
-  it("Retry calls mobile_recover_connection when advertised and clears disconnected state on success", async () => {
+  it("Retry clears disconnected state when mobile_recover_connection resolves with recovered or tooSoon", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const invoke = vi.fn(async (cmd: string) => {
       if (cmd === "native_vocabulary") {
         return { version: "0.137.0", build: "test", commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"] };
+      }
+      if (cmd === "mobile_recover_connection") {
+        return { outcome: "tooSoon" };
       }
       return undefined;
     });
@@ -157,8 +160,37 @@ describe("launcher disconnected state UI", () => {
     }
   });
 
-  it("re-syncs on mobile-recovery-state ready event and clears disconnected state", async () => {
+  it("filters mobile-recovery-state by affectsCurrentPage and sequence, reloads on ready and listeners-ready, and redials theme watch only when replaced", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
+    class FakeThemeWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static instances: FakeThemeWebSocket[] = [];
+      url: string;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        FakeThemeWebSocket.instances.push(this);
+      }
+      open(): void {
+        this.readyState = FakeThemeWebSocket.OPEN;
+        this.onopen?.();
+      }
+      message(data: string): void {
+        this.onmessage?.({ data });
+      }
+      close(): void {
+        this.readyState = FakeThemeWebSocket.CLOSED;
+        this.onclose?.();
+      }
+    }
+    const OrigWebSocket = globalThis.WebSocket;
+    globalThis.WebSocket = FakeThemeWebSocket as unknown as typeof WebSocket;
+
     const listeners = new Map<string, (e: { payload: unknown }) => void>();
     (window as TauriWin).__TAURI__ = {
       core: { invoke: vi.fn(async () => undefined) },
@@ -171,19 +203,79 @@ describe("launcher disconnected state UI", () => {
     };
     const listWs = vi.spyOn(backend, "listWorkspaces").mockResolvedValue([]);
 
-    target = document.createElement("div");
-    document.body.appendChild(target);
-    app = mount(App, { target, props: { animatedBackground: false } });
-    await settle();
+    try {
+      target = document.createElement("div");
+      document.body.appendChild(target);
+      app = mount(App, { target, props: { animatedBackground: false } });
+      await settle();
 
-    reportError(new TypeError("Load failed"));
-    flushSync();
-    expect(target.querySelector("[data-disconnected-banner]")).not.toBeNull();
+      const themeSockets = () =>
+        FakeThemeWebSocket.instances.filter((s) => s.url.includes("/api/library/local-theme/watch"));
+      expect(themeSockets()).toHaveLength(1);
+      const t0 = themeSockets()[0]!;
+      t0.open();
+      t0.message(JSON.stringify({ theme: "dark" }));
 
-    listeners.get("mobile-recovery-state")?.({ payload: { phase: "ready" } });
-    await settle();
+      reportError(new TypeError("Load failed"));
+      flushSync();
+      listWs.mockClear();
+      expect(target.querySelector("[data-disconnected-banner]")).not.toBeNull();
 
-    expect(listWs).toHaveBeenCalled();
-    expect(target.querySelector("[data-disconnected-banner]")).toBeNull();
+      // Other gateway's error and ready (affectsCurrentPage: false) must be ignored.
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "retrying", sequence: 1, affectsCurrentPage: false, gatewayId: "gw-b", error: "other gw error", replaced: false },
+      });
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "ready", sequence: 2, affectsCurrentPage: false, gatewayId: "gw-b", error: null, replaced: true },
+      });
+      await settle();
+      expect(target.querySelector("[data-disconnected-banner]")?.textContent).not.toContain("other gw error");
+      expect(listWs).not.toHaveBeenCalled();
+      expect(themeSockets(), "replaced on another page must not redial launcher theme watch").toHaveLength(1);
+
+      // Error affecting current page shows on banner.
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "retrying", sequence: 5, affectsCurrentPage: true, gatewayId: null, error: "listener bind failed", replaced: false },
+      });
+      await settle();
+      expect(target.querySelector("[data-disconnected-banner]")?.textContent).toContain("listener bind failed");
+
+      // Lower sequence ready is ignored.
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "listeners-ready", sequence: 4, affectsCurrentPage: true, gatewayId: null, error: null, replaced: false },
+      });
+      await settle();
+      expect(target.querySelector("[data-disconnected-banner]")?.textContent).toContain("listener bind failed");
+      expect(listWs).not.toHaveBeenCalled();
+
+      // Higher sequence listeners-ready with replaced: false reloads registries and clears error,
+      // without redialing the healthy theme watch.
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "listeners-ready", sequence: 6, affectsCurrentPage: true, gatewayId: null, error: null, replaced: false },
+      });
+      await settle();
+      expect(listWs).toHaveBeenCalledTimes(1);
+      expect(target.querySelector("[data-disconnected-banner]")).toBeNull();
+      expect(themeSockets(), "listeners-ready with replaced: false must not redial theme watch").toHaveLength(1);
+
+      // ready with affectsCurrentPage: true and replaced: false also reloads registries without redialing theme watch.
+      listWs.mockClear();
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "ready", sequence: 7, affectsCurrentPage: true, gatewayId: null, error: null, replaced: false },
+      });
+      await settle();
+      expect(listWs).toHaveBeenCalledTimes(1);
+      expect(themeSockets(), "ready with replaced: false must not redial theme watch").toHaveLength(1);
+
+      // listeners-ready with affectsCurrentPage: true and replaced: true DOES redial the theme watch once.
+      listeners.get("mobile-recovery-state")?.({
+        payload: { phase: "listeners-ready", sequence: 8, affectsCurrentPage: true, gatewayId: null, error: null, replaced: true },
+      });
+      await settle();
+      expect(t0.readyState).toBe(FakeThemeWebSocket.CLOSED);
+      expect(themeSockets()).toHaveLength(2);
+    } finally {
+      globalThis.WebSocket = OrigWebSocket;
+    }
   });
 });

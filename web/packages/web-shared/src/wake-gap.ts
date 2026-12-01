@@ -40,15 +40,9 @@ export function installWakeGapDetector(
   return () => clearInterval(timer);
 }
 
-/** Call `onWake()` once per resume of a suspended or backgrounded WebView:
- *  a wall-clock jump, a `hidden` -> `visible` transition, a persisted
- *  `pageshow`, or the browser returning `online`. Plain focus changes while
- *  already visible do not trigger it. Burst signals belonging to one wake are
- *  coalesced, and event-driven resume resets the wall-clock gap sample so the
- *  delayed interval tick does not fire a second time. */
-export function installResumeWakeListeners(
+function createResumeWakeDetector(
   onWake: () => void,
-  options: WakeGapOptions = {},
+  options: WakeGapOptions,
 ): () => void {
   const probeMs = options.probeMs ?? WAKE_PROBE_MS;
   const gapMs = options.gapMs ?? WAKE_GAP_MS;
@@ -61,7 +55,9 @@ export function installResumeWakeListeners(
   const triggerWake = (resetSample: boolean): void => {
     const t = now();
     if (resetSample) lastSample = t;
-    if (t - lastWakeAt < coalesceMs) return;
+    const sinceLast = t - lastWakeAt;
+    // A negative delta means the wall clock stepped backwards: treat as not recent.
+    if (sinceLast >= 0 && sinceLast < coalesceMs) return;
     lastWakeAt = t;
     onWake();
   };
@@ -104,5 +100,53 @@ export function installResumeWakeListeners(
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("pageshow", onPageshow);
     window.removeEventListener("online", onOnline);
+  };
+}
+
+// Shared detector for default-option callers (doc/scene/root/launcher watches)
+// so many mounted sessions share one 2 s interval and one set of DOM listeners.
+const sharedResumeListeners = new Set<() => void>();
+let disposeSharedResume: (() => void) | null = null;
+
+function notifySharedResume(): void {
+  for (const cb of [...sharedResumeListeners]) {
+    try {
+      cb();
+    } catch (err) {
+      console.error("[chan] resume wake listener failed", err);
+    }
+  }
+}
+
+/** Call `onWake()` once per resume of a suspended or backgrounded WebView:
+ *  a wall-clock jump, a `hidden` -> `visible` transition, a persisted
+ *  `pageshow`, or the browser returning `online`. Plain focus changes while
+ *  already visible do not trigger it. Burst signals belonging to one wake are
+ *  coalesced, and event-driven resume resets the wall-clock gap sample so the
+ *  delayed interval tick does not fire a second time. Default-option callers
+ *  share a single underlying detector and timer. */
+export function installResumeWakeListeners(
+  onWake: () => void,
+  options: WakeGapOptions = {},
+): () => void {
+  const usesDefaults =
+    options.probeMs === undefined &&
+    options.gapMs === undefined &&
+    options.coalesceMs === undefined &&
+    options.now === undefined;
+  if (!usesDefaults) {
+    return createResumeWakeDetector(onWake, options);
+  }
+  sharedResumeListeners.add(onWake);
+  if (disposeSharedResume === null) {
+    disposeSharedResume = createResumeWakeDetector(notifySharedResume, {});
+  }
+  return () => {
+    sharedResumeListeners.delete(onWake);
+    if (sharedResumeListeners.size === 0 && disposeSharedResume !== null) {
+      const dispose = disposeSharedResume;
+      disposeSharedResume = null;
+      dispose();
+    }
   };
 }

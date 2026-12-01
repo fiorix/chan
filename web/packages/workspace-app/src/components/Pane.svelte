@@ -114,7 +114,7 @@
   import { workspace } from "../state/workspace.svelte";
   import { isExcalidraw } from "../state/fileTypes";
   import "../state/windowReload";
-import {
+  import {
     isTauriDesktop,
     openWebInspector,
     reloadWindow,

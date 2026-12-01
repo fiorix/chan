@@ -982,8 +982,9 @@ export function openWatch(
 
 /// Shared self-contained root watch socket for `/api/library/local-color/watch`
 /// and `/api/library/local-theme/watch`. Both push the current value on connect
-/// and on each change, so closing and redialing on wake heals a half-open
-/// socket immediately without needing server-side heartbeats.
+/// and on each change. Generic wake expedites sockets already in reconnect
+/// backoff; mobile transport replacement (`replaced && affectsCurrentPage`)
+/// redials an open synced watch once without cancelling a connecting dial.
 function openRootPushWatch(
   rootPath: string,
   onMessage: (raw: string) => void,

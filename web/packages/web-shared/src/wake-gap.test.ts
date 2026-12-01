@@ -76,4 +76,45 @@ describe("installResumeWakeListeners coalescing and gap reset", () => {
     expect(onWake).toHaveBeenCalledTimes(2);
     dispose();
   });
+
+  test("a wall clock set backwards is treated as not recent and does not suppress wakes", () => {
+    let clock = 50_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    window.dispatchEvent(new Event("online"));
+    expect(onWake).toHaveBeenCalledTimes(1);
+
+    // Wall clock jumps backwards by 30 seconds: must not suppress the next wake.
+    clock -= 30_000;
+    window.dispatchEvent(new Event("online"));
+    expect(onWake).toHaveBeenCalledTimes(2);
+    dispose();
+  });
+
+  test("default-option subscribers share one interval and release it when the last unsubscribes", () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const a = vi.fn();
+    const b = vi.fn();
+    const c = vi.fn();
+
+    const d1 = installResumeWakeListeners(a);
+    const d2 = installResumeWakeListeners(b);
+    const d3 = installResumeWakeListeners(c);
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event("online"));
+    expect(a).toHaveBeenCalledTimes(1);
+    expect(b).toHaveBeenCalledTimes(1);
+    expect(c).toHaveBeenCalledTimes(1);
+
+    d1();
+    d2();
+    expect(clearIntervalSpy).not.toHaveBeenCalled();
+    d3();
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+    setIntervalSpy.mockRestore();
+    clearIntervalSpy.mockRestore();
+  });
 });

@@ -85,7 +85,7 @@ let workspacePoll: ReturnType<typeof setInterval> | null = null;
 const WORKSPACE_POLL_MS = 2000;
 
 const TRANSPORT_DISCONNECT_PATTERN =
-  /^(?:load failed|failed to fetch|networkerror\b|network request failed|the internet connection appears to be offline)/i;
+  /^(?:load failed|failed to fetch|networkerror\b|network request failed)/i;
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

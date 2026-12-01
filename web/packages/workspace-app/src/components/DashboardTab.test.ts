@@ -41,7 +41,8 @@ import { expectWords } from "../__tests__/menuWords";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { commandById, commandContext } from "../state/commands";
 import { indexingCache } from "../state/indexingStatus.svelte";
-import { launcherPanel, tree } from "../state/store.svelte";
+import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
+import { launcherPanel, tree, ui } from "../state/store.svelte";
 import { openTabMenu } from "../state/tabMenu.svelte";
 import {
   DASHBOARD_SLOT_COUNT,
@@ -232,6 +233,37 @@ describe("the dashboard's menu", () => {
 
     expect(pane().side).toBe("b");
     expect(document.querySelector(".hamburger-menu")).toBeNull();
+  });
+
+  test("notifies the user when Reload window rejects during mobile recovery", async () => {
+    resetHostVocabularyForTests();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") {
+        return {
+          version: "0.137.0",
+          build: "mobile-test",
+          commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+        };
+      }
+      if (cmd === "mobile_recover_connection") {
+        throw new Error("gateway recovery failed");
+      }
+      return undefined;
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: { invoke, metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } },
+    });
+    try {
+      await rightClick();
+      row("Reload window").click();
+      await vi.waitFor(() => expect(ui.status).toContain("gateway recovery failed"));
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      resetHostVocabularyForTests();
+      warn.mockRestore();
+    }
   });
 
   test("Flip pane turns the dashboard's own pane while another pane holds the focus", async () => {

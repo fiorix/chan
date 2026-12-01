@@ -500,9 +500,11 @@ export class SceneSession {
   }
 
   /// On mobile, when the native core reports that a listener or tunnel backing
-  /// this page was actually replaced, redial once if already OPEN and synced
-  /// (or expedite backoff), without cancelling a socket still CONNECTING or
-  /// awaiting its initial snapshot.
+  /// this page was actually replaced, redial once if already OPEN, synced, and
+  /// idle with nothing in flight or unresolved (or expedite backoff), without
+  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
+  /// Never close a socket whose stroke/push is in flight or unresolved: the ack
+  /// or the socket's own close ends it.
   private recoverAfterTransportReplacement(): void {
     if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
       return;
@@ -513,9 +515,10 @@ export class SceneSession {
       return;
     }
     if (this.ws?.readyState !== WebSocket.OPEN || !this.haveSnapshot) return;
+    if (this.pushInFlight || this.pushOutcomeUnresolved || this.unacked !== null || this.queued !== null) {
+      return;
+    }
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-    this.releaseUnaccepted();
-    this.queued = null;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();
   }

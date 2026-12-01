@@ -178,25 +178,34 @@
     void onTauriEvent<DevserverCardRequest | null>("launcher-show-devserver-card", onShowDevserverCard).then((un) => {
       unlistenCard = un;
     });
-    // Mobile core recovery progress (`phase`: connecting | retrying | ready,
-    // optional `error`, `replaced`, `affectsCurrentPage`): when the core
-    // reports ready, reload registries so the disconnected banner clears and
-    // cards refresh, and redial local theme watch only if the listener backing
-    // this page was actually replaced.
+    // Mobile core recovery progress (`phase`: connecting | retrying |
+    // listeners-ready | ready, `sequence`, `affectsCurrentPage`, `gatewayId`,
+    // `error`, `replaced`): act only on events affecting this page in monotonic
+    // sequence order; reload registries and clear errors on both `ready` and
+    // `listeners-ready`, and redial local theme watch only when `replaced` is true.
+    let lastRecoverySequence = Number.NEGATIVE_INFINITY;
     void onTauriEvent<{
       phase?: string;
-      error?: string;
-      replaced?: boolean;
+      sequence?: number;
       affectsCurrentPage?: boolean;
+      gatewayId?: string | null;
+      error?: string | null;
+      replaced?: boolean;
     }>("mobile-recovery-state", (payload) => {
-      if (payload?.phase === "ready") {
-        if (payload.replaced === true && payload.affectsCurrentPage === true) {
+      if (payload?.affectsCurrentPage !== true) return;
+      if (typeof payload.sequence === "number" && Number.isFinite(payload.sequence)) {
+        if (payload.sequence <= lastRecoverySequence) return;
+        lastRecoverySequence = payload.sequence;
+      }
+      if (payload.phase === "ready" || payload.phase === "listeners-ready") {
+        if (payload.replaced === true) {
           notifyThemeWatchTransportReplaced();
         }
+        library.disconnectError = null;
         void loadLibrary().then(() => {
           if (!library.disconnected) clearDisconnected();
         });
-      } else if (typeof payload?.error === "string" && payload.error && library.disconnected) {
+      } else if (typeof payload.error === "string" && payload.error && library.disconnected) {
         library.disconnectError = payload.error;
       }
     }).then((un) => {

@@ -312,7 +312,7 @@ describe("reloadWindow dispatch", () => {
     const unregister = registerBeforeReloadHook(() => {
       order.push("departure-flush");
     });
-    const invokeSpy = vi.fn(async (cmd: string) => {
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
       order.push(cmd);
       if (cmd === "native_vocabulary") {
         return {
@@ -331,6 +331,22 @@ describe("reloadWindow dispatch", () => {
       await reloadWindow();
       expect(order).toEqual(["mobile_recover_connection", "departure-flush", "reload_window"]);
       expect(reloadSpy).not.toHaveBeenCalled();
+
+      // Any resolved outcome (recovered or tooSoon) must proceed to departure hooks + reload_window.
+      for (const outcome of ["recovered", "tooSoon"] as const) {
+        order.length = 0;
+        invokeSpy.mockImplementation(async (cmd: string) => {
+          order.push(cmd);
+          if (cmd === "mobile_recover_connection") return { outcome };
+          return undefined;
+        });
+        await reloadWindow();
+        expect(order, `resolved outcome ${outcome} must proceed to reload`).toEqual([
+          "mobile_recover_connection",
+          "departure-flush",
+          "reload_window",
+        ]);
+      }
 
       order.length = 0;
       invokeSpy.mockImplementation(async (cmd: string) => {
@@ -506,7 +522,7 @@ describe("native streaming transfers", () => {
   afterEach(clearTauriGlobals);
 
   test("download delegates the URL to Rust without creating an XHR body", async () => {
-    const invokeSpy = vi.fn(async (cmd: string) => {
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_transfer_status") return null;
       if (cmd === "download_file_native") return { path: "/Downloads/a.bin" };
       throw new Error(`unexpected ${cmd}`);
@@ -531,7 +547,7 @@ describe("native streaming transfers", () => {
   });
 
   test("native upload returns server paths without File or byte IPC payloads", async () => {
-    const invokeSpy = vi.fn(async (cmd: string) => {
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_transfer_status") return null;
       if (cmd === "upload_files_native") return [{ path: "docs/a.bin", size: 9 }];
       throw new Error(`unexpected ${cmd}`);

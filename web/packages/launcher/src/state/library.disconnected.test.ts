@@ -53,11 +53,23 @@ describe("launcher disconnected state on transport fetch failures", () => {
     expect(consoleErr).toHaveBeenCalled();
   });
 
-  it("still raises a normal error bubble for HTTP ApiError responses", () => {
+  it("still raises a normal error bubble for HTTP ApiError responses even when their message matches fetch failure text", () => {
     reportError(new ApiError(500, "backend exploded"));
+    reportError(new ApiError(502, "Load failed"));
+    reportError(new ApiError(503, "Failed to fetch"));
+
+    expect(notices.items).toHaveLength(3);
+    expect(notices.items[0]!.message).toContain("backend exploded");
+    expect(notices.items[1]!.message).toContain("Load failed");
+    expect(notices.items[2]!.message).toContain("Failed to fetch");
+    expect((library as { disconnected?: boolean }).disconnected ?? false).toBe(false);
+  });
+
+  it("does not misclassify native iOS offline wording as a browser fetch disconnect", () => {
+    reportError(new Error("The Internet connection appears to be offline."));
 
     expect(notices.items).toHaveLength(1);
-    expect(notices.items[0]!.message).toContain("backend exploded");
+    expect(notices.items[0]!.message).toContain("offline");
     expect((library as { disconnected?: boolean }).disconnected ?? false).toBe(false);
   });
 

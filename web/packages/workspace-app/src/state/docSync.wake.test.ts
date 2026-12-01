@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import "../api/desktop";
+import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import {
   acquireDocSession,
@@ -14,8 +15,8 @@ import {
   resetDocSyncForTests,
   type DocSession,
 } from "./docSync.svelte";
-import { fileTab as harnessFileTab, resetLayout } from "../__tests__/tabs";
-import type { FileTab } from "./tabs.svelte";
+import { fileTab as harnessFileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { isDirty, saveTab, type FileTab } from "./tabs.svelte";
 import { WAKE_GAP_MS, WAKE_PROBE_MS } from "../wakeGap";
 
 class FakeSocket {
@@ -272,24 +273,29 @@ describe("docSync narrow post-wake reconnection", () => {
     releaseDocSession(tab.id);
   });
 
-  test("mobile-recovery-state ready redials an OPEN doc socket once only when replaced and affectsCurrentPage are both true", async () => {
+  test("mobile-recovery-state ready redials an OPEN doc socket once only when replaced and affectsCurrentPage are both true, ignoring lower sequences", async () => {
     const { tab, s0, cleanup } = await openAttachedBoundDoc("narrow-mobile.md");
 
     // Ready without replaced / affectsCurrentPage -> leave OPEN socket alone.
-    emitTauriEvent("mobile-recovery-state", { phase: "ready" });
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: false });
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: false, affectsCurrentPage: true });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 1 });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 2, replaced: true, affectsCurrentPage: false });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 3, replaced: false, affectsCurrentPage: true });
     expect(s0.closedByClient).toBe(false);
     expect(sockets).toHaveLength(1);
 
-    // Ready with replaced: true && affectsCurrentPage: true -> redials OPEN socket once.
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: true });
+    // Lower sequence after sequence 3 must be ignored even with replaced+affectsCurrentPage.
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 2, replaced: true, affectsCurrentPage: true });
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // Ready with replaced: true && affectsCurrentPage: true and higher sequence -> redials OPEN idle socket once.
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 4, replaced: true, affectsCurrentPage: true });
     expect(s0.closedByClient).toBe(true);
     expect(sockets).toHaveLength(2);
 
     // A second ready event while the replacement is CONNECTING must NOT cancel it.
     const s1 = sockets[1]!;
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: true });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 5, replaced: true, affectsCurrentPage: true });
     expect(s1.closedByClient).toBe(false);
     expect(sockets).toHaveLength(2);
 
@@ -297,25 +303,83 @@ describe("docSync narrow post-wake reconnection", () => {
     releaseDocSession(tab.id);
   });
 
-  test("mobile transport replacement fresh redial holds typing before snapshot and converges cleanly", async () => {
-    const { tab, s0, view, cleanup } = await openAttachedBoundDoc("narrow-mobile-fresh.md");
+  test("mobile replaced event never closes a healthy doc socket with a push in flight; the ack saves cleanly on one socket", async () => {
+    const tab = harnessFileTab({
+      id: "tab-inflight-ack",
+      path: "mobile-inflight-ack.md",
+      content: "hello",
+      saved: "hello",
+      savedMtimeNs: "1000000000",
+      mode: "source",
+    });
+    resetLayout([tab]);
+    const live = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    const session = acquireDocSession(live)!;
+    const mounted = mountEditor(live, session);
+    await flushMicro();
+    const s0 = sockets.at(-1)!;
+    s0.open();
+    s0.frame({ type: "hello" });
+    s0.frame(snap("hello", 0, "mobile-inflight-ack.md"));
+    await flushMicro();
 
-    // Unaccepted push A is in flight when mobile transport replacement occurs.
+    typeAtEnd(mounted.view, "A");
+    await flushMicro();
+    expect(s0.frames("push")).toHaveLength(1);
+
+    // Emit replaced while push A is in flight; even past 30 s and repeated signals,
+    // we must never close s0 ourselves.
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 10, replaced: true, affectsCurrentPage: true });
+    await vi.advanceTimersByTimeAsync(120_000);
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 11, replaced: true, affectsCurrentPage: true });
+    expect(s0.closedByClient, "must never close socket while a push is in flight").toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // The healthy socket acknowledges and flushes cleanly on that single socket.
+    const updates = s0.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
+    const saving = saveTab(live);
+    s0.frame({ type: "updates", version: 0, updates });
+    s0.frame({ type: "push-ok", version: updates.length });
+    s0.frame({ type: "flush", dirty: false, mtime_ns: "2000000000", size: 6 });
+    await flushMicro();
+    await saving;
+
+    expect(write).not.toHaveBeenCalled();
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+    expect(mounted.view.state.doc.toString()).toBe("helloA");
+    expect(live.saved).toBe("helloA");
+    expect(isDirty(live)).toBe(false);
+    expect(live.doc?.state).toBe("attached");
+    mounted.cleanup();
+    releaseDocSession(live.id);
+  });
+
+  test("mobile replaced event lets a doc socket with a push in flight take its own close and recover normally", async () => {
+    const { tab, s0, view, cleanup } = await openAttachedBoundDoc("mobile-inflight-close.md");
+
     typeAtEnd(view, "A");
     await flushMicro();
     expect(s0.frames("push")).toHaveLength(1);
 
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: true });
-    expect(s0.closedByClient).toBe(true);
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 12, replaced: true, affectsCurrentPage: true });
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // Only the socket's own close starts ordinary drop recovery (fresh dial after backoff).
+    await vi.advanceTimersByTimeAsync(3_000);
+    s0.drop();
+    await vi.advanceTimersByTimeAsync(500);
     expect(sockets).toHaveLength(2);
     const s1 = sockets[1]!;
     expect(s1.url).not.toContain("version=");
 
-    // Replacement opens + hello, still awaiting snapshot -> duplicate ready must not cancel it,
-    // and typing B must hold until the initial snapshot is adopted.
+    // While s1 is awaiting its initial snapshot (and still has unresolved push outcome),
+    // another replaced event must not close s1; once snapshot lands, local edits converge.
     s1.open();
     s1.frame({ type: "hello" });
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", replaced: true, affectsCurrentPage: true });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 13, replaced: true, affectsCurrentPage: true });
     expect(s1.closedByClient).toBe(false);
     expect(sockets).toHaveLength(2);
 
@@ -323,7 +387,7 @@ describe("docSync narrow post-wake reconnection", () => {
     await flushMicro();
     expect(s1.frames("push")).toHaveLength(0);
 
-    s1.frame(snap("hello", 0, "narrow-mobile-fresh.md"));
+    s1.frame(snap("hello", 0, "mobile-inflight-close.md"));
     await flushMicro();
     const pushes = s1.frames("push");
     expect(pushes).toHaveLength(1);
@@ -334,6 +398,24 @@ describe("docSync narrow post-wake reconnection", () => {
 
     expect(view.state.doc.toString()).toBe("helloAB");
     expect(tab.saved).toBe("helloAB");
+    cleanup();
+    releaseDocSession(tab.id);
+  });
+
+  test("mobile replaced event does not close a doc socket while a prior push outcome is still unresolved", async () => {
+    const { tab, s0, view, cleanup } = await openAttachedBoundDoc("mobile-unresolved.md");
+
+    typeAtEnd(view, "A");
+    await flushMicro();
+    expect(s0.frames("push")).toHaveLength(1);
+    // Mid-session snapshot on the same socket leaves pushInFlight/pushOutcomeUnresolved live.
+    s0.frame(snap("Phello", 7, "mobile-unresolved.md"));
+    await flushMicro();
+
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 14, replaced: true, affectsCurrentPage: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
     cleanup();
     releaseDocSession(tab.id);
   });

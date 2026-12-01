@@ -4,11 +4,12 @@
 // with no static import edge from `api/transport.ts` back to `api/desktop.ts`.
 
 export interface MobileRecoveryStatePayload {
-  phase?: string;
-  gatewayId?: string;
-  error?: string;
-  replaced?: boolean;
+  phase?: "connecting" | "retrying" | "listeners-ready" | "ready" | string;
+  sequence?: number;
   affectsCurrentPage?: boolean;
+  gatewayId?: string | null;
+  error?: string | null;
+  replaced?: boolean;
 }
 
 type RecoveryEventBridge = (
@@ -19,13 +20,15 @@ const listeners = new Set<() => void>();
 let bridge: RecoveryEventBridge | null = null;
 let unlisten: (() => void) | null = null;
 let listenEpoch = 0;
+let lastPageSequence = Number.NEGATIVE_INFINITY;
 
 function dispatch(payload: MobileRecoveryStatePayload): void {
-  if (
-    payload?.phase === "ready" &&
-    payload.replaced === true &&
-    payload.affectsCurrentPage === true
-  ) {
+  if (payload?.affectsCurrentPage !== true) return;
+  if (typeof payload.sequence === "number" && Number.isFinite(payload.sequence)) {
+    if (payload.sequence <= lastPageSequence) return;
+    lastPageSequence = payload.sequence;
+  }
+  if (payload.phase === "ready" && payload.replaced === true) {
     for (const cb of [...listeners]) {
       try {
         cb();
@@ -38,19 +41,24 @@ function dispatch(payload: MobileRecoveryStatePayload): void {
 
 function stopListening(): void {
   listenEpoch += 1;
+  lastPageSequence = Number.NEGATIVE_INFINITY;
   const dispose = unlisten;
   unlisten = null;
   dispose?.();
 }
 
 function attachWithBridge(useBridge: RecoveryEventBridge, epoch: number): void {
-  void useBridge(dispatch).then((fn) => {
-    if (epoch !== listenEpoch || listeners.size === 0) {
-      fn();
-    } else {
-      unlisten = fn;
-    }
-  });
+  void useBridge(dispatch)
+    .then((fn) => {
+      if (epoch !== listenEpoch || listeners.size === 0) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })
+    .catch((err) => {
+      console.warn("[chan] mobile recovery event listener failed", err);
+    });
 }
 
 function ensureListening(): void {
@@ -60,13 +68,17 @@ function ensureListening(): void {
     attachWithBridge(bridge, epoch);
     return;
   }
-  void import("./desktop").then(({ onTauriEvent }) => {
-    if (epoch !== listenEpoch || listeners.size === 0) return;
-    const resolved: RecoveryEventBridge = (handler) =>
-      onTauriEvent<MobileRecoveryStatePayload>("mobile-recovery-state", handler);
-    bridge ??= resolved;
-    attachWithBridge(bridge, epoch);
-  });
+  void import("./desktop")
+    .then(({ onTauriEvent }) => {
+      if (epoch !== listenEpoch || listeners.size === 0) return;
+      const resolved: RecoveryEventBridge = (handler) =>
+        onTauriEvent<MobileRecoveryStatePayload>("mobile-recovery-state", handler);
+      bridge ??= resolved;
+      attachWithBridge(bridge, epoch);
+    })
+    .catch((err) => {
+      console.warn("[chan] failed to load mobile recovery event bridge", err);
+    });
 }
 
 /** Register the desktop/mobile Tauri event bridge synchronously when

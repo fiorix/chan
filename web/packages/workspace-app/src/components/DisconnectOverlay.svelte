@@ -286,11 +286,24 @@
     void readHostAdvertised();
     let disposed = false;
     let unlistenRecovery: (() => void) | null = null;
-    void onTauriEvent<{ phase?: string; error?: string }>("mobile-recovery-state", (payload) => {
+    let lastRecoverySequence = Number.NEGATIVE_INFINITY;
+    void onTauriEvent<{
+      phase?: string;
+      sequence?: number;
+      affectsCurrentPage?: boolean;
+      gatewayId?: string | null;
+      error?: string | null;
+      replaced?: boolean;
+    }>("mobile-recovery-state", (payload) => {
+      if (payload?.affectsCurrentPage !== true) return;
+      if (typeof payload.sequence === "number" && Number.isFinite(payload.sequence)) {
+        if (payload.sequence <= lastRecoverySequence) return;
+        lastRecoverySequence = payload.sequence;
+      }
       if (!visible) return;
-      if (typeof payload?.error === "string" && payload.error) {
+      if (typeof payload.error === "string" && payload.error) {
         recoveryError = payload.error;
-      } else if (payload?.phase === "ready") {
+      } else if (payload.phase === "ready") {
         recoveryError = null;
       }
     }).then((un) => {

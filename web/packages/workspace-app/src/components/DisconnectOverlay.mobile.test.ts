@@ -233,16 +233,53 @@ describe("DisconnectOverlay on mobile", () => {
     await settle();
   });
 
-  test("surfaces native mobile-recovery-state error while disconnected", async () => {
+  test("surfaces native mobile-recovery-state error only when affectsCurrentPage is true, drops lower sequences, and clears only on ready", async () => {
     mobileWindow("lib-dev-1");
     const target = await mountAndDrop(600);
 
+    // Other gateway's error (affectsCurrentPage: false or omitted) is ignored.
     eventListeners.get("mobile-recovery-state")?.({
-      payload: { phase: "retrying", error: "gateway handshake timed out" },
+      payload: { phase: "retrying", sequence: 1, affectsCurrentPage: false, gatewayId: "gw-b", error: "other gateway failed", replaced: false },
+    });
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "retrying", sequence: 2, error: "missing flag" },
     });
     await settle();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
 
+    // Current page error with higher sequence is displayed.
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "retrying", sequence: 5, affectsCurrentPage: true, gatewayId: "gw-a", error: "gateway handshake timed out", replaced: false },
+    });
+    await settle();
     expect(target.querySelector('[role="alert"]')?.textContent).toBe("gateway handshake timed out");
+
+    // Lower sequence ready or error from an older attempt is ignored.
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "ready", sequence: 4, affectsCurrentPage: true, gatewayId: "gw-a", error: null, replaced: false },
+    });
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "retrying", sequence: 3, affectsCurrentPage: true, gatewayId: "gw-a", error: "stale error", replaced: false },
+    });
+    await settle();
+    expect(target.querySelector('[role="alert"]')?.textContent).toBe("gateway handshake timed out");
+
+    // listeners-ready does NOT clear a gateway page's cover error, nor does another gateway's ready.
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "listeners-ready", sequence: 6, affectsCurrentPage: true, gatewayId: null, error: null, replaced: false },
+    });
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "ready", sequence: 7, affectsCurrentPage: false, gatewayId: "gw-b", error: null, replaced: false },
+    });
+    await settle();
+    expect(target.querySelector('[role="alert"]')?.textContent).toBe("gateway handshake timed out");
+
+    // Higher-sequence ready affecting this page clears the error.
+    eventListeners.get("mobile-recovery-state")?.({
+      payload: { phase: "ready", sequence: 8, affectsCurrentPage: true, gatewayId: "gw-a", error: null, replaced: false },
+    });
+    await settle();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
   });
 
   test("decides mobile by advertised command, not user agent, when vocabulary answers", async () => {
