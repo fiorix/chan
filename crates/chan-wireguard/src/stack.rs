@@ -275,7 +275,15 @@ impl Stack {
     /// poll's advance at `MAX_POLL_STEP` so TCP timers count polled time rather
     /// than unpolled freeze gaps.
     fn advance_clock(&mut self) -> StackInstant {
-        self.advance_clock_at(Instant::now())
+        #[cfg(test)]
+        let raw_now = if test_clock::is_raw_frozen() {
+            self.last_raw
+        } else {
+            Instant::now()
+        };
+        #[cfg(not(test))]
+        let raw_now = Instant::now();
+        self.advance_clock_at(raw_now)
     }
 
     fn advance_clock_at(&mut self, raw_now: Instant) -> StackInstant {
@@ -561,7 +569,15 @@ impl TestStackHandle {
 
 #[cfg(test)]
 pub(crate) fn test_clock_guard() -> test_clock::Guard {
-    test_clock::Guard
+    test_clock::Guard::new(false)
+}
+
+/// Guard that freezes real `Instant::now()` advances on `Stack::advance_clock`
+/// for this test thread so simulated-time assertions never depend on wall-clock
+/// scheduling latency.
+#[cfg(test)]
+pub(crate) fn frozen_test_clock_guard() -> test_clock::Guard {
+    test_clock::Guard::new(true)
 }
 
 /// Advance smoltcp's clock on this test thread by `by`, kick every live tunnel
@@ -646,11 +662,16 @@ mod test_clock {
 
     thread_local! {
         static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static RAW_FROZEN: Cell<bool> = const { Cell::new(false) };
         static STACKS: RefCell<Vec<Weak<TestStackHandle>>> = const { RefCell::new(Vec::new()) };
     }
 
     pub(super) fn current() -> Duration {
         OFFSET.with(Cell::get)
+    }
+
+    pub(super) fn is_raw_frozen() -> bool {
+        RAW_FROZEN.with(Cell::get)
     }
 
     pub(super) fn register(handle: &Arc<TestStackHandle>) {
@@ -684,13 +705,24 @@ mod test_clock {
         })
     }
 
-    /// Resets the stack test clock offset and registry on drop so one test
-    /// never leaks simulated time into the next test on the same thread.
+    /// Resets the stack test clock offset, raw-freeze flag, and registry on
+    /// drop so one test never leaks simulated time into the next test on the
+    /// same thread.
     pub(crate) struct Guard;
+
+    impl Guard {
+        pub(super) fn new(freeze_raw: bool) -> Self {
+            OFFSET.with(|offset| offset.set(Duration::ZERO));
+            RAW_FROZEN.with(|frozen| frozen.set(freeze_raw));
+            STACKS.with(|stacks| stacks.borrow_mut().clear());
+            Self
+        }
+    }
 
     impl Drop for Guard {
         fn drop(&mut self) {
             OFFSET.with(|offset| offset.set(Duration::ZERO));
+            RAW_FROZEN.with(|frozen| frozen.set(false));
             STACKS.with(|stacks| stacks.borrow_mut().clear());
         }
     }
@@ -771,5 +803,21 @@ mod tests {
             StackInstant::from_millis(13750),
             "combined 1.5 s raw + 1.5 s test-offset gap must cap at 2 s"
         );
+    }
+
+    #[test]
+    fn frozen_test_clock_ignores_real_elapsed_time() {
+        let _guard = frozen_test_clock_guard();
+        let mut stack = Stack::new(&[cidr(A_ADDR)], 1420).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            stack.advance_clock(),
+            StackInstant::ZERO,
+            "real wall time must not advance stack_time while raw clock is frozen"
+        );
+        let _ = test_clock::advance(Duration::from_secs(1));
+        assert_eq!(stack.advance_clock(), StackInstant::from_millis(1000));
+        let _ = test_clock::advance(Duration::from_secs(70));
+        assert_eq!(stack.advance_clock(), StackInstant::from_millis(3000));
     }
 }

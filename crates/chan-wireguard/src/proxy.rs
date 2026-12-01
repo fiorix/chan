@@ -2307,6 +2307,14 @@ impl From<io::Error> for ConnectFailure {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectFailureKind {
+    SelfTarget,
+    LoopbackDisabled,
+    Io(io::ErrorKind),
+}
+
 impl ConnectFailure {
     fn policy_status(&self) -> Option<StatusCode> {
         match self {
@@ -2317,10 +2325,11 @@ impl ConnectFailure {
     }
 
     #[cfg(test)]
-    fn kind(&self) -> io::ErrorKind {
+    fn kind(&self) -> ConnectFailureKind {
         match self {
-            Self::Io(error) => error.kind(),
-            _ => io::ErrorKind::PermissionDenied,
+            Self::SelfTarget => ConnectFailureKind::SelfTarget,
+            Self::LoopbackDisabled => ConnectFailureKind::LoopbackDisabled,
+            Self::Io(error) => ConnectFailureKind::Io(error.kind()),
         }
     }
 }
@@ -2484,21 +2493,26 @@ async fn resolve_authority(
             .read()
             .get(&name.to_ascii_lowercase())
             .cloned();
-        if let Some(entry) = entry {
-            return match entry {
-                TestResolution::Addresses(addresses) => Ok(addresses
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()),
-                TestResolution::Error(kind) => Err(io::Error::new(
-                    kind,
-                    format!("test resolver failed for {name}"),
-                )),
-                TestResolution::Pending => std::future::pending().await,
-            };
+        match entry {
+            Some(TestResolution::Addresses(addresses)) => Ok(addresses
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()),
+            Some(TestResolution::Error(kind)) => Err(io::Error::new(
+                kind,
+                format!("test resolver failed for {name}"),
+            )),
+            Some(TestResolution::Pending) => std::future::pending().await,
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unconfigured test resolution for {name}"),
+            )),
         }
     }
-    Ok(tokio::net::lookup_host((name, port)).await?.collect())
+    #[cfg(not(test))]
+    {
+        Ok(tokio::net::lookup_host((name, port)).await?.collect())
+    }
 }
 
 #[cfg(test)]
@@ -3156,14 +3170,23 @@ mod tests {
             let mut byte = [0];
             assert_eq!(timeout(WAIT, stream.read(&mut byte)).await.unwrap().unwrap(), 0);
         }
-        let (head, _) = probe_head(
+        let nonce = "0000000000000000000000000000000000000000000000000000000000000000";
+        expect_probe_bad(
             &proxy,
-            &format!("{PROBE_PATH}?query=1"),
-            "Connection: close\r\n",
+            &format!(
+                "GET {PROBE_PATH}?query=1 HTTP/1.1\r\nHost: {}\r\nX-Chan-Proxy-Nonce: {nonce}\r\nConnection: close\r\n\r\n",
+                proxy.local_addr()
+            ),
         )
         .await;
-        assert_eq!(status_of(&head), 400);
-        let nonce = "0000000000000000000000000000000000000000000000000000000000000000";
+        expect_probe_bad(
+            &proxy,
+            &format!(
+                "GET {PROBE_PATH} HTTP/1.0\r\nHost: {}\r\nX-Chan-Proxy-Nonce: {nonce}\r\n\r\n",
+                proxy.local_addr()
+            ),
+        )
+        .await;
         expect_probe_bad(&proxy, &format!("POST {PROBE_PATH} HTTP/1.1\r\nHost: {}\r\nX-Chan-Proxy-Nonce: {nonce}\r\nContent-Length: 0\r\n\r\n", proxy.local_addr())).await;
         expect_probe_bad(&proxy, &format!("GET {PROBE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Chan-Proxy-Nonce: {nonce}\r\n\r\n")).await;
         expect_probe_bad(&proxy, &format!("GET http://{}{PROBE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Chan-Proxy-Nonce: {nonce}\r\n\r\n", proxy.local_addr())).await;
@@ -3587,15 +3610,7 @@ mod tests {
                 assert_eq!(status_of(&head), 403, "{host}, bypass={bypass}");
             }
             for host in ["2130706433", "0177.0.0.1", "0x7f000001"] {
-                let Ok(addresses) = tokio::net::lookup_host((host, 9)).await else {
-                    continue;
-                };
-                if !addresses
-                    .into_iter()
-                    .any(|address| address.ip().is_loopback())
-                {
-                    continue;
-                }
+                proxy.set_resolution_for_test(host, vec!["127.0.0.1".parse().unwrap()]);
                 let target = format!("GET http://{host}:9/ HTTP/1.1\r\nHost: {host}:9\r\n\r\n");
                 let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
                 stream.write_all(target.as_bytes()).await.unwrap();
@@ -3875,7 +3890,9 @@ mod tests {
         for bad in [
             good.replace("200 OK", "403 Forbidden"),
             good.replace("Content-Length: 0", "Content-Length: 1"),
+            good.replace("Content-Length: 0\r\n", ""),
             good.replace("Connection: close", "Connection: keep-alive"),
+            good.replace("Connection: close\r\n", ""),
             good.replace("X-Chan-Proxy-Mac:", "X-Chan-Proxy-Mac: z"),
             good.replace("\r\n\r\n", "\r\nContent-Length: 0\r\n\r\n"),
             good.replace("\r\n\r\n", "\r\nTransfer-Encoding: chunked\r\n\r\n"),
@@ -5069,8 +5086,9 @@ mod tests {
         )
         .await
         .unwrap();
-        // `localhost` is in no map: it is resolved on the host and, being
-        // outside every route's AllowedIPs, connected directly.
+        // `localhost` is in no map: it is resolved through the resolver and,
+        // being outside every route's AllowedIPs, connected directly.
+        proxy.set_resolution_for_test("localhost", vec!["127.0.0.1".parse().unwrap()]);
         let mut client = send_connect(&proxy, &format!("localhost:{port}")).await;
         let (head, server) = timeout(WAIT, async {
             tokio::join!(read_head(&mut client), listener.accept())
@@ -5579,7 +5597,10 @@ mod tests {
                 Err(error) => error,
                 Ok(_) => panic!("protected name connected"),
             };
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                error.kind(),
+                ConnectFailureKind::Io(io::ErrorKind::PermissionDenied)
+            );
             assert_eq!(
                 error.to_string(),
                 "the destination requires a live tunnel route"
@@ -5623,6 +5644,7 @@ mod tests {
         let sentinel = TcpListener::bind(loopback()).await.unwrap();
         let port = sentinel.local_addr().unwrap().port();
         let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        proxy.set_resolution_for_test("localhost", vec!["127.0.0.1".parse().unwrap()]);
         let mut old = send_connect(&proxy, &format!("localhost:{port}")).await;
         let (mut server, _) = timeout(WAIT, sentinel.accept()).await.unwrap().unwrap();
         assert_eq!(
@@ -5692,7 +5714,10 @@ mod tests {
             .replace_protected_routes(Vec::new(), protection(&["late.invalid"], &[]))
             .unwrap();
         let result = connect_resolved(&proxy.router, late, vec![direct], direct.port()).await;
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == ConnectFailureKind::Io(io::ErrorKind::PermissionDenied)
+        ));
         drop(complete);
         retirement.wait().await;
 
@@ -5709,7 +5734,10 @@ mod tests {
             direct.port(),
         )
         .await;
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == ConnectFailureKind::Io(io::ErrorKind::PermissionDenied)
+        ));
         assert!(timeout(Duration::from_millis(50), sentinel.accept())
             .await
             .is_err());
@@ -5907,6 +5935,7 @@ mod tests {
             let listener = TcpListener::bind(loopback()).await.unwrap();
             let target = listener.local_addr().unwrap();
             let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+            proxy.set_resolution_for_test("localhost", vec!["127.0.0.1".parse().unwrap()]);
             let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
             let extra = if upgrade {
                 "Connection: Upgrade\r\nUpgrade: websocket\r\n"
@@ -6093,7 +6122,10 @@ mod tests {
             .replace_protected_routes(Vec::new(), protection(&["dial.invalid"], &[]))
             .unwrap();
         let result = timeout(WAIT, &mut connecting).await.unwrap();
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == ConnectFailureKind::Io(io::ErrorKind::PermissionDenied)
+        ));
         ended(&mut server).await;
         drop(complete);
         timeout(WAIT, retirement.wait()).await.unwrap();
@@ -6160,6 +6192,7 @@ mod tests {
             .await
             .unwrap(),
         );
+        proxy.set_resolution_for_test("localhost", vec!["127.0.0.1".parse().unwrap()]);
         let v4 = TcpListener::bind(loopback()).await.unwrap();
         let v6 = TcpListener::bind("[::1]:0").await.unwrap();
         let authorities = [
@@ -6339,6 +6372,7 @@ mod tests {
             .unwrap();
         assert_eq!(rebound, addr);
         assert_eq!(proxy.local_addr(), addr);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
 
         through_tunnel(
             &proxy,
@@ -6385,10 +6419,7 @@ mod tests {
             assert!(table.protected.is_some());
             assert_eq!(table.routes.len(), 1);
             assert!(matches!(
-                table.select(
-                    &Host::Name("api.protected.invalid".into()),
-                    &[sentinel_addr],
-                ),
+                table.select(&Host::Name("api.protected.invalid".into()), &[]),
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied
             ));
             assert!(matches!(
@@ -6421,6 +6452,7 @@ mod tests {
                 .unwrap(),
             addr
         );
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
         expect_refusal(
             &proxy,
             &format!("CONNECT {sentinel_addr} HTTP/1.1\r\n\r\n"),
@@ -6467,7 +6499,7 @@ mod tests {
             let table = proxy.router.table.read();
             assert!(table.protected.is_some());
             assert!(matches!(
-                table.select(&Host::Name("secret.invalid".into()), &[protected_addr]),
+                table.select(&Host::Name("secret.invalid".into()), &[]),
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied
             ));
             assert!(matches!(
@@ -6741,7 +6773,7 @@ mod tests {
                 let table = proxy.router.table.read();
                 assert!(table.protected.is_some());
                 assert!(matches!(
-                    table.select(&Host::Name("blocked.invalid".into()), &[protected_addr]),
+                    table.select(&Host::Name("blocked.invalid".into()), &[]),
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied
                 ));
                 assert!(matches!(
@@ -6766,7 +6798,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    // Current-thread runtime keeps the aborted listener task from finishing
+    // before the first poll returns Pending.
+    #[tokio::test(flavor = "current_thread")]
     async fn restart_listener_dropped_mid_await_still_rebinds_cleanly() {
         let target = TcpListener::bind(loopback()).await.unwrap();
         let target_addr = target.local_addr().unwrap().to_string();
@@ -7232,7 +7266,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_live_tunnel_stream_survives_several_keepalive_periods() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7270,7 +7304,7 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_stream_survives_three_minute_outage_and_recovers() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7318,7 +7352,7 @@ mod tests {
 
     #[tokio::test]
     async fn vanished_tunnel_peers_free_max_connections_slots_for_waiting_connection() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let tunnel_port = tunnel_listener.port();
@@ -7541,7 +7575,7 @@ mod tests {
 
     #[tokio::test]
     async fn clock_jump_ten_minutes_preserves_live_tunnel_stream() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7570,7 +7604,7 @@ mod tests {
 
     #[tokio::test]
     async fn clock_jump_three_hours_preserves_live_tunnel_stream() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7598,7 +7632,7 @@ mod tests {
 
     #[tokio::test]
     async fn clock_jump_ten_minutes_with_vanished_peer_frees_slot_only_after_unanswered_probes() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let waiting_target = TcpListener::bind(loopback()).await.unwrap();
@@ -7689,7 +7723,7 @@ mod tests {
 
     #[tokio::test]
     async fn vanished_peer_frees_slot_under_real_driver_poll_schedule_after_jump() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let waiting_target = TcpListener::bind(loopback()).await.unwrap();
@@ -7767,7 +7801,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_back_to_back_clock_jumps_preserve_live_tunnel_stream() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7796,7 +7830,7 @@ mod tests {
 
     #[tokio::test]
     async fn clock_jump_with_data_in_flight_retransmits_and_delivers() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7841,7 +7875,7 @@ mod tests {
 
     #[tokio::test]
     async fn many_sub_threshold_freezes_with_short_wake_preserve_live_stream() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let Pair { a, b, .. } = pair().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -7885,7 +7919,7 @@ mod tests {
 
     #[tokio::test]
     async fn many_sub_threshold_freezes_without_answer_abort_only_after_polled_timeout() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
 
         // Leg 1: twenty 70 s freezes with a single-poll wake (no answer
         // returning during the freeze cycles) do not abort a live stream;
@@ -7974,7 +8008,7 @@ mod tests {
 
     #[tokio::test]
     async fn vanished_peer_under_many_sub_threshold_freezes_reaps_after_polled_timeout() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let waiting_target = TcpListener::bind(loopback()).await.unwrap();
@@ -8067,7 +8101,7 @@ mod tests {
 
     #[tokio::test]
     async fn short_freeze_with_data_in_flight_retransmits_without_abort() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
         let (a, b, relay) = UdpRelay::start().await;
         let mut tunnel_listener = b.listen(0).unwrap();
         let proxy = ConnectProxy::bind_routed(
@@ -8129,7 +8163,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_polls_under_load_scale_timers_predictably_and_preserve_live_peer() {
-        let _stack_clock = crate::stack::test_clock_guard();
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
 
         // Leg A: polls 3 s apart exceed the 2 s cap by 1.5x, so keepalive
         // shifts from 60 s to ~90 s wall time (30 polls) and a live peer
@@ -9319,5 +9353,305 @@ mod tests {
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
             timeout(WAIT, retirement.wait()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn self_target_refuses_unspecified_and_ipv4_mapped_own_addresses() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let port = proxy.local_addr().port();
+        for allowed in [true, false] {
+            proxy.set_loopback_allowed(allowed);
+            for host in ["0.0.0.0", "[::]", "[::ffff:127.0.0.1]"] {
+                let accepted_before = proxy.accepted_count_for_test();
+                let request =
+                    format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+                assert_eq!(
+                    send_raw_status(&proxy, &request).await,
+                    508,
+                    "allowed={allowed}, host={host}"
+                );
+                assert_eq!(
+                    proxy.accepted_count_for_test(),
+                    accepted_before + 1,
+                    "self-target must not open a second hop for {host}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_address_resolution_refuses_loopback_regardless_of_order() {
+        let Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let port = listener.port();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed(vec![("gw".into(), route(a))], loopback())
+                .await
+                .unwrap(),
+        );
+        proxy.set_loopback_allowed(false);
+        proxy.set_resolution_for_test(
+            "second-loop.test",
+            vec![B_ADDR.parse().unwrap(), "127.0.0.1".parse().unwrap()],
+        );
+        proxy.set_resolution_for_test(
+            "first-loop.test",
+            vec!["127.0.0.1".parse().unwrap(), B_ADDR.parse().unwrap()],
+        );
+        for name in ["second-loop.test", "first-loop.test"] {
+            let request = format!("CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n");
+            assert_eq!(send_raw_status(&proxy, &request).await, 403, "{name}");
+        }
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "refused mixed resolution must not open a tunnel connection"
+        );
+
+        // ConnectFailure::kind distinguishes self-target, loopback, and
+        // protected refusals in unit assertions.
+        assert_eq!(
+            ConnectFailure::SelfTarget.kind(),
+            ConnectFailureKind::SelfTarget
+        );
+        assert_eq!(
+            ConnectFailure::LoopbackDisabled.kind(),
+            ConnectFailureKind::LoopbackDisabled
+        );
+        assert_eq!(
+            ConnectFailure::from(protected_destination()).kind(),
+            ConnectFailureKind::Io(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_name_reuses_single_resolution_without_second_lookup() {
+        // Direct path on the proxy's own port resolves once and reuses that answer.
+        let direct_proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let own_port = direct_proxy.local_addr().port();
+        direct_proxy
+            .set_resolution_for_test("once-direct.test", vec!["127.0.0.2".parse().unwrap()]);
+        let status = send_raw_status(
+            &direct_proxy,
+            &format!(
+                "CONNECT once-direct.test:{own_port} HTTP/1.1\r\nHost: once-direct.test:{own_port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_eq!(direct_proxy.lookups_for_test("once-direct.test"), 1);
+
+        // Tunnel path with switch off: mutating the resolver after policy must
+        // not trigger a second lookup or change the already checked answer.
+        let Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let port = listener.port();
+        let proxy = ConnectProxy::bind_routed(vec![("gw".into(), route(a))], loopback())
+            .await
+            .unwrap();
+        proxy.set_loopback_allowed(false);
+        proxy.set_resolution_for_test("once-tunnel.test", vec![B_ADDR.parse().unwrap()]);
+
+        let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+        let req = tokio::spawn({
+            let addr = proxy.local_addr();
+            async move {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client
+                    .write_all(
+                        format!(
+                            "CONNECT once-tunnel.test:{port} HTTP/1.1\r\nHost: once-tunnel.test:{port}\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let head = timeout(WAIT, read_head(&mut client))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (status_of(&head), client)
+            }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(proxy.lookups_for_test("once-tunnel.test"), 1);
+        proxy.set_resolution_for_test("once-tunnel.test", vec!["127.0.0.1".parse().unwrap()]);
+        release.send(()).unwrap();
+
+        let (req_res, accepted) = timeout(WAIT, async { tokio::join!(req, listener.accept()) })
+            .await
+            .unwrap();
+        let (status, client) = req_res.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(proxy.lookups_for_test("once-tunnel.test"), 1);
+        exchange(client, accepted.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn restart_listener_preserves_loopback_switch_probe_and_keepalive() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let authority = target.local_addr().unwrap().to_string();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+
+        proxy.set_loopback_allowed(false);
+        timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(WAIT, proxy.probe_listener())
+            .await
+            .unwrap()
+            .unwrap());
+        let refused = send_raw_status(
+            &proxy,
+            &format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(refused, 403);
+        assert!(timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err());
+
+        proxy.set_loopback_allowed(true);
+        timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut client, mut upstream) = open_direct_at(&proxy, &authority, &target).await;
+        ping(&mut client, &mut upstream).await;
+        let accepted = proxy.accepted_keepalives_for_test();
+        assert!(accepted.len() >= 3, "{accepted:?}");
+        assert!(accepted
+            .iter()
+            .all(|snap| snap.enabled && snap.retries == 3));
+        assert_eq!(proxy.direct_keepalives_for_test().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tunnel_outage_starting_before_probe_survives_under_three_minutes_and_aborts_past_it() {
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
+        let quiet_before = 59u64;
+
+        // 175 s outage starting 59 s after the last segment (< 180 s worst-case
+        // guarantee): probe 4 fires at 240 s after the path returns and keeps
+        // the stream alive past the 300 s mark.
+        {
+            let (a, b, relay) = UdpRelay::start().await;
+            let mut tunnel_listener = b.listen(0).unwrap();
+            let proxy = ConnectProxy::bind_routed(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            let (mut client, mut server) =
+                open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+            crate::stack::advance_polled_for_test(Duration::from_secs(quiet_before)).await;
+            let dropped_before = relay.dropped_from_a();
+            relay.set_online(false);
+            crate::stack::advance_polled_for_test(Duration::from_secs(175)).await;
+            assert!(relay.dropped_from_a() - dropped_before >= 3);
+
+            let status = a.status();
+            relay.set_online(true);
+            crate::stack::advance_polled_for_test(Duration::from_secs(7)).await;
+            wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+            crate::stack::advance_polled_for_test(Duration::from_secs(60)).await;
+            ping(&mut client, &mut server).await;
+        }
+
+        // 185 s outage starting 59 s after the last segment (> 180 s worst-case
+        // guarantee): all four probes (60, 120, 180, 240 s) are lost before the
+        // path returns, so the 300 s timeout aborts the stream.
+        {
+            let (a, b, relay) = UdpRelay::start().await;
+            let mut tunnel_listener = b.listen(0).unwrap();
+            let proxy = ConnectProxy::bind_routed(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            let (mut client, _server) =
+                open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+            crate::stack::advance_polled_for_test(Duration::from_secs(quiet_before)).await;
+            let dropped_before = relay.dropped_from_a();
+            relay.set_online(false);
+            crate::stack::advance_polled_for_test(Duration::from_secs(185)).await;
+            assert!(relay.dropped_from_a() - dropped_before >= 4);
+
+            relay.set_online(true);
+            crate::stack::advance_polled_for_test(Duration::from_secs(301 - quiet_before - 185))
+                .await;
+            ended(&mut client).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn backed_off_retransmission_waits_remaining_polled_rto_after_freeze() {
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        let (mut client, mut server) =
+            open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+        let dropped_before = relay.dropped_from_a();
+        relay.set_online(false);
+        client.write_all(b"backed-off").await.unwrap();
+        relay.wait_dropped_from_a_past(dropped_before).await;
+        // Twenty seconds of polled time backs off smoltcp's RTO past 2 s.
+        crate::stack::advance_polled_for_test(Duration::from_secs(20)).await;
+        assert!(relay.dropped_from_a() - dropped_before >= 4);
+
+        relay.set_online(true);
+        // A 600 s freeze advances the stack clock by only 2 s on wake, so a
+        // backed-off retransmission does not fire on the wake poll.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+        let mut got = [0u8; 10];
+        let mut read_fut = Box::pin(server.read_exact(&mut got));
+        assert!(
+            timeout(Duration::from_millis(200), &mut read_fut)
+                .await
+                .is_err(),
+            "a backed-off RTO (> 2 s remaining) must not fire on the wake poll"
+        );
+
+        let mut waited = 0u64;
+        let mut delivered = false;
+        while waited < 60 {
+            crate::stack::advance_polled_for_test(Duration::from_secs(1)).await;
+            waited += 1;
+            if let Ok(result) = timeout(Duration::from_millis(50), &mut read_fut).await {
+                result.unwrap();
+                delivered = true;
+                break;
+            }
+        }
+        if !delivered {
+            timeout(WAIT, &mut read_fut).await.unwrap().unwrap();
+        }
+        assert!(
+            (1..=60).contains(&waited),
+            "backed-off segment must retransmit within smoltcp's 60 s max RTO (waited={waited} s)"
+        );
+        assert_eq!(&got, b"backed-off");
     }
 }
