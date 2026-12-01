@@ -18,7 +18,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rand_core::{OsRng, RngCore};
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::clock::Instant;
@@ -145,6 +145,7 @@ struct Inner {
     driver: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     abort: AbortHandle,
     resolution: watch::Receiver<Resolution>,
+    refresh_tx: mpsc::UnboundedSender<RefreshRequest>,
     #[cfg(test)]
     progress: watch::Receiver<DriverProgress>,
 }
@@ -220,6 +221,7 @@ impl Tunnel {
             last_handshake: None,
         }));
         let (resolution_tx, resolution) = watch::channel(Resolution::default());
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let driver = Driver {
             shared: shared.clone(),
             wire: wire.clone(),
@@ -228,6 +230,10 @@ impl Tunnel {
             allowed_ips: config.peer.allowed_ips.clone(),
             resolver,
             resolution_tx,
+            refresh_rx,
+            active_refresh: None,
+            last_initiation_sent: None,
+            deferred_initiation: None,
             #[cfg(test)]
             progress_tx,
             looked_up_at: None,
@@ -253,6 +259,7 @@ impl Tunnel {
                 driver: tokio::sync::Mutex::new(Some(driver)),
                 abort,
                 resolution,
+                refresh_tx,
                 #[cfg(test)]
                 progress,
             }),
@@ -340,7 +347,7 @@ impl Tunnel {
         Ok(Listener::new(shared.clone(), port, handles))
     }
 
-    /// The tunnel's counters and current endpoint.
+    /// The tunnel's counters and current endpoint. A prior session can remain `Live` while a refresh is pending; this report does not prove that the replacement path works.
     pub fn status(&self) -> Status {
         let wire = self.inner.wire.lock();
         let (last_handshake, tx_bytes, rx_bytes, _, _) = wire.tunn.stats();
@@ -366,12 +373,19 @@ impl Tunnel {
         }
     }
 
-    /// Rebind the UDP sockets and wait for a response to this call's handshake.
+    /// Rebind the UDP sockets and wait for an authenticated response to this call's initiation. Existing streams and sessions remain in place.
+    ///
+    /// A prior session can still appear `Live` in [`Self::status`] while this call waits; only `Ok` proves the replacement path. A bind error leaves the old sockets in use. Peer silence, DNS and send failures keep the call pending until its caller cancels it. A stopped driver returns `ConnectionAborted`.
     pub async fn refresh(&self) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "refresh is not implemented",
-        ))
+        if self.is_closed() {
+            return Err(closed_error());
+        }
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .refresh_tx
+            .send(RefreshRequest { reply })
+            .map_err(|_| closed_error())?;
+        wait.await.map_err(|_| closed_error())?
     }
 
     /// Whether the driver has stopped. A closed tunnel never carries
@@ -468,6 +482,27 @@ enum Event {
     StackTimer,
     Resolved(io::Result<Vec<SocketAddr>>),
     ResolveTimeout,
+    Refresh(Option<RefreshRequest>),
+}
+
+fn closed_error() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the tunnel is closed")
+}
+
+struct RefreshRequest {
+    reply: oneshot::Sender<io::Result<()>>,
+}
+
+struct ActiveRefresh {
+    reply: oneshot::Sender<io::Result<()>>,
+    initiation_indexes: HashSet<u32>,
+    needs_initiation: bool,
+}
+
+struct DeferredInitiation {
+    bytes: Vec<u8>,
+    gap: Duration,
+    target: Option<SocketAddr>,
 }
 
 #[cfg(test)]
@@ -486,6 +521,7 @@ thread_local! {
     /// A successful send from the old generation that silently loses traffic.
     static SILENT_SOCKET: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+
     static SEND_ERROR: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
 }
@@ -587,6 +623,10 @@ struct Driver {
     allowed_ips: Vec<Cidr>,
     resolver: Resolver,
     resolution_tx: watch::Sender<Resolution>,
+    refresh_rx: mpsc::UnboundedReceiver<RefreshRequest>,
+    active_refresh: Option<ActiveRefresh>,
+    last_initiation_sent: Option<Instant>,
+    deferred_initiation: Option<DeferredInitiation>,
     #[cfg(test)]
     progress_tx: watch::Sender<DriverProgress>,
     /// When the latest lookup ended: an answer, a failure or its deadline.
@@ -620,6 +660,106 @@ struct Initiation {
 }
 
 impl Driver {
+    async fn start_refresh(&mut self, request: RefreshRequest, work: &mut [u8]) {
+        if request.reply.is_closed() {
+            return;
+        }
+        let endpoint = self.wire.lock().endpoint;
+        let mut replacement = Sockets::default();
+        for v4 in [true, false] {
+            let needed = self.sockets.get(v4).is_some()
+                || endpoint.is_some_and(|address| address.is_ipv4() == v4)
+                || self.answers.iter().any(|answer| answer.is_ipv4() == v4);
+            if needed {
+                let address: SocketAddr = if v4 {
+                    (Ipv4Addr::LOCALHOST, 0).into()
+                } else {
+                    (Ipv6Addr::LOCALHOST, 0).into()
+                };
+                if let Err(error) = replacement.ensure(address) {
+                    let _ = request.reply.send(Err(error));
+                    return;
+                }
+            }
+        }
+        self.sockets = replacement;
+        #[cfg(test)]
+        {
+            self.socket_generation += 1;
+        }
+        self.initiation = None;
+        self.pending_initiation = false;
+        self.tried.clear();
+        self.deferred_initiation = None;
+        self.active_refresh = Some(ActiveRefresh {
+            reply: request.reply,
+            initiation_indexes: HashSet::new(),
+            needs_initiation: true,
+        });
+        #[cfg(test)]
+        self.progress_tx
+            .send_modify(|progress| progress.refreshes_started += 1);
+        self.resolver.start_for_refresh();
+        self.drive_refresh(work).await;
+    }
+
+    fn initiation_floor_passed(&self) -> bool {
+        self.last_initiation_sent
+            .is_none_or(|sent| sent.elapsed() >= REKEY_TIMEOUT)
+    }
+
+    async fn drive_refresh(&mut self, work: &mut [u8]) {
+        let needed = self
+            .active_refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.needs_initiation);
+        if needed && self.wire.lock().endpoint.is_some() && self.initiation_floor_passed() {
+            let len = {
+                let mut wire = self.wire.lock();
+                match wire.tunn.format_handshake_initiation(work, true) {
+                    TunnResult::WriteToNetwork(packet) => packet.len(),
+                    TunnResult::Err(error) => {
+                        tracing::debug!(%error, "refresh initiation failed");
+                        0
+                    }
+                    _ => 0,
+                }
+            };
+            if len > 0 {
+                if let Some(refresh) = &mut self.active_refresh {
+                    refresh.needs_initiation = false;
+                }
+                self.transmit(&work[..len]).await;
+            }
+        }
+        if self.active_refresh.as_ref().is_some_and(|refresh| {
+            refresh.reply.is_closed()
+                && (!refresh.needs_initiation || self.wire.lock().endpoint.is_none())
+        }) {
+            self.active_refresh = None;
+        }
+    }
+
+    async fn refresh_probe_answers(&mut self) {
+        if self.active_refresh.is_none() {
+            return;
+        }
+        let Some(bytes) = self
+            .initiation
+            .as_ref()
+            .map(|initiation| initiation.bytes.clone())
+        else {
+            return;
+        };
+        let current = self.wire.lock().endpoint;
+        let answers = self.answers.clone();
+        for answer in answers {
+            if Some(answer) != current {
+                self.send_to(&bytes, answer).await;
+            }
+        }
+    }
+
     async fn run(mut self) {
         let _shut_down = ShutDown(self.shared.clone());
         let mut datagram = vec![0u8; MAX_DATAGRAM];
@@ -669,6 +809,7 @@ impl Driver {
                 _ = stack_timer => Event::StackTimer,
                 result = self.resolver.completed() => Event::Resolved(result),
                 _ = resolver::deadline(resolve_deadline) => Event::ResolveTimeout,
+                request = self.refresh_rx.recv(), if self.active_refresh.is_none() => Event::Refresh(request),
             };
             #[cfg(test)]
             let event = match (event, RECEIVE_ERROR.get()) {
@@ -739,6 +880,8 @@ impl Driver {
                     self.lookup_ended().await;
                 }
                 Event::Kick | Event::StackTimer => {}
+                Event::Refresh(Some(request)) => self.start_refresh(request, &mut work).await,
+                Event::Refresh(None) => return,
             }
         }
     }
@@ -804,6 +947,19 @@ impl Driver {
                 }
             }
             if authenticated {
+                if datagram.len() == 92 && datagram[..4] == [2, 0, 0, 0] {
+                    let index =
+                        u32::from_le_bytes(datagram[8..12].try_into().expect("response index"));
+                    if self
+                        .active_refresh
+                        .as_ref()
+                        .is_some_and(|refresh| refresh.initiation_indexes.contains(&index))
+                    {
+                        if let Some(refresh) = self.active_refresh.take() {
+                            let _ = refresh.reply.send(Ok(()));
+                        }
+                    }
+                }
                 if wire.endpoint != Some(from) {
                     tracing::info!(old = ?wire.endpoint, new = %from, "peer endpoint moved");
                     wire.endpoint = Some(from);
@@ -871,6 +1027,23 @@ impl Driver {
     }
 
     async fn tick(&mut self, work: &mut [u8]) {
+        if let Some(deferred) = self.deferred_initiation.take() {
+            if self
+                .last_initiation_sent
+                .is_some_and(|sent| sent.elapsed() < deferred.gap)
+            {
+                self.deferred_initiation = Some(deferred);
+                #[cfg(test)]
+                self.note_tick();
+                return;
+            }
+            if let Some(target) = deferred.target {
+                self.send_held_initiation(&deferred.bytes, target).await;
+            } else {
+                self.transmit(&deferred.bytes).await;
+            }
+        }
+        self.drive_refresh(work).await;
         let (len, expired) = {
             let mut wire = self.wire.lock();
             let was_expired = wire.tunn.is_expired();
@@ -927,6 +1100,9 @@ impl Driver {
             self.initiation = None;
             self.tried.clear();
             self.looked_up_at = None;
+            if let Some(refresh) = &mut self.active_refresh {
+                refresh.needs_initiation = true;
+            }
         } else if self.pending_initiation {
             self.resolver.start();
         }
@@ -987,7 +1163,13 @@ impl Driver {
                     self.last_adopted = None;
                 }
                 self.answers = answers;
-                match self.apply_answer().await {
+                let applied =
+                    if self.active_refresh.is_some() && self.wire.lock().endpoint.is_some() {
+                        Ok(None)
+                    } else {
+                        self.apply_answer().await
+                    };
+                match applied {
                     Err(error) => self.failed(error),
                     Ok(_) => {
                         if self.logged_failure.take().is_some() {
@@ -999,6 +1181,7 @@ impl Driver {
             }
         }
         self.lookup_ended().await;
+        self.refresh_probe_answers().await;
     }
 
     /// Keep an address still in the answer set while its session is live.
@@ -1088,6 +1271,8 @@ impl Driver {
         if let (true, Some(endpoint)) = (self.pending_initiation, endpoint) {
             self.initiate(endpoint).await;
         }
+        let mut work = [0u8; 148];
+        self.drive_refresh(&mut work).await;
     }
 
     /// Regenerate a held initiation when its first address arrives, so
@@ -1102,13 +1287,31 @@ impl Driver {
                 _ => return,
             }
         };
+        if !self.initiation_floor_passed() {
+            self.deferred_initiation = Some(DeferredInitiation {
+                bytes: initiation[..len].to_vec(),
+                gap: REKEY_TIMEOUT,
+                target: Some(to),
+            });
+            return;
+        }
+        self.send_held_initiation(&initiation[..len], to).await;
+    }
+
+    async fn send_held_initiation(&mut self, datagram: &[u8], to: SocketAddr) {
         self.initiation = Some(Initiation {
-            bytes: initiation[..len].to_vec(),
+            bytes: datagram.to_vec(),
             probed: false,
             retargeted: true,
         });
         self.tried.insert(to);
-        self.send_to(&initiation[..len], to).await;
+        self.last_initiation_sent = Some(Instant::now());
+        if let Some(refresh) = &mut self.active_refresh {
+            refresh.initiation_indexes.insert(u32::from_le_bytes(
+                datagram[4..8].try_into().expect("initiation index"),
+            ));
+        }
+        self.send_to(datagram, to).await;
     }
 
     /// Every initiation asks for a lookup, unless an endpoint is known and
@@ -1127,6 +1330,35 @@ impl Driver {
     async fn transmit(&mut self, datagram: &[u8]) {
         let endpoint = self.wire.lock().endpoint;
         let initiating = is_handshake_initiation(datagram);
+        if initiating && (endpoint.is_some() || !self.answers.is_empty()) {
+            let retry = self
+                .active_refresh
+                .as_ref()
+                .is_some_and(|refresh| !refresh.initiation_indexes.is_empty());
+            let gap = REKEY_TIMEOUT
+                + if retry {
+                    Duration::from_millis(u64::from(OsRng.next_u32() % 334))
+                } else {
+                    Duration::ZERO
+                };
+            if self
+                .last_initiation_sent
+                .is_some_and(|sent| sent.elapsed() < gap)
+            {
+                self.deferred_initiation = Some(DeferredInitiation {
+                    bytes: datagram.to_vec(),
+                    gap,
+                    target: None,
+                });
+                return;
+            }
+            self.last_initiation_sent = Some(Instant::now());
+            if let Some(refresh) = &mut self.active_refresh {
+                refresh.initiation_indexes.insert(u32::from_le_bytes(
+                    datagram[4..8].try_into().expect("initiation index"),
+                ));
+            }
+        }
         if initiating {
             match &mut self.initiation {
                 Some(initiation) => {
@@ -1154,7 +1386,7 @@ impl Driver {
         // The first attempt after a completed handshake or expiry asks for
         // a current answer before redirecting a stale path. Later retries
         // can advance through the set already returned for that attempt.
-        if initiating && (live || !self.tried.is_empty()) {
+        if initiating && self.active_refresh.is_none() && (live || !self.tried.is_empty()) {
             match self.apply_answer().await {
                 Ok(adoption) => moved = adoption == Some(Adoption::Moved),
                 Err(error) => self.failed(error),
@@ -1165,6 +1397,9 @@ impl Driver {
             if initiating {
                 self.tried.insert(endpoint);
             }
+        }
+        if initiating {
+            self.refresh_probe_answers().await;
         }
     }
 
@@ -1953,11 +2188,17 @@ mod refresh_tests {
         clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
         timeout(WAIT, a.refresh()).await.unwrap().unwrap();
         assert_eq!(b.status().endpoint.unwrap().ip(), a_at.ip());
+        let endpoint_before_failure = b.status().endpoint;
         REFUSE_BIND_AFTER.set(Some(1));
         let failed = a.refresh().await;
         REFUSE_BIND_AFTER.set(None);
         assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         exchange(&mut client, &mut server).await;
+        assert_eq!(
+            b.status().endpoint,
+            endpoint_before_failure,
+            "failed preparation kept the original socket"
+        );
         clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
         timeout(WAIT, a.refresh()).await.unwrap().unwrap();
         exchange(&mut client, &mut server).await;
@@ -2034,11 +2275,14 @@ mod refresh_tests {
         connecting.abort();
         clock::advance(Duration::from_secs(121));
         let (timer_init, timer_from) = peer.initiation().await;
+        let timer_observed_at = Instant::now();
         let timer_answer = peer.response(&timer_init, timer_from);
         let refreshing = call(&peer.a);
         peer.deliver(&timer_answer, timer_from).await;
         still_pending(&peer.a, &refreshing).await;
-        clock::advance(REKEY_TIMEOUT - Duration::from_millis(500));
+        let before_floor =
+            REKEY_TIMEOUT.saturating_sub(timer_observed_at.elapsed() + Duration::from_millis(500));
+        clock::advance(before_floor);
         driver_tick(&peer.a).await;
         let mut buf = [0u8; 2048];
         while let Ok((len, _)) = peer.socket.try_recv_from(&mut buf) {
@@ -2186,7 +2430,11 @@ mod refresh_tests {
             .unwrap()
             .unwrap();
         assert_eq!(len, 148);
-        let lookup = timeout(WAIT, answers.recv()).await.unwrap().unwrap();
+        // A normal retry cannot request this lookup until the five-second floor.
+        let lookup = timeout(REKEY_TIMEOUT / 2, answers.recv())
+            .await
+            .unwrap()
+            .unwrap();
         lookup.send(vec![new_at]).unwrap();
         let (len, from) = timeout(WAIT, new.recv_from(&mut buf))
             .await

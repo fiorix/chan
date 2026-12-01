@@ -52,6 +52,10 @@ impl Resolver {
         {
             return;
         }
+        self.spawn_lookup();
+    }
+
+    fn spawn_lookup(&mut self) {
         self.last_attempt = Some(Instant::now());
         self.deadline = Some(tokio::time::Instant::now() + RESOLVE_TIMEOUT);
         let lookup = self.lookup.clone();
@@ -62,7 +66,9 @@ impl Resolver {
     /// Request a lookup for a refresh even when the last lookup is fresh.
     /// A name can move within the ordinary initiation freshness window.
     pub(crate) fn start_for_refresh(&mut self) {
-        // Implemented with the driver command.
+        if self.task.is_none() {
+            self.spawn_lookup();
+        }
     }
 
     /// When the outstanding lookup stops being waited for; `None` without
