@@ -32,6 +32,7 @@ import {
 } from "./docSync.svelte";
 import {
   cancelPaneMode,
+  clearRecentlyClosedTabsForTest,
   closeTab,
   commitPaneMode,
   conflictDialog,
@@ -49,6 +50,7 @@ import {
   registerPendingEditFlush,
   rekeyTabsForRename,
   reloadConflictedTab,
+  reopenClosedTab,
   reorderTab,
   saveTab,
   scheduleAutosave,
@@ -264,6 +266,7 @@ afterEach(() => {
   localStorage.clear();
   conflictDialog.open = false;
   if (confirmState.open) resolveConfirm(false);
+  clearRecentlyClosedTabsForTest();
 });
 
 // ---- eligibility ------------------------------------------------------------
@@ -2684,6 +2687,121 @@ describe("save funnel", () => {
     expect(mounted2.view.state.doc.toString()).toBe("hello!");
     expect(t.saved).toBe("hello!");
     mounted2.cleanup();
+  });
+
+  test("destroying a session with no editor attached while a clean save waits for flush does not leave the tab unsaveable", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ content: "hello", saved: "hello" });
+    resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "9000" });
+
+    // Adopt a dirty-authority snapshot with no editor bound: firstAttachBase is
+    // set, collabInstalled is false, and flush() waits for the authority flush.
+    const session = acquireDocSession(t)!;
+    expect(session).not.toBeNull();
+    const s0 = lastSocket();
+    s0.open();
+    hello(s0);
+    s0.frame(snap("hello", 0, { dirty: true }));
+    await flushMicro();
+    expect(t.doc?.state).toBe("attached");
+
+    const saving = saveTab(t);
+    await vi.advanceTimersByTimeAsync(100);
+    releaseDocSession(t.id, { immediate: true });
+    await saving;
+
+    expect(t.doc).toBeUndefined();
+    expect(t.unresolvedLivePush ?? false).toBe(false);
+    expect(t.saveError).toBeNull();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[1]).toBe("hello");
+
+    // A later edit and save must also write cleanly via classic PUT.
+    t.content = "helloX";
+    await saveTab(t);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write.mock.calls[1]?.[1]).toBe("helloX");
+  });
+
+  test("closing a tab after a hold-withheld save drops the hold-only claim from the closed-tab record on reopen, while keeping a real unresolved push", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab({ id: "hold-reopen", content: "hello", saved: "hello" });
+    const pane = resetLayout([tab]);
+    const t = readTab(tab.id)!;
+    const { sock, cleanup } = await attached(t, "hello");
+
+    sock.frame({
+      type: "updates",
+      version: 5,
+      updates: [{ clientID: "peer-1", changes: changesJSON(5, 5, 5, "!") }],
+    });
+    await flushMicro();
+    const replacement = lastSocket();
+    replacement.open();
+    hello(replacement);
+
+    // Save on a clean tab during the redial hold -> hold-only save gate set.
+    const earlySave = saveTab(t);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await earlySave;
+    expect(t.unresolvedLivePush).toBe(true);
+
+    // Close the tab ("Close without saving"), then reopen it from the closed-tab record.
+    const closing = closeTab(pane.id, t.id);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(true);
+    await closing;
+    cleanup();
+    expect(readTab(t.id)).toBeUndefined();
+
+    expect(reopenClosedTab()).toBe(true);
+    const reopened = readTab(t.id)!;
+    expect(reopened).toBeDefined();
+    expect(reopened.unresolvedLivePush ?? false).toBe(false);
+    expect(reopened.unresolvedLiveSave ?? false).toBe(false);
+    expect(reopened.saveError).toBeNull();
+    expect(isDirty(reopened)).toBe(false);
+
+    // Attaching a new session with a changed authority adopts quietly without prompting.
+    const nextSession = acquireDocSession(reopened)!;
+    const mounted2 = mountEditor(reopened, nextSession);
+    await flushMicro();
+    const sNext = lastSocket();
+    sNext.open();
+    hello(sNext);
+    sNext.frame(snap("hello!", 6));
+    await flushMicro();
+    expect(conflictDialog.open).toBe(false);
+    expect(mounted2.view.state.doc.toString()).toBe("hello!");
+    mounted2.cleanup();
+    resetDocSyncForTests();
+    clearRecentlyClosedTabsForTest();
+
+    // Control: a REAL unresolved live push (push sent, socket dropped before ack)
+    // must still survive into the closed-tab record on reopen.
+    const realTab = fileTab({ id: "real-reopen", content: "hello", saved: "hello" });
+    const pane2 = resetLayout([realTab]);
+    const rt = readTab(realTab.id)!;
+    const realRes = await attached(rt, "hello");
+    type(realRes.view, "A");
+    await flushMicro();
+    realRes.sock.drop();
+    expect(rt.unresolvedLivePush).toBe(true);
+
+    const closingReal = closeTab(pane2.id, rt.id);
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 2_500);
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(true);
+    await closingReal;
+    realRes.cleanup();
+    expect(readTab(rt.id)).toBeUndefined();
+
+    expect(reopenClosedTab()).toBe(true);
+    const reopenedReal = readTab(rt.id)!;
+    expect(reopenedReal.unresolvedLivePush).toBe(true);
   });
 
   test("a save whose 4 s wait spans the 30 s snapshot bound falls through to classic PUT when the bound degrades", async () => {

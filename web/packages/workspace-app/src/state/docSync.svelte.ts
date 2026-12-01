@@ -441,6 +441,7 @@ export class DocSession {
   /// The mirrored status covers the normal attached/connecting states;
   /// the delegate covers a degraded but still-unbound first attach.
   ownsSaves(): boolean {
+    if (this.closedByUs) return false;
     return (
       this.firstAttachChoice ||
       (this.firstAttachBase !== null && !this.collabInstalled && !this.retryStopped) ||
