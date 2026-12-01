@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ChangeSet, EditorState, Text } from "@codemirror/state";
+import { ChangeSet, EditorState, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, undo, redo } from "@codemirror/commands";
 import { api } from "../api/client";
@@ -62,7 +62,15 @@ class Authority {
   attachments = new Set<Socket>();
   accepted: Push[] = [];
   refused: Push[] = [];
+  closed = false;
   constructor(initial = "hello") { this.text = Text.of([initial]); this.disk = initial; }
+  restart(initial: string, version = 0) {
+    this.closed = true;
+    for (const socket of this.attachments) socket.drop();
+    const next = new Authority(initial);
+    next.version = version;
+    return next;
+  }
   snapshot() {
     return { type: "snapshot", path: "notes/a.md", version: this.version,
       doc: this.text.toString(), dirty: this.disk !== this.text.toString(),
@@ -90,6 +98,11 @@ class Authority {
     if (!frame) throw new Error("empty client queue");
     if (frame.type !== "push") return;
     const push = frame as unknown as Push;
+    if (this.closed) {
+      this.refused.push(push);
+      socket.inbound.push({ type: "error", reason: "closed", message: "document session closed" });
+      return;
+    }
     if (push.version !== this.version) {
       this.refused.push(push);
       socket.inbound.push({ type: "push-stale", version: this.version });
@@ -145,9 +158,10 @@ function mount(tab: FileTab, session: DocSession) {
   editors.push(view);
   return view;
 }
-async function setup(initial = "hello") {
+async function setup(initial = "hello", version = 0) {
   resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: initial, saved: initial })));
   const authority = new Authority(initial);
+  authority.version = version;
   const tab = readTab("writer")!;
   const session = acquireDocSession(tab)!;
   const socket = last();
@@ -185,6 +199,39 @@ function converged(f: Fixture, expected: string) {
   expect(api.write).not.toHaveBeenCalled();
 }
 
+async function restart(f: Fixture, document: string, version: number, destroyed: boolean) {
+  const old = f.authority;
+  const oldSocket = f.socket;
+  const sent = oldSocket.pushes()[0]!;
+  if (destroyed) {
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    releaseDocSession(f.tab.id, { immediate: true });
+  }
+  const count = sockets.length;
+  f.authority = old.restart(document, version);
+  if (destroyed) {
+    f.session = acquireDocSession(f.tab)!;
+    f.view = mount(f.tab, f.session);
+    await micro();
+  }
+  await vi.advanceTimersByTimeAsync(500);
+  expect(sockets).toHaveLength(count + 2);
+  f.socket = sockets[count]!;
+  f.observerSocket = sockets[count + 1]!;
+  old.process(oldSocket);
+  expect(old.refused).toEqual([sent]);
+  expect(oldSocket.inbound.at(-1)).toMatchObject({ type: "error", reason: "closed" });
+  expect(old.text.toString()).toBe("hello");
+  expect(old.version).toBe(2);
+  expect(f.authority.text.toString()).toBe(document);
+  expect(f.authority.version).toBe(version);
+  for (const socket of [f.socket, f.observerSocket]) {
+    f.authority.attach(socket, true);
+    await socket.drain();
+  }
+  return sent;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   sockets.length = 0;
@@ -203,6 +250,83 @@ afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe("snapshots from a restarted authority", () => {
+  test.each([false, true].flatMap(destroyed => [0, 1].flatMap(version =>
+    ["local", "sent-tail", "sent-no-tail", "base", "divergent"].map(row => ({ destroyed, version, row })),
+  )))("lower version $version, destroyed=$destroyed, R=$row", async ({ destroyed, version, row }) => {
+    const f = await setup("hello", 2);
+    await pending(f, 1, row === "sent-no-tail" ? "" : "B");
+    const local = text(f.view);
+    const document = row === "local" ? local : row.startsWith("sent") ? "helloA" : row === "base" ? "hello" : "peer";
+    const sent = await restart(f, document, version, destroyed);
+    expect(conflictDialog.open).toBe(row === "divergent");
+    if (row === "divergent") {
+      await f.authority.settle();
+      held(f, local);
+      expect(f.socket.pushes()).toHaveLength(0);
+      expect([text(f.observer), f.authority.text.toString(), f.authority.disk]).toEqual(["peer", "peer", "peer"]);
+      return;
+    }
+    expect(f.socket.pushes()).toHaveLength(document === local ? 0 : 1);
+    if (document !== local) {
+      const push = f.socket.pushes()[0]!;
+      expect(push.version).toBe(version);
+      expect(push.updates).toHaveLength(1);
+      expect(push.updates[0]!.changes).toEqual(ChangeSet.of({ from: document.length, insert: local.slice(document.length) }, document.length).toJSON());
+    }
+    await f.authority.settle();
+    converged(f, local);
+    expect(conflictDialog.open).toBe(false);
+    expect(isDirty(f.tab)).toBe(false);
+    append(f.view, "C"); await micro();
+    expect(f.socket.pushes().at(-1)!.updates[0]!.clientID).not.toBe(sent.updates[0]!.clientID);
+    await f.authority.settle();
+    converged(f, local + "C");
+  });
+
+  test.each([false, true].flatMap(destroyed => ["base", "local"].map(row => ({ destroyed, row }))))(
+    "equal recovered version, destroyed=$destroyed, R=$row", async ({ destroyed, row }) => {
+      const f = await setup("hello", 2); await pending(f);
+      const document = row === "base" ? "hello" : "helloAB";
+      const sent = await restart(f, document, 2, destroyed);
+      if (destroyed || row === "local") {
+        expect(conflictDialog.open).toBe(true);
+        expect(f.socket.pushes()).toHaveLength(0);
+        held(f, "helloAB");
+        return;
+      }
+      expect(conflictDialog.open).toBe(false);
+      expect(f.socket.pushes()).toEqual([sent]);
+      await f.authority.settle();
+      converged(f, "helloAB");
+    },
+  );
+});
+
+describe("native transaction wire spelling", () => {
+  const effect = StateEffect.define<string>();
+  // Rust changes.rs pins these section forms in its grammar/applier tests.
+  // Disjoint sections and a long insert exercise the same typed serializer.
+  const long = "x".repeat(4096);
+  test.each([
+    { name: "multi-line", doc: "", changes: { from: 0, insert: "l1\nl2\nl3" }, wire: [[0, "l1", "l2", "l3"]] },
+    { name: "lone newline", doc: "ab", changes: { from: 1, insert: "\n" }, wire: [1, [0, "", ""], 1] },
+    { name: "delete", doc: "abc", changes: { from: 0, to: 3 }, wire: [[3]] },
+    { name: "replace", doc: "ab", changes: { from: 1, to: 2, insert: "X" }, wire: [1, [1, "X"]] },
+    { name: "multi-section", doc: "abcdef", changes: [{ from: 1, to: 2, insert: "X" }, { from: 4, insert: "Z" }], wire: [1, [1, "X"], 2, [0, "Z"], 2] },
+    { name: "emoji", doc: "a\u{1f600}b", changes: { from: 1, to: 3, insert: "X" }, wire: [1, [2, "X"], 1] },
+    { name: "empty insert", doc: "", changes: { from: 0, insert: "" }, wire: [] },
+    { name: "long run", doc: "", changes: { from: 0, insert: long }, wire: [[0, long]] },
+    { name: "effects", doc: "", changes: { from: 0, insert: "hi" }, wire: [[0, "hi"]] },
+  ])("$name agrees with the server's typed wire form", ({ doc, changes, wire, name }) => {
+    const state = EditorState.create({ doc });
+    const transaction = state.update({ changes, effects: name === "effects" ? effect.of("opaque") : [] });
+    expect(JSON.stringify(transaction.changes.toJSON())).toBe(JSON.stringify(wire));
+    expect(transaction.changes.apply(state.doc).toString()).toBe(transaction.state.doc.toString());
+    expect(transaction.effects).toHaveLength(name === "effects" ? 1 : 0);
+  });
 });
 
 describe("judging a disconnected batch", () => {
