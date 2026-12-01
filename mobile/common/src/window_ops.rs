@@ -40,7 +40,13 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
 
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        DesktopWindowOp::New { kind, reply } => {
+        // `focus` (csfocus) is not read on mobile yet: the single WebView
+        // keeps its previous behaviour and raises the new terminal window.
+        DesktopWindowOp::New {
+            kind,
+            focus: _,
+            reply,
+        } => {
             let result = match kind {
                 NewWindowKind::Terminal => {
                     let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;
