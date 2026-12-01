@@ -17,7 +17,8 @@
   import CommandLauncher from "./components/CommandLauncher.svelte";
   import Modal from "./components/Modal.svelte";
   import NoticeBubbles from "./components/NoticeBubbles.svelte";
-  import { library, loadLibrary, reportError, resync } from "./state/library.svelte";
+  import DisconnectedBanner from "./components/DisconnectedBanner.svelte";
+  import { clearDisconnected, library, loadLibrary, reportError, resync } from "./state/library.svelte";
   import { pushNotice, type Notice } from "./state/notices.svelte";
   import { dialog } from "./state/dialog.svelte";
   import { confirm } from "./state/confirm.svelte";
@@ -145,6 +146,7 @@
     let unlistenAuthChanged: (() => void) | null = null;
     let unlistenNotice: (() => void) | null = null;
     let unlistenCard: (() => void) | null = null;
+    let unlistenRecovery: (() => void) | null = null;
     void onTauriEvent("devserver-control-attention", onControlAttentionEvent).then((un) => {
       unlistenAttention = un;
     });
@@ -176,6 +178,20 @@
     void onTauriEvent<DevserverCardRequest | null>("launcher-show-devserver-card", onShowDevserverCard).then((un) => {
       unlistenCard = un;
     });
+    // Mobile core recovery progress (`phase`: connecting | retrying | ready,
+    // optional `error`): when the core reports ready, reload registries so the
+    // disconnected banner clears and cards refresh without user action.
+    void onTauriEvent<{ phase?: string; error?: string }>("mobile-recovery-state", (payload) => {
+      if (payload?.phase === "ready") {
+        void loadLibrary().then(() => {
+          if (!library.disconnected) clearDisconnected();
+        });
+      } else if (typeof payload?.error === "string" && payload.error && library.disconnected) {
+        library.disconnectError = payload.error;
+      }
+    }).then((un) => {
+      unlistenRecovery = un;
+    });
     return () => {
       unlistenAttention?.();
       unlistenRestored?.();
@@ -184,6 +200,7 @@
       unlistenAuthChanged?.();
       unlistenNotice?.();
       unlistenCard?.();
+      unlistenRecovery?.();
       unwatchLocalTheme?.();
     };
   });
@@ -288,6 +305,7 @@
   </Modal>
 {/if}
 
+<DisconnectedBanner />
 <NoticeBubbles />
 
 <style>

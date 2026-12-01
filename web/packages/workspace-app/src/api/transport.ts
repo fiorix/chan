@@ -19,7 +19,7 @@ import { clientHolder, clientDetached, markClientDetached, onClientDetached } fr
 import { ApiError, UncertainOutcomeError, apiErrorFromText, readApiError } from "./errors";
 import { createConnectionProbe, type ConnectionProbe } from "./connectionProbe";
 import type { WsClientFrame, WsPingFrame } from "./types";
-import { installWakeGapDetector } from "../wakeGap";
+import { installResumeWakeListeners, installWakeGapDetector } from "../wakeGap";
 
 export type WsStatus = "connecting" | "open" | "reconnecting" | "closed";
 
@@ -895,6 +895,17 @@ export function openWatch(
     sendPing();
   };
 
+  const onPageshow = (event: Event) => {
+    if ((event as PageTransitionEvent).persisted) {
+      connectionProbe.forgetTimings();
+      probe();
+    }
+  };
+  const onOnline = () => {
+    connectionProbe.forgetTimings();
+    probe();
+  };
+
   const close = () => {
     closed = true;
     clearLiveness();
@@ -908,6 +919,8 @@ export function openWatch(
     window.removeEventListener("focus", onFrontChange);
     window.removeEventListener("blur", onFrontChange);
     document.removeEventListener("visibilitychange", onFrontChange);
+    window.removeEventListener("pageshow", onPageshow);
+    window.removeEventListener("online", onOnline);
     const w = ws;
     ws = null;
     if (w) {
@@ -955,6 +968,8 @@ export function openWatch(
   window.addEventListener("focus", onFrontChange);
   window.addEventListener("blur", onFrontChange);
   document.addEventListener("visibilitychange", onFrontChange);
+  window.addEventListener("pageshow", onPageshow);
+  window.addEventListener("online", onOnline);
 
   // Callable disposer with typed scope-control methods.
   const handle = (() => close()) as WatchSocket;
@@ -962,6 +977,88 @@ export function openWatch(
   handle.probe = probe;
   handle.close = close;
   return handle;
+}
+
+/// Shared self-contained root watch socket for `/api/library/local-color/watch`
+/// and `/api/library/local-theme/watch`. Both push the current value on connect
+/// and on each change, so closing and redialing on wake heals a half-open
+/// socket immediately without needing server-side heartbeats.
+function openRootPushWatch(
+  rootPath: string,
+  onMessage: (raw: string) => void,
+): () => void {
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const closeSocket = () => {
+    const w = ws;
+    ws = null;
+    if (!w) return;
+    w.onopen = null;
+    w.onclose = null;
+    w.onerror = null;
+    w.onmessage = null;
+    try {
+      w.close();
+    } catch {
+      // close() can throw if the socket is already CLOSED, the desired end
+      // state, so swallow it.
+    }
+  };
+
+  const connect = () => {
+    if (clientDetached() || closed) return;
+    clearReconnectTimer();
+    closeSocket();
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    // ROOT path (NOT `withTokenQuery`/prefixed): these routes live only on the
+    // root launcher router, so a window served under a tenant prefix must reach
+    // them at root or it 404s. Bearer rides as `?t=` (WS can't header).
+    const path = rootTokenQuery(rootPath);
+    const socket = createSocket(`${proto}//${window.location.host}${path}`);
+    ws = socket;
+    socket.onopen = () => {
+      backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+    };
+    socket.onmessage = (m) => {
+      onMessage(String(m.data));
+    };
+    socket.onclose = () => {
+      if (closed || ws !== socket) return;
+      ws = null;
+      const delay = backoff;
+      backoff = Math.min(backoff * 2, WS_RECONNECT_BACKOFF_MAX_MS);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delay);
+    };
+  };
+
+  const disposeWake = installResumeWakeListeners(() => {
+    if (closed || clientDetached()) return;
+    backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+    connect();
+  });
+
+  const close = () => {
+    closed = true;
+    disposeWake();
+    clearReconnectTimer();
+    closeSocket();
+  };
+
+  connect();
+  return close;
 }
 
 /// Wire frame for the per-library focus-colour watch
@@ -974,69 +1071,18 @@ interface LocalColorFrame {
 /// Open the per-library focus-colour watch. A dedicated, self-contained
 /// WebSocket to `/api/library/local-color/watch` (bearer via `?t=`) that calls
 /// `onColor` with each pushed colour (hex or null) -- push-on-connect + on change.
-/// Auto-reconnects with the same capped backoff as `openWatch` (500 ms → 8 s).
-///
-/// Deliberately NOT built on the `/ws` watcher: this channel carries none of its
-/// windowId/scope machinery, and keeping it separate leaves the load-bearing
-/// window watcher untouched. Best-effort -- no status callback (it never drives a
-/// disconnect overlay). Returns a disposer that closes the socket and stops
-/// reconnecting; the disposer defuses the handlers before `close()` so a queued
-/// `onclose` can't schedule a reconnect after disposal.
+/// Auto-reconnects with the same capped backoff as `openWatch` (500 ms -> 8 s).
 export function openLocalColorWatch(
   onColor: (color: string | null) => void,
 ): () => void {
-  let closed = false;
-  let ws: WebSocket | null = null;
-  let backoff = WS_RECONNECT_BACKOFF_MIN_MS;
-
-  const connect = () => {
-    if (clientDetached()) return;
-    if (closed) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    // ROOT path (NOT `withTokenQuery`/prefixed): the local-color route lives only
-    // on the root launcher router, so a window served under a tenant prefix must
-    // reach the watch at root or it 404s. Bearer rides as `?t=` (WS can't header).
-    const path = rootTokenQuery("/api/library/local-color/watch");
-    ws = createSocket(`${proto}//${window.location.host}${path}`);
-    ws.onopen = () => {
-      backoff = WS_RECONNECT_BACKOFF_MIN_MS;
-    };
-    ws.onmessage = (m) => {
-      try {
-        const frame = JSON.parse(m.data) as LocalColorFrame;
-        onColor(frame?.color ?? null);
-      } catch {
-        // Drop malformed frames; the server controls the wire format.
-      }
-    };
-    ws.onclose = () => {
-      if (closed) return;
-      const delay = backoff;
-      backoff = Math.min(backoff * 2, WS_RECONNECT_BACKOFF_MAX_MS);
-      setTimeout(connect, delay);
-    };
-  };
-
-  const close = () => {
-    closed = true;
-    const w = ws;
-    ws = null;
-    if (w) {
-      w.onopen = null;
-      w.onclose = null;
-      w.onerror = null;
-      w.onmessage = null;
-      try {
-        w.close();
-      } catch {
-        // close() can throw if the socket is already CLOSED, the desired end
-        // state, so swallow it.
-      }
+  return openRootPushWatch("/api/library/local-color/watch", (raw) => {
+    try {
+      const frame = JSON.parse(raw) as LocalColorFrame;
+      onColor(frame?.color ?? null);
+    } catch {
+      // Drop malformed frames; the server controls the wire format.
     }
-  };
-
-  connect();
-  return close;
+  });
 }
 
 /// Wire frame for the launcher-theme watch (`GET /api/library/local-theme/watch`):
@@ -1049,61 +1095,16 @@ interface LocalThemeFrame {
 /// Open the launcher-theme watch. A dedicated WebSocket to
 /// `/api/library/local-theme/watch` (bearer via `?t=`) that calls `onTheme` with
 /// each pushed theme (`"dark"` / `"light"` / null): push-on-connect + on change.
-/// A structural twin of `openLocalColorWatch`: same root path, backoff, and
-/// self-contained lifecycle. Only a local standalone terminal window subscribes.
+/// Only a local standalone terminal window subscribes.
 export function openLocalThemeWatch(
   onTheme: (theme: string | null) => void,
 ): () => void {
-  let closed = false;
-  let ws: WebSocket | null = null;
-  let backoff = WS_RECONNECT_BACKOFF_MIN_MS;
-
-  const connect = () => {
-    if (clientDetached()) return;
-    if (closed) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    // ROOT path (like the local-color watch): the route lives only on the root
-    // launcher router, so a window served under a tenant prefix must reach it at
-    // root. Bearer rides as `?t=` (a browser WS can't set a header).
-    const path = rootTokenQuery("/api/library/local-theme/watch");
-    ws = createSocket(`${proto}//${window.location.host}${path}`);
-    ws.onopen = () => {
-      backoff = WS_RECONNECT_BACKOFF_MIN_MS;
-    };
-    ws.onmessage = (m) => {
-      try {
-        const frame = JSON.parse(m.data) as LocalThemeFrame;
-        onTheme(frame?.theme ?? null);
-      } catch {
-        // Drop malformed frames; the server controls the wire format.
-      }
-    };
-    ws.onclose = () => {
-      if (closed) return;
-      const delay = backoff;
-      backoff = Math.min(backoff * 2, WS_RECONNECT_BACKOFF_MAX_MS);
-      setTimeout(connect, delay);
-    };
-  };
-
-  const close = () => {
-    closed = true;
-    const w = ws;
-    ws = null;
-    if (w) {
-      w.onopen = null;
-      w.onclose = null;
-      w.onerror = null;
-      w.onmessage = null;
-      try {
-        w.close();
-      } catch {
-        // close() can throw if the socket is already CLOSED -- the desired end
-        // state, so swallow it.
-      }
+  return openRootPushWatch("/api/library/local-theme/watch", (raw) => {
+    try {
+      const frame = JSON.parse(raw) as LocalThemeFrame;
+      onTheme(frame?.theme ?? null);
+    } catch {
+      // Drop malformed frames; the server controls the wire format.
     }
-  };
-
-  connect();
-  return close;
+  });
 }

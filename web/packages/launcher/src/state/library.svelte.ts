@@ -4,6 +4,8 @@
 // record; the window feed updates from the watch subscription.
 
 import { backend } from "../api/backend";
+import { recoverMobileConnection } from "../api/desktop";
+import { ApiError } from "../api/library";
 import type {
   DevserverEntry,
   DevserverInput,
@@ -41,6 +43,13 @@ interface LibraryState {
   // is gone.
   loaded: boolean;
   error: string | null;
+  // True once a loopback/network fetch failed to reach the server (WebKit
+  // "Load failed", Chromium "Failed to fetch", Firefox NetworkError). Drives a
+  // single disconnected banner with Retry and Reload instead of popping one
+  // raw error bubble per click.
+  disconnected: boolean;
+  retrying: boolean;
+  disconnectError: string | null;
 }
 
 export const library = $state<LibraryState>({
@@ -53,6 +62,9 @@ export const library = $state<LibraryState>({
   loading: false,
   loaded: false,
   error: null,
+  disconnected: false,
+  retrying: false,
+  disconnectError: null,
 });
 
 // The two answers `library.loaded` waits for. `stopWatching` ends a reading,
@@ -72,21 +84,75 @@ let workspacePoll: ReturnType<typeof setInterval> | null = null;
 // while visible, alongside immediate feed refreshes for host-owned transitions.
 const WORKSPACE_POLL_MS = 2000;
 
+const TRANSPORT_DISCONNECT_PATTERN =
+  /^(?:load failed|failed to fetch|networkerror\b|network request failed|the internet connection appears to be offline)/i;
+
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Surface a failed action as a corner notice bubble. Components catch their
- * action rejections and route them here; the throwing actions stay uniform
- * (so bulk loops can count per-item failures). `library.error` keeps the last
- * error as state for callers that inspect it. */
+/** True when `e` represents a rejected `fetch` that never reached the server
+ *  (WebKit "Load failed", Chromium "Failed to fetch", Firefox NetworkError, or
+ *  a command wrapper carrying one). HTTP `ApiError` responses from a live
+ *  server always return false. */
+export function isTransportDisconnectError(e: unknown): boolean {
+  if (e instanceof ApiError) return false;
+  if (e instanceof Error && "cause" in e && isTransportDisconnectError((e as { cause?: unknown }).cause)) {
+    return true;
+  }
+  const text = errorText(e).trim();
+  if (!text) return false;
+  if (TRANSPORT_DISCONNECT_PATTERN.test(text)) return true;
+  const wrapped = text.indexOf(": ");
+  if (wrapped >= 0 && TRANSPORT_DISCONNECT_PATTERN.test(text.slice(wrapped + 2).trim())) {
+    return true;
+  }
+  return false;
+}
+
+export function clearDisconnected(): void {
+  library.disconnected = false;
+  library.disconnectError = null;
+}
+
+/** Surface a failed action as a corner notice bubble, except transport-level
+ *  fetch failures while disconnected, which enter the single disconnected
+ *  state instead of popping one raw "Load failed" / "Failed to fetch" dialog
+ *  on every click. The real error is always kept in the console log. */
 export function reportError(e: unknown): void {
+  if (isTransportDisconnectError(e)) {
+    console.error("[chan-launcher] connection lost:", e);
+    library.disconnected = true;
+    return;
+  }
   library.error = errorText(e);
   pushLocalError(errorText(e));
 }
 
 export function clearError(): void {
   library.error = null;
+}
+
+/** Attempt recovery from the disconnected state. On mobile, invokes the core's
+ *  idempotent `mobile_recover_connection` IPC first (which does not use the
+ *  loopback HTTP socket), then reloads the registries. */
+export async function retryConnection(): Promise<void> {
+  if (library.retrying) return;
+  library.retrying = true;
+  library.disconnectError = null;
+  try {
+    try {
+      await recoverMobileConnection();
+    } catch (e) {
+      console.error("[chan-launcher] mobile recovery failed:", e);
+      library.disconnected = true;
+      library.disconnectError = errorText(e);
+      return;
+    }
+    await loadLibrary();
+  } finally {
+    library.retrying = false;
+  }
 }
 
 // Build the per-row status map the pending bridge reconciles against (the same
@@ -118,6 +184,7 @@ function ensureWindowFeed(): void {
       library.windows = set.windows;
       library.tmuxConnections = set.tmux_connections ?? [];
       library.leaders = set.leaders ?? {};
+      clearDisconnected();
       feedAnswered = true;
       noteAnswered();
       // On a self-managed surface, reconcile the window.open handle map against
@@ -162,6 +229,7 @@ export async function loadLibrary(): Promise<void> {
     library.workspaces = workspaces;
     library.devservers = devservers;
     library.gateways = gateways;
+    clearDisconnected();
     // On mount/reload: clear any persisted marker the real state already
     // satisfies (the op finished while we were away), so the spinner picks up
     // the latest state and only survives for rows still genuinely in-flight.
@@ -181,6 +249,8 @@ export function stopWatching(): void {
   registriesAnswered = false;
   feedAnswered = false;
   noteAnswered();
+  clearDisconnected();
+  library.retrying = false;
   removeVisibilityResync?.();
   removeVisibilityResync = null;
   stopWorkspacePolling();

@@ -23,6 +23,7 @@
     "./window-label": "./src/window-label.ts",
     "./relative-time": "./src/relative-time.ts",
     "./privacy": "./src/privacy.svelte.ts",
-    "./PrivateField.svelte": "./src/components/PrivateField.svelte"
+    "./PrivateField.svelte": "./src/components/PrivateField.svelte",
+    "./wake-gap": "./src/wake-gap.ts"
   }
 }

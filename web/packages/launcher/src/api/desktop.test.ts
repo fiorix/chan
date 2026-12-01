@@ -9,15 +9,20 @@ import {
   hasTauriEvents,
   isLauncherHost,
   onTauriEvent,
+  recoverMobileConnection,
+  reloadLauncher,
   requestDesktopQuit,
+  resetLauncherVocabularyForTests,
   restartDesktopAfterUpdate,
 } from "./desktop";
 import type { WindowRecord } from "./library";
 
-type W = Window & typeof globalThis & { __TAURI__?: unknown };
+type W = Window & typeof globalThis & { __TAURI__?: unknown; __TAURI_INTERNALS__?: unknown };
 
 afterEach(() => {
   delete (window as W).__TAURI__;
+  delete (window as W).__TAURI_INTERNALS__;
+  resetLauncherVocabularyForTests();
   Reflect.deleteProperty(window, "__CHAN_LAUNCHER_WINDOW__");
 });
 
@@ -122,5 +127,80 @@ describe("requestDesktopQuit", () => {
     await requestDesktopQuit();
 
     expect(invoke).toHaveBeenCalledWith("request_app_quit", undefined);
+  });
+});
+
+describe("reloadLauncher and recoverMobileConnection", () => {
+  it("reloads via location.reload() off-Tauri", async () => {
+    const reload = vi.fn();
+    const original = window.location;
+    Object.defineProperty(window, "location", {
+      value: { ...original, reload },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      await expect(recoverMobileConnection()).resolves.toBe(false);
+      await reloadLauncher();
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, "location", { value: original, configurable: true, writable: true });
+    }
+  });
+
+  it("calls reload_window on desktop when mobile_recover_connection is not advertised", async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") throw new Error("not available in launcher");
+      return undefined;
+    });
+    Object.defineProperty(window, "__TAURI__", {
+      value: { core: { invoke } },
+      configurable: true,
+    });
+
+    await reloadLauncher();
+
+    expect(invoke).toHaveBeenCalledWith("reload_window", undefined);
+    expect(invoke).not.toHaveBeenCalledWith("mobile_recover_connection", expect.anything());
+  });
+
+  it("calls mobile_recover_connection before reload_window on mobile and stops on recovery error", async () => {
+    const reload = vi.fn();
+    const original = window.location;
+    Object.defineProperty(window, "location", {
+      value: { ...original, reload },
+      configurable: true,
+      writable: true,
+    });
+    const order: string[] = [];
+    const invoke = vi.fn(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "native_vocabulary") {
+        return {
+          version: "0.137.0",
+          build: "test",
+          commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+        };
+      }
+      return undefined;
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: { invoke },
+      configurable: true,
+    });
+    try {
+      await reloadLauncher();
+      expect(order).toEqual(["native_vocabulary", "mobile_recover_connection", "reload_window"]);
+      expect(reload).not.toHaveBeenCalled();
+
+      invoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "mobile_recover_connection") throw new Error("port collision");
+        return undefined;
+      });
+      await expect(reloadLauncher()).rejects.toThrow("port collision");
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "location", { value: original, configurable: true, writable: true });
+    }
   });
 });

@@ -346,6 +346,26 @@ describe("Select", () => {
   });
 });
 
+describe("Reload", () => {
+  it("is offered on desktop and non-desktop screens when may.reload is true", async () => {
+    const { ctx, commands } = harness();
+    const desktopReload = row(
+      build(desktopModel({ may: { ...desktopModel().may, reload: true } }), {}, ctx),
+      "Reload",
+    );
+    expect(desktopReload.section).toBe("Chan Desktop");
+    await desktopReload.run?.();
+    expect(commands).toEqual([{ target: "app", action: "reload" }]);
+
+    const browserReload = row(
+      build(devserverModel({ may: { ...devserverModel().may, reload: true } }), {}, ctx),
+      "Reload",
+    );
+    expect(browserReload.section).toBe("Computers screen");
+    expect(browserReload.searchText.toLowerCase()).toContain("refresh");
+  });
+});
+
 describe("Theme", () => {
   const themed = (theme: "system" | "light" | "dark"): ComputersModel => desktopModel({ desktop: { theme } });
 

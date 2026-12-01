@@ -1116,13 +1116,31 @@
   }
 
   function installHostResumeListeners(): () => void {
+    let wasHidden = document.visibilityState === "hidden";
     const onHostResume = () => recoverTerminalAfterHostResume();
+    const onPageshow = (event: Event) => {
+      onHostResume();
+      if ((event as PageTransitionEvent).persisted) probePtySocketAfterWake();
+    };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") onHostResume();
+      if (document.visibilityState === "hidden") {
+        wasHidden = true;
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const resumedFromHidden = wasHidden;
+        wasHidden = false;
+        onHostResume();
+        if (resumedFromHidden) probePtySocketAfterWake();
+      }
+    };
+    const onOnline = () => {
+      probePtySocketAfterWake();
     };
     window.addEventListener("focus", onHostResume);
-    window.addEventListener("pageshow", onHostResume);
+    window.addEventListener("pageshow", onPageshow);
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
     // macOS screensaver / display + system sleep does NOT fire focus
     // / pageshow / visibilitychange in the desktop app's WKWebView
     // (the window stays "visible" + focused through the sleep), so the
@@ -1143,8 +1161,9 @@
     });
     return () => {
       window.removeEventListener("focus", onHostResume);
-      window.removeEventListener("pageshow", onHostResume);
+      window.removeEventListener("pageshow", onPageshow);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
       disposeWakeGap();
     };
   }
@@ -1157,9 +1176,16 @@
   // resume path (sessionId/since/generation) only if neither that ping's pong
   // nor any other frame arrives for the watcher's RTT-scaled deadline. What the
   // user sends meanwhile waits in inputHold and goes once to whichever socket
-  // wins. A socket that is not OPEN is already reconnecting (or intentionally
-  // closed); leave it alone.
+  // wins. If the socket already closed and is waiting in reconnect backoff,
+  // skip the backoff and dial immediately.
   function probePtySocketAfterWake(): void {
+    if (status === "exited" || ui.terminalControl) return;
+    if (reconnectTimer !== null && opened !== null) {
+      cancelReconnect();
+      reconnectBackoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      void connect();
+      return;
+    }
     if (skipsWakeProbe()) return;
     if (ws?.readyState !== WebSocket.OPEN) return;
     terminalConnection.forgetPingTimings();

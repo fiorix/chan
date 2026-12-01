@@ -457,6 +457,7 @@ describe("Computers command deck", () => {
       "New: New terminal",
       "New: New workspace",
       "Computers screen: Select",
+      "Computers screen: Reload",
     ]);
     expect(titles()).toEqual(items().map((row) => row.title));
     expect((deck.props!.scopes as DeckScope[]).map((scope) => scope.label)).toEqual([
@@ -482,6 +483,7 @@ describe("Computers command deck", () => {
       "New: Add gateway",
       "Chan Desktop: Theme",
       "Chan Desktop: Select",
+      "Chan Desktop: Reload",
       "Chan Desktop: Quit",
     ]);
     expect((deck.props!.scopes as DeckScope[]).map((scope) => scope.label)).toEqual([
@@ -521,7 +523,56 @@ describe("Computers command deck", () => {
     remount({ desktop: false, readOnly: true });
     open();
     expect(items().map((row) => row.title)).not.toContain("Select");
-    expect(outline().at(-1)).toBe("New: New workspace");
+    expect(outline().at(-1)).toBe("Computers screen: Reload");
+  });
+
+  it("offers Reload on browser, desktop, and mobile surfaces and triggers reload", async () => {
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      value: { ...originalLocation, reload: reloadSpy },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      // Browser/devserver surface
+      open();
+      expect(titles()).toContain("Reload");
+      result("Reload").click();
+      await settle();
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+      // Mobile app shell surface (uses mobile_recover_connection + reload_window IPC)
+      const invoke = vi.fn(async (cmd: string) => {
+        if (cmd === "native_vocabulary") {
+          return {
+            version: "0.137.0",
+            build: "test",
+            commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+          };
+        }
+        return undefined;
+      });
+      Object.defineProperty(window, "__TAURI__", {
+        value: { core: { invoke } },
+        configurable: true,
+      });
+      remount({ desktop: true, mobile: true, ios: true });
+      open();
+      expect(titles()).toContain("Reload");
+      result("Reload").click();
+      await settle();
+      expect(invoke).toHaveBeenCalledWith("mobile_recover_connection", undefined);
+      expect(invoke).toHaveBeenCalledWith("reload_window", undefined);
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as { __TAURI__?: unknown }).__TAURI__;
+      Object.defineProperty(window, "location", {
+        value: originalLocation,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 
   it("focuses a window from its own row", async () => {

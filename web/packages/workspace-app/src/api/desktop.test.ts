@@ -10,6 +10,7 @@ import {
   readDroppedFile,
   readGatewayCsrfToken,
   reloadWindow,
+  requestCloseWindow,
   runDesktopDownload,
   runDesktopUpload,
   saveBytesToDownloads,
@@ -18,7 +19,12 @@ import {
   writeClipboardText,
 } from "./desktop";
 import { readClipboardPayload } from "./clipboard";
+import { resetScopedLibraryCapability } from "./libraryCommand";
+import { hostVocabulary, resetHostVocabularyForTests } from "./nativeVocabulary";
+import { registerBeforeReloadHook } from "./reloadHooks";
+import { setFetchImpl } from "./transport";
 import { sessionWindowId } from "./client";
+import { setNotifyHandler } from "../state/notify.svelte";
 import { transfers } from "../state/transfers.svelte";
 
 type W = Window & typeof globalThis & {
@@ -298,6 +304,46 @@ describe("reloadWindow dispatch", () => {
     expect(invokeSpy).toHaveBeenCalledWith("reload_window", { tokenStored: false });
     expect(reloadSpy).toHaveBeenCalledTimes(1);
     consoleWarn.mockRestore();
+  });
+
+  test("invokes mobile_recover_connection before reload_window on mobile and stops on recovery failure", async () => {
+    resetHostVocabularyForTests();
+    const order: string[] = [];
+    const unregister = registerBeforeReloadHook(() => {
+      order.push("flush");
+    });
+    const invokeSpy = vi.fn(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "native_vocabulary") {
+        return {
+          version: "0.137.0",
+          build: "mobile-test",
+          commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+        };
+      }
+      return undefined;
+    });
+    setTauriInternals(invokeSpy);
+    try {
+      await hostVocabulary();
+      order.length = 0;
+
+      await reloadWindow();
+      expect(order).toEqual(["flush", "mobile_recover_connection", "reload_window"]);
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      invokeSpy.mockImplementation(async (cmd: string) => {
+        if (cmd === "mobile_recover_connection") throw new Error("listener bind failed");
+        return undefined;
+      });
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await expect(reloadWindow()).rejects.toThrow("listener bind failed");
+      expect(reloadSpy).not.toHaveBeenCalled();
+      consoleWarn.mockRestore();
+    } finally {
+      unregister();
+      resetHostVocabularyForTests();
+    }
   });
 });
 
@@ -635,5 +681,87 @@ describe("PRIMARY selection bridge", () => {
     clearTauriGlobals();
     expect(await readPrimarySelection()).toBeNull();
     await expect(writePrimarySelection("selection")).resolves.toBeUndefined();
+  });
+});
+
+describe("requestCloseWindow mobile fallback", () => {
+  afterEach(() => {
+    clearTauriGlobals();
+    resetHostVocabularyForTests();
+    resetScopedLibraryCapability();
+    setFetchImpl(null);
+    setNotifyHandler(() => {});
+    vi.restoreAllMocks();
+  });
+
+  test("returns to Computers before discarding the library record and bounds an offline discard", async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    setTauriInternals(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "request_close_window") {
+        throw new Error("request_close_window not allowed on window \"main\"");
+      }
+      if (cmd === "native_vocabulary") {
+        return { version: "0.136.0", build: "test", commands: ["mobile_back_to_computers"] };
+      }
+      if (cmd === "mobile_back_to_computers") {
+        return undefined;
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    setFetchImpl((_url, init) => {
+      order.push("library_fetch");
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+
+    let settled = false;
+    const pending = requestCloseWindow().then(() => {
+      settled = true;
+    });
+
+    // Flush microtasks at t=0: mobile_back_to_computers must already have run
+    // before the offline library fetch finishes (or times out).
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order[0]).toBe("request_close_window");
+    expect(order).toContain("mobile_back_to_computers");
+    expect(order).toContain("library_fetch");
+    expect(order.indexOf("mobile_back_to_computers")).toBeLessThan(order.indexOf("library_fetch"));
+    expect(settled).toBe(false);
+
+    // Offline server must not stall requestCloseWindow for the 10s default fetch timeout.
+    await vi.advanceTimersByTimeAsync(1500);
+    await pending;
+    expect(settled).toBe(true);
+  });
+
+  test("surfaces a rejected mobile_back_to_computers instead of swallowing it", async () => {
+    const notices: string[] = [];
+    setNotifyHandler((msg) => notices.push(msg));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchSpy = vi.fn();
+    setFetchImpl(fetchSpy);
+    setTauriInternals(async (cmd: string) => {
+      if (cmd === "request_close_window") {
+        throw new Error("request_close_window not allowed on window \"main\"");
+      }
+      if (cmd === "native_vocabulary") {
+        return { version: "0.136.0", build: "test", commands: ["mobile_back_to_computers"] };
+      }
+      if (cmd === "mobile_back_to_computers") {
+        throw new Error("embedded loopback listener unavailable");
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    await requestCloseWindow();
+
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatch(/embedded loopback listener unavailable/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

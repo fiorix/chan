@@ -15,10 +15,15 @@
 
   import { COVER_ROOT_ATTR, modalDialogOpen, setCoverBlocking, topCoverRoot, ui } from "../state/store.svelte";
   import { windowLibraryId } from "../api/client";
+  import "../state/windowReload";
   import {
+    isMobileUserAgent,
     isTauriDesktop,
+    isTauriMobileMainWebview,
+    onTauriEvent,
     abandonDevserverForWindow,
     reconnectDevserverForWindow,
+    reloadWindow,
     showComputersForWindow,
   } from "../api/desktop";
   import { hostVocabulary } from "../api/nativeVocabulary";
@@ -38,13 +43,24 @@
   let reconnectBtn: HTMLButtonElement | null = $state(null);
   let abandonBtn: HTMLButtonElement | null = $state(null);
   let computersBtn: HTMLButtonElement | null = $state(null);
-  type CoverAction = "reconnect" | "abandon" | "computers";
-  let pendingAction = $state<CoverAction | null>(null);
+  let reloadBtn: HTMLButtonElement | null = $state(null);
+  type CoverAction = "reconnect" | "abandon" | "computers" | "reload";
+  // Track pending state per action so a hung Reconnect never disables or blocks
+  // Abandon, Show in Computers, or Reload.
+  let pendingActions = $state<Record<CoverAction, boolean>>({
+    reconnect: false,
+    abandon: false,
+    computers: false,
+    reload: false,
+  });
   let recoveryError = $state<string | null>(null);
   // Only a button the user activated may regain focus after its IPC settles.
   let focusAfterAction: CoverAction | null = null;
   // A late IPC completion cannot return focus during a later outage.
   let recoveryEpoch = 0;
+  // Tracks the latest action that started in this outage so a stale earlier
+  // rejection cannot clobber a newer action's status.
+  let latestActionSeq = 0;
   type FocusReturn = { element: HTMLElement; surface: boolean };
   // Keep the surface kind because reconnect can replace its focused DOM node.
   let focusBeforeCover: FocusReturn | null = null;
@@ -57,36 +73,87 @@
   // so it is offered only where the desktop advertises the command, and never
   // on a control terminal, which is no devserver's window.
   let computersAdvertised = $state(false);
+  let mobileByCommand = $state(false);
+  let vocabularyStatus = $state<"pending" | "answered" | "unavailable">("pending");
   const offerComputers = $derived(canRecover && computersAdvertised && !ui.terminalControl);
+  // Decide mobile by the host's advertised command, not the user agent. Only
+  // when `native_vocabulary` has no answer (cut-off/unminted origin, older
+  // mobile build, or plain mobile browser) fall back to the mobile single
+  // webview label ("main") or mobile UA so Reload stays reachable when needed.
+  const isMobileCover = $derived(
+    vocabularyStatus === "answered"
+      ? mobileByCommand
+      : vocabularyStatus === "unavailable" && (isTauriMobileMainWebview() || isMobileUserAgent()),
+  );
+  // On mobile, this cover hides the command launcher and there is no OS Cmd+R
+  // menu, so the cover itself offers Reload from the moment it shows.
+  const offerReload = $derived(isMobileCover);
+  const anyPending = $derived(
+    pendingActions.reconnect ||
+      pendingActions.abandon ||
+      pendingActions.computers ||
+      pendingActions.reload,
+  );
 
-  async function readComputersAdvertised(): Promise<void> {
-    if (!canRecover || computersAdvertised) return;
-    if ((await hostVocabulary())?.has("show_computers_for_window")) computersAdvertised = true;
+  // Desktop keeps one pending action at a time (as tested); mobile lets
+  // Show in Computers, Abandon, and Reload fire independently even while a
+  // Reconnect is pending.
+  function isActionBlocked(action: CoverAction): boolean {
+    return isMobileCover ? pendingActions[action] : anyPending;
+  }
+
+  async function readHostAdvertised(): Promise<void> {
+    if (!isTauriDesktop()) {
+      vocabularyStatus = "unavailable";
+      return;
+    }
+    if (vocabularyStatus === "answered") return;
+    const vocab = await hostVocabulary();
+    if (!vocab) {
+      vocabularyStatus = "unavailable";
+      return;
+    }
+    vocabularyStatus = "answered";
+    if (vocab.has("show_computers_for_window")) computersAdvertised = true;
+    if (vocab.has("mobile_recover_connection") || vocab.has("mobile_back_to_computers")) {
+      mobileByCommand = true;
+    }
+  }
+
+  function clearPendingActions(): void {
+    pendingActions.reconnect = false;
+    pendingActions.abandon = false;
+    pendingActions.computers = false;
+    pendingActions.reload = false;
   }
 
   function actionButton(action: CoverAction | null): HTMLButtonElement | null {
     if (action === "reconnect") return reconnectBtn;
     if (action === "abandon") return abandonBtn;
-    return action === "computers" ? computersBtn : null;
+    if (action === "computers") return computersBtn;
+    return action === "reload" ? reloadBtn : null;
   }
 
   async function runRecovery(
     action: CoverAction,
     fn: () => Promise<void>,
   ): Promise<void> {
-    if (pendingAction !== null) return;
+    if (isActionBlocked(action)) return;
     const actionEpoch = recoveryEpoch;
-    pendingAction = action;
+    const seq = ++latestActionSeq;
+    pendingActions[action] = true;
     recoveryError = null;
     try {
       await fn();
     } catch (e) {
-      if (recoveryEpoch === actionEpoch) recoveryError = errorText(e);
+      if (recoveryEpoch === actionEpoch && seq === latestActionSeq) {
+        recoveryError = errorText(e);
+      }
     } finally {
-      if (recoveryEpoch === actionEpoch) pendingAction = null;
+      if (recoveryEpoch === actionEpoch) pendingActions[action] = false;
       await tick();
       // Disabling the active button can drop native focus onto the body.
-      if (visible && !outageResolved && recoveryEpoch === actionEpoch) {
+      if (visible && !outageResolved && recoveryEpoch === actionEpoch && seq === latestActionSeq) {
         focusAfterAction = action;
         focusCard(actionButton(action));
       }
@@ -112,6 +179,12 @@
   // gives the window back with the cover up while the outage lasts.
   function showComputers(): void {
     void runRecovery("computers", showComputersForWindow);
+  }
+
+  // Reload: flush unsaved editor input, recover the mobile core first when
+  // supported, and reload the window natively.
+  function reload(): void {
+    void runRecovery("reload", reloadWindow);
   }
 
   /// Show the overlay only AFTER the watcher channel has been open
@@ -171,7 +244,7 @@
       deferredFocus = null;
       hasBeenOpen = true;
       visible = false;
-      pendingAction = null;
+      clearPendingActions();
       recoveryError = null;
       focusAfterAction = null;
       if (priorFocus) {
@@ -206,14 +279,31 @@
     return () => clearTimeout(actions);
   });
 
-  // The desktop's vocabulary is asked at mount, so Show in Computers is there
-  // when a cover first shows, and again as a cover shows while the desktop
-  // has not said: a failed query is not cached (nativeVocabulary.ts).
+  // The host's vocabulary is asked at mount, so Show in Computers and mobile
+  // Reload are there when a cover first shows, and again as a cover shows while
+  // the host has not said: a failed query is not cached (nativeVocabulary.ts).
   onMount(() => {
-    void readComputersAdvertised();
+    void readHostAdvertised();
+    let disposed = false;
+    let unlistenRecovery: (() => void) | null = null;
+    void onTauriEvent<{ phase?: string; error?: string }>("mobile-recovery-state", (payload) => {
+      if (!visible) return;
+      if (typeof payload?.error === "string" && payload.error) {
+        recoveryError = payload.error;
+      } else if (payload?.phase === "ready") {
+        recoveryError = null;
+      }
+    }).then((un) => {
+      if (disposed) un();
+      else unlistenRecovery = un;
+    });
+    return () => {
+      disposed = true;
+      unlistenRecovery?.();
+    };
   });
   $effect(() => {
-    if (visible) void readComputersAdvertised();
+    if (visible) void readHostAdvertised();
   });
 
   /// Park focus when the overlay appears. The backdrop's
@@ -361,40 +451,53 @@
         <div class="error" role="alert"><PrivateField field="reconnect:error" label="reconnection error">{recoveryError}</PrivateField></div>
       {/if}
       <!-- The card is centred, so a row that appears moves the rows below it.
-           With Show in Computers there, Restart connection and Abandon hold
-           their place, hidden and inert, from the moment the cover shows. -->
-      {#if canRecover && (actionsReady || offerComputers)}
+           With Show in Computers or Reload there, Restart connection and
+           Abandon hold their place, hidden and inert, from the moment the
+           cover shows. -->
+      {#if canRecover && (actionsReady || offerComputers || offerReload)}
         <div class="actions" class:reserved={!actionsReady} inert={!actionsReady}>
           <button
             class="reconnect"
             bind:this={reconnectBtn}
             aria-describedby={restartNoteId}
-            disabled={pendingAction !== null || !actionsReady}
+            disabled={isActionBlocked("reconnect") || !actionsReady}
             onclick={reconnect}
           >
-            {pendingAction === "reconnect" ? "Restarting..." : "Restart connection"}
+            {pendingActions.reconnect ? "Restarting..." : "Restart connection"}
           </button>
           <button
             class="abandon"
             bind:this={abandonBtn}
-            disabled={pendingAction !== null || !actionsReady}
+            disabled={isActionBlocked("abandon") || !actionsReady}
             onclick={abandon}
           >
-            {pendingAction === "abandon" ? "Abandoning..." : "Abandon"}
+            {pendingActions.abandon ? "Abandoning..." : "Abandon"}
           </button>
         </div>
         <div class="action-note" class:reserved={!actionsReady} inert={!actionsReady} id={restartNoteId}>Restart closes and reopens the windows served by this connection.</div>
       {/if}
-      {#if offerComputers}
+      {#if offerComputers || offerReload}
         <div class="actions">
-          <button
-            class="computers"
-            bind:this={computersBtn}
-            disabled={pendingAction !== null}
-            onclick={showComputers}
-          >
-            {pendingAction === "computers" ? "Showing..." : "Show in Computers"}
-          </button>
+          {#if offerComputers}
+            <button
+              class="computers"
+              bind:this={computersBtn}
+              disabled={isActionBlocked("computers")}
+              onclick={showComputers}
+            >
+              {pendingActions.computers ? "Showing..." : "Show in Computers"}
+            </button>
+          {/if}
+          {#if offerReload}
+            <button
+              class="reload"
+              bind:this={reloadBtn}
+              disabled={isActionBlocked("reload")}
+              onclick={reload}
+            >
+              {pendingActions.reload ? "Reloading..." : "Reload"}
+            </button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -510,8 +613,9 @@
     border-color: var(--danger);
     color: var(--danger);
   }
-  /* Show in Computers disrupts nothing: a quiet secondary action. */
-  .computers {
+  /* Show in Computers and Reload are quiet secondary actions. */
+  .computers,
+  .reload {
     background: transparent;
     color: var(--text);
     border: 1px solid var(--border);
@@ -520,7 +624,8 @@
     font: inherit;
     cursor: pointer;
   }
-  .computers:hover {
+  .computers:hover,
+  .reload:hover {
     border-color: var(--link);
     color: var(--link);
   }

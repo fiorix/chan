@@ -88,4 +88,36 @@ describe("openLocalThemeWatch", () => {
     expect(ws.readyState).toBe(3); // CLOSED
     expect(ws.onclose).toBeNull();
   });
+
+  test("redials a half-open socket on hidden-to-visible resume and skips backoff on online", () => {
+    vi.useFakeTimers();
+    try {
+      let visibility: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visibility,
+      });
+      const dispose = openLocalThemeWatch(() => {});
+      const s0 = latest();
+      s0.open();
+
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+
+      expect(s0.readyState).toBe(3);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+
+      const s1 = latest();
+      s1.open();
+      s1.onclose?.();
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      window.dispatchEvent(new Event("online"));
+      expect(FakeWebSocket.instances).toHaveLength(3);
+      dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1,4 +1,5 @@
 import { clientDetached } from "../api/clientSession";
+import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
 /// the document and disk; local edits ride `@codemirror/collab` update logs
@@ -322,6 +323,7 @@ export class DocSession {
   /// Holds the first-frame timer, then the post-hello snapshot timer.
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposeWake: (() => void) | null = null;
 
   /// Confirmed shadow: the authority text/version as of the last frame.
   private shadowText: Text = Text.empty;
@@ -376,7 +378,21 @@ export class DocSession {
     this.path = tab.path;
     this.boundTab = tab;
     this.mirror();
+    this.disposeWake = installResumeWakeListeners(() => this.resumeAfterWake());
     this.dial();
+  }
+
+  /// Redial on host wake / resume so a half-open document socket (which has no
+  /// server-side ping frame) or a backoff-delayed reconnect recovers without a
+  /// page reload.
+  private resumeAfterWake(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+      return;
+    }
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    const fresh = this.pushInFlight || this.pushOutcomeUnresolved;
+    if (this.status === "attached") this.setStatus("reconnecting");
+    this.dial(fresh);
   }
 
   // ---- public surface ------------------------------------------------------
@@ -1470,6 +1486,8 @@ export class DocSession {
 
   private destroy(): void {
     this.closedByUs = true;
+    this.disposeWake?.();
+    this.disposeWake = null;
     this.endFirstAttachChoice();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;

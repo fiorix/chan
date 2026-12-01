@@ -113,7 +113,8 @@
   import { windowEdges } from "../state/paneEdges";
   import { workspace } from "../state/workspace.svelte";
   import { isExcalidraw } from "../state/fileTypes";
-  import {
+  import "../state/windowReload";
+import {
     isTauriDesktop,
     openWebInspector,
     reloadWindow,
@@ -537,7 +538,11 @@
 
   async function doReloadPane(): Promise<void> {
     closePaneMenus();
-    await reloadWindow();
+    try {
+      await reloadWindow();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    }
   }
 
   /// Offered on the desktop only: a plain browser opens its own inspector.

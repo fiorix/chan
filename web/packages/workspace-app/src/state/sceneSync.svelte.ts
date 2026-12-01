@@ -1,4 +1,5 @@
 import { clientDetached } from "../api/clientSession";
+import { installResumeWakeListeners } from "../wakeGap";
 /// Live Excalidraw scene sessions: the client half of chan-server's
 /// per-scene authority (`/api/scene/ws`). While a canvas tab is ATTACHED,
 /// the server owns the scene and disk; local changes ride element-level
@@ -470,6 +471,7 @@ export class SceneSession {
     resolve: (ok: boolean) => void;
     timer: ReturnType<typeof setTimeout>;
   }[] = [];
+  private disposeWake: (() => void) | null = null;
 
   constructor(tab: FileTab) {
     this.tabId = tab.id;
@@ -477,6 +479,22 @@ export class SceneSession {
     this.boundTab = tab;
     this.appStateClaim = takeHandedOnClaim(tab.id);
     this.mirror();
+    this.disposeWake = installResumeWakeListeners(() => this.resumeAfterWake());
+    this.dial();
+  }
+
+  /// Redial on host wake / resume so a half-open scene socket (which has no
+  /// server-side ping frame) or a backoff-delayed reconnect recovers without a
+  /// page reload. Unaccepted pushes are released back to the canvas/claims
+  /// before redialing so the fresh snapshot reconciles them cleanly.
+  private resumeAfterWake(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+      return;
+    }
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.releaseUnaccepted();
+    this.queued = null;
+    if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();
   }
 
@@ -1468,6 +1486,8 @@ export class SceneSession {
 
   private destroy(): void {
     this.closedByUs = true;
+    this.disposeWake?.();
+    this.disposeWake = null;
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
     this.clearReconnectTimer();

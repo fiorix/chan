@@ -1,6 +1,7 @@
 <script lang="ts">
   // The dashboard stays mounted while hidden, preserving its selected slide.
   import { Check, Command as CommandIcon, RefreshCw, Settings2, X } from "@lucide/svelte";
+  import "../state/windowReload";
   import { reloadWindow } from "../api/desktop";
   import { commandTitle } from "../state/commands";
   import { shownSlideOptions } from "../state/commands/dashboard";
@@ -82,7 +83,11 @@
 
   async function doReload(): Promise<void> {
     menu?.close();
-    await reloadWindow();
+    try {
+      await reloadWindow();
+    } catch (err) {
+      console.warn("DashboardTab: reload failed", err);
+    }
   }
 
   function doFlip(): void {

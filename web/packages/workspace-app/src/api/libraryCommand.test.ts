@@ -151,6 +151,33 @@ describe("scoped library command client", () => {
     await expect(closeCurrentLibraryWindow()).resolves.toBeUndefined();
     expect(transport.requestRoot).toHaveBeenCalledTimes(1);
   });
+
+  test("closeCurrentLibraryWindow bounds an unresponsive server to the caller timeout", async () => {
+    vi.useFakeTimers();
+    let seenSignal: AbortSignal | undefined;
+    transport.requestRoot.mockImplementationOnce(
+      (_method: string, _path: string, _body?: unknown, signal?: AbortSignal) => {
+        seenSignal = signal;
+        return new Promise(() => {});
+      },
+    );
+
+    let settled = false;
+    const pending = closeCurrentLibraryWindow({
+      timeoutMs: 1500,
+    }).then(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+
+    expect(settled).toBe(true);
+    expect(seenSignal?.aborted).toBe(true);
+    vi.useRealTimers();
+  });
 });
 
 afterEach(() => {

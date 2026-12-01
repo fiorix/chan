@@ -7,6 +7,7 @@
 // page's storage only paints it first; elsewhere the page's storage is the
 // only store.
 
+import { installResumeWakeListeners } from "@chan/web-shared/wake-gap";
 import { authToken } from "./authToken";
 import { hasDesktopBridge } from "./capabilities";
 
@@ -178,6 +179,28 @@ export function watchLocalTheme(): () => void {
   let attempt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
+  const clearReconnectTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const closeSocket = (): void => {
+    const current = socket;
+    socket = null;
+    if (!current) return;
+    current.onopen = null;
+    current.onmessage = null;
+    current.onclose = null;
+    current.onerror = null;
+    try {
+      current.close();
+    } catch {
+      // Already closed.
+    }
+  };
+
   const scheduleReconnect = (): void => {
     if (stopped || timer !== null) return;
     const delay = Math.min(500 * 2 ** attempt, 15000);
@@ -189,11 +212,16 @@ export function watchLocalTheme(): () => void {
   };
 
   const open = (): void => {
+    if (stopped) return;
+    clearReconnectTimer();
+    closeSocket();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const token = authToken();
     const query = token ? `?t=${encodeURIComponent(token)}` : "";
-    socket = new WebSocket(`${proto}//${location.host}/api/library/local-theme/watch${query}`);
-    socket.onmessage = (event) => {
+    const current = new WebSocket(`${proto}//${location.host}/api/library/local-theme/watch${query}`);
+    socket = current;
+    current.onmessage = (event) => {
+      if (stopped || socket !== current) return;
       attempt = 0;
       try {
         const frame = JSON.parse(event.data) as { theme?: unknown };
@@ -204,15 +232,26 @@ export function watchLocalTheme(): () => void {
         // Drop malformed frames; the next full value self-heals.
       }
     };
-    socket.onclose = scheduleReconnect;
-    socket.onerror = () => socket?.close();
+    current.onclose = () => {
+      if (socket !== current) return;
+      socket = null;
+      scheduleReconnect();
+    };
+    current.onerror = () => current.close();
   };
+
+  const disposeWake = installResumeWakeListeners(() => {
+    if (stopped) return;
+    attempt = 0;
+    open();
+  });
 
   open();
   return () => {
     stopped = true;
-    if (timer !== null) clearTimeout(timer);
-    socket?.close();
+    disposeWake();
+    clearReconnectTimer();
+    closeSocket();
   };
 }
 
