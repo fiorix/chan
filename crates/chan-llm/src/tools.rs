@@ -1,20 +1,20 @@
-// Tool sandbox for the assistant.
+// Workspace tool dispatch for external agents connected through MCP.
 //
-// Standard tools covering the editor's common operations:
+// Standard tools exposed as named schemas by MCP hosts:
 //
-//   read_file(path, offset?) -> { path, content, size, next_offset? }
+//   read_file(path, offset?) -> { path, content, size, mtime_ns?, next_offset? }
 //   write_file(path, ...) -> { path, bytes_written }
-//   list_files()          -> tree
+//   list_files(prefix?)   -> { entries, count, total }
 //   resolve_path(path)    -> physical path metadata
 //   workspace_search(...) -> bounded search and graph traversal
+//   repo_report(...)      -> code/content report
 //
 // Content tools route through `chan_workspace::Workspace` so the filesystem
 // invariants (path sandbox, special-file refusal, atomic writes)
 // apply automatically. `resolve_path` is metadata only: it reveals
 // the real path behind a public chan path when a shell tool needs a
 // cwd, but does not read or write content. Writes apply immediately;
-// permission gating for destructive batch work is the model's
-// responsibility (it calls `AskUserQuestion` before the writes).
+// the calling agent decides when to request confirmation before writes.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use crate::error::{LlmError, Result};
 
 /// Cap on how much of a file `read_file` reads and answers. 256 KiB is
 /// roughly 250k chars of English, well past any realistic single-shot
-/// read for assistant reasoning, and a tiny fraction of any frontier
+/// read for agent reasoning, and a tiny fraction of any frontier
 /// model's context window. A larger file is read only up to the cap,
 /// cut back to a character boundary, and answered as truncated with the
 /// whole file's size from its stat, so the model can request the next page.
@@ -52,17 +52,13 @@ pub const LIST_FILES_CAP_ENTRIES: usize = 2_000;
 /// intact; only the `files` array is truncated past this point. A
 /// workspace with ~200 files of code already produces ~50 KB of JSON
 /// per call, which is the budget we're willing to spend on a
-/// single tool response. The assistant narrows with `prefix` or
+/// single tool response. The agent narrows with `prefix` or
 /// `paths` if it needs more detail.
 pub const REPO_REPORT_FILES_CAP: usize = 200;
 
-/// Hard cap on the `content` arg of `write_file`. Mirrors
-/// `chan_workspace::TEXT_WRITE_LIMIT` (2 MiB) so a runaway model emitting
-/// a multi-GB string fails fast inside chan-llm rather than reaching
-/// chan-workspace (which would have rejected it anyway, but only after
-/// the full string had been deserialized, cloned, and handed across
-/// the tool dispatch boundary). The MCP layer applies the same
-/// check before crossing into chan-llm.
+/// Flat 2 MiB cap on the `content` arg of `write_file`, for new and existing files.
+///
+/// Enforced at dispatch before chan-workspace's path checks, parent-directory creation and temporary-file setup. Unlike `chan_workspace::semantic_write_budget`, it grants no larger budget to an existing file.
 pub const WRITE_FILE_CONTENT_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Context the tools see. Owns an `Arc<Workspace>` so tool calls cross
@@ -223,10 +219,10 @@ impl ToolContext {
     }
 }
 
-/// The built-in tools. Backends see these as named tool
-/// schemas; the assistant proposes calls and we dispatch through
-/// `StandardTool::execute`. Adding a new built-in tool means a new
-/// variant here plus a handler arm.
+/// The built-in tools exposed as named schemas through
+/// `standard_tool_schemas()` and `mcp::Server`. An agent calls them over
+/// MCP; `tools::execute` dispatches by name through `StandardTool::from_name`.
+/// Adding a tool requires a variant here and a handler arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StandardTool {
@@ -434,7 +430,7 @@ fn exec_repo_report(args: &Json, ctx: &ToolContext) -> Result<Json> {
         .expect("Report serializes to a JSON object");
 
     if !include_files {
-        // Drop the (now-empty) per-file array entirely; the assistant
+        // Drop the (now-empty) per-file array entirely; the agent
         // asked for an overview. The other roll-up fields stay.
         obj.remove("files");
         obj.insert("files_omitted".into(), serde_json::json!(true));
@@ -468,13 +464,9 @@ fn exec_repo_report(args: &Json, ctx: &ToolContext) -> Result<Json> {
 fn exec_write_file(args: &Json, ctx: &ToolContext) -> Result<Json> {
     let path = arg_string(args, "path")?;
     let content = arg_string(args, "content")?;
-    // Reject oversized payloads before the tool result clones the
-    // content into the next turn's transcript and before chan-workspace
-    // gets a chance to allocate the write buffer. chan-workspace caps the
-    // same value (TEXT_WRITE_LIMIT) but only after the string has
-    // already crossed into its API; bailing here saves a clone and
-    // keeps a runaway model from charging tokens on a write that
-    // can't possibly land.
+    // Enforce the flat 2 MiB tool cap before chan-workspace's path checks,
+    // parent-directory creation and temporary-file setup, even when an
+    // existing file would qualify for a larger workspace write budget.
     if content.len() > WRITE_FILE_CONTENT_CAP_BYTES {
         return Err(LlmError::Tool(format!(
             "write_file: content {} bytes exceeds {} byte cap",
@@ -482,11 +474,11 @@ fn exec_write_file(args: &Json, ctx: &ToolContext) -> Result<Json> {
             WRITE_FILE_CONTENT_CAP_BYTES
         )));
     }
-    // Optional optimistic-concurrency token. The assistant gets
+    // Optional optimistic-concurrency token. The agent gets
     // mtime_ns back from `read_file`; passing it here makes the
     // write a compare-and-swap against the file's current mtime,
     // which catches the case where the user (or another tool) has
-    // edited the file between the assistant's read and its write.
+    // edited the file between the agent's read and its write.
     let expected_mtime_ns = args.get("expected_mtime_ns").and_then(|v| v.as_i64());
     if let Some(expected) = expected_mtime_ns {
         ctx.workspace
@@ -503,9 +495,7 @@ fn exec_write_file(args: &Json, ctx: &ToolContext) -> Result<Json> {
     }))
 }
 
-/// JSON-schema descriptor for one tool, in the common
-/// `{name, description, parameters}` form. MCP hosts translate from
-/// this to their wire format.
+/// JSON-schema descriptor for one tool in `{name, description, parameters}` form.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolSchema {
     pub name: &'static str,
@@ -514,7 +504,8 @@ pub struct ToolSchema {
 }
 
 /// Return JSON-schema descriptors for the built-in tools.
-/// Hosts call this to populate their MCP tool surface.
+///
+/// Tests use these descriptors to check tool presence, parameters and parity with MCP schemas. The MCP server builds its tool surface through `rmcp` attributes.
 pub fn standard_tool_schemas() -> Vec<ToolSchema> {
     vec![
         ToolSchema {
@@ -1188,7 +1179,7 @@ mod tests {
             &ctx,
         )
         .unwrap_err();
-        // chan-workspace's editable-text gate fires; the assistant cannot
+        // chan-workspace's editable-text gate fires; the agent cannot
         // bypass it through the tool sandbox. Typed PathRefused so
         // hosts can render a specific "wrong extension" message.
         assert!(matches!(err, LlmError::PathRefused(_)));

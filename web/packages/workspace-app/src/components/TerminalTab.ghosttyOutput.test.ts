@@ -108,8 +108,8 @@ function screen(term: Terminal): string[] {
 
 function expectTypingRoutes(term: Terminal, socket: TerminalSocket, peerInput: string[]): void {
   socket.sent.splice(0);
-  // Widget-emitted key bytes use the origin route; host arrow keydowns go
-  // through chan's direct key-parity sender instead.
+  // ESC-prefixed widget input stands in for a bracketed paste, which reaches
+  // the origin route; host arrow keydowns use chan's direct key-parity sender.
   typeInGhostty(term, "\x1b[A");
   pressInGhostty(term, { key: "k", code: "KeyK", keyCode: 75 });
   expect(sentFrames(socket).filter((frame) => frame.type === "input").map((frame) => frame.data)).toEqual(["\x1b[A", "k"]);

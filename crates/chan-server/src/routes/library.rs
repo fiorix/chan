@@ -1468,7 +1468,11 @@ async fn watch_library_windows(
                     break;
                 }
                 msg = socket.recv() => match msg {
-                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break 'feed,
+                    Some(Ok(Message::Close(_))) => {
+                        super::flush_client_close(&mut socket).await;
+                        break 'feed;
+                    }
+                    None | Some(Err(_)) => break 'feed,
                     Some(Ok(Message::Text(text))) if is_window_feed_ping(text.as_str()) => {
                         // A stopping surface publishes nothing, a pong
                         // included: the socket ends as a refused turn's does.
@@ -2936,7 +2940,11 @@ async fn watch_local_color(mut socket: WebSocket, host: Arc<WorkspaceHost>) {
                 changed.set(notify.notified());
             }
             msg = socket.recv() => match msg {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Close(_))) => {
+                    super::flush_client_close(&mut socket).await;
+                    break;
+                }
+                None | Some(Err(_)) => break,
                 _ => {}
             },
         }
@@ -3009,7 +3017,11 @@ async fn watch_local_theme(mut socket: WebSocket, host: Arc<WorkspaceHost>) {
                 changed.set(notify.notified());
             }
             msg = socket.recv() => match msg {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Close(_))) => {
+                    super::flush_client_close(&mut socket).await;
+                    break;
+                }
+                None | Some(Err(_)) => break,
                 _ => {}
             },
         }

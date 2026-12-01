@@ -2744,6 +2744,7 @@ mod tests {
     #[test]
     fn showing_a_background_mint_clears_initial_focus_suppression() {
         let (reg, _dir) = registry();
+        let reg = Arc::new(reg);
         let window = reg.create_with_origin_and_start_focus(
             WindowKind::Terminal,
             None,
@@ -2756,6 +2757,11 @@ mod tests {
         assert!(!reg.requests_initial_focus(&window.window_id));
         assert_eq!(reg.set_hidden(&window.window_id, true), Some(true));
         assert!(!reg.requests_initial_focus(&window.window_id));
+        let before_save = Arc::clone(&reg);
+        let shown_id = window.window_id.clone();
+        *reg.pre_save_hook.lock().unwrap() = Some(Box::new(move || {
+            assert!(before_save.requests_initial_focus(&shown_id));
+        }));
         assert_eq!(reg.set_hidden(&window.window_id, false), Some(true));
         assert!(reg.requests_initial_focus(&window.window_id));
 
