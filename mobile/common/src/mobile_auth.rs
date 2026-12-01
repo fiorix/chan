@@ -1687,6 +1687,8 @@ mod tests {
         let blocker = crate::embedded::bind_test_port_with_retry(addr).unwrap();
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
+        // A failed listener proof must answer before gateway recovery starts.
+        *state.resume_error.lock().unwrap() = Some("gateway recovery ran first".into());
         let outcome = complete_mobile_foreground_resume(
             app.handle(),
             foreground_resume_ticket(app.handle()).unwrap(),
