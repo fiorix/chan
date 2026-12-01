@@ -2636,6 +2636,31 @@ mod refresh_tests {
     }
 
     #[tokio::test]
+    async fn socket_buffered_answer_beats_the_first_overdue_tick() {
+        let _clock = clock::test_offset_guard();
+        for trial in 0..16 {
+            let mut peer = RefreshPeer::new().await;
+            let connecting = {
+                let a = peer.a.clone();
+                tokio::spawn(async move { a.connect(b_port(80)).await })
+            };
+            let (init, from) = peer.initiation().await;
+            let answer = peer.response(&init, from);
+            driver_tick(&peer.a).await;
+            clock::advance(Duration::from_secs(121));
+            peer.socket.try_send_to(&answer, from).unwrap();
+            // Freeze the current-thread runtime with the answer buffered and its interval overdue.
+            std::thread::sleep(2 * TICK);
+            driver_tick(&peer.a).await;
+            assert!(
+                peer.a.progress_rx().borrow().initiator_handshakes >= 1,
+                "buffered answer lost to the overdue tick on trial {trial}"
+            );
+            connecting.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_stays_pending_while_network_is_away_then_retries() {
         let _offset = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
