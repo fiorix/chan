@@ -1156,9 +1156,10 @@
         hiddenAt = null;
         onHostResume();
         if (resumedFromHidden) {
-          // Hold typed input only after a hide of at least WAKE_GAP_MS so an
-          // ordinary tab switch pings without adding a round-trip keystroke delay.
-          triggerWakeProbe(true, hiddenMs >= WAKE_GAP_MS);
+          // Hold typed input after a hide of at least WAKE_GAP_MS or an unknown
+          // (negative, clock-stepped) hide duration; shorter tab switches ping
+          // without adding a round-trip keystroke delay.
+          triggerWakeProbe(true, hiddenMs < 0 || hiddenMs >= WAKE_GAP_MS);
         }
       }
     };

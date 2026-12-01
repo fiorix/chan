@@ -117,4 +117,85 @@ describe("installResumeWakeListeners coalescing and gap reset", () => {
     setIntervalSpy.mockRestore();
     clearIntervalSpy.mockRestore();
   });
+
+  test("shared detector skips a subscriber disposed by an earlier subscriber during delivery", () => {
+    let disposeB: (() => void) | null = null;
+    const b = vi.fn();
+    const a = vi.fn(() => {
+      disposeB?.();
+    });
+
+    const disposeA = installResumeWakeListeners(a);
+    disposeB = installResumeWakeListeners(b);
+    try {
+      window.dispatchEvent(new Event("online"));
+      expect(a).toHaveBeenCalledTimes(1);
+      expect(b).not.toHaveBeenCalled();
+    } finally {
+      disposeA();
+      disposeB?.();
+    }
+  });
+
+  test("shared detector tears down cleanly when delivery disposes every subscriber and restarts for a later subscriber", () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    let disposeA: (() => void) | null = null;
+    let disposeB: (() => void) | null = null;
+    let disposeC: (() => void) | null = null;
+    const b = vi.fn();
+    const a = vi.fn(() => {
+      disposeA?.();
+      disposeB?.();
+    });
+
+    disposeA = installResumeWakeListeners(a);
+    disposeB = installResumeWakeListeners(b);
+    try {
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+      window.dispatchEvent(new Event("online"));
+      expect(a).toHaveBeenCalledTimes(1);
+      expect(b).not.toHaveBeenCalled();
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+
+      // Installing a new subscriber after teardown starts a fresh detector.
+      vi.setSystemTime(Date.now() + 1_000);
+      const c = vi.fn();
+      disposeC = installResumeWakeListeners(c);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+      window.dispatchEvent(new Event("online"));
+      expect(c).toHaveBeenCalledTimes(1);
+      disposeC();
+      disposeC = null;
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      disposeA?.();
+      disposeB?.();
+      disposeC?.();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
+  test("a throwing subscriber on the shared detector does not stop subsequent subscribers", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bad = vi.fn(() => {
+      throw new Error("listener boom");
+    });
+    const good = vi.fn();
+
+    const d1 = installResumeWakeListeners(bad);
+    const d2 = installResumeWakeListeners(good);
+    try {
+      window.dispatchEvent(new Event("online"));
+      expect(bad).toHaveBeenCalledTimes(1);
+      expect(good).toHaveBeenCalledTimes(1);
+      expect(errSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      d1();
+      d2();
+      errSpy.mockRestore();
+    }
+  });
 });

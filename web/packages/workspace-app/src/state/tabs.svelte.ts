@@ -4148,6 +4148,9 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
   for (const id of ids) {
     const found = locateTab(id);
     if (!found) continue;
+    // Match closeTabOnce: detach before rememberClosedTab so teardown clears
+    // any hold-only save gate while preserving a real unresolved-push claim
+    // (preventing a competing classic PUT if reopened before a new session).
     if (found.tab.kind === "file" && detachSessions) {
       releaseDocSessionForTab(id, true);
     }
@@ -4262,8 +4265,10 @@ async function closeTabOnce(
   // buffer was flushed through the save funnel above, and the immediate
   // detach asks the server for a prompt flush of anything residual.
   // Release before recording the closed tab so a hold-only save gate cleared
-  // by teardown does not leak into the reopen record (while endTabLoad still
-  // runs after rememberClosedTab so readFailed is captured).
+  // by teardown does not leak into the reopen record, while a forced close
+  // with an in-flight push still records its real unresolved-push claim so a
+  // reopened tab withholds classic PUT until a new session reconciles it
+  // (endTabLoad still runs after rememberClosedTab so readFailed is captured).
   if (now.tab.kind === "file") {
     releaseDocSessionForTab(tabId, true);
   }

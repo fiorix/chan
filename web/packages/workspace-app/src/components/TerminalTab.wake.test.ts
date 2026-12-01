@@ -219,4 +219,101 @@ describe("TerminalTab post-wake PTY recovery", () => {
     await tick();
     expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(2);
   });
+
+  test("hide during which the wall clock steps backwards holds typed input until pong", async () => {
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() - 5_000);
+    setVisibility("visible");
+    await tick();
+
+    expect(sentFrames(socket).some((frame) => frame.type === "ping")).toBe(true);
+    typeInGhostty(term, "k");
+    expect(
+      sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "k"),
+      "negative hide duration is unknown and must hold input until pong",
+    ).toBe(false);
+
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "k")).toBe(true);
+  });
+
+  test("a coalesced online follow-up within 250 ms upgrades a short-hide ping into an input hold", async () => {
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + 1_000);
+    setVisibility("visible");
+    await tick();
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(1);
+
+    // Follow-up online inside the 250 ms coalesce window sends no duplicate ping
+    // but upgrades the active probe to hold keystrokes until pong arrives.
+    vi.setSystemTime(Date.now() + 50);
+    window.dispatchEvent(new Event("online"));
+    await tick();
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(1);
+
+    typeInGhostty(term, "u");
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "u")).toBe(false);
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "u")).toBe(true);
+  });
+
+  test("a gap-detector wake after the wall clock steps backwards is not suppressed by an earlier event resume", async () => {
+    vi.setSystemTime(100_000);
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    // Record an event-driven resume at t=100_000.
+    setVisibility("hidden");
+    setVisibility("visible");
+    await tick();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    // Step wall clock back well before lastEventResumeAt, let the 2 s detector
+    // take a baseline sample there, then jump forward past WAKE_GAP_MS while
+    // still earlier than lastEventResumeAt (so Date.now() - lastEventResumeAt < 0).
+    vi.setSystemTime(40_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(0);
+
+    vi.setSystemTime(42_000 + WAKE_GAP_MS + 5_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await tick();
+
+    expect(sentFrames(socket).filter((frame) => frame.type === "ping")).toHaveLength(1);
+    typeInGhostty(term, "g");
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "g")).toBe(false);
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "g")).toBe(true);
+  });
+
+  test("a terminal mounted while the page is already hidden measures hide time from mount and holds after WAKE_GAP_MS", async () => {
+    visibility = "hidden";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    const { socket, term } = await mountAttachedTerminal();
+    await receive(socket, { type: "pong" });
+    socket.sent.splice(0);
+
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS + 1_000);
+    setVisibility("visible");
+    await tick();
+
+    expect(sentFrames(socket).some((frame) => frame.type === "ping")).toBe(true);
+    typeInGhostty(term, "m");
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "m")).toBe(false);
+    await receive(socket, { type: "pong" });
+    expect(sentFrames(socket).some((frame) => frame.type === "input" && frame.data === "m")).toBe(true);
+  });
 });

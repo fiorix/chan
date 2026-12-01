@@ -428,7 +428,8 @@ export class DocSession {
       return;
     }
     if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
-    if (this.pushInFlight || this.pushOutcomeUnresolved) return;
+    // Any in-flight push also sets pushOutcomeUnresolved; never close until answered or dropped.
+    if (this.pushOutcomeUnresolved) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial(false);
@@ -1254,7 +1255,7 @@ export class DocSession {
         const sent = this.tab.lastLivePushText;
         if (sent !== undefined && f.doc === sent) this.firstAttachBase = sent;
         else if (f.doc !== this.firstAttachBase) this.firstAttachUnknownPush = true;
-        this.tab.unresolvedLivePush = false;
+        clearUnresolvedLiveSave(this.tab);
         this.tab.lastLivePushText = undefined;
       }
     }

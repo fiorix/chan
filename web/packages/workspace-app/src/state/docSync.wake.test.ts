@@ -283,19 +283,26 @@ describe("docSync narrow post-wake reconnection", () => {
     expect(s0.closedByClient).toBe(false);
     expect(sockets).toHaveLength(1);
 
-    // Lower sequence after sequence 3 must be ignored even with replaced+affectsCurrentPage.
+    // Lower or equal sequence after sequence 3 must be ignored even with replaced+affectsCurrentPage.
     emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 2, replaced: true, affectsCurrentPage: true });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 3, replaced: true, affectsCurrentPage: true });
     expect(s0.closedByClient).toBe(false);
     expect(sockets).toHaveLength(1);
 
-    // Ready with replaced: true && affectsCurrentPage: true and higher sequence -> redials OPEN idle socket once.
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 4, replaced: true, affectsCurrentPage: true });
+    // listeners-ready with replaced: true never redials documents; only ready does.
+    emitTauriEvent("mobile-recovery-state", { phase: "listeners-ready", sequence: 4, replaced: true, affectsCurrentPage: true });
+    expect(s0.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // Ready with replaced: true && affectsCurrentPage: true and higher sequence -> versioned redial of OPEN idle socket once.
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 5, replaced: true, affectsCurrentPage: true });
     expect(s0.closedByClient).toBe(true);
     expect(sockets).toHaveLength(2);
+    expect(sockets[1]!.url, "idle replaced redial must stay incremental (versioned)").toContain("version=0");
 
     // A second ready event while the replacement is CONNECTING must NOT cancel it.
     const s1 = sockets[1]!;
-    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 5, replaced: true, affectsCurrentPage: true });
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 6, replaced: true, affectsCurrentPage: true });
     expect(s1.closedByClient).toBe(false);
     expect(sockets).toHaveLength(2);
 

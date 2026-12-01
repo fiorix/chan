@@ -248,15 +248,29 @@ describe("launcher disconnected state UI", () => {
       expect(target.querySelector("[data-disconnected-banner]")?.textContent).toContain("listener bind failed");
       expect(listWs).not.toHaveBeenCalled();
 
-      // Higher sequence listeners-ready with replaced: false reloads registries and clears error,
+      // Higher sequence listeners-ready with replaced: false clears the error
+      // immediately (before the registry reload finishes) and reloads registries
       // without redialing the healthy theme watch.
+      let resolveReload: ((v: []) => void) | null = null;
+      listWs.mockImplementationOnce(
+        () => new Promise<[]>((resolve) => {
+          resolveReload = resolve;
+        }),
+      );
       listeners.get("mobile-recovery-state")?.({
         payload: { phase: "listeners-ready", sequence: 6, affectsCurrentPage: true, gatewayId: null, error: null, replaced: false },
       });
-      await settle();
+      await tick();
+      flushSync();
       expect(listWs).toHaveBeenCalledTimes(1);
-      expect(target.querySelector("[data-disconnected-banner]")).toBeNull();
+      expect(
+        target.querySelector("[data-disconnected-banner]")?.textContent ?? "",
+        "error text must clear before loadLibrary resolves",
+      ).not.toContain("listener bind failed");
       expect(themeSockets(), "listeners-ready with replaced: false must not redial theme watch").toHaveLength(1);
+      resolveReload!([]);
+      await settle();
+      expect(target.querySelector("[data-disconnected-banner]")).toBeNull();
 
       // ready with affectsCurrentPage: true and replaced: false also reloads registries without redialing theme watch.
       listWs.mockClear();

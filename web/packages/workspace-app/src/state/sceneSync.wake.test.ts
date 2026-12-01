@@ -346,4 +346,37 @@ describe("sceneSync narrow post-wake reconnection", () => {
     expect((pushes[0]!.elements as WireElement[]).map((e) => e.id)).toEqual(["stroke-2"]);
     releaseSceneSession(tab.id);
   });
+
+  test("mobile replaced event does not close an open scene socket carrying unbound unresolved claims", () => {
+    const { tab, session, s0, binding } = openAttachedBoundScene("mobile-unbound-unresolved.excalidraw");
+    expect(session.pushScene([elem("stroke-u", 2)])).toBe(true);
+    expect(s0.frames("push")).toHaveLength(1);
+
+    // Unbind canvas before drop so releaseUnaccepted parks stroke-u in unboundClaims.
+    session.unbindCanvas(binding);
+    s0.drop();
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    const s1 = sockets[1]!;
+    s1.open();
+    s1.frame({ type: "hello" });
+    s1.frame({
+      type: "snapshot",
+      version: 1,
+      elements: [],
+      appState: {},
+      files: {},
+      mtime_ns: "1",
+      size: SCENE_BUFFER.length,
+      conflicted: false,
+      cursors: [],
+    });
+
+    // s1 is OPEN and has its snapshot with pushInFlight=false, unacked=null,
+    // queued=null, but pushOutcomeUnresolved=true from unboundClaims.
+    emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 30, replaced: true, affectsCurrentPage: true });
+    expect(s1.closedByClient).toBe(false);
+    expect(sockets).toHaveLength(2);
+    releaseSceneSession(tab.id);
+  });
 });

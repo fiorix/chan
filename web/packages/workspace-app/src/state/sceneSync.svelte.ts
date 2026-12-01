@@ -515,9 +515,9 @@ export class SceneSession {
       return;
     }
     if (this.ws?.readyState !== WebSocket.OPEN || !this.haveSnapshot) return;
-    if (this.pushInFlight || this.pushOutcomeUnresolved || this.unacked !== null || this.queued !== null) {
-      return;
-    }
+    // Every in-flight, unacked, queued, or unbound-replay stroke sets
+    // pushOutcomeUnresolved; never close until answered or dropped.
+    if (this.pushOutcomeUnresolved) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();

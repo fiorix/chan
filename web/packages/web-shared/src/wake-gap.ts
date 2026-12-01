@@ -110,10 +110,12 @@ let disposeSharedResume: (() => void) | null = null;
 
 function notifySharedResume(): void {
   for (const cb of [...sharedResumeListeners]) {
-    try {
-      cb();
-    } catch (err) {
-      console.error("[chan] resume wake listener failed", err);
+    if (sharedResumeListeners.has(cb)) {
+      try {
+        cb();
+      } catch (err) {
+        console.error("[chan] resume wake listener failed", err);
+      }
     }
   }
 }
@@ -143,7 +145,7 @@ export function installResumeWakeListeners(
   }
   return () => {
     sharedResumeListeners.delete(onWake);
-    if (sharedResumeListeners.size === 0 && disposeSharedResume !== null) {
+    if (!sharedResumeListeners.size && disposeSharedResume) {
       const dispose = disposeSharedResume;
       disposeSharedResume = null;
       dispose();
