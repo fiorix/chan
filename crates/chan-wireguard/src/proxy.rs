@@ -5789,4 +5789,326 @@ mod tests {
         drop(all);
         assert_eq!(proxy.available_permits_for_test(), MAX_CONNECTIONS - 1);
     }
+
+    async fn open_tunnel_connect_pair(
+        proxy: &ConnectProxy,
+        tunnel_listener: &mut crate::Listener,
+        peer_tunnel: &Tunnel,
+    ) -> (TcpStream, crate::Stream) {
+        let mut client =
+            send_connect(proxy, &format!("gw.invalid:{}", tunnel_listener.port())).await;
+        let (head, server) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut client), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        let mut server = server.unwrap();
+        settled_ping(&mut client, &mut server, peer_tunnel).await;
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn clock_jump_ten_minutes_preserves_live_tunnel_stream() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, mut server) =
+            open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+        // One 10-minute jump with no polls in between must not abort the live stream.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+
+        // At least one keepalive probe is sent and answered after the jump.
+        let status = a.status();
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+        wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn clock_jump_three_hours_preserves_live_tunnel_stream() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, mut server) =
+            open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+        // One 3-hour jump with no polls in between must not abort the live stream.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(3 * 3600)).await;
+
+        let status = a.status();
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+        wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn clock_jump_ten_minutes_with_vanished_peer_frees_slot_only_after_unanswered_probes() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let waiting_target = TcpListener::bind(loopback()).await.unwrap();
+        let waiting_addr = waiting_target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        proxy.wait_accept_entries_for_test(1).await;
+        let (mut c1, _s1) = open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+        proxy.wait_accept_entries_for_test(2).await;
+        let held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 2) as u32)
+            .expect("remaining connection permits must be available");
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        let (mut c2, _s2) = open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+
+        relay.set_online(false);
+        let accepted_before = proxy.accepted_count_for_test();
+        let mut waiting_client = send_connect(&proxy, &waiting_addr).await;
+
+        // A 10-minute jump in one step must not abort the vanished streams yet.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            0,
+            "vanished streams must not abort immediately at a clock jump"
+        );
+        assert_eq!(proxy.accepted_count_for_test(), accepted_before);
+        assert!(
+            timeout(Duration::from_millis(50), waiting_target.accept())
+                .await
+                .is_err(),
+            "waiting connection must stay blocked immediately after the jump"
+        );
+
+        // Advance 4 minutes of polled time after the jump: probes leave and go
+        // unanswered, and the slots remain held until the 5-minute mark.
+        for _ in 0..4 {
+            let dropped_before = relay.dropped_from_a();
+            crate::stack::advance_and_poll_for_test(Duration::from_secs(60)).await;
+            relay.wait_dropped_from_a_past(dropped_before).await;
+        }
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        assert_eq!(proxy.accepted_count_for_test(), accepted_before);
+        assert!(timeout(Duration::from_millis(50), waiting_target.accept())
+            .await
+            .is_err());
+
+        // Past 5 minutes of polled time after the jump, the unanswered probes
+        // reap both slots and the waiting connection is served.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(65)).await;
+        ended(&mut c1).await;
+        ended(&mut c2).await;
+
+        let (mut waiting_server, _) = timeout(WAIT, waiting_target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let waiting_head = timeout(WAIT, read_head(&mut waiting_client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&waiting_head), 200);
+        ping(&mut waiting_client, &mut waiting_server).await;
+
+        drop((waiting_client, waiting_server, held));
+        let all = timeout(
+            WAIT,
+            proxy.acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(all);
+        assert_eq!(proxy.available_permits_for_test(), MAX_CONNECTIONS - 1);
+    }
+
+    #[tokio::test]
+    async fn vanished_peer_frees_slot_under_real_driver_poll_schedule_after_jump() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let waiting_target = TcpListener::bind(loopback()).await.unwrap();
+        let waiting_addr = waiting_target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        proxy.wait_accept_entries_for_test(1).await;
+        let (mut c1, _s1) = open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+        proxy.wait_accept_entries_for_test(2).await;
+        let held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 2) as u32)
+            .expect("remaining connection permits must be available");
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        let (mut c2, _s2) = open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+
+        relay.set_online(false);
+        let accepted_before = proxy.accepted_count_for_test();
+        let mut waiting_client = send_connect(&proxy, &waiting_addr).await;
+
+        // First a 10-minute freeze jump: must not abort on wake.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        assert_eq!(proxy.accepted_count_for_test(), accepted_before);
+
+        // Drive polls at the driver's normal 250 ms tick cadence for 4 minutes
+        // (960 ticks = 240 s): probes leave, slots stay held until 5 minutes.
+        let dropped_after_jump = relay.dropped_from_a();
+        for _ in 0..960 {
+            crate::stack::advance_and_poll_for_test(TICK).await;
+        }
+        relay.wait_dropped_from_a_past(dropped_after_jump + 3).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        assert_eq!(proxy.accepted_count_for_test(), accepted_before);
+        assert!(timeout(Duration::from_millis(50), waiting_target.accept())
+            .await
+            .is_err());
+
+        // Continue at the same 250 ms poll cadence past 5 minutes (+260 ticks = +65 s).
+        for _ in 0..260 {
+            crate::stack::advance_and_poll_for_test(TICK).await;
+        }
+        ended(&mut c1).await;
+        ended(&mut c2).await;
+
+        let (mut waiting_server, _) = timeout(WAIT, waiting_target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let waiting_head = timeout(WAIT, read_head(&mut waiting_client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&waiting_head), 200);
+        ping(&mut waiting_client, &mut waiting_server).await;
+
+        drop((waiting_client, waiting_server, held));
+        let all = timeout(
+            WAIT,
+            proxy.acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(all);
+        assert_eq!(proxy.available_permits_for_test(), MAX_CONNECTIONS - 1);
+    }
+
+    #[tokio::test]
+    async fn two_back_to_back_clock_jumps_preserve_live_tunnel_stream() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, mut server) =
+            open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+        // Two successive multi-minute/multi-hour jumps with no traffic or ACK between.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(3 * 3600)).await;
+
+        let status = a.status();
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+        wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn clock_jump_with_data_in_flight_retransmits_and_delivers() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, mut server) =
+            open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+        // Drop the initial transmission so payload sits unacknowledged in flight.
+        let dropped_before = relay.dropped_from_a();
+        relay.set_online(false);
+        client.write_all(b"retransmit-me").await.unwrap();
+        relay.wait_dropped_from_a_past(dropped_before).await;
+
+        // Restore the tunnel and jump the clock by 10 minutes in one step:
+        // smoltcp must retransmit rather than abort the connection.
+        relay.set_online(true);
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(600)).await;
+
+        let mut got = [0u8; 13];
+        timeout(WAIT, server.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"retransmit-me");
+
+        server.write_all(b"delivered").await.unwrap();
+        let mut reply = [0u8; 9];
+        timeout(WAIT, client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"delivered");
+    }
 }
