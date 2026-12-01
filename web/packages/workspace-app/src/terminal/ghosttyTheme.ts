@@ -11,9 +11,7 @@
 
 import type { ITheme, Terminal } from "@chan/ghostty-web-ng";
 
-/// Switches `term` to `theme`. False when the terminal is not open: the
-/// widget then only holds the theme, for `open()` to use.
-export function applyGhosttyTheme(term: Terminal, theme: ITheme): boolean {
+/// Switches `term` to `theme`; an unopened terminal holds it for `open()`.
+export function applyGhosttyTheme(term: Terminal, theme: ITheme): void {
   term.setTheme(theme);
-  return term.core !== undefined;
 }

@@ -6,8 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Chan for Android can be built and installed locally.** The app connects to a Chan gateway, signs in through the browser, shows its computers and opens remote devservers in a WebView through the mobile tunnel. It trusts the certificate authorities enabled on the device alongside Chan's bundled roots (not user-added ones), stores the gateway token in Android's Keystore-backed private storage, keeps remote session cookies scoped to their host, and uses Android Back to return to Computers. A browser sign-in finishes when it returns to the app in the background. The terminal has a mobile key bar, follows the soft keyboard, and keeps Ctrl and Alt latched through keyboard composition. There is no app-store publication; Android builds are local.
+
+### Changed
+
+- **The iOS and Android apps share the same mobile connection and navigation behavior.** A stale computer-list response no longer replaces a newer live update, a lost transport cancels its watch, and repeated reconnect attempts back off. Closing a remote window is tied to the devserver that opened it; Back uses the page's recorded navigation, and a failed page stop still returns to Computers. Computers also keeps the local machine visible when opened in a phone browser on a devserver.
+- **The AUR desktop recipe no longer builds a separate debug-symbol package.** Dropping it keeps the build's peak memory under 12 GiB, so `chan-desktop` builds on a 16 GiB machine instead of being killed for running out of memory.
+- **Linux AppImages are built with pinned, checksum-verified bundling tools and runtime.** The release build checks the bundled desktop entries and verifies the tools and runtime inside each finished AppImage before signing it.
+
 ### Fixed
 
+- **AppImage commands and links no longer pass bundled library paths to host programs.** The AppImage's `chan`, `cs` and file-opening commands restore the caller's loader paths before running, and links from the editor, dashboard and About page use the host's browser or handler through a scheme-limited opener. A newer page in an older desktop can use the older opener only when the new command is unavailable; failed opens and refused links still show the clipboard notice. The AppImage also uses a consistent desktop identity for Linux launchers.
+- **A devserver started from an AppImage works under systemd when FUSE is unavailable.** The extracted AppImage's server reports its own readiness and sends the unit's watchdog heartbeat; stopping the unit signals the server and waits for it to exit. If its runtime parent disappears before readiness, the server exits instead of continuing outside the unit.
 - **Terminals behave correctly after the devserver restarts.** A terminal no longer keeps the previous program's keyboard settings, so keys such as Shift+Enter and Ctrl+Enter are no longer sent the way an exited program asked for. When a restore could not keep all of a terminal's output, reconnecting no longer draws the old output over the screen you already had, rows that could not be kept are cleared, and a notice marks where output was lost. If a program that changed the keyboard settings is still running when its tab is reopened after such a restore, those settings are reset: Shift+Enter then sends a plain newline and Ctrl/Cmd+Enter a plain return until the program sets them again. A program that exited while the restore was losing output can, in rare cases, leave its full-screen keyboard settings active for the next full-screen program.
 
 ## [v0.136.0] - 2026-11-29

@@ -3,7 +3,7 @@
 import { describe, expect, test, vi } from "vitest";
 import {
   handleTerminalClipboardChord,
-  terminalClipboardKeyHandlerResult,
+  isTerminalCopyChord,
 } from "../terminal/clipboardChord";
 
 type GhosttyChordResult = {
@@ -23,11 +23,8 @@ function dispatchGhosttyClipboardChord(
     const matched = handleTerminalClipboardChord(event, { os, copySelection });
     if (!matched) return;
 
-    const chanResult = terminalClipboardKeyHandlerResult(event, os);
-    // This is the widget's custom-key-handler contract: true claims the
-    // key, which the widget then neither sends nor default-prevents.
-    // TerminalTab passes the inverse of chanResult to that handler.
-    ghosttyClaimed = !chanResult;
+    // The widget skips a claimed copy and leaves native paste untouched.
+    ghosttyClaimed = isTerminalCopyChord(event, os);
   });
 
   const event = new KeyboardEvent("keydown", {
