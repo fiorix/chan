@@ -49,17 +49,31 @@ const INBOUND_CAPACITY: usize = 256;
 /// otherwise pin the socket and its port forever.
 const LINGER: Duration = Duration::from_secs(15);
 
-/// Longest elapsed gap between two stack polls that counts as real time for
-/// smoltcp's TCP timers. The driver polls at least every 250 ms while running,
-/// and smoltcp's longest idle keepalive interval is 60 s, so a gap past 75 s
-/// means the process was frozen rather than polling a silent peer.
-const JUMP_THRESHOLD: Duration = Duration::from_secs(75);
-
-/// Virtual advance fed to smoltcp when a poll wakes across a gap wider than
-/// `JUMP_THRESHOLD`. Matching smoltcp's 1 s minimum RTO retransmits any
-/// in-flight data or SYN on the wake poll while leaving live streams to prove
-/// liveness through polled keepalive probes rather than aborting on wake.
-const JUMP_STEP: Duration = Duration::from_secs(1);
+/// Maximum advance one poll may add to smoltcp's monotonic clock.
+///
+/// The driver polls at least every 250 ms (`TICK`) while running, so a 2 s cap
+/// gives 8x headroom over normal ticks and is not reached during ordinary busy
+/// execution. Any poll gap wider than 2 s advances the stack clock by 2 s:
+/// - Keepalive (60 s) and abort timeout (300 s): run at wall time while polls
+///   stay <= 2 s apart; under severe starvation with wider poll gaps they
+///   stretch by `gap / 2 s` (for example 1.5x at 3 s polls), and repeated
+///   unanswered freeze-and-poll cycles require 150 cycles (300 s of capped
+///   polled time) before aborting rather than letting frozen wall time reap a
+///   live stream.
+/// - Retransmission timer (1 s initial/minimum RTO, 60 s max): unaffected while
+///   polls stay <= 2 s apart; on wake from any freeze > 2 s, advancing 2 s
+///   triggers immediate retransmission of an unacked segment or SYN on the wake
+///   poll (and bounds a buffered ACK's RTT sample to 2 s); even at wider load
+///   gaps the 1 s initial and 2 s first-backoff RTOs fire on the next poll
+///   while later backed-off RTOs stretch by `gap / 2 s`.
+/// - Delayed ACK (10 ms default): far below 2 s, so normal scheduling is
+///   unchanged and any stall or freeze >= 10 ms flushes the ACK on wake.
+/// - `poll_delay`: computed from smoltcp's bounded clock (`poll_at - now`), so
+///   it matches wall time while running and schedules the remaining polled wait
+///   after a freeze instead of expiring immediately.
+/// - `LINGER` (15 s in `reap`): stays on `Instant::now()` directly and is
+///   unaffected by this cap.
+const MAX_POLL_STEP: Duration = Duration::from_secs(2);
 
 const EPHEMERAL_FIRST: u16 = 49152;
 const EPHEMERAL_COUNT: u32 = u16::MAX as u32 - EPHEMERAL_FIRST as u32 + 1;
@@ -257,31 +271,24 @@ impl Stack {
         })
     }
 
-    /// Advance smoltcp's monotonic clock from the last poll. Gaps past
-    /// `JUMP_THRESHOLD` come from a process freeze or sleep without polls and
-    /// advance by `JUMP_STEP` instead of the raw jump, so TCP inactivity
-    /// timeouts count polled silence rather than suspended wall time.
+    /// Advance smoltcp's monotonic clock from the last poll, capping each
+    /// poll's advance at `MAX_POLL_STEP` so TCP timers count polled time rather
+    /// than unpolled freeze gaps.
     fn advance_clock(&mut self) -> StackInstant {
         self.advance_clock_at(Instant::now())
     }
 
     fn advance_clock_at(&mut self, raw_now: Instant) -> StackInstant {
-        let real_delta = raw_now.saturating_duration_since(self.last_raw);
+        let delta = raw_now.saturating_duration_since(self.last_raw);
         self.last_raw = raw_now;
         #[cfg(test)]
         let delta = {
             let offset_now = test_clock::current();
             let offset_delta = offset_now.saturating_sub(self.last_test_offset);
             self.last_test_offset = offset_now;
-            real_delta.saturating_add(offset_delta)
+            delta.saturating_add(offset_delta)
         };
-        #[cfg(not(test))]
-        let delta = real_delta;
-        let step = if delta > JUMP_THRESHOLD {
-            JUMP_STEP
-        } else {
-            delta
-        };
+        let step = delta.min(MAX_POLL_STEP);
         self.stack_time = self.stack_time.saturating_add(step);
         let micros = i64::try_from(self.stack_time.as_micros()).unwrap_or(i64::MAX);
         StackInstant::from_micros(micros)
