@@ -63,7 +63,7 @@ import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
 import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
-import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
+import { closeTab, consumeLastMovedOutSession, hasAnyTab, isTerminalMoving, layout, markTerminalMovingOut, removeExplicitlyClosedTerminalTab, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
@@ -74,6 +74,7 @@ import {
   discardWindowSession,
   onWatchEvent,
   persistLayoutToHash,
+  scheduleSessionSave,
   stopSessionSyncRefetch,
   ui,
 } from "./state/store.svelte";
@@ -411,6 +412,158 @@ describe("a close the desktop refuses on chan's last shown window", () => {
     expect(discard.calls).toEqual([[]]);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
     expect(ask.invocationCallOrder[0]).toBeLessThan(discard.invocationCallOrder[0]!);
+  });
+});
+
+describe("closing the last empty pane", () => {
+  const REFUSAL = "Show another window before closing chan's last shown window.";
+  const CLOSES: [way: string, go: () => void][] = [
+    ["Cmd+W", () => hostCommand("app.tab.close")],
+    ["Cmd+Shift+W", () => hostCommand("app.window.close")],
+    ["Ctrl+D keydown", () => { expect(press({ key: "d", code: "KeyD", ctrlKey: true }).defaultPrevented).toBe(true); }],
+  ];
+
+  async function drain(): Promise<void> {
+    for (let i = 0; i < 10; i++) await settle();
+  }
+
+  afterEach(() => {
+    vi.mocked(closeWindowRefusal).mockReset().mockResolvedValue(null);
+    consumeLastMovedOutSession();
+  });
+
+  test.each(CLOSES)("%s waits for a refusal, keeps the empty window open and can still save", async (_way, go) => {
+    let answer!: (value: string | null) => void;
+    vi.mocked(closeWindowRefusal).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const requests = recordRequests();
+    // Queue the empty-window effect in the same turn as the explicit close.
+    // It must stay out while the native guard is pending and after refusal.
+    caps.workspace = false;
+    ui.terminalArmed = true;
+    resetLayout([]);
+    go();
+    await drain();
+
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requests.filter((r) => r.method === "DELETE" && r.path === "/api/session")).toEqual([]);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+    answer(REFUSAL);
+    await drain();
+
+    expect(ui.status).toBe(REFUSAL);
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requests.filter((r) => r.method === "DELETE" && r.path === "/api/session")).toEqual([]);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    resetLayout([fileTab({ id: "after-refusal", path: "after-refusal.md" })]);
+    await settle();
+    scheduleSessionSave();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(requests.some((r) => r.method === "PUT" && r.path === "/api/session")).toBe(true);
+
+    // A refusal releases the in-flight guard for the next explicit close.
+    resetLayout([]);
+    go();
+    await drain();
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(2);
+    expect(requests.filter((r) => r.method === "DELETE" && r.path === "/api/session")).toHaveLength(1);
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(CLOSES)("%s asks once and discards before closing when allowed", async (_way, go) => {
+    const events: string[] = [];
+    vi.mocked(closeWindowRefusal).mockImplementationOnce(async () => { events.push("guard"); return null; });
+    vi.mocked(requestCloseWindow).mockImplementationOnce(async () => { events.push("close"); });
+    const requests = recordRequests((request) => {
+      if (request.method === "DELETE" && request.path === "/api/session") events.push("discard");
+      return json({});
+    });
+    caps.workspace = false;
+    ui.terminalArmed = true;
+    resetLayout([]);
+    go();
+    await drain();
+
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["guard", "discard", "close"]);
+    expect(requests.find((r) => r.method === "DELETE")?.query.has("moved")).toBe(false);
+    expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(["sess-moved", undefined])("captures the moved session %s before waiting for the guard and waits for its DELETE", async (session) => {
+    const pane = resetLayout([terminalTab({ id: "moving", terminalSessionId: session })]);
+    markTerminalMovingOut("moving");
+    await closeTab(pane.id, "moving", { force: true });
+    isTerminalMoving("moving");
+    await settle();
+    let answer!: (value: string | null) => void;
+    let deleted!: () => void;
+    vi.mocked(closeWindowRefusal).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const requests = recordRequests((request) => {
+      if (request.method === "DELETE" && request.path === "/api/session") {
+        return new Promise((resolve) => { deleted = () => resolve(json({})); });
+      }
+      return json({});
+    });
+    try {
+      hostCommand("app.tab.close");
+      expect(consumeLastMovedOutSession()).toBeNull();
+      await drain();
+      expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+      expect(requests.filter((r) => r.method === "DELETE")).toEqual([]);
+      answer(null);
+      await drain();
+      const deletes = requests.filter((r) => r.method === "DELETE" && r.path === "/api/session");
+      expect(deletes).toHaveLength(1);
+      expect(deletes[0]!.query.get("moved")).toBe("1");
+      expect(deletes[0]!.query.get("session")).toBe(session ?? null);
+      expect(requestCloseWindow).not.toHaveBeenCalled();
+      deleted();
+      await drain();
+      expect(requestCloseWindow).toHaveBeenCalledTimes(1);
+    } finally {
+      answer?.(null);
+      await drain();
+      deleted?.();
+      await drain();
+    }
+  });
+
+  test("a refused Close pane on an already empty armed window cannot close in finally", async () => {
+    vi.mocked(closeWindowRefusal).mockResolvedValueOnce(REFUSAL);
+    const requests = recordRequests();
+    caps.workspace = false;
+    ui.terminalArmed = true;
+    resetLayout([]);
+    hostCommand("app.pane.kill");
+    await drain();
+
+    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
+    expect(ui.status).toBe(REFUSAL);
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requests.filter((r) => r.method === "DELETE" && r.path === "/api/session")).toEqual([]);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    resetLayout([fileTab({ id: "after-refusal", path: "after-refusal.md" })]);
+    await settle();
+    scheduleSessionSave();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(requests.some((r) => r.method === "PUT" && r.path === "/api/session")).toBe(true);
+  });
+
+  test("browser empty-pane tab close and Ctrl+D remain unhandled", async () => {
+    host.desktop = false;
+    resetLayout([]);
+    await settle();
+    const requests = recordRequests();
+    hostCommand("app.tab.close");
+    expect(press({ key: "d", code: "KeyD", ctrlKey: true }).defaultPrevented).toBe(false);
+    await drain();
+    expect(closeWindowRefusal).not.toHaveBeenCalled();
+    expect(discardWindowSession).not.toHaveBeenCalled();
+    expect(requests.filter((r) => r.method === "DELETE")).toEqual([]);
+    expect(requestCloseWindow).not.toHaveBeenCalled();
   });
 });
 

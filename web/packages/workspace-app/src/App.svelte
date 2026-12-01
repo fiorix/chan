@@ -1447,11 +1447,13 @@
   async function killActivePaneAsync(opts?: { force?: boolean }): Promise<void> {
     const paneId = layout.activePaneId;
     const wasOnlyPane = leafPaneCount() <= 1;
+    let refused = false;
     if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
         const refusal = await closeWindowRefusal();
         if (refusal) {
+          refused = true;
           setTransientStatus(refusal);
           return;
         }
@@ -1476,9 +1478,9 @@
           // The empty-window effect skips transitions while any last-pane
           // close is in flight so it cannot double-close alongside
           // closeWindowFromLastPane. Re-check once the last one ends in case
-          // the window emptied under a prompt or refusal without starting a
-          // close.
-          if (!started && shouldCloseEmptiedStandaloneDesktopWindow()) {
+          // the window emptied under a cancelled prompt without starting a
+          // close. A native refusal must leave the window open.
+          if (!started && !refused && shouldCloseEmptiedStandaloneDesktopWindow()) {
             void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
           }
         }
@@ -1487,6 +1489,24 @@
   }
   function killActivePane(opts?: { force?: boolean }): void {
     void killActivePaneAsync(opts);
+  }
+  async function closeEmptyPaneWindow(): Promise<void> {
+    // Capture the close's move-out intent before yielding to the native guard.
+    // The empty-window effect must not discard while that answer is pending.
+    const movedOut = consumeLastMovedOutSession();
+    lastPaneCloseInFlight += 1;
+    try {
+      const refusal = await closeWindowRefusal();
+      if (refusal) {
+        setTransientStatus(refusal);
+        return;
+      }
+      lastPaneCloseStartedWindow = true;
+      await closeEmptiedWindow({ movedOut });
+    } finally {
+      lastPaneCloseInFlight -= 1;
+      if (lastPaneCloseInFlight === 0) lastPaneCloseStartedWindow = false;
+    }
   }
   function closeActiveEmptyPane(): boolean {
     const p = activePane();
@@ -1509,7 +1529,7 @@
         // must survive in the target window). (Restored-empty windows survive a
         // RESTART via the persisted record + the native-close bury, not by
         // blocking this explicit close.)
-        void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+        void closeEmptyPaneWindow();
         return true;
       }
       return false;
