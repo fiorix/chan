@@ -119,7 +119,11 @@ async fn serve_tunnel_control(mut socket: WebSocket, attach: ControlAttach) {
                 },
                 // The desktop hung up: the plain `attach` drop below reports
                 // desktop-gone to the blocked command.
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                Some(Ok(Message::Close(_))) => {
+                    super::flush_client_close(&mut socket).await;
+                    return;
+                }
+                None | Some(Err(_)) => return,
                 // Binary is not part of the control contract; ping/pong are
                 // answered by axum itself.
                 Some(Ok(_)) => {}
