@@ -13,7 +13,7 @@ vi.mock("../api/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/desktop")>()),
   hideWindowFromCloseConfirm: vi.fn(async (): Promise<string | null> => null),
   closeWindowRefusal: vi.fn(async (): Promise<string | null> => null),
-  requestCloseWindow: vi.fn(async () => {}),
+  requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
 }));
 
 vi.mock("../state/store.svelte", async (importOriginal) => ({

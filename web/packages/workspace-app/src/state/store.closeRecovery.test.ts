@@ -122,3 +122,17 @@ test("a pre-discard write settling after recovery does not repeat the DELETE", a
   expect(count("PUT")).toBe(2);
   expect(stored).not.toBeNull();
 });
+
+test.each([false, true])("an empty recovered window does not repeat its discard before the next edit (delayed DELETE: %s)", async (delayed) => {
+  resetLayout([]);
+  delayDelete = delayed;
+  await closeEmptiedWindow({ movedOut: null });
+  holdDelete?.();
+  delayDelete = false;
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("DELETE")).toBe(1);
+  resetLayout([fileTab()]);
+  await save();
+  expect(count("PUT")).toBe(1);
+  expect(stored).not.toBeNull();
+});

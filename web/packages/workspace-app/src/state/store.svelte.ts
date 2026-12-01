@@ -4705,7 +4705,7 @@ export function discardWindowSession(opts?: {
     // unless another discard superseded this one, so its late answer cannot
     // leave the live window without a record.
     if (!sessionDiscarded && sessionDiscardGeneration === generation) {
-      seedSessionSnapshot(null);
+      seedSessionSnapshot(serializeSession() ? null : "");
       scheduleSessionSave();
     }
   });
@@ -4817,7 +4817,8 @@ export function recoverFailedWindowClose(reason: string): void {
   // PUT recreates the record deleted by the discard: the server has no
   // tombstone, and a still-open window needs its layout saved again.
   sessionDiscarded = false;
-  seedSessionSnapshot(null);
+  // An empty layout already has no record; only a new edit should write it.
+  seedSessionSnapshot(serializeSession() ? null : "");
   persistStateToHash();
   scheduleSessionSave();
   setTransientStatus(`Window could not be closed: ${reason}; its terminals may have ended; saving continues.`);
