@@ -1364,22 +1364,31 @@ async function run() {
                 const ctrlBtn = [...document.querySelectorAll('.mobile-terminal-bar button[data-mobile-key="ctrl"]')].find(
                     (el) => getComputedStyle(el).visibility !== "hidden",
                 );
+                const ae = document.activeElement;
+                const aeCs = ae ? getComputedStyle(ae) : null;
                 return {
-                    activeTag: document.activeElement?.tagName ?? null,
-                    activeClass: document.activeElement?.className || "",
+                    activeTag: ae?.tagName ?? null,
+                    activeClass: ae?.className || "",
+                    activeTextareaVisible:
+                        ae?.tagName === "TEXTAREA" &&
+                        Boolean(aeCs && aeCs.visibility !== "hidden" && aeCs.display !== "none"),
                     hasFocus: document.hasFocus(),
                     visibleBarMounted: Boolean(ctrlBtn),
                     ctrlLatchMode: ctrlBtn?.getAttribute("data-latch-mode") ?? null,
                 };
             })()`);
             imeObs.afterTabSwitchMInputShown = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
-            if (imeObs.afterTabSwitchActiveElement.activeTag !== "TEXTAREA") {
-                imeObs.o11RefocusedAfterSwitch = true;
-                await focusTextarea();
-                await sleep(100);
-            } else {
-                imeObs.o11RefocusedAfterSwitch = false;
-            }
+            imeObs.o11RefocusedAfterSwitch = false;
+            assert.equal(
+                imeObs.afterTabSwitchActiveElement.activeTag,
+                "TEXTAREA",
+                `O11 tab switch must focus terminal <textarea> without script refocusing (got ${JSON.stringify(imeObs.afterTabSwitchActiveElement)})`,
+            );
+            assert.equal(
+                imeObs.afterTabSwitchActiveElement.activeTextareaVisible,
+                true,
+                `O11 focused <textarea> must belong to the visible active tab (got ${JSON.stringify(imeObs.afterTabSwitchActiveElement)})`,
+            );
             await cdp.imeSetComposition("a");
             await sleep(100);
             await cdp.imeSetComposition("b");
@@ -1403,7 +1412,118 @@ async function run() {
             })()`);
             imeObs.domEvents = await cdp.evalJson("window.__u10ImeLog || []");
 
-            return `captured GboardTap(6720)+O2/O3/O5/O7/O8/O9/O11 n3_residue=${JSON.stringify(imeObs.n3TextareaValueAfterCommit)}`;
+            // Non-gating observation: hide the soft keyboard with Android Back (rather
+            // than the in-app Hide keyboard button), then background and resume the app
+            // to record whether Android WebView restores the soft keyboard on resume.
+            const readTermDomState = () =>
+                cdp.evalJson(`(() => {
+                    const ae = document.activeElement;
+                    const ctrlBtn = [...document.querySelectorAll('.mobile-terminal-bar button[data-mobile-key="ctrl"]')].find(
+                        (el) => getComputedStyle(el).visibility !== "hidden",
+                    );
+                    return {
+                        activeTag: ae?.tagName ?? null,
+                        activeClass: ae?.className || "",
+                        hasFocus: document.hasFocus(),
+                        visibilityState: document.visibilityState,
+                        innerHeight: window.innerHeight,
+                        barMounted: Boolean(ctrlBtn),
+                    };
+                })()`);
+
+            let imBeforeBack = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+            if (!imBeforeBack.mInputShown) {
+                assert.ok(probes.terminalTap, "terminal tap coordinates missing before Android Back hide observation");
+                adb.shell(`input tap ${probes.terminalTap.x} ${probes.terminalTap.y}`);
+                imBeforeBack = await waitUntil(
+                    async () => {
+                        const st = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+                        if (!st.mInputShown) return null;
+                        const vp = await probeViewportAndInsets(cdp);
+                        return vp.innerHeight < closedHeight - 150 ? st : null;
+                    },
+                    { label: "Gboard open before Android Back hide observation", timeoutMs: 12_000 },
+                );
+                await sleep(300);
+            }
+            const domBeforeBack = await readTermDomState();
+
+            adb.shell("input keyevent KEYCODE_BACK");
+            const imAfterBack = await waitUntil(
+                async () => {
+                    const st = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+                    if (st.mInputShown) return null;
+                    const vp = await probeViewportAndInsets(cdp);
+                    return vp.innerHeight >= closedHeight - 40 ? st : null;
+                },
+                { label: "Gboard hidden via Android Back", timeoutMs: 10_000 },
+            );
+            await sleep(300);
+            const domAfterBack = await readTermDomState();
+            adb.screencap(join(shotsDir, "leg7b-back-hidden.png"));
+
+            adb.shell("input keyevent KEYCODE_HOME");
+            const focusWhileBg = await waitUntil(
+                async () => {
+                    const nf = probeNativeFocusState(adb);
+                    return nf.mCurrentFocus && !isMainActivityFocused(nf.mCurrentFocus) ? nf : null;
+                },
+                { label: "MainActivity backgrounded via Home", timeoutMs: 10_000 },
+            );
+            await sleep(800);
+            const imWhileBg = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+            let bgVisibility = null;
+            try {
+                bgVisibility = await cdp.evalJson("document.visibilityState");
+            } catch {
+                bgVisibility = "eval-unavailable";
+            }
+
+            adb.shell(`am start -W -n ${MAIN_ACTIVITY}`);
+            const focusAfterResume = await waitUntil(
+                async () => {
+                    const nf = probeNativeFocusState(adb);
+                    return isMainActivityFocused(nf.mCurrentFocus) ? nf : null;
+                },
+                { label: "MainActivity foreground focus after resume", timeoutMs: 12_000 },
+            );
+            await cdp.waitForCondition('document.visibilityState === "visible"', {
+                label: "WebView document.visibilityState visible after resume",
+                timeoutMs: 8_000,
+            });
+            await sleep(1_500);
+            const imAfterResume = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+            const domAfterResume = await readTermDomState();
+            adb.screencap(join(shotsDir, "leg7b-back-hide-resumed.png"));
+
+            imeObs.backHideResume = {
+                beforeBack: { ...imBeforeBack, ...domBeforeBack },
+                afterBack: { ...imAfterBack, ...domAfterBack },
+                whileBackgrounded: {
+                    mCurrentFocus: focusWhileBg.mCurrentFocus,
+                    mInputShown: imWhileBg.mInputShown,
+                    visibilityState: bgVisibility,
+                },
+                afterResume: {
+                    mCurrentFocus: focusAfterResume.mCurrentFocus,
+                    ...imAfterResume,
+                    ...domAfterResume,
+                    keyboardReturned: Boolean(imAfterResume.mInputShown),
+                },
+            };
+
+            if (imAfterResume.mInputShown) {
+                adb.shell("input keyevent KEYCODE_BACK");
+                await waitUntil(
+                    async () => {
+                        const st = parseInputMethodState(adb.shell("dumpsys input_method", { allowFail: true }));
+                        return !st.mInputShown ? true : null;
+                    },
+                    { label: "dismiss Gboard after back-hide/resume observation", timeoutMs: 8_000 },
+                );
+            }
+
+            return `captured GboardTap(6720)+O2/O3/O5/O7/O8/O9/O11(no-refocus) n3_residue=${JSON.stringify(imeObs.n3TextareaValueAfterCommit)} back_hide_resume_kbd=${imAfterResume.mInputShown}`;
         });
 
         // Leg 7c: Chrome-on-Android F1 devserver launcher check.
