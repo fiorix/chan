@@ -1,0 +1,318 @@
+// @vitest-environment jsdom
+
+// Real FileEditorTab remount tests (source <-> wysiwyg toggle and pane move via
+// FileEditorTab's memoized docExtensions) while a document session is waiting
+// for a fresh dial's initial snapshot.
+
+import { ChangeSet } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { mount, tick, unmount } from "svelte";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import FileEditorTab from "./FileEditorTab.svelte";
+import { setSocketFactory } from "../api/transport";
+import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
+import { trackTimers, type TimerTrack } from "../demo/timers";
+import { docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
+import { refreshWorkspace } from "../state/store.svelte";
+import { layout, setMode, type FileTab, type LeafNode } from "../state/tabs.svelte";
+
+class TestResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+Object.defineProperty(window, "matchMedia", {
+  configurable: true,
+  value: (query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() {
+      return false;
+    },
+  }),
+});
+
+class FakeDocSocket {
+  url: string;
+  readyState = 0;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    docSockets.push(this);
+  }
+
+  send(s: string): void {
+    this.sent.push(s);
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+
+  frame(f: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(f) });
+  }
+
+  frames(type?: string): Record<string, unknown>[] {
+    const all = this.sent.map((s) => JSON.parse(s) as Record<string, unknown>);
+    return type === undefined ? all : all.filter((f) => f.type === type);
+  }
+}
+
+const PATH = "notes/remount.md";
+const PANE_A = "pane-a";
+const PANE_B = "pane-b";
+const docSockets: FakeDocSocket[] = [];
+const mounted: Array<Record<string, unknown>> = [];
+let timers: TimerTrack;
+
+function snap(doc: string, version = 0) {
+  return {
+    type: "snapshot",
+    path: PATH,
+    version,
+    doc,
+    dirty: false,
+    mtime_ns: "1000000000",
+    size: doc.length,
+    conflicted: false,
+    cursors: [],
+  };
+}
+
+function editorView(target: HTMLElement): EditorView {
+  const content = target.querySelector<HTMLElement>(".cm-content");
+  if (!content) throw new Error("no .cm-content mounted");
+  const view = EditorView.findFromDOM(content);
+  if (!view) throw new Error("no EditorView found");
+  return view;
+}
+
+function typeAtEnd(view: EditorView, text: string): void {
+  const end = view.state.doc.length;
+  view.dispatch({
+    changes: { from: end, insert: text },
+    selection: { anchor: end + text.length },
+  });
+}
+
+async function settle(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await tick();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+async function ackLastPush(sock: FakeDocSocket, baseVersion: number): Promise<void> {
+  const last = sock.frames("push").at(-1)!;
+  const updates = last.updates as unknown[];
+  sock.frame({ type: "updates", version: baseVersion, updates });
+  sock.frame({ type: "push-ok", version: baseVersion + updates.length });
+  await settle(3);
+}
+
+function makeTab(mode: "source" | "wysiwyg" = "source"): FileTab {
+  return {
+    kind: "file",
+    fileKind: "document",
+    id: "remount-tab",
+    path: PATH,
+    content: "hello",
+    saved: "hello",
+    savedMtime: 1,
+    savedMtimeNs: "1000000000",
+    mode,
+    loading: false,
+    error: null,
+    fileMissing: null,
+    inspectorOpen: false,
+    outlineOpen: false,
+    readMode: false,
+    fsWritable: true,
+    styleToolbarOpen: false,
+    syntaxHighlight: true,
+    highlightTrailingWhitespace: false,
+    codeBlocksCollapsed: false,
+  };
+}
+
+async function mountAttachedTab(mode: "source" | "wysiwyg" = "source") {
+  const seed = makeTab(mode);
+  layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [seed], activeTabId: seed.id } };
+  layout.rootId = PANE_A;
+  layout.activePaneId = PANE_A;
+  const tab = (layout.nodes[PANE_A] as LeafNode).tabs[0] as FileTab;
+  const target = document.body.appendChild(document.createElement("div"));
+  const app = mount(FileEditorTab, { target, props: { tab, active: true, focused: false } });
+  mounted.push(app);
+  await settle();
+
+  expect(docSockets).toHaveLength(1);
+  const s0 = docSockets[0]!;
+  s0.open();
+  s0.frame({ type: "hello" });
+  s0.frame(snap("hello", 0));
+  await settle();
+  expect(tab.doc?.state).toBe("attached");
+  return { tab, target, app, s0 };
+}
+
+function triggerHardResync(sock: FakeDocSocket): FakeDocSocket {
+  const before = docSockets.length;
+  sock.frame({
+    type: "updates",
+    version: 5,
+    updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 5, to: 5, insert: "!" }, 5).toJSON() }],
+  });
+  expect(docSockets).toHaveLength(before + 1);
+  const replacement = docSockets.at(-1)!;
+  expect(replacement.url).not.toContain("version=");
+  return replacement;
+}
+
+beforeEach(async () => {
+  docSockets.length = 0;
+  localStorage.setItem("chan.docsync", "1");
+  timers = trackTimers();
+  installDemoWorkspace({
+    metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 1, textCount: 1 },
+    files: [{ path: PATH, kind: "document", size: 5, mtime: 100, content: "hello" }],
+  });
+  setSocketFactory((url) => new FakeDocSocket(url) as unknown as WebSocket);
+  await refreshWorkspace();
+});
+
+afterEach(async () => {
+  for (const app of mounted.splice(0)) unmount(app);
+  document.body.innerHTML = "";
+  await settle(2);
+  resetDocSyncForTests();
+  setSocketFactory(null);
+  uninstallDemoWorkspace();
+  timers.release();
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
+  test("toggling source -> wysiwyg -> source during the hold mints a fresh extension bundle per mode and preserves remote snapshot text with no push", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    const session = docSessionFor(tab.id)!;
+    const extSpy = vi.spyOn(session, "extension");
+    const replacement = triggerHardResync(s0);
+
+    setMode(tab, "wysiwyg");
+    await settle();
+    expect(extSpy, "mode toggle must mint a fresh collab compartment bundle").toHaveBeenCalledTimes(1);
+    setMode(tab, "source");
+    await settle();
+    expect(extSpy).toHaveBeenCalledTimes(2);
+
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    replacement.frame(snap("Phello", 7));
+    await settle();
+
+    expect(extSpy, "snapshot adoption must not mint extra extension bundles").toHaveBeenCalledTimes(2);
+    expect(editorView(target).state.doc.toString()).toBe("Phello");
+    expect(tab.saved).toBe("Phello");
+    expect(replacement.frames("push")).toHaveLength(0);
+  });
+
+  test("toggling source -> wysiwyg during the hold after typing preserves both remote snapshot and local edit", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    const replacement = triggerHardResync(s0);
+
+    typeAtEnd(editorView(target), "X");
+    await settle();
+    setMode(tab, "wysiwyg");
+    await settle();
+
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(0);
+
+    replacement.frame(snap("Phello", 7));
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 7);
+
+    expect(editorView(target).state.doc.toString()).toBe("PhelloX");
+    expect(tab.saved).toBe("PhelloX");
+  });
+
+  test("typing after toggling source -> wysiwyg during the hold preserves both remote snapshot and local edit", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    const replacement = triggerHardResync(s0);
+
+    setMode(tab, "wysiwyg");
+    await settle();
+
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    typeAtEnd(editorView(target), "X");
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(0);
+
+    replacement.frame(snap("Phello", 7));
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 7);
+
+    expect(editorView(target).state.doc.toString()).toBe("PhelloX");
+    expect(tab.saved).toBe("PhelloX");
+  });
+
+  test("moving FileEditorTab to another pane within release linger during the hold preserves remote snapshot and local edit", async () => {
+    const { tab, target, app, s0 } = await mountAttachedTab("source");
+    const replacement = triggerHardResync(s0);
+
+    typeAtEnd(editorView(target), "X");
+    await settle();
+
+    // Unmount from pane A and mount the same tab in pane B inside the linger window.
+    unmount(app);
+    mounted.splice(mounted.indexOf(app), 1);
+    target.remove();
+    layout.nodes = { [PANE_B]: { kind: "leaf", id: PANE_B, tabs: [tab], activeTabId: tab.id } };
+    layout.rootId = PANE_B;
+    layout.activePaneId = PANE_B;
+    const movedTab = (layout.nodes[PANE_B] as LeafNode).tabs[0] as FileTab;
+    const targetB = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: targetB, props: { tab: movedTab, active: true, focused: false } }));
+    await settle();
+
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(0);
+
+    replacement.frame(snap("Phello", 7));
+    await settle();
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 7);
+
+    expect(editorView(targetB).state.doc.toString()).toBe("PhelloX");
+    expect(movedTab.saved).toBe("PhelloX");
+  });
+});

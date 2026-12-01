@@ -336,6 +336,17 @@ export class DocSession {
   private firstAttachFlushFailed = false;
   private firstAttachUnknownPush = false;
   private snapshotSocket: WebSocket | null = null;
+  /// True on a fresh dial (`version === undefined`) until that socket's
+  /// initial snapshot has been adopted. Holds every pump entry point,
+  /// first-attach judgment, promotion, and flush waiter so edits cannot push
+  /// before snapshot adoption and lose their collab clientID when the snapshot
+  /// lands. Normal remounts (`firstAttachBase === null`) still bind collab
+  /// against the confirmed shadow so the snapshot can three-way rebase them.
+  private awaitingInitialSnapshot = false;
+  /// True when a save during `awaitingInitialSnapshot` withheld the tab's
+  /// classic fallback with no actual unresolved push on the wire, so degrading
+  /// at the snapshot timeout or permanent stop releases that hold-only gate.
+  private holdWithheldSave = false;
   /// Authority-side dirty flag, tracked from snapshot/updates/flush
   /// frames so `flush()` can resolve immediately when there is nothing
   /// unflushed.
@@ -353,6 +364,9 @@ export class DocSession {
   private attachQueued = false;
 
   private pushInFlight = false;
+  /// The socket that sent the currently in-flight push, so an initial or
+  /// mid-session snapshot cannot retire a push owned by this socket.
+  private pushSocket: WebSocket | null = null;
   private pushOutcomeUnresolved = false;
   /// push-stale latch: the authority version our next push must reach
   /// before re-pushing (the missed broadcasts are already in flight on
@@ -533,11 +547,39 @@ export class DocSession {
     }
   }
 
+  /// True while a fresh redial over an already-adopted document is waiting
+  /// for its replacement snapshot. Before the first snapshot no collab state
+  /// exists for a classic PUT to duplicate.
+  isAwaitingRedialSnapshot(): boolean {
+    return this.awaitingInitialSnapshot && this.haveSnapshot;
+  }
+
+  /// Remember that the save hold during `awaitingInitialSnapshot` came from
+  /// the snapshot wait rather than an actual unresolved push on the wire.
+  noteHoldWithheldSave(): void {
+    if (!this.pushOutcomeUnresolved && !this.tab.unresolvedLivePush) {
+      this.holdWithheldSave = true;
+    }
+  }
+
+  /// Release the save gate only when it was withheld for a redial snapshot
+  /// hold rather than an actual unresolved push on the wire. Called on
+  /// terminal transitions (`degrade`, `closed`, `destroy`) and deliberately
+  /// not in `onSocketClosed`: a transient socket drop redials incrementally,
+  /// where letting a classic PUT through would race catch-up.
+  private releaseHoldWithheldSave(): void {
+    if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
+      this.holdWithheldSave = false;
+      clearUnresolvedLiveSave(this.tab);
+    }
+  }
+
   /// Stop the live push pump and consider the classic autosave + CAS
   /// path once any old push is answered. The last flush token is stamped
   /// on the tab. A socket-down degrade heals through background
   /// reconnects; a socket-open degrade heals after a guarded classic save.
   degrade(): void {
+    this.releaseHoldWithheldSave();
     if (this.status === "degraded" || this.status === "off") return;
     this.setStatus("degraded");
   }
@@ -737,6 +779,7 @@ export class DocSession {
 
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
     if (!this.haveSnapshot) return;
+    if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
       if (decision === "hold") return;
@@ -823,7 +866,7 @@ export class DocSession {
   /// snapshot must heal even if the editor binds later (otherwise the
   /// classic PUT path and the collab pump would run side by side).
   private promoteIfChannelUp(): void {
-    if (this.retryStopped) return;
+    if (this.retryStopped || this.awaitingInitialSnapshot) return;
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
     this.setStatus("attached");
   }
@@ -836,6 +879,7 @@ export class DocSession {
 
   private maybePush(): void {
     if (!this.view || !this.collabInstalled) return;
+    if (this.awaitingInitialSnapshot) return;
     // Single-writer discipline: a degraded tab's saves belong to the
     // classic PUT path, so the pump must not keep pushing on a
     // still-open socket (the same edit traveling both channels is the
@@ -848,6 +892,7 @@ export class DocSession {
     const updates = sendableUpdates(this.view.state);
     if (updates.length === 0) return;
     this.pushInFlight = true;
+    this.pushSocket = this.ws;
     this.pushOutcomeUnresolved = true;
     this.tab.lastLivePushText = this.view.state.doc.toString();
     this.send({
@@ -864,6 +909,7 @@ export class DocSession {
   /// the bounded wait while leaving the fallback blocked.
   private clearPushInFlight(outcome: PushSettlement): void {
     this.pushInFlight = false;
+    this.pushSocket = null;
     if (outcome === "settled") {
       this.pushOutcomeUnresolved = false;
       this.tab.unresolvedLivePush = false;
@@ -893,9 +939,11 @@ export class DocSession {
     this.clearReconnectTimer();
     this.clearAttachTimer();
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
+    this.staleLatch = null;
     this.closeSocket();
     this.sawFrameOnSocket = false;
     const version = !fresh && this.haveSnapshot ? this.shadowVersion : undefined;
+    this.awaitingInitialSnapshot = version === undefined;
     let ws: WebSocket;
     try {
       ws = createSocket(docWsUrl(this.path, version));
@@ -1047,12 +1095,14 @@ export class DocSession {
         this.onUpdates(f);
         return;
       case "push-ok":
+        if (this.ws === null || this.pushSocket !== this.ws) return;
         this.tab.authorityVersion = f.version;
         this.clearPushInFlight("settled");
         this.maybePush();
         this.checkFlushWaiters();
         return;
       case "push-stale":
+        if (this.ws === null || this.pushSocket !== this.ws) return;
         this.clearPushInFlight("settled");
         if (this.shadowVersion >= f.version) {
           this.maybePush();
@@ -1122,6 +1172,7 @@ export class DocSession {
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume.
+        this.releaseHoldWithheldSave();
         this.endFirstAttachChoice();
         this.retryStopped = true;
         this.setStatus("off");
@@ -1133,6 +1184,7 @@ export class DocSession {
 
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     const sameSocket = this.ws !== null && this.snapshotSocket === this.ws;
+    const pushOwnedByThisSocket = this.ws !== null && this.pushSocket === this.ws;
     if (f.doc.indexOf("\r") !== -1) {
       // CodeMirror normalizes CR/CRLF on input, so client-side UTF-16
       // offsets would desync from the authority's exact text. Degrade to
@@ -1200,10 +1252,14 @@ export class DocSession {
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
     this.snapshotSocket = this.ws;
-    // A same-socket snapshot precedes this socket's pending push and
-    // cannot settle it. A fresh socket starts a new authority epoch;
-    // the old wait ends without permitting its caller to PUT.
-    if (!sameSocket) {
+    this.awaitingInitialSnapshot = false;
+    const wasHoldWithheld = this.holdWithheldSave;
+    this.holdWithheldSave = false;
+    // A same-socket snapshot or a push owned by this socket precedes or rides
+    // on this socket and cannot be retired by its snapshot. A fresh socket
+    // starts a new authority epoch; only an earlier socket's unresolved push
+    // ends here.
+    if (!sameSocket && !pushOwnedByThisSocket) {
       this.clearPushInFlight("unresolved");
       this.pushOutcomeUnresolved = false;
       this.tab.unresolvedLivePush = false;
@@ -1243,6 +1299,10 @@ export class DocSession {
       // Shadow-only session (editor between mounts): the snapshot is
       // fully absorbed; the next bindView attaches against it.
       this.promoteIfChannelUp();
+    }
+    if (wasHoldWithheld && !this.serverDirty && !this.pushOutcomeUnresolved &&
+        this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
+      clearUnresolvedLiveSave(this.tab);
     }
     this.checkFlushWaiters();
   }
@@ -1385,6 +1445,7 @@ export class DocSession {
     }
     if (!this.serverDirty && !this.pushOutcomeUnresolved && this.allLocalConfirmed() &&
         lf(this.tab.content) === this.shadowText.toString()) {
+      this.holdWithheldSave = false;
       clearUnresolvedLiveSave(this.tab);
     }
     this.checkFlushWaiters();
@@ -1427,6 +1488,7 @@ export class DocSession {
   }
 
   private mirror(): void {
+    if (this.closedByUs) return;
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),
@@ -1450,7 +1512,7 @@ export class DocSession {
       this.settleFlushWaiters(false);
       return;
     }
-    if (this.status !== "attached") return;
+    if (this.status !== "attached" || this.awaitingInitialSnapshot) return;
     if (!this.allLocalConfirmed() || this.serverDirty) {
       this.maybePush();
       return;
@@ -1470,6 +1532,8 @@ export class DocSession {
 
   private destroy(): void {
     this.closedByUs = true;
+    this.awaitingInitialSnapshot = false;
+    this.releaseHoldWithheldSave();
     this.endFirstAttachChoice();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
@@ -1573,6 +1637,10 @@ registerLiveSessionKind({
       return "refused";
     }
     if (await session.flush()) return "saved";
+    if (session.ownsSaves() && session.isAwaitingRedialSnapshot()) {
+      session.noteHoldWithheldSave();
+      return "unresolved";
+    }
     session.degrade();
     // Degrade stops new pushes. Only an answer to the pending push
     // permits a classic PUT; silence leaves the buffer unsaved.
