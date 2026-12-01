@@ -6,14 +6,23 @@ import {
   registerBeforeReloadHook,
   registerPreRecoveryFlushHook,
 } from "../api/reloadHooks";
-import { persistLayoutToHash } from "./store.svelte";
+import { flushSessionSaveOnExit, persistLayoutToHash } from "./store.svelte";
 import { flushEditsToRecovery } from "./tabs.svelte";
 
 registerPreRecoveryFlushHook(() => {
   flushEditsToRecovery();
 });
 
+// Registered separately in departure order so a throw in one step cannot skip
+// the remaining steps or block reloadWindow().
 registerBeforeReloadHook(() => {
   flushEditsToRecovery();
+});
+
+registerBeforeReloadHook(() => {
   persistLayoutToHash({ exiting: true });
+});
+
+registerBeforeReloadHook(() => {
+  flushSessionSaveOnExit();
 });

@@ -3126,6 +3126,67 @@ describe("save funnel", () => {
     expect(td.unresolvedLiveSave).toBe(false);
     dirtyRes.cleanup();
   });
+
+  test("a fresh redial snapshot that already applied and flushed an earlier unresolved push clears the reason and dirty state, while an unflushed snapshot keeps them until flush", async () => {
+    vi.useFakeTimers();
+    // Case 1: server applied and flushed ("helloA", dirty: false).
+    const tabFlushed = fileTab({ id: "redial-retired-flushed", content: "hello", saved: "hello" });
+    resetLayout([tabFlushed]);
+    const tf = readTab(tabFlushed.id)!;
+    const res1 = await attached(tf, "hello");
+    type(res1.view, "A");
+    await flushMicro();
+    expect(res1.sock.frames("push")).toHaveLength(1);
+    res1.sock.drop();
+    expect(tf.unresolvedLivePush).toBe(true);
+    expect(tf.unresolvedLiveSave).toBe(true);
+    expect(tf.saveError).toBe("the previous live push has not been confirmed");
+
+    await vi.advanceTimersByTimeAsync(500);
+    const rep1 = lastSocket();
+    expect(rep1.url).not.toContain("version=");
+    rep1.open();
+    hello(rep1);
+    rep1.frame(snap("helloA", 1, { dirty: false }));
+    await flushMicro();
+
+    expect(res1.view.state.doc.toString()).toBe("helloA");
+    expect(rep1.frames("push")).toHaveLength(0);
+    expect(tf.unresolvedLivePush).toBe(false);
+    expect(tf.unresolvedLiveSave).toBe(false);
+    expect(tf.saveError).toBeNull();
+    expect(isDirty(tf)).toBe(false);
+    res1.cleanup();
+    resetDocSyncForTests();
+
+    // Case 2: server applied ("helloA") but has NOT flushed to disk yet (dirty: true).
+    const tabUnflushed = fileTab({ id: "redial-retired-unflushed", content: "hello", saved: "hello" });
+    resetLayout([tabUnflushed]);
+    const tu = readTab(tabUnflushed.id)!;
+    const res2 = await attached(tu, "hello");
+    type(res2.view, "A");
+    await flushMicro();
+    res2.sock.drop();
+    expect(tu.unresolvedLivePush).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(500);
+    const rep2 = lastSocket();
+    rep2.open();
+    hello(rep2);
+    rep2.frame(snap("helloA", 1, { dirty: true }));
+    await flushMicro();
+
+    expect(tu.unresolvedLivePush).toBe(false);
+    expect(tu.unresolvedLiveSave).toBe(true);
+    expect(tu.saveError).toBe("the previous live push has not been confirmed");
+
+    rep2.frame({ type: "flush", dirty: false, mtime_ns: "9999", size: 6 });
+    await flushMicro();
+    expect(tu.unresolvedLiveSave).toBe(false);
+    expect(tu.saveError).toBeNull();
+    expect(isDirty(tu)).toBe(false);
+    res2.cleanup();
+  });
 });
 
 // ---- dirty/saved consumer audit ----------------------------------------------

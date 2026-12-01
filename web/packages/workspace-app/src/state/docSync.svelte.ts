@@ -1299,6 +1299,8 @@ export class DocSession {
     this.awaitingInitialSnapshot = false;
     const wasHoldWithheld = this.holdWithheldSave;
     this.holdWithheldSave = false;
+    const retiredUnresolvedPush =
+      !sameSocket && !pushOwnedByThisSocket && this.pushOutcomeUnresolved;
     // A same-socket snapshot or a push owned by this socket precedes or rides
     // on this socket and cannot be retired by its snapshot. A fresh socket
     // starts a new authority epoch; only an earlier socket's unresolved push
@@ -1344,7 +1346,7 @@ export class DocSession {
       // fully absorbed; the next bindView attaches against it.
       this.promoteIfChannelUp();
     }
-    if (wasHoldWithheld && !this.serverDirty && !this.pushOutcomeUnresolved &&
+    if ((wasHoldWithheld || retiredUnresolvedPush) && !this.serverDirty && !this.pushOutcomeUnresolved &&
         this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
       clearUnresolvedLiveSave(this.tab);
     }
