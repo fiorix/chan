@@ -95,7 +95,7 @@ fn is_desktop_binary(exe: &Path) -> bool {
 /// ([`chan_server::own_appimage`]), whatever the file is called. A foreign
 /// `$APPIMAGE` inherited from another AppImage app (an editor launching
 /// chan) does not count, even one whose name says chan.
-fn running_in_chan_appimage() -> bool {
+pub(super) fn running_in_chan_appimage() -> bool {
     chan_server::own_appimage().is_some()
 }
 

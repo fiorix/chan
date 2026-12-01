@@ -39,6 +39,7 @@ pub enum DevserverUnitClass {
 pub struct DevserverUnit {
     exec_start: String,
     environment: Vec<String>,
+    appimage_runtime: bool,
 }
 
 impl DevserverUnit {
@@ -46,7 +47,14 @@ impl DevserverUnit {
         Self {
             exec_start: exec_start.into(),
             environment: Vec::new(),
+            appimage_runtime: false,
         }
+    }
+
+    /// Allow notifications from the server child of an AppImage runtime.
+    pub fn with_appimage_runtime(mut self) -> Self {
+        self.appimage_runtime = true;
+        self
     }
 
     /// Add one already-escaped `NAME=value` assignment in emission order.
@@ -163,6 +171,9 @@ impl DevserverUnit {
         Some(Self {
             exec_start: exec_start?,
             environment,
+            appimage_runtime: installed
+                .lines()
+                .any(|line| line.trim() == "NotifyAccess=all"),
         })
     }
 
@@ -173,9 +184,15 @@ impl DevserverUnit {
              After=network.target\n\
              \n\
              [Service]\n\
-             Type=notify\n\
-             NotifyAccess=main\n",
+             Type=notify\n",
         );
+        // An AppImage runtime may fork, leaving the notifying server outside
+        // MainPID. `all` admits any process in this user's service cgroup.
+        unit.push_str(if self.appimage_runtime {
+            "NotifyAccess=all\n"
+        } else {
+            "NotifyAccess=main\n"
+        });
         unit.push_str(&format!("FileDescriptorStoreMax={fdstore_max}\n"));
         unit.push_str("KillMode=process\n");
         for assignment in &self.environment {
@@ -326,6 +343,51 @@ mod unit_tests {
              [Install]\n\
              WantedBy=default.target\n"
         );
+    }
+
+    #[test]
+    fn appimage_notify_access_changes_no_other_directive() {
+        let plain = DevserverUnit::new("/home/u/.local/bin/chan devserver run")
+            .with_environment("CHAN_HOME=/tmp/chan home")
+            .with_search_path(OsStr::new("/home/u/.local/bin:/usr/bin"));
+        let appimage = plain.clone().with_appimage_runtime();
+        assert_eq!(
+            appimage.render(),
+            plain
+                .render()
+                .replace("NotifyAccess=main\n", "NotifyAccess=all\n")
+        );
+    }
+
+    #[test]
+    fn appimage_notify_access_migrates_in_both_directions() {
+        let plain = DevserverUnit::new("/home/u/.local/bin/chan devserver run");
+        let appimage = plain.clone().with_appimage_runtime();
+        for (desired, installed) in [(&appimage, &plain), (&plain, &appimage)] {
+            assert_eq!(
+                desired.classify_installed(&desired.render()),
+                DevserverUnitClass::Current
+            );
+            assert_eq!(
+                desired.classify_installed(&installed.render()),
+                DevserverUnitClass::KnownLegacy
+            );
+            for foreign in [
+                installed
+                    .render()
+                    .replace("NotifyAccess=", "NotifyAccess=exec\n#"),
+                format!("{}NotifyAccess=all\n", installed.render()),
+                installed
+                    .render()
+                    .replace("Restart=on-failure", "Restart=always"),
+            ] {
+                assert_eq!(
+                    desired.classify_installed(&foreign),
+                    DevserverUnitClass::Foreign,
+                    "{foreign}"
+                );
+            }
+        }
     }
 
     #[test]

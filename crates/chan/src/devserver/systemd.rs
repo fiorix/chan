@@ -14,7 +14,7 @@ use crate::devserver::persisted::{
     devserver_chan_home, keeps_recorded_service_path, persisted_flag_value, read_systemd_unit,
     running_systemd_devserver_addr, systemd_user_unit_dir,
 };
-use crate::devserver::relaunch::resolve_relaunchable_exe;
+use crate::devserver::relaunch::{resolve_relaunchable_exe, running_in_chan_appimage};
 use crate::devserver::supervisor::{
     recent_unit_journal, run_tool, systemctl_user, unit_is_active, wait_until_active,
     DEVSERVER_SYSTEMD_UNIT,
@@ -613,6 +613,7 @@ fn write_devserver_unit(
             addr,
             devserver_chan_home().as_deref(),
             tunnel.as_ref(),
+            running_in_chan_appimage(),
         ),
         &unit_search_path(std::env::vars_os()),
         installed.as_deref(),
@@ -773,7 +774,7 @@ pub(super) fn devserver_systemd_unit(
     chan_home: Option<&str>,
     tunnel: Option<&SystemdTunnel>,
 ) -> String {
-    devserver_systemd_unit_spec(exe, addr, chan_home, tunnel).render()
+    devserver_systemd_unit_spec(exe, addr, chan_home, tunnel, false).render()
 }
 
 fn devserver_systemd_unit_spec(
@@ -781,6 +782,7 @@ fn devserver_systemd_unit_spec(
     addr: SocketAddr,
     chan_home: Option<&str>,
     tunnel: Option<&SystemdTunnel>,
+    in_chan_appimage: bool,
 ) -> chan_systemd::DevserverUnit {
     // A CHAN_HOME-scoped supervisor passes it to the service, else the unit runs
     // against the real ~/.chan. Quoted so a path with spaces survives.
@@ -845,16 +847,68 @@ fn devserver_systemd_unit_spec(
             port = addr.port(),
         ),
     };
-    environment.into_iter().fold(
-        chan_systemd::DevserverUnit::new(exec),
-        |unit, assignment| unit.with_environment(assignment),
-    )
+    let unit = chan_systemd::DevserverUnit::new(exec);
+    let unit = if in_chan_appimage {
+        unit.with_appimage_runtime()
+    } else {
+        unit
+    };
+    environment
+        .into_iter()
+        .fold(unit, |unit, assignment| unit.with_environment(assignment))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::devserver::persisted::devserver_addr_from_persisted_args;
+
+    #[test]
+    fn appimage_notify_access_is_selected_for_local_and_tunnel_units() {
+        let tunnel = SystemdTunnel {
+            token: "fixture-token".to_string(),
+            url: "https://example.invalid/v1/tunnel".to_string(),
+            pinned_bind: None,
+            pinned_port: None,
+            pinned_name: None,
+            wireguard: None,
+        };
+        for tunnel in [None, Some(&tunnel)] {
+            let render = |appimage| {
+                devserver_systemd_unit_spec(
+                    Path::new("/home/u/.local/bin/chan"),
+                    "127.0.0.1:8787".parse().unwrap(),
+                    Some("/tmp/chan home"),
+                    tunnel,
+                    appimage,
+                )
+                .with_search_path(std::ffi::OsStr::new("/home/u/.local/bin:/usr/bin"))
+            };
+            let plain = render(false);
+            let appimage = render(true);
+            assert!(plain.render().contains("\nNotifyAccess=main\n"));
+            assert_eq!(
+                appimage.render(),
+                plain
+                    .render()
+                    .replace("NotifyAccess=main\n", "NotifyAccess=all\n")
+            );
+            let dir = tempfile::tempdir().expect("unit dir");
+            let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
+            std::fs::write(&path, plain.render()).expect("seed the plain unit");
+            for desired in [&appimage, &plain] {
+                let update = write_rendered_devserver_unit(&path, desired, tunnel.is_some())
+                    .expect("migrate notify access");
+                assert!(update.changed);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), desired.render());
+                assert!(
+                    !write_rendered_devserver_unit(&path, desired, tunnel.is_some())
+                        .unwrap()
+                        .changed
+                );
+            }
+        }
+    }
 
     /// A unit written from an AppImage records the user's `PATH`, none of
     /// the mount's entries ahead of it; off an AppImage, the `PATH` as it is
@@ -899,8 +953,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("unit dir");
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let spec =
-            || devserver_systemd_unit_spec(Path::new("/home/u/.local/bin/chan"), addr, None, None);
+        let spec = || {
+            devserver_systemd_unit_spec(
+                Path::new("/home/u/.local/bin/chan"),
+                addr,
+                None,
+                None,
+                false,
+            )
+        };
         let block = ["usr/bin/", "usr/sbin/", "usr/games/", "bin/", "sbin/"]
             .map(|entry| format!("/tmp/.mount_ChanOLD/{entry}"))
             .join(":");
@@ -966,7 +1027,7 @@ mod tests {
     #[test]
     fn persisted_flags_come_from_the_command_line_only() {
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let unit = devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None)
+        let unit = devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None, false)
             .with_search_path(std::ffi::OsStr::new(
                 "/opt/x--port=1/bin:/opt/y--tunnel-url=https://z/bin:/usr/bin",
             ))
@@ -1054,7 +1115,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("unit dir");
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let spec = || devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None);
+        let spec =
+            || devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None, false);
         std::fs::write(&path, spec().render()).expect("seed a unit without a PATH");
 
         let login = spec().with_search_path(std::ffi::OsStr::new("/home/dev/.local/bin:/usr/bin"));
@@ -1093,8 +1155,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("unit dir");
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let spec =
-            || devserver_systemd_unit_spec(Path::new("/home/u/.local/bin/chan"), addr, None, None);
+        let spec = || {
+            devserver_systemd_unit_spec(
+                Path::new("/home/u/.local/bin/chan"),
+                addr,
+                None,
+                None,
+                false,
+            )
+        };
         let script = std::ffi::OsStr::new("/usr/bin:/bin");
         let block = ["usr/bin/", "usr/sbin/", "usr/games/", "bin/", "sbin/"]
             .map(|entry| format!("/tmp/.mount_ChanOLD/{entry}"))
@@ -1132,7 +1201,8 @@ mod tests {
     #[test]
     fn a_render_without_a_terminal_keeps_the_recorded_search_path() {
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let spec = || devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None);
+        let spec =
+            || devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None, false);
         let path_line = |unit: &chan_systemd::DevserverUnit| {
             unit.render()
                 .lines()
@@ -1188,7 +1258,7 @@ mod tests {
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
         let desired =
-            devserver_systemd_unit_spec(Path::new("/opt/Editor.AppImage"), addr, None, None);
+            devserver_systemd_unit_spec(Path::new("/opt/Editor.AppImage"), addr, None, None, false);
         std::fs::write(&path, desired.render()).expect("seed the unit chan itself wrote");
 
         let update = write_rendered_devserver_unit(&path, &desired, false)
@@ -1208,6 +1278,7 @@ mod tests {
             "127.0.0.1:8787".parse().unwrap(),
             None,
             None,
+            false,
         );
         std::fs::write(&path, installed.render()).expect("seed the unit chan itself wrote");
 
@@ -1219,6 +1290,7 @@ mod tests {
             "127.0.0.1:9000".parse().unwrap(),
             None,
             None,
+            false,
         );
         let update = write_rendered_devserver_unit(&path, &desired, false)
             .expect("chan must update a unit it wrote itself");
@@ -1233,11 +1305,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("unit dir");
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
-        let installed = devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None);
+        let installed =
+            devserver_systemd_unit_spec(Path::new("/usr/bin/chan"), addr, None, None, false);
         std::fs::write(&path, installed.render()).expect("seed the packaged unit");
 
-        let desired =
-            devserver_systemd_unit_spec(Path::new("/home/dev/.local/bin/chan"), addr, None, None);
+        let desired = devserver_systemd_unit_spec(
+            Path::new("/home/dev/.local/bin/chan"),
+            addr,
+            None,
+            None,
+            false,
+        );
         let update = write_rendered_devserver_unit(&path, &desired, false)
             .expect("chan must update a unit it wrote itself");
         assert!(update.changed, "a moved binary must rewrite the unit");
@@ -1263,6 +1341,7 @@ mod tests {
             "127.0.0.1:8787".parse().unwrap(),
             None,
             Some(&tunnel),
+            false,
         );
         std::fs::write(&path, installed.render()).expect("seed the tunnel unit");
 
@@ -1279,6 +1358,7 @@ mod tests {
             "127.0.0.1:9000".parse().unwrap(),
             None,
             Some(&pinned),
+            false,
         );
         let update = write_rendered_devserver_unit(&path, &desired, true)
             .expect("chan must update a tunnel unit it wrote itself");
