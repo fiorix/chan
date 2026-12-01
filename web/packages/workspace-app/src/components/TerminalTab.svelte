@@ -58,7 +58,6 @@
     clearTerminalSession,
     ensureTerminalKeyboardProtocol,
     setTerminalKeyboardProtocolGeneration,
-    isTerminalKeyboardProtocolGeneration,
     dismissTerminalEnvironmentPrompt,
     failTerminalMetadataRename,
     failTerminalSecretMasking,
@@ -633,6 +632,12 @@
     if (pendingAlternateRecovery && tab.keyboardProtocol?.kitty.screen === "main") {
       tab.keyboardProtocol.kitty.alternateFlags = 0;
       tab.keyboardProtocol.kitty.alternateStack = [];
+      // A fresh re-ask after a cut can reset from this same-generation
+      // snapshot. It must not restore the state just abandoned here.
+      if (keyboardProtocolBeforeReplay) {
+        keyboardProtocolBeforeReplay.kitty.alternateFlags = 0;
+        keyboardProtocolBeforeReplay.kitty.alternateStack = [];
+      }
     }
     pendingAlternateRecovery = false;
   }
@@ -1779,7 +1784,6 @@
         // generation's reset) are no stream bytes either: a socket that ends
         // before that frame leaves the cursor where the view's stream is.
         if (dialSawSession && !attachReplayActive) receivedSeq += bytes.length;
-        let repeated = 0;
         let written = bytes;
         const replay = attachReplayActive ? continuingReplay : null;
         if (replay) {
@@ -1788,7 +1792,7 @@
           replay.taken += raw;
           // The server sends the suffix in one message after raw replay.
           if (raw < bytes.length) replay.lossFrom = null;
-          repeated = Math.min(raw, Math.max(0, replay.parsed - at));
+          const repeated = Math.min(raw, Math.max(0, replay.parsed - at));
           if (repeated > 0) written = bytes.subarray(repeated);
           if (written.length === 0) return;
         }
@@ -1932,7 +1936,7 @@
         // a cut replay can restore, and before any new negotiation arrives.
         const protocolGeneration = tab.keyboardProtocolGeneration;
         const resetFreshProtocol = firstOnDial && liveResumeGeneration === undefined &&
-          (!isTerminalKeyboardProtocolGeneration(protocolGeneration) || protocolGeneration !== frame.generation);
+          protocolGeneration !== frame.generation;
         if (resetFreshProtocol) ensureTerminalKeyboardProtocol(tab, true);
         // A cut replay restores its validated starting protocol. A changed
         // echoed generation takes the state after the server's reset. A
@@ -2414,10 +2418,7 @@
     return attachReplayActive && suppressAttachReplayGeneratedReplies ? "replay" : "live";
   }
 
-  function writePtyOutput(
-    bytes: Uint8Array,
-    origin: PtyWriteOrigin = "live",
-  ): void {
+  function writePtyOutput(bytes: Uint8Array, origin: PtyWriteOrigin = "live"): void {
     if (!term || !termWriter) return;
     // The mouse-capture refusal filters HERE, not at the ws.onmessage
     // callsite: receivedSeq must keep counting ORIGINAL frame bytes so the

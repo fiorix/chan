@@ -294,6 +294,117 @@ test("a cut after the recovery suffix cannot restore abandoned alternate keyboar
   expect.soft(shiftEnter(view.term, next)).toEqual(["\n"]);
 });
 
+test.each([
+  ["before", ""], ["after", ""],
+  ["before", "RECOVERED\r\n"], ["after", "RECOVERED\r\n"],
+])("a fresh reset replay after a cut %s the recovery suffix keeps alternate cleanup (first replay %j)", async (cutAt, firstReplay) => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  // An empty lossy restore keeps the view without RIS, as does an older
+  // peer's nonempty answer. Either changed generation makes a cut ask for
+  // the whole ring on the next dial. Raw replay and suffix are separate.
+  await receive(socket, session(firstReplay.length, firstReplay.length, view.cursor - firstReplay.length,
+    GENERATION + 1, "normal"));
+  if (firstReplay) await output(socket, firstReplay);
+  if (cutAt === "after") await output(socket, NORMAL_SUFFIX);
+  expect(ghosttyAlternateScreen(view.term)).toBe(false);
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
+  socket.close();
+  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  const next = TerminalSocket.all.at(-1)!;
+  expect(dial(next)).toEqual({ since: "0", generation: null });
+  next.onopen?.();
+  const replay = "PROMPT\r\n";
+  await receive(next, session(replay.length, replay.length, 0, GENERATION + 1));
+  await output(next, replay);
+  await ready(next);
+  expect(rows(view.term)).toEqual(["PROMPT"]);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(0);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([]);
+  expect(view.tab.keyboardProtocol!.kitty.mainFlags).toBe(1);
+  expect(view.tab.keyboardProtocol!.kitty.mainStack).toEqual([0]);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect.soft(inputs(next).at(-1)).toBe("\x1b[?0u");
+  expect.soft(shiftEnter(view.term, next)).toEqual(["\n"]);
+  await output(next, "\x1b[<u\x1b[?u");
+  expect.soft(inputs(next).at(-1)).toBe("\x1b[?0u");
+});
+
+test("a continuation keeps its own alternate push after settling a cut recovery", async () => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  const replay = "RECOVERED\r\n";
+  const end = view.cursor + 20 + replay.length;
+  await receive(socket, session(end, replay.length, 20, GENERATION, "normal"));
+  await output(socket, replay);
+  await output(socket, NORMAL_SUFFIX);
+  const next = await redial(socket, end);
+  const continuation = "\x1b[?1049h\x1b[>8uNEXT\x1b[?1049l";
+  await receive(next, session(end + continuation.length, continuation.length));
+  await output(next, continuation);
+  await ready(next);
+  expect(ghosttyAlternateScreen(view.term)).toBe(false);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateFlags).toBe(8);
+  expect.soft(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect.soft(inputs(next).at(-1)).toBe("\x1b[?8u");
+  expect.soft(shiftEnter(view.term, next)).toEqual(["\x1b[13;2u"]);
+  await output(next, "\x1b[<u\x1b[?u");
+  expect(inputs(next).at(-1)).toBe("\x1b[?0u");
+});
+
+test("an older peer without a starting screen can retain alternate modes after a cut", async () => {
+  const view = await alternateView(8);
+  const socket = await redial(view.socket, view.cursor);
+  const replay = "RECOVERED\r\n";
+  // This peer sends neither the replacement RIS nor replay_screen.
+  await receive(socket, session(replay.length, replay.length, 20, GENERATION + 1));
+  await output(socket, replay.slice(0, 4));
+  expect(ghosttyAlternateScreen(view.term)).toBe(true);
+  socket.close();
+  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  const next = TerminalSocket.all.at(-1)!;
+  expect(dial(next)).toEqual({ since: "0", generation: null });
+  next.onopen?.();
+  await receive(next, session(replay.length, replay.length, 0, GENERATION + 1));
+  await output(next, replay);
+  await ready(next);
+  expect(ghosttyAlternateScreen(view.term)).toBe(false);
+  expect(rows(view.term)).toEqual(["RECOVERED"]);
+  // Cleanup settled while the kept view was still on alternate. The
+  // fresh replay's later reset cannot prove those saved modes abandoned.
+  expect(view.tab.keyboardProtocol!.kitty.alternateStack).toEqual([0, 4]);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect(inputs(next).at(-1)).toBe("\x1b[?8u");
+  expect(shiftEnter(view.term, next)).toEqual(["\x1b[13;2u"]);
+});
+
+test("a fresh dial reporting missed bytes keeps the replay's own alternate stack", async () => {
+  const [tab] = seatTerminals([terminalTab({ terminalSessionId: SESSION })]);
+  const { term } = await mountGhosttyTerminal(TerminalTab, tab!);
+  const socket = TerminalSocket.all.at(-1)!;
+  socket.onopen?.();
+  const replay = "\x1b[?1049h\x1b[>8uALT\x1b[?1049lNORMAL\r\n";
+  await receive(socket, session(replay.length, replay.length));
+  await output(socket, "\x1b[?1049h");
+  socket.close();
+  await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+  const next = TerminalSocket.all.at(-1)!;
+  expect(dial(next)).toEqual({ since: "0", generation: null });
+  next.onopen?.();
+  // A fresh whole-ring answer can report pruned history without a
+  // recovery suffix: there is no cursor identifying a kept view.
+  await receive(next, session(20 + replay.length, replay.length, 20));
+  await output(next, replay);
+  await ready(next);
+  expect(ghosttyAlternateScreen(term)).toBe(false);
+  expect.soft(tab!.keyboardProtocol!.kitty.alternateFlags).toBe(8);
+  expect.soft(tab!.keyboardProtocol!.kitty.alternateStack).toEqual([0]);
+  await output(next, "\x1b[?1049h\x1b[?u");
+  expect.soft(inputs(next).at(-1)).toBe("\x1b[?8u");
+  expect.soft(shiftEnter(term, next)).toEqual(["\x1b[13;2u"]);
+});
+
 test("a lossless exit preserves independent per-screen kitty stacks", async () => {
   const view = await alternateView(8);
   const socket = await redial(view.socket, view.cursor);
