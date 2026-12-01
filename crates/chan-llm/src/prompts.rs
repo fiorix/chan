@@ -2,8 +2,7 @@
 // and the MCP server (`mcp.rs`). One definition per tool keeps both
 // surfaces describing each tool the same way.
 
-/// Description of the read_file tool, surfaced in the tool schema
-/// the backend sees.
+/// Description of the read_file tool surfaced to MCP clients.
 pub const READ_FILE_DESC: &str = "\
 Read the UTF-8 content of a file in the active workspace. The path is \
 POSIX-style in chan's public namespace. Returns { path, content, \

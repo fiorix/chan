@@ -1,6 +1,6 @@
-// Tool sandbox for the agent.
+// Workspace tool dispatch for external agents connected through MCP.
 //
-// Standard tools covering the editor's common operations:
+// Standard tools exposed as named schemas by MCP hosts:
 //
 //   read_file(path, offset?) -> { path, content, size, next_offset? }
 //   write_file(path, ...) -> { path, bytes_written }
@@ -13,8 +13,7 @@
 // apply automatically. `resolve_path` is metadata only: it reveals
 // the real path behind a public chan path when a shell tool needs a
 // cwd, but does not read or write content. Writes apply immediately;
-// permission gating for destructive batch work is the model's
-// responsibility (it calls `AskUserQuestion` before the writes).
+// the calling agent decides when to request confirmation before writes.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -223,10 +222,10 @@ impl ToolContext {
     }
 }
 
-/// The built-in tools. Backends see these as named tool
-/// schemas; the agent proposes calls and we dispatch through
-/// `StandardTool::execute`. Adding a new built-in tool means a new
-/// variant here plus a handler arm.
+/// The built-in tools exposed as named schemas through
+/// `standard_tool_schemas()` and `mcp::Server`. An agent calls them over
+/// MCP; `tools::execute` dispatches by name through `StandardTool::from_name`.
+/// Adding a tool requires a variant here and a handler arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StandardTool {
@@ -468,13 +467,9 @@ fn exec_repo_report(args: &Json, ctx: &ToolContext) -> Result<Json> {
 fn exec_write_file(args: &Json, ctx: &ToolContext) -> Result<Json> {
     let path = arg_string(args, "path")?;
     let content = arg_string(args, "content")?;
-    // Reject oversized payloads before the tool result clones the
-    // content into the next turn's transcript and before chan-workspace
-    // gets a chance to allocate the write buffer. chan-workspace caps the
-    // same value (TEXT_WRITE_LIMIT) but only after the string has
-    // already crossed into its API; bailing here saves a clone and
-    // keeps a runaway model from charging tokens on a write that
-    // can't possibly land.
+    // Reject oversized payloads at dispatch before chan-workspace allocates
+    // the write buffer. Its TEXT_WRITE_LIMIT is the same, but checking here
+    // avoids a clone across the workspace API for a write that cannot land.
     if content.len() > WRITE_FILE_CONTENT_CAP_BYTES {
         return Err(LlmError::Tool(format!(
             "write_file: content {} bytes exceeds {} byte cap",
