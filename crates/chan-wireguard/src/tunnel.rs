@@ -240,6 +240,9 @@ impl Tunnel {
             active_refresh: None,
             last_initiation_sent: None,
             deferred_initiation: None,
+            last_tick_clock: Instant::now(),
+            last_tick_interval: std::time::Instant::now(),
+            wake_gap: None,
             #[cfg(test)]
             progress_tx,
             #[cfg(test)]
@@ -464,6 +467,20 @@ fn is_handshake_initiation(datagram: &[u8]) -> bool {
     datagram.len() == 148 && datagram[..4] == [1, 0, 0, 0]
 }
 
+fn is_tcp_syn(packet: &[u8]) -> bool {
+    let Some(version) = packet.first().map(|byte| byte >> 4) else {
+        return false;
+    };
+    let tcp = match version {
+        4 if packet.len() >= 20 && packet[9] == 6 => usize::from(packet[0] & 0x0f) * 4,
+        6 if packet.len() >= 40 && packet[6] == 6 => 40,
+        _ => return false,
+    };
+    packet
+        .get(tcp + 13)
+        .is_some_and(|flags| flags & 0x12 == 0x02)
+}
+
 /// What a lookup answer did to the endpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Adoption {
@@ -637,6 +654,9 @@ struct Driver {
     active_refresh: Option<ActiveRefresh>,
     last_initiation_sent: Option<Instant>,
     deferred_initiation: Option<DeferredInitiation>,
+    last_tick_clock: Instant,
+    last_tick_interval: std::time::Instant,
+    wake_gap: Option<WakeGap>,
     #[cfg(test)]
     progress_tx: watch::Sender<DriverProgress>,
     #[cfg(test)]
@@ -663,6 +683,12 @@ struct Driver {
     socket_generation: u64,
 }
 
+struct WakeGap {
+    operation: &'static str,
+    clock: Instant,
+    interval: std::time::Instant,
+}
+
 /// The latest core-produced initiation. A retry replaces its bytes, but
 /// does not permit another probe while the same handshake is in progress.
 struct Initiation {
@@ -672,10 +698,50 @@ struct Initiation {
 }
 
 impl Driver {
+    fn note_wake_gap(&mut self, operation: &'static str) {
+        if self.wake_gap.is_some() {
+            return;
+        }
+        let clock = Instant::now();
+        let interval = std::time::Instant::now();
+        let since_clock = clock.duration_since(self.last_tick_clock);
+        let since_interval = interval.duration_since(self.last_tick_interval);
+        if since_clock <= Duration::from_secs(1) && since_interval <= Duration::from_secs(1) {
+            return;
+        }
+        tracing::info!(
+            operation,
+            since_clock_ms = since_clock.as_millis() as u64,
+            since_interval_ms = since_interval.as_millis() as u64,
+            "driver handled work after a tick gap"
+        );
+        self.wake_gap = Some(WakeGap {
+            operation,
+            clock,
+            interval,
+        });
+    }
+
+    fn note_driver_tick(&mut self) {
+        let clock = Instant::now();
+        let interval = std::time::Instant::now();
+        if let Some(gap) = self.wake_gap.take() {
+            tracing::info!(
+                operation = gap.operation,
+                to_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
+                to_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
+                "driver tick followed work after a gap"
+            );
+        }
+        self.last_tick_clock = clock;
+        self.last_tick_interval = interval;
+    }
+
     async fn start_refresh(&mut self, request: RefreshRequest, work: &mut [u8]) {
         if request.reply.is_closed() {
             return;
         }
+        self.note_wake_gap("refresh");
         let endpoint = self.wire.lock().endpoint;
         let mut replacement = Sockets::default();
         for v4 in [true, false] {
@@ -919,12 +985,10 @@ impl Driver {
     /// the core queues the packet and hands back the handshake initiation
     /// instead.
     async fn send_packet(&mut self, packet: &[u8], work: &mut [u8]) {
-        #[cfg(test)]
-        if packet.len() > 33 && packet[0] >> 4 == 4 && packet[9] == 6 {
-            let tcp = usize::from(packet[0] & 0x0f) * 4;
-            if packet.len() > tcp + 13 && packet[tcp + 13] & 0x12 == 0x02 {
-                self.progress_tx.send_modify(|p| p.syn_packets += 1);
-            }
+        if is_tcp_syn(packet) {
+            self.note_wake_gap("dial");
+            #[cfg(test)]
+            self.progress_tx.send_modify(|p| p.syn_packets += 1);
         }
         let len = {
             let mut wire = self.wire.lock();
@@ -1079,6 +1143,7 @@ impl Driver {
     }
 
     async fn tick(&mut self, work: &mut [u8]) {
+        self.note_driver_tick();
         self.drive_refresh(work).await;
         let deferred = self.deferred_initiation.take();
         let (len, expired) = {
@@ -2831,5 +2896,166 @@ mod refresh_tests {
         new.send_to(&response, from).await.unwrap();
         timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
         assert_eq!(a.status().endpoint, Some(new_at));
+    }
+}
+
+#[cfg(test)]
+mod wake_log_tests {
+    use super::*;
+    use crate::clock;
+    use crate::testing::{b_port, RefreshPeer, WAIT};
+    use std::sync::Mutex as StdMutex;
+    use tokio::time::timeout;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Clone, Debug, Default)]
+    struct WakeFields {
+        operation: Option<String>,
+        since_clock_ms: Option<u64>,
+        since_interval_ms: Option<u64>,
+        to_tick_clock_ms: Option<u64>,
+        to_tick_interval_ms: Option<u64>,
+    }
+
+    impl Visit for WakeFields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "operation" {
+                self.operation = Some(value.to_string());
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            match field.name() {
+                "since_clock_ms" => self.since_clock_ms = Some(value),
+                "since_interval_ms" => self.since_interval_ms = Some(value),
+                "to_tick_clock_ms" => self.to_tick_clock_ms = Some(value),
+                "to_tick_interval_ms" => self.to_tick_interval_ms = Some(value),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    struct Recorder(Arc<StdMutex<Vec<WakeFields>>>);
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = WakeFields::default();
+            event.record(&mut fields);
+            if fields.operation.is_some() {
+                self.0.lock().unwrap().push(fields);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    fn capture() -> (
+        Arc<StdMutex<Vec<WakeFields>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Recorder(events.clone()));
+        (events, guard)
+    }
+
+    async fn driver_tick(tunnel: &Tunnel) {
+        let mut progress = tunnel.progress_rx();
+        let first = progress.borrow_and_update().ticks;
+        timeout(WAIT, async {
+            while progress.borrow_and_update().ticks == first {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn assert_pair(events: &Arc<StdMutex<Vec<WakeFields>>>, operation: &str) {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "expected one wake pair: {events:?}");
+        assert_eq!(events[0].operation.as_deref(), Some(operation));
+        assert!(events[0].since_clock_ms.unwrap() >= 121_000);
+        assert!(events[0].since_interval_ms.is_some());
+        assert_eq!(events[1].operation.as_deref(), Some(operation));
+        assert!(events[1].to_tick_clock_ms.is_some());
+        assert!(events[1].to_tick_interval_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn wake_gap_reports_refresh_and_dial_with_both_clocks() {
+        let _clock = clock::test_offset_guard();
+        for operation in ["refresh", "dial"] {
+            let (events, _guard) = capture();
+            let peer = RefreshPeer::new().await;
+            driver_tick(&peer.a).await;
+            clock::advance(Duration::from_secs(121));
+            let a = peer.a.clone();
+            let pending = tokio::spawn(async move {
+                if operation == "refresh" {
+                    a.refresh().await.map(|_| ())
+                } else {
+                    a.connect(b_port(80)).await.map(|_| ())
+                }
+            });
+            let _ = peer.initiation().await;
+            driver_tick(&peer.a).await;
+            assert_pair(&events, operation);
+            pending.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_refresh_and_dial_emit_no_wake_gap() {
+        let _clock = clock::test_offset_guard();
+        for operation in ["refresh", "dial"] {
+            let (events, _guard) = capture();
+            let peer = RefreshPeer::new().await;
+            driver_tick(&peer.a).await;
+            let a = peer.a.clone();
+            let pending = tokio::spawn(async move {
+                if operation == "refresh" {
+                    a.refresh().await.map(|_| ())
+                } else {
+                    a.connect(b_port(80)).await.map(|_| ())
+                }
+            });
+            let _ = peer.initiation().await;
+            driver_tick(&peer.a).await;
+            assert!(events.lock().unwrap().is_empty());
+            pending.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_burst_emits_one_wake_pair() {
+        let _clock = clock::test_offset_guard();
+        let (events, _guard) = capture();
+        let peer = RefreshPeer::new().await;
+        driver_tick(&peer.a).await;
+        clock::advance(Duration::from_secs(121));
+        let mut pending = Vec::new();
+        for port in [80, 81, 82] {
+            let a = peer.a.clone();
+            pending.push(tokio::spawn(async move { a.connect(b_port(port)).await }));
+        }
+        let _ = peer.initiation().await;
+        driver_tick(&peer.a).await;
+        assert!(peer.a.progress_rx().borrow().syn_packets >= 3);
+        assert_pair(&events, "dial");
+        for task in pending {
+            task.abort();
+        }
     }
 }
