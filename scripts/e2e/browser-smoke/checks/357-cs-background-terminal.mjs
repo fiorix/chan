@@ -60,14 +60,9 @@ export default {
       if (!tab) throw new Error("background terminal tab missing");
       readings.beforeActivation = existsSync(receipt) ? readFileSync(receipt, "utf8") : "";
       if (readings.beforeActivation.includes("1b5b49")) throw new Error("background terminal received focus-in before activation");
-      const clicked = await page.evaluate((paneId, title) => {
-        const root = document.querySelector(`.pane[data-pane-id="${paneId}"]`);
-        const entry = [...(root?.querySelectorAll('[role="tab"]') ?? [])].find((candidate) => candidate.textContent?.includes(title));
-        if (!(entry instanceof HTMLElement)) return false;
-        entry.click();
-        return true;
-      }, caller, name);
-      if (!clicked) throw new Error("could not select background terminal tab");
+      const entry = await page.$(`.pane[data-pane-id="${caller}"] .tabs .tab[title^="${name}"] > [role="tab"]`);
+      if (!entry) throw new Error("could not select background terminal tab");
+      try { await entry.click(); } finally { await entry.dispose(); }
       await poll(layout, (value) => value.panes[0].sides.a.activeTabId === tab.id, "first activation");
       readings.paint = await poll(() => page.evaluate((tabId) => {
         const canvas = document.querySelector(`.terminal-tab.active[data-terminal-tab-id="${tabId}"] .terminal-host > canvas`);
