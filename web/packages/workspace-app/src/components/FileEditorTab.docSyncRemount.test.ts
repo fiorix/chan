@@ -13,7 +13,7 @@ import FileEditorTab from "./FileEditorTab.svelte";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
+import { docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
 import { layout, setMode, type FileTab, type LeafNode } from "../state/tabs.svelte";
 
@@ -214,20 +214,25 @@ afterEach(async () => {
 });
 
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
-  test("toggling source -> wysiwyg -> source during the hold preserves remote snapshot text with no push", async () => {
+  test("toggling source -> wysiwyg -> source during the hold mints a fresh extension bundle per mode and preserves remote snapshot text with no push", async () => {
     const { tab, target, s0 } = await mountAttachedTab("source");
+    const session = docSessionFor(tab.id)!;
+    const extSpy = vi.spyOn(session, "extension");
     const replacement = triggerHardResync(s0);
 
     setMode(tab, "wysiwyg");
     await settle();
+    expect(extSpy, "mode toggle must mint a fresh collab compartment bundle").toHaveBeenCalledTimes(1);
     setMode(tab, "source");
     await settle();
+    expect(extSpy).toHaveBeenCalledTimes(2);
 
     replacement.open();
     replacement.frame({ type: "hello" });
     replacement.frame(snap("Phello", 7));
     await settle();
 
+    expect(extSpy, "snapshot adoption must not mint extra extension bundles").toHaveBeenCalledTimes(2);
     expect(editorView(target).state.doc.toString()).toBe("Phello");
     expect(tab.saved).toBe("Phello");
     expect(replacement.frames("push")).toHaveLength(0);
