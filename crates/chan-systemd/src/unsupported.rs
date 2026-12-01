@@ -25,3 +25,20 @@ pub fn watchdog_interval() -> Option<Duration> {
 pub fn notify_barrier(_timeout: Duration) -> Result<()> {
     Ok(())
 }
+
+impl crate::ProcessSupervision {
+    /// Non-Linux: no systemd process to adopt.
+    pub fn for_appimage(_own_appimage: Option<&std::path::Path>) -> Self {
+        Self::default()
+    }
+
+    /// Non-Linux: no systemd notification.
+    pub fn notify_main_pid(self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Non-Linux: no systemd watchdog.
+    pub fn watchdog_interval(self) -> Option<Duration> {
+        None
+    }
+}

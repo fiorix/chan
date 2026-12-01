@@ -14,7 +14,9 @@ use crate::devserver::persisted::{
     devserver_chan_home, keeps_recorded_service_path, persisted_flag_value, read_systemd_unit,
     running_systemd_devserver_addr, systemd_user_unit_dir,
 };
-use crate::devserver::relaunch::{resolve_relaunchable_exe, running_in_chan_appimage};
+use crate::devserver::relaunch::{
+    discover_relaunch_candidates, select_relaunchable_exe, RelaunchCandidates,
+};
 use crate::devserver::supervisor::{
     recent_unit_journal, run_tool, systemctl_user, unit_is_active, wait_until_active,
     DEVSERVER_SYSTEMD_UNIT,
@@ -598,7 +600,12 @@ fn write_devserver_unit(
     tunnel: Option<SystemdTunnel>,
 ) -> Result<DevserverUnitUpdate> {
     use std::io::IsTerminal;
-    let exe = resolve_relaunchable_exe()?;
+    let unit = devserver_systemd_unit_for(
+        &discover_relaunch_candidates(),
+        addr,
+        devserver_chan_home().as_deref(),
+        tunnel.as_ref(),
+    )?;
     let dir = systemd_user_unit_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let unit_path = dir.join(DEVSERVER_SYSTEMD_UNIT);
@@ -608,13 +615,7 @@ fn write_devserver_unit(
     // write_rendered_devserver_unit, which reports it.
     let installed = std::fs::read_to_string(&unit_path).ok();
     let unit = with_devserver_unit_search_path(
-        devserver_systemd_unit_spec(
-            &exe,
-            addr,
-            devserver_chan_home().as_deref(),
-            tunnel.as_ref(),
-            running_in_chan_appimage(),
-        ),
+        unit,
         &unit_search_path(std::env::vars_os()),
         installed.as_deref(),
         std::io::stdin().is_terminal(),
@@ -777,6 +778,22 @@ pub(super) fn devserver_systemd_unit(
     devserver_systemd_unit_spec(exe, addr, chan_home, tunnel, false).render()
 }
 
+fn devserver_systemd_unit_for(
+    candidates: &RelaunchCandidates,
+    addr: SocketAddr,
+    chan_home: Option<&str>,
+    tunnel: Option<&SystemdTunnel>,
+) -> Result<chan_systemd::DevserverUnit> {
+    let exe = select_relaunchable_exe(candidates)?;
+    Ok(devserver_systemd_unit_spec(
+        &exe,
+        addr,
+        chan_home,
+        tunnel,
+        candidates.in_chan_appimage,
+    ))
+}
+
 fn devserver_systemd_unit_spec(
     exe: &Path,
     addr: SocketAddr,
@@ -862,6 +879,44 @@ fn devserver_systemd_unit_spec(
 mod tests {
     use super::*;
     use crate::devserver::persisted::devserver_addr_from_persisted_args;
+
+    #[test]
+    fn appimage_supervisor_uses_one_candidate_for_executable_and_notify_access() {
+        for appimage in [false, true] {
+            let candidates = RelaunchCandidates {
+                current_exe: Some(PathBuf::from("/usr/bin/chan")),
+                in_chan_appimage: appimage,
+                sibling_chan: None,
+                local_chan: Some(PathBuf::from("/home/u/.local/bin/chan")),
+            };
+            let unit = devserver_systemd_unit_for(
+                &candidates,
+                "127.0.0.1:8787".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap()
+            .render();
+            let (exe, access) = if appimage {
+                ("/home/u/.local/bin/chan", "all")
+            } else {
+                ("/usr/bin/chan", "main")
+            };
+            assert!(unit.contains(&format!("\nExecStart={exe} devserver run ")));
+            assert!(unit.contains(&format!("\nNotifyAccess={access}\n")));
+        }
+        let missing = RelaunchCandidates {
+            in_chan_appimage: true,
+            ..Default::default()
+        };
+        assert!(devserver_systemd_unit_for(
+            &missing,
+            "127.0.0.1:8787".parse().unwrap(),
+            None,
+            None
+        )
+        .is_err());
+    }
 
     #[test]
     fn appimage_notify_access_is_selected_for_local_and_tunnel_units() {

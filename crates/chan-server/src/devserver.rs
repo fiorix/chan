@@ -3285,7 +3285,12 @@ impl ServeLifetimeTasks {
 /// echoes the bind+token line, binds the management + discovery surfaces,
 /// and serves.
 pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow::Result<()> {
-    let fdstore_restore = fdstore::StartupRestore::take();
+    let supervision =
+        chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref());
+    supervision
+        .notify_main_pid()
+        .context("claiming systemd main process")?;
+    let fdstore_restore = fdstore::StartupRestore::take(supervision);
 
     let store = DevserverStore::at(devserver_config_path());
     let mut persisted = store.load_for_start();
@@ -3314,6 +3319,7 @@ pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow:
             store,
             persisted,
             extension_runtime,
+            supervision,
         )
     })
     .await
@@ -3326,6 +3332,7 @@ async fn run_devserver_body(
     store: DevserverStore,
     persisted: PersistedConfig,
     extension_runtime: crate::ExtensionRuntime,
+    supervision: chan_systemd::ProcessSupervision,
 ) -> anyhow::Result<()> {
     let token = persisted.devserver_token.clone();
     let library_id = persisted.library_id.clone();
@@ -3562,7 +3569,7 @@ async fn run_devserver_body(
         let _ = signal_tx.send(true);
     }
     let watchdog_pings = (ready && notify_result.is_ok())
-        .then(|| fdstore::spawn_watchdog_pings(signal_tx.subscribe()));
+        .then(|| fdstore::spawn_watchdog_pings(signal_tx.subscribe(), supervision));
     // A restore that outlived READY's bound still owes the rest of what the
     // restart handed down and the parker's activation. They run once it has
     // ended, beside the serving arm, unless the devserver stops first: a
@@ -23260,7 +23267,8 @@ mod tests {
                     .remove("child_start_time");
             }
             write_manifest_file(home.path(), &manifest);
-            fdstore::StartupRestore::take().apply(&state);
+            fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default())
+                .apply(&state);
             let should_signal = boot_matches && start_matches && !legacy;
             if should_signal {
                 wait_child_dead(&mut child.0).await;
@@ -23400,7 +23408,8 @@ mod tests {
                 }),
             );
 
-            let restore = fdstore::StartupRestore::take();
+            let restore =
+                fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default());
             restore.apply(&state);
 
             wait_child_dead(&mut child).await;
@@ -23459,7 +23468,8 @@ mod tests {
                 }),
             );
 
-            let restore = fdstore::StartupRestore::take();
+            let restore =
+                fdstore::StartupRestore::take(chan_systemd::ProcessSupervision::default());
             restore.apply(&state);
 
             tokio::time::sleep(Duration::from_millis(150)).await;

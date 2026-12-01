@@ -9,6 +9,17 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// The process that receives systemd's startup environment.
+///
+/// A chan AppImage may leave its runtime as the parent while this server
+/// inherits the runtime's watchdog and fd-store descriptors. Discovery only
+/// admits that parent when its executable is the caller-verified AppImage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessSupervision {
+    #[cfg(target_os = "linux")]
+    runtime_parent: Option<u32>,
+}
+
 /// The `FileDescriptorStoreMax` the canonical unit renders: two stored fds,
 /// a PTY master and its ring file, for each of 512 parked terminals.
 pub const DEVSERVER_FDSTORE_MAX: usize = 1024;

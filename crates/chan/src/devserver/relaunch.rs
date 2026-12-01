@@ -95,13 +95,13 @@ fn is_desktop_binary(exe: &Path) -> bool {
 /// ([`chan_server::own_appimage`]), whatever the file is called. A foreign
 /// `$APPIMAGE` inherited from another AppImage app (an editor launching
 /// chan) does not count, even one whose name says chan.
-pub(super) fn running_in_chan_appimage() -> bool {
+fn running_in_chan_appimage() -> bool {
     chan_server::own_appimage().is_some()
 }
 
 /// The live filesystem half of the resolver: probe the two `chan` entry points a
 /// desktop install can have.
-fn discover_relaunch_candidates() -> RelaunchCandidates {
+pub(super) fn discover_relaunch_candidates() -> RelaunchCandidates {
     let current_exe = std::env::current_exe().ok();
     let sibling_chan = current_exe
         .as_deref()
