@@ -7,6 +7,7 @@
 // stands in (mirrors fbWatch.test.ts).
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import "./desktop";
 import { openLocalColorWatch } from "./transport";
 
 class FakeWebSocket {
@@ -91,8 +92,25 @@ describe("openLocalColorWatch", () => {
     expect(ws.onclose).toBeNull();
   });
 
-  test("redials a half-open socket on hidden-to-visible resume and skips backoff on online", () => {
+  test("generic wake never closes an open or connecting watch, expedites backoff once per burst, and redials on mobile replaced ready", async () => {
     vi.useFakeTimers();
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    Object.defineProperty(window, "__TAURI__", {
+      configurable: true,
+      value: {
+        event: {
+          listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
+            let set = listeners.get(event);
+            if (!set) {
+              set = new Set();
+              listeners.set(event, set);
+            }
+            set.add(handler);
+            return () => set?.delete(handler);
+          },
+        },
+      },
+    });
     try {
       let visibility: DocumentVisibilityState = "visible";
       Object.defineProperty(document, "visibilityState", {
@@ -100,26 +118,51 @@ describe("openLocalColorWatch", () => {
         get: () => visibility,
       });
       const dispose = openLocalColorWatch(() => {});
+      await Promise.resolve();
       const s0 = latest();
       s0.open();
+      s0.message(JSON.stringify({ color: "#e58c4d" }));
 
+      // Generic wake must not close an OPEN watch socket.
       visibility = "hidden";
       document.dispatchEvent(new Event("visibilitychange"));
       visibility = "visible";
       document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      expect(s0.readyState).toBe(FakeWebSocket.OPEN);
+      expect(FakeWebSocket.instances).toHaveLength(1);
 
+      // Mobile recovery ready without replaced/affectsCurrentPage leaves it open.
+      for (const fn of listeners.get("mobile-recovery-state") ?? []) {
+        fn({ payload: { phase: "ready", replaced: false, affectsCurrentPage: true } });
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: false } });
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      // Mobile recovery ready with replaced && affectsCurrentPage redials once,
+      // and a duplicate event while CONNECTING does not cancel the replacement.
+      for (const fn of listeners.get("mobile-recovery-state") ?? []) {
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: true } });
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: true } });
+      }
       expect(s0.readyState).toBe(3);
       expect(FakeWebSocket.instances).toHaveLength(2);
 
-      // Drop s1 into reconnect backoff, then wake with online -> immediate redial.
+      // Drop s1 into reconnect backoff, then a later wake burst expedites once.
       const s1 = latest();
       s1.open();
       s1.onclose?.();
       expect(FakeWebSocket.instances).toHaveLength(2);
+      vi.setSystemTime(Date.now() + 1_000);
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
       window.dispatchEvent(new Event("online"));
       expect(FakeWebSocket.instances).toHaveLength(3);
       dispose();
     } finally {
+      delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
       vi.useRealTimers();
     }
   });

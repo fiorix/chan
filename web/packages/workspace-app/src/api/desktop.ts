@@ -21,8 +21,12 @@ import { notify } from "../state/notify.svelte";
 import { closeCurrentLibraryWindow, type ScopedWindowKind } from "./libraryCommand";
 import { transferSuffix, type TransferRoot } from "./client";
 import { errorText } from "./errors";
+import {
+  setMobileRecoveryEventBridge,
+  type MobileRecoveryStatePayload,
+} from "./mobileRecovery";
 import { hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
-import { runBeforeReloadHooks } from "./reloadHooks";
+import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 
 type UnlistenFn = () => void;
@@ -173,6 +177,9 @@ export function blockedWindowMessage(browserMessage: string): string {
 // transport own source ordering and retry behavior. Plain browsers register no
 // reader, so their cookie path never pays even the one-time hydration turn.
 setGatewayCsrfTokenReader(isTauriDesktop() ? readGatewayCsrfToken : null);
+setMobileRecoveryEventBridge((handler) =>
+  onTauriEvent<MobileRecoveryStatePayload>("mobile-recovery-state", handler),
+);
 
 /// Read clipboard text without tripping WebKit's DOM-paste "Paste" button.
 ///
@@ -393,21 +400,22 @@ export function isMobileUserAgent(): boolean {
   return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
-/// Reload the chan window. Synchronously flushes unsaved editor recovery
-/// buffers and layout state first (native WebView reloads on mobile do not
-/// reliably fire `beforeunload`). On mobile shells advertising
-/// `mobile_recover_connection`, invokes core recovery first and propagates any
-/// explicit recovery failure without falling through to a doomed
-/// `window.location.reload()`. Then calls `reload_window` IPC with whether the
-/// page still holds its token in session storage, falling back to
-/// `window.location.reload()` on web or on `reload_window` IPC failure.
+/// Reload the chan window. On mobile shells advertising
+/// `mobile_recover_connection`, flushes non-destructive editor recovery buffers,
+/// invokes core recovery first, and propagates any explicit recovery failure
+/// without running departure hooks or falling through to a doomed
+/// `window.location.reload()`. Only at the actual reload boundary (once
+/// recovery has succeeded, or immediately on desktop/web) runs departure hooks
+/// (editor flush, layout hash, and any registered session exit hooks) before invoking
+/// `reload_window` IPC with whether the page still holds its token in session
+/// storage, falling back to `window.location.reload()` on web or IPC failure.
 export async function reloadWindow(): Promise<void> {
-  runBeforeReloadHooks();
   if (isTauriDesktop()) {
     const vocab =
       peekHostVocabulary() ??
       (isTauriMobileMainWebview() || isMobileUserAgent() ? await hostVocabulary() : null);
     if (vocab?.has("mobile_recover_connection")) {
+      runPreRecoveryFlushHooks();
       try {
         await tauriInvoke("mobile_recover_connection");
       } catch (err) {
@@ -415,6 +423,7 @@ export async function reloadWindow(): Promise<void> {
         throw err instanceof Error ? err : new Error(errorText(err));
       }
     }
+    runBeforeReloadHooks();
     try {
       await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
       return;
@@ -424,6 +433,8 @@ export async function reloadWindow(): Promise<void> {
         err,
       );
     }
+  } else {
+    runBeforeReloadHooks();
   }
   window.location.reload();
 }

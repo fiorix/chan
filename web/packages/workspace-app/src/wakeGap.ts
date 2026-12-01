@@ -7,12 +7,13 @@
 import {
   installResumeWakeListeners as sharedInstallResumeWakeListeners,
   installWakeGapDetector as sharedInstallWakeGapDetector,
+  WAKE_COALESCE_MS,
   WAKE_GAP_MS,
   WAKE_PROBE_MS,
   type WakeGapOptions,
 } from "@chan/web-shared/wake-gap";
 
-export { WAKE_GAP_MS, WAKE_PROBE_MS, type WakeGapOptions };
+export { WAKE_COALESCE_MS, WAKE_GAP_MS, WAKE_PROBE_MS, type WakeGapOptions };
 
 export function installWakeGapDetector(
   onWake: () => void,

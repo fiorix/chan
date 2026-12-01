@@ -1,4 +1,5 @@
 import { clientDetached } from "../api/clientSession";
+import { onMobileTransportReplaced } from "../api/mobileRecovery";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
@@ -324,6 +325,7 @@ export class DocSession {
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
   private disposeWake: (() => void) | null = null;
+  private disposeTransportReplaced: (() => void) | null = null;
 
   /// Confirmed shadow: the authority text/version as of the last frame.
   private shadowText: Text = Text.empty;
@@ -386,17 +388,38 @@ export class DocSession {
     this.path = tab.path;
     this.boundTab = tab;
     this.mirror();
-    this.disposeWake = installResumeWakeListeners(() => this.resumeAfterWake());
+    this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
+    this.disposeTransportReplaced = onMobileTransportReplaced(() =>
+      this.recoverAfterTransportReplacement(),
+    );
     this.dial();
   }
 
-  /// Redial on host wake / resume so a half-open document socket (which has no
-  /// server-side ping frame) or a backoff-delayed reconnect recovers without a
-  /// page reload.
-  private resumeAfterWake(): void {
+  /// On generic wake, only expedite a socket already waiting in reconnect
+  /// backoff; never close an OPEN, CONNECTING, or pre-snapshot doc socket.
+  private expediteReconnectAfterWake(): void {
     if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
       return;
     }
+    if (this.reconnectTimer === null || this.ws !== null) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.dial(this.pushOutcomeUnresolved);
+  }
+
+  /// On mobile, when the native core reports that a listener or tunnel backing
+  /// this page was actually replaced, redial once if already OPEN and synced
+  /// (or expedite backoff), without cancelling a socket still CONNECTING or
+  /// awaiting its initial snapshot.
+  private recoverAfterTransportReplacement(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer !== null && this.ws === null) {
+      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      this.dial(this.pushOutcomeUnresolved);
+      return;
+    }
+    if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     const fresh = this.pushInFlight || this.pushOutcomeUnresolved;
     if (this.status === "attached") this.setStatus("reconnecting");
@@ -946,8 +969,9 @@ export class DocSession {
     }, DOC_ATTACH_TIMEOUT_MS);
     ws.onopen = () => {
       // An editor with collab installed is attached on open, including on
-      // a fresh redial. A resumed socket may have nothing to send; a fresh
-      // one still needs its next snapshot before it owns saves.
+      // a fresh redial (so single-writer ownership holds while awaiting the
+      // snapshot). `maybePush()` still holds every push until a fresh dial's
+      // initial snapshot has been adopted (`awaitingInitialSnapshot`).
       if (this.collabInstalled && !this.pushOutcomeUnresolved) {
         this.onChannelUp();
         this.setStatus("attached");
@@ -1506,6 +1530,8 @@ export class DocSession {
     this.closedByUs = true;
     this.disposeWake?.();
     this.disposeWake = null;
+    this.disposeTransportReplaced?.();
+    this.disposeTransportReplaced = null;
     this.endFirstAttachChoice();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;

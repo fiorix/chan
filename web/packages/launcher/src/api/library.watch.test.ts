@@ -116,4 +116,25 @@ describe("liveApi.watchWindows wake and heartbeat", () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
     dispose();
   });
+
+  it("coalesces a burst of wake signals into one probe ping", () => {
+    const dispose = liveApi.watchWindows(() => {});
+    const s0 = FakeWebSocket.instances[0]!;
+    s0.open();
+    s0.message(JSON.stringify({ windows: [] }));
+    s0.sent.length = 0;
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + 10_000);
+    setVisibility("visible");
+    const ev = new Event("pageshow") as Event & { persisted: boolean };
+    Object.defineProperty(ev, "persisted", { value: true });
+    window.dispatchEvent(ev);
+    window.dispatchEvent(new Event("online"));
+    vi.advanceTimersByTime(2_000);
+
+    const pings = s0.sent.filter((m) => m === '{"type":"ping"}');
+    expect(pings, "one wake burst sends one ping, not four").toHaveLength(1);
+    dispose();
+  });
 });

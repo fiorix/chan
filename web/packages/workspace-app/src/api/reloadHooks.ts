@@ -1,10 +1,31 @@
-/// Synchronous hooks run right before `reloadWindow()` leaves the page.
+/// Synchronous hooks around `reloadWindow()`.
 ///
-/// Native WebView reloads and navigations on mobile do not reliably fire
-/// `beforeunload`, so callers register their synchronous recovery-buffer and
-/// layout flushes here without pulling store modules into `api/desktop.ts`.
+/// Pre-recovery hooks run before awaiting `mobile_recover_connection` and must
+/// stay non-destructive (such as flushing unsaved editor recovery buffers to
+/// localStorage so they survive if recovery hangs). Departure hooks run only at
+/// the actual reload boundary once recovery has succeeded and the page is
+/// leaving (never when recovery refuses), because native WebView reloads on
+/// mobile do not reliably fire `beforeunload` or `pagehide`.
 
+const preRecoveryFlushHooks = new Set<() => void>();
 const beforeReloadHooks = new Set<() => void>();
+
+export function registerPreRecoveryFlushHook(hook: () => void): () => void {
+  preRecoveryFlushHooks.add(hook);
+  return () => {
+    preRecoveryFlushHooks.delete(hook);
+  };
+}
+
+export function runPreRecoveryFlushHooks(): void {
+  for (const hook of preRecoveryFlushHooks) {
+    try {
+      hook();
+    } catch (err) {
+      console.error("[chan] pre-recovery flush hook failed", err);
+    }
+  }
+}
 
 export function registerBeforeReloadHook(hook: () => void): () => void {
   beforeReloadHooks.add(hook);
@@ -18,7 +39,7 @@ export function runBeforeReloadHooks(): void {
     try {
       hook();
     } catch (err) {
-      console.error("[chan] pre-reload flush hook failed", err);
+      console.error("[chan] pre-reload departure hook failed", err);
     }
   }
 }

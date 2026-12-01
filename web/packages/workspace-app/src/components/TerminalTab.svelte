@@ -1117,10 +1117,21 @@
 
   function installHostResumeListeners(): () => void {
     let wasHidden = document.visibilityState === "hidden";
+    let lastWakeProbeAt = Number.NEGATIVE_INFINITY;
+    let lastEventResumeAt = Number.NEGATIVE_INFINITY;
+    const WAKE_COALESCE_MS = 250;
+    const WAKE_GAP_SUPPRESS_MS = 2500;
+    const triggerWakeProbe = (fromEvent: boolean) => {
+      const now = Date.now();
+      if (fromEvent) lastEventResumeAt = now;
+      if (now - lastWakeProbeAt < WAKE_COALESCE_MS) return;
+      lastWakeProbeAt = now;
+      probePtySocketAfterWake();
+    };
     const onHostResume = () => recoverTerminalAfterHostResume();
     const onPageshow = (event: Event) => {
       onHostResume();
-      if ((event as PageTransitionEvent).persisted) probePtySocketAfterWake();
+      if ((event as PageTransitionEvent).persisted) triggerWakeProbe(true);
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
@@ -1131,11 +1142,11 @@
         const resumedFromHidden = wasHidden;
         wasHidden = false;
         onHostResume();
-        if (resumedFromHidden) probePtySocketAfterWake();
+        if (resumedFromHidden) triggerWakeProbe(true);
       }
     };
     const onOnline = () => {
-      probePtySocketAfterWake();
+      triggerWakeProbe(true);
     };
     window.addEventListener("focus", onHostResume);
     window.addEventListener("pageshow", onPageshow);
@@ -1157,7 +1168,10 @@
     // WebKit-only.)
     const disposeWakeGap = installWakeGapDetector(() => {
       recoverTerminalAfterHostResume();
-      probePtySocketAfterWake();
+      // If an event-driven wake (visibilitychange / pageshow / online) just
+      // probed, suppress the delayed gap tick from sending a duplicate ping.
+      if (Date.now() - lastEventResumeAt <= WAKE_GAP_SUPPRESS_MS) return;
+      triggerWakeProbe(false);
     });
     return () => {
       window.removeEventListener("focus", onHostResume);

@@ -1,4 +1,5 @@
 import { clientDetached } from "../api/clientSession";
+import { onMobileTransportReplaced } from "../api/mobileRecovery";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live Excalidraw scene sessions: the client half of chan-server's
 /// per-scene authority (`/api/scene/ws`). While a canvas tab is ATTACHED,
@@ -472,6 +473,7 @@ export class SceneSession {
     timer: ReturnType<typeof setTimeout>;
   }[] = [];
   private disposeWake: (() => void) | null = null;
+  private disposeTransportReplaced: (() => void) | null = null;
 
   constructor(tab: FileTab) {
     this.tabId = tab.id;
@@ -479,18 +481,38 @@ export class SceneSession {
     this.boundTab = tab;
     this.appStateClaim = takeHandedOnClaim(tab.id);
     this.mirror();
-    this.disposeWake = installResumeWakeListeners(() => this.resumeAfterWake());
+    this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
+    this.disposeTransportReplaced = onMobileTransportReplaced(() =>
+      this.recoverAfterTransportReplacement(),
+    );
     this.dial();
   }
 
-  /// Redial on host wake / resume so a half-open scene socket (which has no
-  /// server-side ping frame) or a backoff-delayed reconnect recovers without a
-  /// page reload. Unaccepted pushes are released back to the canvas/claims
-  /// before redialing so the fresh snapshot reconciles them cleanly.
-  private resumeAfterWake(): void {
+  /// On generic wake, only expedite a socket already waiting in reconnect
+  /// backoff; never close an OPEN, CONNECTING, or pre-snapshot scene socket.
+  private expediteReconnectAfterWake(): void {
     if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
       return;
     }
+    if (this.reconnectTimer === null || this.ws !== null) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.dial();
+  }
+
+  /// On mobile, when the native core reports that a listener or tunnel backing
+  /// this page was actually replaced, redial once if already OPEN and synced
+  /// (or expedite backoff), without cancelling a socket still CONNECTING or
+  /// awaiting its initial snapshot.
+  private recoverAfterTransportReplacement(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer !== null && this.ws === null) {
+      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      this.dial();
+      return;
+    }
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.haveSnapshot) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     this.releaseUnaccepted();
     this.queued = null;
@@ -1488,6 +1510,8 @@ export class SceneSession {
     this.closedByUs = true;
     this.disposeWake?.();
     this.disposeWake = null;
+    this.disposeTransportReplaced?.();
+    this.disposeTransportReplaced = null;
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
     this.clearReconnectTimer();

@@ -10,12 +10,15 @@ export interface WakeGapOptions {
   probeMs?: number;
   /** A gap beyond this (several missed ticks) is a wake. */
   gapMs?: number;
+  /** Coalesce burst signals belonging to one wake within this window. */
+  coalesceMs?: number;
   /** Wall-clock source. Defaults to `Date.now`; injectable for tests. */
   now?: () => number;
 }
 
 export const WAKE_PROBE_MS = 2000;
 export const WAKE_GAP_MS = 6000;
+export const WAKE_COALESCE_MS = 250;
 
 /** Call `onWake()` once per detected wall-clock jump greater than `gapMs`. */
 export function installWakeGapDetector(
@@ -37,18 +40,44 @@ export function installWakeGapDetector(
   return () => clearInterval(timer);
 }
 
-/** Call `onWake()` whenever a suspended or backgrounded WebView resumes:
+/** Call `onWake()` once per resume of a suspended or backgrounded WebView:
  *  a wall-clock jump, a `hidden` -> `visible` transition, a persisted
  *  `pageshow`, or the browser returning `online`. Plain focus changes while
- *  already visible do not trigger it. */
+ *  already visible do not trigger it. Burst signals belonging to one wake are
+ *  coalesced, and event-driven resume resets the wall-clock gap sample so the
+ *  delayed interval tick does not fire a second time. */
 export function installResumeWakeListeners(
   onWake: () => void,
   options: WakeGapOptions = {},
 ): () => void {
-  const disposeWakeGap = installWakeGapDetector(onWake, options);
+  const probeMs = options.probeMs ?? WAKE_PROBE_MS;
+  const gapMs = options.gapMs ?? WAKE_GAP_MS;
+  const coalesceMs = options.coalesceMs ?? WAKE_COALESCE_MS;
+  const now = options.now ?? (() => Date.now());
+
+  let lastSample = now();
+  let lastWakeAt = Number.NEGATIVE_INFINITY;
+
+  const triggerWake = (resetSample: boolean): void => {
+    const t = now();
+    if (resetSample) lastSample = t;
+    if (t - lastWakeAt < coalesceMs) return;
+    lastWakeAt = t;
+    onWake();
+  };
+
+  const timer = setInterval(() => {
+    const t = now();
+    const gap = t - lastSample;
+    lastSample = t;
+    if (gap > gapMs) triggerWake(false);
+  }, probeMs);
+
+  const disposeTimer = (): void => clearInterval(timer);
   if (typeof document === "undefined" || typeof window === "undefined") {
-    return disposeWakeGap;
+    return disposeTimer;
   }
+
   let wasHidden = document.visibilityState === "hidden";
   const onVisibility = (): void => {
     if (document.visibilityState === "hidden") {
@@ -57,20 +86,21 @@ export function installResumeWakeListeners(
     }
     if (document.visibilityState === "visible" && wasHidden) {
       wasHidden = false;
-      onWake();
+      triggerWake(true);
     }
   };
   const onPageshow = (event: Event): void => {
-    if ((event as PageTransitionEvent).persisted) onWake();
+    if ((event as PageTransitionEvent).persisted) triggerWake(true);
   };
   const onOnline = (): void => {
-    onWake();
+    triggerWake(true);
   };
+
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("pageshow", onPageshow);
   window.addEventListener("online", onOnline);
   return () => {
-    disposeWakeGap();
+    disposeTimer();
     document.removeEventListener("visibilitychange", onVisibility);
     window.removeEventListener("pageshow", onPageshow);
     window.removeEventListener("online", onOnline);

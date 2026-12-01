@@ -32,7 +32,7 @@
   } from "./state/controlAttention.svelte";
   import { hasTauriEvents, hideLauncherPanel, onTauriEvent, restartDesktopAfterUpdate } from "./api/desktop";
   import { activeCommandLauncherDraft } from "./state/commandLauncher.svelte";
-  import { applyTheme, reconcileLocalTheme, watchLocalTheme } from "./state/theme.svelte";
+  import { applyTheme, notifyThemeWatchTransportReplaced, reconcileLocalTheme, watchLocalTheme } from "./state/theme.svelte";
   import { hasDesktopBridge, readOnly, isMobile } from "./state/capabilities";
   import { showDevserverCard, type DevserverCardRequest } from "./state/computerActions";
 
@@ -179,10 +179,20 @@
       unlistenCard = un;
     });
     // Mobile core recovery progress (`phase`: connecting | retrying | ready,
-    // optional `error`): when the core reports ready, reload registries so the
-    // disconnected banner clears and cards refresh without user action.
-    void onTauriEvent<{ phase?: string; error?: string }>("mobile-recovery-state", (payload) => {
+    // optional `error`, `replaced`, `affectsCurrentPage`): when the core
+    // reports ready, reload registries so the disconnected banner clears and
+    // cards refresh, and redial local theme watch only if the listener backing
+    // this page was actually replaced.
+    void onTauriEvent<{
+      phase?: string;
+      error?: string;
+      replaced?: boolean;
+      affectsCurrentPage?: boolean;
+    }>("mobile-recovery-state", (payload) => {
       if (payload?.phase === "ready") {
+        if (payload.replaced === true && payload.affectsCurrentPage === true) {
+          notifyThemeWatchTransportReplaced();
+        }
         void loadLibrary().then(() => {
           if (!library.disconnected) clearDisconnected();
         });

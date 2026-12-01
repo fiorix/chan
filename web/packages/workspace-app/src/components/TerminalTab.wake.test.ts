@@ -116,4 +116,22 @@ describe("TerminalTab post-wake PTY recovery", () => {
 
     expect(TerminalSocket.all.length).toBe(countAfterClose + 1);
   });
+
+  test("coalesces a burst of visibilitychange, persisted pageshow, online, and gap tick into one probe ping", async () => {
+    const { socket } = await mountAttachedTerminal();
+    socket.sent.splice(0);
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + 10_000);
+    setVisibility("visible");
+    const ev = new Event("pageshow") as Event & { persisted: boolean };
+    Object.defineProperty(ev, "persisted", { value: true });
+    window.dispatchEvent(ev);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await tick();
+
+    const pings = sentFrames(socket).filter((frame) => frame.type === "ping");
+    expect(pings, "one wake burst sends one ping, not four").toHaveLength(1);
+  });
 });

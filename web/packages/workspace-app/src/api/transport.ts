@@ -18,6 +18,7 @@ import { clientHolder, clientDetached, markClientDetached, onClientDetached } fr
 
 import { ApiError, UncertainOutcomeError, apiErrorFromText, readApiError } from "./errors";
 import { createConnectionProbe, type ConnectionProbe } from "./connectionProbe";
+import { onMobileTransportReplaced } from "./mobileRecovery";
 import type { WsClientFrame, WsPingFrame } from "./types";
 import { installResumeWakeListeners, installWakeGapDetector } from "../wakeGap";
 
@@ -989,6 +990,7 @@ function openRootPushWatch(
 ): () => void {
   let closed = false;
   let ws: WebSocket | null = null;
+  let sawMessageOnSocket = false;
   let backoff = WS_RECONNECT_BACKOFF_MIN_MS;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1002,6 +1004,7 @@ function openRootPushWatch(
   const closeSocket = () => {
     const w = ws;
     ws = null;
+    sawMessageOnSocket = false;
     if (!w) return;
     w.onopen = null;
     w.onclose = null;
@@ -1026,15 +1029,18 @@ function openRootPushWatch(
     const path = rootTokenQuery(rootPath);
     const socket = createSocket(`${proto}//${window.location.host}${path}`);
     ws = socket;
+    sawMessageOnSocket = false;
     socket.onopen = () => {
       backoff = WS_RECONNECT_BACKOFF_MIN_MS;
     };
     socket.onmessage = (m) => {
+      if (ws === socket) sawMessageOnSocket = true;
       onMessage(String(m.data));
     };
     socket.onclose = () => {
       if (closed || ws !== socket) return;
       ws = null;
+      sawMessageOnSocket = false;
       const delay = backoff;
       backoff = Math.min(backoff * 2, WS_RECONNECT_BACKOFF_MAX_MS);
       reconnectTimer = setTimeout(() => {
@@ -1046,6 +1052,21 @@ function openRootPushWatch(
 
   const disposeWake = installResumeWakeListeners(() => {
     if (closed || clientDetached()) return;
+    // Generic wake only expedites a socket already waiting in reconnect
+    // backoff; never close an OPEN, CONNECTING, or pre-first-message watch.
+    if (reconnectTimer === null || ws !== null) return;
+    backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+    connect();
+  });
+
+  const disposeTransportReplaced = onMobileTransportReplaced(() => {
+    if (closed || clientDetached()) return;
+    if (reconnectTimer !== null && ws === null) {
+      backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+      connect();
+      return;
+    }
+    if (ws?.readyState !== WebSocket.OPEN || !sawMessageOnSocket) return;
     backoff = WS_RECONNECT_BACKOFF_MIN_MS;
     connect();
   });
@@ -1053,6 +1074,7 @@ function openRootPushWatch(
   const close = () => {
     closed = true;
     disposeWake();
+    disposeTransportReplaced();
     clearReconnectTimer();
     closeSocket();
   };

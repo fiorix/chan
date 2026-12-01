@@ -306,11 +306,11 @@ describe("reloadWindow dispatch", () => {
     consoleWarn.mockRestore();
   });
 
-  test("invokes mobile_recover_connection before reload_window on mobile and stops on recovery failure", async () => {
+  test("runs departure hooks only at the reload boundary after mobile_recover_connection succeeds, never when recovery refuses", async () => {
     resetHostVocabularyForTests();
     const order: string[] = [];
     const unregister = registerBeforeReloadHook(() => {
-      order.push("flush");
+      order.push("departure-flush");
     });
     const invokeSpy = vi.fn(async (cmd: string) => {
       order.push(cmd);
@@ -329,15 +329,20 @@ describe("reloadWindow dispatch", () => {
       order.length = 0;
 
       await reloadWindow();
-      expect(order).toEqual(["flush", "mobile_recover_connection", "reload_window"]);
+      expect(order).toEqual(["mobile_recover_connection", "departure-flush", "reload_window"]);
       expect(reloadSpy).not.toHaveBeenCalled();
 
+      order.length = 0;
       invokeSpy.mockImplementation(async (cmd: string) => {
+        order.push(cmd);
         if (cmd === "mobile_recover_connection") throw new Error("listener bind failed");
         return undefined;
       });
       const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
       await expect(reloadWindow()).rejects.toThrow("listener bind failed");
+      expect(order, "departure hooks must not run when recovery refuses").toEqual([
+        "mobile_recover_connection",
+      ]);
       expect(reloadSpy).not.toHaveBeenCalled();
       consoleWarn.mockRestore();
     } finally {
