@@ -42,7 +42,6 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
-socket2 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
@@ -64,6 +63,7 @@ gethostname = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+socket2 = { workspace = true }
 keyring = { workspace = true }
 # Tests drive real filesystem work in temporary directories.
 tempfile = { workspace = true }

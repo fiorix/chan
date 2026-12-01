@@ -107,17 +107,10 @@ fn bind_embedded_port(saved_port: Option<u16>) -> std::io::Result<(TcpListener, 
 }
 
 pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    // std sets SO_REUSEADDR on Unix for both the initial and replacement bind.
     // An accepted keep-alive stream can retain the port after the accept
-    // socket closes. Both old and new listeners need this for same-port rebind.
-    socket.set_reuse_address(true)?;
-    socket.bind(&socket2::SockAddr::from(addr))?;
-    socket.listen(1024)?;
-    let listener: TcpListener = socket.into();
+    // socket closes; both listeners must use the same bind behavior.
+    let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
