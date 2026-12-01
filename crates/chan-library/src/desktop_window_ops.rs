@@ -85,8 +85,10 @@ pub enum WireguardKeyOutcome {
 pub enum DesktopWindowOp {
     /// Spawn a new window; the reply carries its id as the window registry
     /// stores it, the one every `--window` and `cs window` verb takes.
+    /// `focus` requests a native raise once the window is built.
     New {
         kind: NewWindowKind,
+        focus: bool,
         reply: oneshot::Sender<Result<String, String>>,
     },
     /// Focus a live window or un-hide a buried one; best-effort reopen a

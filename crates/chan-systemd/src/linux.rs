@@ -633,6 +633,59 @@ mod tests {
     }
 
     #[test]
+    fn plain_supervision_never_arms_parent_death() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _notify = EnvGuard::remove("NOTIFY_SOCKET");
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            None
+        );
+        let plain = ProcessSupervision::for_appimage(None)
+            .arm_startup_parent_death()
+            .unwrap();
+        assert_eq!(plain.parent_death_thread, None);
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            None
+        );
+        plain.notify_ready().unwrap();
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parent_death_signal_is_cleared_only_on_its_arming_thread() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _notify = EnvGuard::remove("NOTIFY_SOCKET");
+        let parent = getppid().unwrap().as_raw_nonzero().get() as u32;
+        let supervision = ProcessSupervision {
+            runtime_parent: Some(parent),
+            ..ProcessSupervision::default()
+        }
+        .arm_startup_parent_death()
+        .unwrap();
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            Some(rustix::process::Signal::TERM)
+        );
+        let wrong_thread = thread::spawn(move || supervision.notify_ready().unwrap_err().kind())
+            .join()
+            .unwrap();
+        assert_eq!(wrong_thread, ErrorKind::Other);
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            Some(rustix::process::Signal::TERM)
+        );
+        supervision.notify_ready().unwrap();
+        assert_eq!(
+            rustix::process::parent_process_death_signal().unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn appimage_supervision_watchdog_accepts_only_self_or_verified_parent() {
         let _env_lock = ENV_LOCK.lock().unwrap();
         let _usec = EnvGuard::set("WATCHDOG_USEC", "1000000");
@@ -745,7 +798,7 @@ mod tests {
                 .unwrap();
             let exe = std::env::current_exe().unwrap();
             // The shell stays alive until its child has captured and checked it.
-            let script = r#""$1" --exact linux::tests::appimage_runtime_reparent_child --ignored --nocapture >"$2/child.log" 2>&1 & child=$!; printf '%s\n' "$child" >"$2/child.pid"; i=0; while [ ! -e "$2/captured" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done; test -e "$2/captured""#;
+            let script = r#""$1" --exact linux::tests::appimage_runtime_reparent_child --ignored --nocapture >"$2/child.log" 2>&1 & child=$!; printf '%s\n' "$child" >"$2/child.pid"; i=0; while [ ! -e "$2/captured" ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; test -e "$2/captured""#;
             let status = Command::new("/bin/sh")
                 .args(["-c", script, "sh"])
                 .arg(&exe)
@@ -755,11 +808,6 @@ mod tests {
                 .env("NOTIFY_SOCKET", &notify_socket)
                 .status()
                 .unwrap();
-            assert!(
-                status.success(),
-                "parent fixture failed: {}",
-                std::fs::read_to_string(dir.join("child.log")).unwrap_or_default()
-            );
             let child_pid = std::fs::read_to_string(dir.join("child.pid"))
                 .unwrap()
                 .trim()
@@ -769,12 +817,18 @@ mod tests {
                 .ok()
                 .and_then(Pid::from_raw)
                 .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
-            Self {
+            let fixture = Self {
                 dir,
                 socket,
                 child_pid,
                 child_pidfd,
-            }
+            };
+            assert!(
+                status.success(),
+                "parent fixture failed: {}",
+                std::fs::read_to_string(fixture.dir.join("child.log")).unwrap_or_default()
+            );
+            fixture
         }
 
         fn wait_for_result(&self) -> String {
@@ -886,7 +940,12 @@ mod tests {
         assert_eq!(supervision.runtime_parent, Some(before));
         let mode = std::env::var("CHAN_SYSTEMD_REPARENT_MODE").unwrap();
         if mode == "signal" {
+            // This child has no server signal watcher: parent loss must end it directly.
             supervision.arm_startup_parent_death().unwrap();
+            assert_eq!(
+                rustix::process::parent_process_death_signal().unwrap(),
+                Some(rustix::process::Signal::TERM)
+            );
             std::fs::write(dir.join("captured"), "").unwrap();
             thread::sleep(Duration::from_secs(5));
             panic!("AppImage child survived its runtime parent");

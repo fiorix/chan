@@ -163,6 +163,7 @@ async function hostUnderTeam(): Promise<{ root: HTMLElement; term: Terminal; dia
     type: "window_command",
     window_id: sessionWindowId(),
     command: "team_spawned",
+    focus: true,
     group: "team-1",
     members: [
       { tab_name: "lead", session_id: "session-lead" },

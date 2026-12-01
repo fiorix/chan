@@ -417,6 +417,9 @@ pub enum ShellAction {
     #[command(long_about = help::CS_OPEN)]
     #[command(after_long_help = help::CS_OPEN_AFTER)]
     Open {
+        /// Select the opened tab and pane; default keeps the current focus.
+        #[arg(long)]
+        focus: bool,
         /// Path or chan://graph link to open; defaults to the current directory.
         #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: Option<String>,
@@ -427,6 +430,9 @@ pub enum ShellAction {
     #[command(long_about = help::CS_GRAPH)]
     #[command(after_long_help = help::CS_GRAPH_AFTER)]
     Graph {
+        /// Select the graph tab and pane; default keeps the current focus.
+        #[arg(long)]
+        focus: bool,
         /// File or directory to focus; omit to show the whole graph.
         #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: Option<PathBuf>,
@@ -437,6 +443,9 @@ pub enum ShellAction {
     #[command(long_about = help::CS_DASHBOARD)]
     #[command(after_long_help = help::CS_DASHBOARD_AFTER)]
     Dashboard {
+        /// Select the dashboard tab and pane; default keeps the current focus.
+        #[arg(long)]
+        focus: bool,
         /// Slot id of the slide the new tab opens on: 3 Metrics,
         /// 0 Workspace, 1 Search, 2 About. A slot the window does not have
         /// opens on Metrics, the default slide.
@@ -615,7 +624,11 @@ pub enum WindowAction {
     /// From a standalone terminal this spawns another terminal window;
     /// from a workspace it spawns another window of that workspace.
     #[command(verbatim_doc_comment)]
-    New,
+    New {
+        /// Ask the desktop to raise the new window; the OS may refuse.
+        #[arg(long)]
+        focus: bool,
+    },
     /// Focus a window by id, un-hiding it if hidden
     ///
     /// Best-effort reopens a closed-but-saved workspace window when its
@@ -765,6 +778,9 @@ pub enum PaneAction {
     New {
         /// Where the new pane goes: `right` or `bottom`.
         dir: SplitDirArg,
+        /// Select the new pane; default keeps the focused pane.
+        #[arg(long)]
+        focus: bool,
         /// The pane to split (default: the active pane).
         #[arg(long = "pane")]
         pane: Option<String>,
@@ -774,6 +790,9 @@ pub enum PaneAction {
     Split {
         /// Where the new pane goes: `right` or `bottom`.
         dir: SplitDirArg,
+        /// Select the new pane; default keeps the focused pane.
+        #[arg(long)]
+        focus: bool,
         /// The pane to split (default: the active pane).
         #[arg(long = "pane")]
         pane: Option<String>,
@@ -884,10 +903,13 @@ impl PaneAction {
         match self {
             PaneAction::List => unreachable!("pane list is a query, not an exec"),
             PaneAction::Focus { pane_id, side } => PaneOp::Focus { pane_id, side },
-            PaneAction::New { dir, pane } | PaneAction::Split { dir, pane } => PaneOp::Split {
-                pane_id: pane,
-                dir: dir.into(),
-            },
+            PaneAction::New { dir, pane, focus } | PaneAction::Split { dir, pane, focus } => {
+                PaneOp::Split {
+                    pane_id: pane,
+                    dir: dir.into(),
+                    focus,
+                }
+            }
             PaneAction::Resize { delta, pane } => PaneOp::Resize {
                 pane_id: pane,
                 delta,
@@ -966,6 +988,9 @@ pub enum TerminalAction {
         /// Omit for the workspace root or the standalone spawn default.
         #[arg(value_hint = clap::ValueHint::AnyPath, verbatim_doc_comment)]
         path: Option<PathBuf>,
+        /// Select the new tab and pane; default runs it in the background.
+        #[arg(long)]
+        focus: bool,
         /// Tab name ($CHAN_TAB_NAME inside the new terminal).
         #[arg(long = "tab-name")]
         tab_name: Option<String>,
@@ -1129,6 +1154,9 @@ pub enum TeamAction {
         /// Workspace-relative team directory (the team lives at
         /// `{dir}/config.toml`).
         dir: String,
+        /// Select the lead's pane and tab; default keeps the current focus.
+        #[arg(long)]
+        focus: bool,
         /// Path to the team config.toml to write. Omit with `--stdin`.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -1159,7 +1187,7 @@ pub enum TeamAction {
         /// Emit the paste-and-run bootstrap shell script to stdout instead
         /// of writing the team. A pure preview: it mutates nothing.
         #[arg(long, verbatim_doc_comment)]
-        #[arg(conflicts_with_all = ["window", "pane", "side", "tabs"])]
+        #[arg(conflicts_with_all = ["window", "pane", "side", "tabs", "focus"])]
         script: bool,
         #[command(flatten)]
         destination: TabDestinationArgs,
@@ -1170,6 +1198,9 @@ pub enum TeamAction {
     Load {
         /// Workspace-relative team directory to load.
         dir: String,
+        /// Select the lead's pane and tab; default keeps the current focus.
+        #[arg(long)]
+        focus: bool,
         /// Stack the team as tabs in one pane, ignoring the config's member
         /// positions. Without it, a config whose members carry `position`
         /// entries lays the team out as a pane grid and needs the target
@@ -1177,7 +1208,7 @@ pub enum TeamAction {
         #[arg(long, verbatim_doc_comment)]
         tabs: bool,
         /// Emit the paste-and-run bootstrap shell script to stdout.
-        #[arg(long, conflicts_with_all = ["window", "pane", "side", "tabs"])]
+        #[arg(long, conflicts_with_all = ["window", "pane", "side", "tabs", "focus"])]
         script: bool,
         #[command(flatten)]
         destination: TabDestinationArgs,
@@ -1192,7 +1223,11 @@ pub async fn dispatch(
 ) -> Result<()> {
     match action {
         ShellAction::DumpSkill { args } => dump_skill(args),
-        ShellAction::Open { path, destination } => {
+        ShellAction::Open {
+            path,
+            destination,
+            focus,
+        } => {
             let env = destination.target_env()?;
             let placement = destination.destination();
             if let Some(link) = path.as_deref().filter(|p| p.starts_with(GRAPH_LINK_PREFIX)) {
@@ -1201,6 +1236,7 @@ pub async fn dispatch(
                     ControlRequest::OpenGraphLink {
                         window_id: env.window_id,
                         link: link.to_string(),
+                        focus,
                         destination: placement,
                     },
                 )
@@ -1215,6 +1251,7 @@ pub async fn dispatch(
                 ControlRequest::OpenPath {
                     window_id: env.window_id,
                     path: abs,
+                    focus,
                     destination: placement,
                 },
             )
@@ -1222,7 +1259,11 @@ pub async fn dispatch(
             eprintln!("{message}");
             Ok(())
         }
-        ShellAction::Graph { path, destination } => {
+        ShellAction::Graph {
+            path,
+            destination,
+            focus,
+        } => {
             let env = destination.target_env()?;
             let abs = path.map(absolutize).transpose()?;
             let message = send_control_request(
@@ -1230,6 +1271,7 @@ pub async fn dispatch(
                 ControlRequest::OpenGraph {
                     window_id: env.window_id,
                     path: abs,
+                    focus,
                     destination: destination.destination(),
                 },
             )
@@ -1241,6 +1283,7 @@ pub async fn dispatch(
             carousel_index,
             carousel_off,
             destination,
+            focus,
         } => {
             let env = destination.target_env()?;
             let message = send_control_request(
@@ -1249,6 +1292,7 @@ pub async fn dispatch(
                     window_id: env.window_id,
                     carousel_index,
                     carousel_off,
+                    focus,
                     destination: destination.destination(),
                 },
             )
@@ -1293,7 +1337,7 @@ pub async fn dispatch(
         ShellAction::Terminal { action } => cmd_shell_terminal(action).await,
         ShellAction::Window { action } => match action {
             WindowAction::List { json, pretty } => cmd_window_list(json, pretty).await,
-            WindowAction::New => cmd_window_op(ControlRequest::WindowNew).await,
+            WindowAction::New { focus } => cmd_window_op(ControlRequest::WindowNew { focus }).await,
             WindowAction::Open { id } => cmd_window_op(ControlRequest::WindowOpen { id }).await,
             WindowAction::Rm { id, force } => {
                 cmd_window_op(ControlRequest::WindowClose { id, force }).await
@@ -1433,7 +1477,7 @@ async fn cmd_window_list(json: bool, pretty: bool) -> Result<()> {
 /// devserver's window is removed without that local check.
 async fn cmd_window_op(req: ControlRequest) -> Result<()> {
     let socket = control_socket_env()?;
-    let is_new = matches!(req, ControlRequest::WindowNew);
+    let is_new = matches!(req, ControlRequest::WindowNew { .. });
     let result = send_control_request(&socket, req).await;
     let message = if is_new {
         match classify_control_result(result)? {
@@ -2432,6 +2476,7 @@ async fn cmd_shell_terminal(action: TerminalAction) -> Result<()> {
         }
         TerminalAction::New {
             path,
+            focus,
             tab_name,
             tab_group,
             command,
@@ -2445,6 +2490,7 @@ async fn cmd_shell_terminal(action: TerminalAction) -> Result<()> {
                 ControlRequest::OpenTermNew {
                     window_id: env.window_id,
                     path: abs,
+                    focus,
                     tab_name,
                     tab_group,
                     command,
@@ -2607,6 +2653,7 @@ async fn cmd_shell_team(action: TeamAction) -> Result<()> {
     let (request, script) = match action {
         TeamAction::New {
             dir,
+            focus,
             config,
             stdin,
             brief,
@@ -2632,6 +2679,7 @@ async fn cmd_shell_team(action: TeamAction) -> Result<()> {
             let brief_content = read_brief_input(brief)?;
             (
                 ControlRequest::TerminalTeam {
+                    focus,
                     dir: resolve_team_dir(&dir)?,
                     op: TeamOp::New,
                     config_toml: Some(config_toml),
@@ -2646,6 +2694,7 @@ async fn cmd_shell_team(action: TeamAction) -> Result<()> {
         }
         TeamAction::Load {
             dir,
+            focus,
             tabs,
             script,
             destination,
@@ -2657,6 +2706,7 @@ async fn cmd_shell_team(action: TeamAction) -> Result<()> {
             );
             (
                 ControlRequest::TerminalTeam {
+                    focus,
                     dir: resolve_team_dir(&dir)?,
                     op: TeamOp::Load,
                     config_toml: None,
@@ -3085,6 +3135,43 @@ fn render_terminal_list_markdown(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creators_and_openers_accept_focus_flag() {
+        let commands: &[&[&str]] = &[
+            &["cs", "pane", "new", "right", "--focus"],
+            &["cs", "pane", "split", "right", "--focus"],
+            &["cs", "terminal", "new", "--focus"],
+            &["cs", "open", "notes.md", "--focus"],
+            &["cs", "graph", "--focus"],
+            &["cs", "dashboard", "--focus"],
+            &[
+                "cs", "terminal", "team", "new", "agents", "--stdin", "--focus",
+            ],
+            &["cs", "terminal", "team", "load", "agents", "--focus"],
+            &["cs", "window", "new", "--focus"],
+        ];
+        let rejected: Vec<_> = commands
+            .iter()
+            .filter_map(|args| {
+                CsCli::try_parse_from(*args)
+                    .err()
+                    .map(|error| format!("{args:?}: {error}"))
+            })
+            .collect();
+        assert!(
+            rejected.is_empty(),
+            "--focus rejected:\n{}",
+            rejected.join("\n")
+        );
+        for args in commands {
+            let action = CsCli::try_parse_from(*args).expect("focus command").action;
+            assert!(
+                format!("{action:?}").contains("focus: true"),
+                "{args:?}: {action:?}"
+            );
+        }
+    }
 
     /// The title cell is the library's title with the record's caption, as
     /// the window's own title ends: a caption in brackets when there is one,
@@ -3676,7 +3763,10 @@ mod tests {
             out.contains("| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |"),
             "{out}"
         );
-        assert_eq!(out, "| field | value |\n| --- | --- |\n| id | c-home |\n| holder | h-home |\n| name | home |\n| status | live |\n| connected_at | 10 |\n| last_seen | 20 |\n\n| window | kind | tenant | transport | terminal | grid |\n| --- | --- | --- | --- | --- | --- |\n| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |\n");
+        assert_eq!(
+            out,
+            "| field | value |\n| --- | --- |\n| id | c-home |\n| holder | h-home |\n| name | home |\n| status | live |\n| connected_at | 10 |\n| last_seen | 20 |\n\n| window | kind | tenant | transport | terminal | grid |\n| --- | --- | --- | --- | --- | --- |\n| w-a | terminal | /api/terminal | terminal | pty-a | 120x40 |\n"
+        );
     }
 
     #[test]
@@ -3861,7 +3951,7 @@ mod tests {
         let cli = CsCli::parse_from(["cs", "pane", "split", "bottom", "--pane", "pane-2"]);
         match cli.action {
             ShellAction::Pane {
-                action: Some(PaneAction::Split { dir, pane }),
+                action: Some(PaneAction::Split { dir, pane, .. }),
                 ..
             } => {
                 assert!(matches!(dir, SplitDirArg::Bottom));
@@ -4004,6 +4094,16 @@ mod tests {
             "cs", "terminal", "team", "load", "alpha", "--script", "--pane", "pane-4",
         ])
         .is_err());
+        for args in [
+            &[
+                "cs", "terminal", "team", "new", "alpha", "--script", "--focus",
+            ][..],
+            &[
+                "cs", "terminal", "team", "load", "alpha", "--script", "--focus",
+            ][..],
+        ] {
+            assert!(CsCli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -4085,7 +4185,7 @@ mod tests {
         assert!(matches!(
             cli.action,
             ShellAction::Window {
-                action: WindowAction::New
+                action: WindowAction::New { .. }
             }
         ));
         // `new` takes no application selector: there is one standalone window
@@ -4141,7 +4241,7 @@ mod tests {
         type Case = (&'static str, fn(&WindowAction) -> bool);
         let cases: [Case; 5] = [
             ("l", |a| matches!(a, WindowAction::List { .. })),
-            ("n", |a| matches!(a, WindowAction::New)),
+            ("n", |a| matches!(a, WindowAction::New { .. })),
             ("o", |a| matches!(a, WindowAction::Open { .. })),
             ("hi", |a| matches!(a, WindowAction::Hide { .. })),
             ("r", |a| matches!(a, WindowAction::Rm { .. })),
@@ -4408,6 +4508,7 @@ mod tests {
         match (PaneAction::Split {
             dir: SplitDirArg::Right,
             pane: None,
+            focus: false,
         })
         .into_op()
         {

@@ -28,6 +28,8 @@ import {
   fbTreeInstances,
   ensureFbTreeInstance,
   fbTreeInstance,
+  fbActivateInstance,
+  fbActiveInstanceId,
   disposeFbTreeInstance,
   fbDirSubscriberCount,
   expandAllFoldersForInstance,
@@ -37,6 +39,7 @@ import {
 import {
   activePane,
   layout,
+  tabFocusPulse,
   paneMode,
   closeFileTabAfterMove,
   closeTab,
@@ -920,6 +923,127 @@ describe("workspace root loss", () => {
 });
 
 describe("window commands", () => {
+  const terminal = (id: string): TerminalTab => ({
+    kind: "terminal", id, title: id, createdAt: 1,
+    broadcastEnabled: false, broadcastTargetIds: [],
+  });
+
+  function setTwoPaneFocusLayout(): void {
+    const caller: LeafNode = {
+      kind: "leaf", id: "pane-caller", tabs: [terminal("caller")],
+      activeTabId: "caller", side: "a",
+    };
+    const target: LeafNode = {
+      kind: "leaf", id: "pane-target", tabs: [terminal("target-a")],
+      activeTabId: "target-a", bTabs: [terminal("target-b")],
+      bActiveTabId: "target-b", side: "a",
+    };
+    layout.rootId = "root";
+    layout.activePaneId = caller.id;
+    layout.nodes = {
+      root: { kind: "split", id: "root", direction: "row", a: caller.id, b: target.id, ratio: 0.5 },
+      [caller.id]: caller,
+      [target.id]: target,
+    };
+    paneMode.active = false;
+    window.history.replaceState(null, "", "/?w=window-a");
+  }
+
+  const backgroundOpenCases = [
+    ["open_file", { path: "notes.md" }],
+    ["open_browser", { path: "notes" }],
+    ["open_graph", {}],
+    ["open_graph_link", { link: "chan://graph?s=dir%3Anotes&m=s&f=2ltmaifds" }],
+    ["open_term_new", {}],
+    ["open_dashboard", {}],
+    ["team_spawned", { group: "agents", members: [{ session_id: "session-1", tab_name: "@@Lead" }] }],
+  ] as const;
+
+  test.each(backgroundOpenCases)("%s keeps the pane, tab and visible side with focus omitted", async (command, fields) => {
+    setTwoPaneFocusLayout();
+    const pulse = tabFocusPulse.value;
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command, ...fields,
+      destination: { pane_id: "pane-target", side: "b" },
+    });
+    await vi.waitFor(() => expect((layout.nodes["pane-target"] as LeafNode).bTabs).toHaveLength(2));
+    const caller = layout.nodes["pane-caller"] as LeafNode;
+    const target = layout.nodes["pane-target"] as LeafNode;
+    expect(layout.activePaneId).toBe(caller.id);
+    expect(caller.activeTabId).toBe("caller");
+    expect(caller.side).toBe("a");
+    expect(target.activeTabId).toBe("target-a");
+    expect(target.bActiveTabId).toBe("target-b");
+    expect(target.side).toBe("a");
+    expect(tabFocusPulse.value).toBe(pulse);
+  });
+
+  test("a background tab on an empty side is shown there without taking pane focus", async () => {
+    setTwoPaneFocusLayout();
+    const target = layout.nodes["pane-target"] as LeafNode;
+    target.bTabs = [];
+    target.bActiveTabId = null;
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "open_term_new",
+      destination: { pane_id: target.id, side: "b" },
+    });
+    await vi.waitFor(() => expect(target.bTabs).toHaveLength(1));
+    expect(target.bActiveTabId).toBe(target.bTabs?.[0]?.id);
+    expect(target.side).toBe("a");
+    expect(layout.activePaneId).toBe("pane-caller");
+  });
+
+  test("a background tab becomes visible when the pane's shown side is empty", async () => {
+    setTwoPaneFocusLayout();
+    const target = layout.nodes["pane-target"] as LeafNode;
+    target.tabs = [];
+    target.activeTabId = null;
+    target.bTabs = [];
+    target.bActiveTabId = null;
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "open_term_new",
+      destination: { pane_id: target.id, side: "b" },
+    });
+    await vi.waitFor(() => expect(target.bTabs).toHaveLength(1));
+    expect(target.side).toBe("b");
+    expect(target.bActiveTabId).toBe(target.bTabs?.[0]?.id);
+    expect(layout.activePaneId).toBe("pane-caller");
+  });
+
+  test.each(backgroundOpenCases)("%s activates the new tab when focus is true", async (command, fields) => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command, ...fields,
+      destination: { pane_id: "pane-target", side: "b" }, focus: true,
+    });
+    await vi.waitFor(() => expect((layout.nodes["pane-target"] as LeafNode).bTabs).toHaveLength(2));
+    const target = layout.nodes["pane-target"] as LeafNode;
+    expect(layout.activePaneId).toBe(target.id);
+    expect(target.side).toBe("b");
+    expect(target.bActiveTabId).toBe(target.bTabs?.[1]?.id);
+  });
+
+  test("pane split keeps the caller focused with focus omitted", async () => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "pane_exec",
+      request_id: "split-1", op: { kind: "split", pane_id: "pane-target", dir: "right" },
+    });
+    await vi.waitFor(() => expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(3));
+    expect(layout.activePaneId).toBe("pane-caller");
+    expect((layout.nodes["pane-target"] as LeafNode).side).toBe("a");
+  });
+
+  test("pane split focuses its new pane when focus is true", async () => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "pane_exec",
+      request_id: "split-1", op: { kind: "split", pane_id: "pane-target", dir: "right", focus: true },
+    });
+    await vi.waitFor(() => expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(3));
+    expect(layout.activePaneId).not.toBe("pane-caller");
+  });
+
   test("open_browser enter expands the target directory", () => {
     window.history.replaceState(null, "", "/?w=window-a");
     tree.loadedDirs = { "notes/sub": true };
@@ -930,6 +1054,7 @@ describe("window commands", () => {
       command: "open_browser",
       path: "notes/sub",
       enter: true,
+      focus: true,
     });
 
     expect(browserSelection.path).toBe("notes/sub");
@@ -939,7 +1064,7 @@ describe("window commands", () => {
     expect(treeExpanded.map["notes/sub"]).toBe(true);
   });
 
-  test("open_browser reveals before routing the selection to a viewer", () => {
+  test.each(["photo.png", "track.wav", "clip.mp4", "paper.pdf"])("focused open_browser reveals %s before routing it to a viewer", (name) => {
     window.history.replaceState(null, "", "/?w=window-a");
     const viewerSpy = vi.spyOn(mediaOpen, "openMediaViewer").mockImplementation((path) => {
       expect(browserSelection.path).toBe(path);
@@ -954,16 +1079,76 @@ describe("window commands", () => {
       window_id: "window-a",
       command: "open_browser",
       path: "notes",
-      select: "notes/archive.bin",
+      select: `notes/${name}`,
+      focus: true,
     });
 
     expect(viewerSpy).toHaveBeenCalledOnce();
-    expect(viewerSpy).toHaveBeenCalledWith("notes/archive.bin");
-    expect(browserSelection.path).toBe("notes/archive.bin");
+    expect(viewerSpy).toHaveBeenCalledWith(`notes/${name}`);
+    expect(browserSelection.path).toBe(`notes/${name}`);
     expect(activePane().tabs.some((tab) => tab.kind === "browser")).toBe(true);
     expect(treeExpanded.map[""]).toBe(true);
     expect(treeExpanded.map["notes"]).toBe(true);
     viewerSpy.mockRestore();
+  });
+
+  test.each(["photo.png", "track.wav", "clip.mp4", "paper.pdf"])("background %s selects its Files tab without opening a viewer or taking Files focus", async (name) => {
+    setTwoPaneFocusLayout();
+    fbActivateInstance("caller-files");
+    const viewer = vi.spyOn(mediaOpen, "openMediaViewer");
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "open_browser",
+      path: "media", select: `media/${name}`, focus: false,
+      destination: { pane_id: "pane-target", side: "b" },
+    });
+    const target = layout.nodes["pane-target"] as LeafNode;
+    await vi.waitFor(() => expect(target.bTabs).toHaveLength(2));
+    const browser = target.bTabs?.[1] as BrowserTab;
+    expect(browser.kind).toBe("browser");
+    expect(fbTreeInstance(`fb-tab-${browser.id}`)?.selection.path).toBe(`media/${name}`);
+    expect(viewer).not.toHaveBeenCalled();
+    expect(fbActiveInstanceId()).toBe("caller-files");
+    expect(layout.activePaneId).toBe("pane-caller");
+    expect(target.bActiveTabId).toBe("target-b");
+    viewer.mockRestore();
+  });
+
+  test("a background team grid keeps focus with the caller terminal it moves", async () => {
+    setTwoPaneFocusLayout();
+    const source = layout.nodes["pane-caller"] as LeafNode;
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "team_spawned",
+      group: "agents", focus: false,
+      destination: { pane_id: source.id, side: "a" },
+      members: [
+        { session_id: "session-lead", tab_name: "lead", position: { row: 0, col: 0 } },
+        { session_id: "session-worker", tab_name: "worker", position: { row: 1, col: 1 } },
+      ],
+    });
+    await vi.waitFor(() => expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(5));
+    const focused = layout.nodes[layout.activePaneId] as LeafNode;
+    expect(focused.tabs.some((tab) => tab.id === "caller")).toBe(true);
+    expect(focused.id).not.toBe(source.id);
+  });
+
+  test("a focused team in tabs mode selects the lead instead of its last member", async () => {
+    setTwoPaneFocusLayout();
+    onWatchEvent({
+      type: "window_command", window_id: "window-a", command: "team_spawned",
+      group: "agents", focus: true,
+      destination: { pane_id: "pane-target", side: "b" },
+      members: [
+        { session_id: "session-lead", tab_name: "lead" },
+        { session_id: "session-worker", tab_name: "worker" },
+      ],
+    });
+    const target = layout.nodes["pane-target"] as LeafNode;
+    await vi.waitFor(() => expect(target.bTabs).toHaveLength(3));
+    const active = target.bTabs?.find(
+      (tab): tab is TerminalTab => tab.kind === "terminal" && tab.id === target.bActiveTabId,
+    );
+    expect(active?.title).toBe("lead");
+    expect(layout.activePaneId).toBe(target.id);
   });
 
   test("open_graph_link opens a graph tab through the existing link parser", () => {
@@ -976,6 +1161,7 @@ describe("window commands", () => {
       window_id: "window-a",
       command: "open_graph_link",
       link,
+      focus: true,
     });
 
     const tab = activePane().tabs.at(-1);

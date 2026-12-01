@@ -698,6 +698,7 @@ is_lead = false
         WINDOW_ID,
         "--pane",
         leftId,
+        "--focus",
       ]);
       const rightId = rendered(rightNew.stdout).trim();
       snapshot = await pollLayout(
@@ -721,6 +722,7 @@ is_lead = false
         WINDOW_ID,
         "--pane",
         rightId,
+        "--focus",
       ]);
       const bottomId = rendered(bottomNew.stdout).trim();
       await pollLayout(
@@ -757,6 +759,7 @@ is_lead = false
         WINDOW_ID,
         "--pane",
         rightId,
+        "--focus",
       ]);
       const aliasPaneId = rendered(splitAlias.stdout).trim();
       await pollLayout(
@@ -855,6 +858,7 @@ is_lead = false
         leftId,
         "--side",
         "a",
+        "--focus",
       ]);
       await pollLayout(
         ctx,
@@ -880,6 +884,7 @@ is_lead = false
         leftId,
         "--side",
         "b",
+        "--focus",
       ]);
       await pollLayout(
         ctx,
@@ -899,6 +904,7 @@ is_lead = false
         rightId,
         "--side",
         "a",
+        "--focus",
       ]);
       await pollLayout(
         ctx,
@@ -918,6 +924,7 @@ is_lead = false
         rightId,
         "--side",
         "b",
+        "--focus",
       ]);
       await pollLayout(
         ctx,
@@ -939,6 +946,7 @@ is_lead = false
         leftId,
         "--side",
         "b",
+        "--focus",
       ]);
       await pollLayout(
         ctx,
@@ -963,6 +971,7 @@ is_lead = false
         rightId,
         "--side",
         "b",
+        "--focus",
       ]);
       snapshot = await pollLayout(
         ctx,
@@ -1134,8 +1143,8 @@ is_lead = false
         "pane swap must exchange complete two-sided contents",
       );
       check(
-        afterSwap.activePaneId === rightId,
-        "pane swap must move focus to the destination pane",
+        afterSwap.activePaneId === (beforeSwap.activePaneId === rightId ? leftId : rightId),
+        "pane swap must keep focus with the moved content",
       );
       await cli(ctx, WINDOW_ID, [
         "pane",

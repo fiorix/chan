@@ -83,6 +83,7 @@ pub async fn api_open(
             &window_id,
             &target,
             None,
+            true,
             &state.session_registry,
             &state.events_tx,
         ) {
@@ -155,6 +156,7 @@ pub async fn api_open(
         workspace.root(),
         &requested,
         &window_id,
+        true,
         missing,
         &state.session_registry,
         &state.events_tx,
@@ -188,6 +190,7 @@ pub async fn api_open(
             &window_id,
             &requested,
             None,
+            true,
             missing,
             &session_registry,
             &events_tx,
@@ -351,6 +354,7 @@ mod tests {
         let frame = next_frame(&mut rx);
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], "notes.md");
+        assert_eq!(frame["focus"], true);
     }
 
     #[tokio::test]
@@ -714,6 +718,7 @@ mod tests {
                 window_commands(&mut events),
                 vec![serde_json::json!({
                     "type": "window_command", "window_id": "w-1", "command": "open_window",
+                    "focus": true,
                     "window": "w-outside", "prefix": "/terminal", "token": "standalone-token", "path": "outside.md",
                 })]
             );
@@ -796,6 +801,7 @@ mod tests {
         assert_eq!(frame["command"], "open_graph_link");
         assert_eq!(frame["window_id"], "w-1");
         assert_eq!(frame["link"], link);
+        assert_eq!(frame["focus"], true);
     }
 
     #[tokio::test]
