@@ -4871,7 +4871,7 @@ export const __testHealthInstanceWithRetry = healthInstanceWithRetry;
 /// same blob can then reach the server twice. The page also marks its tab, so
 /// its next load there restores its own hash, unless it has heard of a peer's
 /// save it has not taken in.
-function flushSessionSaveOnExit(): void {
+export function flushSessionSaveOnExit(): void {
   if (!sessionPeerSaveUnread) markOwnReload();
   if (!bootstrapHydrated) return;
   // A discarded window already deleted its blob synchronously; don't let the
