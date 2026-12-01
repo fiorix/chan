@@ -4944,6 +4944,26 @@ pub(crate) mod hung_root_support {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    #[test]
+    fn supervision_arms_parent_death_before_startup_work() {
+        let source = include_str!("devserver.rs");
+        let startup = source
+            .split_once("pub async fn run_devserver(")
+            .expect("devserver entry")
+            .1
+            .split_once("async fn run_devserver_body(")
+            .expect("devserver body")
+            .0;
+        let arm = startup
+            .find(".arm_startup_parent_death()?")
+            .expect("verified AppImage parent-death guard");
+        let restore = startup
+            .find("fdstore::StartupRestore::take(supervision)")
+            .expect("restore setup");
+        assert!(arm < restore, "arm before inherited fd setup");
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn supervision_ready_reaches_actual_server_notify_call() {
         use std::process::Stdio;
@@ -5022,7 +5042,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "run only through the isolated parent notification test"]
     async fn supervision_ready_child() {
         assert_eq!(std::env::var("CHAN_TEST_READY_CHILD").as_deref(), Ok("1"));
