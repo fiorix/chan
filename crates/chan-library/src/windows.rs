@@ -1001,12 +1001,12 @@ impl WindowRegistry {
         removed
     }
 
-    /// Set window `window_id`'s persisted visibility. Returns `None` for a
-    /// missing row or whether a matched row changed. An idempotent setting
-    /// still matches, but only a change persists a durable row and fires the
-    /// feed notification. A control row remains in memory.
+    /// Set window `window_id`'s persisted visibility. Returns `None` for a missing row or whether a matched row changed. An idempotent setting still matches, but only a change persists a durable row and fires the feed notification. Showing a matched row also clears pending background focus suppression, even when its visibility was already set. A control row remains in memory.
     pub fn set_hidden(&self, window_id: &str, hidden: bool) -> Option<bool> {
         let (matched, changed) = self.update_row(window_id, |w| {
+            if !hidden {
+                self.clear_initial_focus_suppression(window_id);
+            }
             let changed = w.hidden != hidden;
             w.hidden = hidden;
             changed
@@ -2739,6 +2739,36 @@ mod tests {
         // Unbury.
         assert_eq!(reg.set_hidden(&w.window_id, false), Some(true));
         assert_eq!(hidden_of(&reg, &w.window_id), Some(false));
+    }
+
+    #[test]
+    fn showing_a_background_mint_clears_initial_focus_suppression() {
+        let (reg, _dir) = registry();
+        let window = reg.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Browser,
+            false,
+            false,
+        );
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden("missing", false), None);
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden(&window.window_id, true), Some(true));
+        assert!(!reg.requests_initial_focus(&window.window_id));
+        assert_eq!(reg.set_hidden(&window.window_id, false), Some(true));
+        assert!(reg.requests_initial_focus(&window.window_id));
+
+        let visible = reg.create_with_origin_and_start_focus(
+            WindowKind::Terminal,
+            None,
+            WindowOrigin::Browser,
+            false,
+            false,
+        );
+        assert!(!reg.requests_initial_focus(&visible.window_id));
+        assert_eq!(reg.set_hidden(&visible.window_id, false), Some(false));
+        assert!(reg.requests_initial_focus(&visible.window_id));
     }
 
     /// A durable window's hidden state survives a reload (server is the source of

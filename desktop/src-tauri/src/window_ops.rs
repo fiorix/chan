@@ -519,7 +519,9 @@ mod tests {
             .split_once("Err(e) => {")
             .expect("failed build follows successful build")
             .0;
-        assert!(built.contains("embedded.clear_initial_focus_suppression(&session_owned)"));
+        assert!(built.contains(
+            "if library_owned == LOCAL_MACHINE {\n                    if let Some(embedded) = state.embedded() {\n                        embedded.clear_initial_focus_suppression(&session_owned);"
+        ));
         let failed = native_build
             .split_once("Err(e) => {")
             .expect("failed native build")
@@ -579,6 +581,21 @@ mod tests {
                 serve::requested_initial_focus(&desktop.state, "local", &terminal),
                 focus
             );
+            if !focus {
+                assert!(!serve::requested_initial_focus(
+                    &desktop.state,
+                    "local",
+                    &terminal
+                ));
+                desktop
+                    .embedded()
+                    .clear_initial_focus_suppression(&terminal);
+                assert!(serve::requested_initial_focus(
+                    &desktop.state,
+                    "local",
+                    &terminal
+                ));
+            }
         }
 
         let pending = desktop

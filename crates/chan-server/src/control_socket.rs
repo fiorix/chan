@@ -8759,11 +8759,11 @@ mod tests {
         std::fs::write(&text, "hello").expect("text");
         let image = root.path().join("photo.png");
         std::fs::write(&image, b"\x89PNG\r\n\x1a\n").expect("image");
-        let missing = root.path().join("fresh.md");
         let (tx, mut rx) = broadcast::channel(8);
         let (sessions, _guard) = live_window("window-a");
         let writes = crate::self_writes::SelfWrites::new();
         for focus in [false, true] {
+            let missing = root.path().join(format!("fresh-{focus}.md"));
             for (path, command) in [
                 (root.path(), "open_browser"),
                 (dir.as_path(), "open_browser"),

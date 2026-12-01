@@ -17834,6 +17834,10 @@ mod tests {
         .expect("background open");
         assert!(background.minted);
         assert!(background.open_in_browser.is_some());
+        assert!(!host
+            .window_registry()
+            .expect("window registry")
+            .requests_initial_focus(&background.window_id));
         assert!(
             rx.try_recv().is_err(),
             "background open requested an OS raise"
@@ -17853,6 +17857,10 @@ mod tests {
             retry.open_in_browser.is_some(),
             "an unheld reused window needs a browser offer"
         );
+        assert!(!host
+            .window_registry()
+            .expect("window registry")
+            .requests_initial_focus(&retry.window_id));
         let _ = host.test_take_parked_window_commands(&retry.window_id);
 
         let reply = tokio::spawn(async move {
