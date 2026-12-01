@@ -132,7 +132,7 @@ rustix = { version = "1.1", features = ["fs", "net", "process", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
-# chan-tls's verifier on macOS and Windows; the version reqwest 0.13 (the
+# chan-tls's verifier on iOS, macOS and Windows; the version reqwest 0.13 (the
 # desktop updater's) already links.
 rustls-platform-verifier = "0.7"
 schemars = "1.2"
