@@ -144,7 +144,8 @@ pub struct AppState {
     pub(crate) resume_error: Mutex<Option<String>>,
     /// One retry worker per gateway and foreground generation.
     pub(crate) recovery_jobs: Mutex<HashMap<String, crate::mobile_auth::RecoveryJob>>,
-    pub(crate) recovery_now: Mutex<Option<crate::mobile_auth::RecoveryInvocation>>,
+    pub(crate) recovery_now:
+        Mutex<HashMap<crate::mobile_auth::RecoveryScope, crate::mobile_auth::RecoveryInvocation>>,
     /// Last native reload target and time; another page can reload immediately.
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
@@ -154,6 +155,7 @@ pub struct AppState {
         Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     pub(crate) launcher_origin_proved: std::sync::atomic::AtomicBool,
+    pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
     pub(crate) recovery_event_sequence: std::sync::atomic::AtomicU64,
     pub(crate) recovery_event_lock: Mutex<()>,
     #[cfg(test)]
@@ -208,13 +210,14 @@ impl AppState {
             #[cfg(test)]
             resume_error: Mutex::new(None),
             recovery_jobs: Mutex::new(HashMap::new()),
-            recovery_now: Mutex::new(None),
+            recovery_now: Mutex::new(HashMap::new()),
             last_reload: Mutex::new(None),
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
             last_listener_restart: Mutex::new((None, None)),
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
             launcher_origin_proved: std::sync::atomic::AtomicBool::new(true),
+            mobile_suspended: std::sync::atomic::AtomicBool::new(false),
             recovery_event_sequence: std::sync::atomic::AtomicU64::new(0),
             recovery_event_lock: Mutex::new(()),
             #[cfg(test)]
