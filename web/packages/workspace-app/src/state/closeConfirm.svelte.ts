@@ -17,7 +17,7 @@ import {
   isTauriDesktop,
   requestCloseWindow,
 } from "../api/desktop";
-import { setTransientStatus, ui } from "./store.svelte";
+import { recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
 import { flushEditsToRecovery } from "./tabs.svelte";
 
@@ -117,6 +117,9 @@ export async function flushAndCloseWindow(options?: {
     }
     options.discard();
   }
-  if (isTauriDesktop()) void requestCloseWindow();
+  if (isTauriDesktop()) {
+    const result = await requestCloseWindow();
+    if (!result.ok) recoverFailedWindowClose(result.reason);
+  }
   return null;
 }

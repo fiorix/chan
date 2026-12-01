@@ -6,7 +6,7 @@ vi.mock("../api/desktop", async (importOriginal) => ({
   isTauriDesktop: () => true,
   hideWindowFromCloseConfirm: vi.fn(async (): Promise<string | null> => null),
   closeWindowRefusal: vi.fn(async (): Promise<string | null> => null),
-  requestCloseWindow: vi.fn(async () => {}),
+  requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
 }));
 
 import { closeWindowRefusal, hideWindowFromCloseConfirm, requestCloseWindow } from "../api/desktop";
