@@ -1275,7 +1275,10 @@ async fn the_responders_placeholder_does_not_capture_its_initiations() {
 
     relay.set(MUTE);
     while relay.from_peer.try_recv().is_ok() {}
+    let sealed_before = b.status().tx_bytes;
     server.write_all(b"unheard").await.unwrap();
+    // tx_bytes counts IP packet bytes sealed by the core, after the stack accepts the write.
+    until(|| b.status().tx_bytes > sealed_before).await;
     clock::advance(Duration::from_secs(16));
     timeout(WAIT, async {
         while !is_initiation(&relay.from_peer.recv().await.unwrap()) {}
