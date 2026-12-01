@@ -418,6 +418,8 @@ impl ConnectProxy {
         let listener = TcpListener::bind(bind).await?;
         let local = listener.local_addr()?;
         let count = table.len();
+        #[cfg(test)]
+        let test_hooks = Arc::new(TestHooks::new());
         let router = Arc::new(Router {
             table: RwLock::new(Routing {
                 routes: table,
@@ -425,11 +427,11 @@ impl ConnectProxy {
                 direct: Vec::new(),
                 bypass_loopback,
             }),
+            #[cfg(test)]
+            hooks: test_hooks.clone(),
         });
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let (incoming, incoming_rx) = mpsc::unbounded_channel();
-        #[cfg(test)]
-        let test_hooks = Arc::new(TestHooks::new());
         let supervisor = tokio::spawn(connection_supervisor(
             router.clone(),
             incoming_rx,
@@ -810,6 +812,32 @@ impl ConnectProxy {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketKeepaliveSnapshot {
+    enabled: bool,
+    #[cfg(not(windows))]
+    time: Duration,
+    #[cfg(not(windows))]
+    interval: Duration,
+    retries: u32,
+}
+
+#[cfg(test)]
+impl SocketKeepaliveSnapshot {
+    fn read_from(stream: &TcpStream) -> io::Result<Self> {
+        let sock = socket2::SockRef::from(stream);
+        Ok(Self {
+            enabled: sock.keepalive()?,
+            #[cfg(not(windows))]
+            time: sock.tcp_keepalive_time()?,
+            #[cfg(not(windows))]
+            interval: sock.tcp_keepalive_interval()?,
+            retries: sock.tcp_keepalive_retries()?,
+        })
+    }
+}
+
+#[cfg(test)]
 struct TestHooks {
     current_kill: Mutex<Option<oneshot::Sender<()>>>,
     before_bind_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -820,6 +848,9 @@ struct TestHooks {
     restart_waiters: watch::Sender<usize>,
     active_listeners: watch::Sender<usize>,
     live_tasks: watch::Sender<usize>,
+    accepted_keepalives: Mutex<Vec<SocketKeepaliveSnapshot>>,
+    direct_keepalives: Mutex<Vec<SocketKeepaliveSnapshot>>,
+    tunnel_keepalives: Mutex<Vec<(Option<Duration>, Option<Duration>)>>,
 }
 
 #[cfg(test)]
@@ -835,6 +866,9 @@ impl TestHooks {
             restart_waiters: watch::channel(0).0,
             active_listeners: watch::channel(0).0,
             live_tasks: watch::channel(0).0,
+            accepted_keepalives: Mutex::new(Vec::new()),
+            direct_keepalives: Mutex::new(Vec::new()),
+            tunnel_keepalives: Mutex::new(Vec::new()),
         }
     }
 
@@ -884,6 +918,24 @@ impl TestHooks {
 
     fn note_accept_error(&self) {
         self.accept_errors.send_modify(|n| *n += 1);
+    }
+
+    fn record_accepted_keepalive(&self, stream: &TcpStream) {
+        if let Ok(snapshot) = SocketKeepaliveSnapshot::read_from(stream) {
+            self.accepted_keepalives.lock().push(snapshot);
+        }
+    }
+
+    fn record_direct_keepalive(&self, stream: &TcpStream) {
+        if let Ok(snapshot) = SocketKeepaliveSnapshot::read_from(stream) {
+            self.direct_keepalives.lock().push(snapshot);
+        }
+    }
+
+    fn record_tunnel_keepalive(&self, stream: &crate::Stream) {
+        self.tunnel_keepalives
+            .lock()
+            .push(stream.keepalive_for_test());
     }
 }
 
@@ -945,6 +997,8 @@ impl fmt::Debug for ConnectProxy {
 /// a direct dial that has already selected its destination.
 struct Router {
     table: RwLock<Routing>,
+    #[cfg(test)]
+    hooks: Arc<TestHooks>,
 }
 
 struct Routing {
@@ -1253,6 +1307,8 @@ async fn serve(
     if let Err(e) = client.set_nodelay(true) {
         tracing::debug!(error = %e, "proxy client socket nodelay");
     }
+    #[cfg(test)]
+    router.hooks.record_accepted_keepalive(&client);
     let (cancel, mut cancellation) = watch::channel(false);
     let (ended, completion) = watch::channel(());
     let connection = Arc::new(Connection {
@@ -1684,7 +1740,13 @@ async fn connect(
         (route, attempt)
     };
     if let Some(route) = route {
-        return route.connect(authority.port).await;
+        return route
+            .connect(
+                authority.port,
+                #[cfg(test)]
+                &router.hooks,
+            )
+            .await;
     }
     let attempt = attempt.expect("a possibly direct destination is registered");
     let addresses = match &authority.host {
@@ -1719,7 +1781,13 @@ async fn connect_resolved(
     };
     if let Some(route) = route {
         drop(attempt);
-        return route.connect(port).await;
+        return route
+            .connect(
+                port,
+                #[cfg(test)]
+                &router.hooks,
+            )
+            .await;
     }
     let connecting = TcpStream::connect(addresses.as_slice());
     tokio::pin!(connecting);
@@ -1736,6 +1804,8 @@ async fn connect_resolved(
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!(error = %e, "proxy destination socket nodelay");
     }
+    #[cfg(test)]
+    router.hooks.record_direct_keepalive(&stream);
     let peer = stream.peer_addr()?;
     Ok((
         Box::new(DirectIo {
@@ -1761,11 +1831,30 @@ enum Routed {
 }
 
 impl Routed {
-    async fn connect(self, port: u16) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
+    async fn connect(
+        self,
+        port: u16,
+        #[cfg(test)] hooks: &TestHooks,
+    ) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
         match self {
-            Self::Mapped(tunnel, addresses) => connect_mapped(&tunnel, &addresses, port).await,
+            Self::Mapped(tunnel, addresses) => {
+                connect_mapped(
+                    &tunnel,
+                    &addresses,
+                    port,
+                    #[cfg(test)]
+                    hooks,
+                )
+                .await
+            }
             Self::Address(tunnel, address) => {
-                let stream = connect_tunnel(&tunnel, address).await?;
+                let stream = connect_tunnel(
+                    &tunnel,
+                    address,
+                    #[cfg(test)]
+                    hooks,
+                )
+                .await?;
                 Ok((Box::new(stream), address, "tunnel"))
             }
         }
@@ -1868,6 +1957,7 @@ async fn connect_mapped(
     tunnel: &Tunnel,
     addresses: &[IpAddr],
     port: u16,
+    #[cfg(test)] hooks: &TestHooks,
 ) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
     let mut lacking = io::Error::new(
         io::ErrorKind::AddrNotAvailable,
@@ -1875,7 +1965,14 @@ async fn connect_mapped(
     );
     for ip in addresses {
         let addr = SocketAddr::new(*ip, port);
-        match connect_tunnel(tunnel, addr).await {
+        match connect_tunnel(
+            tunnel,
+            addr,
+            #[cfg(test)]
+            hooks,
+        )
+        .await
+        {
             Ok(stream) => return Ok((Box::new(stream), addr, "tunnel")),
             Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => lacking = e,
             Err(e) => return Err(e),
@@ -1887,30 +1984,40 @@ async fn connect_mapped(
 /// Keep the handshake's initiating SYN in flight while a tunnel with a
 /// known endpoint has no session. A session that appears at the deadline
 /// still gets the outer connect deadline; a dark tunnel gets a 502.
-async fn connect_tunnel(tunnel: &Tunnel, addr: SocketAddr) -> io::Result<crate::Stream> {
+async fn connect_tunnel(
+    tunnel: &Tunnel,
+    addr: SocketAddr,
+    #[cfg(test)] hooks: &TestHooks,
+) -> io::Result<crate::Stream> {
     let status = tunnel.status();
-    if matches!(status.handshake, crate::HandshakeState::Live(_)) || status.endpoint.is_none() {
-        return tunnel.connect(addr).await;
-    }
-    let connecting = tunnel.connect(addr);
-    tokio::pin!(connecting);
-    tokio::select! {
-        result = &mut connecting => result,
-        _ = tokio::time::sleep(SESSION_TIMEOUT) => {
-            let status = tunnel.status();
-            if matches!(status.handshake, crate::HandshakeState::Live(_)) {
-                connecting.await
-            } else {
-                tracing::debug!(
-                    target = %addr,
-                    route = "tunnel",
-                    handshake = ?status.handshake,
-                    "proxy refused a connection through a tunnel with no session"
-                );
-                Err(io::Error::new(io::ErrorKind::TimedOut, "the tunnel has no session"))
+    let stream = if matches!(status.handshake, crate::HandshakeState::Live(_))
+        || status.endpoint.is_none()
+    {
+        tunnel.connect(addr).await?
+    } else {
+        let connecting = tunnel.connect(addr);
+        tokio::pin!(connecting);
+        tokio::select! {
+            result = &mut connecting => result?,
+            _ = tokio::time::sleep(SESSION_TIMEOUT) => {
+                let status = tunnel.status();
+                if matches!(status.handshake, crate::HandshakeState::Live(_)) {
+                    connecting.await?
+                } else {
+                    tracing::debug!(
+                        target = %addr,
+                        route = "tunnel",
+                        handshake = ?status.handshake,
+                        "proxy refused a connection through a tunnel with no session"
+                    );
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the tunnel has no session"));
+                }
             }
         }
-    }
+    };
+    #[cfg(test)]
+    hooks.record_tunnel_keepalive(&stream);
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -2037,6 +2144,18 @@ mod tests {
             n: u32,
         ) -> Result<OwnedSemaphorePermit, AcquireError> {
             self.permits.clone().acquire_many_owned(n).await
+        }
+
+        fn accepted_keepalives_for_test(&self) -> Vec<SocketKeepaliveSnapshot> {
+            self.test_hooks.accepted_keepalives.lock().clone()
+        }
+
+        fn direct_keepalives_for_test(&self) -> Vec<SocketKeepaliveSnapshot> {
+            self.test_hooks.direct_keepalives.lock().clone()
+        }
+
+        fn tunnel_keepalives_for_test(&self) -> Vec<(Option<Duration>, Option<Duration>)> {
+            self.test_hooks.tunnel_keepalives.lock().clone()
         }
     }
 
@@ -5046,5 +5165,561 @@ mod tests {
 
         let (mut c2, mut s2) = open_direct_at(&proxy, &target_addr, &target).await;
         ping(&mut c2, &mut s2).await;
+    }
+
+    /// Loopback UDP relay between two tunnels so tests can blackhole every
+    /// datagram without FIN, RST, or local socket errors, then restore the link.
+    struct UdpRelay {
+        online: Arc<std::sync::atomic::AtomicBool>,
+        dropped_from_a: watch::Sender<usize>,
+        task: JoinHandle<()>,
+    }
+
+    impl UdpRelay {
+        async fn start() -> (Tunnel, Tunnel, Self) {
+            let a_key = StaticSecret::random_from_rng(OsRng);
+            let b_key = StaticSecret::random_from_rng(OsRng);
+            let a_pub = PublicKey::from(&a_key);
+            let b_pub = PublicKey::from(&b_key);
+            let a_udp = UdpSocket::bind(loopback()).await.unwrap();
+            let b_udp = UdpSocket::bind(loopback()).await.unwrap();
+            let relay_a = UdpSocket::bind(loopback()).await.unwrap();
+            let relay_b = UdpSocket::bind(loopback()).await.unwrap();
+            let a_at = a_udp.local_addr().unwrap();
+            let b_at = b_udp.local_addr().unwrap();
+            let relay_a_at = relay_a.local_addr().unwrap();
+            let relay_b_at = relay_b.local_addr().unwrap();
+
+            let a = Tunnel::start_on(
+                config(a_key, b_pub, A_ADDR, B_ADDR, relay_a_at),
+                a_udp,
+                relay_a_at,
+            )
+            .unwrap();
+            let b = Tunnel::start_on(
+                config(b_key, a_pub, B_ADDR, A_ADDR, relay_b_at),
+                b_udp,
+                relay_b_at,
+            )
+            .unwrap();
+
+            let online = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (dropped_from_a, _) = watch::channel(0usize);
+            let task = tokio::spawn({
+                let online = Arc::clone(&online);
+                let dropped_from_a = dropped_from_a.clone();
+                async move {
+                    let mut buf_a = vec![0u8; 65535];
+                    let mut buf_b = vec![0u8; 65535];
+                    loop {
+                        tokio::select! {
+                            res = relay_a.recv_from(&mut buf_a) => {
+                                let Ok((n, _)) = res else { break };
+                                if online.load(Ordering::SeqCst) {
+                                    let _ = relay_b.send_to(&buf_a[..n], b_at).await;
+                                } else {
+                                    dropped_from_a.send_modify(|count| *count += 1);
+                                }
+                            }
+                            res = relay_b.recv_from(&mut buf_b) => {
+                                let Ok((n, _)) = res else { break };
+                                if online.load(Ordering::SeqCst) {
+                                    let _ = relay_a.send_to(&buf_b[..n], a_at).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            (
+                a,
+                b,
+                Self {
+                    online,
+                    dropped_from_a,
+                    task,
+                },
+            )
+        }
+
+        fn set_online(&self, online: bool) {
+            self.online.store(online, Ordering::SeqCst);
+        }
+
+        fn dropped_from_a(&self) -> usize {
+            *self.dropped_from_a.borrow()
+        }
+
+        async fn wait_dropped_from_a_past(&self, before: usize) {
+            let mut rx = self.dropped_from_a.subscribe();
+            timeout(WAIT, async {
+                while *rx.borrow_and_update() <= before {
+                    rx.changed().await.expect("relay dropped watch open");
+                }
+            })
+            .await
+            .expect("expected blackholed keepalive probe datagrams from proxy tunnel");
+        }
+    }
+
+    impl Drop for UdpRelay {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn wait_rx_bytes_past(tunnel: &Tunnel, before: u64) {
+        timeout(WAIT, async {
+            while tunnel.status().rx_bytes <= before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected tunnel peer ACK");
+        crate::stack::kick_and_wait_poll_for_test().await;
+    }
+
+    /// Exchange ping/pong over a tunnelled connection and flush the trailing
+    /// delayed ACK so both TCP stacks settle into idle before clock advances.
+    async fn settled_ping<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        client: &mut TcpStream,
+        server: &mut S,
+        peer_tunnel: &Tunnel,
+    ) {
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        timeout(WAIT, server.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        let peer_rx_before_reply = peer_tunnel.status().rx_bytes;
+        server.write_all(b"pong").await.unwrap();
+        timeout(WAIT, client.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"pong");
+        crate::stack::advance_and_poll_for_test(Duration::from_millis(50)).await;
+        wait_rx_bytes_past(peer_tunnel, peer_rx_before_reply).await;
+    }
+
+    async fn wait_keepalive_exchange(a: &Tunnel, tx_before: u64, rx_before: u64) {
+        timeout(WAIT, async {
+            loop {
+                let status = a.status();
+                if status.tx_bytes > tx_before && status.rx_bytes > rx_before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected tunnel keepalive probe and ACK exchange");
+        // Ensure `a`'s smoltcp stack has processed the inbound ACK and
+        // refreshed `remote_last_ts` before any further clock advance.
+        crate::stack::kick_and_wait_poll_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn accepted_and_direct_sockets_set_tcp_keepalive_options() {
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let (mut client, mut server) =
+            open_direct_at(&proxy, &target_addr.to_string(), &target).await;
+        ping(&mut client, &mut server).await;
+        drop((client, server));
+
+        let accepted = proxy.accepted_keepalives_for_test();
+        assert_eq!(accepted.len(), 1);
+        assert!(
+            accepted[0].enabled,
+            "accepted loopback socket must enable SO_KEEPALIVE"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(accepted[0].time, Duration::from_secs(60));
+            assert_eq!(accepted[0].interval, Duration::from_secs(10));
+        }
+        assert_eq!(accepted[0].retries, 3);
+
+        let direct = proxy.direct_keepalives_for_test();
+        assert_eq!(direct.len(), 1);
+        assert!(
+            direct[0].enabled,
+            "direct upstream socket must enable SO_KEEPALIVE"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(direct[0].time, Duration::from_secs(60));
+            assert_eq!(direct[0].interval, Duration::from_secs(60));
+        }
+        assert_eq!(direct[0].retries, 4);
+
+        // Also pin `connect_resolved` directly.
+        let (attempt, _complete) = pending_direct(&proxy, "direct.invalid");
+        let (opened, accepted_target) = timeout(WAIT, async {
+            tokio::join!(
+                connect_resolved(
+                    &proxy.router,
+                    attempt,
+                    vec![target_addr],
+                    target_addr.port()
+                ),
+                target.accept()
+            )
+        })
+        .await
+        .unwrap();
+        let (mut opened, _, path) = opened.unwrap();
+        let (mut direct_server, _) = accepted_target.unwrap();
+        assert_eq!(path, "direct");
+        ping(&mut opened, &mut direct_server).await;
+        drop((opened, direct_server));
+
+        let direct = proxy.direct_keepalives_for_test();
+        assert_eq!(direct.len(), 2);
+        assert!(direct[1].enabled);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(direct[1].time, Duration::from_secs(60));
+            assert_eq!(direct[1].interval, Duration::from_secs(60));
+        }
+        assert_eq!(direct[1].retries, 4);
+
+        // Tunnel streams opened by the proxy get smoltcp 60 s keepalive / 300 s timeout.
+        through_tunnel(
+            &proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+        let tunnel = proxy.tunnel_keepalives_for_test();
+        assert_eq!(tunnel.len(), 1);
+        assert_eq!(
+            tunnel[0],
+            (
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(300)),
+            )
+        );
+
+        // Direct `Tunnel::connect` outside the proxy keeps its default (no keepalive/timeout).
+        let (raw_client, _raw_server) = timeout(WAIT, async {
+            tokio::try_join!(
+                a.connect(b_port(tunnel_listener.port())),
+                tunnel_listener.accept()
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw_client.keepalive_for_test(), (None, None));
+    }
+
+    #[tokio::test]
+    async fn quiet_live_tunnel_stream_survives_several_keepalive_periods() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let mut client =
+            send_connect(&proxy, &format!("gw.invalid:{}", tunnel_listener.port())).await;
+        let (head, server) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut client), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        let mut server = server.unwrap();
+        settled_ping(&mut client, &mut server, &b).await;
+
+        // Advance through six 61 s quiet periods (366 s > 300 s reap timeout) with
+        // no application data in either direction.
+        for _ in 0..6 {
+            let status = a.status();
+            crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+            wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+        }
+
+        // Application traffic still flows both ways with no spurious bytes injected.
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_stream_survives_three_minute_outage_and_recovers() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+
+        let mut client =
+            send_connect(&proxy, &format!("gw.invalid:{}", tunnel_listener.port())).await;
+        let (head, server) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut client), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        let mut server = server.unwrap();
+        settled_ping(&mut client, &mut server, &b).await;
+
+        // Blackhole the tunnel for over 3 simulated minutes (183 s < 300 s reap).
+        relay.set_online(false);
+        for _ in 0..3 {
+            let dropped_before = relay.dropped_from_a();
+            crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+            relay.wait_dropped_from_a_past(dropped_before).await;
+        }
+
+        // Bring the tunnel back and verify the stream is still usable both ways.
+        relay.set_online(true);
+        settled_ping(&mut client, &mut server, &b).await;
+
+        // Advance two more quiet periods past the original 5-minute mark to confirm
+        // recovery reset the timeout window cleanly.
+        for _ in 0..2 {
+            let status = a.status();
+            crate::stack::advance_and_poll_for_test(Duration::from_secs(61)).await;
+            wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+        }
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn vanished_tunnel_peers_free_max_connections_slots_for_waiting_connection() {
+        let _stack_clock = crate::stack::test_clock_guard();
+        let (a, b, relay) = UdpRelay::start().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let tunnel_port = tunnel_listener.port();
+        let waiting_target = TcpListener::bind(loopback()).await.unwrap();
+        let waiting_addr = waiting_target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        proxy.wait_accept_entries_for_test(1).await;
+
+        // 1. CONNECT splice.
+        let mut c_connect = send_connect(&proxy, &format!("gw.invalid:{tunnel_port}")).await;
+        let (head, s_connect) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut c_connect), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        let mut s_connect = s_connect.unwrap();
+        settled_ping(&mut c_connect, &mut s_connect, &b).await;
+
+        // 2. HTTP 101 upgrade splice.
+        let mut c_upgrade = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        c_upgrade
+            .write_all(
+                format!(
+                    "GET http://gw.invalid:{tunnel_port}/ws HTTP/1.1\r\n\
+                     Host: gw.invalid:{tunnel_port}\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut s_upgrade = timeout(WAIT, tunnel_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(WAIT, read_head(&mut s_upgrade))
+            .await
+            .unwrap()
+            .is_some());
+        s_upgrade
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let upgrade_head = timeout(WAIT, read_head(&mut c_upgrade))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&upgrade_head), 101);
+        settled_ping(&mut c_upgrade, &mut s_upgrade, &b).await;
+
+        // 3. Forward awaiting a response head.
+        let a_rx_before_head = a.status().rx_bytes;
+        let mut c_fwd_head = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        c_fwd_head
+            .write_all(
+                format!(
+                    "GET http://gw.invalid:{tunnel_port}/hang HTTP/1.1\r\n\
+                     Host: gw.invalid:{tunnel_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut s_fwd_head = timeout(WAIT, tunnel_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(WAIT, read_head(&mut s_fwd_head))
+            .await
+            .unwrap()
+            .is_some());
+        crate::stack::advance_and_poll_for_test(Duration::from_millis(50)).await;
+        wait_rx_bytes_past(&a, a_rx_before_head).await;
+
+        // Hold the remaining MAX_CONNECTIONS - 4 permits while the listener
+        // already holds 1 permit for connection 4.
+        proxy.wait_accept_entries_for_test(4).await;
+        let held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 4) as u32)
+            .expect("remaining connection permits must be available");
+        assert_eq!(proxy.available_permits_for_test(), 0);
+
+        // 4. Forward streaming a response body (takes the last permit).
+        let mut c_fwd_body = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        c_fwd_body
+            .write_all(
+                format!(
+                    "GET http://gw.invalid:{tunnel_port}/stream HTTP/1.1\r\n\
+                     Host: gw.invalid:{tunnel_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut s_fwd_body = timeout(WAIT, tunnel_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(WAIT, read_head(&mut s_fwd_body))
+            .await
+            .unwrap()
+            .is_some());
+        let b_rx_before_body = b.status().rx_bytes;
+        s_fwd_body
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhi")
+            .await
+            .unwrap();
+        let body_head = timeout(WAIT, read_head(&mut c_fwd_body))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&body_head), 200);
+        let mut prefix = [0u8; 2];
+        timeout(WAIT, c_fwd_body.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&prefix, b"hi");
+        assert_eq!(proxy.available_permits_for_test(), 0);
+
+        // Flush the final delayed ACK, then blackhole the peer with no FIN and no RST.
+        crate::stack::advance_and_poll_for_test(Duration::from_millis(50)).await;
+        wait_rx_bytes_past(&b, b_rx_before_body).await;
+        relay.set_online(false);
+
+        let accepted_before = proxy.accepted_count_for_test();
+        let mut waiting_client = send_connect(&proxy, &waiting_addr).await;
+
+        // Through 4 simulated minutes (240 s < 300 s), no vanished slot is reaped yet
+        // and the waiting connection stays queued in the kernel listen backlog.
+        for _ in 0..4 {
+            crate::stack::advance_and_poll_for_test(Duration::from_secs(60)).await;
+        }
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        assert_eq!(proxy.accepted_count_for_test(), accepted_before);
+        assert!(
+            timeout(Duration::from_millis(50), waiting_target.accept())
+                .await
+                .is_err(),
+            "waiting connection must remain blocked until the 5-minute reap fires"
+        );
+
+        // Advance past the 5-minute reap (305 s total): all four vanished slots end
+        // and the waiting connection is accepted and served.
+        crate::stack::advance_and_poll_for_test(Duration::from_secs(65)).await;
+
+        ended(&mut c_connect).await;
+        ended(&mut c_upgrade).await;
+        let fwd_head_resp = timeout(WAIT, read_head(&mut c_fwd_head))
+            .await
+            .unwrap()
+            .expect("awaited forward must receive 502 once upstream reaps");
+        assert_eq!(status_of(&fwd_head_resp), 502);
+        ended(&mut c_fwd_head).await;
+        ended(&mut c_fwd_body).await;
+
+        let (mut waiting_server, _) = timeout(WAIT, waiting_target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let waiting_head = timeout(WAIT, read_head(&mut waiting_client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&waiting_head), 200);
+        ping(&mut waiting_client, &mut waiting_server).await;
+
+        drop((
+            waiting_client,
+            waiting_server,
+            held,
+            s_connect,
+            s_upgrade,
+            s_fwd_head,
+            s_fwd_body,
+        ));
+        let all = timeout(
+            WAIT,
+            proxy.acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(all);
+        assert_eq!(proxy.available_permits_for_test(), MAX_CONNECTIONS - 1);
     }
 }

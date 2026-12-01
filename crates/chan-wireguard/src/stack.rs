@@ -10,6 +10,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -19,6 +23,8 @@ use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as StackInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::sync::Notify;
 
 use crate::config::Cidr;
@@ -159,6 +165,8 @@ pub(crate) struct Stack {
     /// Set once the driver is gone. Every stream operation then fails
     /// instead of waiting for a poll that never comes.
     pub(crate) closed: bool,
+    #[cfg(test)]
+    test: Option<Arc<TestStackHandle>>,
 }
 
 impl Stack {
@@ -226,25 +234,39 @@ impl Stack {
             next_port,
             epoch: Instant::now(),
             closed: false,
+            #[cfg(test)]
+            test: None,
         })
     }
 
     /// smoltcp's own `Instant::now` is the wall clock; its timers want a
     /// monotonic count, so time is measured from the stack's creation.
     fn now(&self) -> StackInstant {
-        StackInstant::from_micros(self.epoch.elapsed().as_micros() as i64)
+        #[cfg(test)]
+        let elapsed = self.epoch.elapsed() + test_clock::current();
+        #[cfg(not(test))]
+        let elapsed = self.epoch.elapsed();
+        StackInstant::from_micros(elapsed.as_micros() as i64)
     }
 
     /// Run the interface over the queued packets and the sockets, release
     /// what finished closing, and say how long the interface can wait
     /// before it needs polling again (`None` for no timer pending).
     pub(crate) fn poll(&mut self) -> Option<Duration> {
+        #[cfg(test)]
+        let polled_offset = test_clock::current();
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.reap();
-        self.iface
+        let delay = self
+            .iface
             .poll_delay(now, &self.sockets)
-            .map(|delay| Duration::from_micros(delay.total_micros()))
+            .map(|delay| Duration::from_micros(delay.total_micros()));
+        #[cfg(test)]
+        if let Some(test) = &self.test {
+            test.note_poll(polled_offset);
+        }
+        delay
     }
 
     fn reap(&mut self) {
@@ -284,6 +306,10 @@ impl Stack {
     /// instead of sleeping on a socket nothing polls any more.
     pub(crate) fn shut_down(&mut self) {
         self.closed = true;
+        #[cfg(test)]
+        if let Some(test) = &self.test {
+            test.note_closed();
+        }
         for &handle in self.entries.keys() {
             self.sockets.get_mut::<tcp::Socket>(handle).abort();
         }
@@ -414,14 +440,30 @@ impl Stack {
 /// the kick that asks the driver to poll it.
 pub(crate) struct Shared {
     pub(crate) stack: Mutex<Stack>,
+    #[cfg(not(test))]
     kick: Notify,
+    #[cfg(test)]
+    test: Arc<TestStackHandle>,
 }
 
 impl Shared {
-    pub(crate) fn new(stack: Stack) -> Self {
-        Self {
-            stack: Mutex::new(stack),
-            kick: Notify::new(),
+    pub(crate) fn new(#[cfg_attr(not(test), allow(unused_mut))] mut stack: Stack) -> Self {
+        #[cfg(not(test))]
+        {
+            Self {
+                stack: Mutex::new(stack),
+                kick: Notify::new(),
+            }
+        }
+        #[cfg(test)]
+        {
+            let test = Arc::new(TestStackHandle::new());
+            stack.test = Some(Arc::clone(&test));
+            test_clock::register(&test);
+            Self {
+                stack: Mutex::new(stack),
+                test,
+            }
         }
     }
 
@@ -429,11 +471,172 @@ impl Shared {
     /// closed, or a window opened. A kick before the driver waits is
     /// remembered, so none is lost.
     pub(crate) fn kick(&self) {
+        #[cfg(not(test))]
         self.kick.notify_one();
+        #[cfg(test)]
+        self.test.kick.notify_one();
     }
 
     /// Resolves at the next kick, or at once for one already delivered.
     pub(crate) async fn kicked(&self) {
+        #[cfg(not(test))]
         self.kick.notified().await;
+        #[cfg(test)]
+        self.test.kick.notified().await;
+    }
+}
+
+#[cfg(test)]
+struct TestStackHandle {
+    kick: Notify,
+    poll_seq: watch::Sender<u64>,
+    last_polled_offset: Mutex<Duration>,
+    closed: AtomicBool,
+}
+
+#[cfg(test)]
+impl TestStackHandle {
+    fn new() -> Self {
+        Self {
+            kick: Notify::new(),
+            poll_seq: watch::channel(0).0,
+            last_polled_offset: Mutex::new(Duration::ZERO),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn note_poll(&self, offset: Duration) {
+        *self.last_polled_offset.lock() = offset;
+        self.poll_seq.send_modify(|seq| *seq += 1);
+    }
+
+    fn note_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.poll_seq.send_modify(|seq| *seq += 1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_clock_guard() -> test_clock::Guard {
+    test_clock::Guard
+}
+
+/// Advance smoltcp's clock on this test thread by `by`, kick every live tunnel
+/// driver on the thread, and wait until each has polled at the new offset.
+#[cfg(test)]
+pub(crate) async fn advance_and_poll_for_test(by: Duration) {
+    let target = test_clock::advance(by);
+    let handles = test_clock::live_handles();
+    let mut waiters: Vec<(Arc<TestStackHandle>, watch::Receiver<u64>)> = handles
+        .into_iter()
+        .map(|handle| {
+            let rx = handle.poll_seq.subscribe();
+            handle.kick.notify_one();
+            (handle, rx)
+        })
+        .collect();
+    tokio::time::timeout(crate::testing::WAIT, async {
+        for (handle, rx) in &mut waiters {
+            while !handle.closed.load(Ordering::SeqCst)
+                && *handle.last_polled_offset.lock() < target
+            {
+                handle.kick.notify_one();
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("live tunnel stacks did not poll after clock advance");
+}
+
+/// Kick every live tunnel driver on this test thread and wait for one fresh
+/// stack poll from each, ensuring already-queued inbound packets are processed.
+#[cfg(test)]
+pub(crate) async fn kick_and_wait_poll_for_test() {
+    let handles = test_clock::live_handles();
+    let mut waiters: Vec<(Arc<TestStackHandle>, watch::Receiver<u64>, u64)> = handles
+        .into_iter()
+        .map(|handle| {
+            let rx = handle.poll_seq.subscribe();
+            let before = *rx.borrow();
+            handle.kick.notify_one();
+            (handle, rx, before)
+        })
+        .collect();
+    tokio::time::timeout(crate::testing::WAIT, async {
+        for (handle, rx, before) in &mut waiters {
+            while !handle.closed.load(Ordering::SeqCst) && *rx.borrow_and_update() <= *before {
+                handle.kick.notify_one();
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("live tunnel stacks did not complete a poll");
+}
+
+/// Per-thread stack clock offset and driver-kick registry for tests, so TCP
+/// keepalive and timeout durations can be exercised without waiting minutes.
+#[cfg(test)]
+mod test_clock {
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    use super::TestStackHandle;
+
+    thread_local! {
+        static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static STACKS: RefCell<Vec<Weak<TestStackHandle>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn current() -> Duration {
+        OFFSET.with(Cell::get)
+    }
+
+    pub(super) fn register(handle: &Arc<TestStackHandle>) {
+        STACKS.with(|stacks| {
+            let mut stacks = stacks.borrow_mut();
+            stacks.retain(|entry| entry.strong_count() > 0);
+            stacks.push(Arc::downgrade(handle));
+        });
+    }
+
+    pub(super) fn live_handles() -> Vec<Arc<TestStackHandle>> {
+        STACKS.with(|stacks| {
+            let mut stacks = stacks.borrow_mut();
+            let mut live = Vec::new();
+            stacks.retain(|entry| match entry.upgrade() {
+                Some(handle) if !handle.closed.load(std::sync::atomic::Ordering::SeqCst) => {
+                    live.push(handle);
+                    true
+                }
+                _ => false,
+            });
+            live
+        })
+    }
+
+    pub(super) fn advance(by: Duration) -> Duration {
+        OFFSET.with(|offset| {
+            let next = offset.get() + by;
+            offset.set(next);
+            next
+        })
+    }
+
+    /// Resets the stack test clock offset and registry on drop so one test
+    /// never leaks simulated time into the next test on the same thread.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFFSET.with(|offset| offset.set(Duration::ZERO));
+            STACKS.with(|stacks| stacks.borrow_mut().clear());
+        }
     }
 }

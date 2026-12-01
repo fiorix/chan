@@ -15,6 +15,8 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+#[cfg(test)]
+use std::time::Duration;
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
@@ -68,6 +70,23 @@ impl Stream {
     /// The address and port at the other end.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keepalive_for_test(&self) -> (Option<Duration>, Option<Duration>) {
+        let stack = self.shared.stack.lock();
+        if stack.closed {
+            return (None, None);
+        }
+        let socket = stack.sockets.get::<tcp::Socket>(self.handle);
+        (
+            socket
+                .keep_alive()
+                .map(|d| Duration::from_micros(d.total_micros())),
+            socket
+                .timeout()
+                .map(|d| Duration::from_micros(d.total_micros())),
+        )
     }
 }
 
