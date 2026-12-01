@@ -365,6 +365,23 @@ async fn a_blocked_output_send_still_reads_resize() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_blocked_send_client_close_is_echoed() {
+    let rig = Rig::tmux(2 * BLOCKED_BYTES).await;
+    let (mut client, _) = rig.attach().await;
+    let _pending = rig.block_output().await;
+    super::super::ws_close_tests::assert_reply(
+        &mut client,
+        super::super::ws_close_tests::close_frames()[0].clone(),
+    )
+    .await;
+    assert!(rig
+        .state
+        .terminal_sessions
+        .attach(rig.handle.id(), None)
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_output_send_still_reads_close() {
     let _gate = pty_test_lock();
     let rig = Rig::new(2 * BLOCKED_BYTES, "while IFS= read -r line; do :; done").await;

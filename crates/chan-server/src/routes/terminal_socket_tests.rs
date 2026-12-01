@@ -15,6 +15,7 @@ fn input_state() -> InputState {
         replies: VecDeque::new(),
         reply_bytes: 0,
         cwd: None,
+        close_received: false,
     }
 }
 
