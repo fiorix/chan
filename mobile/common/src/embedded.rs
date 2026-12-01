@@ -77,12 +77,31 @@ pub struct RegistryDeps {
 
 fn bind_embedded_port(saved_port: Option<u16>) -> std::io::Result<(TcpListener, bool)> {
     if let Some(port) = saved_port.filter(|port| *port != 0) {
-        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+        if let Ok(listener) = bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        {
             return Ok((listener, false));
         }
-        return TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(|listener| (listener, true));
+        return bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .map(|listener| (listener, true));
     }
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(|listener| (listener, false))
+    bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .map(|listener| (listener, false))
+}
+
+fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    // An accepted keep-alive stream can retain the port after the accept
+    // socket closes. Both old and new listeners need this for same-port rebind.
+    socket.set_reuse_address(true)?;
+    socket.bind(&socket2::SockAddr::from(addr))?;
+    socket.listen(1024)?;
+    let listener: TcpListener = socket.into();
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 impl EmbeddedServer {
@@ -310,9 +329,11 @@ impl EmbeddedServer {
             Some(Arc::new(std::sync::RwLock::new(launcher_token.clone()))),
             Some(addr_cell.clone()),
         );
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind test embedded listener");
+        let listener = tokio::net::TcpListener::from_std(
+            bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .expect("bind test embedded listener"),
+        )
+        .expect("adopt test embedded listener");
         let addr = listener.local_addr().expect("read test embedded addr");
         let _ = addr_cell.set(addr);
         let (shutdown_tx, _) = watch::channel(false);
@@ -597,16 +618,17 @@ impl EmbeddedServer {
             old.abort();
             let _ = old.await;
         }
-        let listener = match tokio::net::TcpListener::bind(self.addr).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(%error, "embedded listener rebind failed");
-                return Err(format!(
-                    "embedded listener at {} cannot be rebound: {error}",
-                    self.addr
-                ));
-            }
-        };
+        let listener =
+            match bind_embedded_listener(self.addr).and_then(tokio::net::TcpListener::from_std) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::warn!(%error, "embedded listener rebind failed");
+                    return Err(format!(
+                        "embedded listener at {} cannot be rebound: {error}",
+                        self.addr
+                    ));
+                }
+            };
         let task = spawn_server(listener, router.clone(), self.shutdown_tx.subscribe());
         *self.serve_task.lock().unwrap() = Some(task);
         let answered = probe_embedded(self.addr).await;
@@ -1085,11 +1107,94 @@ mod tests {
         assert_eq!(server.addr(), addr);
     }
 
+    #[test]
+    fn external_port_holder() {
+        use std::io::{Read, Write};
+
+        let Ok(addr) = std::env::var("CHAN_EMBEDDED_TEST_HOLDER_ADDR") else {
+            return;
+        };
+        let _listener = TcpListener::bind(addr).unwrap();
+        println!("embedded port held");
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+    }
+
     #[tokio::test]
-    async fn accepted_websocket_and_slow_response_survive_listener_restart() {
+    async fn another_process_taking_the_rebind_port_reports_error_then_recovers() {
+        use std::io::{BufRead, Read};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+        )
+        .await;
+        let addr = server.addr();
+        server.stop_listener_for_test().await;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "embedded::tests::external_port_holder",
+                "--nocapture",
+            ])
+            .env("CHAN_EMBEDDED_TEST_HOLDER_ADDR", addr.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            assert!(
+                output.read_line(&mut line).unwrap() > 0,
+                "holder process failed to bind"
+            );
+            if line.contains("embedded port held") {
+                break;
+            }
+            line.clear();
+        }
+        let error = server.restart_listener().await.unwrap_err();
+        assert!(error.contains("cannot be rebound"), "{error}");
+        drop(child.stdin.take());
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success());
+        server.restart_listener().await.unwrap();
+        assert_eq!(server.addr(), addr);
+    }
+
+    #[tokio::test]
+    async fn accepted_websocket_slow_response_and_idle_keepalive_survive_listener_restart() {
         use axum::extract::ws::WebSocketUpgrade;
         use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_tungstenite::tungstenite::Message;
+
+        async fn idle_get(socket: &mut tokio::net::TcpStream) {
+            socket
+                .write_all(
+                    b"GET /idle HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            while !response
+                .windows(b"idle response".len())
+                .any(|part| part == b"idle response")
+            {
+                let mut buf = [0u8; 512];
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(read > 0, "idle HTTP connection closed before its response");
+                response.extend_from_slice(&buf[..read]);
+            }
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let mut server = EmbeddedServer::for_tests_listening(
@@ -1099,6 +1204,7 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let router = Router::new()
+            .route("/idle", axum::routing::get(|| async { "idle response" }))
             .route(
                 "/slow",
                 axum::routing::get({
@@ -1133,6 +1239,8 @@ mod tests {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
             .await
             .unwrap();
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        idle_get(&mut idle).await;
         ws.send(Message::Text("before".into())).await.unwrap();
         assert_eq!(
             ws.next().await.unwrap().unwrap().into_text().unwrap(),
@@ -1157,6 +1265,7 @@ mod tests {
         let (first, second) = tokio::join!(server.restart_listener(), server.restart_listener());
         first.unwrap();
         second.unwrap();
+        idle_get(&mut idle).await;
         ws.send(Message::Text("after".into())).await.unwrap();
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())

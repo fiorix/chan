@@ -692,14 +692,18 @@ pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
         let mut slot = state.recovery_now.lock().unwrap();
         if let Some(active) = slot.as_ref().filter(|active| {
             (active.answer.borrow().is_none() && active.answer.has_changed().is_ok())
-                || (active.scope == scope
-                    && active
-                        .finished
-                        .get()
-                        .is_some_and(|at| at.elapsed() < RECOVERY_COMMAND_COOLDOWN))
+                || active
+                    .finished
+                    .get()
+                    .is_some_and(|at| at.elapsed() < RECOVERY_COMMAND_COOLDOWN)
         }) {
             if active.scope != scope {
-                return Err("another mobile recovery is already running".into());
+                return Err(if active.answer.borrow().is_none() {
+                    "another mobile recovery is already running"
+                } else {
+                    "mobile recovery was requested too recently"
+                }
+                .into());
             }
             active.answer.clone()
         } else {
@@ -1066,10 +1070,25 @@ mod tests {
         window.navigate(second.parse().unwrap()).unwrap();
         assert!(recovery_scope_for_window(&window, &state).is_err());
         assert!(
-            mobile_recover_connection(app.handle().clone(), window, app.state())
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
                 .await
                 .unwrap_err()
                 .contains("currently selected remote origin")
+        );
+        assert!(!second_cancel.is_cancelled());
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://bob--bbbb.proxy.example".into(),
+            "gw:bbbb:bob:devserver".into(),
+        ));
+        assert!(matches!(
+            recovery_scope_for_window(&window, &state),
+            Ok(RecoveryScope::Gateway(id)) if id == "gw-bbbb"
+        ));
+        assert!(
+            mobile_recover_connection(app.handle().clone(), window, app.state())
+                .await
+                .unwrap_err()
+                .contains("too recently")
         );
         assert!(!second_cancel.is_cancelled());
     }
