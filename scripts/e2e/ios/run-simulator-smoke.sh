@@ -12,11 +12,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 SHA="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
-case "$TARGET_DIR" in
-    /*) ;;
-    *) TARGET_DIR="$REPO/$TARGET_DIR" ;;
-esac
+
+resolve_cargo_target_dir() {
+    local meta=""
+    local dir=""
+    if meta="$(cd "$REPO" && cargo metadata --manifest-path "$REPO/Cargo.toml" --no-deps --offline --format-version 1 2>/dev/null)"; then
+        if dir="$(printf '%s' "$meta" | node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(0, "utf8")).target_directory; if (typeof d === "string" && d.length > 0) process.stdout.write(d);' 2>/dev/null)" && [ -n "$dir" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    fi
+    local fallback="${CARGO_TARGET_DIR:-$REPO/target}"
+    case "$fallback" in
+        /*) printf '%s\n' "$fallback" ;;
+        *) printf '%s\n' "$REPO/$fallback" ;;
+    esac
+}
 
 SKIP_BUILD=0
 PROBE_RED=0
@@ -141,8 +152,8 @@ if [ -z "$UDID" ]; then
     exit 2
 fi
 
-mkdir -p "$TARGET_DIR/e2e-ios"
-WORK="$(mktemp -d "$TARGET_DIR/e2e-ios/sim-smoke.XXXXXX")"
+mkdir -p "$REPO/target/e2e-ios"
+WORK="$(mktemp -d "$REPO/target/e2e-ios/sim-smoke.XXXXXX")"
 mkdir -p "$WORK/chan-home"
 
 MOCK_PID=""
@@ -280,6 +291,7 @@ if ! (cd "$REPO" && cargo build --manifest-path "$REPO/Cargo.toml" --locked -p c
     echo "verdict tier4 sim-wg-peer 2 PREREQ failed to build wg-peer"
     exit 2
 fi
+TARGET_DIR="$(resolve_cargo_target_dir)"
 WG_PEER_BIN="$TARGET_DIR/debug/examples/wg-peer"
 if [ ! -x "$WG_PEER_BIN" ]; then
     echo "verdict tier4 sim-wg-peer 2 PREREQ wg-peer binary missing at $WG_PEER_BIN"

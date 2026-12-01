@@ -20,11 +20,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# `pathToFileURL(process.argv[1]) === import.meta.url` breaks when invoked
+# Direct `process.argv[1]` comparisons break main-module guards when invoked
 # through a symlinked path (such as macOS /tmp -> /private/tmp) because Node
 # canonicalizes import.meta.url while process.argv[1] keeps the symlink, making
-# an oracle silently exit 0. Use scripts/e2e/is-main.mjs instead.
-RAW_MAIN_GUARD = re.compile(r"pathToFileURL\([^;\n]*process\.argv\[1\]")
+# an oracle silently exit 0. Forbid process.argv[1] across scripts/e2e/**/*.mjs
+# outside scripts/e2e/is-main.mjs and its test.
+DIRECT_ARGV1 = re.compile(r"\bprocess\.argv\s*\[\s*1\s*\]")
+ARGV1_ALLOWED = frozenset({
+    "scripts/e2e/is-main.mjs",
+    "scripts/e2e/is-main.test.mjs",
+})
 
 # Each entry is a directory, a glob, and the reason the directory is gated,
 # so a failure names what the file is for rather than only where it sits.
@@ -81,16 +86,17 @@ def main() -> int:
             print(f"{rel}: {what}", file=sys.stderr)
             sys.stderr.write(result.stderr)
         elif path.suffix == ".mjs":
-            text = path.read_text(encoding="utf-8")
-            if RAW_MAIN_GUARD.search(text):
-                failures += 1
-                rel = path.relative_to(ROOT)
-                print(
-                    f"{rel}: raw pathToFileURL(process.argv[1]) main guard breaks "
-                    "through symlinks; use isMain(import.meta.url) from "
-                    "scripts/e2e/is-main.mjs",
-                    file=sys.stderr,
-                )
+            rel_posix = path.relative_to(ROOT).as_posix()
+            if rel_posix not in ARGV1_ALLOWED:
+                text = path.read_text(encoding="utf-8")
+                if DIRECT_ARGV1.search(text):
+                    failures += 1
+                    print(
+                        f"{rel_posix}: direct process.argv[1] access is forbidden in "
+                        "scripts/e2e/**/*.mjs; use isMain(import.meta.url) from "
+                        "scripts/e2e/is-main.mjs for main-module guards",
+                        file=sys.stderr,
+                    )
     if failures:
         print(
             f"error: e2e-check failed for {failures} of {len(files)} files",
