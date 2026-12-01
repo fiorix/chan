@@ -48,10 +48,10 @@
 // session and its probe offline.
 
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { isMain } from "../is-main.mjs";
 import { TERMINAL_SURFACE } from "../browser-smoke/lib/terminal-attach.mjs";
 import { recordedSince } from "../browser-smoke/lib/pty-recorder.mjs";
 import { maskTokens } from "../browser-smoke/lib/token-mask.mjs";
@@ -990,4 +990,4 @@ async function main() {
   process.exit(status);
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await main();
+if (isMain(import.meta.url)) await main();

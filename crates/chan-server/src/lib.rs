@@ -1675,6 +1675,57 @@ pub fn route_builder() -> Arc<dyn chan_library::TenantBuilder> {
     })
 }
 
+/// Phone hosts do not construct local workspace or terminal HTTP tenants.
+pub fn phone_route_builder() -> Arc<dyn chan_library::TenantBuilder> {
+    Arc::new(PhoneRouteBuilder {
+        _config_watch: None,
+    })
+}
+
+/// Keep the host config watch active even though no local tenant is constructed.
+pub fn phone_route_builder_with_config_hook(
+    hook: ServerConfigHook,
+) -> Arc<dyn chan_library::TenantBuilder> {
+    Arc::new(PhoneRouteBuilder {
+        _config_watch: Some(config_watch::ConfigWatch::with_server_config_hook(hook)),
+    })
+}
+
+struct PhoneRouteBuilder {
+    _config_watch: Option<config_watch::ConfigWatch>,
+}
+
+#[async_trait::async_trait]
+impl chan_library::TenantBuilder for PhoneRouteBuilder {
+    async fn build_workspace(
+        &self,
+        _library: Library,
+        _workspace: Arc<Workspace>,
+        _config: &ServeConfig,
+        _desktop: DesktopBridge,
+        _unserve: chan_library::UnserveMode,
+        _control_identity: Option<String>,
+    ) -> Result<chan_library::TenantArtifacts, Error> {
+        Err(Error::Config(
+            "local workspaces are unavailable on mobile".into(),
+        ))
+    }
+
+    async fn build_terminal(
+        &self,
+        _library: Library,
+        _config: &ServeConfig,
+        _desktop: DesktopBridge,
+        _unserve: chan_library::UnserveMode,
+        _options: chan_library::TerminalTenantOptions,
+        _control_identity: Option<String>,
+    ) -> Result<chan_library::TenantArtifacts, Error> {
+        Err(Error::Config(
+            "local terminals are unavailable on mobile".into(),
+        ))
+    }
+}
+
 /// Build workspace tenants over one process-owned extension runtime. The
 /// devserver and chan-desktop use this form so every mounted workspace sees
 /// the same catalog without spawning duplicate subprocesses.
@@ -1764,26 +1815,23 @@ pub fn install_launcher_root_fallback(
     serve_addr: Option<Arc<std::sync::OnceLock<std::net::SocketAddr>>>,
 ) {
     host.install_root_fallback(routes::installed_launcher_router(
-        host, bearer, serve_addr, None, None, None, None,
+        host, bearer, serve_addr, None, None, None,
     ));
 }
 
-/// Install the mobile loopback launcher with a private listener identity key.
-/// Other launcher surfaces answer 404 on the proof route.
-pub fn install_mobile_launcher_root_fallback(
+/// Install the phone launcher with remote management, no local workspace routes,
+/// and a private listener identity key. Other launchers answer 404 on proof.
+pub fn install_phone_launcher_root_fallback(
     host: &Arc<WorkspaceHost>,
     bearer: Option<routes::LauncherBearer>,
-    serve_addr: Option<Arc<std::sync::OnceLock<std::net::SocketAddr>>>,
+    serve_addr: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     listener_proof: Arc<[u8; 32]>,
 ) {
-    host.install_root_fallback(routes::installed_launcher_router(
+    host.install_root_fallback(routes::installed_phone_launcher_router(
         host,
         bearer,
         serve_addr,
-        None,
-        None,
-        None,
-        Some(listener_proof),
+        listener_proof,
     ));
 }
 

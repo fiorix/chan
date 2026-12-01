@@ -1,10 +1,11 @@
-//! Embedded local-workspace server for the mobile app.
+//! Embedded launcher server for the mobile app.
 //!
-//! This owns one loopback listener for the app process and
-//! mounts local workspaces into chan-server's multi-workspace host.
+//! This owns one loopback listener for the app process. Remote machines are
+//! managed here; local workspace and terminal tenants are unavailable.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+#[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,8 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
 #[cfg(test)]
+use chan_server::WindowRecord;
+#[cfg(test)]
 use chan_server::WorkspaceLifecycleOutcome;
-use chan_server::{DesktopBridge, DesktopWindowOp, WindowRecord, WindowTitles};
+use chan_server::{DesktopBridge, DesktopWindowOp, WindowTitles};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::{mpsc, watch};
@@ -28,11 +31,13 @@ use crate::devserver::DevserverConns;
 /// low-rate, so 32 is far above any real concurrency while still capping a
 /// runaway caller.
 const WINDOW_OPS_CHANNEL_CAPACITY: usize = 32;
+#[cfg(test)]
+const LOCAL_TENANT_REFUSAL: &str = "local workspaces and terminals are unavailable on mobile";
 
 pub struct EmbeddedServer {
     host: Arc<chan_server::WorkspaceHost>,
-    /// Retained for the life of the embedded server so extension processes
-    /// outlive setup; tests drain it explicitly through `shutdown_all`.
+    /// Host-only lifecycle fixtures retain their extension runtime until
+    /// `shutdown_all` drains them; phone hosts construct no tenants.
     #[cfg_attr(not(test), allow(dead_code))]
     extension_runtime: Option<chan_server::ExtensionRuntime>,
     addr: SocketAddr,
@@ -46,12 +51,8 @@ pub struct EmbeddedServer {
     forced_probe_error: Mutex<Option<std::io::ErrorKind>>,
     #[cfg(test)]
     _test_listener_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    /// Cached launch URL of the single shared `/terminal` tenant that backs
-    /// ALL standalone terminal windows, so their PTYs live in one registry
-    /// (cross-window terminal moves work) under one global Terminal-N
-    /// namespace. `None` until the first terminal window opens it; reused
-    /// thereafter. The async lock serializes concurrent first-opens so two
-    /// windows can't double-mount the prefix.
+    /// Host-only lifecycle fixtures retain a terminal tenant for testing.
+    #[cfg(test)]
     terminal_url: tokio::sync::Mutex<Option<String>>,
     /// Receiver end of the `cs window <op>` bridge, parked here until Tauri
     /// `.setup()` (where the `AppHandle` exists) takes it and spawns the
@@ -62,11 +63,15 @@ pub struct EmbeddedServer {
     launcher_bearer: Arc<std::sync::RwLock<String>>,
     /// Private MAC key used only to identify this loopback listener.
     listener_proof: Arc<[u8; 32]>,
+    #[cfg(test)]
+    local_tenants_allowed: bool,
 }
 
 struct ListenerIdentity {
     launcher_bearer: Arc<std::sync::RwLock<String>>,
     listener_proof: Arc<[u8; 32]>,
+    #[cfg(test)]
+    local_tenants_allowed: bool,
 }
 
 #[cfg(test)]
@@ -201,15 +206,11 @@ impl EmbeddedServer {
             window_ops: Some(window_ops_tx),
             window_titles: Arc::new(WindowTitles::new()),
         };
-        let extension_runtime = chan_server::ExtensionRuntime::start().await;
         let host = Arc::new(
             chan_server::WorkspaceHost::with_desktop_bridge(
                 library,
                 bridge,
-                chan_server::route_builder_with_config_hook(
-                    Some(&extension_runtime),
-                    server_config_hook,
-                ),
+                chan_server::phone_route_builder_with_config_hook(server_config_hook),
             )
             .without_tunnels(),
         );
@@ -218,12 +219,7 @@ impl EmbeddedServer {
         // `UnserveMode::Unsupported` and `chan close` fails. Parity with the
         // devserver path's `host.install_self()`.
         host.install_self();
-        // The local library's stores: the window registry
-        // (~/.chan/windows.json, library id "local") feeds the window list, and
-        // the workspace on/off overlay (~/.chan/workspaces.json) lets the boot
-        // path re-serve what was on -- the same store the devserver uses.
-        chan_server::install_local_window_registry(&host);
-        chan_server::install_local_workspace_overlay(&host);
+        // Persisted local rows remain on disk but do not become phone tenants.
         // Every launcher store below is installed over the one shared desktop
         // `ConfigStore`, so the launcher's `/api/library/*` CRUD and the
         // desktop's own reads agree: devservers, gateways, the local pane
@@ -253,25 +249,21 @@ impl EmbeddedServer {
             config_store,
         )));
         // Install the launcher SPA as the loopback's root fallback so the
-        // desktop launcher loads the same web-launcher served at `/` on every
+        // phone launcher loads the same web-launcher served at `/` on every
         // surface -- parity with the devserver's `build_devserver_app`. Without
         // it the root `/` 404s (`host_dispatch` only matches tenant prefixes).
         //
-        // The loopback serves the FULL launcher surface, workspace mutation
-        // included: `Some(&launcher_token)` gates `/api/library/*` on a per-launch
-        // bearer (the launcher webview's URL carries it as `?t=`; the SPA presents it on
-        // every data call), and `serve_addr` lets the workspace-mount path read
-        // this server's own listen address. The install runs before the bind, so
-        // the address is delivered through a cell filled right after `local_addr()`.
+        // The loopback serves remote management and refuses local tenants.
+        // The bearer guards launcher calls; the address cell is filled after bind.
         let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
         let listener_proof = new_listener_proof_key()?;
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
         // The bearer parameter is a shared cell so recovery can invalidate
         // a launcher page's old credential before loading it again.
-        chan_server::install_mobile_launcher_root_fallback(
+        chan_server::install_phone_launcher_root_fallback(
             &host,
             Some(Arc::clone(&launcher_bearer)),
-            Some(addr_cell.clone()),
+            addr_cell.clone(),
             Arc::clone(&listener_proof),
         );
         let (listener, fell_back) = bind_embedded_port(saved_port)
@@ -297,7 +289,6 @@ impl EmbeddedServer {
                 tracing::warn!(error = %e, "saving embedded port failed");
             }
         }
-        // The mount path can now resolve tenant URLs against this server.
         let _ = addr_cell.set(addr);
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| format!("adopting embedded listener: {e}"))?;
@@ -306,7 +297,7 @@ impl EmbeddedServer {
         let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
         Ok(Self::assemble(
             host,
-            Some(extension_runtime),
+            None,
             addr,
             shutdown_tx,
             Some((router, serve_task)),
@@ -314,6 +305,8 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer,
                 listener_proof,
+                #[cfg(test)]
+                local_tenants_allowed: false,
             },
         ))
     }
@@ -343,6 +336,8 @@ impl EmbeddedServer {
         let ListenerIdentity {
             launcher_bearer,
             listener_proof,
+            #[cfg(test)]
+            local_tenants_allowed,
         } = identity;
         let _root_health =
             chan_server::spawn_root_health_probe(host.clone(), shutdown_tx.subscribe());
@@ -364,10 +359,13 @@ impl EmbeddedServer {
             forced_probe_error: Mutex::new(None),
             #[cfg(test)]
             _test_listener_guard: None,
+            #[cfg(test)]
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
             launcher_bearer,
             listener_proof,
+            #[cfg(test)]
+            local_tenants_allowed,
         }
     }
 
@@ -395,6 +393,7 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer: Arc::new(std::sync::RwLock::new(String::new())),
                 listener_proof: new_listener_proof_key().unwrap(),
+                local_tenants_allowed: true,
             },
         )
     }
@@ -403,16 +402,16 @@ impl EmbeddedServer {
     pub async fn for_tests_listening(library: chan_workspace::Library) -> Self {
         let host = Arc::new(chan_server::WorkspaceHost::new(
             library,
-            chan_server::route_builder(),
+            chan_server::phone_route_builder(),
         ));
         host.install_self();
         let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
         let listener_proof = new_listener_proof_key().unwrap();
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
-        chan_server::install_mobile_launcher_root_fallback(
+        chan_server::install_phone_launcher_root_fallback(
             &host,
             Some(Arc::clone(&launcher_bearer)),
-            Some(addr_cell.clone()),
+            addr_cell.clone(),
             Arc::clone(&listener_proof),
         );
         let listener = tokio::net::TcpListener::from_std(bind_test_embedded_listener())
@@ -432,6 +431,7 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer,
                 listener_proof,
+                local_tenants_allowed: false,
             },
         )
     }
@@ -583,6 +583,9 @@ impl EmbeddedServer {
     /// Mount the registered workspace at `key` and answer its launch URL.
     #[cfg(test)]
     pub async fn open_workspace(&self, key: &str) -> Result<String, String> {
+        if !self.local_tenants_allowed {
+            return Err(LOCAL_TENANT_REFUSAL.into());
+        }
         tokio::time::timeout(
             chan_server::WORKSPACE_MOUNT_TIMEOUT,
             self.open_workspace_attempts(key),
@@ -633,6 +636,7 @@ impl EmbeddedServer {
     /// True iff a workspace tenant goes by `key`, its canonical root or the
     /// registry row's root it was opened at, under any prefix. Answered from
     /// the keys the host stores, touching no filesystem.
+    #[cfg(test)]
     pub fn is_workspace_mounted_by_key(&self, key: &std::path::Path) -> bool {
         self.host.is_workspace_mounted_by_key(key)
     }
@@ -694,6 +698,7 @@ impl EmbeddedServer {
     /// is no per-window teardown (orphaned PTYs idle-prune). The async lock is
     /// held across the mount so two simultaneous first-opens can't both try to
     /// mount `/terminal`.
+    #[cfg(test)]
     pub async fn open_terminal(&self) -> Result<String, String> {
         self.open_terminal_in(chan_workspace::paths::config_dir())
             .await
@@ -701,10 +706,14 @@ impl EmbeddedServer {
 
     /// [`open_terminal`](Self::open_terminal) with the tenant's on-disk
     /// state, the per-window layouts and the draft store, under `chan_home`.
+    #[cfg(test)]
     pub(crate) async fn open_terminal_in(
         &self,
         chan_home: std::path::PathBuf,
     ) -> Result<String, String> {
+        if !self.local_tenants_allowed {
+            return Err(LOCAL_TENANT_REFUSAL.into());
+        }
         const PREFIX: &str = "/terminal";
         let mut cached = self.terminal_url.lock().await;
         if let Some(url) = cached.as_ref() {
@@ -740,6 +749,9 @@ impl EmbeddedServer {
         &self,
         command: String,
     ) -> Result<(String, String), String> {
+        if !self.local_tenants_allowed {
+            return Err(LOCAL_TENANT_REFUSAL.into());
+        }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let prefix = format!("/control-{}", SEQ.fetch_add(1, Ordering::Relaxed));
         let hosted = self
@@ -886,28 +898,36 @@ impl EmbeddedServer {
         self.host.pane_color(library_id)
     }
 
-    /// Mint a window into the local library registry and return its assembled
-    /// record.
+    /// Mint a local window only in host-only lifecycle fixtures.
+    #[cfg(test)]
     pub fn mint_window(
         &self,
         kind: chan_server::WindowKind,
         workspace_path: Option<String>,
     ) -> Result<WindowRecord, String> {
+        if !self.local_tenants_allowed {
+            return Err(LOCAL_TENANT_REFUSAL.into());
+        }
         self.host
             .mint_window(kind, workspace_path)
             .map_err(|e| format!("minting a window: {e}"))
     }
 
-    /// Mint a native window of the workspace whose runtime `key` names.
+    /// Mint a native workspace window only in host-only lifecycle fixtures.
+    #[cfg(test)]
     pub fn mint_workspace_window(&self, key: &Path) -> Result<WindowRecord, String> {
         self.mint_workspace_window_with_origin(key, chan_server::WindowOrigin::Native)
     }
 
+    #[cfg(test)]
     pub fn mint_workspace_window_with_origin(
         &self,
         key: &Path,
         origin: chan_server::WindowOrigin,
     ) -> Result<WindowRecord, String> {
+        if !self.local_tenants_allowed {
+            return Err(LOCAL_TENANT_REFUSAL.into());
+        }
         self.host
             .mint_workspace_window(key, origin)
             .map_err(|e| format!("minting a window: {e}"))
@@ -1046,12 +1066,14 @@ fn map_open_error(key: &str, e: chan_server::Error) -> String {
     }
 }
 
+#[cfg(test)]
 async fn local_terminal_session_dir(chan_home: &Path) -> Option<std::path::PathBuf> {
     let dir = chan_home.join("terminal-sessions");
     tokio::fs::create_dir_all(&dir).await.ok()?;
     Some(dir)
 }
 
+#[cfg(test)]
 fn serve_config(addr: SocketAddr, prefix: &str) -> chan_server::ServeConfig {
     chan_server::ServeConfig {
         addr,
@@ -1769,6 +1791,251 @@ mod tests {
                 .unwrap(),
             "slow response survived"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phone_start_omits_local_runtime_state() {
+        if !in_own_chan_home("embedded::tests::phone_start_omits_local_runtime_state") {
+            return;
+        }
+        let extensions = chan_workspace::paths::config_dir().join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(
+            extensions.join("example.toml"),
+            "name = \"Example\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf started > marker\"]\n",
+        )
+        .unwrap();
+        let deps = RegistryDeps {
+            config_store: Arc::new(Mutex::new(ConfigStore::new().unwrap())),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        };
+        let server = EmbeddedServer::start(deps).await.unwrap();
+        assert!(server.extension_runtime.is_none());
+        assert!(!extensions.join("marker").exists());
+        assert!(server.host.window_registry().is_none());
+        assert!(server.host.workspace_overlay().is_none());
+        let mut receiver = server.take_window_ops_rx().unwrap();
+        let request = server
+            .host
+            .desktop_bridge()
+            .dispatch(|reply| DesktopWindowOp::New {
+                kind: chan_server::NewWindowKind::Terminal,
+                focus: false,
+                reply,
+            });
+        let consume = async move {
+            let op = receiver.recv().await.unwrap();
+            assert!(crate::window_ops::refuse_local_new(op).is_none());
+        };
+        let (refusal, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(request, consume)
+        })
+        .await
+        .unwrap();
+        let refusal = refusal.unwrap_err();
+        assert!(refusal.contains("local windows are unavailable on mobile"));
+        server.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_host_refuses_local_workspace_routes() {
+        use tower::ServiceExt;
+
+        if !in_own_chan_home("embedded::tests::phone_host_refuses_local_workspace_routes") {
+            return;
+        }
+
+        async fn request(
+            router: &Router,
+            bearer: &str,
+            method: axum::http::Method,
+            path: &str,
+            body: Option<serde_json::Value>,
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", format!("Bearer {bearer}"));
+            let body = if let Some(body) = body {
+                builder = builder.header("Content-Type", "application/json");
+                axum::body::Body::from(body.to_string())
+            } else {
+                axum::body::Body::empty()
+            };
+            let response = router
+                .clone()
+                .oneshot(builder.body(body).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let home = chan_workspace::paths::config_dir();
+        std::fs::create_dir_all(&home).unwrap();
+        let windows_path = home.join("windows.json");
+        let windows = serde_json::json!([{"window_id":"w-old","kind":"workspace","title":"old","ordinal":1,"workspace_path":root}]).to_string();
+        std::fs::write(&windows_path, &windows).unwrap();
+        let overlay_path = home.join("workspaces.json");
+        chan_server::WorkspaceOverlay::open(overlay_path.clone()).set(root.to_str().unwrap(), true);
+        let overlay = std::fs::read(&overlay_path).unwrap();
+        let library = chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap();
+        library.register_workspace(&root).unwrap();
+        let server = EmbeddedServer::for_tests_listening(library).await;
+        let router = server.host.clone().router();
+        let bearer = server.launcher_token();
+        for (method, path, body) in [
+            (
+                axum::http::Method::POST,
+                "/api/library/workspaces",
+                Some(serde_json::json!({"path": root})),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/library/workspaces/workspace-a/on",
+                None,
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/library/workspaces/workspace-a/off",
+                None,
+            ),
+            (
+                axum::http::Method::DELETE,
+                "/api/library/workspaces/workspace-a",
+                None,
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/library/windows",
+                Some(serde_json::json!({"kind":"terminal"})),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/library/windows",
+                Some(serde_json::json!({"kind":"workspace","workspace_path":root})),
+            ),
+        ] {
+            let (status, answer) = request(&router, &bearer, method, path, body).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::FORBIDDEN,
+                "{path}: {answer}"
+            );
+        }
+        let (status, answer) = request(
+            &router,
+            &bearer,
+            axum::http::Method::GET,
+            "/api/library/workspaces",
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(answer, serde_json::json!([]));
+        let (status, answer) = request(
+            &router,
+            &bearer,
+            axum::http::Method::GET,
+            "/api/library/windows",
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(answer, serde_json::json!([]));
+        assert!(server.host.window_registry().is_none());
+        assert!(server.host.workspace_overlay().is_none());
+        let (status, _) = request(
+            &router,
+            &bearer,
+            axum::http::Method::POST,
+            "/api/library/command-capabilities",
+            Some(serde_json::json!({"tenant_prefix":"terminal","window_id":"w-old"})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let (status, _) = request(
+            &router,
+            &bearer,
+            axum::http::Method::GET,
+            "/api/library/command-capabilities/missing/windows/w-old/launch",
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        for path in ["/api/library/local-color", "/api/library/local-theme"] {
+            let (status, _) = request(
+                &router,
+                "retired-tenant",
+                axum::http::Method::GET,
+                path,
+                None,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{path}");
+        }
+        assert_eq!(std::fs::read_to_string(windows_path).unwrap(), windows);
+        assert_eq!(std::fs::read(overlay_path).unwrap(), overlay);
+        assert!(server
+            .open_terminal()
+            .await
+            .unwrap_err()
+            .contains(LOCAL_TENANT_REFUSAL));
+        assert!(server
+            .mint_window(chan_server::WindowKind::Terminal, None)
+            .unwrap_err()
+            .contains(LOCAL_TENANT_REFUSAL));
+        assert!(server
+            .mint_workspace_window(&root)
+            .unwrap_err()
+            .contains(LOCAL_TENANT_REFUSAL));
+        assert!(server
+            .open_workspace(root.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .contains(LOCAL_TENANT_REFUSAL));
+        assert!(server
+            .host
+            .open_terminal_session(serve_config(server.addr, "/terminal"), None, None)
+            .await
+            .is_err());
+        let prefix = chan_server::registered_workspace_prefix(&root).unwrap();
+        assert!(server
+            .host
+            .open_or_get_registered_workspace(&root, serve_config(server.addr, &prefix))
+            .await
+            .is_err());
+        assert!(server.host.mounted_prefixes().unwrap().is_empty());
+        for (method, path) in [
+            (axum::http::Method::GET, "/terminal/api/fs/file"),
+            (axum::http::Method::GET, "/workspace-a/api/fs/file"),
+            (axum::http::Method::POST, "/workspace-a/api/terminals"),
+            (axum::http::Method::GET, "/api/fs/file"),
+            (axum::http::Method::GET, "/api/search"),
+            (
+                axum::http::Method::GET,
+                "/api/library/tunnel/control?tunnel=missing",
+            ),
+        ] {
+            let (status, _) = request(&router, &bearer, method, path, None).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     mod embedded_port {

@@ -3965,7 +3965,6 @@ fn build_devserver_app(
         Some(admission),
         Some(Arc::new(removal)),
         Some(Arc::new(feed_gate)),
-        None,
     ));
     let app = public
         .merge(authed)

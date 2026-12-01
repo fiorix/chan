@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 const sameGrid = (a, b) => a?.cols === b?.cols && a?.rows === b?.rows;
 const validGrid = (a) => Number.isInteger(a?.cols) && a.cols > 0 && Number.isInteger(a?.rows) && a.rows > 0;
@@ -537,7 +537,7 @@ export function preflight() {
     bufferCornerRows: 7, unreadFrameRows: 4, refusalCases };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   if (process.argv[2] === "--preflight") console.log(JSON.stringify(preflight()));
   else {
     try {

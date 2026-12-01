@@ -64,6 +64,7 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 socket2 = { workspace = true }
+tower = { workspace = true }
 keyring = { workspace = true }
 # Tests drive real filesystem work in temporary directories.
 tempfile = { workspace = true }

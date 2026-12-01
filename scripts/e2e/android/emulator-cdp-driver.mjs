@@ -1,6 +1,6 @@
 // Zero-dependency Node 22+ Chrome DevTools Protocol driver for Android WebView
 // over `adb forward tcp:<port> localabstract:webview_devtools_remote_<pid>`.
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 async function fetchJson(url, timeoutMs = 5_000) {
     const controller = new AbortController();
@@ -243,7 +243,7 @@ export async function connectToCdp(options) {
     return { client, target };
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     const [cmd, portStr, arg1] = process.argv.slice(2);
     const port = Number(portStr);
     if (!cmd || !Number.isInteger(port) || port <= 0) {

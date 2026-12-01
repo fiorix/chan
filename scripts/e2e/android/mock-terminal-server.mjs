@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { extname, join, normalize, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -412,7 +412,7 @@ export function createMockTerminalServer({
     return { server, state };
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     const args = process.argv.slice(2);
     let port = 0;
     let distDir = null;

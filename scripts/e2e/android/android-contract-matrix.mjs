@@ -7,7 +7,8 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMain } from "../is-main.mjs";
 import { createMockGatewayServer } from "../ios/mock-gateway.mjs";
 import {
     buildPeerFixture,
@@ -2378,6 +2379,6 @@ function main(argv) {
     process.exit(rc);
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     main(process.argv.slice(2));
 }

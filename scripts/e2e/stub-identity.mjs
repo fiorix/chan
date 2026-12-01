@@ -16,7 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
-import { pathToFileURL } from "node:url";
+import { isMain } from "./is-main.mjs";
 
 export function createIdentityServer(peerFile) {
     // Redemption codes, single use, and the tokens they minted.
@@ -168,7 +168,7 @@ export function createIdentityServer(peerFile) {
     return server;
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     const [peerFile] = process.argv.slice(2);
     if (!peerFile) {
         console.error("usage: stub-identity.mjs <peer-file>");

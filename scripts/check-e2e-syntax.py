@@ -12,12 +12,24 @@ files gates nothing.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Direct `process.argv[1]` comparisons break main-module guards when invoked
+# through a symlinked path (such as macOS /tmp -> /private/tmp) because Node
+# canonicalizes import.meta.url while process.argv[1] keeps the symlink, making
+# an oracle silently exit 0. Forbid process.argv[1] across scripts/e2e/**/*.mjs
+# outside scripts/e2e/is-main.mjs and its test.
+DIRECT_ARGV1 = re.compile(r"\bprocess\.argv\s*\[\s*1\s*\]")
+ARGV1_ALLOWED = frozenset({
+    "scripts/e2e/is-main.mjs",
+    "scripts/e2e/is-main.test.mjs",
+})
 
 # Each entry is a directory, a glob, and the reason the directory is gated,
 # so a failure names what the file is for rather than only where it sits.
@@ -73,9 +85,21 @@ def main() -> int:
             rel = path.relative_to(ROOT)
             print(f"{rel}: {what}", file=sys.stderr)
             sys.stderr.write(result.stderr)
+        elif path.suffix == ".mjs":
+            rel_posix = path.relative_to(ROOT).as_posix()
+            if rel_posix not in ARGV1_ALLOWED:
+                text = path.read_text(encoding="utf-8")
+                if DIRECT_ARGV1.search(text):
+                    failures += 1
+                    print(
+                        f"{rel_posix}: direct process.argv[1] access is forbidden in "
+                        "scripts/e2e/**/*.mjs; use isMain(import.meta.url) from "
+                        "scripts/e2e/is-main.mjs for main-module guards",
+                        file=sys.stderr,
+                    )
     if failures:
         print(
-            f"error: node --check failed for {failures} of {len(files)} files",
+            f"error: e2e-check failed for {failures} of {len(files)} files",
             file=sys.stderr,
         )
         return 1

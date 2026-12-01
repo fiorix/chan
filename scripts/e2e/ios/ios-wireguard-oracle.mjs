@@ -1,7 +1,7 @@
 // Evidence parsers and contract oracles for iOS WireGuard and remote window E2E suites.
 import assert from "node:assert/strict";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 const B64_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
 const HEX_32_RE = /^[0-9a-f]{32}$/;
@@ -185,7 +185,7 @@ function main([cmd, ...args]) {
     }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isMain(import.meta.url)) {
     try {
         main(process.argv.slice(2));
     } catch (error) {
