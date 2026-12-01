@@ -25,6 +25,9 @@ use crate::AppState;
 /// host that owns the sender). Spawned once from Tauri `.setup()`.
 pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<DesktopWindowOp>) {
     while let Some(op) = rx.recv().await {
+        let Some(op) = refuse_local_new(op) else {
+            continue;
+        };
         let app = app.clone();
         let state = Arc::clone(&state);
         tauri::async_runtime::spawn(async move {
@@ -33,11 +36,18 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
     }
 }
 
+pub(crate) fn refuse_local_new(op: DesktopWindowOp) -> Option<DesktopWindowOp> {
+    if let DesktopWindowOp::New { reply, .. } = op {
+        let _ = reply.send(Err("local windows are unavailable on mobile".into()));
+        None
+    } else {
+        Some(op)
+    }
+}
+
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        DesktopWindowOp::New { reply, .. } => {
-            let _ = reply.send(Err("local windows are unavailable on mobile".into()));
-        }
+        DesktopWindowOp::New { .. } => unreachable!("local New is refused before dispatch"),
         DesktopWindowOp::Open { id, reply } => {
             let remote = state
                 .devserver_feed

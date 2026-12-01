@@ -337,6 +337,8 @@ pub(crate) fn installed_phone_launcher_router(
 }
 
 fn phone_tenant_gate(router: Router) -> Router {
+    // This only shapes fallback answers for common unmounted tenant paths.
+    // Mounted tenants are dispatched before this router.
     router.layer(middleware::from_fn(
         |req: Request<Body>, next: Next| async move {
             let first = req
@@ -1781,6 +1783,9 @@ async fn handle_discard_library_window(
     AxumPath(window_id): AxumPath<String>,
     Query(q): Query<ActingWindow>,
 ) -> Response {
+    if host.window_registry().is_none() {
+        return crate::error::err(StatusCode::NOT_FOUND, "window not found".into());
+    }
     if let Err(resp) = leader_gate(
         host.window_tenant_leader(&window_id),
         q.acting_window_id.as_deref(),
@@ -1882,7 +1887,12 @@ async fn handle_set_library_window_label(
     ) {
         return *resp;
     }
-    match host.set_window_label(&window_id, label.clone()) {
+    let local = if host.window_registry().is_some() {
+        host.set_window_label(&window_id, label.clone())
+    } else {
+        Ok(false)
+    };
+    match local {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => {
             dispatch_window_op(&host, |reply| DesktopWindowOp::SetWindowLabel {
@@ -8976,8 +8986,8 @@ mod refusal_envelopes {
         let app = launcher_router(host, None, None);
         assert_refusal(
             send(&app, "DELETE", "/api/library/windows/missing", None).await,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config: window registry not installed",
+            StatusCode::NOT_FOUND,
+            "window not found",
         )
         .await;
     }
@@ -9125,8 +9135,8 @@ mod refusal_envelopes {
                 Some(serde_json::json!({"label":"caption"})),
             )
             .await,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config: window registry not installed",
+            StatusCode::CONFLICT,
+            crate::NO_DESKTOP,
         )
         .await;
     }
@@ -10043,7 +10053,30 @@ mod phone_launcher_policy_tests {
     use tower::ServiceExt;
 
     use super::installed_phone_launcher_router;
-    use crate::{DesktopBridge, DesktopWindowOp, LocalColorStore, LocalThemeStore, WorkspaceHost};
+    use crate::{
+        DesktopBridge, DesktopWindowOp, DevserverFeedSource, LauncherWorkspace, LocalColorStore,
+        LocalThemeStore, WindowKind, WindowOrigin, WindowRecord, WorkspaceHost,
+    };
+
+    struct RemoteWindowFeed(WindowRecord);
+
+    impl DevserverFeedSource for RemoteWindowFeed {
+        fn tmux_connections(&self) -> Vec<chan_library::windows::TmuxConnectionRecord> {
+            Vec::new()
+        }
+
+        fn windows(&self) -> Vec<WindowRecord> {
+            vec![self.0.clone()]
+        }
+
+        fn workspaces(&self) -> Vec<LauncherWorkspace> {
+            Vec::new()
+        }
+
+        fn pane_color(&self, _library_id: &str) -> Option<String> {
+            None
+        }
+    }
 
     #[derive(Default)]
     struct StyleStore {
@@ -10177,6 +10210,26 @@ mod phone_launcher_policy_tests {
             bridge,
             crate::phone_route_builder(),
         ));
+        host.install_devserver_feed(Arc::new(RemoteWindowFeed(WindowRecord {
+            window_id: "remote".into(),
+            library_id: "lib-remote".into(),
+            kind: WindowKind::Terminal,
+            title: "Remote".into(),
+            ordinal: 1,
+            label: String::new(),
+            workspace_path: None,
+            prefix: "/terminal".into(),
+            token: "remote-token".into(),
+            persisted: true,
+            connected: true,
+            holders: None,
+            active_transfer: false,
+            control: false,
+            tmux: None,
+            hidden: false,
+            origin: WindowOrigin::Native,
+            start_terminal: false,
+        })));
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
@@ -10194,6 +10247,11 @@ mod phone_launcher_policy_tests {
                     }
                     DesktopWindowOp::Close { reply, .. } => {
                         let _ = reply.send(Ok(true));
+                    }
+                    DesktopWindowOp::SetWindowLabel { id, label, reply } => {
+                        assert_eq!(id, "remote");
+                        assert_eq!(label, "Caption");
+                        let _ = reply.send(Ok(()));
                     }
                     _ => panic!("unexpected bridge request"),
                 }
@@ -10223,5 +10281,20 @@ mod phone_launcher_policy_tests {
             .unwrap();
         let response = router.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/library/windows/remote/label")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"label":"Caption"}"#))
+            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/library/windows/remote")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

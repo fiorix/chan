@@ -953,8 +953,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn phone_start_does_not_start_declared_extensions() {
-        if !in_own_chan_home("embedded::tests::phone_start_does_not_start_declared_extensions") {
+    async fn phone_start_omits_local_runtime_state() {
+        if !in_own_chan_home("embedded::tests::phone_start_omits_local_runtime_state") {
             return;
         }
         let extensions = chan_workspace::paths::config_dir().join("extensions");
@@ -977,6 +977,28 @@ mod tests {
         let server = EmbeddedServer::start(deps).await.unwrap();
         assert!(server.extension_runtime.is_none());
         assert!(!extensions.join("marker").exists());
+        assert!(server.host.window_registry().is_none());
+        assert!(server.host.workspace_overlay().is_none());
+        let mut receiver = server.take_window_ops_rx().unwrap();
+        let request = server
+            .host
+            .desktop_bridge()
+            .dispatch(|reply| DesktopWindowOp::New {
+                kind: chan_server::NewWindowKind::Terminal,
+                focus: false,
+                reply,
+            });
+        let consume = async move {
+            let op = receiver.recv().await.unwrap();
+            assert!(crate::window_ops::refuse_local_new(op).is_none());
+        };
+        let (refusal, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(request, consume)
+        })
+        .await
+        .unwrap();
+        let refusal = refusal.unwrap_err();
+        assert!(refusal.contains("local windows are unavailable on mobile"));
         server.shutdown_all().await.unwrap();
     }
 

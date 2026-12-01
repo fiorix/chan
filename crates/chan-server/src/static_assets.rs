@@ -280,8 +280,7 @@ pub async fn serve_launcher(uri: axum::http::Uri, surface: LauncherSurface) -> R
     (StatusCode::NOT_FOUND, LAUNCHER_NOT_BUILT).into_response()
 }
 
-/// Phone launcher assets share an origin with a listener whose bearer can
-/// change, so no response from that origin may outlive this launch.
+/// Phone launcher asset responses carry `Cache-Control: no-store`.
 pub(crate) async fn serve_phone_launcher(
     uri: axum::http::Uri,
     surface: LauncherSurface,
