@@ -14,7 +14,7 @@ vi.mock("../terminal/backend", async (importOriginal) =>
 
 import TerminalTab from "./TerminalTab.svelte";
 import { WS_RECONNECT_BACKOFF_MIN_MS } from "../api/transport";
-import { ghosttyLineText, mountGhosttyTerminal, pressInGhostty } from "../__tests__/ghosttyTab";
+import { ghosttyLineText, mountGhosttyTerminal, pressInGhostty, typeInGhostty } from "../__tests__/ghosttyTab";
 import { terminalPreferences } from "../__tests__/standalone";
 import {
   installTerminalDom,
@@ -108,7 +108,9 @@ function screen(term: Terminal): string[] {
 
 function expectTypingRoutes(term: Terminal, socket: TerminalSocket, peerInput: string[]): void {
   socket.sent.splice(0);
-  pressInGhostty(term, { key: "ArrowUp", code: "ArrowUp", keyCode: 38 });
+  // Widget-emitted key bytes use the origin route; host arrow keydowns go
+  // through chan's direct key-parity sender instead.
+  typeInGhostty(term, "\x1b[A");
   pressInGhostty(term, { key: "k", code: "KeyK", keyCode: 75 });
   expect(sentFrames(socket).filter((frame) => frame.type === "input").map((frame) => frame.data)).toEqual(["\x1b[A", "k"]);
   expect(peerInput, "typing still reaches the broadcast peer after the failed write").toEqual(["\x1b[A", "k"]);
