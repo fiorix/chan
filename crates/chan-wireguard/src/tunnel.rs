@@ -721,6 +721,15 @@ impl Driver {
     }
 
     async fn drive_refresh(&mut self, work: &mut [u8]) {
+        if self.active_refresh.as_ref().is_some_and(|refresh| {
+            refresh.reply.is_closed()
+                && (!refresh.needs_initiation
+                    || !refresh.initiation_indexes.is_empty()
+                    || self.wire.lock().endpoint.is_none())
+        }) {
+            self.active_refresh = None;
+            return;
+        }
         let needed = self
             .active_refresh
             .as_ref()
@@ -1050,23 +1059,8 @@ impl Driver {
     }
 
     async fn tick(&mut self, work: &mut [u8]) {
-        if let Some(deferred) = self.deferred_initiation.take() {
-            if self
-                .last_initiation_sent
-                .is_some_and(|sent| sent.elapsed() < deferred.gap)
-            {
-                self.deferred_initiation = Some(deferred);
-                #[cfg(test)]
-                self.note_tick();
-                return;
-            }
-            if let Some(target) = deferred.target {
-                self.send_held_initiation(&deferred.bytes, target).await;
-            } else {
-                self.transmit(&deferred.bytes).await;
-            }
-        }
         self.drive_refresh(work).await;
+        let deferred = self.deferred_initiation.take();
         let (len, expired) = {
             let mut wire = self.wire.lock();
             let was_expired = wire.tunn.is_expired();
@@ -1115,8 +1109,17 @@ impl Driver {
                 | TunnResult::WriteToTunnelV6(..) => (0, false),
             }
         };
+        let core_initiation = len > 0 && is_handshake_initiation(&work[..len]);
         if len > 0 {
-            self.transmit(&work[..len]).await;
+            if let Some(target) = deferred
+                .as_ref()
+                .and_then(|held| held.target)
+                .filter(|_| core_initiation)
+            {
+                self.send_held_initiation(&work[..len], target).await;
+            } else {
+                self.transmit(&work[..len]).await;
+            }
         }
         if expired {
             self.pending_initiation = false;
@@ -1126,8 +1129,25 @@ impl Driver {
             if let Some(refresh) = &mut self.active_refresh {
                 refresh.needs_initiation = true;
             }
-        } else if self.pending_initiation {
-            self.resolver.start();
+            self.drive_refresh(work).await;
+        } else {
+            if self.pending_initiation {
+                self.resolver.start();
+            }
+            if !core_initiation {
+                if let Some(deferred) = deferred {
+                    if self
+                        .last_initiation_sent
+                        .is_some_and(|sent| sent.elapsed() < deferred.gap)
+                    {
+                        self.deferred_initiation = Some(deferred);
+                    } else if let Some(target) = deferred.target {
+                        self.send_held_initiation(&deferred.bytes, target).await;
+                    } else {
+                        self.transmit(&deferred.bytes).await;
+                    }
+                }
+            }
         }
         #[cfg(test)]
         self.note_tick();

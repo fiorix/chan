@@ -20,7 +20,7 @@ const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub enum TimerName {
-    /// Current time, updated each call to `update_timers`
+    /// Current time, caught up before packet and timer handling
     TimeCurrent,
     /// Time when last handshake was completed
     TimeSessionEstablished,
@@ -53,14 +53,14 @@ pub(crate) struct TimerState {
     pub(crate) sent_data_on_session: bool,
     pub(crate) since_last_packet_sent: Duration,
     time_started: Instant,
-    time_current: Duration,
+    last_tick: Duration,
 }
 
 #[cfg(test)]
 impl TimerState {
-    /// Whether `Tunn::update_timers` has advanced `TimeCurrent` to at least `at`.
+    /// Whether `Tunn::update_timers` ran at or after `at`.
     pub(crate) fn ticked_through(self, at: Instant) -> bool {
-        self.time_current >= at.duration_since(self.time_started)
+        self.last_tick >= at.duration_since(self.time_started)
     }
 }
 
@@ -71,6 +71,8 @@ pub struct Timers {
     /// Start time of the tunnel
     time_started: Instant,
     timers: [Duration; TimerName::Top as usize],
+    #[cfg(test)]
+    last_tick: Duration,
     pub(super) session_timers: [Duration; super::N_SESSIONS],
     /// Did we receive data without sending anything back?
     want_keepalive: bool,
@@ -87,6 +89,8 @@ impl Timers {
             is_initiator: false,
             time_started: Instant::now(),
             timers: Default::default(),
+            #[cfg(test)]
+            last_tick: Duration::ZERO,
             session_timers: Default::default(),
             want_keepalive: Default::default(),
             want_handshake: Default::default(),
@@ -120,7 +124,7 @@ impl Timers {
             sent_data_on_session: self[TimeLastDataPacketSent] >= self[TimeSessionEstablished],
             since_last_packet_sent: now.saturating_sub(self[TimeLastPacketSent]),
             time_started: self.time_started,
-            time_current: self[TimeCurrent],
+            last_tick: self.last_tick,
         }
     }
 }
@@ -195,6 +199,40 @@ impl Tunn {
         }
     }
 
+    /// Bring packet and timer handling to the same clock before either can
+    /// stamp a new event. Session rejection precedes core expiry as on a tick.
+    pub(super) fn catch_up_timers(&mut self) -> bool {
+        let now = Instant::now().duration_since(self.timers.time_started);
+        self.timers[TimeCurrent] = now;
+        self.update_session_timers(now);
+
+        if !self.handshake.is_expired()
+            && now - self.timers[TimeSessionEstablished] >= REJECT_AFTER_TIME * 3
+        {
+            tracing::debug!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
+            self.handshake.set_expired();
+            self.clear_all();
+            return true;
+        }
+        false
+    }
+
+    /// A new local request may start a fresh attempt after the old attempt's
+    /// 90-second limit. Incoming answers do not call this: an authenticated
+    /// answer remains useful until a tick actually retires its attempt.
+    pub(super) fn expire_old_attempt(&mut self) -> bool {
+        if self.handshake.timer().is_some()
+            && self.timers[TimeCurrent] - self.timers[TimeLastHandshakeStarted]
+                >= REKEY_ATTEMPT_TIME
+        {
+            tracing::debug!("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)");
+            self.handshake.set_expired();
+            self.clear_all();
+            return true;
+        }
+        false
+    }
+
     /// Advance the timer machine to now. The caller ticks this about every
     /// 250 ms; the result is a handshake or keepalive to send, an expiry
     /// error, or nothing.
@@ -202,22 +240,21 @@ impl Tunn {
         let mut handshake_initiation_required = false;
         let mut keepalive_required = false;
 
-        let time = Instant::now();
-
+        let expired = self.catch_up_timers();
+        let now = self.timers[TimeCurrent];
+        #[cfg(test)]
+        {
+            self.timers.last_tick = now;
+        }
         if self.timers.should_reset_rr {
             self.rate_limiter.reset_count();
         }
-
-        // All the times are counted from tunnel initiation, for efficiency our timers are rounded
-        // to a second, as there is no real benefit to having highly accurate timers.
-        let now = time.duration_since(self.timers.time_started);
-        self.timers[TimeCurrent] = now;
-
-        self.update_session_timers(now);
+        if expired || self.handshake.is_expired() || self.expire_old_attempt() {
+            return TunnResult::Err(WireGuardError::ConnectionExpired);
+        }
 
         // Load timers only once:
         let session_established = self.timers[TimeSessionEstablished];
-        let handshake_started = self.timers[TimeLastHandshakeStarted];
         let aut_packet_received = self.timers[TimeLastPacketReceived];
         let aut_packet_sent = self.timers[TimeLastPacketSent];
         let data_packet_received = self.timers[TimeLastDataPacketReceived];
@@ -225,10 +262,6 @@ impl Tunn {
         let persistent_keepalive = self.timers.persistent_keepalive;
 
         {
-            if self.handshake.is_expired() {
-                return TunnResult::Err(WireGuardError::ConnectionExpired);
-            }
-
             // Clear cookie after COOKIE_EXPIRATION_TIME
             if self.handshake.has_cookie()
                 && now - self.timers[TimeCookieReceived] >= COOKIE_EXPIRATION_TIME
@@ -236,30 +269,10 @@ impl Tunn {
                 self.handshake.clear_cookie();
             }
 
-            // All ephemeral private keys and symmetric session keys are zeroed out after
-            // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
-            if now - session_established >= REJECT_AFTER_TIME * 3 {
-                tracing::debug!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
-                self.handshake.set_expired();
-                self.clear_all();
-                return TunnResult::Err(WireGuardError::ConnectionExpired);
-            }
-
             if let Some(time_init_sent) = self.handshake.timer() {
                 // Handshake Initiation Retransmission
-                if now - handshake_started >= REKEY_ATTEMPT_TIME {
-                    // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
-                    // the retries give up and cease, and clear all existing packets queued
-                    // up to be sent. If a packet is explicitly queued up to be sent, then
-                    // this timer is reset.
-                    tracing::debug!("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)");
-                    self.handshake.set_expired();
-                    self.clear_all();
-                    return TunnResult::Err(WireGuardError::ConnectionExpired);
-                }
-
                 if time_init_sent.elapsed() >= REKEY_TIMEOUT {
-                    // We avoid using `time` here, because it can be earlier than `time_init_sent`.
+                    // The tick's clock read may precede `time_init_sent`.
                     // A handshake initiation is retried after REKEY_TIMEOUT + jitter ms,
                     // if a response has not been received, where jitter is some random
                     // value between 0 and 333 ms.
@@ -274,12 +287,8 @@ impl Tunn {
                     // responder of the handshake, it does not re-initiate a new handshake
                     // after REKEY_AFTER_TIME ms like the original initiator does.
                     //
-                    // The stamps have the tick's resolution, and a session's first
-                    // data packet goes out the moment the handshake completes, so it
-                    // shares the establishment stamp; equal counts as sent on the
-                    // session, or a tunnel whose traffic fit in that tick would never
-                    // rekey, and one whose first exchange a tick happened to split
-                    // would, which read as a client that rekeyed on some runs only.
+                    // The first queued data packet follows establishment at once;
+                    // equal stamps still count as data sent on this session.
                     if session_established <= data_packet_sent
                         && now - session_established >= REKEY_AFTER_TIME
                     {
@@ -308,14 +317,11 @@ impl Tunn {
                 // packet after from that peer for (KEEPALIVE + REKEY_TIMEOUT) ms,
                 // we initiate a new handshake.
                 //
-                // The stamps have the tick's resolution, so a data packet and
-                // the answer it drew within one tick share a stamp. The want_
-                // flags record which came last, which is why equal stamps
-                // count here and for the keepalive below; otherwise a kernel
-                // peer that answered last hears no keepalive and re-handshakes
-                // fifteen seconds later.
+                // The want_ flags record which packet came last when stamps
+                // coincide. The unanswered window starts with the data send,
+                // including one made after a clock jump but before a tick.
                 if data_packet_sent >= aut_packet_received
-                    && now - aut_packet_received >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
+                    && now - data_packet_sent >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
                     && mem::take(&mut self.timers.want_handshake)
                 {
                     tracing::debug!("HANDSHAKE(KEEPALIVE + REKEY_TIMEOUT)");

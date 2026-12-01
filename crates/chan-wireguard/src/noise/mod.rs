@@ -254,6 +254,8 @@ impl Tunn {
     /// Panics if dst buffer is too small.
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
+        self.catch_up_timers();
+        self.expire_old_attempt();
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
             // Send the packet using an established session
@@ -308,6 +310,7 @@ impl Tunn {
     }
 
     fn handle_verified_packet<'a>(&mut self, packet: Packet, dst: &'a mut [u8]) -> TunnResult<'a> {
+        self.catch_up_timers();
         match packet {
             Packet::HandshakeInit(p) => self.handle_handshake_init(p, dst),
             Packet::HandshakeResponse(p) => self.handle_handshake_response(p, dst),
@@ -437,6 +440,8 @@ impl Tunn {
         dst: &'a mut [u8],
         force_resend: bool,
     ) -> TunnResult<'a> {
+        self.catch_up_timers();
+        self.expire_old_attempt();
         if self.handshake.is_in_progress() && !force_resend {
             return TunnResult::Done;
         }
@@ -1080,15 +1085,14 @@ mod tests {
         }
     }
 
-    /// The initiator whose first exchange happened in the tick that
-    /// established the session still rekeys at REKEY_AFTER_TIME. chan's
-    /// connect queues the SYN before the handshake and sends it the moment
-    /// the session is up, and the peer answers within the same tick, so
-    /// the establishment stamp and the data stamps are all equal; equal
-    /// stamps count. Before the rekey the passive keepalive is owed and
-    /// sent at ten seconds, as in a real idle hold.
+    /// The initiator whose first exchange follows establishment without
+    /// a timer tick still rekeys at REKEY_AFTER_TIME. chan's connect queues
+    /// the SYN before the handshake and sends it when the session is up.
+    /// Each packet stamps at its own caught-up time, and data sent on this
+    /// session counts for rekey. The passive keepalive is sent at ten
+    /// seconds before the rekey, as in a real idle hold.
     #[test]
-    fn rekey_after_two_mins_when_the_first_exchange_shares_the_establishment_stamp() {
+    fn rekey_after_two_mins_when_the_first_exchange_follows_establishment() {
         let _guard = clock::test_offset_guard();
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         let mut my_dst = [0u8; 1024];
@@ -1119,8 +1123,8 @@ mod tests {
         update_timer_results_in_handshake(&mut my_tun);
     }
 
-    /// A data packet and the one the peer answers it with inside a single
-    /// timer tick, so every stamp the exchange leaves is the same.
+    /// A data packet and the peer's answer are exchanged without a timer
+    /// tick between them; each packet still stamps when the core handles it.
     fn exchange_within_one_tick(my_tun: &mut Tunn, their_tun: &mut Tunn) {
         let mut my_dst = [0u8; 1024];
         let mut their_dst = [0u8; 1024];
@@ -1143,7 +1147,7 @@ mod tests {
     }
 
     /// The side that received the last data packet owes a keepalive ten
-    /// seconds later even when its own send and the answer share a stamp;
+    /// seconds later even when its own send and the answer share a tick;
     /// a kernel peer that never gets it re-handshakes five seconds after.
     #[test]
     fn passive_keepalive_after_an_answer_within_the_same_tick() {
@@ -1179,7 +1183,8 @@ mod tests {
     }
 
     /// The side that sent the last data packet and heard nothing back for
-    /// fifteen seconds starts a new handshake, with the same shared stamp.
+    /// fifteen seconds starts a new handshake without requiring a tick
+    /// between the send and the earlier exchange.
     #[test]
     fn new_handshake_after_an_unanswered_send_within_the_same_tick() {
         let _guard = clock::test_offset_guard();
