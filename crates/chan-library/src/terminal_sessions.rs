@@ -16881,6 +16881,37 @@ mod tests {
         }
 
         #[test]
+        fn restore_view_reset_replaces_another_life_with_an_empty_replay() {
+            for alt_screen in [false, true] {
+                let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
+                let (mut import, _pair) = ringless_import("other-life-empty", 5, b"");
+                import.sealed_manifest = true;
+                import.meta.alt_screen = alt_screen;
+                let report = registry.restore_fdstore_sessions(vec![import]);
+                assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+                let handle = registry
+                    .get_or_create_for_ws(
+                        Some("other-life-empty"),
+                        Some(8),
+                        opts(Some("w1"), None),
+                        TerminalPlacement::default(),
+                        Some(4),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(handle.generation, 5);
+                assert_eq!(handle.alt_screen, alt_screen);
+                assert!(handle.replay.is_empty());
+                assert_eq!(handle.seq, 0);
+                assert!(!handle.continues_view);
+                assert!(
+                    handle.replaces_view,
+                    "another life's view must reset even when no bytes are replayed"
+                );
+            }
+        }
+
+        #[test]
         fn restore_view_reset_preserves_exact_and_current_generation_resumes() {
             for sealed in [false, true] {
                 let registry = Arc::new(Registry::new(test_config(LIVE_RING_BYTES, 8, 600)));
