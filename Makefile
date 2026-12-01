@@ -1126,6 +1126,7 @@ e2e-check: ## Check e2e syntax and, on Linux, the WireGuard enrollment helpers.
 	# runner too, and it fails when a pattern matches nothing.
 	$(PYTHON) scripts/check-e2e-syntax.py
 ifeq ($(UNAME_S),Linux)
+	node --test scripts/e2e/is-main.test.mjs
 	$(MAKE) wireguard-enrollment-test
 endif
 
