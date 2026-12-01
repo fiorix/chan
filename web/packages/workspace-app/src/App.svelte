@@ -1433,12 +1433,21 @@
       if (closed) scheduleSessionSave();
     });
   }
-  let lastPaneCloseInFlight = false;
+  let lastPaneCloseInFlight = 0;
+  let lastPaneCloseStartedWindow = false;
+  function shouldCloseEmptiedStandaloneDesktopWindow(): boolean {
+    return (
+      !windowCaps.workspace &&
+      ui.terminalArmed &&
+      !hasAnyTab() &&
+      !wasWindowEmptiedByRemoteApply() &&
+      isTauriDesktop()
+    );
+  }
   async function killActivePaneAsync(opts?: { force?: boolean }): Promise<void> {
     const paneId = layout.activePaneId;
     const wasOnlyPane = leafPaneCount() <= 1;
-    if (wasOnlyPane) lastPaneCloseInFlight = true;
-    let windowCloseStarted = false;
+    if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
         const refusal = await closeWindowRefusal();
@@ -1450,7 +1459,7 @@
       const closed = await closePane(paneId, opts);
       if (!closed) return;
       if (wasOnlyPane && leafPaneCount() <= 1 && !hasAnyTab()) {
-        windowCloseStarted = true;
+        lastPaneCloseStartedWindow = true;
         await closeWindowFromLastPane({
           movedOut: consumeLastMovedOutSession(),
           discard: discardWindowSession,
@@ -1460,10 +1469,18 @@
       scheduleSessionSave();
     } finally {
       if (wasOnlyPane) {
-        lastPaneCloseInFlight = false;
-        if (!windowCloseStarted && !windowCaps.workspace && ui.terminalArmed &&
-            !hasAnyTab() && !wasWindowEmptiedByRemoteApply() && isTauriDesktop()) {
-          void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+        lastPaneCloseInFlight -= 1;
+        if (lastPaneCloseInFlight === 0) {
+          const started = lastPaneCloseStartedWindow;
+          lastPaneCloseStartedWindow = false;
+          // The empty-window effect skips transitions while any last-pane
+          // close is in flight so it cannot double-close alongside
+          // closeWindowFromLastPane. Re-check once the last one ends in case
+          // the window emptied under a prompt or refusal without starting a
+          // close.
+          if (!started && shouldCloseEmptiedStandaloneDesktopWindow()) {
+            void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+          }
         }
       }
     }
@@ -1525,19 +1542,17 @@
   });
 
   $effect(() => {
-    if (windowCaps.workspace || !ui.terminalArmed) return;
-    // Keep tracking tabs while a last-pane confirmation is pending.
-    const occupied = hasAnyTab();
-    if (lastPaneCloseInFlight || occupied || wasWindowEmptiedByRemoteApply()) return;
+    // Evaluate before checking the in-flight guard so Svelte keeps tracking
+    // tabs while a last-pane confirmation is pending.
+    const shouldClose = shouldCloseEmptiedStandaloneDesktopWindow();
+    if (lastPaneCloseInFlight > 0 || !shouldClose) return;
     // Last terminal closed (^W / ^D / Cmd+W): the window is empty, which is a
     // discard -- delete its blob before the host destroys the window so it
     // leaves nothing in `cs window list`. But if the window emptied because its
     // terminal MOVED to another window, suppress the reap: the moved PTY lives
     // on (re-bound to the target), and the source's synchronous DELETE could
     // otherwise beat the target's re-attach and kill it.
-    if (isTauriDesktop()) {
-      void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
-    }
+    void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
   });
   onMount(() => document.addEventListener("keydown", onWindowKey));
   // SPA-global file-drop guard: an OS file dropped outside an
