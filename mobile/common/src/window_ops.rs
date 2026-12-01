@@ -47,7 +47,9 @@ pub(crate) fn refuse_local_new(op: DesktopWindowOp) -> Option<DesktopWindowOp> {
 
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        DesktopWindowOp::New { .. } => unreachable!("local New is refused before dispatch"),
+        DesktopWindowOp::New { reply, .. } => {
+            let _ = reply.send(Err("local windows are unavailable on mobile".into()));
+        }
         DesktopWindowOp::Open { id, reply } => {
             let remote = state
                 .devserver_feed

@@ -10234,6 +10234,8 @@ mod phone_launcher_policy_tests {
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
         let router = installed_phone_launcher_router(&host, None, cell);
+        let label_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let label_calls_for_bridge = Arc::clone(&label_calls);
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
                 match op {
@@ -10251,6 +10253,7 @@ mod phone_launcher_policy_tests {
                     DesktopWindowOp::SetWindowLabel { id, label, reply } => {
                         assert_eq!(id, "remote");
                         assert_eq!(label, "Caption");
+                        label_calls_for_bridge.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let _ = reply.send(Ok(()));
                     }
                     _ => panic!("unexpected bridge request"),
@@ -10289,6 +10292,7 @@ mod phone_launcher_policy_tests {
             .unwrap();
         let response = router.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(label_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         let req = Request::builder()
             .method("DELETE")
             .uri("/api/library/windows/remote")

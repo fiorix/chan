@@ -79,7 +79,7 @@ The served shell carries boot metadata in meta tags, because the SPA needs the a
 
 The phone installs a launcher policy that refuses local workspace lifecycle and window mint requests with 403 while retaining gateway and devserver management. Its tenant builder refuses construction of workspace and terminal routes, so local file and program routes are absent. The phone launcher fallback answers 404 for common unmounted tenant paths; this answer shaping is not a tenant access boundary. The phone does not load its local workspace overlay or window registry; old rows remain on disk without becoming live tenants or launcher windows.
 
-Phone launcher responses carry `Cache-Control: no-store`, including hashed assets. This does not remove entries already stored by a WebView. Desktop and devserver launcher asset caching remains unchanged.
+Phone launcher responses carry `Cache-Control: no-store`, including hashed assets. Desktop and devserver launcher asset caching remains unchanged.
 
 ## Authentication and caller authority
 
