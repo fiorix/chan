@@ -122,6 +122,7 @@ struct DriverProgress {
     ticks: u64,
     initiator_handshakes: u64,
     refreshes_started: u64,
+    syn_packets: u64,
     stack_idle: bool,
 }
 
@@ -132,6 +133,7 @@ impl DriverProgress {
             ticks: 0,
             initiator_handshakes: 0,
             refreshes_started: 0,
+            syn_packets: 0,
             stack_idle: true,
         }
     }
@@ -148,6 +150,8 @@ struct Inner {
     refresh_tx: mpsc::UnboundedSender<RefreshRequest>,
     #[cfg(test)]
     progress: watch::Receiver<DriverProgress>,
+    #[cfg(test)]
+    defer_test_tx: mpsc::UnboundedSender<DeferredInitiation>,
 }
 
 impl Drop for Inner {
@@ -207,6 +211,8 @@ impl Tunnel {
         let index = OsRng.next_u32() & 0x00ff_ffff;
         #[cfg(test)]
         let (progress_tx, progress) = watch::channel(DriverProgress::new());
+        #[cfg(test)]
+        let (defer_test_tx, defer_test_rx) = mpsc::unbounded_channel();
         let tunn = Tunn::new(
             config.private_key,
             config.peer.public_key,
@@ -236,6 +242,8 @@ impl Tunnel {
             deferred_initiation: None,
             #[cfg(test)]
             progress_tx,
+            #[cfg(test)]
+            defer_test_rx,
             looked_up_at: None,
             last_adopted: endpoint,
             answers: Vec::new(),
@@ -262,6 +270,8 @@ impl Tunnel {
                 refresh_tx,
                 #[cfg(test)]
                 progress,
+                #[cfg(test)]
+                defer_test_tx,
             }),
         })
     }
@@ -629,6 +639,8 @@ struct Driver {
     deferred_initiation: Option<DeferredInitiation>,
     #[cfg(test)]
     progress_tx: watch::Sender<DriverProgress>,
+    #[cfg(test)]
+    defer_test_rx: mpsc::UnboundedReceiver<DeferredInitiation>,
     /// When the latest lookup ended: an answer, a failure or its deadline.
     looked_up_at: Option<Instant>,
     /// An adopted answer, never a probe: an unchanged record must not
@@ -770,6 +782,10 @@ impl Driver {
         self.resolver.start();
 
         loop {
+            #[cfg(test)]
+            if let Ok(deferred) = self.defer_test_rx.try_recv() {
+                self.deferred_initiation = Some(deferred);
+            }
             let (outbound, delay, saturated) = {
                 let mut stack = self.shared.stack.lock();
                 let delay = stack.poll();
@@ -890,6 +906,13 @@ impl Driver {
     /// the core queues the packet and hands back the handshake initiation
     /// instead.
     async fn send_packet(&mut self, packet: &[u8], work: &mut [u8]) {
+        #[cfg(test)]
+        if packet.len() > 33 && packet[0] >> 4 == 4 && packet[9] == 6 {
+            let tcp = usize::from(packet[0] & 0x0f) * 4;
+            if packet.len() > tcp + 13 && packet[tcp + 13] & 0x12 == 0x02 {
+                self.progress_tx.send_modify(|p| p.syn_packets += 1);
+            }
+        }
         let len = {
             let mut wire = self.wire.lock();
             match wire.tunn.encapsulate(packet, work) {
@@ -2266,7 +2289,7 @@ mod refresh_tests {
         let answer = peer.response(&initial, from);
         peer.deliver(&answer, from).await;
         timeout(WAIT, async {
-            while !peer.a.timer_state().sent_data_on_session {
+            while peer.a.progress_rx().borrow().initiator_handshakes < 1 {
                 driver_tick(&peer.a).await;
             }
         })
@@ -2275,6 +2298,10 @@ mod refresh_tests {
         connecting.abort();
         clock::advance(Duration::from_secs(121));
         let (timer_init, timer_from) = peer.initiation().await;
+        assert!(
+            !peer.a.inner.wire.lock().tunn.is_expired(),
+            "timer initiation followed core expiry"
+        );
         let timer_observed_at = Instant::now();
         let timer_answer = peer.response(&timer_init, timer_from);
         let refreshing = call(&peer.a);
@@ -2297,6 +2324,295 @@ mod refresh_tests {
         let refresh_answer = peer.response(&refresh_init, refresh_from);
         peer.deliver(&refresh_answer, refresh_from).await;
         timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_after_clock_jump_keeps_its_new_session() {
+        let _clock = clock::test_offset_guard();
+        for jump in [6, 89, 91, 121, 185, 541] {
+            for tick_before_answer in [false, true] {
+                let mut peer = RefreshPeer::new().await;
+                let initial = call(&peer.a);
+                let (init, from) = peer.initiation().await;
+                let answer = peer.response(&init, from);
+                peer.deliver(&answer, from).await;
+                timeout(WAIT, initial).await.unwrap().unwrap().unwrap();
+                driver_tick(&peer.a).await;
+                let tick_before_jump = peer.a.progress_rx().borrow().ticks;
+                clock::advance(Duration::from_secs(jump));
+                let refreshing = call(&peer.a);
+                let (init, from) = peer.initiation().await;
+                let answer = peer.response(&init, from);
+                if tick_before_answer {
+                    driver_tick(&peer.a).await;
+                } else {
+                    assert_eq!(
+                        peer.a.progress_rx().borrow().ticks,
+                        tick_before_jump,
+                        "tick preceded the controlled answer at {jump}s"
+                    );
+                }
+                peer.deliver(&answer, from).await;
+                timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+                driver_tick(&peer.a).await;
+                driver_tick(&peer.a).await;
+                assert!(
+                    !peer.a.inner.wire.lock().tunn.is_expired(),
+                    "refresh expired at {jump}s"
+                );
+                assert!(
+                    matches!(peer.a.status().handshake, HandshakeState::Live(age) if age < Duration::from_secs(5)),
+                    "refresh has no fresh session at {jump}s"
+                );
+                clock::advance(REKEY_TIMEOUT + Duration::from_millis(250));
+                driver_tick(&peer.a).await;
+                let mut unexpected = [0u8; 2048];
+                while let Ok((len, _)) = peer.socket.try_recv_from(&mut unexpected) {
+                    assert!(
+                        len != 148 || unexpected[..4] != [1, 0, 0, 0],
+                        "needless retry after a successful refresh at {jump}s"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_after_clock_jump_keeps_its_new_session() {
+        let _clock = clock::test_offset_guard();
+        for jump in [6, 89, 91, 121, 185, 541] {
+            for tick_before_dial in [false, true] {
+                let crate::testing::Pair { a, b, .. } = pair().await;
+                let mut listener = b.listen(0).unwrap();
+                driver_tick(&a).await;
+                clock::advance(Duration::from_secs(jump));
+                if tick_before_dial {
+                    driver_tick(&a).await;
+                }
+                let (client, server) = timeout(WAIT, async {
+                    tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                drop((client, server));
+                driver_tick(&a).await;
+                driver_tick(&a).await;
+                assert!(
+                    !a.inner.wire.lock().tunn.is_expired(),
+                    "dial expired at {jump}s"
+                );
+                assert!(
+                    matches!(a.status().handshake, HandshakeState::Live(age) if age < Duration::from_secs(5)),
+                    "dial has no fresh session at {jump}s"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_core_dial_delivers_the_queued_syn_without_a_tcp_retry() {
+        let _clock = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        clock::advance(Duration::from_secs(541));
+        driver_tick(&a).await;
+        assert!(a.inner.wire.lock().tunn.is_expired());
+        let started = std::time::Instant::now();
+        let (client, server) = timeout(Duration::from_secs(2), async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .expect("an expired core initiates without the five-second floor")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop((client, server));
+        assert!(!a.inner.wire.lock().tunn.is_expired());
+        assert_eq!(
+            a.progress_rx().borrow().syn_packets,
+            1,
+            "dial waited for a TCP SYN retransmission"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_core_dial_retries_one_lost_initiation_at_the_floor() {
+        let _clock = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        clock::advance(Duration::from_secs(541));
+        driver_tick(&a).await;
+        assert!(a.inner.wire.lock().tunn.is_expired());
+        SEND_ERROR.set(Some((Arc::as_ptr(&a.inner.shared) as usize, 0)));
+        let connecting = {
+            let a = a.clone();
+            let port = listener.port();
+            tokio::spawn(async move { a.connect(b_port(port)).await })
+        };
+        timeout(WAIT, async {
+            while !a.timer_state().handshake_in_progress {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        driver_tick(&a).await;
+        assert!(!connecting.is_finished());
+        SEND_ERROR.set(None);
+        clock::advance(REKEY_TIMEOUT - Duration::from_millis(100));
+        driver_tick(&a).await;
+        assert!(
+            !connecting.is_finished(),
+            "retry preceded the initiation floor"
+        );
+        clock::advance(Duration::from_millis(434));
+        let server = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("retry delivers queued SYN")
+            .unwrap();
+        let client = timeout(Duration::from_secs(2), connecting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop((client, server));
+        assert_eq!(
+            a.progress_rx().borrow().syn_packets,
+            1,
+            "retry waited for a TCP SYN retransmission"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_core_dial_without_endpoint_holds_syn_until_lookup_deadline() {
+        use crate::resolver::{Lookup, RESOLVE_TIMEOUT};
+        use crate::x25519::{PublicKey, StaticSecret};
+
+        let _clock = clock::test_offset_guard();
+        let key = StaticSecret::random_from_rng(OsRng);
+        let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let mut config = crate::testing::config(
+            key,
+            peer,
+            "10.7.0.1",
+            "10.7.0.2",
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        config.peer.endpoint.host = "peer.test".into();
+        let lookup: Lookup = Arc::new(|_| Box::pin(std::future::pending()));
+        let resolver = Resolver::with_lookup(config.peer.endpoint.clone(), lookup);
+        let a = Tunnel::build(config, Sockets::default(), None, resolver).unwrap();
+        clock::advance(Duration::from_secs(541));
+        driver_tick(&a).await;
+        assert!(a.inner.wire.lock().tunn.is_expired());
+        let started = std::time::Instant::now();
+        let connecting = {
+            let a = a.clone();
+            tokio::spawn(async move { a.connect(b_port(80)).await })
+        };
+        timeout(WAIT, async {
+            while a.inner.wire.lock().tunn.queued_packets() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.status().endpoint, None);
+        assert!(!connecting.is_finished());
+        let error = timeout(RESOLVE_TIMEOUT + Duration::from_secs(2), connecting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= RESOLVE_TIMEOUT - Duration::from_secs(1));
+        assert!(a.inner.wire.lock().tunn.queued_packets() > 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_does_not_hold_a_dial_after_expiry() {
+        let _clock = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        timeout(WAIT, a.refresh()).await.unwrap().unwrap();
+        SILENT_SOCKET.set(Some((Arc::as_ptr(&a.inner.shared) as usize, 2)));
+        let refreshing = call(&a);
+        let mut progress = a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        refreshing.abort();
+        clock::advance(Duration::from_secs(541));
+        driver_tick(&a).await;
+        SILENT_SOCKET.set(None);
+        assert!(a.inner.wire.lock().tunn.is_expired());
+        let (client, server) = timeout(Duration::from_secs(2), async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .expect("cancelled refresh leaves dial immediately available")
+        .unwrap();
+        drop((client, server));
+        assert_eq!(a.progress_rx().borrow().syn_packets, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_does_not_hold_a_dial_after_expiry() {
+        let _clock = clock::test_offset_guard();
+        let crate::testing::Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        REFUSE_BIND.set(true);
+        let failed = a.refresh().await;
+        REFUSE_BIND.set(false);
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        clock::advance(Duration::from_secs(541));
+        driver_tick(&a).await;
+        assert!(a.inner.wire.lock().tunn.is_expired());
+        let (client, server) = timeout(Duration::from_secs(2), async {
+            tokio::try_join!(a.connect(b_port(listener.port())), listener.accept())
+        })
+        .await
+        .expect("failed refresh leaves dial immediately available")
+        .unwrap();
+        drop((client, server));
+        assert_eq!(a.progress_rx().borrow().syn_packets, 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_initiation_does_not_send_bytes_from_an_expired_attempt() {
+        let _clock = clock::test_offset_guard();
+        for jump in [91, 121, 541] {
+            let peer = RefreshPeer::new().await;
+            let connecting = {
+                let a = peer.a.clone();
+                tokio::spawn(async move { a.connect(b_port(80)).await })
+            };
+            let (old, _) = peer.initiation().await;
+            peer.a
+                .inner
+                .defer_test_tx
+                .send(DeferredInitiation {
+                    bytes: old.clone(),
+                    gap: REKEY_TIMEOUT,
+                    target: None,
+                })
+                .unwrap();
+            clock::advance(Duration::from_secs(jump));
+            peer.a.inner.shared.kick();
+            driver_tick(&peer.a).await;
+            let mut bytes = [0u8; 2048];
+            while let Ok((len, _)) = peer.socket.try_recv_from(&mut bytes) {
+                assert!(
+                    len != old.len() || bytes[..len] != old[..],
+                    "sent a deferred initiation from a {jump}s-old attempt"
+                );
+            }
+            connecting.abort();
+        }
     }
 
     #[tokio::test]

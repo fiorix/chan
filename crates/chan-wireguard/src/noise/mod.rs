@@ -185,6 +185,11 @@ impl Tunn {
         self.timers.state(self.handshake.is_in_progress())
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_packets(&self) -> usize {
+        self.packet_queue.len()
+    }
+
     pub fn dst_address(packet: &[u8]) -> Option<IpAddr> {
         if packet.is_empty() {
             return None;
@@ -708,6 +713,212 @@ mod tests {
         };
         let packet = Tunn::parse_incoming_packet(packet_data).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
+    }
+
+    #[test]
+    fn handshake_stamps_survive_a_clock_jump_on_either_side_of_a_tick() {
+        let _clock = clock::test_offset_guard();
+        for jump in [6, 89, 91, 121, 185, 541] {
+            for tick_before_answer in [false, true] {
+                let (mut client, mut peer) = create_two_tuns_and_handshake();
+                let mut work = [0u8; 2048];
+                let old_session = client.current % N_SESSIONS;
+                clock::advance(Duration::from_secs(jump));
+                let init = match client.format_handshake_initiation(&mut work, true) {
+                    TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                    other => panic!("new initiation at {jump}s: {other:?}"),
+                };
+                if jump >= 185 {
+                    assert!(
+                        client.sessions[old_session].is_none(),
+                        "old session survived {jump}s catch-up"
+                    );
+                }
+                if jump == 541 {
+                    assert!(
+                        client.timers[TimerName::TimeSessionEstablished]
+                            >= Duration::from_secs(541),
+                        "old core was not cleared before the new request"
+                    );
+                }
+                let answer = create_handshake_response(&mut peer, &init);
+                if tick_before_answer {
+                    assert!(
+                        !matches!(client.update_timers(&mut work), TunnResult::Err(_)),
+                        "new handshake expired before its answer at {jump}s"
+                    );
+                }
+                let confirmation = parse_handshake_resp(&mut client, &answer);
+                parse_keepalive(&mut peer, &confirmation);
+                for _ in 0..2 {
+                    assert!(
+                        !matches!(client.update_timers(&mut work), TunnResult::Err(_)),
+                        "new session expired after answer at {jump}s"
+                    );
+                }
+                assert!(!client.is_expired(), "expired after {jump}s jump");
+                assert!(
+                    client
+                        .time_since_last_handshake()
+                        .is_some_and(|age| age < Duration::from_secs(5)),
+                    "new session has an old stamp after {jump}s jump"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responder_stamps_new_session_after_a_jump() {
+        let _clock = clock::test_offset_guard();
+        for jump in [6, 89, 91, 121, 185, 541] {
+            let (mut client, mut peer) = create_two_tuns_and_handshake();
+            let mut work = [0u8; 2048];
+            clock::advance(Duration::from_secs(jump));
+            let init = create_handshake_init(&mut client);
+            let answer = create_handshake_response(&mut peer, &init);
+            let confirmation = parse_handshake_resp(&mut client, &answer);
+            parse_keepalive(&mut peer, &confirmation);
+            for _ in 0..2 {
+                assert!(!matches!(peer.update_timers(&mut work), TunnResult::Err(_)));
+            }
+            assert!(!peer.is_expired(), "responder expired after {jump}s jump");
+            assert!(peer
+                .time_since_last_handshake()
+                .is_some_and(|age| age < Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
+    fn sent_data_after_a_jump_gets_a_fresh_unanswered_packet_window() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, _) = create_two_tuns_and_handshake();
+        let mut work = [0u8; 2048];
+        clock::advance(Duration::from_secs(16));
+        let packet = create_ipv4_udp_packet();
+        assert!(matches!(
+            client.encapsulate(&packet, &mut work),
+            TunnResult::WriteToNetwork(_)
+        ));
+        assert!(matches!(client.update_timers(&mut work), TunnResult::Done));
+        clock::advance(Duration::from_secs(8));
+        assert!(matches!(client.update_timers(&mut work), TunnResult::Done));
+        clock::advance(Duration::from_secs(7));
+        assert!(matches!(
+            client.update_timers(&mut work),
+            TunnResult::WriteToNetwork(_)
+        ));
+    }
+
+    #[test]
+    fn a_valid_late_answer_can_finish_an_old_attempt_before_a_tick() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let init = create_handshake_init(&mut client);
+        clock::advance(Duration::from_secs(91));
+        let answer = create_handshake_response(&mut peer, &init);
+        let confirmation = parse_handshake_resp(&mut client, &answer);
+        parse_keepalive(&mut peer, &confirmation);
+        let mut work = [0u8; 2048];
+        for _ in 0..2 {
+            assert!(!matches!(
+                client.update_timers(&mut work),
+                TunnResult::Err(_)
+            ));
+        }
+        assert!(client
+            .time_since_last_handshake()
+            .is_some_and(|age| age < Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_tick_ends_the_ninety_second_attempt_before_its_late_answer() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let init = create_handshake_init(&mut client);
+        clock::advance(Duration::from_secs(91));
+        let mut work = [0u8; 2048];
+        assert!(matches!(
+            client.update_timers(&mut work),
+            TunnResult::Err(WireGuardError::ConnectionExpired)
+        ));
+        let answer = create_handshake_response(&mut peer, &init);
+        assert!(matches!(
+            client.decapsulate(None, &answer, &mut work),
+            TunnResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn a_new_request_restarts_an_attempt_older_than_ninety_seconds() {
+        let _clock = clock::test_offset_guard();
+        for force_resend in [false, true] {
+            let (mut client, mut peer) = create_two_tuns();
+            let _old = create_handshake_init(&mut client);
+            clock::advance(Duration::from_secs(91));
+            let mut work = [0u8; 2048];
+            let new = match client.format_handshake_initiation(&mut work, force_resend) {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("old attempt blocked a new request: {other:?}"),
+            };
+            assert!(!matches!(
+                client.update_timers(&mut work),
+                TunnResult::Err(_)
+            ));
+            let answer = create_handshake_response(&mut peer, &new);
+            let confirmation = parse_handshake_resp(&mut client, &answer);
+            parse_keepalive(&mut peer, &confirmation);
+            assert!(!matches!(
+                client.update_timers(&mut work),
+                TunnResult::Err(_)
+            ));
+            assert!(!client.is_expired());
+        }
+    }
+
+    #[test]
+    fn a_plain_tick_still_rekeys_and_eventually_expires() {
+        let _clock = clock::test_offset_guard();
+        for jump in [119, 185, 530] {
+            let (mut client, mut peer) = create_two_tuns_and_handshake();
+            let mut work = [0u8; 2048];
+            let packet = create_ipv4_udp_packet();
+            let sealed = match client.encapsulate(&packet, &mut work) {
+                TunnResult::WriteToNetwork(sealed) => sealed.to_vec(),
+                other => panic!("send data before rekey: {other:?}"),
+            };
+            assert!(matches!(
+                peer.decapsulate(None, &sealed, &mut work),
+                TunnResult::WriteToTunnelV4(..)
+            ));
+            let reply = match peer.encapsulate(&[], &mut work) {
+                TunnResult::WriteToNetwork(reply) => reply.to_vec(),
+                other => panic!("answer sent data before rekey: {other:?}"),
+            };
+            assert!(matches!(
+                client.decapsulate(None, &reply, &mut work),
+                TunnResult::Done
+            ));
+            clock::advance(Duration::from_secs(jump));
+            if jump == 119 {
+                assert!(matches!(client.update_timers(&mut work), TunnResult::Done));
+                clock::advance(Duration::from_secs(1));
+            }
+            assert!(
+                matches!(
+                    client.update_timers(&mut work),
+                    TunnResult::WriteToNetwork(_)
+                ),
+                "plain tick did not rekey at {jump}s"
+            );
+        }
+        let (mut client, _) = create_two_tuns_and_handshake();
+        let mut work = [0u8; 2048];
+        clock::advance(Duration::from_secs(541));
+        assert!(matches!(
+            client.update_timers(&mut work),
+            TunnResult::Err(WireGuardError::ConnectionExpired)
+        ));
+        assert!(client.is_expired());
     }
 
     #[test]
