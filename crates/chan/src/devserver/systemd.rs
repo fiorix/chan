@@ -944,9 +944,7 @@ mod tests {
             assert!(plain.render().contains("\nNotifyAccess=main\n"));
             assert_eq!(
                 appimage.render(),
-                plain
-                    .render()
-                    .replace("NotifyAccess=main\n", "NotifyAccess=all\n")
+                plain.clone().with_appimage_runtime().render()
             );
             let dir = tempfile::tempdir().expect("unit dir");
             let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);

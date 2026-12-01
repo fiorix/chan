@@ -62,7 +62,7 @@ impl DevserverUnit {
         }
     }
 
-    /// Allow notifications from the server child of an AppImage runtime.
+    /// Allow AppImage child notifications and wait for its graceful stop.
     pub fn with_appimage_runtime(mut self) -> Self {
         self.appimage_runtime = true;
         self
@@ -129,6 +129,7 @@ impl DevserverUnit {
         let installed = canonical_unit(installed);
         let recognized = [
             DevserverUnitProfile::Current,
+            DevserverUnitProfile::DirectStopLegacy,
             DevserverUnitProfile::WatchdogLegacy,
             DevserverUnitProfile::NotifyLegacy,
         ]
@@ -214,7 +215,17 @@ impl DevserverUnit {
         unit.push_str("ExecStart=");
         unit.push_str(&self.exec_start);
         unit.push('\n');
-        if profile == DevserverUnitProfile::Current {
+        if self.appimage_runtime && profile == DevserverUnitProfile::Current {
+            // systemd does not wait for an alien MainPID after signaling it.
+            // A synchronous control child gives the server time to seal its
+            // parked terminals before the manager's final kill step.
+            unit.push_str(APPIMAGE_EXEC_STOP);
+            unit.push_str("\nTimeoutStopSec=40s\n");
+        }
+        if matches!(
+            profile,
+            DevserverUnitProfile::Current | DevserverUnitProfile::DirectStopLegacy
+        ) {
             unit.push_str("TimeoutStartSec=10min\n");
         }
         unit.push_str("Restart=on-failure\n");
@@ -255,6 +266,7 @@ pub fn service_search_path(search_path: &OsStr) -> Option<String> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DevserverUnitProfile {
     Current,
+    DirectStopLegacy,
     WatchdogLegacy,
     NotifyLegacy,
 }
@@ -304,6 +316,10 @@ fn is_chan_devserver_exec(exec_start: &str) -> bool {
             || argument.starts_with("--tunnel-wireguard=")
     })
 }
+
+// Dollars are escaped for systemd so the shell reads the runtime MAINPID.
+// Thirty one-second polls leave headroom below this unit's forty-second stop timeout.
+const APPIMAGE_EXEC_STOP: &str = r#"ExecStop=/bin/sh -c 'case "$$MAINPID" in ""|0|1|*[!0-9]*) exit 0;; esac; kill -TERM "$$MAINPID" 2>/dev/null || exit 0; n=0; while kill -0 "$$MAINPID" 2>/dev/null; do [ "$$n" -lt 30 ] || exit 1; /bin/sleep 1; n=$$((n + 1)); done'"#;
 
 /// The only `chan devserver` subcommand chan's own unit renderer emits.
 const DEVSERVER_EXEC_VERB: &str = "run";
@@ -357,17 +373,50 @@ mod unit_tests {
     }
 
     #[test]
-    fn appimage_notify_access_changes_no_other_directive() {
+    fn appimage_unit_adds_notification_access_and_bounded_graceful_stop() {
         let plain = DevserverUnit::new("/home/u/.local/bin/chan devserver run")
             .with_environment("CHAN_HOME=/tmp/chan home")
             .with_search_path(OsStr::new("/home/u/.local/bin:/usr/bin"));
         let appimage = plain.clone().with_appimage_runtime();
         assert_eq!(
-            appimage.render(),
+            appimage
+                .render()
+                .lines()
+                .filter(
+                    |line| !line.starts_with("ExecStop=") && !line.starts_with("TimeoutStopSec=")
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
             plain
                 .render()
                 .replace("NotifyAccess=main\n", "NotifyAccess=all\n")
         );
+        let rendered = appimage.render();
+        assert!(rendered.contains("TimeoutStopSec=40s\n"));
+        assert!(rendered.contains("kill -TERM \"$$MAINPID\""));
+        assert!(rendered.contains("while kill -0 \"$$MAINPID\""));
+        assert!(rendered.contains("[ \"$$n\" -lt 30 ] || exit 1"));
+        assert!(rendered.contains("/bin/sleep 1"));
+        let old = rendered
+            .lines()
+            .filter(|line| !line.starts_with("ExecStop=") && !line.starts_with("TimeoutStopSec="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            appimage.classify_installed(&old),
+            DevserverUnitClass::KnownLegacy
+        );
+        for changed in [
+            rendered.replace("kill -TERM", "kill -KILL"),
+            rendered.replace("TimeoutStopSec=40s", "TimeoutStopSec=20s"),
+            format!("{rendered}ExecStop=/bin/true\n"),
+        ] {
+            assert_eq!(
+                appimage.classify_installed(&changed),
+                DevserverUnitClass::Foreign
+            );
+        }
     }
 
     #[test]

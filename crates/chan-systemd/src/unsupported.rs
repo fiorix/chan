@@ -33,7 +33,7 @@ impl crate::ProcessSupervision {
     }
 
     /// Non-Linux: no systemd notification.
-    pub fn notify_main_pid(self) -> Result<()> {
+    pub fn notify_ready(self) -> Result<()> {
         Ok(())
     }
 

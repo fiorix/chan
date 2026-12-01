@@ -3287,9 +3287,6 @@ impl ServeLifetimeTasks {
 pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow::Result<()> {
     let supervision =
         chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref());
-    supervision
-        .notify_main_pid()
-        .context("claiming systemd main process")?;
     let fdstore_restore = fdstore::StartupRestore::take(supervision);
 
     let store = DevserverStore::at(devserver_config_path());
@@ -3560,7 +3557,7 @@ async fn run_devserver_body(
     };
     let notify_result = if ready {
         ready_banner.print();
-        fdstore::notify_ready()
+        fdstore::notify_ready(supervision)
     } else {
         Ok(())
     };

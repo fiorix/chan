@@ -1108,8 +1108,12 @@ mod linux {
         }
     }
 
-    pub(crate) fn notify_ready() -> anyhow::Result<()> {
-        chan_systemd::notify_ready().context("notifying systemd READY=1")
+    pub(crate) fn notify_ready(
+        supervision: chan_systemd::ProcessSupervision,
+    ) -> anyhow::Result<()> {
+        supervision
+            .notify_ready()
+            .context("notifying systemd READY=1")
     }
 
     /// Systemd watchdog ping loop: when the unit configures
@@ -3146,8 +3150,12 @@ mod unsupported {
         pub(crate) async fn stop(self) {}
     }
 
-    pub(crate) fn notify_ready() -> anyhow::Result<()> {
-        chan_systemd::notify_ready().context("notifying systemd READY=1")
+    pub(crate) fn notify_ready(
+        supervision: chan_systemd::ProcessSupervision,
+    ) -> anyhow::Result<()> {
+        supervision
+            .notify_ready()
+            .context("notifying systemd READY=1")
     }
 
     /// Non-Linux: no systemd watchdog; never a task.

@@ -43,14 +43,15 @@ impl ProcessSupervision {
         pid == std::process::id() || self.runtime_parent == Some(pid)
     }
 
-    /// Make the AppImage server, rather than its waiting runtime, the process
-    /// systemd signals and watches. Call before restoration and READY=1.
-    /// Other installations send no message.
-    pub fn notify_main_pid(self) -> Result<()> {
+    /// Announce readiness and, for a verified AppImage runtime child, name
+    /// this server as the main process in the same datagram. Keeping the
+    /// wrapper main until readiness lets systemd observe startup failures.
+    pub fn notify_ready(self) -> Result<()> {
         if self.runtime_parent.is_some() {
-            notify(&format!("MAINPID={}", std::process::id()))?;
+            notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
+        } else {
+            notify("READY=1")
         }
-        Ok(())
     }
 
     /// Adopt descriptors addressed to this process or its verified runtime
@@ -117,7 +118,7 @@ pub fn take_listen_fds() -> Vec<NamedFd> {
 }
 
 pub fn notify_ready() -> Result<()> {
-    notify("READY=1")
+    ProcessSupervision::default().notify_ready()
 }
 
 pub fn notify_watchdog() -> Result<()> {
@@ -618,10 +619,10 @@ mod tests {
     }
 
     #[test]
-    fn appimage_supervision_claims_main_before_ready_only_for_runtime_child() {
+    fn appimage_supervision_claims_main_together_with_ready_only_for_runtime_child() {
         let _env_lock = ENV_LOCK.lock().unwrap();
         let path = std::env::temp_dir().join(format!(
-            "mainpid-{}-{}",
+            "ready-mainpid-{}-{}",
             std::process::id(),
             timestamp_nanos()
         ));
@@ -631,25 +632,24 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let _notify = EnvGuard::set("NOTIFY_SOCKET", &path);
-        ProcessSupervision::default().notify_main_pid().unwrap();
         let mut buffer = [0; 128];
-        assert!(
-            socket.recv(&mut buffer).is_err(),
-            "plain binary must send nothing"
-        );
+        ProcessSupervision::default().notify_ready().unwrap();
+        let count = socket.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"READY=1");
         ProcessSupervision {
             runtime_parent: Some(42),
         }
-        .notify_main_pid()
+        .notify_ready()
         .unwrap();
-        notify_ready().unwrap();
         let count = socket.recv(&mut buffer).unwrap();
         assert_eq!(
             &buffer[..count],
-            format!("MAINPID={}", std::process::id()).as_bytes()
+            format!("MAINPID={}\nREADY=1", std::process::id()).as_bytes()
         );
-        let count = socket.recv(&mut buffer).unwrap();
-        assert_eq!(&buffer[..count], b"READY=1");
+        assert!(
+            socket.recv(&mut buffer).is_err(),
+            "readiness and main PID must be one datagram"
+        );
     }
 
     #[test]
