@@ -63,6 +63,7 @@ gethostname = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+chan-library = { workspace = true }
 socket2 = { workspace = true }
 tower = { workspace = true }
 keyring = { workspace = true }

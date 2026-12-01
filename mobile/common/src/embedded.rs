@@ -1818,6 +1818,7 @@ mod tests {
         };
         let server = EmbeddedServer::start(deps).await.unwrap();
         assert!(server.extension_runtime.is_none());
+        assert!(!chan_library::HostControl::hosts_tunnels(server.host.as_ref()));
         assert!(!extensions.join("marker").exists());
         assert!(server.host.window_registry().is_none());
         assert!(server.host.workspace_overlay().is_none());
