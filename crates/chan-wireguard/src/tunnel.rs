@@ -896,7 +896,11 @@ impl Driver {
                         self.send_packet(&[], &mut work).await;
                     }
                 }
-                Event::Tick => self.tick(&mut work).await,
+                Event::Tick => {
+                    self.drain_before_tick(&mut datagram, &mut datagram6, &mut work)
+                        .await;
+                    self.tick(&mut work).await;
+                }
                 Event::Resolved(result) => self.resolved(result).await,
                 Event::ResolveTimeout => {
                     self.resolver.timed_out();
@@ -936,6 +940,22 @@ impl Driver {
             }
         };
         self.transmit(&work[..len]).await;
+    }
+
+    async fn drain_before_tick(&mut self, v4: &mut [u8], v6: &mut [u8], work: &mut [u8]) {
+        // A buffered handshake answer can rescue an attempt that this overdue
+        // tick would expire. Split the burst so neither socket can starve the other.
+        for (family_v4, buf) in [(true, v4), (false, v6)] {
+            for _ in 0..RECEIVE_BURST / 2 {
+                let Some(socket) = self.sockets.get(family_v4) else {
+                    break;
+                };
+                match socket.try_recv_from(buf) {
+                    Ok((len, from)) => self.handle_datagram(&buf[..len], from, work).await,
+                    Err(_) => break,
+                }
+            }
+        }
     }
 
     async fn handle_datagram(&mut self, datagram: &[u8], from: SocketAddr, work: &mut [u8]) {
