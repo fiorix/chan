@@ -522,6 +522,11 @@ impl ConnectProxy {
         self.local
     }
 
+    /// Check whether a fresh connection is answered by this proxy instance.
+    pub async fn probe_listener(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Append `route` under `id`; the next connection to one of its
     /// destinations goes through it. An id already in the table is refused
     /// with `AlreadyExists`, and with `InvalidInput` a host entry whose
@@ -2097,7 +2102,9 @@ mod tests {
     use hyper::body::{Body, Frame, SizeHint};
     use rand_core::OsRng;
     use std::future::Future;
+    use std::io::{BufRead, Read, Write};
     use std::pin::Pin;
+    use std::process::{Child, Command, Stdio};
     use std::task::{Context, Poll};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
@@ -2235,6 +2242,273 @@ mod tests {
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
+    }
+
+    const PROBE_PATH: &str = "/.well-known/chan-connect-proxy-probe/v1";
+
+    async fn probe_head(proxy: &ConnectProxy, target: &str, headers: &str) -> (Vec<u8>, TcpStream) {
+        let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {}\r\n{headers}\r\n", proxy.local_addr());
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut stream)).await.unwrap().unwrap();
+        (head, stream)
+    }
+
+    #[tokio::test]
+    async fn probe_healthy_ipv4_and_ipv6() {
+        let v4 = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(timeout(WAIT, v4.probe_listener()).await.unwrap().unwrap());
+        assert!(timeout(WAIT, v4.probe_listener()).await.unwrap().unwrap());
+        let v6 = ConnectProxy::bind(Vec::new(), "[::1]:0".parse().unwrap()).await.unwrap();
+        assert!(timeout(WAIT, v6.probe_listener()).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn probe_closed_and_capacity_are_inconclusive_or_aborted() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        proxy.wait_accept_entries_for_test(1).await;
+        let held = proxy.try_acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32).unwrap();
+        let accepted = proxy.accepted_count_for_test();
+        let binds = proxy.bind_attempts_for_test();
+        assert_eq!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(proxy.accepted_count_for_test(), accepted);
+        assert_eq!(proxy.bind_attempts_for_test(), binds);
+        drop(held);
+        assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+        proxy.shut_down_for_test();
+        assert_eq!(proxy.probe_listener().await.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn probe_restart_lock_and_recovery() {
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let restarting = tokio::spawn({ let proxy = Arc::clone(&proxy); async move { proxy.restart_listener().await } });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(proxy.probe_listener().await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        release.send(()).unwrap();
+        timeout(WAIT, restarting).await.unwrap().unwrap().unwrap();
+        assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn probe_page_forms_close_without_routing() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        for target in [PROBE_PATH.to_owned(), format!("http://{}{PROBE_PATH}", proxy.local_addr())] {
+            let (head, mut stream) = probe_head(&proxy, &target, "X-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\nConnection: close\r\n").await;
+            assert_eq!(status_of(&head), 200);
+            assert!(headers_of(&head).iter().any(|h| h.starts_with("x-chan-proxy-mac: ")));
+            let mut byte = [0];
+            assert_eq!(timeout(WAIT, stream.read(&mut byte)).await.unwrap().unwrap(), 0);
+        }
+        assert_eq!(proxy.bind_attempts_for_test(), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_bad_local_requests_are_closed_without_body_wait() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(proxy.probe_listener().await.unwrap());
+        for headers in [
+            "Connection: close\r\n",
+            "X-Chan-Proxy-Nonce: zz\r\nConnection: close\r\n",
+            "X-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\nX-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\n",
+            "X-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\nContent-Length: 1\r\n",
+            "X-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\nUpgrade: websocket\r\nConnection: upgrade\r\n",
+        ] {
+            let (head, mut stream) = probe_head(&proxy, PROBE_PATH, headers).await;
+            assert_eq!(status_of(&head), 400);
+            let mut byte = [0];
+            assert_eq!(timeout(WAIT, stream.read(&mut byte)).await.unwrap().unwrap(), 0);
+        }
+        let (head, _) = probe_head(&proxy, &format!("{PROBE_PATH}?query=1"), "Connection: close\r\n").await;
+        assert_eq!(status_of(&head), 400);
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_interrupt_existing_connect() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let (mut client, mut upstream) = open_direct_at(&proxy, &target.local_addr().unwrap().to_string(), &target).await;
+        ping(&mut client, &mut upstream).await;
+        assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+        ping(&mut client, &mut upstream).await;
+    }
+
+    struct ProbeChild(Child);
+
+    impl Drop for ProbeChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn probe_child(addr: SocketAddr, mode: &str, response: &[u8]) -> ProbeChild {
+        let encoded: String = response.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "proxy::tests::probe_foreign_child_helper", "--nocapture", "--test-threads=1"])
+            .env("CHAN_PROXY_PROBE_CHILD_MODE", mode)
+            .env("CHAN_PROXY_PROBE_CHILD_ADDR", addr.to_string())
+            .env("CHAN_PROXY_PROBE_CHILD_RESPONSE", encoded)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.as_mut().unwrap();
+        let mut lines = std::io::BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            assert!(lines.read_line(&mut line).unwrap() > 0, "child exited before binding");
+            if line.contains("READY ") {
+                assert!(line.contains(&format!("READY {}", child.id())));
+                break;
+            }
+        }
+        assert_ne!(child.id(), std::process::id());
+        ProbeChild(child)
+    }
+
+    #[test]
+    #[ignore = "started by the foreign-listener tests with an explicit mode"]
+    fn probe_foreign_child_helper() {
+        let mode = std::env::var("CHAN_PROXY_PROBE_CHILD_MODE").expect("child mode");
+        let addr: SocketAddr = std::env::var("CHAN_PROXY_PROBE_CHILD_ADDR").unwrap().parse().unwrap();
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        println!("READY {}", std::process::id());
+        std::io::stdout().flush().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bytes = Vec::new();
+        let mut byte = [0];
+        while bytes.len() <= 256 && !bytes.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap() == 0 { break; }
+            bytes.push(byte[0]);
+        }
+        match mode.as_str() {
+            "silent" => { let _ = stream.read(&mut byte); }
+            "replay" => {
+                let encoded = std::env::var("CHAN_PROXY_PROBE_CHILD_RESPONSE").unwrap();
+                let response: Vec<u8> = encoded.as_bytes().chunks_exact(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect();
+                stream.write_all(&response).unwrap();
+            }
+            _ => panic!("unknown child mode"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_dead_listener_and_foreign_silent_child() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(proxy.probe_listener().await.unwrap());
+        proxy.kill_listener_for_test().await;
+        let result = timeout(WAIT, proxy.probe_listener()).await.unwrap();
+        assert!(result.is_err());
+        let child = probe_child(proxy.local_addr(), "silent", &[]);
+        assert!(timeout(Duration::from_millis(250), proxy.probe_listener()).await.is_err());
+        drop(child);
+        timeout(WAIT, proxy.restart_listener()).await.unwrap().unwrap();
+        assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn probe_replayed_mac_from_foreign_child_is_false() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let (old_response, _) = probe_head(&proxy, PROBE_PATH, "X-Chan-Proxy-Nonce: 0000000000000000000000000000000000000000000000000000000000000000\r\nConnection: close\r\n").await;
+        assert_eq!(status_of(&old_response), 200);
+        proxy.kill_listener_for_test().await;
+        let child = probe_child(proxy.local_addr(), "replay", &old_response);
+        assert!(!timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+        drop(child);
+    }
+
+    #[tokio::test]
+    async fn probe_relay_through_old_accepted_connection_is_false() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(proxy.probe_listener().await.unwrap());
+        let count = proxy.accepted_count_for_test();
+        let mut old = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        timeout(WAIT, async {
+            while proxy.accepted_count_for_test() == count { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        proxy.kill_listener_for_test().await;
+        let fake = TcpListener::bind(proxy.local_addr()).await.unwrap();
+        let relay = tokio::spawn(async move {
+            let (mut incoming, _) = fake.accept().await.unwrap();
+            let challenge = read_head(&mut incoming).await.unwrap();
+            old.write_all(&challenge).await.unwrap();
+            let answer = read_head(&mut old).await.unwrap();
+            incoming.write_all(&answer).await.unwrap();
+        });
+        assert!(!timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
+        timeout(WAIT, relay).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_other_instance_cannot_answer_for_this_one() {
+        let a = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let b = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(a.probe_listener().await.unwrap());
+        assert!(b.probe_listener().await.unwrap());
+        let a_addr = a.local_addr();
+        let b_addr = b.local_addr();
+        a.kill_listener_for_test().await;
+        let fake = TcpListener::bind(a_addr).await.unwrap();
+        let relay = tokio::spawn(async move {
+            let (mut incoming, _) = fake.accept().await.unwrap();
+            let challenge = read_head(&mut incoming).await.unwrap();
+            let rewritten = String::from_utf8(challenge).unwrap().replace(&a_addr.to_string(), &b_addr.to_string());
+            let mut second = TcpStream::connect(b_addr).await.unwrap();
+            second.write_all(rewritten.as_bytes()).await.unwrap();
+            let answer = read_head(&mut second).await.unwrap();
+            incoming.write_all(&answer).await.unwrap();
+        });
+        assert!(!timeout(WAIT, a.probe_listener()).await.unwrap().unwrap());
+        timeout(WAIT, relay).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_partial_and_oversized_answers_are_false() {
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        assert!(proxy.probe_listener().await.unwrap());
+        proxy.kill_listener_for_test().await;
+        let fake = TcpListener::bind(proxy.local_addr()).await.unwrap();
+        let responses: [&[u8]; 4] = [b"", b"HTTP/1.1 200", b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", &[b'x'; 512]];
+        for (i, response) in responses.into_iter().enumerate() {
+            let answer = async {
+                let (mut incoming, _) = fake.accept().await.unwrap();
+                read_head(&mut incoming).await.unwrap();
+                incoming.write_all(response).await.unwrap();
+            };
+            let (result, ()) = timeout(WAIT, async { tokio::join!(proxy.probe_listener(), answer) }).await.unwrap();
+            if i == 0 { assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof); }
+            else { assert!(!result.unwrap()); }
+        }
+        let answer = async {
+            let (mut incoming, _) = fake.accept().await.unwrap();
+            read_head(&mut incoming).await.unwrap();
+            incoming.write_all(&[b'x'; 513]).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let (result, _) = tokio::join!(timeout(WAIT, proxy.probe_listener()), timeout(WAIT, answer));
+        assert!(!result.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn probe_cancellation_releases_restart_lock() {
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        assert!(proxy.probe_listener().await.unwrap());
+        proxy.kill_listener_for_test().await;
+        let fake = TcpListener::bind(proxy.local_addr()).await.unwrap();
+        let pending = tokio::spawn({ let proxy = Arc::clone(&proxy); async move { proxy.probe_listener().await } });
+        let (mut incoming, _) = timeout(WAIT, fake.accept()).await.unwrap().unwrap();
+        read_head(&mut incoming).await.unwrap();
+        assert_eq!(proxy.probe_listener().await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        pending.abort();
+        let _ = pending.await;
+        drop((incoming, fake));
+        timeout(WAIT, proxy.restart_listener()).await.unwrap().unwrap();
+        assert!(timeout(WAIT, proxy.probe_listener()).await.unwrap().unwrap());
     }
 
     type EventFields = Vec<(String, String)>;
