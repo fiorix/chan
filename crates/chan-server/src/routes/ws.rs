@@ -663,7 +663,10 @@ async fn pump_loop(
                     }
                     last_activity.store(now_unix_secs(), Ordering::Relaxed);
                 }
-                Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Close(_))) => {
+                    super::flush_client_close(socket).await;
+                    break;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) => break,
                 None => break,

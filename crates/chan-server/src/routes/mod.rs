@@ -74,10 +74,24 @@ mod window;
 pub(crate) mod windows;
 mod workspace;
 mod ws;
+#[cfg(test)]
+mod ws_close_tests;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use tokio::task::JoinError;
+
+/// Flush the automatic reply queued by a received WebSocket Close. Sending
+/// another Close is rejected after the peer's Close; dropping the socket
+/// without flushing loses the echo. A peer that stops reading cannot keep
+/// the route's resources alive indefinitely.
+async fn flush_client_close<S>(socket: &mut S)
+where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures::SinkExt;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), socket.flush()).await;
+}
 
 /// A blocking task that did not return: its closure panicked, or the runtime
 /// cancelled it before it ran. It answers as a JSON 500 carrying the
