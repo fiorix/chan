@@ -165,7 +165,7 @@ describe.each(["desktop", "mobile non-ACL", "mobile fallback"])("failed close on
     expect(nativeCloses).toBe(2);
     expect(stored).toBeNull();
     expect(requests.filter((r) => r.path === "/api/session" && r.method === "DELETE")).toHaveLength(2);
-    layout.focusColor = "red";
+    layout.focusColor = "orange";
     scheduleSessionSave();
     await vi.advanceTimersByTimeAsync(750);
     expect(requests.filter((r) => r.path === "/api/session" && r.method === "PUT")).toHaveLength(1);
