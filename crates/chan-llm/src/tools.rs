@@ -1,4 +1,4 @@
-// Tool sandbox for the assistant.
+// Tool sandbox for the agent.
 //
 // Standard tools covering the editor's common operations:
 //
@@ -31,7 +31,7 @@ use crate::error::{LlmError, Result};
 
 /// Cap on how much of a file `read_file` reads and answers. 256 KiB is
 /// roughly 250k chars of English, well past any realistic single-shot
-/// read for assistant reasoning, and a tiny fraction of any frontier
+/// read for agent reasoning, and a tiny fraction of any frontier
 /// model's context window. A larger file is read only up to the cap,
 /// cut back to a character boundary, and answered as truncated with the
 /// whole file's size from its stat, so the model can request the next page.
@@ -52,7 +52,7 @@ pub const LIST_FILES_CAP_ENTRIES: usize = 2_000;
 /// intact; only the `files` array is truncated past this point. A
 /// workspace with ~200 files of code already produces ~50 KB of JSON
 /// per call, which is the budget we're willing to spend on a
-/// single tool response. The assistant narrows with `prefix` or
+/// single tool response. The agent narrows with `prefix` or
 /// `paths` if it needs more detail.
 pub const REPO_REPORT_FILES_CAP: usize = 200;
 
@@ -224,7 +224,7 @@ impl ToolContext {
 }
 
 /// The built-in tools. Backends see these as named tool
-/// schemas; the assistant proposes calls and we dispatch through
+/// schemas; the agent proposes calls and we dispatch through
 /// `StandardTool::execute`. Adding a new built-in tool means a new
 /// variant here plus a handler arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +434,7 @@ fn exec_repo_report(args: &Json, ctx: &ToolContext) -> Result<Json> {
         .expect("Report serializes to a JSON object");
 
     if !include_files {
-        // Drop the (now-empty) per-file array entirely; the assistant
+        // Drop the (now-empty) per-file array entirely; the agent
         // asked for an overview. The other roll-up fields stay.
         obj.remove("files");
         obj.insert("files_omitted".into(), serde_json::json!(true));
@@ -482,11 +482,11 @@ fn exec_write_file(args: &Json, ctx: &ToolContext) -> Result<Json> {
             WRITE_FILE_CONTENT_CAP_BYTES
         )));
     }
-    // Optional optimistic-concurrency token. The assistant gets
+    // Optional optimistic-concurrency token. The agent gets
     // mtime_ns back from `read_file`; passing it here makes the
     // write a compare-and-swap against the file's current mtime,
     // which catches the case where the user (or another tool) has
-    // edited the file between the assistant's read and its write.
+    // edited the file between the agent's read and its write.
     let expected_mtime_ns = args.get("expected_mtime_ns").and_then(|v| v.as_i64());
     if let Some(expected) = expected_mtime_ns {
         ctx.workspace
@@ -1188,7 +1188,7 @@ mod tests {
             &ctx,
         )
         .unwrap_err();
-        // chan-workspace's editable-text gate fires; the assistant cannot
+        // chan-workspace's editable-text gate fires; the agent cannot
         // bypass it through the tool sandbox. Typed PathRefused so
         // hosts can render a specific "wrong extension" message.
         assert!(matches!(err, LlmError::PathRefused(_)));

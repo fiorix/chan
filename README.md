@@ -37,7 +37,7 @@ One repository builds everything.
 - **Mobile.** `chan-mobile` shares the single-webview loopback launcher, gateway sign-in, and protected devserver runtime. The `chan-ios` and `chan-android` Tauri shells supply their platform browser, proxy, cookie, credential, and lifecycle hooks.
 - **Gateway.** The gateway is a Cargo workspace of its own, backed by Postgres. It is not a member of the root workspace, so the single binary never links Postgres or OAuth.
 
-Chan is developed by small teams of AI coding assistants coordinated by the project owner, using chan's own Team Work tooling. [team/README.md](team/README.md) describes the process.
+Chan is developed by small teams of AI coding agents coordinated by the project owner, using chan's own Team Work tooling. [team/README.md](team/README.md) describes the process.
 
 ## Repository layout
 
