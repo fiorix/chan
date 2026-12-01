@@ -6,7 +6,7 @@
 <section class="manual-block" id="can-do">
   <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
   <ul class="can-do">
-    <li>Start a lead and up to eight workers, each in a named terminal, from one dialog or one command.</li>
+    <li>Start a lead and up to eight workers, each in a named terminal, from one dialog or one command; the command keeps your focus in place unless you pass <code>--focus</code>.</li>
     <li>Lay the team out as tabs in one pane or as a grid of panes.</li>
     <li>Give every member one brief and a shared process for tasks and journals.</li>
     <li>Save the team in the workspace and start it again later.</li>
@@ -106,7 +106,7 @@ command = "codex"</code></pre>
         <tr><th>Command or flag</th><th>What it does</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>team new DIR --config FILE</code></td><td>Writes <code>DIR/config.toml</code>, regenerates <code>bootstrap.md</code>, creates the folders, then starts the team, lead first. <code>--stdin</code> reads the configuration instead.</td></tr>
+        <tr><td><code>team new DIR --config FILE</code></td><td>Writes <code>DIR/config.toml</code>, regenerates <code>bootstrap.md</code>, creates the folders, then starts the team, lead first, without taking focus from your terminal unless you pass <code>--focus</code>. <code>--stdin</code> reads the configuration instead.</td></tr>
         <tr><td><code>--brief FILE</code></td><td>Puts FILE into <code>bootstrap.md</code> after the roster. The way to give a team its work. <code>new</code> only.</td></tr>
         <tr><td><code>--mcp-env on</code></td><td>Gives the team's terminals the <a href="#mcp">MCP variables</a>.</td></tr>
         <tr><td><code>--tabs</code></td><td>Stacks the team as tabs, ignoring positions.</td></tr>
