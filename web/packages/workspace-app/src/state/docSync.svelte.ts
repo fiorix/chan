@@ -217,7 +217,8 @@ type SentBatch = {
   baseVersion: number;
   sentText: string;
   updates: WireUpdate[];
-  view: EditorView;
+  // Per-mount identity without retaining a destroyed view and its DOM.
+  slot: Compartment;
   echoed: boolean;
 };
 
@@ -813,7 +814,7 @@ export class DocSession {
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
     if (!this.haveSnapshot) return;
     if (this.firstAttachChoice || this.judgment !== null) return;
-    if (this.batch && this.batch.view !== this.view && !discardViewInput) return;
+    if (this.batch && this.batch.slot !== this.slot && !discardViewInput) return;
     if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
@@ -940,7 +941,7 @@ export class DocSession {
       let sent = this.shadowText;
       for (const u of updates) sent = u.changes.apply(sent);
       this.batch = { baseText: this.shadowText.toString(), baseVersion: this.shadowVersion,
-        sentText: sent.toString(), updates: wire, view: this.view, echoed: false };
+        sentText: sent.toString(), updates: wire, slot: this.slot!, echoed: false };
     }
     this.pushInFlight = true;
     this.pushSocket = this.ws;
@@ -983,7 +984,7 @@ export class DocSession {
 
   private hasBatchLineage(): boolean {
     const b = this.batch;
-    if (!b || !this.view || b.view !== this.view || !this.collabInstalled) return false;
+    if (!b || !this.view || b.slot !== this.slot || !this.collabInstalled) return false;
     if (getSyncedVersion(this.view.state) !== b.baseVersion || this.shadowVersion !== b.baseVersion) return false;
     if (this.shadowText.toString() !== b.baseText) return false;
     const pending = sendableUpdates(this.view.state);
@@ -1368,7 +1369,7 @@ export class DocSession {
       if (this.tab.unresolvedLivePush) {
         const sent = this.tab.lastLivePushText;
         const priorVersion = this.tab.authorityVersion;
-        if (priorVersion == null || sent === undefined || f.version <= priorVersion) {
+        if (priorVersion == null || sent === undefined || f.version === priorVersion) {
           this.firstAttachFlushFailed = true;
           this.discardedVersion = priorVersion ?? f.version;
         }
@@ -1388,8 +1389,9 @@ export class DocSession {
       if (f.version === batch.baseVersion) {
         keepState = f.doc === batch.baseText && this.hasBatchLineage();
         hold ||= !keepState;
-      } else if (f.version > batch.baseVersion &&
-          (f.doc === local || f.doc === batch.baseText || f.doc === batch.sentText)) {
+      } else if (f.doc === local || f.doc === batch.baseText || f.doc === batch.sentText) {
+        // Versions never decrease within an authority. A lower snapshot
+        // belongs to a new incarnation that cannot receive the old batch.
         pendingOverride = textChange(f.doc, local);
       } else {
         hold = true;
@@ -1421,11 +1423,11 @@ export class DocSession {
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
-    if (this.discardedVersion !== null && f.version > this.discardedVersion) {
+    if (this.discardedVersion !== null && f.version !== this.discardedVersion) {
       this.discardedVersion = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
-    if (batch && f.version > batch.baseVersion) this.batch = null;
+    if (batch && f.version !== batch.baseVersion) this.batch = null;
     this.holdWithheldSave = false;
     // A snapshot cannot acknowledge a request on its own socket. A retired
     // sender may still deliver at the old version, so its unresolved batch
