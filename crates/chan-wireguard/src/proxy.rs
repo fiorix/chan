@@ -89,6 +89,58 @@ const MAX_CONNECTIONS: usize = 256;
 /// the loop does not spin on the same error.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// TCP keepalive on accepted loopback client sockets: probe after 60 s idle,
+/// then every 10 s for 3 tries (~90 s reap) so a vanished local peer frees its
+/// MAX_CONNECTIONS slot while live idle streams stay open indefinitely.
+const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const CLIENT_KEEPALIVE_RETRIES: u32 = 3;
+
+/// TCP keepalive on direct upstream sockets: probe after 60 s idle, then every
+/// 60 s for 4 tries (~300 s reap) so outages under 5 minutes survive while
+/// vanished peers release their slots.
+const DIRECT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const DIRECT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+const DIRECT_KEEPALIVE_RETRIES: u32 = 4;
+
+/// smoltcp keepalive interval and abort timeout on proxy-opened tunnel streams,
+/// matching the direct path's 60 s probe cadence and 5-minute reap without
+/// changing Tunnel::connect's default for other callers.
+const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+const TUNNEL_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn set_tcp_keepalive(
+    stream: &TcpStream,
+    idle: Duration,
+    interval: Duration,
+    retries: u32,
+    label: &str,
+) {
+    let _ = (interval, retries);
+    let keepalive = socket2::TcpKeepalive::new().with_time(idle);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "windows",
+        target_os = "cygwin",
+        all(target_os = "wasi", not(target_env = "p1")),
+    ))]
+    let keepalive = keepalive.with_interval(interval).with_retries(retries);
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%error, "{label}");
+    }
+}
+
 /// One route of a [`ConnectProxy`]'s table.
 #[derive(Clone, Debug)]
 pub struct ProxyRoute {
@@ -1307,6 +1359,13 @@ async fn serve(
     if let Err(e) = client.set_nodelay(true) {
         tracing::debug!(error = %e, "proxy client socket nodelay");
     }
+    set_tcp_keepalive(
+        &client,
+        CLIENT_KEEPALIVE_IDLE,
+        CLIENT_KEEPALIVE_INTERVAL,
+        CLIENT_KEEPALIVE_RETRIES,
+        "proxy client socket keepalive",
+    );
     #[cfg(test)]
     router.hooks.record_accepted_keepalive(&client);
     let (cancel, mut cancellation) = watch::channel(false);
@@ -1804,6 +1863,13 @@ async fn connect_resolved(
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!(error = %e, "proxy destination socket nodelay");
     }
+    set_tcp_keepalive(
+        &stream,
+        DIRECT_KEEPALIVE_IDLE,
+        DIRECT_KEEPALIVE_INTERVAL,
+        DIRECT_KEEPALIVE_RETRIES,
+        "proxy destination socket keepalive",
+    );
     #[cfg(test)]
     router.hooks.record_direct_keepalive(&stream);
     let peer = stream.peer_addr()?;
@@ -2015,6 +2081,7 @@ async fn connect_tunnel(
             }
         }
     };
+    stream.set_keepalive(TUNNEL_KEEPALIVE_INTERVAL, TUNNEL_KEEPALIVE_TIMEOUT);
     #[cfg(test)]
     hooks.record_tunnel_keepalive(&stream);
     Ok(stream)
