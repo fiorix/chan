@@ -37,17 +37,91 @@ const RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const RECOVERY_COMMAND_COOLDOWN: Duration = Duration::from_secs(30);
 const LISTENER_RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy)]
+enum RecoveryPhase {
+    Connecting,
+    Retrying,
+    ListenersReady,
+    Ready,
+}
+
+impl RecoveryPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Retrying => "retrying",
+            Self::ListenersReady => "listeners-ready",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryImpact<'a> {
+    Gateway(&'a str),
+    Listeners { proxy: bool, embedded: bool },
+    CurrentPage,
+}
+
+fn recovery_event(
+    phase: RecoveryPhase,
+    sequence: u64,
+    impact: RecoveryImpact<'_>,
+    affects_current_page: bool,
+    error: Option<&str>,
+    replaced: bool,
+) -> serde_json::Value {
+    let gateway_id = match impact {
+        RecoveryImpact::Gateway(id) => Some(id),
+        RecoveryImpact::Listeners { .. } | RecoveryImpact::CurrentPage => None,
+    };
+    serde_json::json!({
+        "phase": phase.as_str(),
+        "sequence": sequence,
+        "affectsCurrentPage": affects_current_page,
+        "gatewayId": gateway_id,
+        "error": error,
+        "replaced": replaced,
+    })
+}
+
 fn emit_recovery_state<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
-    mut payload: serde_json::Value,
+    phase: RecoveryPhase,
+    impact: RecoveryImpact<'_>,
+    error: Option<&str>,
+    replaced: bool,
 ) {
     let _owner = state.recovery_event_lock.lock().unwrap();
     let sequence = state
         .recovery_event_sequence
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
         + 1;
-    payload["sequence"] = serde_json::json!(sequence);
+    let affects_current_page = app
+        .get_webview_window("main")
+        .and_then(|window| window.url().ok())
+        .is_some_and(|url| {
+            let launcher = crate::is_loopback_launcher_page(state, &url);
+            let remote = crate::is_remote_devserver_page(state, &url);
+            match impact {
+                RecoveryImpact::Gateway(id) => crate::resolve_devserver_id_for_window(state, &url)
+                    .and_then(|row| crate::gateway::parse_synthesized_id(&row))
+                    .is_some_and(|(gateway, _, _)| gateway == id),
+                RecoveryImpact::Listeners { proxy, embedded } => {
+                    (proxy && (launcher || remote)) || (embedded && launcher)
+                }
+                RecoveryImpact::CurrentPage => launcher || remote,
+            }
+        });
+    let payload = recovery_event(
+        phase,
+        sequence,
+        impact,
+        affects_current_page,
+        error,
+        replaced,
+    );
     let _ = tauri::Emitter::emit(app, "mobile-recovery-state", payload);
 }
 
@@ -598,7 +672,10 @@ async fn recover_gateway<R: tauri::Runtime>(
                         emit_recovery_state(
                             &app,
                             &state,
-                            serde_json::json!({"phase":"ready","gatewayId":id}),
+                            RecoveryPhase::Ready,
+                            RecoveryImpact::Gateway(&id),
+                            None,
+                            false,
                         );
                     }
                     tracing::info!(gateway = %id, "gateway foreground recovery ready");
@@ -608,7 +685,10 @@ async fn recover_gateway<R: tauri::Runtime>(
                     emit_recovery_state(
                         &app,
                         &state,
-                        serde_json::json!({"phase":"connecting","gatewayId":id}),
+                        RecoveryPhase::Connecting,
+                        RecoveryImpact::Gateway(&id),
+                        None,
+                        false,
                     );
                 }
                 delay = Duration::from_secs(10);
@@ -619,7 +699,10 @@ async fn recover_gateway<R: tauri::Runtime>(
                     emit_recovery_state(
                         &app,
                         &state,
-                        serde_json::json!({"phase":"retrying","gatewayId":id,"error":error}),
+                        RecoveryPhase::Retrying,
+                        RecoveryImpact::Gateway(&id),
+                        Some(&error),
+                        false,
                     );
                 }
             }
@@ -932,22 +1015,16 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         }
     }
     let replaced = proxy_failed || embedded_failed;
-    let affects_current_page = app
-        .get_webview_window("main")
-        .and_then(|window| window.url().ok())
-        .is_some_and(|url| {
-            (proxy_failed && crate::is_remote_devserver_page(state, &url))
-                || (embedded_failed && crate::is_loopback_launcher_page(state, &url))
-        });
     emit_recovery_state(
         app,
         state,
-        serde_json::json!({
-            "phase":"ready",
-            "scope":"listeners",
-            "replaced":replaced,
-            "affectsCurrentPage":replaced && affects_current_page,
-        }),
+        RecoveryPhase::ListenersReady,
+        RecoveryImpact::Listeners {
+            proxy: proxy_failed,
+            embedded: embedded_failed,
+        },
+        None,
+        replaced,
     );
     Ok(())
 }
@@ -1028,7 +1105,10 @@ fn retry_listeners<R: tauri::Runtime>(
                         emit_recovery_state(
                             &app,
                             &state,
-                            serde_json::json!({"phase":"retrying","scope":"listeners","error":error}),
+                            RecoveryPhase::Retrying,
+                            RecoveryImpact::CurrentPage,
+                            Some(&error),
+                            false,
                         );
                     }
                     delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
@@ -1074,7 +1154,10 @@ async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
         emit_recovery_state(
             app,
             state,
-            serde_json::json!({"phase":"retrying","scope":"listeners","error":error}),
+            RecoveryPhase::Retrying,
+            RecoveryImpact::CurrentPage,
+            Some(&error),
+            false,
         );
         return ResumeOutcome::RecoveryFailed(error);
     }
@@ -1093,7 +1176,14 @@ async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
     state.devserver_feed.set_focused(true);
     crate::gateway::resync_roster_polls(app, state);
     crate::resync_rostered_devserver_polls(state);
-    emit_recovery_state(app, state, serde_json::json!({"phase":"connecting"}));
+    emit_recovery_state(
+        app,
+        state,
+        RecoveryPhase::Connecting,
+        RecoveryImpact::CurrentPage,
+        None,
+        false,
+    );
     let ready = recovery.map(|_| ());
     if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
         if fabric.resume_ticket() & !1 != ticket & !1 {
@@ -1107,7 +1197,10 @@ async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
         emit_recovery_state(
             app,
             state,
-            serde_json::json!({"phase":"retrying","error":error}),
+            RecoveryPhase::Retrying,
+            RecoveryImpact::CurrentPage,
+            Some(error),
+            false,
         );
     }
     match ready {
@@ -1119,6 +1212,37 @@ async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_events_have_the_full_field_set_in_every_phase() {
+        let expected = std::collections::BTreeSet::from([
+            "phase",
+            "sequence",
+            "affectsCurrentPage",
+            "gatewayId",
+            "error",
+            "replaced",
+        ]);
+        for phase in [
+            RecoveryPhase::Connecting,
+            RecoveryPhase::Retrying,
+            RecoveryPhase::ListenersReady,
+            RecoveryPhase::Ready,
+        ] {
+            let event = recovery_event(phase, 7, RecoveryImpact::CurrentPage, false, None, false);
+            let keys = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(keys, expected, "{}", phase.as_str());
+            assert_eq!(event["phase"], phase.as_str());
+            assert_eq!(event["sequence"], 7);
+            assert!(event["gatewayId"].is_null());
+            assert!(event["error"].is_null());
+        }
+    }
 
     #[tokio::test]
     async fn recover_now_coalesces_concurrent_invokes() {
@@ -1391,7 +1515,7 @@ mod tests {
                     "recovery events must be ordered for the page"
                 );
                 previous = sequence;
-                if event["scope"] == "listeners" && event["phase"] == "ready" {
+                if event["phase"] == "listeners-ready" {
                     ready.push(event);
                 }
             }
@@ -1399,11 +1523,10 @@ mod tests {
         .await
         .expect("both listener proofs must report readiness");
         for event in &ready {
-            assert_eq!(event["phase"], "ready");
-            assert_eq!(event["scope"], "listeners");
+            assert_eq!(event["phase"], "listeners-ready");
             assert_eq!(event["replaced"], false);
             assert_eq!(event["affectsCurrentPage"], false);
-            assert!(event.get("gatewayId").is_none());
+            assert!(event["gatewayId"].is_null());
         }
     }
 
