@@ -263,10 +263,18 @@
     return !mayFocus(host ?? null);
   }
 
-  function focusTerminal(): void {
+  function focusTerminal(preferInput = false): void {
     if (keyboardHeld()) return;
-    if (term) term.focus();
-    else loadFailureCard?.takeKeyboard();
+    if (term) {
+      if (preferInput && mobileTouchHost) focusTerminalInput();
+      else term.focus();
+    } else loadFailureCard?.takeKeyboard();
+  }
+
+  function focusTerminalInput(): void {
+    const textarea = host?.querySelector<HTMLTextAreaElement>("textarea");
+    if (textarea) textarea.focus({ preventScroll: true });
+    else term?.focus();
   }
 
   /// Whether nothing outside `within` holds the keyboard: it is on the body,
@@ -285,6 +293,7 @@
   // terminal and found it still loading; undefined when no such ask waits
   // for start().
   let keyboardHolderAtLoadingAsk: Element | null | undefined;
+  let preferInputAtLoadingAsk = false;
 
   // The focused pane's active terminal takes the keyboard as the pane gains
   // focus and again once start() has wired it, since the focus effect found
@@ -293,14 +302,15 @@
   // pane the user left meanwhile takes nothing, and neither does a terminal
   // whose Rich Prompt is shown, because the composer takes the keyboard
   // itself as it mounts and on each pulse.
-  function focusActiveTerminal(): void {
+  function focusActiveTerminal(preferInput: boolean): void {
     if (!active || !focused) return;
     if (isRichPromptVisible(tab.id)) return;
     if (!term && !loadFailure) {
       keyboardHolderAtLoadingAsk = document.activeElement;
+      preferInputAtLoadingAsk ||= preferInput;
       return;
     }
-    focusTerminal();
+    focusTerminal(preferInput);
   }
 
   // start() answers the pane's ask unless the user moved to a field while
@@ -314,12 +324,14 @@
   // still loads.
   function focusLoadedTerminal(): void {
     const holderAtAsk = keyboardHolderAtLoadingAsk;
+    const preferInput = preferInputAtLoadingAsk;
     keyboardHolderAtLoadingAsk = undefined;
+    preferInputAtLoadingAsk = false;
     if (!active || !focused) return;
     if (isRichPromptVisible(tab.id)) return;
     const holder = document.activeElement;
     if (holder !== holderAtAsk && holder?.matches("input, textarea, select")) return;
-    focusTerminal();
+    focusTerminal(preferInput);
   }
 
   // The Linux desktop's middle press (PRIMARY paste) is kept from the widget
@@ -820,15 +832,22 @@
     };
   });
 
+  // Mount keeps the host as its focus target so it cannot summon a soft
+  // keyboard. A later pane selection or tab pulse may focus the input.
+  let wasFocused = untrack(() => focused);
+  let lastFocusPulse = untrack(() => tabFocusPulse.value);
   $effect(() => {
-    if (!focused) return;
     // Read the global tab-focus pulse so this effect re-runs on
     // chord-driven tab switches (Cmd+Shift+[/], Ctrl+Alt+1..9).
     // Without this dep, switching FROM another tab IN to the terminal
     // via chord doesn't pull keyboard focus reliably: the editor's
     // contenteditable retains the DOM focus and the next keystroke
     // damages the doc.
-    tabFocusPulse.value;
+    const pulse = tabFocusPulse.value;
+    const activated = focused && (!wasFocused || pulse !== lastFocusPulse);
+    wasFocused = focused;
+    lastFocusPulse = pulse;
+    if (!focused) return;
     // The pane gaining focus runs the same fit + repaint recovery the
     // blur / active-flip paths use so WKWebView redraws any rows left
     // stale by the visibility flip.
@@ -836,7 +855,7 @@
     setTerminalActivity(tab, false);
     untrack(() => markProgramCompletionsSeen(tab.programStatus));
     sendFocusState();
-    queueMicrotask(focusActiveTerminal);
+    queueMicrotask(() => focusActiveTerminal(activated));
   });
 
   // Hiding the Rich Prompt bubble hands keyboard focus + cursor back to this
@@ -2593,9 +2612,7 @@
   function ensureMobileTerminalFocus(): void {
     if (!terminalInputFocused || !host) return;
     if (!document.activeElement || !host.contains(document.activeElement)) {
-      const textarea = host.querySelector<HTMLTextAreaElement>("textarea");
-      if (textarea) textarea.focus({ preventScroll: true });
-      else term?.focus();
+      focusTerminalInput();
     }
   }
 
