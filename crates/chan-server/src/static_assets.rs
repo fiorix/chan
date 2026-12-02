@@ -222,12 +222,13 @@ impl LauncherSurface {
 /// always mounts at the devserver/library root `/`, so there is no
 /// per-workspace prefix to inject. The index gets a
 /// `<meta name="chan-launcher-surface">` hint so the SPA splits its capabilities
-/// without a probe round-trip. `/api`/`/ws` misses still 404
+/// without a probe round-trip. `/api`/`/ws`/`/_chan/` misses still 404
 /// rather than returning the SPA shell, so the launcher's `/api/library/*`
 /// calls and the reserved namespace get JSON-style 404s.
 pub async fn serve_launcher(uri: axum::http::Uri, surface: LauncherSurface) -> Response {
     let path = uri.path();
-    if path.starts_with("/api") || path == "/ws" {
+    if path.starts_with("/api") || path == "/ws" || path == "/_chan" || path.starts_with("/_chan/")
+    {
         return crate::error::err(StatusCode::NOT_FOUND, "not found".into());
     }
     let candidate = path.trim_start_matches('/');
