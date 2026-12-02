@@ -3,8 +3,8 @@
 //! for it.
 //!
 //! ```text
-//! wg-peer CLIENT_FILE [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]
-//! wg-peer --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]
+//! wg-peer CLIENT_FILE [--port PORT] [--backlog N] [--status SECS] [--forward PORT=ADDR] [--log-forward]
+//! wg-peer --client-key KEY [--port PORT] [--backlog N] [--status SECS] [--forward PORT=ADDR] [--log-forward]
 //! ```
 //!
 //! Mints a key pair for each side and writes `CLIENT_FILE`, owner-only
@@ -23,6 +23,7 @@
 //! line per request and a `status:` line every `SECS` (default 2) with
 //! the handshake age, the byte counters and the endpoint; runs until
 //! killed.
+//! Each listener keeps `--backlog` pending sockets (default 64); each holds about 512 KiB of buffers, so 64 reserve about 32 MiB on the bench host.
 //!
 //! With `--client-key`, the client holds its own key pair: the peer takes
 //! the client's public key (base64, as `wg` prints it), writes no file and
@@ -49,7 +50,8 @@ use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 const USAGE: &str =
-    "usage: wg-peer CLIENT_FILE | --client-key KEY [--port PORT] [--status SECS] [--forward PORT=ADDR] [--log-forward]";
+    "usage: wg-peer CLIENT_FILE | --client-key KEY [--port PORT] [--backlog N] [--status SECS] [--forward PORT=ADDR] [--log-forward]";
+const DEFAULT_BACKLOG: usize = 64;
 const PEER_ADDRESS: &str = "10.7.0.2";
 const CLIENT_ADDRESS: &str = "10.7.0.1";
 const PLACEHOLDER_ENDPOINT: &str = "127.0.0.1:9";
@@ -70,6 +72,7 @@ enum Client {
 struct Args {
     client: Client,
     port: u16,
+    backlog: usize,
     status: Duration,
     forward: Option<(u16, SocketAddr)>,
     log_forward: bool,
@@ -79,6 +82,7 @@ fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut client_key = None;
     let mut port = 8080;
+    let mut backlog = DEFAULT_BACKLOG;
     let mut status = Duration::from_secs(2);
     let mut forward = None;
     let mut log_forward = false;
@@ -96,6 +100,16 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or("--port needs a port number")?
                     .parse()
                     .map_err(|_| "--port is not a port number")?;
+            }
+            "--backlog" => {
+                backlog = args
+                    .next()
+                    .ok_or("--backlog needs a positive number")?
+                    .parse()
+                    .map_err(|_| "--backlog is not a positive number")?;
+                if backlog == 0 {
+                    return Err("--backlog must be positive".into());
+                }
             }
             "--status" => {
                 let secs: u64 = args
@@ -130,6 +144,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         client,
         port,
+        backlog,
         status,
         forward,
         log_forward,
@@ -212,13 +227,13 @@ async fn run(args: Args) -> Result<(), String> {
     let tunnel = Tunnel::start_on(config, udp, placeholder)
         .map_err(|e| format!("starting the tunnel: {e}"))?;
     let mut listener = tunnel
-        .listen(args.port)
+        .listen_with_backlog(args.port, args.backlog)
         .map_err(|e| format!("listening on port {}: {e}", args.port))?;
     let forward = args
         .forward
         .map(|(port, addr)| {
             tunnel
-                .listen(port)
+                .listen_with_backlog(port, args.backlog)
                 .map(|listener| (listener, addr))
                 .map_err(|e| format!("listening on forward port {port}: {e}"))
         })
