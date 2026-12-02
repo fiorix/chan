@@ -38,7 +38,7 @@
   import ExponentialEcho from "./ExponentialEcho.svelte";
   import ExponentialThread from "./ExponentialThread.svelte";
   import FourteenfoldBloom from "./FourteenfoldBloom.svelte";
-  import { probeGpuFrames, setCanvasAnimationsPaused } from "./canvasAnimation";
+  import { holdCanvasAnimations, probeGpuFrames } from "./canvasAnimation";
   import {
     EMPTY_PANE_ANIMATIONS,
     EMPTY_PANE_ANIMATION_START_DELAY_MS,
@@ -183,8 +183,7 @@
 
   $effect(() => {
     if (!blocked) return;
-    setCanvasAnimationsPaused(true);
-    return () => setCanvasAnimationsPaused(false);
+    return holdCanvasAnimations();
   });
 
   $effect(() => {
@@ -360,7 +359,7 @@
   onkeydown={onAnimationKeyDown}
   style="--canvas-animation-speed: {speed}; --welcome-mark-fade: {EMPTY_PANE_MARK_FADE_MS}ms; --welcome-mark-out-delay: {markOutDelayMs}ms"
 >
-  {#if !started}
+  {#if !started && !blocked}
     <div class="welcome-mark"></div>
   {/if}
   {#if ActiveAnimation}

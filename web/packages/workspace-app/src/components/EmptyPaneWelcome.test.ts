@@ -7,6 +7,7 @@ import EmptyPaneWelcome from "./EmptyPaneWelcome.svelte";
 import HamburgerMenu from "./HamburgerMenu.svelte";
 import { LAUNCHER_SHOWN_ATTR } from "../state/keyboardOwner.svelte";
 import { confirmState } from "../state/confirm.svelte";
+import { anyMenuOpen, registerOpenMenu } from "../state/openMenus.svelte";
 import {
   COVER_ROOT_ATTR,
   FULL_WINDOW_COVERS,
@@ -707,5 +708,128 @@ describe("EmptyPaneWelcome cover, deck, and menu pausing", () => {
     page.requestFrame.mockClear();
     show(page.target, "radial-ribbons", 0);
     expect(page.requestFrame, "fresh welcome animates after prior covered unmount").toHaveBeenCalledTimes(1);
+  });
+
+  test("F1/P1: unmounting one of two covered empty panes keeps the surviving pane paused until the cover lowers", () => {
+    const page = stage();
+    const targetA = document.createElement("div");
+    const targetB = document.createElement("div");
+    document.body.append(targetA, targetB);
+    const welcomeA = mount(EmptyPaneWelcome, { target: targetA, props: { animation: "radial-ribbons" } });
+    const welcomeB = mount(EmptyPaneWelcome, { target: targetB, props: { animation: "radial-ribbons" } });
+    flushSync();
+    let mountedA = true;
+    try {
+      wait(START_DELAY_MS);
+      expect(page.requestFrame, "both panes start").toHaveBeenCalledTimes(2);
+
+      setCoverBlocking("reconnect", true);
+      flushSync();
+      expect(page.cancelFrame, "both panes pause under cover").toHaveBeenCalledTimes(2);
+
+      const opsWhilePaused = page.ops.length;
+      unmount(welcomeA);
+      mountedA = false;
+      flushSync();
+      expect(page.requestFrame, "unmounting first pane does not resume surviving pane under cover").toHaveBeenCalledTimes(2);
+      expect(page.ops.length, "surviving pane draws nothing under cover").toBe(opsWhilePaused);
+
+      setCoverBlocking("reconnect", false);
+      flushSync();
+      expect(page.requestFrame, "surviving pane resumes once cover lowers").toHaveBeenCalledTimes(3);
+      page.runFrame(1000);
+      expect(page.ops.length, "surviving pane draws after cover lowers").toBeGreaterThan(opsWhilePaused);
+    } finally {
+      if (mountedA) unmount(welcomeA);
+      unmount(welcomeB);
+      targetA.remove();
+      targetB.remove();
+    }
+  });
+
+  test("F2/P2: defers the mark alongside a deferred start so the pane is never blank after a cover lowers", () => {
+    const page = stage();
+    // Case 1: mounted under a cover that outlasts the 2 s delay.
+    setCoverBlocking("reconnect", true);
+    show(page.target, "radial-ribbons");
+    expect(page.target.querySelector(".welcome-mark"), "no mark burning its fade while covered at mount").toBeNull();
+    wait(5000);
+    expect(page.target.querySelector(".welcome-mark"), "still no mark after 5 s under cover").toBeNull();
+    expect(page.target.querySelector("canvas"), "no canvas while covered").toBeNull();
+
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    const markAfterMountCover = page.target.querySelector(".welcome-mark");
+    expect(markAfterMountCover, "fresh mark mounts when cover lowers").not.toBeNull();
+    expect(page.target.querySelector(".welcome")?.getAttribute("style")).toContain(
+      `--welcome-mark-out-delay: ${START_DELAY_MS - 250}ms`,
+    );
+    expect(page.target.querySelector("canvas"), "canvas waits for delay").toBeNull();
+
+    wait(START_DELAY_MS - 100);
+    expect(page.target.querySelector(".welcome-mark"), "fresh mark stays through 1.9 s").toBe(markAfterMountCover);
+    expect(page.target.querySelector("canvas"), "no canvas at 1.9 s").toBeNull();
+
+    wait(100);
+    expect(page.target.querySelector(".welcome-mark"), "mark leaves as field starts").toBeNull();
+    expect(page.target.querySelector("canvas"), "canvas starts at 2.0 s").not.toBeNull();
+
+    // Case 2: mounted uncovered, then covered mid-delay for 5 s; lowering mounts a fresh mark node.
+    if (mounted) unmount(mounted);
+    mounted = null;
+    page.target.innerHTML = "";
+    page.requestFrame.mockClear();
+
+    show(page.target, "radial-ribbons");
+    const initialMark = page.target.querySelector(".welcome-mark");
+    expect(initialMark, "initial mark before mid-delay cover").not.toBeNull();
+    wait(START_DELAY_MS / 2);
+
+    setCoverBlocking("reconnect", true);
+    flushSync();
+    expect(page.target.querySelector(".welcome-mark"), "mark unmounts while covered mid-delay").toBeNull();
+    wait(5000);
+    expect(page.target.querySelector("canvas"), "no canvas during mid-delay cover").toBeNull();
+
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    const restartedMark = page.target.querySelector(".welcome-mark");
+    expect(restartedMark, "new mark mounts when mid-delay cover lowers").not.toBeNull();
+    expect(restartedMark, "new mark DOM node restarts CSS fade in sync with timer").not.toBe(initialMark);
+
+    wait(START_DELAY_MS - 100);
+    expect(page.target.querySelector(".welcome-mark")).toBe(restartedMark);
+    expect(page.target.querySelector("canvas")).toBeNull();
+
+    wait(100);
+    expect(page.target.querySelector(".welcome-mark")).toBeNull();
+    expect(page.target.querySelector("canvas")).not.toBeNull();
+  });
+
+  test("zero-delay welcome defers start under a cover and menu release is idempotent", () => {
+    const page = stage();
+    setCoverBlocking("reconnect", true);
+    show(page.target, "radial-ribbons", 0);
+    expect(page.target.querySelector("canvas"), "zero-delay welcome stays unstarted under cover").toBeNull();
+    expect(page.getContext).not.toHaveBeenCalled();
+    expect(page.requestFrame).not.toHaveBeenCalled();
+
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    expect(page.target.querySelector("canvas"), "zero-delay welcome starts once cover lowers").not.toBeNull();
+    expect(page.requestFrame).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount(), "no timers for zero-delay start").toBe(0);
+
+    // Calling one menu's release twice must not drop another open menu's hold.
+    const releaseFirst = registerOpenMenu();
+    const releaseSecond = registerOpenMenu();
+    try {
+      releaseFirst();
+      releaseFirst();
+      expect(anyMenuOpen(), "second menu still holds after duplicate first release").toBe(true);
+    } finally {
+      releaseSecond();
+    }
+    expect(anyMenuOpen(), "cleared once both menus release").toBe(false);
   });
 });

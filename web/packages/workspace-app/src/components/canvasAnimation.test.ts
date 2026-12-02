@@ -7,6 +7,7 @@ import {
   canvasCssNumber,
   canvasCssRgb,
   canvasCssValue,
+  holdCanvasAnimations,
   runCanvasAnimation,
   runWebgl2Animation,
   runWebglAnimation,
@@ -773,6 +774,58 @@ describe("canvas animation pause gate", () => {
     } finally {
       setCanvasAnimationsPaused(false);
       cleanupReduced();
+    }
+  });
+
+  test("per-holder pause keeps frames stopped until every holder releases and deduplicates no-op transitions", () => {
+    const env = setupCanvas();
+    const cleanup = runCanvasAnimation(env.canvas, () => ({
+      resize: vi.fn(),
+      frame: vi.fn(),
+      reducedMotion: env.reducedMotion,
+      start: env.start,
+    }));
+    let releaseA: (() => void) | undefined;
+    let releaseB: (() => void) | undefined;
+    try {
+      expect(env.requestFrame).toHaveBeenCalledTimes(1);
+      expect(env.start).toHaveBeenCalledTimes(1);
+
+      // Redundant unpause while already running must not restart the loop.
+      setCanvasAnimationsPaused(false);
+      expect(env.requestFrame, "no-op unpause does not restart").toHaveBeenCalledTimes(1);
+      expect(env.start, "no-op unpause does not re-invoke start").toHaveBeenCalledTimes(1);
+
+      releaseA = holdCanvasAnimations();
+      expect(env.cancelFrame, "first hold pauses").toHaveBeenCalledTimes(1);
+
+      releaseB = holdCanvasAnimations();
+      expect(env.requestFrame, "second hold stays paused").toHaveBeenCalledTimes(1);
+
+      // Releasing one holder (even twice) must not resume while the second holds.
+      releaseA();
+      releaseA();
+      expect(env.requestFrame, "stays paused until final holder releases").toHaveBeenCalledTimes(1);
+      expect(env.start).toHaveBeenCalledTimes(1);
+
+      // Independent boolean pause also stays held until cleared.
+      setCanvasAnimationsPaused(true);
+      releaseB();
+      expect(env.requestFrame, "stays paused while boolean pause is held").toHaveBeenCalledTimes(1);
+
+      setCanvasAnimationsPaused(false);
+      expect(env.requestFrame, "resumes once every holder releases").toHaveBeenCalledTimes(2);
+      expect(env.start).toHaveBeenCalledTimes(2);
+
+      // Releasing an already-released handle must not restart a running loop.
+      releaseB();
+      expect(env.requestFrame, "idempotent release does not restart").toHaveBeenCalledTimes(2);
+      expect(env.start).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseA?.();
+      releaseB?.();
+      setCanvasAnimationsPaused(false);
+      cleanup();
     }
   });
 });

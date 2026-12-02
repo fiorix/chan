@@ -41,16 +41,46 @@ interface ActiveGpuFrameProbe {
 
 const gpuFrameProbes = new WeakMap<HTMLCanvasElement, ActiveGpuFrameProbe>();
 
-let animationsPaused = false;
+const pauseHolders = new Set<symbol>();
+const directPauseHolder = Symbol("direct-pause");
 const pauseListeners = new Set<() => void>();
 
-/// Pause or resume all canvas animation loops (for example while a full-window
-/// cover, overlay, or popup menu sits over the workspace). Leaves each canvas
-/// mounted on its frozen frame and stops requestAnimationFrame work.
-export function setCanvasAnimationsPaused(paused: boolean): void {
-  if (animationsPaused === paused) return;
-  animationsPaused = paused;
+function animationsPaused(): boolean {
+  return pauseHolders.size > 0;
+}
+
+function notifyPauseChange(wasPaused: boolean): void {
+  if (animationsPaused() === wasPaused) return;
   for (const listener of [...pauseListeners]) listener();
+}
+
+/// Hold all canvas animation loops paused until the returned release callback
+/// runs. Each caller owns its own handle, so releasing one never resumes the
+/// rest while another holder remains. Leaves each canvas mounted on its frozen
+/// frame and stops requestAnimationFrame work. The returned release is
+/// idempotent.
+export function holdCanvasAnimations(): () => void {
+  const holder = Symbol("canvas-pause");
+  const wasPaused = animationsPaused();
+  pauseHolders.add(holder);
+  notifyPauseChange(wasPaused);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const prev = animationsPaused();
+    pauseHolders.delete(holder);
+    notifyPauseChange(prev);
+  };
+}
+
+/// Pause or resume all canvas animation loops via a single boolean toggle.
+/// Independent of active `holdCanvasAnimations()` handles.
+export function setCanvasAnimationsPaused(paused: boolean): void {
+  const wasPaused = animationsPaused();
+  if (paused) pauseHolders.add(directPauseHolder);
+  else pauseHolders.delete(directPauseHolder);
+  notifyPauseChange(wasPaused);
 }
 
 export function probeGpuFrames(
@@ -364,7 +394,7 @@ function animate(
 
   function start(): void {
     stop();
-    if (document.hidden || !inView || animationsPaused) return;
+    if (document.hidden || !inView || animationsPaused()) return;
     if (reduced?.matches) {
       callbacks.reducedMotion();
       return;
@@ -392,7 +422,7 @@ function animate(
   }
 
   function onPauseChange(): void {
-    if (animationsPaused) stop();
+    if (animationsPaused()) stop();
     else start();
   }
 
