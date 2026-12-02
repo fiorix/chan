@@ -3,6 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
+  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -11,7 +12,9 @@
     cancelPendingBufferWrite,
     clearEditorBuffer,
     divergentBufferOrNull,
+    hasDirtyBufferOwner,
     queueBufferWrite,
+    setBufferOwnerContent,
     writeEditorBuffer,
     type EditorBuffer,
   } from "../state/editorBuffer";
@@ -335,6 +338,23 @@
   /// Why the last Restore took nothing of the offered entry, shown in the
   /// banner in place of its offer while the entry stays.
   let restoreTookNothing: string | null = $state(null);
+  const bufferOwner = Symbol("editor buffer owner");
+  let recoveryUnavailable = $state(false);
+
+  $effect(() => {
+    const held = tab.doc?.firstAttachChoice === true;
+    const path = tab.path;
+    const content = tab.content;
+    recoveryUnavailable = held && !hasCurrentRecoveryCopy(path, content);
+    if (!held) return;
+    // Let this render queue its write before starting the readback delay.
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void tick().then(() => {
+      if (active) timer = setTimeout(() => { recoveryUnavailable = !hasCurrentRecoveryCopy(path, content); }, 510);
+    });
+    return () => { active = false; clearTimeout(timer); };
+  });
 
   $effect(() => {
     // Recovery decision. Deliberately depends on the on-disk content
@@ -357,21 +377,24 @@
   });
 
   $effect(() => {
-    // Cancel any pending debounced write when the tab unmounts
+    // Cancel this mount's pending debounced write when the tab unmounts
     // gracefully (Cmd+W close / tab swap). Force-reload doesn't reach
     // this path; App.svelte's unload listeners flush instead.
     const path = tab.path;
-    return () => cancelPendingBufferWrite(path);
+    return () => {
+      setBufferOwnerContent(path, bufferOwner, null);
+      cancelPendingBufferWrite(path, bufferOwner);
+    };
   });
 
   $effect(() => {
     // Keep the persisted buffer in step with the editor. Wait for the
     // disk content to load (`saved` defined) so the placeholder empty
     // content can't queue a write that races the fetch. While the
-    // editor is dirty, persist a debounced copy; once it returns to
-    // clean state, drop the buffer so a stale entry can't outlive the
-    // edit. A pending recovery buffer is left alone: it belongs to a
-    // previous load and its banner is still being offered, so clearing
+    // editor is dirty or held, persist a debounced copy; once every
+    // mounted sibling is clean, drop the buffer so a stale entry can't
+    // outlive the edit. A pending recovery buffer is left alone: it belongs
+    // to a previous load and its banner is still being offered, so clearing
     // it here would lose unsaved work if the user switches tabs before
     // acting. The recovery effect above drops that banner at a save
     // once the file holds the buffer or the stored entry is this
@@ -379,12 +402,17 @@
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    if (content === saved) {
-      cancelPendingBufferWrite(tab.path);
-      if (recoveredBuffer === null) clearEditorBuffer(tab.path);
+    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true;
+    setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
+    if (!dirty) {
+      cancelPendingBufferWrite(tab.path, bufferOwner);
+      if (!hasDirtyBufferOwner(tab.path)) {
+        cancelPendingBufferWrite(tab.path);
+        if (recoveredBuffer === null) clearEditorBuffer(tab.path);
+      }
       return;
     }
-    queueBufferWrite(tab.path, content, tab.path);
+    queueBufferWrite(tab.path, content, tab.path, bufferOwner);
   });
 
   function restoreFromBuffer(): void {
@@ -449,8 +477,14 @@
   /// from what it last saved, or a live session holds what it could not
   /// write (its confirmed text counts as saved, so the tab is clean).
   const notSaved = $derived(
-    tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
+    tab.diskConflicted && !tab.doc?.firstAttachChoice
+      ? DOC_SAVE_SENTENCES.diskConflict
+      : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
+        ? DOC_SAVE_SENTENCES.classicRefusal
+        : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
+
+  const saveLine = $derived(notSaved === null ? null : formatSaveErrorLine(notSaved));
 
   /// 0-indexed source line under the caret. Workspaces the outline's
   /// active-heading marker (Google-Docs-style "you are here" bar
@@ -1178,21 +1212,21 @@
          why, and stays. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        {restoreTookNothing ?? "Unsaved changes from a previous session were found."}
+        {restoreTookNothing ?? (isExcalidraw(tab.path) ? "Unsaved changes from a previous session were found." : "A recovery copy from an earlier page load differs from this file. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.")}
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={restoreFromBuffer}
       >
-        Restore
+        {isExcalidraw(tab.path) ? "Restore" : "Restore copy (may overwrite others' edits)"}
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={discardBuffer}
       >
-        Discard
+        {isExcalidraw(tab.path) ? "Discard" : "Discard recovery copy"}
       </button>
     </div>
   {/if}
@@ -1206,7 +1240,7 @@
          recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This file changed on disk.
+        This file changed. Your text is still in this tab.
       </span>
       <button
         type="button"
@@ -1228,47 +1262,54 @@
   {#if tab.doc?.firstAttachChoice}
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This document changed before live editing started. Your edits are waiting for your choice.
+        {DOC_CHOICE_COPY[tab.doc.choiceReason ?? "first_attach"].banner}
+        {#if recoveryUnavailable}<span>{DOC_RECOVERY_UNAVAILABLE}</span>{/if}
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={() => chooseFirstAttachForTab(tab.id, "reload")}
       >
-        Reload authority
+        Use server text (discard this tab's edits)
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={() => chooseFirstAttachForTab(tab.id, "overwrite")}
       >
-        Overwrite authority
+        Overwrite server text (revert others' edits)
       </button>
+    </div>
+  {/if}
+  {#if tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
+    <div class="recovery-banner" role="alert">
+      <span class="recovery-banner-text">The server has not answered yet. Your text is still in this tab. Reconnecting...</span>
     </div>
   {/if}
   {#if tab.diskConflicted && !tab.doc?.firstAttachChoice}
     <!-- The live session's authority and an external disk write both
          changed the same region: the server paused flushing and holds
          both sides. Not dismissable -- the divergence is real until
-         one side is picked (reload adopts the disk; keep-mine
-         overwrites it). Reuses the recovery-banner palette + layout. -->
+         one side is picked (Use disk text adopts the disk; Overwrite disk
+         writes the server's live document over the disk file). Reuses
+         the recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This file changed on disk and conflicts with your edits.
+        The live document and the file on disk differ. Writing the live document to disk is paused.
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={() => void forceReloadFromDisk(tab.id)}
       >
-        {commandTitle("app.editor.reloadFromDisk")}
+        Use disk text (replace everyone's live edits)
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={() => void overwriteDiskConflict(tab.id)}
       >
-        Keep mine
+        Overwrite disk (revert external edits)
       </button>
     </div>
   {/if}
@@ -1579,7 +1620,7 @@
     </div>
   {:else if notSaved}
     <div class="editor-toolbar">
-      <span class="error">Not saved: {notSaved}</span>
+      <span class="error">{saveLine}</span>
     </div>
   {/if}
   {#if tab.fileMissing && isWorkspaceDraftTab}

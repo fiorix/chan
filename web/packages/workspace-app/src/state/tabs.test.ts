@@ -100,6 +100,7 @@ import {
   layoutHasPersistableStructure,
   saveDraftTabToWorkspace,
   saveTab,
+  saveTabEdits,
   scheduleAutosave,
   serializeLayout,
   setActivePane,
@@ -1286,6 +1287,37 @@ registerLiveSessionKind({
   unflushed: () => false,
   fallbackSaved: () => {},
   tookDisk: () => {},
+});
+
+describe("save error wrappers", () => {
+  afterEach(() => liveSaveAnswers.clear());
+  const shapes = [
+    { shape: "complete", reason: "Save unconfirmed: checking whether the last sent edits reached the server.", sentence: "a.md: Save unconfirmed: checking whether the last sent edits reached the server." },
+    { shape: "fragment", reason: "the previous live push has not been confirmed", sentence: "a.md was not saved because the previous live push has not been confirmed." },
+  ];
+
+  function refused(reason: string) {
+    const pane = resetLayout([fileTab({ id: "wrapper", content: "typed", saved: "base", doc: { state: "attached", peers: 0 } })]);
+    liveSaveAnswers.set("wrapper", async tab => { tab.saveError = reason; return "refused"; });
+    return { pane, tab: readTab("wrapper")! };
+  }
+
+  test.each(shapes)("the close prompt preserves a $shape reason", async ({ reason, sentence }) => {
+    const { pane, tab } = refused(reason);
+    const closing = closeTab(pane.id, tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    expect(confirmState.message).toBe(`${sentence} Its changes will be lost.`);
+    resolveConfirm(false);
+    await closing;
+    expect(readTab(tab.id)?.content).toBe("typed");
+  });
+
+  test.each(shapes)("the save notice preserves a $shape reason", async ({ reason, sentence }) => {
+    const { tab } = refused(reason);
+    const notice = vi.spyOn(notifications, "notify");
+    expect(await saveTabEdits(tab)).toBe(false);
+    expect(notice).toHaveBeenCalledExactlyOnceWith(sentence);
+  });
 });
 
 function deferred<T>() {

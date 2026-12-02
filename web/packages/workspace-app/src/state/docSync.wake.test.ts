@@ -374,16 +374,16 @@ describe("docSync narrow post-wake reconnection", () => {
     expect(s0.closedByClient).toBe(false);
     expect(sockets).toHaveLength(1);
 
-    // Only the socket's own close starts ordinary drop recovery (fresh dial after backoff).
+    // Only the socket's own close starts ordinary drop recovery (versioned dial for batch judgment after backoff).
     await vi.advanceTimersByTimeAsync(3_000);
     s0.drop();
     await vi.advanceTimersByTimeAsync(500);
     expect(sockets).toHaveLength(2);
     const s1 = sockets[1]!;
-    expect(s1.url).not.toContain("version=");
+    expect(s1.url).toContain("version=0");
 
-    // While s1 is awaiting its initial snapshot (and still has unresolved push outcome),
-    // another replaced event must not close s1; once snapshot lands, local edits converge.
+    // While s1 is awaiting its initial answer (and still has unresolved push outcome),
+    // another replaced event must not close s1; edits typed before the snapshot stay held.
     s1.open();
     s1.frame({ type: "hello" });
     emitTauriEvent("mobile-recovery-state", { phase: "ready", sequence: 13, replaced: true, affectsCurrentPage: true });
@@ -394,19 +394,115 @@ describe("docSync narrow post-wake reconnection", () => {
     await flushMicro();
     expect(s1.frames("push")).toHaveLength(0);
 
+    // Unchanged-base snapshot keeps the unanswered batch prefix "A" first under
+    // its original clientID, then pushes "B" once "A" settles.
+    const originalPush = s0.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
     s1.frame(snap("hello", 0, "mobile-inflight-close.md"));
     await flushMicro();
-    const pushes = s1.frames("push");
-    expect(pushes).toHaveLength(1);
-    const updates = pushes[0]!.updates as { clientID: string; changes: unknown }[];
-    s1.frame({ type: "updates", version: 0, updates });
-    s1.frame({ type: "push-ok", version: updates.length });
+    expect(s1.frames("push")).toHaveLength(1);
+    const firstRetry = s1.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
+    expect(firstRetry).toEqual(originalPush);
+    expect(tab.unresolvedLivePush).toBe(true);
+    expect(tab.unresolvedLiveSave).toBe(true);
+    s1.frame({ type: "updates", version: 0, updates: firstRetry });
+    s1.frame({ type: "push-ok", version: firstRetry.length });
+    await flushMicro();
+
+    expect(s1.frames("push")).toHaveLength(2);
+    const secondPush = s1.frames("push")[1]!.updates as { clientID: string; changes: unknown }[];
+    s1.frame({ type: "updates", version: firstRetry.length, updates: secondPush });
+    s1.frame({ type: "push-ok", version: firstRetry.length + secondPush.length });
     await flushMicro();
 
     expect(view.state.doc.toString()).toBe("helloAB");
     expect(tab.saved).toBe("helloAB");
     cleanup();
     releaseDocSession(tab.id);
+  });
+
+  test("wake with an unanswered batch dials for a fresh snapshot, keeps the batch for judgment, never resends accepted text, and preserves timeout sentences", async () => {
+    // Case 1: server accepted "A" at v1; wake expedites a fresh snapshot dial,
+    // holds "B" typed pre-snapshot, and pushes only "B" at v1 (never resending "A").
+    const { tab: t1, s0: a0, view: v1, cleanup: c1 } = await openAttachedBoundDoc("wake-batch-accepted.md");
+    typeAtEnd(v1, "A");
+    await flushMicro();
+    expect(a0.frames("push")).toHaveLength(1);
+    a0.drop();
+    expect(t1.unresolvedLivePush).toBe(true);
+    expect(t1.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
+
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS + 5_000);
+    setVisibility("visible");
+    vi.advanceTimersByTime(WAKE_PROBE_MS);
+    expect(sockets).toHaveLength(2);
+    const a1 = sockets[1]!;
+    expect(a1.url, "wake with unanswered batch dials for a fresh snapshot").not.toContain("version=");
+
+    a1.open();
+    a1.frame({ type: "hello" });
+    typeAtEnd(v1, "B");
+    await flushMicro();
+    expect(a1.frames("push"), "edit typed pre-snapshot held by push guard").toHaveLength(0);
+
+    a1.frame(snap("helloA", 1, "wake-batch-accepted.md"));
+    await flushMicro();
+    expect(a1.frames("push")).toHaveLength(1);
+    expect(a1.frames("push")[0]!.version).toBe(1);
+    const onlyB = a1.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
+    expect(JSON.stringify(onlyB)).toContain('"B"');
+    expect(JSON.stringify(onlyB)).not.toContain('"A"');
+    a1.frame({ type: "updates", version: 1, updates: onlyB });
+    a1.frame({ type: "push-ok", version: 2 });
+    a1.frame({ type: "flush", dirty: false, mtime_ns: "2000000000", size: 7 });
+    await flushMicro();
+    expect(v1.state.doc.toString()).toBe("helloAB");
+    expect(t1.saved).toBe("helloAB");
+    expect(t1.saveError).toBeNull();
+    c1();
+    releaseDocSession(t1.id);
+
+    // Case 2: unchanged base on wake keeps batch in doubt (clean-clear does NOT
+    // clear unresolvedLiveSave) and preserves timeout sentence across wake redial.
+    sockets.length = 0;
+    const { tab: t2, s0: b0, view: v2, cleanup: c2 } = await openAttachedBoundDoc("wake-batch-doubt.md");
+    typeAtEnd(v2, "A");
+    await flushMicro();
+    const sentUpdates = b0.frames("push")[0]!.updates as { clientID: string; changes: unknown }[];
+    b0.drop();
+
+    await vi.advanceTimersByTimeAsync(500);
+    const b1 = sockets[1]!;
+    b1.open();
+    b1.frame({ type: "hello" });
+    // Let the 30 s snapshot/answer timeout fire while batch is in doubt.
+    await vi.advanceTimersByTimeAsync(30_050);
+    expect(t2.doc?.answerTimedOut).toBe(true);
+    const timeoutLine = t2.saveError;
+    expect(timeoutLine).toContain("Save unconfirmed:");
+
+    // Wake during post-timeout backoff dials fresh without clearing answerTimedOut or saveError.
+    setVisibility("hidden");
+    vi.setSystemTime(Date.now() + WAKE_GAP_MS + 5_000);
+    setVisibility("visible");
+    vi.advanceTimersByTime(WAKE_PROBE_MS);
+    const b2 = sockets.at(-1)!;
+    expect(b2).not.toBe(b1);
+    expect(b2.url).not.toContain("version=");
+    expect(t2.doc?.answerTimedOut).toBe(true);
+    expect(t2.saveError).toBe(timeoutLine);
+
+    // Clean snapshot at unchanged v0 must NOT clear the batch in doubt and keeps the original clientID.
+    b2.open();
+    b2.frame({ type: "hello" });
+    b2.frame(snap("hello", 0, "wake-batch-doubt.md"));
+    await flushMicro();
+    expect(t2.unresolvedLivePush).toBe(true);
+    expect(t2.unresolvedLiveSave).toBe(true);
+    expect(b2.frames("push")).toHaveLength(1);
+    expect(b2.frames("push")[0]!.updates).toEqual(sentUpdates);
+    c2();
+    releaseDocSession(t2.id);
   });
 
   test("mobile replaced event does not close a doc socket while a prior push outcome is still unresolved", async () => {

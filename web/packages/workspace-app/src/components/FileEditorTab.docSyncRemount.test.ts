@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 
-// Real FileEditorTab remount tests (source <-> wysiwyg toggle and pane move via
-// FileEditorTab's memoized docExtensions) while a document session is waiting
-// for a fresh dial's initial snapshot.
+// Real FileEditorTab remounts through its memoized docExtensions while
+// document snapshots or sent edits are awaiting an answer.
 
-import { ChangeSet } from "@codemirror/state";
+import { ChangeSet, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -16,6 +15,7 @@ import { trackTimers, type TimerTrack } from "../demo/timers";
 import { docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
 import { layout, setMode, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { bufferKey, flushPendingBufferWrites, readEditorBuffer } from "../state/editorBuffer";
 
 class TestResizeObserver {
   observe() {}
@@ -214,6 +214,82 @@ afterEach(async () => {
 });
 
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
+  test("same-page recovery: a clean same-path tab preserves the ordinary recovery entry", async () => {
+    const { tab, target } = await mountAttachedTab();
+    typeAtEnd(editorView(target), "A"); await settle();
+    typeAtEnd(editorView(target), "B"); await settle();
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
+    localStorage.setItem("chan.docsync", "0");
+    const sibling = makeTab();
+    sibling.id = "clean-sibling";
+    const next = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: next, props: { tab: sibling, active: true, focused: false } }));
+    await settle();
+    expect(editorView(target).state.doc.toString()).toBe("helloAB");
+    expect(tab.content).toBe("helloAB");
+    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
+  });
+
+  test.each(["divergent", "missing-lineage", "rebase-error"])("same-page recovery: %s hold survives a clean sibling and offers its buffer on a later page", async kind => {
+    const { tab, target, s0 } = await mountAttachedTab();
+    const early = kind === "rebase-error" ? triggerHardResync(s0) : null;
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const replacement = early ?? triggerHardResync(s0);
+    if (kind === "missing-lineage") {
+      setMode(tab, "wysiwyg");
+      await settle();
+    }
+    if (kind === "rebase-error") {
+      vi.spyOn(ChangeSet.prototype, "map").mockImplementationOnce(() => { throw new Error("mapping failed"); });
+    }
+    replacement.open();
+    replacement.frame({ type: "hello" });
+    replacement.frame(snap(kind === "missing-lineage" ? "hello" : "PhelloA", kind === "missing-lineage" ? 0 : 7));
+    await settle();
+    expect(editorView(target).state.doc.toString()).toBe("helloAB");
+    expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.doc?.choiceReason).toBe(kind === "rebase-error" ? "combine" : "unconfirmed");
+    expect(target.textContent).toContain(kind === "rebase-error"
+      ? "Automatic syncing could not combine these edits. Your text is still in this tab."
+      : "Save confirmation is missing. Your text is still in this tab; automatic saving is paused.");
+    expect(target.textContent).not.toContain("Your text differs from the server text.");
+    expect(replacement.frames("push")).toHaveLength(0);
+    flushPendingBufferWrites();
+    const stored = readEditorBuffer(PATH);
+    expect(stored?.content).toBe("helloAB");
+    localStorage.setItem("chan.docsync", "0");
+    const sibling = makeTab();
+    sibling.id = "clean-sibling";
+    const siblingTarget = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: siblingTarget, props: { tab: sibling, active: true, focused: false } }));
+    await settle();
+    expect(readEditorBuffer(PATH)?.content, "a clean sibling cannot clear held work").toBe("helloAB");
+
+    // The persisted bytes are unchanged; only the page identity differs on
+    // the next load, as in the ordinary editor recovery tests.
+    for (const app of mounted.splice(0)) unmount(app);
+    resetDocSyncForTests();
+    localStorage.setItem(bufferKey(PATH), JSON.stringify({ ...stored, sessionId: "previous-page" }));
+    localStorage.setItem("chan.docsync", "0");
+    const fresh = makeTab();
+    fresh.saved = "PhelloA";
+    fresh.content = "PhelloA";
+    layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [fresh], activeTabId: fresh.id } };
+    const current = (layout.nodes[PANE_A] as LeafNode).tabs[0] as FileTab;
+    const next = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: next, props: { tab: current, active: true, focused: false } }));
+    await settle();
+    const restore = next.querySelector<HTMLButtonElement>(".recovery-banner-restore");
+    expect(restore).not.toBeNull();
+    restore!.click();
+    await settle();
+    expect(editorView(next).state.doc.toString()).toBe("helloAB");
+  });
+
   test("toggling source -> wysiwyg -> source during the hold mints a fresh extension bundle per mode and preserves remote snapshot text with no push", async () => {
     const { tab, target, s0 } = await mountAttachedTab("source");
     const session = docSessionFor(tab.id)!;
@@ -314,5 +390,54 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
 
     expect(editorView(targetB).state.doc.toString()).toBe("PhelloX");
     expect(movedTab.saved).toBe("PhelloX");
+  });
+});
+
+function applyPushes(base: string, pushes: Record<string, unknown>[]): string {
+  let doc = Text.of(base.split("\n"));
+  for (const push of pushes) {
+    for (const u of push.updates as { changes: unknown }[]) doc = ChangeSet.fromJSON(u.changes).apply(doc);
+  }
+  return doc.toString();
+}
+
+describe("settlement recovery in FileEditorTab", () => {
+  test("a source -> wysiwyg toggle with a push in flight: the answered push leaves the new editor live", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    expect(s0.frames("push")).toHaveLength(1);
+    setMode(tab, "wysiwyg");
+    await settle();
+    expect(docSockets).toHaveLength(1);
+    await ackLastPush(s0, 0);
+    // A peer prepends "P" at version 1; the authority is now "PhelloA".
+    s0.frame({ type: "updates", version: 1, updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 0, insert: "P" }, 6).toJSON() }] });
+    await settle();
+    const shown = editorView(target).state.doc.toString();
+    const stateAfterPeer = tab.doc?.state;
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const pushes = s0.frames("push");
+    expect({ shown, stateAfterPeer, pushes: pushes.length, lastVersion: pushes.at(-1)!.version,
+      authority: applyPushes("PhelloA", pushes.slice(1)), editor: editorView(target).state.doc.toString(), sockets: docSockets.length }).toEqual(
+      { shown: "PhelloA", stateAfterPeer: "attached", pushes: 2, lastVersion: 2, authority: "PhelloAB", editor: "PhelloAB", sockets: 1 });
+  });
+
+  test("a source to wysiwyg toggle with nothing in flight keeps the editor live", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    await ackLastPush(s0, 0);
+    setMode(tab, "wysiwyg");
+    await settle();
+    s0.frame({ type: "updates", version: 1, updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 0, insert: "P" }, 6).toJSON() }] });
+    await settle();
+    const shown = editorView(target).state.doc.toString();
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const pushes = s0.frames("push");
+    expect({ shown, pushes: pushes.length, lastVersion: pushes.at(-1)!.version, authority: applyPushes("PhelloA", pushes.slice(1)) }).toEqual(
+      { shown: "PhelloA", pushes: 2, lastVersion: 2, authority: "PhelloAB" });
   });
 });

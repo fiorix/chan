@@ -398,7 +398,7 @@ describe("each caller of a mutation with no answer", () => {
     expect.soft(read, "the session's conflict frame settles the bar").not.toHaveBeenCalled();
   });
 
-  test("keeping this tab's version over a disk conflict reads nothing", async () => {
+  test("overwriting disk with the server live document reads nothing", async () => {
     resetLayout([fileTab({ id: "conflicted", path: "notes/a.md", diskConflicted: true, loading: false })]);
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(uncertain("POST", "/api/session-conflicts/resolve"));
     const read = vi.spyOn(api, "read");
@@ -408,7 +408,7 @@ describe("each caller of a mutation with no answer", () => {
     await done;
     await settle();
 
-    expect.soft(ui.status).toBe("Keeping your version may have completed: no answer within 10 s");
+    expect.soft(ui.status).toBe("Overwrite disk may have completed: no answer within 10 s");
     expect.soft(read, "the session's conflict frame settles the bar").not.toHaveBeenCalled();
     expect.soft(readTab("conflicted")?.diskConflicted).toBe(true);
   });

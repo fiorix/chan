@@ -468,6 +468,7 @@ describe("attach", () => {
     first.open();
     first.frame(snap("hello there"));
     expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.doc?.choiceReason).toBe("first_attach");
     session.discardFirstAttachChoice();
     tab.content = "disk reload";
     tab.saved = "disk reload";
@@ -478,6 +479,7 @@ describe("attach", () => {
     second.frame(snap("newer peer edit", 1));
     await flushMicro();
     expect(tab.doc?.firstAttachChoice).toBe(false);
+    expect(tab.doc?.choiceReason).toBeUndefined();
     expect(tab.content).toBe("newer peer edit");
     expect(tab.saved).toBe("newer peer edit");
     expect(second.frames("push")).toHaveLength(0);
@@ -607,7 +609,7 @@ describe("attach", () => {
     const two = await attached(b, "hello elsewhere");
     expect(conflictDialog.tabId).toBe(a.id);
     expect(b.doc?.firstAttachChoice).toBe(true);
-    expect(b.saveError).toContain("choose Reload or Overwrite");
+    expect(b.saveError).toContain("choose which text to keep");
     dismissConflict();
     await saveTab(b);
     expect(conflictDialog.tabId).toBe(b.id);
@@ -630,7 +632,7 @@ describe("attach", () => {
     expect(write).not.toHaveBeenCalled();
     expect(sock.frames("push")).toHaveLength(0);
     expect(live.doc?.firstAttachChoice).toBe(true);
-    expect(live.saveError).toContain("choose Reload or Overwrite");
+    expect(live.saveError).toContain("choose which text to keep");
     cleanup();
   });
 
@@ -645,7 +647,7 @@ describe("attach", () => {
     expect(live.doc?.firstAttachChoice).toBe(true);
     expect(live.content).toBe("hello!");
     expect(live.saved).toBe("hello");
-    expect(live.saveError).toContain("Reconnect before");
+    expect(live.saveError).toBe("Saving paused: reconnect before overwriting the server text.");
     expect(conflictDialog.tabId).toBe(live.id);
     cleanup();
   });
@@ -768,6 +770,7 @@ describe("attach", () => {
     expect(warn).toHaveBeenCalled();
     unregister();
     cleanup();
+    expect(tab.doc?.choiceReason).toBe("commit");
   });
 
   test("clean tab attaches: shadow -> tab.saved, status attached, nothing pushed", async () => {
@@ -867,12 +870,12 @@ describe("unanswered earlier push", () => {
     cleanup();
   });
 
-  test("a snapshot at the old base retries the still-local edit once", async () => {
+  test("a snapshot at the old base holds when the exact pending lineage was destroyed", async () => {
     const { tab, sock, cleanup } = await retryAfterUnansweredPush("hello");
-    expect(tab.doc?.firstAttachChoice).toBe(false);
-    expect(tab.unresolvedLivePush).toBe(false);
-    expect(sock.frames("push")).toHaveLength(1);
-    expect(authorityAfterPushes(sock, "hello")).toBe("hello!");
+    expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.content).toBe("hello!");
+    expect(isDirty(tab)).toBe(true);
+    expect(sock.frames("push")).toHaveLength(0);
     cleanup();
   });
 
@@ -1086,7 +1089,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("typing and flushing after open but before a fresh dial's initial snapshot holds all pushes and preserves push identity", async () => {
+  test("typing and flushing during a versioned catch-up holds pushes and preserves the original batch", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -1100,7 +1103,7 @@ describe("resync", () => {
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
     expect(replacement).not.toBe(sock);
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
 
     // Replacement opens and sends hello, before its initial snapshot lands.
     replacement.open();
@@ -1116,12 +1119,13 @@ describe("resync", () => {
       "every pump entry point holds until the fresh socket's initial snapshot is adopted",
     ).toHaveLength(0);
 
-    // Server still at "hello" v0; once snapshot lands, one push with the fresh
-    // clientID carries "AB" and confirms cleanly without duplication.
+    // The original batch confirms before the later tail can be sent.
     replacement.frame(snap("hello", 0));
     await flushMicro();
     expect(replacement.frames("push")).toHaveLength(1);
     await ackLastPush(replacement, 0);
+    expect(replacement.frames("push")).toHaveLength(2);
+    await ackLastPush(replacement, 1);
     replacement.frame({ type: "flush", dirty: false, mtime_ns: MTIME, size: 7 });
     await flushMicro();
     await expect(flushing).resolves.toBe(true);
@@ -1234,7 +1238,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("a fresh socket without an in-flight push ignores stray push-ok and push-stale frames", async () => {
+  test("a versioned replacement without its own in-flight push ignores stray acknowledgments", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -1246,7 +1250,7 @@ describe("resync", () => {
     sock.drop();
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
     await flushMicro();
@@ -1275,7 +1279,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("a lone stray push-stale on a fresh socket leaves tab.unresolvedLivePush set", async () => {
+  test("a stray push-stale during versioned catch-up leaves tab.unresolvedLivePush set", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -1288,7 +1292,7 @@ describe("resync", () => {
     expect(tab.unresolvedLivePush).toBe(true);
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
     await flushMicro();
@@ -1475,6 +1479,73 @@ describe("resync", () => {
     expect(view.state.doc.toString()).toBe("hello there!Z");
     expect(live.saved).toBe("hello there!Z");
     expect(live.doc?.state).toBe("attached");
+    cleanup();
+  });
+
+  test("an accepted push whose echo was lost before a drop does not duplicate when a later local edit is outstanding", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+
+    // Authority accepts A as "helloA" (v1), but its echo and push-ok are lost
+    // before the socket drops. Meanwhile the user types B locally.
+    type(view, "B");
+    await flushMicro();
+    expect(view.state.doc.toString()).toBe("helloAB");
+    expect(sock.frames("push")).toHaveLength(1);
+
+    sock.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).toContain("version=0");
+
+    replacement.open();
+    hello(replacement);
+    replacement.frame(snap("helloA", 1));
+    await flushMicro();
+
+    const docAfterSnapshot = view.state.doc.toString();
+    const authorityDoc = authorityAfterPushes(replacement, "helloA");
+    cleanup();
+
+    expect(docAfterSnapshot).toBe("helloAB");
+    expect(["helloA", "helloAB"]).toContain(authorityDoc);
+  });
+
+  test("an accepted push whose own-clientID echo arrived before a drop keeps a later edit without duplicating", async () => {
+    vi.useFakeTimers();
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+
+    type(view, "A");
+    await flushMicro();
+    expect(sock.frames("push")).toHaveLength(1);
+    await ackLastPush(sock, 0);
+
+    sock.drop();
+    type(view, "B");
+    await flushMicro();
+    expect(view.state.doc.toString()).toBe("helloAB");
+
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = lastSocket();
+    expect(replacement).not.toBe(sock);
+    expect(replacement.url).toContain("version=1");
+
+    replacement.open();
+    hello(replacement);
+    replacement.frame({ type: "flush", dirty: false, mtime_ns: MTIME, size: 6 });
+    await flushMicro();
+
+    expect(replacement.frames("push")).toHaveLength(1);
+    await ackLastPush(replacement, 1);
+    expect(view.state.doc.toString()).toBe("helloAB");
+    expect(tab.saved).toBe("helloAB");
     cleanup();
   });
 });
@@ -1905,12 +1976,12 @@ describe("connection-outage suppression", () => {
     scheduleAutosave(pane.id, t.id);
     await vi.advanceTimersByTimeAsync(1000);
     expect(writeSpy).not.toHaveBeenCalled();
-    // Heal: an unresolved old push requires a fresh authority snapshot
-    // before the buffered edit is offered again.
+    // Heal with the original pending lineage intact; the versioned dial
+    // can still receive the authority snapshot below.
     await vi.advanceTimersByTimeAsync(2000);
     const healed = lastSocket();
     healed.open();
-    expect(healed.url).not.toContain("version=");
+    expect(healed.url).toContain("version=0");
     healed.frame(snap("hello"));
     await flushMicro();
     expect(t.doc?.state).toBe("attached");
@@ -2052,7 +2123,7 @@ describe("save funnel", () => {
     await saving;
     expect(write, "unresolved document push must not race a PUT").not.toHaveBeenCalled();
     expect(t.content).toBe("hello!");
-    expect(t.saveError).toContain("push");
+    expect(t.saveError).toContain("last sent edits");
     expect(t.error).toBeNull();
     expect(isDirty(t)).toBe(true);
     expect(isDocUnflushed(t.id)).toBe(true);
@@ -2100,7 +2171,7 @@ describe("save funnel", () => {
     expect(write, "retirement cannot settle an unanswered push").not.toHaveBeenCalled();
     expect(t.doc?.state).toBe("off");
     expect(t.content).toBe("hello!");
-    expect(t.saveError).toContain("push");
+    expect(t.saveError).toContain("last sent edits");
     expect(t.error).toBeNull();
     expect(isDirty(t)).toBe(true);
     cleanup();
@@ -2123,7 +2194,7 @@ describe("save funnel", () => {
     await vi.advanceTimersByTimeAsync(DOC_FALLBACK_SETTLE_MS + 1);
     await saving;
     expect({ reason: moved.saveError, dirty: isDirty(moved), buffer: moved.content }).toEqual({
-      reason: "the previous live push has not been confirmed",
+      reason: "Save unconfirmed: checking whether the last sent edits reached the server.",
       dirty: true,
       buffer: "hello!",
     });
@@ -2151,7 +2222,7 @@ describe("save funnel", () => {
     expect(write, "socket close cannot settle the claim").not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(500);
     const back = lastSocket();
-    expect(back.url).not.toContain("version=");
+    expect(back.url).toContain("version=0");
     back.open();
     back.frame(snap("hello", 0));
     await flushMicro();
@@ -2353,7 +2424,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(2);
     expect(t.doc?.state).toBe("attached");
-    expect(t.saveError).toBe("the previous live push has not been confirmed");
+    expect(t.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
     expect(isDirty(t)).toBe(true);
     expect(isDocUnflushed(t.id)).toBe(true);
 
@@ -2364,7 +2435,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(confirmState.open).toBe(true);
     expect(confirmState.title).toBe("Close without saving?");
-    expect(confirmState.message).toContain("the previous live push has not been confirmed");
+    expect(confirmState.message).toContain("Save unconfirmed: reconnecting. Your text is still in this tab.");
     resolveConfirm(false);
     await closing;
     expect(readTab(t.id)).toBeDefined();
@@ -2463,7 +2534,7 @@ describe("save funnel", () => {
     cleanup();
   });
 
-  test("a fresh-dial hold with a real prior unresolved push keeps classic save withheld past the 30 s snapshot bound", async () => {
+  test("a versioned catch-up with an unresolved push keeps classic save withheld past the answer bound", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     resetLayout([tab]);
@@ -2478,7 +2549,7 @@ describe("save funnel", () => {
     sock.drop();
     await vi.advanceTimersByTimeAsync(500);
     const replacement = lastSocket();
-    expect(replacement.url).not.toContain("version=");
+    expect(replacement.url).toContain("version=0");
     replacement.open();
     hello(replacement);
 
@@ -2648,7 +2719,7 @@ describe("save funnel", () => {
     cleanup();
   });
 
-  test("saving a clean tab during a redial hold and then re-acquiring a new session does not raise an External edit detected prompt", async () => {
+  test("saving a clean tab during a redial hold and then re-acquiring a new session does not raise a text choice", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     resetLayout([tab]);
@@ -2878,8 +2949,9 @@ describe("save funnel", () => {
     resetDocSyncForTests();
     clearRecentlyClosedTabsForTest();
 
-    // Authority had NOT applied the in-flight push ("hello"): first snapshot
-    // re-pushes once and clears both claim and reason text.
+    // Authority still at the prior version ("hello", v0): the prior socket's
+    // packet may still land, so the reopened session holds local edits behind
+    // the explicit choice instead of re-pushing under a new client ID.
     const tabUnapplied = fileTab({ id: "force-reopen-unapplied", content: "hello", saved: "hello" });
     const pane2 = resetLayout([tabUnapplied]);
     const t2 = readTab(tabUnapplied.id)!;
@@ -2893,6 +2965,8 @@ describe("save funnel", () => {
     expect(reopenClosedTab()).toBe(true);
     const reopened2 = readTab(t2.id)!;
     expect(reopened2.unresolvedLivePush).toBe(true);
+    await saveTab(reopened2);
+    expect(reopened2.unresolvedLiveSave).toBe(true);
 
     const s2 = acquireDocSession(reopened2)!;
     const m2 = mountEditor(reopened2, s2);
@@ -2902,11 +2976,12 @@ describe("save funnel", () => {
     hello(sock2);
     sock2.frame(snap("hello", 0));
     await flushMicro();
-    expect(sock2.frames("push")).toHaveLength(1);
-    expect(authorityAfterPushes(sock2, "hello")).toBe("helloA");
-    expect(reopened2.unresolvedLivePush).toBe(false);
-    expect(reopened2.unresolvedLiveSave).toBe(false);
-    expect(reopened2.saveError).toBeNull();
+    expect(sock2.frames("push")).toHaveLength(0);
+    expect(s2.firstAttachChoicePending()).toBe(true);
+    expect(reopened2.doc?.choiceReason).toBe("unconfirmed");
+    expect(reopened2.unresolvedLivePush).toBe(true);
+    expect(reopened2.unresolvedLiveSave).toBe(true);
+    expect(reopened2.saveError).toBe("Saving paused: choose which text to keep.");
     m2.cleanup();
   });
 
@@ -3081,7 +3156,7 @@ describe("save funnel", () => {
     const cleanSave = saveTab(tc);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await cleanSave;
-    expect(tc.saveError).toBe("the previous live push has not been confirmed");
+    expect(tc.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
 
     repClean.frame(snap("hello", 6));
     await flushMicro();
@@ -3109,13 +3184,13 @@ describe("save funnel", () => {
     const dirtySave = saveTab(td);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await dirtySave;
-    expect(td.saveError).toBe("the previous live push has not been confirmed");
+    expect(td.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
 
     repDirty.frame(snap("hello", 6));
     await flushMicro();
     expect(repDirty.frames("push")).toHaveLength(1);
     expect(td.saveError, "must keep saveError while local edit X is still unconfirmed/unflushed").toBe(
-      "the previous live push has not been confirmed",
+      "Save unconfirmed: checking whether the last sent edits reached the server.",
     );
     expect(td.unresolvedLiveSave).toBe(true);
 
@@ -3127,7 +3202,7 @@ describe("save funnel", () => {
     dirtyRes.cleanup();
   });
 
-  test("a fresh redial snapshot that already applied and flushed an earlier unresolved push clears the reason and dirty state, while an unflushed snapshot keeps them until flush", async () => {
+  test("a redial snapshot that already applied and flushed an earlier unresolved push clears the reason and dirty state, while an unflushed snapshot keeps them until flush", async () => {
     vi.useFakeTimers();
     // Case 1: server applied and flushed ("helloA", dirty: false).
     const tabFlushed = fileTab({ id: "redial-retired-flushed", content: "hello", saved: "hello" });
@@ -3140,11 +3215,11 @@ describe("save funnel", () => {
     res1.sock.drop();
     expect(tf.unresolvedLivePush).toBe(true);
     expect(tf.unresolvedLiveSave).toBe(true);
-    expect(tf.saveError).toBe("the previous live push has not been confirmed");
+    expect(tf.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
 
     await vi.advanceTimersByTimeAsync(500);
     const rep1 = lastSocket();
-    expect(rep1.url).not.toContain("version=");
+    expect(rep1.url).toContain("version=0");
     rep1.open();
     hello(rep1);
     rep1.frame(snap("helloA", 1, { dirty: false }));
@@ -3178,7 +3253,7 @@ describe("save funnel", () => {
 
     expect(tu.unresolvedLivePush).toBe(false);
     expect(tu.unresolvedLiveSave).toBe(true);
-    expect(tu.saveError).toBe("the previous live push has not been confirmed");
+    expect(tu.saveError).toBe("Save unconfirmed: waiting for the server to write the document to disk.");
 
     rep2.frame({ type: "flush", dirty: false, mtime_ns: "9999", size: 6 });
     await flushMicro();
