@@ -89,7 +89,7 @@ pub(crate) struct WireguardView {
 
 enum Proxy {
     Bound {
-        proxy: ConnectProxy,
+        proxy: Box<ConnectProxy>,
         url: Url,
     },
     /// The bind failed: no row can be reached, and this is why.
@@ -939,7 +939,10 @@ async fn start_with_bind(gateways: &[Gateway], bind: SocketAddr) -> WireguardFab
             let url = Url::parse(&format!("http://{}", proxy.local_addr()))
                 .expect("a loopback socket address is a URL authority");
             tracing::info!(proxy = %proxy.local_addr(), tunnels = 0, "gateway WireGuard proxy listening");
-            Proxy::Bound { proxy, url }
+            Proxy::Bound {
+                proxy: Box::new(proxy),
+                url,
+            }
         }
         Err(e) => {
             tracing::error!(error = %e, "gateway WireGuard proxy failed to bind; WireGuard gateways are disabled");

@@ -1546,7 +1546,7 @@
   // thing, since terminals are the only tab kind such a window can hold.
   // `terminalArmed` is set by bootstrap only AFTER the first tab exists,
   // so the transient empty layout during boot can't trip this. No-op in
-  // workspace mode and on the web (requestCloseWindow gates on the desktop).
+  // workspace mode and on the web (the empty-window predicate gates on desktop).
   //
   // Arming is the FIRST TAB of any kind -- terminal, file browser or editor --
   // rather than a line at the end of bootstrap. A `seed=0` window (minted by a
@@ -1571,7 +1571,7 @@
     // terminal MOVED to another window, suppress the reap: the moved PTY lives
     // on (re-bound to the target), and the source's synchronous DELETE could
     // otherwise beat the target's re-attach and kill it.
-    void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+    untrack(() => { void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() }); });
   });
   onMount(() => document.addEventListener("keydown", onWindowKey));
   // SPA-global file-drop guard: an OS file dropped outside an

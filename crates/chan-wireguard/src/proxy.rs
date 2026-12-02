@@ -31,6 +31,8 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -48,7 +50,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -292,7 +296,52 @@ fn check_route(route: &ProxyRoute) -> io::Result<()> {
 pub struct ConnectProxy {
     local: SocketAddr,
     router: Arc<Router>,
-    accept: JoinHandle<()>,
+    permits: Arc<Semaphore>,
+    incoming: mpsc::UnboundedSender<Accepted>,
+    supervisor: JoinHandle<()>,
+    restart_lock: tokio::sync::Mutex<()>,
+    state: Mutex<ListenerState>,
+    #[cfg(test)]
+    test_hooks: Arc<TestHooks>,
+}
+
+struct Accepted {
+    socket: TcpStream,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+}
+
+struct ListenerState {
+    accept: Option<JoinHandle<()>>,
+    /// Already-aborted listener handles whose await was interrupted by
+    /// cancelling a restart future; the next restart finishes awaiting them
+    /// before rebinding so the port is free.
+    stopping: Vec<JoinHandle<()>>,
+    generation: u64,
+    closed: bool,
+}
+
+/// Returns any unawaited aborted listener handles to [`ListenerState::stopping`]
+/// if an in-flight [`ConnectProxy::restart_listener`] future is cancelled.
+struct StoppingGuard<'a> {
+    state: &'a Mutex<ListenerState>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.closed {
+            for handle in self.handles.drain(..) {
+                handle.abort();
+            }
+        } else {
+            state.stopping.append(&mut self.handles);
+        }
+    }
 }
 
 impl ConnectProxy {
@@ -377,12 +426,40 @@ impl ConnectProxy {
                 bypass_loopback,
             }),
         });
-        let accept = tokio::spawn(accept_loop(listener, router.clone()));
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let (incoming, incoming_rx) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let test_hooks = Arc::new(TestHooks::new());
+        let supervisor = tokio::spawn(connection_supervisor(
+            router.clone(),
+            incoming_rx,
+            #[cfg(test)]
+            test_hooks.track_task(false),
+        ));
+        let accept = spawn_listener(
+            listener,
+            permits.clone(),
+            incoming.clone(),
+            #[cfg(test)]
+            test_hooks.clone(),
+        );
+        let state = Mutex::new(ListenerState {
+            accept: Some(accept),
+            stopping: Vec::new(),
+            generation: 0,
+            closed: false,
+        });
         tracing::debug!(%local, routes = count, "proxy listening");
         Ok(ConnectProxy {
             local,
             router,
-            accept,
+            permits,
+            incoming,
+            supervisor,
+            restart_lock: tokio::sync::Mutex::new(()),
+            state,
+            #[cfg(test)]
+            test_hooks,
         })
     }
 
@@ -579,6 +656,267 @@ impl ConnectProxy {
     pub fn routes(&self) -> usize {
         self.router.table.read().routes.len()
     }
+
+    /// Close the current loopback listener task and bind the same local
+    /// address again.
+    ///
+    /// Must be polled on the same tokio runtime that bound the proxy: the
+    /// replacement listener binds on the current reactor and spawns its
+    /// accept task on the runtime polling the call.
+    ///
+    /// Returning `Ok(addr)` guarantees that `addr` (equal to
+    /// [`local_addr`](Self::local_addr)) is bound and listening, so callers
+    /// can connect immediately. Live connections accepted before the
+    /// restart remain open until they end or the proxy is dropped, and the
+    /// routing table and any protected destinations are never modified; a
+    /// restart never opens a direct route. Closing the old listener resets
+    /// connections that finished their TCP handshake and had not yet been
+    /// accepted. Rebinding beside live accepted connections is proven on
+    /// Linux by the crate's tests, rests on the same `SO_REUSEADDR` rule on
+    /// macOS and iOS (`mio` 1.2.0), and is not established on Windows.
+    ///
+    /// Every failure returns an [`io::Error`]: [`io::ErrorKind::AddrInUse`]
+    /// when another socket holds the address (another listener or any
+    /// socket bound to it, which can last a connection's lifetime plus its
+    /// `TIME_WAIT`), [`io::ErrorKind::ConnectionAborted`] once the proxy
+    /// has shut down, or the underlying bind error. After any `Err` there
+    /// is no listener at all, even where the old one was healthy; the
+    /// router and live connections remain intact and the same call may be
+    /// repeated. Dropping an in-flight call can leave the proxy with no
+    /// listener until the next call completes. Concurrent calls are
+    /// serialized and may share one successful restart result.
+    ///
+    /// A live accept task does not mean the bound address still belongs to
+    /// this proxy. Because the accept loop retries only after an accept
+    /// error, a descriptor the OS reclaimed that never becomes readable
+    /// leaves the task alive and idle, and a silent holder on the freed
+    /// port looks like an idle listener. A caller that treats a timeout as
+    /// unknown needs a bound on unknown before calling `restart_listener`:
+    /// three timeouts in a row, at least one second apart, with no
+    /// `WouldBlock` in between (a full or busy proxy may not answer and is
+    /// not a dead listener); then restart. `AddrInUse` means the port is
+    /// lost. After an `Ok`, prove ownership of the address again before any
+    /// request that carries a credential.
+    pub async fn restart_listener(&self) -> io::Result<SocketAddr> {
+        let entry_gen = {
+            let state = self.state.lock();
+            if state.closed {
+                return Err(proxy_closed());
+            }
+            state.generation
+        };
+
+        #[cfg(test)]
+        let waiter = self.test_hooks.enter_restart_waiter();
+        let _guard = self.restart_lock.lock().await;
+        #[cfg(test)]
+        drop(waiter);
+
+        let to_stop = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(proxy_closed());
+            }
+            // Coalesce only when a replacement listener is currently installed.
+            // A caller preempted after reading `entry_gen` could otherwise see
+            // a higher generation from a completed restart whose listener was
+            // later cleared by a failed or cancelled restart, and return `Ok`
+            // with no listener running.
+            if state.generation > entry_gen && state.accept.is_some() {
+                return Ok(self.local);
+            }
+            let mut handles = std::mem::take(&mut state.stopping);
+            if let Some(handle) = state.accept.take() {
+                handle.abort();
+                handles.push(handle);
+            }
+            handles
+        };
+
+        let mut stopping = StoppingGuard {
+            state: &self.state,
+            handles: to_stop,
+        };
+        // Await via `last_mut` before `pop` so dropping this future mid-await
+        // leaves the unfinished handle in `stopping.handles`, where
+        // `StoppingGuard::drop` returns it to `state.stopping` for the next
+        // restart to finish awaiting before rebinding.
+        while let Some(handle) = stopping.handles.last_mut() {
+            if let Err(error) = handle.await {
+                if error.is_panic() {
+                    tracing::debug!(local = %self.local, %error, "proxy listener task panicked");
+                }
+            }
+            stopping.handles.pop();
+        }
+        drop(stopping);
+
+        #[cfg(test)]
+        self.test_hooks.maybe_pause_before_bind().await;
+
+        if self.state.lock().closed {
+            return Err(proxy_closed());
+        }
+
+        tracing::debug!(local = %self.local, "restarting proxy listener");
+        #[cfg(test)]
+        self.test_hooks.note_bind_attempt();
+        let listener = match TcpListener::bind(self.local).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(local = %self.local, %error, "proxy listener restart failed");
+                return Err(error);
+            }
+        };
+
+        {
+            let mut state = self.state.lock();
+            // Re-check under the state lock after binding so a shutdown racing
+            // `TcpListener::bind` cannot leave a newly spawned listener task
+            // behind after `close` has already run.
+            if state.closed {
+                drop(listener);
+                return Err(proxy_closed());
+            }
+            let accept = spawn_listener(
+                listener,
+                self.permits.clone(),
+                self.incoming.clone(),
+                #[cfg(test)]
+                self.test_hooks.clone(),
+            );
+            state.accept = Some(accept);
+            state.generation += 1;
+        }
+        tracing::debug!(local = %self.local, "proxy listener restarted");
+        Ok(self.local)
+    }
+
+    fn close(&self) {
+        let (accept, stopping) = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            (state.accept.take(), std::mem::take(&mut state.stopping))
+        };
+        if let Some(handle) = accept {
+            handle.abort();
+        }
+        for handle in stopping {
+            handle.abort();
+        }
+        self.permits.close();
+        self.supervisor.abort();
+    }
+}
+
+#[cfg(test)]
+struct TestHooks {
+    current_kill: Mutex<Option<oneshot::Sender<()>>>,
+    before_bind_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    accept_errors: watch::Sender<usize>,
+    accept_entries: watch::Sender<usize>,
+    accepted_count: AtomicUsize,
+    bind_attempts: AtomicUsize,
+    restart_waiters: watch::Sender<usize>,
+    active_listeners: watch::Sender<usize>,
+    live_tasks: watch::Sender<usize>,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn new() -> Self {
+        Self {
+            current_kill: Mutex::new(None),
+            before_bind_pause: Mutex::new(None),
+            accept_errors: watch::channel(0).0,
+            accept_entries: watch::channel(0).0,
+            accepted_count: AtomicUsize::new(0),
+            bind_attempts: AtomicUsize::new(0),
+            restart_waiters: watch::channel(0).0,
+            active_listeners: watch::channel(0).0,
+            live_tasks: watch::channel(0).0,
+        }
+    }
+
+    fn install_kill(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.current_kill.lock() = Some(tx);
+        rx
+    }
+
+    fn track_task(self: &Arc<Self>, is_listener: bool) -> TaskGuard {
+        self.live_tasks.send_modify(|n| *n += 1);
+        if is_listener {
+            self.active_listeners.send_modify(|n| *n += 1);
+        }
+        TaskGuard {
+            hooks: Arc::clone(self),
+            is_listener,
+        }
+    }
+
+    fn enter_restart_waiter(self: &Arc<Self>) -> WaiterGuard {
+        self.restart_waiters.send_modify(|n| *n += 1);
+        WaiterGuard {
+            hooks: Arc::clone(self),
+        }
+    }
+
+    async fn maybe_pause_before_bind(&self) {
+        let pause = self.before_bind_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    fn note_bind_attempt(&self) {
+        self.bind_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn note_entering_accept(&self) {
+        self.accept_entries.send_modify(|n| *n += 1);
+    }
+
+    fn note_accepted(&self) {
+        self.accepted_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn note_accept_error(&self) {
+        self.accept_errors.send_modify(|n| *n += 1);
+    }
+}
+
+#[cfg(test)]
+struct TaskGuard {
+    hooks: Arc<TestHooks>,
+    is_listener: bool,
+}
+
+#[cfg(test)]
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.is_listener {
+            self.hooks.active_listeners.send_modify(|n| *n -= 1);
+        }
+        self.hooks.live_tasks.send_modify(|n| *n -= 1);
+    }
+}
+
+#[cfg(test)]
+struct WaiterGuard {
+    hooks: Arc<TestHooks>,
+}
+
+#[cfg(test)]
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.hooks.restart_waiters.send_modify(|n| *n -= 1);
+    }
+}
+
+fn proxy_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the proxy has shut down")
 }
 
 fn held_id(id: &str) -> io::Error {
@@ -590,8 +928,7 @@ fn held_id(id: &str) -> io::Error {
 
 impl Drop for ConnectProxy {
     fn drop(&mut self) {
-        // The accept task owns the connection tasks, so this ends them too.
-        self.accept.abort();
+        self.close();
     }
 }
 
@@ -729,23 +1066,145 @@ async fn cancelled(receiver: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn accept_loop(listener: TcpListener, router: Arc<Router>) {
-    // The set owns every connection task, so dropping it when this task
-    // is aborted ends them all with the proxy.
+#[cfg(not(test))]
+struct ListenerRun {
+    listener: TcpListener,
+    permits: Arc<Semaphore>,
+    incoming: mpsc::UnboundedSender<Accepted>,
+}
+
+#[cfg(not(test))]
+impl ListenerRun {
+    async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        self.listener.accept().await
+    }
+}
+
+#[cfg(test)]
+struct ListenerRun {
+    listener: Option<TcpListener>,
+    permits: Arc<Semaphore>,
+    incoming: mpsc::UnboundedSender<Accepted>,
+    hooks: Arc<TestHooks>,
+    kill: Option<oneshot::Receiver<()>>,
+    // Dropped last so the OS socket closes before any test observes the task stopped.
+    _task: TaskGuard,
+}
+
+#[cfg(test)]
+impl ListenerRun {
+    async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        let Some(listener) = self.listener.as_ref() else {
+            return Err(io::Error::other("injected defunct proxy listener"));
+        };
+        match self.kill.as_mut() {
+            Some(kill) => tokio::select! {
+                biased;
+                signal = kill => {
+                    self.kill = None;
+                    if signal.is_ok() {
+                        self.listener = None;
+                        Err(io::Error::other("injected defunct proxy listener"))
+                    } else {
+                        self.listener
+                            .as_ref()
+                            .expect("listener still alive")
+                            .accept()
+                            .await
+                    }
+                }
+                accepted = listener.accept() => accepted,
+            },
+            None => listener.accept().await,
+        }
+    }
+}
+
+fn spawn_listener(
+    listener: TcpListener,
+    permits: Arc<Semaphore>,
+    incoming: mpsc::UnboundedSender<Accepted>,
+    #[cfg(test)] hooks: Arc<TestHooks>,
+) -> JoinHandle<()> {
+    #[cfg(not(test))]
+    let run = ListenerRun {
+        listener,
+        permits,
+        incoming,
+    };
+    #[cfg(test)]
+    let run = {
+        let kill = hooks.install_kill();
+        let task = hooks.track_task(true);
+        ListenerRun {
+            listener: Some(listener),
+            permits,
+            incoming,
+            hooks,
+            kill: Some(kill),
+            _task: task,
+        }
+    };
+    tokio::spawn(accept_loop(run))
+}
+
+async fn accept_loop(mut run: ListenerRun) {
+    loop {
+        // Acquire a connection permit before accepting so overflow stays in
+        // the kernel listen backlog when all MAX_CONNECTIONS slots are full.
+        let Ok(permit) = run.permits.clone().acquire_owned().await else {
+            break;
+        };
+        #[cfg(test)]
+        run.hooks.note_entering_accept();
+        match run.accept().await {
+            Ok((socket, peer)) => {
+                #[cfg(test)]
+                run.hooks.note_accepted();
+                if run
+                    .incoming
+                    .send(Accepted {
+                        socket,
+                        peer,
+                        permit,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(e) => {
+                drop(permit);
+                tracing::debug!(error = %e, "proxy accept failed");
+                #[cfg(test)]
+                run.hooks.note_accept_error();
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+        }
+    }
+}
+
+async fn connection_supervisor(
+    router: Arc<Router>,
+    mut incoming: mpsc::UnboundedReceiver<Accepted>,
+    #[cfg(test)] _task: TaskGuard,
+) {
+    // The set owns every connection task for the proxy's lifetime so
+    // replacing the listener preserves live connections while dropping the
+    // proxy aborts this task and ends them all.
     let mut connections: JoinSet<()> = JoinSet::new();
     loop {
-        while connections.len() >= MAX_CONNECTIONS {
-            connections.join_next().await;
-        }
         tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((socket, peer)) => {
-                    connections.spawn(serve(router.clone(), socket, peer));
+            accepted = incoming.recv() => match accepted {
+                Some(accepted) => {
+                    connections.spawn(serve(
+                        router.clone(),
+                        accepted.socket,
+                        accepted.peer,
+                        accepted.permit,
+                    ));
                 }
-                Err(e) => {
-                    tracing::debug!(error = %e, "proxy accept failed");
-                    tokio::time::sleep(ACCEPT_BACKOFF).await;
-                }
+                None => break,
             },
             Some(finished) = connections.join_next() => {
                 if let Err(e) = finished {
@@ -783,7 +1242,12 @@ struct Connection {
     control: Arc<ConnectionControl>,
 }
 
-async fn serve(router: Arc<Router>, client: TcpStream, peer: SocketAddr) {
+async fn serve(
+    router: Arc<Router>,
+    client: TcpStream,
+    peer: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+) {
     // Each direction carries small frames the other end waits on, so
     // holding one for a full segment adds a round trip to every one.
     if let Err(e) = client.set_nodelay(true) {
@@ -1463,7 +1927,125 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, AcquireError, TryAcquireError};
+
+    impl ConnectProxy {
+        async fn kill_listener_for_test(&self) {
+            let mut errors = self.test_hooks.accept_errors.subscribe();
+            let before = *errors.borrow_and_update();
+            let kill = self
+                .test_hooks
+                .current_kill
+                .lock()
+                .take()
+                .expect("active listener kill hook");
+            let _ = kill.send(());
+            timeout(crate::testing::WAIT, async {
+                while *errors.borrow_and_update() <= before {
+                    errors.changed().await.expect("accept_errors watch open");
+                }
+            })
+            .await
+            .expect("killed listener must observe an accept error");
+        }
+
+        fn pause_next_restart_before_bind_for_test(
+            &self,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.test_hooks.before_bind_pause.lock() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+
+        async fn wait_restart_waiters_for_test(&self, count: usize) {
+            let mut waiters = self.test_hooks.restart_waiters.subscribe();
+            timeout(crate::testing::WAIT, async {
+                while *waiters.borrow_and_update() < count {
+                    waiters.changed().await.expect("restart_waiters watch open");
+                }
+            })
+            .await
+            .expect("expected restart waiter did not arrive");
+        }
+
+        fn active_listener_tasks_for_test(&self) -> usize {
+            *self.test_hooks.active_listeners.borrow()
+        }
+
+        fn listener_generation_for_test(&self) -> u64 {
+            self.state.lock().generation
+        }
+
+        fn bind_attempts_for_test(&self) -> usize {
+            self.test_hooks.bind_attempts.load(Ordering::SeqCst)
+        }
+
+        fn shut_down_for_test(&self) {
+            self.close();
+        }
+
+        async fn wait_all_tasks_stopped_for_test(&self) {
+            timeout(crate::testing::WAIT, self.stopped_watcher_for_test())
+                .await
+                .expect("proxy tasks did not stop");
+        }
+
+        fn stopped_watcher_for_test(&self) -> impl Future<Output = ()> + Send + 'static {
+            let mut live = self.test_hooks.live_tasks.subscribe();
+            async move {
+                while *live.borrow_and_update() > 0 {
+                    if live.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn accept_entries_for_test(&self) -> usize {
+            *self.test_hooks.accept_entries.borrow()
+        }
+
+        async fn wait_accept_entries_for_test(&self, target: usize) {
+            let mut entries = self.test_hooks.accept_entries.subscribe();
+            timeout(crate::testing::WAIT, async {
+                while *entries.borrow_and_update() < target {
+                    entries.changed().await.expect("accept_entries watch open");
+                }
+            })
+            .await
+            .expect("listener did not reach accept");
+        }
+
+        fn accepted_count_for_test(&self) -> usize {
+            self.test_hooks.accepted_count.load(Ordering::SeqCst)
+        }
+
+        fn available_permits_for_test(&self) -> usize {
+            self.permits.available_permits()
+        }
+
+        fn try_acquire_permits_for_test(
+            &self,
+            n: u32,
+        ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+            self.permits.clone().try_acquire_many_owned(n)
+        }
+
+        async fn acquire_permits_for_test(
+            &self,
+            n: u32,
+        ) -> Result<OwnedSemaphorePermit, AcquireError> {
+            self.permits.clone().acquire_many_owned(n).await
+        }
+    }
+
+    fn host_cidr(addr: IpAddr) -> Cidr {
+        Cidr {
+            addr,
+            prefix: if addr.is_ipv4() { 32 } else { 128 },
+        }
+    }
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
@@ -3804,5 +4386,665 @@ mod tests {
                 .is_err(),
             "a protected mapped or resolved name reached the direct sentinel"
         );
+    }
+
+    #[tokio::test]
+    async fn restart_listener_recovers_after_listener_dies_on_same_loopback_addr() {
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let local_target = TcpListener::bind(loopback()).await.unwrap();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![("gw".into(), mapped(a, vec![host("gw.invalid", &[B_ADDR])]))],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+        let addr = proxy.local_addr();
+        through_tunnel(
+            &proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+
+        proxy.kill_listener_for_test().await;
+        assert_eq!(
+            TcpStream::connect(addr).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused,
+            "dead listener must no longer accept on the bound port"
+        );
+
+        let rebound = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound, addr);
+        assert_eq!(proxy.local_addr(), addr);
+
+        through_tunnel(
+            &proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+        let (mut client, mut server) = open_direct_at(
+            &proxy,
+            &local_target.local_addr().unwrap().to_string(),
+            &local_target,
+        )
+        .await;
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn protected_destinations_stay_refused_during_failure_failed_restart_and_after_recovery()
+    {
+        let sentinel = TcpListener::bind(loopback()).await.unwrap();
+        let sentinel_addr = sentinel.local_addr().unwrap();
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+        proxy
+            .replace_protected_routes(
+                vec![("gw".into(), mapped(a, vec![host("gw.invalid", &[B_ADDR])]))],
+                ProtectedDestinations {
+                    hosts: vec!["*.protected.invalid".into(), "gw.invalid".into()],
+                    networks: vec![host_cidr(sentinel_addr.ip())],
+                },
+            )
+            .unwrap()
+            .wait()
+            .await;
+
+        let assert_router_denies = |proxy: &ConnectProxy| {
+            let table = proxy.router.table.read();
+            assert!(table.protected.is_some());
+            assert_eq!(table.routes.len(), 1);
+            assert!(matches!(
+                table.select(
+                    &Host::Name("api.protected.invalid".into()),
+                    &[sentinel_addr],
+                ),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                table.select(&Host::Name("resolved.invalid".into()), &[sentinel_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                table.select(&Host::Ip(sentinel_addr.ip()), &[sentinel_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(table.mapped(&Host::Name("gw.invalid".into())).is_some());
+        };
+
+        proxy.kill_listener_for_test().await;
+        assert_router_denies(&proxy);
+
+        let squatter = TcpListener::bind(addr).await.unwrap();
+        let err = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_router_denies(&proxy);
+
+        drop(squatter);
+        assert_eq!(
+            timeout(WAIT, proxy.restart_listener())
+                .await
+                .unwrap()
+                .unwrap(),
+            addr
+        );
+        expect_refusal(
+            &proxy,
+            &format!("CONNECT {sentinel_addr} HTTP/1.1\r\n\r\n"),
+            502,
+        )
+        .await;
+        assert!(timeout(Duration::from_millis(50), sentinel.accept())
+            .await
+            .is_err());
+        assert_router_denies(&proxy);
+        assert!(!proxy.remove_route("gw"));
+        through_tunnel(
+            &proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn port_collision_reports_error_opens_no_direct_route_and_retries_cleanly() {
+        let protected_sentinel = TcpListener::bind("[::1]:0").await.unwrap();
+        let protected_addr = protected_sentinel.local_addr().unwrap();
+        let local_target = TcpListener::bind(loopback()).await.unwrap();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+        proxy
+            .replace_protected_routes(
+                Vec::new(),
+                ProtectedDestinations {
+                    hosts: vec!["secret.invalid".into()],
+                    networks: vec![host_cidr(protected_addr.ip())],
+                },
+            )
+            .unwrap()
+            .wait()
+            .await;
+
+        let assert_router_denies = |proxy: &ConnectProxy| {
+            let table = proxy.router.table.read();
+            assert!(table.protected.is_some());
+            assert!(matches!(
+                table.select(&Host::Name("secret.invalid".into()), &[protected_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                table.select(&Host::Ip(protected_addr.ip()), &[protected_addr]),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        };
+
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let restart = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let squatter = TcpListener::bind(addr).await.unwrap();
+        let _ = release.send(());
+
+        let err = timeout(WAIT, restart).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_router_denies(&proxy);
+        assert_eq!(proxy.listener_generation_for_test(), 0);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 0);
+
+        drop(squatter);
+        let rebound = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound, addr);
+        assert_eq!(proxy.listener_generation_for_test(), 1);
+        expect_refusal(
+            &proxy,
+            &format!("CONNECT {protected_addr} HTTP/1.1\r\n\r\n"),
+            502,
+        )
+        .await;
+        assert!(
+            timeout(Duration::from_millis(50), protected_sentinel.accept())
+                .await
+                .is_err()
+        );
+        assert_router_denies(&proxy);
+        let (mut client, mut server) = open_direct_at(
+            &proxy,
+            &local_target.local_addr().unwrap().to_string(),
+            &local_target,
+        )
+        .await;
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn live_accepted_connections_survive_restart_and_failed_rebind_until_proxy_drops() {
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let local_target = TcpListener::bind(loopback()).await.unwrap();
+        // Keep a handle to tunnel `a` alive so its driver can deliver the TCP
+        // FIN after `proxy` drops, verifying the proxy ended the splice itself.
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+        let addr = proxy.local_addr();
+
+        let mut wg_client =
+            send_connect(&proxy, &format!("gw.invalid:{}", tunnel_listener.port())).await;
+        let (head, wg_server) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut wg_client), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        let mut wg_server = wg_server.unwrap();
+        ping(&mut wg_client, &mut wg_server).await;
+
+        let (mut local_client, mut local_server) = open_direct_at(
+            &proxy,
+            &local_target.local_addr().unwrap().to_string(),
+            &local_target,
+        )
+        .await;
+        ping(&mut local_client, &mut local_server).await;
+
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let failed = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let squatter = TcpListener::bind(addr).await.unwrap();
+        let _ = release.send(());
+        assert_eq!(
+            timeout(WAIT, failed)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        ping(&mut wg_client, &mut wg_server).await;
+        ping(&mut local_client, &mut local_server).await;
+
+        drop(squatter);
+        assert_eq!(
+            timeout(WAIT, proxy.restart_listener())
+                .await
+                .unwrap()
+                .unwrap(),
+            addr
+        );
+        ping(&mut wg_client, &mut wg_server).await;
+        ping(&mut local_client, &mut local_server).await;
+        through_tunnel(
+            &proxy,
+            &format!("gw.invalid:{}", tunnel_listener.port()),
+            &mut tunnel_listener,
+        )
+        .await;
+
+        drop(proxy);
+        ended(&mut wg_client).await;
+        ended(&mut wg_server).await;
+        ended(&mut local_client).await;
+        ended(&mut local_server).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_restarts_and_restart_during_shutdown_have_one_outcome_and_no_leak() {
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let addr = proxy.local_addr();
+        let before_gen = proxy.listener_generation_for_test();
+        let before_binds = proxy.bind_attempts_for_test();
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let first = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let second = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        proxy.wait_restart_waiters_for_test(1).await;
+        let _ = release.send(());
+        let (r1, r2) = timeout(WAIT, async { tokio::join!(first, second) })
+            .await
+            .unwrap();
+        assert_eq!(r1.unwrap().unwrap(), addr);
+        assert_eq!(r2.unwrap().unwrap(), addr);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+        assert_eq!(proxy.listener_generation_for_test(), before_gen + 1);
+        assert_eq!(proxy.bind_attempts_for_test(), before_binds + 1);
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let (mut c, mut s) =
+            open_direct_at(&proxy, &target.local_addr().unwrap().to_string(), &target).await;
+        ping(&mut c, &mut s).await;
+        drop((c, s, proxy));
+
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let addr = proxy.local_addr();
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let racing = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        proxy.shut_down_for_test();
+        let _ = release.send(());
+        let err = timeout(WAIT, racing).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            timeout(WAIT, proxy.restart_listener())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        proxy.wait_all_tasks_stopped_for_test().await;
+        assert_eq!(proxy.active_listener_tasks_for_test(), 0);
+        let _rebound = TcpListener::bind(addr).await.unwrap();
+
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let addr = proxy.local_addr();
+        let (entered, _release) = proxy.pause_next_restart_before_bind_for_test();
+        let cancelled = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(
+            timeout(WAIT, proxy.restart_listener())
+                .await
+                .unwrap()
+                .unwrap(),
+            addr
+        );
+        let (entered, _release) = proxy.pause_next_restart_before_bind_for_test();
+        let cancelled = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        cancelled.abort();
+        let _ = cancelled.await;
+        let stopped = proxy.stopped_watcher_for_test();
+        drop(proxy);
+        timeout(WAIT, stopped).await.unwrap();
+        let _rebound = TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_listener_when_healthy_is_idempotent() {
+        let Pair { a, b, .. } = pair().await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let protected_sentinel = TcpListener::bind("[::1]:0").await.unwrap();
+        let protected_addr = protected_sentinel.local_addr().unwrap();
+        let local_target = TcpListener::bind(loopback()).await.unwrap();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+        proxy
+            .replace_protected_routes(
+                vec![("gw".into(), mapped(a, vec![host("gw.invalid", &[B_ADDR])]))],
+                ProtectedDestinations {
+                    hosts: vec!["blocked.invalid".into()],
+                    networks: vec![host_cidr(protected_addr.ip())],
+                },
+            )
+            .unwrap()
+            .wait()
+            .await;
+
+        for expected_gen in 1..=2 {
+            assert_eq!(
+                timeout(WAIT, proxy.restart_listener())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                addr
+            );
+            assert_eq!(proxy.local_addr(), addr);
+            assert_eq!(proxy.routes(), 1);
+            assert_eq!(proxy.listener_generation_for_test(), expected_gen);
+            assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+            expect_refusal(
+                &proxy,
+                &format!("CONNECT {protected_addr} HTTP/1.1\r\n\r\n"),
+                502,
+            )
+            .await;
+            assert!(
+                timeout(Duration::from_millis(50), protected_sentinel.accept())
+                    .await
+                    .is_err()
+            );
+            {
+                let table = proxy.router.table.read();
+                assert!(table.protected.is_some());
+                assert!(matches!(
+                    table.select(&Host::Name("blocked.invalid".into()), &[protected_addr]),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+                assert!(matches!(
+                    table.select(&Host::Ip(protected_addr.ip()), &[protected_addr]),
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+            }
+            assert!(!proxy.remove_route("gw"));
+            through_tunnel(
+                &proxy,
+                &format!("gw.invalid:{}", tunnel_listener.port()),
+                &mut tunnel_listener,
+            )
+            .await;
+            let (mut client, mut server) = open_direct_at(
+                &proxy,
+                &local_target.local_addr().unwrap().to_string(),
+                &local_target,
+            )
+            .await;
+            ping(&mut client, &mut server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_listener_dropped_mid_await_still_rebinds_cleanly() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        let addr = proxy.local_addr();
+        proxy.wait_accept_entries_for_test(1).await;
+
+        let mut cancelled = Box::pin(proxy.restart_listener());
+        let first_poll = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "first poll must suspend while awaiting the aborted listener task"
+        );
+        drop(cancelled);
+
+        let rebound = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound, addr);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+        assert_eq!(proxy.listener_generation_for_test(), 1);
+        assert!(proxy.state.lock().stopping.is_empty());
+
+        let (mut client, mut server) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut client, &mut server).await;
+    }
+
+    #[tokio::test]
+    async fn restart_listener_binds_at_max_connections_and_resumes_accept_when_one_ends() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+
+        proxy.wait_accept_entries_for_test(1).await;
+        let (mut c1, mut s1) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut c1, &mut s1).await;
+        proxy.wait_accept_entries_for_test(2).await;
+
+        let held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 2) as u32)
+            .expect("remaining connection permits must be available");
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            0,
+            "listener must hold one permit before accept so only the remaining permits stay free"
+        );
+
+        let (mut c2, mut s2) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut c2, &mut s2).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+
+        let before_gen = proxy.listener_generation_for_test();
+        let before_binds = proxy.bind_attempts_for_test();
+        let rebound = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound, addr);
+        assert_eq!(proxy.listener_generation_for_test(), before_gen + 1);
+        assert_eq!(proxy.bind_attempts_for_test(), before_binds + 1);
+        assert_eq!(proxy.active_listener_tasks_for_test(), 1);
+        ping(&mut c1, &mut s1).await;
+        ping(&mut c2, &mut s2).await;
+
+        let accepted_before = proxy.accepted_count_for_test();
+        let mut c3 = send_connect(&proxy, &target_addr).await;
+        assert!(
+            timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err(),
+            "overflow connection must wait while all MAX_CONNECTIONS permits are held"
+        );
+        assert_eq!(
+            proxy.accepted_count_for_test(),
+            accepted_before,
+            "listener must acquire a permit before calling accept"
+        );
+
+        drop(c1);
+        ended(&mut s1).await;
+        drop(s1);
+
+        let (mut s3, _) = timeout(WAIT, target.accept()).await.unwrap().unwrap();
+        let head = timeout(WAIT, read_head(&mut c3)).await.unwrap().unwrap();
+        assert_eq!(status_of(&head), 200);
+        ping(&mut c3, &mut s3).await;
+        ping(&mut c2, &mut s2).await;
+
+        drop((c2, s2, c3, s3, held));
+        let all = timeout(
+            WAIT,
+            proxy.acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(all);
+        assert_eq!(proxy.available_permits_for_test(), MAX_CONNECTIONS - 1);
+    }
+
+    #[tokio::test]
+    async fn connection_accepted_before_restart_keeps_and_frees_its_permit() {
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target.local_addr().unwrap().to_string();
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+
+        proxy.wait_accept_entries_for_test(1).await;
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            MAX_CONNECTIONS - 1,
+            "idle listener holds one permit before accept"
+        );
+
+        let (mut c1, mut s1) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut c1, &mut s1).await;
+        proxy.wait_accept_entries_for_test(2).await;
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            MAX_CONNECTIONS - 2,
+            "live connection and idle listener each hold one permit"
+        );
+
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let failed = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let squatter = TcpListener::bind(addr).await.unwrap();
+        let _ = release.send(());
+        assert_eq!(
+            timeout(WAIT, failed)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            MAX_CONNECTIONS - 1,
+            "stopped listener releases its waiting permit while the live connection keeps its own"
+        );
+        ping(&mut c1, &mut s1).await;
+
+        drop(squatter);
+        let entries_before = proxy.accept_entries_for_test();
+        assert_eq!(
+            timeout(WAIT, proxy.restart_listener())
+                .await
+                .unwrap()
+                .unwrap(),
+            addr
+        );
+        proxy.wait_accept_entries_for_test(entries_before + 1).await;
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            MAX_CONNECTIONS - 2,
+            "surviving connection keeps its permit across restart alongside the new listener"
+        );
+        ping(&mut c1, &mut s1).await;
+
+        drop(c1);
+        ended(&mut s1).await;
+        drop(s1);
+
+        let guard = timeout(
+            WAIT,
+            proxy.acquire_permits_for_test((MAX_CONNECTIONS - 1) as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(guard);
+        assert_eq!(
+            proxy.available_permits_for_test(),
+            MAX_CONNECTIONS - 1,
+            "ending the pre-restart connection returns its permit"
+        );
+
+        let (mut c2, mut s2) = open_direct_at(&proxy, &target_addr, &target).await;
+        ping(&mut c2, &mut s2).await;
     }
 }

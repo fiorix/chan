@@ -2220,6 +2220,11 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
   const frame = raw as Partial<WindowCommandFrame> | null;
   if (!frame || frame.window_id !== sessionWindowId()) return;
   if (frame.command === "window_discarded") {
+    windowDiscardedByLibrary = true;
+    // A late frame must not leave a failed-close notice promising more saves.
+    if (failedWindowCloseReason !== null && ui.status === windowCloseFailureMessage(failedWindowCloseReason, false)) {
+      setTransientStatus(windowCloseFailureMessage(failedWindowCloseReason, true));
+    }
     // The leader discarded this window's record (gone server-side). A native
     // desktop window is torn down by the watcher; chan-ios's single webview
     // returns to Computers; a plain browser raises the leader-close cover.
@@ -3952,7 +3957,7 @@ function readAndConsumeCliReloadBits(fresh: boolean): number[] | null {
 
 function writeCliReloadBits(hash: string, bits: number[]): void {
   try {
-    if (sessionDiscarded) {
+    if (isSessionDiscarded()) {
       window.sessionStorage.removeItem(CLI_RELOAD_BITS_KEY);
       return;
     }
@@ -4045,7 +4050,8 @@ function queueHashWrite(delay = HASH_DEBOUNCE_MS): void {
 /// Synchronous while the shared write budget has capacity. The unload
 /// caller can use its reserved slots; other callers defer until capacity
 /// returns. Hot reactive callers use `schedulePersistStateToHash` instead.
-/// An explicit flush supersedes queued work and always serializes live state.
+/// An explicit flush supersedes queued work; discarded windows omit layout
+/// and search state.
 export function persistStateToHash({ exiting = false }: { exiting?: boolean } = {}): void {
   hashFocusTask = null;
   if (hashDebounceTimer !== null) {
@@ -4053,7 +4059,7 @@ export function persistStateToHash({ exiting = false }: { exiting?: boolean } = 
     hashDebounceTimer = null;
   }
   const cliReloadBits: number[] = [];
-  const ser = sessionDiscarded ? null : serializeLayout({ cliReloadBits });
+  const ser = isSessionDiscarded() ? null : serializeLayout({ cliReloadBits });
   const url = new URL(window.location.href);
   const params = hashParams();
   // Keep shared links limited to the state this app restores.
@@ -4069,7 +4075,7 @@ export function persistStateToHash({ exiting = false }: { exiting?: boolean } = 
   // ---- overlay keys: presence = open ------------------------
   // Search is the only overlay persisted here; graph and browser tabs
   // persist via the layout `s` key above.
-  if (!sessionDiscarded && searchPanel.open) {
+  if (!isSessionDiscarded() && searchPanel.open) {
     const ins = searchPanel.inspectorOpen ? "1" : "0";
     params.set(HASH_SEARCH, `${ins}:${searchPanel.query ?? ""}`);
   } else {
@@ -4209,9 +4215,29 @@ let layoutPersistenceReady = false;
 // disappears from `cs window list` and the server reaps its terminal sessions
 // (it keys the reap on the window label, which is both the WS `window_id` and
 // the blob `?w=` key). Distinct from a BURY, which keeps the blob so the
-// window can be re-surfaced. A failed native close resumes saving.
+// window can be re-surfaced. A failed native close resumes saving unless the
+// library has already removed the window itself.
 let sessionDiscarded = false;
 let sessionDiscardGeneration = 0;
+// The library owns window identity; a session PUT cannot restore its row.
+// Once told the row is gone, this page must never persist it again.
+let windowDiscardedByLibrary = false;
+let failedWindowCloseReason: string | null = null;
+
+/// Whether the library has told this page its window was discarded. A failed
+/// native close cannot undo this, including for a reload initiated by the page.
+export function isWindowDiscardedByLibrary(): boolean {
+  return windowDiscardedByLibrary;
+}
+
+function isSessionDiscarded(): boolean {
+  return sessionDiscarded || windowDiscardedByLibrary;
+}
+
+function windowCloseFailureMessage(reason: string, discardedByLibrary: boolean): string {
+  const saving = discardedByLibrary ? "this window was discarded" : "saving continues";
+  return `Window could not be closed: ${reason}; its terminals may have ended; ${saving}.`;
+}
 
 /// Wrapped session payload. Missing fields use defaults on restore so a field
 /// added to this payload does not invalidate old session.json files.
@@ -4225,7 +4251,7 @@ type SessionPayload = {
 function serializeSession(): SessionPayload | null {
   // An explicit window discard suppresses every save so the blob stays
   // deleted and the window leaves nothing in `cs window list`.
-  if (sessionDiscarded) return null;
+  if (isSessionDiscarded()) return null;
   const layout = serializeLayout({ terminalSessions: true });
   if (!layout) return null;
   // Durable (file / graph / browser) content OR a terminal carrying a live
@@ -4414,7 +4440,7 @@ async function settleSessionWrites(): Promise<boolean> {
 }
 
 export function scheduleSessionSave(): void {
-  if (!bootstrapHydrated || sessionDiscarded) return;
+  if (!bootstrapHydrated || isSessionDiscarded()) return;
   if (sessionTimer) clearTimeout(sessionTimer);
   sessionTimer = setTimeout(() => {
     sessionTimer = null;
@@ -4443,7 +4469,7 @@ export function chooseWindowFocusColor(color: FocusColor): void {
 /// or waits behind, so the caller can await it before it reads the session
 /// back; undefined when it sent nothing.
 function commitSessionSave(): Promise<void> | undefined {
-  if (!bootstrapHydrated) return;
+  if (!bootstrapHydrated || isSessionDiscarded()) return;
   const payload = serializeSession();
   // Keep the all-terminal reload-reattach snapshot current (incl. a changed
   // tsid) before the on-disk dedup short-circuits below.
@@ -4520,7 +4546,7 @@ function onSessionChangedFrame(frame: {
 }): void {
   // Pre-hydration frames: bootstrap fetches the freshest blob itself. A
   // discarded window is closing and must not resurrect state.
-  if (!bootstrapHydrated || sessionDiscarded) return;
+  if (!bootstrapHydrated || isSessionDiscarded()) return;
   if (frame.w !== sessionWindowId()) return;
   if (frame.client && frame.client === clientNonce()) return;
   if (frame.deleted) {
@@ -4560,7 +4586,7 @@ export function stopSessionSyncRefetch(): void {
 }
 
 async function applyRemoteSessionBlob(): Promise<void> {
-  if (!bootstrapHydrated || sessionDiscarded) return;
+  if (!bootstrapHydrated || isSessionDiscarded()) return;
   // An inbound apply must never revert a local edit, nor read a blob older
   // than this window's own save. A save waiting in the debounce or the
   // back-off goes out FIRST (our PUT re-notifies the peer, which reconciles
@@ -4660,8 +4686,10 @@ registerPaneModeSettledSink((pendingRemoteLayout) => {
 ///
 /// A save in flight at the discard can be stored after the DELETE and write the
 /// blob back, so the same DELETE goes again once that write settles, if the
-/// page still lives; the server takes a repeat (a missing blob answers 204,
-/// and the forget or unpersist runs again).
+/// page still lives and this discard still owns it; the server takes a repeat
+/// (a missing blob answers 204, and the forget or unpersist runs again). If a
+/// close failed and saving resumed, any late DELETE schedules a fresh save so
+/// the live window keeps its record.
 ///
 /// The returned promise settles when the DELETE does, and its repeat when one
 /// is due, successfully or not; `closeEmptiedWindow` waits on it after a
@@ -4695,17 +4723,16 @@ export function discardWindowSession(opts?: {
   };
   const sent = discard();
   const discardAgain = (): Promise<void> | undefined => {
-    if (sessionDiscarded && sessionDiscardGeneration === generation) return discard();
+    if (isSessionDiscarded() && sessionDiscardGeneration === generation) return discard();
   };
   const settled = inFlight
     ? Promise.all([sent, inFlight.then(discardAgain, discardAgain)]).then(() => {})
     : sent;
   return settled.then(() => {
-    // A DELETE can land after a failed close resumed saving. Save again then,
-    // unless another discard superseded this one, so its late answer cannot
-    // leave the live window without a record.
-    if (!sessionDiscarded && sessionDiscardGeneration === generation) {
-      seedSessionSnapshot(serializeSession() ? null : "");
+    // Any discard can land after a failed close resumed saving. The server
+    // holds no blob then, even if a later close has also failed.
+    if (!isSessionDiscarded()) {
+      seedSessionSnapshot("");
       scheduleSessionSave();
     }
   });
@@ -4796,8 +4823,9 @@ export async function closeWindowFromLastPane(opts: {
 
 /// Local half of a window discard: stop this window from persisting or
 /// resurrecting its session (clear the debounce, drop the reload snapshot, set
-/// the discarded guard). No server call, so a follower whose record the leader
-/// already removed tears down cleanly without a redundant DELETE.
+/// the discarded guard and remove the layout and search from the hash). No
+/// server call, so a follower whose record the leader already removed tears
+/// down cleanly without a redundant DELETE.
 export function discardWindowSessionLocal(): void {
   sessionDiscarded = true;
   sessionDiscardGeneration += 1;
@@ -4814,14 +4842,13 @@ export function discardWindowSessionLocal(): void {
 
 /// Keep a window whose native close failed usable; ended terminals stay ended.
 export function recoverFailedWindowClose(reason: string): void {
-  // PUT recreates the record deleted by the discard: the server has no
-  // tombstone, and a still-open window needs its layout saved again.
+  // PUT can recreate the session blob, but cannot restore a library row.
+  // Keep the discard's empty snapshot: an empty window owes no further DELETE.
   sessionDiscarded = false;
-  // An empty layout already has no record; only a new edit should write it.
-  seedSessionSnapshot(serializeSession() ? null : "");
+  failedWindowCloseReason = reason;
   persistStateToHash();
   scheduleSessionSave();
-  setTransientStatus(`Window could not be closed: ${reason}; its terminals may have ended; saving continues.`);
+  setTransientStatus(windowCloseFailureMessage(reason, windowDiscardedByLibrary));
 }
 
 export function __testSetBootstrapHydrated(value: boolean): void {
@@ -4839,6 +4866,8 @@ export function __testSetSessionLoad(foundBlob: boolean): boolean {
 
 export function __testResetSessionDiscarded(): void {
   sessionDiscarded = false;
+  windowDiscardedByLibrary = false;
+  failedWindowCloseReason = null;
 }
 
 /// Forget the debounced save, the write in flight, the waiting save, the retry
@@ -4873,11 +4902,10 @@ export const __testHealthInstanceWithRetry = healthInstanceWithRetry;
 /// its next load there restores its own hash, unless it has heard of a peer's
 /// save it has not taken in.
 export function flushSessionSaveOnExit(): void {
+  // A discarded window must leave neither a blob nor a reload snapshot.
+  if (isSessionDiscarded()) return;
   if (!sessionPeerSaveUnread) markOwnReload();
   if (!bootstrapHydrated) return;
-  // A discarded window already deleted its blob synchronously; don't let the
-  // exit flush re-write the blob or resurrect the reload snapshot.
-  if (sessionDiscarded) return;
   if (sessionTimer) {
     clearTimeout(sessionTimer);
     sessionTimer = null;
