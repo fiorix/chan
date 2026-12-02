@@ -1586,6 +1586,31 @@ async fn slow_lookup_starts_the_retry_clock_at_transmission() {
     connecting.abort();
 }
 
+#[tokio::test]
+async fn held_initiation_waits_for_the_driver_floor_after_lookup() {
+    let _clock = clock::test_offset_guard();
+    let mut f = Fixture::new().await;
+    let query = f.query().await;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let connecting = tokio::spawn({
+        let a = f.a.clone();
+        async move { a.connect(b_port(80)).await }
+    });
+    until(|| f.a.timer_state().handshake_in_progress).await;
+    f.a.inner.floor_test_tx.send(()).unwrap();
+    wait_ticks(&f.a, &f.b, 1).await;
+    query.send(Ok(silent.local_addr().unwrap())).unwrap();
+    wait_ticks(&f.a, &f.b, 1).await;
+    let mut bytes = [0u8; 256];
+    assert!(
+        silent.try_recv_from(&mut bytes).is_err(),
+        "held initiation ignored a recent send floor"
+    );
+    clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+    initiation(&silent).await;
+    connecting.abort();
+}
+
 /// A differing answer received after a rekey waits for the next genuine
 /// attempt. Its probe carries no session data, and an answer naming the
 /// live endpoint leaves that endpoint alone.
