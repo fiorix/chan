@@ -143,6 +143,8 @@ const DOC_MAX_LEN = 2 * 1024 * 1024;
 const WAITING_FOR_EDITOR_REASON = "Waiting for this editor to attach before saving.";
 const FIRST_ATTACH_CHOICE_REASON = "External edit detected; choose Reload or Overwrite before saving.";
 const FIRST_ATTACH_RECONNECT_REASON = "Reconnect before choosing Overwrite.";
+const FIRST_ATTACH_WAIT_REASON = "Overwrite waits for the server to confirm or refuse the last sent edits.";
+const DISCARDED_PUSH_REASON = "Saving resumes when the server confirms or refuses the last sent edits.";
 
 /// Capability probe: the FIRST doc-ws connect that closes before any
 /// frame latches "unsupported" module-wide, so an old server costs one
@@ -220,6 +222,9 @@ type SentBatch = {
   // Per-mount identity without retaining a destroyed view and its DOM.
   slot: Compartment;
   echoed: boolean;
+  // Confirmed peer edits already incorporated before unmount are not local edits.
+  // Null means teardown could not prove that base, so the next mount must hold.
+  remountBaseText?: string | null;
 };
 
 function sameUpdates(a: readonly WireUpdate[], b: readonly WireUpdate[]): boolean {
@@ -354,7 +359,8 @@ export class DocSession {
   /// The base remains live until collab is installed. An update between a
   /// shadow-only snapshot and view bind must re-run the same judgment.
   private firstAttachBase: string | null = null;
-  private firstAttachFlushFailed = false;
+  /// Commit, rebase or lineage failure requires an explicit choice, even at equal text.
+  private firstAttachMustHold = false;
   private firstAttachUnknownPush = false;
   private snapshotSocket: WebSocket | null = null;
   /// True until a fresh snapshot or an unresolved batch's versioned
@@ -393,10 +399,15 @@ export class DocSession {
   /// before re-pushing (the missed broadcasts are already in flight on
   /// this socket).
   private staleLatch: number | null = null;
+  /// Exact unanswered prefix and its base survive socket and editor replacement.
   private batch: SentBatch | null = null;
+  /// Tentative catch-up frames cannot alter the editor before the end marker.
   private judgment: ServerFrame[] | null = null;
+  /// A rejected incremental proof requires a snapshot across every retry.
   private needsSnapshot = false;
+  /// A resumed answer ends with conflict then flush; later flushes cannot heal a degrade.
   private initialConflict = false;
+  /// A discarded packet can still land until the authority leaves its base version.
   private discardedVersion: number | null = null;
 
   private cursors = new Map<number, PeerCursor>();
@@ -706,8 +717,18 @@ export class DocSession {
 
   private unbindView(view: EditorView): void {
     if (this.view !== view) return;
+    if (this.batch && this.collabInstalled && this.shadowVersion > this.batch.baseVersion) {
+      this.batch.remountBaseText = null;
+      try {
+        if (getSyncedVersion(view.state) === this.shadowVersion) {
+          this.batch.remountBaseText = this.shadowText.toString();
+        }
+      } catch {
+        // A reconfiguration can remove collab before its plugin is destroyed.
+      }
+    }
     // Text survives in the tab, but a remount cannot reconstruct a sent
-    // batch's exact pending sequence from that text. Its snapshot must
+    // batch's exact pending sequence from that text. Its authority answer must
     // prove a safe adoption or leave the editor held.
     this.view = null;
     this.slot = null;
@@ -763,24 +784,19 @@ export class DocSession {
     this.cursorTimer = null;
   }
 
-  /// The attach algorithm, run against the shadow: on snapshot receipt
-  /// and on view rebind. `pendingOverride` carries the hard-resync
-  /// rebased changeset (C' = C.map(B)); when absent, pending is the
-  /// content diff shadow -> view doc (degraded-window and pre-attach
-  /// edits merge instead of clobbering).
   private rejudgeFirstAttach(discardViewInput = false): "adopt" | "pending" | "hold" {
     if (!discardViewInput) {
       try {
         flushTabEdits([this.tab]);
       } catch (e) {
-        this.firstAttachFlushFailed = true;
+        this.firstAttachMustHold = true;
         console.warn("[chan] doc first attach: editor commit failed", e);
       }
     }
     const base = this.firstAttachBase!;
     const buffer = lf(this.tab.content);
     const authority = this.shadowText.toString();
-    const hold = this.firstAttachFlushFailed ||
+    const hold = this.firstAttachMustHold ||
       (this.firstAttachUnknownPush && buffer !== authority) ||
       (buffer !== authority && buffer !== base && authority !== base);
     if (hold) {
@@ -811,10 +827,15 @@ export class DocSession {
     return "pending";
   }
 
+  /// The attach algorithm, run against the shadow: on snapshot receipt
+  /// and on view rebind. `pendingOverride` carries the hard-resync
+  /// rebased changeset (C' = C.map(B)); when absent, pending is the
+  /// content diff shadow -> view doc (degraded-window and pre-attach
+  /// edits merge instead of clobbering).
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
     if (!this.haveSnapshot) return;
     if (this.firstAttachChoice || this.judgment !== null) return;
-    if (this.batch && this.batch.slot !== this.slot && !discardViewInput) return;
+    if (this.batch && this.batch.slot !== this.slot && !discardViewInput && pendingOverride === undefined) return;
     if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
@@ -854,6 +875,19 @@ export class DocSession {
       }
     }
 
+    let mappedHistory = before.field(historyField, false);
+    if (mappedHistory !== undefined && !discardViewInput) {
+      try {
+        const target = pending === null ? this.shadowText : ChangeSet.of(pending, this.shadowText.length).apply(this.shadowText);
+        mappedHistory = before.update({ changes: textChange(D, target.toString()),
+          annotations: Transaction.addToHistory.of(false) }).state.field(historyField);
+      } catch (e) {
+        console.warn("[chan] doc attach: history mapping failed, holding local edits", e);
+        this.holdLocalText();
+        return;
+      }
+    }
+
     // (1) cycle the slot empty so the whole-doc replace below is not a
     // collab-tracked local update and the fresh collab instance reseeds
     // its version field.
@@ -882,7 +916,7 @@ export class DocSession {
     view.dispatch({ effects: this.slot.reconfigure(collaboration) });
     this.collabInstalled = true;
     this.firstAttachBase = null;
-    this.firstAttachFlushFailed = false;
+    this.firstAttachMustHold = false;
     if (this.tab.saveError === WAITING_FOR_EDITOR_REASON) this.tab.saveError = null;
     this.tab.diskConflicted = this.shadowConflicted;
     // (4) re-dispatch pending as normal edits: they become unconfirmed
@@ -890,11 +924,9 @@ export class DocSession {
     if (pending !== null) {
       view.dispatch({ changes: pending });
     }
-    if (before.field(historyField, false) !== undefined && !discardViewInput) {
-      // Only the net remote change maps history. The temporary reset and
-      // replay used to seed collab are not user edits.
-      const mapped = before.update({ changes: textChange(D, view.state.doc.toString()),
-        annotations: Transaction.addToHistory.of(false) }).state.field(historyField);
+    if (mappedHistory !== undefined && !discardViewInput) {
+      // Only the net remote change maps history, not the temporary reset and replay.
+      const mapped = mappedHistory;
       view.dispatch({ effects: this.slot.reconfigure([collaboration, historyField.init(() => mapped)]) });
     }
     this.promoteIfChannelUp();
@@ -957,6 +989,7 @@ export class DocSession {
   /// Only an authority answer settles the push. A socket loss releases
   /// the bounded wait while leaving the fallback blocked.
   private clearPushInFlight(outcome: PushSettlement): void {
+    const settled = outcome === "settled" ? this.batch : null;
     this.pushInFlight = false;
     this.pushSocket = null;
     if (outcome === "settled") {
@@ -966,11 +999,13 @@ export class DocSession {
       this.tab.lastLivePushText = undefined;
     } else if (this.pushOutcomeUnresolved) {
       withholdUnresolvedLiveSave(this.tab);
+      if (this.discardedVersion !== null) this.tab.saveError = DISCARDED_PUSH_REASON;
     }
     for (const w of this.pushSettleWaiters.splice(0)) {
       clearTimeout(w.timer);
       w.resolve(outcome);
     }
+    this.attachAfterBatch(settled);
   }
 
   private send(frame: unknown): void {
@@ -1005,9 +1040,23 @@ export class DocSession {
       this.collabInstalled = false;
     }
     this.firstAttachBase ??= this.shadowText.toString();
-    this.firstAttachFlushFailed = true;
+    this.firstAttachMustHold = true;
     this.tab.unresolvedLiveSave = true;
     this.rejudgeFirstAttach();
+  }
+
+  /// A new mount has text but no pending log. Rebase only its remaining edits
+  /// over the confirmed shadow so settlement cannot erase intervening peer text.
+  private attachAfterBatch(batch: SentBatch | null): void {
+    if (!batch || !this.view || this.collabInstalled || this.firstAttachChoice || batch.slot === this.slot) return;
+    if (batch.remountBaseText === null) { this.holdLocalText(); return; }
+    const base = batch.remountBaseText ?? (batch.echoed ? batch.sentText : batch.baseText);
+    try {
+      this.tryAttach(textChange(base, this.view.state.doc.toString()).map(textChange(base, this.shadowText.toString())));
+    } catch (e) {
+      console.warn("[chan] doc remount: rebase failed, holding local edits", e);
+      this.holdLocalText();
+    }
   }
 
   private judgeFrame(f: ServerFrame): boolean {
@@ -1069,7 +1118,7 @@ export class DocSession {
     this.closeSocket();
     this.sawFrameOnSocket = false;
     this.needsSnapshot ||= fresh;
-    if (this.batch?.echoed) this.clearPushInFlight("settled");
+    if (this.batch && (this.batch.echoed || this.shadowVersion > this.batch.baseVersion)) this.clearPushInFlight("settled");
     if (this.batch && !this.hasBatchLineage()) this.needsSnapshot = true;
     const version = !this.needsSnapshot && this.haveSnapshot ? this.shadowVersion : undefined;
     this.judgment = version !== undefined && this.batch ? [] : null;
@@ -1218,6 +1267,7 @@ export class DocSession {
     if (this.judgment !== null && this.judgeFrame(f)) return;
     if (f.type === "conflict") this.initialConflict = true;
     if (f.type === "flush" && this.initialConflict && !this.awaitingInitialSnapshot) {
+      this.initialConflict = false;
       this.clearAttachTimer();
       this.onChannelUp();
       this.promoteIfChannelUp();
@@ -1251,14 +1301,10 @@ export class DocSession {
         return;
       case "push-stale":
         if (this.ws === null || this.pushSocket !== this.ws) return;
+        // A remount's attachment can pump, so latch before settling its batch.
+        this.staleLatch = this.shadowVersion < f.version ? f.version : null;
         this.clearPushInFlight("settled");
-        if (this.shadowVersion >= f.version) {
-          this.maybePush();
-        } else {
-          // The missed broadcasts are already in flight on this socket;
-          // hold the next push until they land.
-          this.staleLatch = f.version;
-        }
+        this.maybePush();
         return;
       case "cursor":
         this.cursors.set(f.id, {
@@ -1322,6 +1368,7 @@ export class DocSession {
         // for good, classic behaviors resume.
         if (this.discardedVersion !== null) {
           this.discardedVersion = null;
+          if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
           if (!this.batch && !this.pushInFlight) {
             this.pushOutcomeUnresolved = false;
             clearUnresolvedLiveSave(this.tab);
@@ -1339,7 +1386,8 @@ export class DocSession {
 
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     if (!Number.isSafeInteger(f.version) || f.version < 0 || typeof f.doc !== "string" || !Array.isArray(f.cursors)) {
-      this.hardResync();
+      this.needsSnapshot = true;
+      this.onSocketClosed();
       return;
     }
     const sameSocket = this.ws !== null && this.snapshotSocket === this.ws;
@@ -1362,7 +1410,7 @@ export class DocSession {
       try {
         flushTabEdits([this.tab]);
       } catch (e) {
-        this.firstAttachFlushFailed = true;
+        this.firstAttachMustHold = true;
         console.warn("[chan] doc first attach: editor commit failed", e);
       }
       this.firstAttachBase = lf(this.tab.saved);
@@ -1370,7 +1418,7 @@ export class DocSession {
         const sent = this.tab.lastLivePushText;
         const priorVersion = this.tab.authorityVersion;
         if (priorVersion == null || sent === undefined || f.version === priorVersion) {
-          this.firstAttachFlushFailed = true;
+          this.firstAttachMustHold = true;
           this.discardedVersion = priorVersion ?? f.version;
         }
         if (sent !== undefined && f.doc === sent) this.firstAttachBase = sent;
@@ -1398,7 +1446,8 @@ export class DocSession {
         hold = true;
       }
     } else if (this.view && this.collabInstalled) {
-      keepState = f.doc === this.shadowText.toString() && f.version === this.shadowVersion;
+      keepState = f.doc === this.shadowText.toString() && f.version === this.shadowVersion &&
+        getSyncedVersion(this.view.state) === this.shadowVersion;
       if (!keepState) {
         try {
           const changes = textChange(this.shadowText.toString(), f.doc);
@@ -1407,7 +1456,7 @@ export class DocSession {
           for (const u of pending) combined = combined.compose(u.changes);
           pendingOverride = combined.map(changes);
         } catch (e) {
-          console.warn("[chan] doc resync: rebase failed, dropping local edits", e);
+          console.warn("[chan] doc resync: rebase failed, holding local edits", e);
           hold = true;
         }
       }
@@ -1421,11 +1470,13 @@ export class DocSession {
     this.snapshotSocket = this.ws;
     this.awaitingInitialSnapshot = false;
     const wasHoldWithheld = this.holdWithheldSave;
+    this.initialConflict = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
     if (this.discardedVersion !== null && f.version !== this.discardedVersion) {
       this.discardedVersion = null;
+      if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
     if (batchBaseChanged) this.batch = null;
@@ -1483,7 +1534,9 @@ export class DocSession {
       // fully absorbed; the next bindView attaches against it.
       this.promoteIfChannelUp();
     }
-    if (wasHoldWithheld && !this.serverDirty && !this.pushOutcomeUnresolved &&
+    // Snapshot replies stand alone; no later flush is promised to clear a settled save.
+    if ((wasHoldWithheld || (!sameSocket && !pushOwnedByThisSocket)) &&
+        !this.serverDirty && !this.pushOutcomeUnresolved &&
         this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
       clearUnresolvedLiveSave(this.tab);
     }
@@ -1520,9 +1573,18 @@ export class DocSession {
       return true;
     }
     const authority = this.shadowText.toString();
-    if (action === "overwrite" && this.discardedVersion !== null && !this.batch) return true;
+    if (this.batch && this.shadowVersion > this.batch.baseVersion) this.clearPushInFlight("settled");
+    if (action === "overwrite" && this.discardedVersion !== null && !this.batch) {
+      this.tab.saveError = FIRST_ATTACH_WAIT_REASON;
+      showFirstAttachConflict(this.tab);
+      return true;
+    }
     if (this.batch && this.shadowVersion <= this.batch.baseVersion) {
-      if (action === "overwrite" && !this.hasBatchLineage()) return true;
+      if (action === "overwrite" && !this.hasBatchLineage()) {
+        this.tab.saveError = FIRST_ATTACH_WAIT_REASON;
+        showFirstAttachConflict(this.tab);
+        return true;
+      }
       if (action === "reload") this.discardedVersion = this.batch.baseVersion;
     }
     if (action === "reload") {
@@ -1531,7 +1593,7 @@ export class DocSession {
     }
     this.endFirstAttachChoice();
     this.firstAttachBase = authority;
-    this.firstAttachFlushFailed = false;
+    this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
     this.tab.authorityVersion = this.shadowVersion;
     this.stampMtime(this.shadowMtimeNs);
@@ -1544,6 +1606,10 @@ export class DocSession {
       this.tryAttach();
     }
     this.writeSaved();
+    if (this.discardedVersion !== null) {
+      withholdUnresolvedLiveSave(this.tab);
+      this.tab.saveError = DISCARDED_PUSH_REASON;
+    }
     if (!this.view) this.promoteIfChannelUp();
     return true;
   }
@@ -1552,7 +1618,8 @@ export class DocSession {
     if (!this.firstAttachChoice) return;
     this.firstAttachChoice = false;
     if (this.tab.saveError === FIRST_ATTACH_CHOICE_REASON ||
-        this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON) {
+        this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON ||
+        this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
       this.tab.saveError = null;
     }
     clearFirstAttachConflict(this.tabId);
@@ -1591,6 +1658,7 @@ export class DocSession {
     this.shadowVersion += parsed.length;
     if (this.discardedVersion !== null && this.shadowVersion > this.discardedVersion) {
       this.discardedVersion = null;
+      if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
       if (!this.pushInFlight) {
         this.pushOutcomeUnresolved = false;
         this.tab.unresolvedLivePush = false;
@@ -1616,6 +1684,7 @@ export class DocSession {
         return;
       }
     }
+    if (this.batch?.echoed) this.attachAfterBatch(this.batch);
     if (this.staleLatch !== null && this.shadowVersion >= this.staleLatch) {
       this.staleLatch = null;
       this.maybePush();
@@ -1839,7 +1908,13 @@ registerLiveSessionKind({
       return "refused";
     }
     if (await session.flush()) return "saved";
-    if (session.ownsSaves() && (session.isAwaitingRedialSnapshot() || session.isHoldingDiscardedBatch())) {
+    if (session.ownsSaves() && session.isHoldingDiscardedBatch()) {
+      const live = liveFileTabById(t.id) ?? t;
+      withholdUnresolvedLiveSave(live);
+      live.saveError = DISCARDED_PUSH_REASON;
+      return "refused";
+    }
+    if (session.ownsSaves() && session.isAwaitingRedialSnapshot()) {
       session.noteHoldWithheldSave();
       return "unresolved";
     }

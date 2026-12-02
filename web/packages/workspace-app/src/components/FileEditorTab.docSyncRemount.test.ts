@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 
-// Real FileEditorTab remount tests (source <-> wysiwyg toggle and pane move via
-// FileEditorTab's memoized docExtensions) while a document session is waiting
-// for a fresh dial's initial snapshot.
+// Real FileEditorTab remounts through its memoized docExtensions while
+// document snapshots or sent edits are awaiting an answer.
 
-import { ChangeSet } from "@codemirror/state";
+import { ChangeSet, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -384,13 +383,8 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
   });
 });
 
-import { Text as RvText } from "@codemirror/state";
-
-function rvSame(actual: unknown, expected: unknown): void {
-  expect(actual).toEqual(expected);
-}
-function rvAfterPushes(base: string, pushes: Record<string, unknown>[]): string {
-  let doc = RvText.of(base.split("\n"));
+function applyPushes(base: string, pushes: Record<string, unknown>[]): string {
+  let doc = Text.of(base.split("\n"));
   for (const push of pushes) {
     for (const u of push.updates as { changes: unknown }[]) doc = ChangeSet.fromJSON(u.changes).apply(doc);
   }
@@ -415,9 +409,9 @@ describe("settlement recovery in FileEditorTab", () => {
     typeAtEnd(editorView(target), "B");
     await settle();
     const pushes = s0.frames("push");
-    rvSame({ shown, stateAfterPeer, pushes: pushes.length, lastVersion: pushes.at(-1)!.version,
-      authority: rvAfterPushes("PhelloA", pushes.slice(1)), editor: editorView(target).state.doc.toString(), sockets: docSockets.length },
-    { shown: "PhelloA", stateAfterPeer: "attached", pushes: 2, lastVersion: 2, authority: "PhelloAB", editor: "PhelloAB", sockets: 1 });
+    expect({ shown, stateAfterPeer, pushes: pushes.length, lastVersion: pushes.at(-1)!.version,
+      authority: applyPushes("PhelloA", pushes.slice(1)), editor: editorView(target).state.doc.toString(), sockets: docSockets.length }).toEqual(
+      { shown: "PhelloA", stateAfterPeer: "attached", pushes: 2, lastVersion: 2, authority: "PhelloAB", editor: "PhelloAB", sockets: 1 });
   });
 
   test("M2 control: the same toggle with nothing in flight keeps the editor live", async () => {
@@ -433,7 +427,7 @@ describe("settlement recovery in FileEditorTab", () => {
     typeAtEnd(editorView(target), "B");
     await settle();
     const pushes = s0.frames("push");
-    rvSame({ shown, pushes: pushes.length, lastVersion: pushes.at(-1)!.version, authority: rvAfterPushes("PhelloA", pushes.slice(1)) },
+    expect({ shown, pushes: pushes.length, lastVersion: pushes.at(-1)!.version, authority: applyPushes("PhelloA", pushes.slice(1)) }).toEqual(
       { shown: "PhelloA", pushes: 2, lastVersion: 2, authority: "PhelloAB" });
   });
 });

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ChangeSet, EditorState, StateEffect, Text } from "@codemirror/state";
+import { ChangeSet, EditorState, StateEffect, Text, type TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { getSyncedVersion } from "@codemirror/collab";
 import { history, undo, redo } from "@codemirror/commands";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
@@ -13,7 +14,8 @@ import {
 } from "./docSync.svelte";
 import {
   activeLayout, cancelPaneMode, commitPaneMode, conflictDialog, enterPaneMode,
-  isDirty, liveFileTabById, rekeyTabsForRename, saveTab, type FileTab,
+  isDirty, liveFileTabById, overwriteConflictedTab, rekeyTabsForRename,
+  reloadConflictedTab, saveTab, type FileTab,
 } from "./tabs.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -204,6 +206,24 @@ function held(f: Fixture, expected: string) {
 function converged(f: Fixture, expected: string) {
   expect([text(f.view), text(f.observer), f.authority.text.toString(), f.authority.disk]).toEqual(Array(4).fill(expected));
   expect(api.write).not.toHaveBeenCalled();
+}
+
+async function remountView(f: Fixture) {
+  f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+  f.view = mount(f.tab, f.session); await micro();
+}
+function documents(f: Fixture) {
+  return { writer: text(f.view), observer: text(f.observer), authority: f.authority.text.toString() };
+}
+async function holdAfterRemount(f: Fixture) {
+  await pending(f);
+  const replacement = await drop(f.socket);
+  await remountView(f);
+  f.authority.attach(replacement, true); await replacement.drain();
+  expect(f.session.firstAttachChoicePending()).toBe(true);
+  expect(conflictDialog.open).toBe(true);
+  held(f, "helloAB");
+  return replacement;
 }
 
 async function restart(f: Fixture, document: string, version: number, destroyed: boolean) {
@@ -971,46 +991,25 @@ describe("initial answer deadline", () => {
   });
 });
 
-
-import { overwriteConflictedTab, reloadConflictedTab } from "./tabs.svelte";
-
-async function rvRemount(f: Fixture) {
-  f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
-  f.view = mount(f.tab, f.session); await micro();
-}
-function rvTexts(f: Fixture) {
-  return { writer: text(f.view), observer: text(f.observer), authority: f.authority.text.toString() };
-}
-async function rvRemountHold(f: Fixture) {
-  await pending(f);
-  const replacement = await drop(f.socket);
-  await rvRemount(f);
-  f.authority.attach(replacement, true); await replacement.drain();
-  expect(f.session.firstAttachChoicePending()).toBe(true);
-  expect(conflictDialog.open).toBe(true);
-  held(f, "helloAB");
-  return replacement;
-}
-
 describe("settlement recovery", () => {
   test("P1a remount with a push in flight: after its echo and ack the new editor shows a peer's edit", async () => {
     const f = await setup();
     append(f.view, "A"); await micro();
     expect(f.socket.pushes()).toHaveLength(1);
-    await rvRemount(f);
+    await remountView(f);
     f.authority.process(f.socket);
     await f.socket.drain(); await f.observerSocket.drain();
-    expect(rvTexts(f)).toEqual({ writer: "helloA", observer: "helloA", authority: "helloA" });
+    expect(documents(f)).toEqual({ writer: "helloA", observer: "helloA", authority: "helloA" });
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     await f.authority.settle();
-    expect({ ...rvTexts(f), dirty: isDirty(readTab(f.tab.id)!), state: readTab(f.tab.id)!.doc?.state })
+    expect({ ...documents(f), dirty: isDirty(readTab(f.tab.id)!), state: readTab(f.tab.id)!.doc?.state })
       .toEqual({ writer: "PhelloA", observer: "PhelloA", authority: "PhelloA", dirty: false, state: "attached" });
   });
 
   test("P1b remount with a push in flight: the next local keystroke keeps the peer's edit", async () => {
     const f = await setup();
     append(f.view, "A"); await micro();
-    await rvRemount(f);
+    await remountView(f);
     f.authority.process(f.socket);
     await f.socket.drain(); await f.observerSocket.drain();
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
@@ -1018,7 +1017,7 @@ describe("settlement recovery", () => {
     expect(f.authority.text.toString()).toBe("PhelloA");
     append(f.view, "B"); await micro();
     await f.authority.settle();
-    expect({ ...rvTexts(f), disk: f.authority.disk, dialog: conflictDialog.open })
+    expect({ ...documents(f), disk: f.authority.disk, dialog: conflictDialog.open })
       .toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB", disk: "PhelloAB", dialog: false });
   });
 
@@ -1026,21 +1025,21 @@ describe("settlement recovery", () => {
     const f = await setup();
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     append(f.view, "A"); await micro();
-    await rvRemount(f);
+    await remountView(f);
     f.authority.process(f.observerSocket);
     f.authority.process(f.socket);
     await f.socket.drain(); await f.observerSocket.drain();
     expect(f.authority.text.toString()).toBe("Phello");
     append(f.view, "B"); await micro();
     await f.authority.settle();
-    expect({ ...rvTexts(f), disk: f.authority.disk, dialog: conflictDialog.open })
+    expect({ ...documents(f), disk: f.authority.disk, dialog: conflictDialog.open })
       .toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB", disk: "PhelloAB", dialog: false });
   });
 
   test("P1d remount with a push in flight, no peer: a save after the answer needs no classic PUT", async () => {
     const f = await setup();
     append(f.view, "A"); await micro();
-    await rvRemount(f);
+    await remountView(f);
     append(f.view, "B"); await micro();
     f.authority.process(f.socket);
     await f.socket.drain(); await f.observerSocket.drain();
@@ -1049,7 +1048,7 @@ describe("settlement recovery", () => {
     await micro();
     await f.authority.settle();
     await vi.advanceTimersByTimeAsync(2001); await saving;
-    expect({ ...rvTexts(f), puts: vi.mocked(api.write).mock.calls.length, pushes: f.socket.pushes().length })
+    expect({ ...documents(f), puts: vi.mocked(api.write).mock.calls.length, pushes: f.socket.pushes().length })
       .toEqual({ writer: "helloAB", observer: "helloAB", authority: "helloAB", puts: 0, pushes: 2 });
   });
 
@@ -1067,13 +1066,13 @@ describe("settlement recovery", () => {
     if (last() !== replacement) { f.authority.attach(last(), true); await last().drain(); }
     const asked = { dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending(), url: new URL(replacement.url).searchParams.get("version") };
     await f.authority.settle();
-    expect({ ...asked, ...rvTexts(f) })
+    expect({ ...asked, ...documents(f) })
       .toEqual({ dialog: false, choice: false, url: "1", writer: "PhelloA", observer: "PhelloA", authority: "PhelloA" });
   });
 
-  test("P3 missing-lineage hold, then the late push lands: Overwrite completes or keeps asking", async () => {
+  test("P3 Overwrite completes after a late push settles a missing-lineage hold", async () => {
     const f = await setup();
-    const replacement = await rvRemountHold(f);
+    const replacement = await holdAfterRemount(f);
     f.authority.process(f.socket);
     await replacement.drain(); await f.observerSocket.drain();
     expect(f.authority.text.toString()).toBe("helloA");
@@ -1081,17 +1080,17 @@ describe("settlement recovery", () => {
     await micro();
     await f.authority.settle();
     const tab = readTab(f.tab.id)!;
-    const after = { choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, pushes: replacement.pushes().length, ...rvTexts(f) };
+    const after = { choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, pushes: replacement.pushes().length, ...documents(f) };
     const saving = saveTab(tab); await vi.advanceTimersByTimeAsync(6001); await saving;
     append(f.view, "C"); await micro(); await f.authority.settle();
-    expect({ ...after, saveError: tab.saveError, afterTyping: rvTexts(f), pushesAfterTyping: replacement.pushes().length, puts: vi.mocked(api.write).mock.calls.length })
+    expect({ ...after, saveError: tab.saveError, afterTyping: documents(f), pushesAfterTyping: replacement.pushes().length, puts: vi.mocked(api.write).mock.calls.length })
       .toEqual({ choice: false, dialog: false, pushes: 1, writer: "helloAB", observer: "helloAB", authority: "helloAB",
         saveError: null, afterTyping: { writer: "helloABC", observer: "helloABC", authority: "helloABC" }, pushesAfterTyping: 2, puts: 0 });
   });
 
-  test("P3b missing-lineage hold, then a peer edits: Overwrite completes or keeps asking", async () => {
+  test("P3b Overwrite completes after a peer edit refuses the held batch", async () => {
     const f = await setup();
-    const replacement = await rvRemountHold(f);
+    const replacement = await holdAfterRemount(f);
     f.socket.outbound.length = 0;
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     f.authority.process(f.observerSocket);
@@ -1101,25 +1100,26 @@ describe("settlement recovery", () => {
     await micro();
     await f.authority.settle();
     const tab = readTab(f.tab.id)!;
-    const after = { choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, pushes: replacement.pushes().length, ...rvTexts(f) };
+    const after = { choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, pushes: replacement.pushes().length, ...documents(f) };
     const saving = saveTab(tab); await vi.advanceTimersByTimeAsync(6001); await saving;
     append(f.view, "C"); await micro(); await f.authority.settle();
-    expect({ ...after, saveError: tab.saveError, afterTyping: rvTexts(f), pushesAfterTyping: replacement.pushes().length })
+    expect({ ...after, saveError: tab.saveError, afterTyping: documents(f), pushesAfterTyping: replacement.pushes().length })
       .toEqual({ choice: false, dialog: false, pushes: 1, writer: "helloAB", observer: "helloAB", authority: "helloAB",
         saveError: null, afterTyping: { writer: "helloABC", observer: "helloABC", authority: "helloABC" }, pushesAfterTyping: 2 });
   });
 
   test("P4 missing-lineage hold with the old socket dead: Overwrite through the modal", async () => {
     const f = await setup();
-    const replacement = await rvRemountHold(f);
+    const replacement = await holdAfterRemount(f);
     f.socket.outbound.length = 0;
     await overwriteConflictedTab();
     await micro();
     await f.authority.settle();
     const tab = readTab(f.tab.id)!;
     expect({ choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, saveError: tab.saveError,
-      pushes: replacement.pushes().length, ...rvTexts(f) })
+      pushes: replacement.pushes().length, ...documents(f) })
       .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server to confirm or refuse the last sent edits.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
+    expect(api.write).not.toHaveBeenCalled();
   });
 
   test("P4b destroyed-lineage hold with the old socket dead: Overwrite through the modal", async () => {
@@ -1137,13 +1137,14 @@ describe("settlement recovery", () => {
     await f.authority.settle();
     const tab = readTab(f.tab.id)!;
     expect({ choice: session.firstAttachChoicePending(), dialog: conflictDialog.open, saveError: tab.saveError,
-      pushes: replacement.pushes().length, ...rvTexts(f) })
+      pushes: replacement.pushes().length, ...documents(f) })
       .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server to confirm or refuse the last sent edits.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
+    expect(api.write).not.toHaveBeenCalled();
   });
 
   test("P5 Use server text with the old socket dead explains the unsaved guard", async () => {
     const f = await setup();
-    const replacement = await rvRemountHold(f);
+    const replacement = await holdAfterRemount(f);
     f.socket.outbound.length = 0;
     await reloadConflictedTab();
     await micro();
@@ -1154,7 +1155,7 @@ describe("settlement recovery", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await f.authority.settle();
     expect({ first, later: { dirty: isDirty(tab), saveError: tab.saveError, unresolved: tab.unresolvedLivePush === true },
-      ...rvTexts(f), pushes: replacement.pushes().length, puts: vi.mocked(api.write).mock.calls.length })
+      ...documents(f), pushes: replacement.pushes().length, puts: vi.mocked(api.write).mock.calls.length })
       .toEqual({ first: { dirty: true, saveError: "Saving resumes when the server confirms or refuses the last sent edits.", unresolved: true }, later: { dirty: true, saveError: "Saving resumes when the server confirms or refuses the last sent edits.", unresolved: true },
         writer: "hello", observer: "hello", authority: "hello", pushes: 0, puts: 0 });
   });
@@ -1166,12 +1167,12 @@ describe("settlement recovery controls", () => {
     const f = await setup();
     append(f.view, "A"); await micro();
     await f.authority.settle();
-    await rvRemount(f);
+    await remountView(f);
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     await f.authority.settle();
     append(f.view, "B"); await micro();
     await f.authority.settle();
-    expect(rvTexts(f)).toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB" });
+    expect(documents(f)).toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB" });
   });
 
   test("Q2 control: the same refused push with its stale answer delivered before the drop asks nothing", async () => {
@@ -1187,7 +1188,7 @@ describe("settlement recovery controls", () => {
     if (last() !== replacement) { f.authority.attach(last(), true); await last().drain(); }
     const asked = { dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending() };
     await f.authority.settle();
-    expect({ ...asked, ...rvTexts(f) })
+    expect({ ...asked, ...documents(f) })
       .toEqual({ dialog: false, choice: false, writer: "PhelloA", observer: "PhelloA", authority: "PhelloA" });
   });
 
@@ -1202,7 +1203,7 @@ describe("settlement recovery controls", () => {
     await replacement.drain(); await f.observerSocket.drain();
     await vi.advanceTimersByTimeAsync(60_000);
     const tab = readTab(f.tab.id)!;
-    expect({ ...rvTexts(f), disk: f.authority.disk, dirty: isDirty(tab), saveError: tab.saveError, pushes: replacement.pushes().length, state: tab.doc?.state })
+    expect({ ...documents(f), disk: f.authority.disk, dirty: isDirty(tab), saveError: tab.saveError, pushes: replacement.pushes().length, state: tab.doc?.state })
       .toEqual({ writer: "helloA", observer: "helloA", authority: "helloA", disk: "helloA", dirty: false, saveError: null, pushes: 0, state: "attached" });
   });
 
@@ -1231,7 +1232,7 @@ describe("settlement recovery controls", () => {
     f.authority.process(f.observerSocket);
     await replacement.drain(); await f.observerSocket.drain();
     for (let i = 0; i < 3 && last() !== replacement && last().readyState === 0; i++) { f.authority.attach(last(), true); await last().drain(); }
-    expect({ afterSnapshot, ...rvTexts(f), redials: sockets.length - before })
+    expect({ afterSnapshot, ...documents(f), redials: sockets.length - before })
       .toEqual({ afterSnapshot: "Phello", writer: "QPhello", observer: "QPhello", authority: "QPhello", redials: 0 });
   });
 
@@ -1275,7 +1276,7 @@ describe("settlement recovery boundaries", () => {
     const before = f.view.state;
     const update = EditorState.prototype.update;
     let threw = false;
-    vi.spyOn(EditorState.prototype, "update").mockImplementation(function (this: EditorState, ...specs) {
+    vi.spyOn(EditorState.prototype, "update").mockImplementation(function (this: EditorState, ...specs: TransactionSpec[]) {
       if (this === before && specs.some(spec => spec.changes instanceof ChangeSet)) {
         threw = true;
         throw new Error("history mapping refused");
@@ -1292,7 +1293,7 @@ describe("settlement recovery boundaries", () => {
 
   test.each(["updates", "snapshot", "closed"] as const)("a discarded batch stays guarded until %s fences it", async ending => {
     const f = await setup();
-    const replacement = await rvRemountHold(f);
+    const replacement = await holdAfterRemount(f);
     await reloadConflictedTab(); await micro();
     expect(f.session.isHoldingDiscardedBatch()).toBe(true);
     expect(await f.session.awaitPushSettled()).toBe("unresolved");
@@ -1371,5 +1372,150 @@ describe("judgment proof boundaries", () => {
     expect(text(f.view)).toBe("helloA");
     expect(f.authority.disk).toBe("helloA");
     expect(isDirty(readTab(f.tab.id)!)).toBe(false);
+  });
+});
+
+describe("remount settlement boundaries", () => {
+  test("a remount before redial requests a snapshot without attempting a lineage judgment", async () => {
+    const f = await setup(); await pending(f);
+    await remountView(f);
+    const replacement = await drop(f.socket);
+    expect(new URL(replacement.url).searchParams.has("version")).toBe(false);
+    f.authority.attach(replacement, true); await replacement.drain();
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    held(f, "helloAB");
+    expect(replacement.pushes()).toHaveLength(0);
+  });
+
+  test("an echoed batch settles during redial and rebases a waiting remount's tail", async () => {
+    const f = await setup(); await pending(f);
+    f.authority.process(f.socket);
+    f.socket.deliver(); await micro();
+    expect(f.socket.inbound[0]?.type).toBe("push-ok");
+    await remountView(f);
+    const replacement = await drop(f.socket);
+    await f.observerSocket.drain();
+    f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
+    f.authority.process(f.observerSocket); await f.observerSocket.drain();
+    f.authority.attach(replacement); await replacement.drain();
+    await f.authority.settle();
+    converged(f, "PhelloAB");
+    expect(f.session.firstAttachChoicePending()).toBe(false);
+  });
+
+  test("a failed remount rebase holds its complete text and sends no tail", async () => {
+    const f = await setup(); await pending(f);
+    await remountView(f);
+    f.authority.process(f.socket);
+    const map = ChangeSet.prototype.map;
+    const fail = vi.spyOn(ChangeSet.prototype, "map").mockImplementationOnce(() => { throw new Error("remount mapping refused"); });
+    f.socket.deliver(); await micro();
+    fail.mockImplementation(map);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    held(f, "helloAB");
+    expect(f.socket.pushes()).toHaveLength(1);
+    expect(f.authority.text.toString()).toBe("helloA");
+  });
+});
+
+describe("discarded save ownership", () => {
+  test("the wait reason follows the tab replaced while a save is pending", async () => {
+    const f = await setup(); await holdAfterRemount(f);
+    await reloadConflictedTab(); await micro();
+    const prior = readTab(f.tab.id)!;
+    const saving = saveTab(prior);
+    await micro();
+    enterPaneMode(); commitPaneMode(); await micro();
+    expect(readTab(f.tab.id)).not.toBe(prior);
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    expect(readTab(f.tab.id)!.saveError).toBe("Saving resumes when the server confirms or refuses the last sent edits.");
+    expect(isDirty(readTab(f.tab.id)!)).toBe(true);
+    expect(api.write).not.toHaveBeenCalled();
+  });
+
+  test("an equal recovered version answers incrementally without a snapshot", async () => {
+    const f = await setup("hello", 2);
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement);
+    expect(replacement.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
+    await replacement.drain();
+    append(f.view, "A"); await micro(); await f.authority.settle();
+    converged(f, "helloA");
+  });
+});
+
+describe("remount after an already applied peer update", () => {
+  test.each(["stale", "dial"] as const)("%s preserves a peer edit received before the old editor unmounted", async answer => {
+    const f = await setup();
+    f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
+    await pending(f);
+    f.authority.process(f.observerSocket);
+    f.socket.deliver(); await micro();
+    expect(text(f.view)).toBe("PhelloAB");
+    await remountView(f);
+    f.authority.process(f.socket);
+    if (answer === "dial") {
+      const replacement = await drop(f.socket);
+      f.authority.attach(replacement); await replacement.drain();
+    } else {
+      await f.socket.drain();
+    }
+    await f.authority.settle();
+    converged(f, "PhelloAB");
+    expect(f.session.firstAttachChoicePending()).toBe(false);
+  });
+});
+
+describe("unreadable remount base", () => {
+  test("an unreadable collab field during teardown holds the already-rebased local text", async () => {
+    const f = await setup();
+    f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
+    await pending(f);
+    f.authority.process(f.observerSocket);
+    f.socket.deliver(); await micro();
+    expect(text(f.view)).toBe("PhelloAB");
+    const state = f.view.state;
+    const read = state.field.bind(state);
+    const fieldRead = vi.spyOn(state, "field");
+    expect(getSyncedVersion(state)).toBe(1);
+    const collabField = fieldRead.mock.calls.at(-1)![0];
+    fieldRead.mockImplementation((field, require) => {
+      if (field === collabField) throw new Error("collab field unavailable during teardown");
+      return require === false ? read(field, false) : read(field);
+    });
+    await remountView(f);
+    fieldRead.mockRestore();
+    f.authority.process(f.socket);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect(f.session.firstAttachChoicePending()).toBe(true);
+    held(f, "PhelloAB");
+    expect(f.socket.pushes()).toHaveLength(1);
+    expect(f.authority.text.toString()).toBe("Phello");
+  });
+});
+
+describe("judgment transaction construction", () => {
+  test("a throwing editor transaction during the dry run leaves snapshot recovery able to confirm the prefix", async () => {
+    const f = await setup(); await pending(f);
+    let armed = false;
+    let throws = 0;
+    f.view.dispatch({ effects: StateEffect.appendConfig.of(EditorState.transactionExtender.of(() => {
+      if (armed) { armed = false; throws++; throw new Error("editor rejected the catch-up transaction"); }
+      return null;
+    })) });
+    f.authority.process(f.socket); f.authority.flush();
+    const replacement = await drop(f.socket);
+    f.authority.attach(replacement);
+    armed = true;
+    await replacement.drain();
+    expect(throws).toBe(1);
+    expect(last()).not.toBe(replacement);
+    expect(new URL(last().url).searchParams.has("version")).toBe(false);
+    held(f, "helloAB");
+    f.authority.attach(last(), true); await last().drain();
+    await f.authority.settle();
+    converged(f, "helloAB");
+    expect(f.session.firstAttachChoicePending()).toBe(false);
   });
 });
