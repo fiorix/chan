@@ -329,7 +329,13 @@ fn native_vocabulary(
 ) -> NativeVocabulary {
     #[cfg(feature = "diagnostic-log")]
     if let Some(navigation_ms) = first_paint_ms {
-        if window.label() == "main" {
+        if window.label() == "main"
+            && app.try_state::<Arc<AppState>>().is_some_and(|state| {
+                window
+                    .url()
+                    .is_ok_and(|url| is_loopback_launcher_page(state.inner(), &url))
+            })
+        {
             tracing::info!(
                 target: "chan_mobile::timing",
                 stage = "launcher.first_paint",
