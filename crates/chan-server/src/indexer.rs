@@ -626,6 +626,69 @@ static COORDINATOR_PASS_PAUSES: std::sync::OnceLock<
     Mutex<HashMap<std::path::PathBuf, CoordinatorPassPause>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(test)]
+static COORDINATOR_AFTER_FINISH_PAUSES: std::sync::OnceLock<
+    Mutex<HashMap<std::path::PathBuf, CoordinatorAfterFinishPause>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+struct CoordinatorAfterFinishPause {
+    outcome: RecoveryOutcome,
+    pause: CoordinatorPassPause,
+}
+
+#[cfg(test)]
+fn arm_coordinator_after_finish_pause(
+    root: std::path::PathBuf,
+    outcome: RecoveryOutcome,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let previous = COORDINATOR_AFTER_FINISH_PAUSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            root,
+            CoordinatorAfterFinishPause {
+                outcome,
+                pause: CoordinatorPassPause {
+                    reached: reached_tx,
+                    release: release_rx,
+                },
+            },
+        );
+    assert!(
+        previous.is_none(),
+        "coordinator after-finish pause already armed"
+    );
+    (reached_rx, release_tx)
+}
+
+#[cfg(test)]
+fn coordinator_after_finish_pause(root: &std::path::Path, outcome: RecoveryOutcome) {
+    let mut pauses = COORDINATOR_AFTER_FINISH_PAUSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    let pause = if pauses
+        .get(root)
+        .is_some_and(|pause| pause.outcome == outcome)
+    {
+        pauses.remove(root)
+    } else {
+        None
+    };
+    drop(pauses);
+    if let Some(pause) = pause {
+        let _ = pause.pause.reached.send(());
+        let _ = pause.pause.release.recv();
+    }
+}
+
 /// Hold the next coordinator pass over `root` on the blocking pool, after it
 /// is claimed and before its action runs, until the returned sender releases
 /// it (or is dropped). The receiver hears when the pass reaches the hold.
@@ -849,6 +912,35 @@ fn spawn_coordinator(
                 let Some(workspace_w) = workspace.upgrade() else {
                     return;
                 };
+                required_generation = drain_required_generation(&mut rx, required_generation);
+                let before = workspace_w.recovery_status();
+                let final_pass = before.pending.is_none()
+                    && before
+                        .active
+                        .is_some_and(|active| active.generation >= required_generation);
+                // A ready generation must never expose the prior pass's Building
+                // or Error status. Publish the terminal status before finish_recovery
+                // makes that generation ready.
+                let final_status_published = match (&result, outcome) {
+                    (Ok(RecoveryPassResult::Complete), RecoveryOutcome::Complete)
+                    | (
+                        Ok(RecoveryPassResult::ReportRefreshFailed(_)),
+                        RecoveryOutcome::CompleteWithReportRefreshOwed,
+                    ) if final_pass => {
+                        set_idle(&workspace_w, &shared);
+                        true
+                    }
+                    (Ok(RecoveryPassResult::ActionFailed(error)), RecoveryOutcome::Failed) => {
+                        let message = action_error_message(error);
+                        if full_rebuild {
+                            tracing::warn!(%message, "indexer: full rebuild failed for this pass");
+                            *shared.final_failure.lock().unwrap() = Some(message.clone());
+                        }
+                        *shared.status.lock().unwrap() = IndexStatus::Error { message };
+                        true
+                    }
+                    _ => false,
+                };
                 let finished = match claim {
                     Some(claim) => claim.finish(&workspace_w, outcome),
                     // The run panicked or never started, and dropping its
@@ -864,6 +956,8 @@ fn spawn_coordinator(
                         break;
                     }
                 };
+                #[cfg(test)]
+                coordinator_after_finish_pause(workspace_w.root(), outcome);
                 if full_rebuild {
                     next_start_at = Instant::now() + cooldown;
                 }
@@ -894,7 +988,9 @@ fn spawn_coordinator(
                         if recovery.is_ready()
                             && recovery.completed_generation >= required_generation
                         {
-                            reconcile_idle(&workspace, &shared);
+                            if !final_status_published {
+                                reconcile_idle(&workspace, &shared);
+                            }
                         } else {
                             mark_coalesced_rebuild(&shared.telemetry);
                             *shared.status.lock().unwrap() = IndexStatus::Building {
@@ -911,12 +1007,10 @@ fn spawn_coordinator(
                         }
                     }
                     Ok(RecoveryPassResult::ActionFailed(error)) => {
-                        let message = action_error_message(error);
-                        if full_rebuild && action_failure_is_final(error) {
-                            tracing::warn!(%message, "indexer: full rebuild failed for this pass");
-                            *shared.final_failure.lock().unwrap() = Some(message.clone());
+                        if !final_status_published {
+                            let message = action_error_message(error);
+                            *shared.status.lock().unwrap() = IndexStatus::Error { message };
                         }
-                        *shared.status.lock().unwrap() = IndexStatus::Error { message };
                     }
                     Ok(RecoveryPassResult::ReportRefreshFailed(error)) => {
                         tracing::warn!(
@@ -926,7 +1020,9 @@ fn spawn_coordinator(
                             "persisted report refresh failed"
                         );
                         if recovery.is_ready() {
-                            reconcile_idle(&workspace, &shared);
+                            if !final_status_published {
+                                reconcile_idle(&workspace, &shared);
+                            }
                         } else {
                             *shared.status.lock().unwrap() = IndexStatus::Error {
                                 message: error.to_string(),
@@ -2183,6 +2279,10 @@ mod tests {
         let cancel = shared.cancel.clone();
         let (pass_tx, mut pass_rx) = tokio::sync::mpsc::unbounded_channel();
         arm_coordinator_refresh_failure(canonical_root.clone(), pass_tx);
+        let (finished, release) = arm_coordinator_after_finish_pause(
+            canonical_root.clone(),
+            RecoveryOutcome::CompleteWithReportRefreshOwed,
+        );
         let (tx, rx) = mpsc::unbounded_channel::<WorkspaceGeneration>();
         let coordinator = spawn_coordinator(
             Arc::downgrade(&workspace),
@@ -2192,6 +2292,21 @@ mod tests {
             Duration::from_millis(10),
         );
         tx.send(required).unwrap();
+        tokio::task::spawn_blocking(move || finished.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the refresh-owed pass did not finish");
+        let recovery = workspace.recovery_status();
+        let status_at_finish = status.lock().unwrap().clone();
+        release.send(()).unwrap();
+        assert!(
+            recovery.is_ready() && recovery.completed_generation >= required,
+            "the refresh-owed generation was not complete at the pause: {recovery:?}"
+        );
+        assert!(
+            matches!(&status_at_finish, IndexStatus::Idle { .. }),
+            "the refresh-owed pass left a ready generation with {status_at_finish:?}"
+        );
 
         let observed = tokio::time::timeout(CONVERGENCE_BUDGET, async {
             loop {
@@ -3958,8 +4073,25 @@ mod tests {
             cooldown,
         );
 
+        let (failed_finished, failed_release) =
+            arm_coordinator_after_finish_pause(root.clone(), RecoveryOutcome::Failed);
         let first = workspace.request_recovery(RecoveryAction::FullRebuild);
         tx.send(first).unwrap();
+        tokio::task::spawn_blocking(move || failed_finished.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the failed pass did not finish");
+        let failed_recovery = workspace.recovery_status();
+        let failed_status = status.lock().unwrap().clone();
+        failed_release.send(()).unwrap();
+        assert!(
+            failed_recovery.is_ready() && failed_recovery.completed_generation >= first,
+            "the failed generation was not complete at the pause: {failed_recovery:?}"
+        );
+        assert!(
+            matches!(&failed_status, IndexStatus::Error { message } if message.contains("Excluded directories")),
+            "the failed pass left a ready generation with {failed_status:?}"
+        );
         let message = next_error(&status).await;
         assert!(message.contains("Excluded directories"), "{message}");
         let recovery = workspace.recovery_status();
@@ -4000,16 +4132,27 @@ mod tests {
 
         take_coordinator_refresh_failure(&root);
         drop(limit);
+        let (finished, release) =
+            arm_coordinator_after_finish_pause(root.clone(), RecoveryOutcome::Complete);
         let third = workspace.request_recovery(RecoveryAction::FullRebuild);
         tx.send(third).unwrap();
-        await_generation(&workspace, third).await;
+        tokio::task::spawn_blocking(move || finished.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the third pass did not finish");
+        let recovery = workspace.recovery_status();
+        let status_at_finish = status.lock().unwrap().clone();
+        release.send(()).unwrap();
+        assert!(
+            recovery.is_ready() && recovery.completed_generation >= third,
+            "the third generation was not complete at the pause: {recovery:?}"
+        );
         assert!(
             matches!(
-                &*status.lock().unwrap(),
+                &status_at_finish,
                 IndexStatus::Idle { indexed_docs, .. } if *indexed_docs >= 3
             ),
-            "a rebuild under the cap did not build: {:?}",
-            status.lock().unwrap()
+            "a rebuild under the cap did not build: {status_at_finish:?}"
         );
 
         drop(tx);
