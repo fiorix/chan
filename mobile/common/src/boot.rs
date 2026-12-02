@@ -47,9 +47,8 @@ pub fn run(
                 .platform
                 .set(platform)
                 .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
-            let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind())
+            let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind_for_mobile())
                 .map_err(std::io::Error::other)?;
-            fabric.set_proxy_loopback_allowed(false);
             let prepared = {
                 let mut store = state_for_setup.store.lock().unwrap();
                 let mut config = store.get()?;

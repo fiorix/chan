@@ -1469,6 +1469,130 @@ mod tests {
         assert!(!tracker.observe(&timeout(), start + Duration::from_millis(5500)));
     }
 
+    async fn proxy_loopback_status(
+        fabric: &crate::wireguard::Fabric,
+        target: std::net::SocketAddr,
+    ) -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut client = tokio::net::TcpStream::connect(fabric.address())
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::BufReader::new(client).read_line(&mut status_line),
+        )
+        .await
+        .expect("proxy response timed out")
+        .expect("proxy closed before a status line");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse()
+            .expect("numeric HTTP status")
+    }
+
+    #[tokio::test]
+    async fn proxy_loopback_gate_follows_boot_proof_and_suspend() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = target.accept().await.unwrap();
+                let mut request = [0; 256];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::Fabric::bind_for_mobile().await.unwrap();
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 403);
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 200);
+        suspend_mobile(app.handle()).unwrap();
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 403);
+        let ticket = foreground_resume_ticket(app.handle()).unwrap();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Complete
+        );
+        assert!(state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 200);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_restart_requires_a_second_identity_proof() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::Ordering;
+
+        for (post_restart, expected) in [
+            (Ok(false), "identity is still unproven"),
+            (Err(ErrorKind::WouldBlock), "operation would block"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(crate::AppState::with_store(store));
+            let fabric = crate::wireguard::Fabric::bind_for_mobile().await.unwrap();
+            state
+                .gateway_manager
+                .fabric
+                .set(Arc::clone(&fabric))
+                .ok()
+                .unwrap();
+            let app = crate::runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            fabric.queue_proxy_probe_for_test(Ok(false));
+            fabric.queue_proxy_probe_for_test(post_restart);
+
+            let error = restart_listeners(app.handle(), &state).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(state.last_listener_restart.lock().unwrap().0.is_some());
+            assert!(!state.listeners_proved.load(Ordering::Acquire));
+            assert_eq!(
+                proxy_loopback_status(&fabric, "127.0.0.1:9".parse().unwrap()).await,
+                403
+            );
+            assert!(fabric.probe_proxy_listener().await.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn unknown_proxy_proof_parks_remote_page_and_recovery_reopens_launcher() {
         use std::io::ErrorKind;
@@ -2227,7 +2351,8 @@ mod tests {
             )));
             let state = Arc::new(crate::AppState::with_store(store));
             let fabric = crate::wireguard::tests::fabric().await;
-            fabric.release_seams.store(true, Ordering::Release);
+            fabric.probe_unavailable.store(true, Ordering::Release);
+            fabric.refresh_unavailable.store(true, Ordering::Release);
             state
                 .gateway_manager
                 .fabric
@@ -2278,6 +2403,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn simulated_absent_tunnel_refresh_does_not_require_a_handshake() {
+        assert_ready_without_refresh(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_shape_proves_proxy_and_reports_ready_without_refresh() {
+        assert_ready_without_refresh(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_ready_without_refresh(probe_available: bool) {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::Ordering;
@@ -2289,7 +2425,12 @@ mod tests {
         )));
         let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
         let fabric = crate::wireguard::tests::fabric().await;
-        fabric.release_seams.store(true, Ordering::Release);
+        fabric
+            .probe_unavailable
+            .store(!probe_available, Ordering::Release);
+        fabric.refresh_unavailable.store(true, Ordering::Release);
+        assert_eq!(fabric.can_probe_proxy_listener(), probe_available);
+        assert!(!fabric.can_refresh_tunnels());
         state
             .gateway_manager
             .fabric
@@ -2365,6 +2506,7 @@ mod tests {
         .await
         .expect("unchecked tunnel does not stall application recovery");
         assert_eq!(main.url().unwrap(), home);
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
         assert!(fabric
             .view("gw-release-seam")

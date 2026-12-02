@@ -443,7 +443,9 @@ pub(crate) struct Fabric {
     #[cfg(test)]
     pub(crate) fail_refresh: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    pub(crate) release_seams: std::sync::atomic::AtomicBool,
+    pub(crate) probe_unavailable: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) refresh_unavailable: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -469,12 +471,21 @@ impl Fabric {
             #[cfg(test)]
             fail_refresh: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            release_seams: std::sync::atomic::AtomicBool::new(false),
+            probe_unavailable: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refresh_unavailable: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             on_suspend: Mutex::new(None),
             #[cfg(test)]
             proxy_probe_answers: Mutex::new(std::collections::VecDeque::new()),
         }))
+    }
+
+    /// Keep loopback proxy requests closed until the phone proves its listener.
+    pub(crate) async fn bind_for_mobile() -> Result<Arc<Self>, String> {
+        let fabric = Self::bind().await?;
+        fabric.set_proxy_loopback_allowed(false);
+        Ok(fabric)
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
@@ -483,7 +494,7 @@ impl Fabric {
 
     pub(crate) fn can_probe_proxy_listener(&self) -> bool {
         #[cfg(test)]
-        return !self.release_seams.load(Ordering::Relaxed);
+        return !self.probe_unavailable.load(Ordering::Relaxed);
         #[cfg(not(test))]
         true
     }
@@ -818,7 +829,7 @@ impl Fabric {
 
     pub(crate) fn can_refresh_tunnels(&self) -> bool {
         #[cfg(test)]
-        return !self.release_seams.load(Ordering::Relaxed);
+        return !self.refresh_unavailable.load(Ordering::Relaxed);
         #[cfg(not(test))]
         false
     }
