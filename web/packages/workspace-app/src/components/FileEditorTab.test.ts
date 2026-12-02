@@ -11,6 +11,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import ConflictModal from "./ConflictModal.svelte";
 import Pane from "./Pane.svelte";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -21,6 +22,7 @@ import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { bufferKey, flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
+import * as editorBuffer from "../state/editorBuffer";
 import { assignOverride, clearOverride } from "../state/keymapOverrides.svelte";
 import { chordFor, SHORTCUTS } from "../state/shortcuts";
 import {
@@ -63,6 +65,7 @@ import {
   reloadTabFromDisk,
   saveTab,
   scheduleAutosave,
+  showFirstAttachConflict,
   setMode,
   setTabContent,
   type FileTab,
@@ -3090,17 +3093,58 @@ describe("document save notices", () => {
   beforeEach(() => { resetDocSyncForTests(); localStorage.setItem("chan.docsync", "0"); });
 
   test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
-    const tab = seat(fileTab({ content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } }));
-    if (fail) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+    const tab = seat(fileTab({ content: "base", saved: "base" }));
     const { target } = await render(tab);
-    expect(target.textContent).toContain("Your text differs from the server text. Automatic saving is paused.");
-    expect(target.textContent).not.toContain("Save confirmation is missing.");
-    expect(target.textContent).toContain("No recovery copy is available.");
-    await new Promise(resolve => setTimeout(resolve, 550)); await settle();
-    expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
-    tab.doc!.firstAttachChoice = false; await settle();
-    expect(target.textContent).not.toContain("No recovery copy is available.");
-    expect(target.textContent).not.toContain("Your text differs from the server text.");
+    vi.useFakeTimers();
+    try {
+      if (fail) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+      flushSync(() => {
+        tab.content = "local";
+        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
+      });
+      await tick();
+      expect(target.textContent).toContain("Your text differs from the server text. Automatic saving is paused.");
+      expect(target.textContent).not.toContain("Save confirmation is missing.");
+      expect(target.textContent).toContain("No recovery copy is available.");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(readEditorBuffer(tab.path)?.content ?? null).toBe(fail ? null : "local");
+      expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
+      flushSync(() => { tab.doc!.firstAttachChoice = false; });
+      expect(target.textContent).not.toContain("No recovery copy is available.");
+      expect(target.textContent).not.toContain("Your text differs from the server text.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a slow persistence effect clears both copy warnings after its write", async () => {
+    const modal = document.createElement("div");
+    document.body.append(modal);
+    mounted.push(mount(ConflictModal, { target: modal }));
+    const tab = seat(fileTab({ content: "base", saved: "base" }));
+    const { target } = await render(tab);
+    vi.useFakeTimers();
+    try {
+      const queueWrite = editorBuffer.queueBufferWrite;
+      vi.spyOn(editorBuffer, "queueBufferWrite").mockImplementation((...args) => {
+        // Model a busy render between the notice effect and persistence.
+        vi.advanceTimersByTime(20);
+        queueWrite(...args);
+      });
+      flushSync(() => {
+        tab.content = "local";
+        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
+        showFirstAttachConflict(tab);
+      });
+      await tick();
+      for (const surface of [target, modal]) expect(surface.textContent).toContain("No recovery copy is available.");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(readEditorBuffer(tab.path)?.content).toBe("local");
+      expect([target, modal].map(surface => surface.textContent?.includes("No recovery copy is available."))).toEqual([false, false]);
+    } finally {
+      dismissConflict();
+      vi.useRealTimers();
+    }
   });
 
   test("the silence banner and complete save sentence disappear with their state", async () => {

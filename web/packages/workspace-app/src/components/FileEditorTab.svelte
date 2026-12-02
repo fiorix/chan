@@ -347,9 +347,13 @@
     const content = tab.content;
     recoveryUnavailable = held && !hasCurrentRecoveryCopy(path, content);
     if (!held) return;
-    // Re-read after the existing 500 ms buffer debounce; this never writes storage.
-    const timer = setTimeout(() => { recoveryUnavailable = !hasCurrentRecoveryCopy(path, content); }, 510);
-    return () => clearTimeout(timer);
+    // Let this render queue its write before starting the readback delay.
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void tick().then(() => {
+      if (active) timer = setTimeout(() => { recoveryUnavailable = !hasCurrentRecoveryCopy(path, content); }, 510);
+    });
+    return () => { active = false; clearTimeout(timer); };
   });
 
   $effect(() => {

@@ -1,6 +1,7 @@
 <script lang="ts">
   // A tab choice, a retained disk conflict and a classic refusal replace
   // different text. Keep their explanations tied to those existing actions.
+  import { tick } from "svelte";
   import {
     conflictDialog,
     dismissConflict,
@@ -26,9 +27,13 @@
     const check = () => showing && (path === undefined || content === undefined || !hasCurrentRecoveryCopy(path, content));
     recoveryUnavailable = check();
     if (!showing) return;
-    // The held editor owns the 500 ms write; the dialog only checks its result.
-    const timer = setTimeout(() => { recoveryUnavailable = check(); }, 510);
-    return () => clearTimeout(timer);
+    // Let the held editor queue its write before starting the readback delay.
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void tick().then(() => {
+      if (active) timer = setTimeout(() => { recoveryUnavailable = check(); }, 510);
+    });
+    return () => { active = false; clearTimeout(timer); };
   });
 
   function onReload(): void { void reloadConflictedTab(); }
