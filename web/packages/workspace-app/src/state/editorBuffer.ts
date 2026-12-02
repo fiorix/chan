@@ -36,7 +36,8 @@
 ///
 /// Dirty or held mounts register by path so a clean sibling in this
 /// page cannot erase their recovery entry. Two dirty tabs still share
-/// one entry: the last writer wins. Other pages have separate registries.
+/// one entry: the last writer wins while present, then the newest remaining
+/// owner supplies its text. Other pages have separate registries.
 
 import { storageKeyPart } from "../api/fileIdentity";
 import { workspace } from "./workspace.svelte";
@@ -103,18 +104,21 @@ interface PendingWrite {
   timer: ReturnType<typeof setTimeout> | null;
 }
 const pendingWrites = new Map<string, PendingWrite>();
-const dirtyBufferOwners = new Map<string, Set<symbol>>();
+const dirtyBufferOwners = new Map<string, Map<symbol, string>>();
 
-/// A mount registers while dirty or held and unregisters on clean,
-/// path change or teardown. This protects only siblings in this page.
-export function setBufferOwnerDirty(key: string, owner: symbol, dirty: boolean): void {
-  const owners = dirtyBufferOwners.get(key);
-  if (dirty) {
-    if (owners) owners.add(owner);
-    else dirtyBufferOwners.set(key, new Set([owner]));
-  } else {
-    owners?.delete(owner);
-    if (owners?.size === 0) dirtyBufferOwners.delete(key);
+/// A mount registers its text while dirty or held and unregisters with null
+/// on clean, path change or teardown. Map order tracks the newest writer.
+export function setBufferOwnerContent(key: string, owner: symbol, content: string | null): void {
+  const owners = dirtyBufferOwners.get(key) ?? new Map<symbol, string>();
+  const removed = owners.delete(owner);
+  if (content !== null) {
+    owners.set(owner, content);
+    dirtyBufferOwners.set(key, owners);
+  } else if (owners.size === 0) {
+    dirtyBufferOwners.delete(key);
+  } else if (removed) {
+    const [remainingOwner, remainingContent] = [...owners].at(-1)!;
+    queueBufferWrite(key, remainingContent, key, remainingOwner);
   }
 }
 

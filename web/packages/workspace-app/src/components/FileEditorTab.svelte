@@ -14,7 +14,7 @@
     divergentBufferOrNull,
     hasDirtyBufferOwner,
     queueBufferWrite,
-    setBufferOwnerDirty,
+    setBufferOwnerContent,
     writeEditorBuffer,
     type EditorBuffer,
   } from "../state/editorBuffer";
@@ -382,7 +382,7 @@
     // this path; App.svelte's unload listeners flush instead.
     const path = tab.path;
     return () => {
-      setBufferOwnerDirty(path, bufferOwner, false);
+      setBufferOwnerContent(path, bufferOwner, null);
       cancelPendingBufferWrite(path, bufferOwner);
     };
   });
@@ -403,7 +403,7 @@
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
     const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true;
-    setBufferOwnerDirty(tab.path, bufferOwner, dirty);
+    setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
     if (!dirty) {
       cancelPendingBufferWrite(tab.path, bufferOwner);
       if (!hasDirtyBufferOwner(tab.path)) {
@@ -1290,8 +1290,9 @@
     <!-- The live session's authority and an external disk write both
          changed the same region: the server paused flushing and holds
          both sides. Not dismissable -- the divergence is real until
-         one side is picked (reload adopts the disk; keep-mine
-         overwrites it). Reuses the recovery-banner palette + layout. -->
+         one side is picked (Use disk text adopts the disk; Overwrite disk
+         writes the server's live document over the disk file). Reuses
+         the recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
         The live document and the file on disk differ. Writing the live document to disk is paused.

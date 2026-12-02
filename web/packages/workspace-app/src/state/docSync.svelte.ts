@@ -1096,14 +1096,8 @@ export class DocSession {
           if (frame.type === "flush" && frame !== f) throw new Error("incomplete end marker");
         }
       }
-      const accepted = sameUpdates(b.updates, updates.slice(0, b.updates.length));
-      // Another editor's different change at the base version refuses this
-      // batch. Its own changes under another id do not prove that refusal.
-      const refused = !accepted && updates.length > 0 &&
-        !updates.some(u => u.clientID.startsWith("$") || b.updates.some(sent => sent.clientID === u.clientID)) &&
-        !b.updates.every((sent, i) => updates[i] !== undefined && JSON.stringify(sent.changes) === JSON.stringify(updates[i]!.changes));
-      if (!accepted && !refused) throw new Error("unproved batch");
-      if (updates.slice(accepted ? b.updates.length : 0).some(u => b.updates.some(sent => sent.clientID === u.clientID))) {
+      if (!sameUpdates(b.updates, updates.slice(0, b.updates.length))) throw new Error("unproved batch");
+      if (updates.slice(b.updates.length).some(u => b.updates.some(sent => sent.clientID === u.clientID))) {
         throw new Error("unexpected own update beyond the sent batch");
       }
       receiveUpdates(this.view!.state, updates.map(u => ({ clientID: u.clientID, changes: ChangeSet.fromJSON(u.changes) })));
@@ -1163,6 +1157,9 @@ export class DocSession {
     }, DOC_ATTACH_TIMEOUT_MS);
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      if (this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON) {
+        this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
+      }
       // An editor with collab installed is attached on open, including on
       // a fresh redial. A resumed socket may have nothing to send; a fresh
       // one still needs its next snapshot before it owns saves.
@@ -1802,13 +1799,15 @@ export class DocSession {
           ? DOC_SAVE_SENTENCES.disconnected
           : this.serverDirty && !this.pushOutcomeUnresolved && !this.awaitingInitialSnapshot
             ? DOC_SAVE_SENTENCES.waitingForDisk
-            : DOC_SAVE_SENTENCES.checking;
+            : this.awaitingInitialSnapshot && !this.pushOutcomeUnresolved
+              ? DOC_SAVE_SENTENCES.disconnected
+              : DOC_SAVE_SENTENCES.checking;
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),
       firstAttachChoice: this.firstAttachChoice,
       choiceReason: this.firstAttachChoice ? this.choiceReason : undefined,
-      answerTimedOut: this.answerTimedOut,
+      answerTimedOut: this.answerTimedOut && !this.retryStopped,
       saveUnconfirmedReason,
     });
     if (this.tab.saveError?.startsWith("Save unconfirmed:")) this.tab.saveError = saveUnconfirmedReason;
@@ -1867,6 +1866,7 @@ export class DocSession {
     this.collabInstalled = false;
     this.cursors.clear();
     registry.delete(this.tabId);
+    if (this.pushOutcomeUnresolved) this.tab.saveError = DOC_SAVE_SENTENCES.stopped;
     setTabDocState(this.tab, null);
   }
 

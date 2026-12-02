@@ -9502,8 +9502,8 @@ export async function overwriteDiskConflict(tabId: string): Promise<void> {
     adoptConflictResolution(found.tab, response);
   } catch (e) {
     notify(
-      reportUncertainOutcome("Keeping your version", e, null) ??
-        `Keeping your version failed: ${(e as Error).message}`,
+      reportUncertainOutcome("Overwrite disk", e, null) ??
+        `Overwrite disk failed: ${(e as Error).message}`,
     );
   }
 }

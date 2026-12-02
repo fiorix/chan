@@ -209,7 +209,11 @@ sequenceDiagram
 
 ## Recovery records
 
-Unsaved editor content is mirrored, debounced, to localStorage under a key of the workspace root and the file path, with the id of the page load that wrote it. A tab id would not survive the reload the record exists for, and the root keeps two workspaces' same-named files apart. On mount, a record left by a different page load whose content differs from the file is offered in a banner; the user's own live edits remount without a reload and never see one. A record is retired once the file holds its content byte for byte. On a live drawing, Restore does not replace the board, which holds the authority's scene a peer may have changed since: it lays the record's newer elements and missing files over the scene as a local change and pushes them, and takes nothing of the record's appState, whose keys cannot be told from older values.
+Unsaved editor content is mirrored, debounced, to localStorage under a key of the workspace root and the file path, with the id of the page load that wrote it. A tab id would not survive the reload the record exists for, and the root keeps two workspaces' same-named files apart. On mount, a record left by a different page load whose content differs from the file is offered in a banner; the user's own live edits remount without a reload and never see one.
+
+A clean mounted tab retires the record only when no mounted sibling for that path is unsaved or held and no recovery offer remains. Each unsaved or held mount registers its latest text; when an owner becomes clean, closes or changes path, the newest remaining owner's text is queued for the shared record. Two unsaved tabs still share one record, with the last writer winning while it remains registered. This registry covers one page only; other windows have their own registries.
+
+On a live drawing, Restore does not replace the board, which holds the authority's scene a peer may have changed since: it lays the record's newer elements and missing files over the scene as a local change and pushes them, and takes nothing of the record's appState, whose keys cannot be told from older values.
 
 ## Slide decks
 

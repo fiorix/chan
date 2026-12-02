@@ -1571,7 +1571,7 @@ describe("document refusal and choice settlement", () => {
     const asked = { dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending() };
     await f.authority.settle();
     expect({ asked, ...settlementState(f) }).toEqual({ asked: { dialog: true, choice: true },
-      ...cleanSettlement("Phello"), writer: "helloA", dialog: true, choice: true, dirty: true, saveError: CHOICE });
+      ...cleanSettlement("Phello"), writer: "helloA", dialog: true, choice: true, dirty: true, saveError: CHOICE, state: "reconnecting" });
     expect(sockets.slice(2).flatMap(s => s.pushes())).toHaveLength(0);
   });
 
@@ -1604,6 +1604,7 @@ describe("document refusal and choice settlement", () => {
     const asked = conflictDialog.open;
     await f.authority.settle();
     expect({ asked, ...documents(f) }).toEqual({ asked: true, writer: "helloB", observer: "helloA", authority: "helloA" });
+    held(f, "helloB");
     expect(f.session.firstAttachChoicePending()).toBe(true);
     expect(sockets.slice(sockets.indexOf(next)).flatMap(s => s.pushes())).toHaveLength(0);
   });
