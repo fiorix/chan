@@ -63,6 +63,7 @@ import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
+  DOC_SAVE_SENTENCES,
   isClassicSaveRunning,
   flushTabEdits,
   clearUnresolvedLiveSave,
@@ -141,11 +142,11 @@ const DOC_CURSOR_THROTTLE_MS = 100;
 /// rejected loudly by the authority and the session degrades.
 const DOC_MAX_LEN = 2 * 1024 * 1024;
 
-const WAITING_FOR_EDITOR_REASON = "Waiting for this editor to attach before saving.";
-const FIRST_ATTACH_CHOICE_REASON = "Saving paused: choose which text to keep.";
-const FIRST_ATTACH_RECONNECT_REASON = "Saving paused: reconnect before overwriting the server text.";
-const FIRST_ATTACH_WAIT_REASON = "Overwrite waits for the server to confirm or refuse the last sent edits.";
-const DISCARDED_PUSH_REASON = "Saving resumes when the server confirms or refuses the last sent edits.";
+const WAITING_FOR_EDITOR_REASON = DOC_SAVE_SENTENCES.waitingForEditor;
+const FIRST_ATTACH_CHOICE_REASON = DOC_SAVE_SENTENCES.choosing;
+const FIRST_ATTACH_RECONNECT_REASON = DOC_SAVE_SENTENCES.overwriteOffline;
+const FIRST_ATTACH_WAIT_REASON = DOC_SAVE_SENTENCES.overwriteWaiting;
+const DISCARDED_PUSH_REASON = DOC_SAVE_SENTENCES.discardedWaiting;
 
 /// Capability probe: the FIRST doc-ws connect that closes before any
 /// frame latches "unsupported" module-wide, so an old server costs one
@@ -1196,7 +1197,7 @@ export class DocSession {
             }
             this.degrade();
             if (doubtful) this.onSocketClosed();
-            if (doubtful) this.tab.saveError = "Save unconfirmed: reconnecting after the server did not answer.";
+            if (doubtful) this.tab.saveError = DOC_SAVE_SENTENCES.timedOut;
             this.mirror();
           }, DOC_SNAPSHOT_TIMEOUT_MS);
         }
@@ -1794,14 +1795,14 @@ export class DocSession {
   private mirror(): void {
     if (this.closedByUs) return;
     const saveUnconfirmedReason = this.retryStopped
-      ? "Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab."
+      ? DOC_SAVE_SENTENCES.stopped
       : this.answerTimedOut
-        ? "Save unconfirmed: reconnecting after the server did not answer."
+        ? DOC_SAVE_SENTENCES.timedOut
         : this.ws === null
-          ? "Save unconfirmed: reconnecting. Your text is still in this tab."
+          ? DOC_SAVE_SENTENCES.disconnected
           : this.serverDirty && !this.pushOutcomeUnresolved && !this.awaitingInitialSnapshot
-            ? "Save unconfirmed: waiting for the server to write the document to disk."
-            : "Save unconfirmed: checking whether the last sent edits reached the server.";
+            ? DOC_SAVE_SENTENCES.waitingForDisk
+            : DOC_SAVE_SENTENCES.checking;
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),

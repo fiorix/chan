@@ -3,7 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
-  import { conflictDialog, DOC_CHOICE_COPY, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy } from "../state/tabs.svelte";
+  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -478,15 +478,13 @@
   /// write (its confirmed text counts as saved, so the tab is clean).
   const notSaved = $derived(
     tab.diskConflicted && !tab.doc?.firstAttachChoice
-      ? "Not saved to disk: the live document conflicts with the disk file."
+      ? DOC_SAVE_SENTENCES.diskConflict
       : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
-        ? "Not saved: the file changed before this save."
+        ? DOC_SAVE_SENTENCES.classicRefusal
         : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
 
-  const saveLine = $derived(notSaved === null ? null
-    : /^(Save unconfirmed:|Saving paused:|Not saved:|Not saved to disk:|Overwrite waits |Saving resumes |Waiting for this editor )/.test(notSaved)
-      ? notSaved : `${notSaved.startsWith("the server could not write it (") ? "Not saved to disk" : "Not saved"}: ${notSaved}`);
+  const saveLine = $derived(notSaved === null ? null : formatSaveErrorLine(notSaved));
 
   /// 0-indexed source line under the caret. Workspaces the outline's
   /// active-heading marker (Google-Docs-style "you are here" bar

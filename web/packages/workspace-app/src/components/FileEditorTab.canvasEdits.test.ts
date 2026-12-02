@@ -1383,7 +1383,7 @@ describe("a live drawing", () => {
     }).toEqual({
       mounted: true,
       buffer: true,
-      reason: "Save unconfirmed: checking whether the last sent edits reached the server.",
+      reason: "Not saved: the previous live push has not been confirmed",
       fatal: null,
       dirty: true,
       pushes: 1,

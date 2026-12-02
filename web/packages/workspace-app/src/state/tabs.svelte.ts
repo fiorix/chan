@@ -261,6 +261,29 @@ export type DocSyncStatus =
 
 export type DocChoiceReason = "first_attach" | "unconfirmed" | "combine" | "commit";
 
+/// Complete save sentences are shared by their producers and every wrapper.
+export const DOC_SAVE_SENTENCES = {
+  waitingForEditor: "Waiting for this editor to attach before saving.",
+  choosing: "Saving paused: choose which text to keep.",
+  overwriteOffline: "Saving paused: reconnect before overwriting the server text.",
+  overwriteWaiting: "Overwrite waits for the server to confirm or refuse the last sent edits.",
+  discardedWaiting: "Saving resumes when the server confirms or refuses the last sent edits.",
+  checking: "Save unconfirmed: checking whether the last sent edits reached the server.",
+  disconnected: "Save unconfirmed: reconnecting. Your text is still in this tab.",
+  timedOut: "Save unconfirmed: reconnecting after the server did not answer.",
+  stopped: "Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab.",
+  waitingForDisk: "Save unconfirmed: waiting for the server to write the document to disk.",
+  diskConflict: "Not saved to disk: the live document conflicts with the disk file.",
+  classicRefusal: "Not saved: the file changed before this save.",
+} as const;
+const completeSaveSentences = new Set<string>(Object.values(DOC_SAVE_SENTENCES));
+
+export function formatSaveErrorLine(reason: string): string {
+  if (completeSaveSentences.has(reason)) return reason;
+  const prefix = reason.startsWith("the server could not write it (") ? "Not saved to disk" : "Not saved";
+  return `${prefix}: ${reason}`;
+}
+
 export const DOC_CHOICE_COPY = {
   first_attach: {
     banner: "Your text differs from the server text. Automatic saving is paused.",
@@ -3479,13 +3502,19 @@ function closeRisk(t: Tab): "live-terminal" | null {
   return null;
 }
 
+function namedSaveError(t: FileTab, reason: string | null | undefined): string {
+  return typeof reason === "string" && completeSaveSentences.has(reason)
+    ? `${tabLabel(t)}: ${reason}`
+    : `${tabLabel(t)} was not saved because ${reason}.`;
+}
+
 /// What a close tells the user of the tabs whose save was refused, file
 /// names first, one reason when there is one tab.
 function notSavedSentence(refused: FileTab[]): string {
   if (refused.length === 1) {
     const t = refused[0]!;
     const reason = t.fileMissing ? "its file was moved or deleted" : t.saveError;
-    return `${tabLabel(t)} was not saved because ${reason}. Its changes will be lost.`;
+    return `${namedSaveError(t, reason)} Its changes will be lost.`;
   }
   const names = refused.map((t) => tabLabel(t));
   const last = names.pop()!;
@@ -4469,7 +4498,7 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
   }
   const live = liveFileTabById(tab.id) ?? tab;
   if (!isDirty(live)) return true;
-  if (live.saveError) notify(`${tabLabel(live)} was not saved because ${live.saveError}.`);
+  if (live.saveError) notify(namedSaveError(live, live.saveError));
   else notify(`${tabLabel(live)} was not saved because ${unsavedReason(held)}.`);
   return false;
 }
@@ -6551,7 +6580,7 @@ export type DocSaveDelegate = (
 
 export type PushSettlement = "settled" | "unresolved";
 
-const UNRESOLVED_LIVE_PUSH_REASON = "Save unconfirmed: checking whether the last sent edits reached the server.";
+const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
 
 /// Preserve a save refusal on the tab object the layout holds now. A move
 /// can replace it while the flush and settle bounds are running.
@@ -6567,7 +6596,7 @@ export function clearUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = false;
   live.unresolvedLiveSave = false;
-  if (live.saveError?.startsWith("Save unconfirmed:")) live.saveError = null;
+  if (live.saveError === UNRESOLVED_LIVE_PUSH_REASON || live.saveError?.startsWith("Save unconfirmed:")) live.saveError = null;
 }
 
 /// One live-session kind's whole integration with the classic save path.
