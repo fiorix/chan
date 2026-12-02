@@ -27,7 +27,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [fusemode]: v0.137.0/the-appimages-environment-fixes-are-unread-in-fuse-mode.md
 [conpty]: done/a-ghostty-terminal-on-a-windows-pty-pulls-history-into-the-screen-when-it-grows-taller.md
 [pillcover]: done/the-index-status-pill-covers-a-terminal-notices-dismiss-button.md
-[winclaimread]: v0.137.0/the-windows-claims-two-account-and-compatibility-readings.md
+[winclaimread]: v0.138.0/the-windows-claims-two-account-and-compatibility-readings.md
 [tlswin]: done/the-tls-rows-windows-trust-readings.md
 [termredproofs]: done/the-terminal-regression-browser-checks-red-proofs.md
 [exitedtry]: done/the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited.md
@@ -61,6 +61,11 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [resume7577]: v0.138.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
 [phonerefresh]: v0.138.0/a-page-on-the-phone-apps-cannot-be-refreshed.md
 [phonetunnel]: v0.138.0/cs-tunnel-does-not-reach-the-phone-apps.md
+[phonerefreshcall]: v0.138.0/the-phone-apps-do-not-call-the-tunnel-refresh-after-a-wake.md
+[phonehardening]: v0.138.0/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md
+[portalwebview]: v0.138.0/the-portals-older-android-webview-cannot-run-workspace-pages.md
+[tauriinit]: v0.138.0/android-runs-taurus-init-scripts-twice-on-the-loopback-launcher.md
+[winhandoffsid]: v0.138.0/the-windows-handoffs-account-check-reads-the-pipes-pid.md
 [wgmacwait]: v0.137.0/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: v0.137.0/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: v0.137.0/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -91,7 +96,6 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [a cs command takes its terminal's focus][csfocus] | not started | build |
 | [the app terminal's xterm-era scaffolding][termwrites] | not started | later |
 | [the AppImage is unread in FUSE mode][fusemode] | read in part | later |
-| [the Windows claim's installed readings][winclaimread] | part read | later |
 | [a WireGuard test times out on macOS][wgmacwait] | not started | build |
 | [the Makefile runs any tauri-cli version][clipin] | not started | build |
 | [the iOS targets run a bare cargo tauri][iostauri] | not started | build |
@@ -109,6 +113,12 @@ Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out o
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [a page on the phone apps cannot be refreshed][phonerefresh] | not started | read |
 | [`cs tunnel` does not reach the phone apps][phonetunnel] | not started | read |
+| [the Windows claim's installed readings][winclaimread] | part read | continue |
+| [the phone apps do not call the tunnel refresh after a wake][phonerefreshcall] | not started | build |
+| [the phone apps keep debug surfaces and wide permissions in release builds][phonehardening] | not started | design |
+| [the Portal's older Android WebView cannot run workspace pages][portalwebview] | not started | read |
+| [Android runs Tauri's init scripts twice on the loopback launcher][tauriinit] | not started | read |
+| [the Windows handoff's account check reads the pipe's PID][winhandoffsid] | not started | design |
 
 
 ## Completed
