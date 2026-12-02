@@ -540,6 +540,7 @@ describe("the reconnect overlay", () => {
   });
 
   test("the cover overlay uses a darker scrim without backdrop-filter blur", () => {
+    // jsdom applies no component CSS; pin the unblurred scrim contract.
     const source = readFileSync("src/components/DisconnectOverlay.svelte", "utf8");
     expect(source).not.toMatch(/backdrop-filter\s*:/);
     expect(source).toMatch(/\.overlay\s*\{[^}]*background:\s*rgba\(0,\s*0,\s*0,\s*0\.62\);/s);
