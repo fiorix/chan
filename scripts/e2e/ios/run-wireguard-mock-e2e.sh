@@ -148,7 +148,7 @@ if [ "$MODE" = "s5" ]; then
 fi
 
 node "$SCRIPT_DIR/mock-gateway.mjs" \
-    "${MOCK_ARGS[@]}" \
+    "${MOCK_ARGS[@]+"${MOCK_ARGS[@]}"}" \
     >"$WORK/mock-gateway.log" 2>&1 &
 MOCK_PID="$!"
 

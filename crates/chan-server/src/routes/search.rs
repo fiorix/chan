@@ -317,11 +317,14 @@ pub async fn api_index_status(State(state): State<Arc<AppState>>) -> Response {
         Err(error) => return err_state(&error),
     };
     match state.try_indexer() {
-        Ok(indexer) => Json(IndexStatusResponse {
-            status: indexer.snapshot(),
-            readiness: workspace.readiness(),
-        })
-        .into_response(),
+        Ok(indexer) => {
+            let readiness = workspace.readiness();
+            Json(IndexStatusResponse {
+                status: indexer.snapshot(),
+                readiness,
+            })
+            .into_response()
+        }
         Err(error) => err_state(&error),
     }
 }
@@ -385,6 +388,7 @@ pub async fn api_indexing_state(
         Ok(indexer) => indexer,
         Err(e) => return err_state(&e),
     };
+    let readiness = workspace.readiness();
     let status = indexer.snapshot();
     // The embed sweep reaches Idle{embedding:Some} (BM25 committed, vectors
     // still flushing) with the chip's per-file label, which names a file
@@ -393,7 +397,6 @@ pub async fn api_indexing_state(
     // is_embedding_sweep).
     let embed_sweep = is_embedding_sweep(&status);
     let current_file = current_index_file(status);
-    let readiness = workspace.readiness();
     blocking_response("indexing state", move || {
         let entries = match fs_ops::list_tree_filtered(workspace.root(), workspace.walk_filter()) {
             Ok(entries) => entries,

@@ -25,7 +25,7 @@ import { allCommands } from "./state/commands";
 import { closeConfirmState, resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
-import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, clearRemoteApplyEmptyWindow, flushSessionSaveOnExit, isWindowDiscardedByLibrary, onWatchEvent, scheduleSessionSave, searchPanel, ui } from "./state/store.svelte";
+import { __testResetHashWriteBudget, __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, clearRemoteApplyEmptyWindow, flushSessionSaveOnExit, isWindowDiscardedByLibrary, onWatchEvent, persistStateToHash, scheduleSessionSave, searchPanel, ui } from "./state/store.svelte";
 import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab } from "./state/tabs.svelte";
 import { resetConnectionHealthForTests } from "./state/connectionHealth.svelte";
 import { __resetWindowLifecycle, windowLifecycle } from "./state/windowLifecycle.svelte";
@@ -46,6 +46,7 @@ async function drain(): Promise<void> {
 beforeEach(() => {
   failure = true;
   navigationAnswer = null;
+  __testResetHashWriteBudget();
   __testResetSessionDiscarded();
   __testResetSessionWrites();
   nativeCloses = 0;
@@ -203,6 +204,15 @@ describe("discard and failed-close ordering", () => {
 
   test.each(["before", "after"])("a library discard %s the failed close answer permanently stops saving", async (order) => {
     await mountRecordedWindow();
+    // A busy tab can use the history budget before its close; cleanup must
+    // still remove the old layout immediately even while time is stopped.
+    const now = performance.now();
+    vi.spyOn(performance, "now").mockReturnValue(now);
+    for (let i = 0; i < 90; i++) {
+      layout.focusColor = i % 2 === 0 ? "green" : "blue";
+      persistStateToHash();
+    }
+    expect(new URLSearchParams(window.location.hash.slice(1)).has("s")).toBe(true);
     let answer!: () => void;
     navigationAnswer = new Promise((resolve) => { answer = resolve; });
     hostCommand("app.window.close");
