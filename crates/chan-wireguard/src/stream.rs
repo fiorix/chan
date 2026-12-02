@@ -15,9 +15,11 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
+use smoltcp::time::Duration as StackDuration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::stack::Shared;
@@ -69,6 +71,41 @@ impl Stream {
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
+
+    /// Enable TCP keepalive probes and an inactivity timeout on this stream's
+    /// socket, waking the tunnel driver so the timers take effect at once.
+    pub(crate) fn set_keepalive(&self, interval: Duration, timeout: Duration) {
+        let mut stack = self.shared.stack.lock();
+        if stack.closed {
+            return;
+        }
+        let socket = stack.sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.set_keep_alive(Some(to_stack_duration(interval)));
+        socket.set_timeout(Some(to_stack_duration(timeout)));
+        drop(stack);
+        self.shared.kick();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keepalive_for_test(&self) -> (Option<Duration>, Option<Duration>) {
+        let stack = self.shared.stack.lock();
+        if stack.closed {
+            return (None, None);
+        }
+        let socket = stack.sockets.get::<tcp::Socket>(self.handle);
+        (
+            socket
+                .keep_alive()
+                .map(|d| Duration::from_micros(d.total_micros())),
+            socket
+                .timeout()
+                .map(|d| Duration::from_micros(d.total_micros())),
+        )
+    }
+}
+
+fn to_stack_duration(duration: Duration) -> StackDuration {
+    StackDuration::from_micros(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))
 }
 
 impl AsyncRead for Stream {
