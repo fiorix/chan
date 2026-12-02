@@ -453,7 +453,7 @@ pub(crate) struct Fabric {
 }
 
 impl Fabric {
-    pub(crate) async fn bind() -> Result<Arc<Self>, String> {
+    async fn bind_open() -> Result<Arc<Self>, String> {
         let proxy = ConnectProxy::bind_routed_with_loopback_bypass(
             Vec::new(),
             "127.0.0.1:0".parse().expect("loopback socket"),
@@ -481,9 +481,14 @@ impl Fabric {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn bind() -> Result<Arc<Self>, String> {
+        Self::bind_open().await
+    }
+
     /// Keep loopback proxy requests closed until the phone proves its listener.
     pub(crate) async fn bind_for_mobile() -> Result<Arc<Self>, String> {
-        let fabric = Self::bind().await?;
+        let fabric = Self::bind_open().await?;
         fabric.set_proxy_loopback_allowed(false);
         Ok(fabric)
     }
