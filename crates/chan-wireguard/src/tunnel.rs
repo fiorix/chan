@@ -9,7 +9,7 @@
 //! current endpoint sit under a second lock, held for one call at a time,
 //! so the status read never waits on a poll.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -121,6 +121,7 @@ struct Resolution {
 struct DriverProgress {
     ticks: u64,
     initiator_handshakes: u64,
+    initiations_sent: u64,
     refreshes_started: u64,
     syn_packets: u64,
     stack_idle: bool,
@@ -132,6 +133,7 @@ impl DriverProgress {
         Self {
             ticks: 0,
             initiator_handshakes: 0,
+            initiations_sent: 0,
             refreshes_started: 0,
             syn_packets: 0,
             stack_idle: true,
@@ -152,6 +154,10 @@ struct Inner {
     progress: watch::Receiver<DriverProgress>,
     #[cfg(test)]
     defer_test_tx: mpsc::UnboundedSender<DeferredInitiation>,
+    #[cfg(test)]
+    defer_on_refresh_test_tx: mpsc::UnboundedSender<DeferredInitiation>,
+    #[cfg(test)]
+    floor_test_tx: mpsc::UnboundedSender<()>,
 }
 
 impl Drop for Inner {
@@ -213,6 +219,8 @@ impl Tunnel {
         let (progress_tx, progress) = watch::channel(DriverProgress::new());
         #[cfg(test)]
         let (defer_test_tx, defer_test_rx) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let (defer_on_refresh_test_tx, defer_on_refresh_test_rx) = mpsc::unbounded_channel();
         let tunn = Tunn::new(
             config.private_key,
             config.peer.public_key,
@@ -228,6 +236,8 @@ impl Tunnel {
         }));
         let (resolution_tx, resolution) = watch::channel(Resolution::default());
         let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let (floor_test_tx, floor_test_rx) = mpsc::unbounded_channel();
         let driver = Driver {
             shared: shared.clone(),
             wire: wire.clone(),
@@ -243,10 +253,15 @@ impl Tunnel {
             last_tick_clock: Instant::now(),
             last_tick_interval: std::time::Instant::now(),
             wake_gap: None,
+            last_gap_clock: None,
             #[cfg(test)]
             progress_tx,
             #[cfg(test)]
             defer_test_rx,
+            #[cfg(test)]
+            defer_on_refresh_test_rx,
+            #[cfg(test)]
+            floor_test_rx,
             looked_up_at: None,
             last_adopted: endpoint,
             answers: Vec::new(),
@@ -275,6 +290,10 @@ impl Tunnel {
                 progress,
                 #[cfg(test)]
                 defer_test_tx,
+                #[cfg(test)]
+                defer_on_refresh_test_tx,
+                #[cfg(test)]
+                floor_test_tx,
             }),
         })
     }
@@ -522,8 +541,26 @@ struct RefreshRequest {
 
 struct ActiveRefresh {
     reply: oneshot::Sender<io::Result<()>>,
-    initiation_indexes: HashSet<u32>,
+    initiation_indexes: VecDeque<(u32, Instant)>,
     needs_initiation: bool,
+}
+
+impl ActiveRefresh {
+    fn sent(&mut self, datagram: &[u8], at: Instant) {
+        let index = u32::from_le_bytes(datagram[4..8].try_into().expect("initiation index"));
+        self.initiation_indexes
+            .retain(|(recorded, _)| *recorded != index);
+        self.initiation_indexes.push_back((index, at));
+        while self.initiation_indexes.len() > 2 {
+            self.initiation_indexes.pop_front();
+        }
+    }
+
+    fn answered(&self, index: u32, after_gap: Option<Instant>) -> bool {
+        self.initiation_indexes.iter().any(|(sent_index, sent_at)| {
+            *sent_index == index && after_gap.is_none_or(|gap| *sent_at >= gap)
+        })
+    }
 }
 
 struct DeferredInitiation {
@@ -551,6 +588,11 @@ thread_local! {
 
     static SEND_ERROR: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    static DRAIN_ERROR_ONCE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static FORCE_TICK_ONCE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static DRAIN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -657,10 +699,15 @@ struct Driver {
     last_tick_clock: Instant,
     last_tick_interval: std::time::Instant,
     wake_gap: Option<WakeGap>,
+    last_gap_clock: Option<Instant>,
     #[cfg(test)]
     progress_tx: watch::Sender<DriverProgress>,
     #[cfg(test)]
     defer_test_rx: mpsc::UnboundedReceiver<DeferredInitiation>,
+    #[cfg(test)]
+    defer_on_refresh_test_rx: mpsc::UnboundedReceiver<DeferredInitiation>,
+    #[cfg(test)]
+    floor_test_rx: mpsc::UnboundedReceiver<()>,
     /// When the latest lookup ended: an answer, a failure or its deadline.
     looked_up_at: Option<Instant>,
     /// An adopted answer, never a probe: an unchanged record must not
@@ -698,17 +745,50 @@ struct Initiation {
 }
 
 impl Driver {
-    fn note_wake_gap(&mut self, operation: &'static str) {
-        if self.wake_gap.is_some() {
-            return;
+    fn tick_gap(&self, clock: Instant, interval: std::time::Instant) -> bool {
+        clock.duration_since(self.last_tick_clock) > Duration::from_secs(1)
+            || interval.duration_since(self.last_tick_interval) > Duration::from_secs(1)
+    }
+
+    fn observe_gap(&mut self) {
+        let clock = Instant::now();
+        if self.tick_gap(clock, std::time::Instant::now())
+            && self.last_gap_clock.is_none_or(|gap| {
+                gap <= self.last_tick_clock || clock.duration_since(gap) > Duration::from_secs(1)
+            })
+        {
+            self.last_gap_clock = Some(clock);
         }
+    }
+
+    fn note_wake_gap(&mut self, operation: &'static str) {
         let clock = Instant::now();
         let interval = std::time::Instant::now();
+        if let Some(gap) = self.wake_gap.as_ref() {
+            if gap.operation == "tick" && clock.duration_since(gap.clock) <= Duration::from_secs(3)
+            {
+                tracing::info!(
+                    target: "chan_wireguard::wake",
+                    operation,
+                    from_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
+                    from_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
+                    "driver handled work after a wake tick"
+                );
+                self.wake_gap = None;
+                return;
+            }
+            if gap.operation != "tick" && clock.duration_since(gap.clock) <= Duration::from_secs(1)
+            {
+                return;
+            }
+            self.wake_gap = None;
+        }
         let since_clock = clock.duration_since(self.last_tick_clock);
         let since_interval = interval.duration_since(self.last_tick_interval);
-        if since_clock <= Duration::from_secs(1) && since_interval <= Duration::from_secs(1) {
+        if !self.tick_gap(clock, interval) {
             return;
         }
+        self.last_gap_clock = Some(clock);
         tracing::info!(
             target: "chan_wireguard::wake",
             operation,
@@ -726,14 +806,42 @@ impl Driver {
     fn note_driver_tick(&mut self) {
         let clock = Instant::now();
         let interval = std::time::Instant::now();
-        if let Some(gap) = self.wake_gap.take() {
+        let mut paired = false;
+        if let Some(gap) = self.wake_gap.as_ref() {
+            if gap.operation == "tick" {
+                if clock.duration_since(gap.clock) > Duration::from_secs(3) {
+                    self.wake_gap = None;
+                }
+            } else if clock.duration_since(gap.clock) <= Duration::from_secs(1) {
+                tracing::info!(
+                    target: "chan_wireguard::wake",
+                    operation = gap.operation,
+                    to_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
+                    to_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
+                    "driver tick followed work after a gap"
+                );
+                self.wake_gap = None;
+                paired = true;
+            } else {
+                self.wake_gap = None;
+            }
+        }
+        if !paired && self.wake_gap.is_none() && self.tick_gap(clock, interval) {
+            let since_clock = clock.duration_since(self.last_tick_clock);
+            let since_interval = interval.duration_since(self.last_tick_interval);
+            self.last_gap_clock = Some(clock);
             tracing::info!(
                 target: "chan_wireguard::wake",
-                operation = gap.operation,
-                to_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
-                to_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
-                "driver tick followed work after a gap"
+                operation = "tick",
+                since_clock_ms = since_clock.as_millis() as u64,
+                since_interval_ms = since_interval.as_millis() as u64,
+                "driver handled work after a tick gap"
             );
+            self.wake_gap = Some(WakeGap {
+                operation: "tick",
+                clock,
+                interval,
+            });
         }
         self.last_tick_clock = clock;
         self.last_tick_interval = interval;
@@ -745,6 +853,16 @@ impl Driver {
         }
         self.note_wake_gap("refresh");
         let endpoint = self.wire.lock().endpoint;
+        let adopted = if endpoint.is_some()
+            && self.deferred_initiation.is_none()
+            && self.wire.lock().tunn.can_adopt_initiation()
+        {
+            self.initiation
+                .as_ref()
+                .map(|initiation| initiation.bytes.clone())
+        } else {
+            None
+        };
         let mut replacement = Sockets::default();
         for v4 in [true, false] {
             let needed = self.sockets.get(v4).is_some()
@@ -767,25 +885,51 @@ impl Driver {
         {
             self.socket_generation += 1;
         }
-        self.initiation = None;
+        self.initiation = adopted.as_ref().map(|bytes| Initiation {
+            bytes: bytes.clone(),
+            probed: false,
+            retargeted: false,
+        });
         self.pending_initiation = false;
         self.tried.clear();
+        #[cfg(test)]
+        if let Ok(deferred) = self.defer_on_refresh_test_rx.try_recv() {
+            self.deferred_initiation = Some(deferred);
+        }
         self.deferred_initiation = None;
         self.active_refresh = Some(ActiveRefresh {
             reply: request.reply,
-            initiation_indexes: HashSet::new(),
-            needs_initiation: true,
+            initiation_indexes: VecDeque::new(),
+            needs_initiation: adopted.is_none(),
         });
         #[cfg(test)]
         self.progress_tx
             .send_modify(|progress| progress.refreshes_started += 1);
         self.resolver.start_for_refresh();
+        if let (Some(bytes), Some(to)) = (adopted, endpoint) {
+            if !self.send_to(&bytes, to).await {
+                // The old socket sent this index already. Retrying its copy
+                // through the replacement socket does not start a new attempt.
+                self.deferred_initiation = Some(DeferredInitiation {
+                    bytes,
+                    gap: Duration::ZERO,
+                    target: Some(to),
+                });
+            }
+        }
+        if self.wire.lock().tunn.time_since_last_handshake().is_some() {
+            self.send_packet(&[], work).await;
+        }
         self.drive_refresh(work).await;
     }
 
     fn initiation_floor_passed(&self) -> bool {
+        self.initiation_floor_passed_after(REKEY_TIMEOUT)
+    }
+
+    fn initiation_floor_passed_after(&self, gap: Duration) -> bool {
         self.last_initiation_sent
-            .is_none_or(|sent| sent.elapsed() >= REKEY_TIMEOUT)
+            .is_none_or(|sent| sent.elapsed() >= gap)
     }
 
     async fn drive_refresh(&mut self, work: &mut [u8]) {
@@ -863,6 +1007,10 @@ impl Driver {
             if let Ok(deferred) = self.defer_test_rx.try_recv() {
                 self.deferred_initiation = Some(deferred);
             }
+            #[cfg(test)]
+            if self.floor_test_rx.try_recv().is_ok() {
+                self.last_initiation_sent = Some(Instant::now());
+            }
             let (outbound, delay, saturated) = {
                 let mut stack = self.shared.stack.lock();
                 let delay = stack.poll();
@@ -905,6 +1053,13 @@ impl Driver {
                 request = self.refresh_rx.recv(), if self.active_refresh.is_none() => Event::Refresh(request),
             };
             #[cfg(test)]
+            let event = if FORCE_TICK_ONCE.get() == Some(Arc::as_ptr(&self.shared) as usize) {
+                FORCE_TICK_ONCE.set(None);
+                Event::Tick
+            } else {
+                event
+            };
+            #[cfg(test)]
             let event = match (event, RECEIVE_ERROR.get()) {
                 (Event::Kick, Some((stack, kind)))
                     if stack == Arc::as_ptr(&self.shared) as usize =>
@@ -935,7 +1090,10 @@ impl Driver {
                                 self.handle_datagram(&datagram[..len], from, &mut work)
                                     .await;
                             }
-                            Err(_) => break,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(error) => {
+                                tracing::debug!(%error, "tunnel socket receive during drain")
+                            }
                         }
                     }
                 }
@@ -956,6 +1114,8 @@ impl Driver {
                     tracing::warn!(%error, "tunnel socket receive failed; replacing the socket");
                     self.sockets.remove(v4);
                     tick.tick().await;
+                    self.drain_before_tick(&mut datagram, &mut datagram6, &mut work)
+                        .await;
                     self.tick(&mut work).await;
                     // The peer learns the new source port only from an
                     // authenticated packet, and an idle tunnel sends none.
@@ -1016,9 +1176,28 @@ impl Driver {
                 let Some(socket) = self.sockets.get(family_v4) else {
                     break;
                 };
-                match socket.try_recv_from(buf) {
-                    Ok((len, from)) => self.handle_datagram(&buf[..len], from, work).await,
-                    Err(_) => break,
+                #[cfg(test)]
+                let injected = DRAIN_ERROR_ONCE.get() == Some(Arc::as_ptr(&self.shared) as usize);
+                #[cfg(test)]
+                if injected {
+                    DRAIN_ERROR_ONCE.set(None);
+                }
+                #[cfg(test)]
+                let received = if injected {
+                    Err(io::Error::other("one-shot drain receive error"))
+                } else {
+                    socket.try_recv_from(buf)
+                };
+                #[cfg(not(test))]
+                let received = socket.try_recv_from(buf);
+                match received {
+                    Ok((len, from)) => {
+                        #[cfg(test)]
+                        DRAIN_COUNT.set(DRAIN_COUNT.get() + 1);
+                        self.handle_datagram(&buf[..len], from, work).await;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => tracing::debug!(%error, "tunnel socket receive during drain"),
                 }
             }
         }
@@ -1029,6 +1208,7 @@ impl Driver {
             tracing::trace!(%from, "dropping an empty network datagram");
             return;
         }
+        self.observe_gap();
         let mut to_network: Vec<Vec<u8>> = Vec::new();
         let mut to_stack: Vec<Vec<u8>> = Vec::new();
         #[cfg(test)]
@@ -1071,11 +1251,13 @@ impl Driver {
                     if self
                         .active_refresh
                         .as_ref()
-                        .is_some_and(|refresh| refresh.initiation_indexes.contains(&index))
+                        .is_some_and(|refresh| refresh.answered(index, self.last_gap_clock))
                     {
                         if let Some(refresh) = self.active_refresh.take() {
                             let _ = refresh.reply.send(Ok(()));
                         }
+                    } else if let Some(refresh) = &mut self.active_refresh {
+                        refresh.needs_initiation = true;
                     }
                 }
                 if wire.endpoint != Some(from) {
@@ -1102,6 +1284,7 @@ impl Driver {
                         completed_initiator = true;
                     }
                     self.pending_initiation = false;
+                    self.deferred_initiation = None;
                     if self
                         .initiation
                         .as_ref()
@@ -1144,58 +1327,87 @@ impl Driver {
         }
     }
 
+    fn record_expiry(&mut self) {
+        let wire = self.wire.lock();
+        let age = wire.last_handshake.map(|(at, age)| age + at.elapsed());
+        let last_handshake = age.map_or_else(
+            || "never".to_string(),
+            |age| format!("{:.1}s", age.as_secs_f64()),
+        );
+        let message = if wire.last_handshake.is_some() {
+            "WireGuard session lost"
+        } else {
+            "WireGuard session handshake has not completed"
+        };
+        if !self.logged_session_loss
+            && (self.transmitted_initiation || wire.last_handshake.is_some())
+        {
+            tracing::warn!(
+                endpoint = %self.endpoint_name,
+                address = ?wire.endpoint,
+                last_handshake = %last_handshake,
+                "{message}"
+            );
+            self.logged_session_loss = true;
+        } else {
+            tracing::debug!(
+                endpoint = %self.endpoint_name,
+                address = ?wire.endpoint,
+                last_handshake = %last_handshake,
+                "{message}"
+            );
+        }
+        let fresh_attempt = wire.tunn.initiator_attempt_in_progress();
+        drop(wire);
+        if let Some(initiation) = &mut self.initiation {
+            initiation.probed = false;
+            initiation.retargeted = false;
+        }
+        if !fresh_attempt {
+            self.pending_initiation = false;
+            self.initiation = None;
+            self.deferred_initiation = None;
+        }
+        self.tried.clear();
+        self.looked_up_at = None;
+        if let Some(refresh) = &mut self.active_refresh {
+            refresh.needs_initiation = true;
+        }
+    }
+
     async fn tick(&mut self, work: &mut [u8]) {
         self.note_driver_tick();
-        self.drive_refresh(work).await;
+        if self.active_refresh.as_ref().is_some_and(|refresh| {
+            refresh.reply.is_closed()
+                && (!refresh.needs_initiation
+                    || !refresh.initiation_indexes.is_empty()
+                    || self.wire.lock().endpoint.is_none())
+        }) {
+            self.active_refresh = None;
+        }
+        let prior_expiry = self.wire.lock().tunn.expiry_applied_since_last_tick();
+        if prior_expiry {
+            self.record_expiry();
+        }
         let deferred = self.deferred_initiation.take();
-        let (len, expired) = {
+        let (len, expired, was_expired) = {
             let mut wire = self.wire.lock();
             let was_expired = wire.tunn.is_expired();
             match wire.tunn.update_timers(work) {
-                TunnResult::WriteToNetwork(sealed) => (sealed.len(), false),
-                TunnResult::Err(WireGuardError::ConnectionExpired) => {
-                    // The expired core returns this error on every later tick.
-                    if !was_expired {
-                        let age = wire.last_handshake.map(|(at, age)| age + at.elapsed());
-                        let last_handshake = age.map_or_else(
-                            || "never".to_string(),
-                            |age| format!("{:.1}s", age.as_secs_f64()),
-                        );
-                        let message = if wire.last_handshake.is_some() {
-                            "WireGuard session lost"
-                        } else {
-                            "WireGuard session handshake has not completed"
-                        };
-                        if !self.logged_session_loss
-                            && (self.transmitted_initiation || wire.last_handshake.is_some())
-                        {
-                            tracing::warn!(
-                                endpoint = %self.endpoint_name,
-                                address = ?wire.endpoint,
-                                last_handshake = %last_handshake,
-                                "{message}"
-                            );
-                            self.logged_session_loss = true;
-                        } else {
-                            tracing::debug!(
-                                endpoint = %self.endpoint_name,
-                                address = ?wire.endpoint,
-                                last_handshake = %last_handshake,
-                                "{message}"
-                            );
-                        }
-                    }
-                    (0, true)
-                }
+                TunnResult::WriteToNetwork(sealed) => (sealed.len(), false, was_expired),
+                TunnResult::Err(WireGuardError::ConnectionExpired) => (0, true, was_expired),
                 TunnResult::Err(e) => {
                     tracing::debug!(error = %e, "timer tick");
-                    (0, false)
+                    (0, false, was_expired)
                 }
                 TunnResult::Done
                 | TunnResult::WriteToTunnelV4(..)
-                | TunnResult::WriteToTunnelV6(..) => (0, false),
+                | TunnResult::WriteToTunnelV6(..) => (0, false, was_expired),
             }
         };
+        if expired && !was_expired && !prior_expiry {
+            self.record_expiry();
+        }
         let core_initiation = len > 0 && is_handshake_initiation(&work[..len]);
         if len > 0 {
             if let Some(target) = deferred
@@ -1203,21 +1415,23 @@ impl Driver {
                 .and_then(|held| held.target)
                 .filter(|_| core_initiation)
             {
-                self.send_held_initiation(&work[..len], target).await;
+                self.send_held_initiation(&work[..len], target, REKEY_TIMEOUT)
+                    .await;
             } else {
                 self.transmit(&work[..len]).await;
             }
         }
         if expired {
-            self.pending_initiation = false;
-            self.initiation = None;
-            self.tried.clear();
-            self.looked_up_at = None;
-            if let Some(refresh) = &mut self.active_refresh {
-                refresh.needs_initiation = true;
-            }
             self.drive_refresh(work).await;
         } else {
+            if self.active_refresh.as_ref().is_some_and(|refresh| {
+                !refresh.initiation_indexes.is_empty()
+                    && !self.wire.lock().tunn.initiator_attempt_in_progress()
+            }) {
+                if let Some(refresh) = &mut self.active_refresh {
+                    refresh.needs_initiation = true;
+                }
+            }
             if self.pending_initiation {
                 self.resolver.start();
             }
@@ -1229,12 +1443,14 @@ impl Driver {
                     {
                         self.deferred_initiation = Some(deferred);
                     } else if let Some(target) = deferred.target {
-                        self.send_held_initiation(&deferred.bytes, target).await;
+                        self.send_held_initiation(&deferred.bytes, target, deferred.gap)
+                            .await;
                     } else {
                         self.transmit(&deferred.bytes).await;
                     }
                 }
             }
+            self.drive_refresh(work).await;
         }
         #[cfg(test)]
         self.note_tick();
@@ -1425,23 +1641,24 @@ impl Driver {
             });
             return;
         }
-        self.send_held_initiation(&initiation[..len], to).await;
+        self.send_held_initiation(&initiation[..len], to, REKEY_TIMEOUT)
+            .await;
     }
 
-    async fn send_held_initiation(&mut self, datagram: &[u8], to: SocketAddr) {
+    async fn send_held_initiation(&mut self, datagram: &[u8], to: SocketAddr, gap: Duration) {
         self.initiation = Some(Initiation {
             bytes: datagram.to_vec(),
             probed: false,
             retargeted: true,
         });
         self.tried.insert(to);
-        self.last_initiation_sent = Some(Instant::now());
-        if let Some(refresh) = &mut self.active_refresh {
-            refresh.initiation_indexes.insert(u32::from_le_bytes(
-                datagram[4..8].try_into().expect("initiation index"),
-            ));
+        if !self.send_to(datagram, to).await {
+            self.deferred_initiation = Some(DeferredInitiation {
+                bytes: datagram.to_vec(),
+                gap,
+                target: Some(to),
+            });
         }
-        self.send_to(datagram, to).await;
     }
 
     /// Every initiation asks for a lookup, unless an endpoint is known and
@@ -1471,22 +1688,13 @@ impl Driver {
                 } else {
                     Duration::ZERO
                 };
-            if self
-                .last_initiation_sent
-                .is_some_and(|sent| sent.elapsed() < gap)
-            {
+            if !self.initiation_floor_passed_after(gap) {
                 self.deferred_initiation = Some(DeferredInitiation {
                     bytes: datagram.to_vec(),
                     gap,
                     target: None,
                 });
                 return;
-            }
-            self.last_initiation_sent = Some(Instant::now());
-            if let Some(refresh) = &mut self.active_refresh {
-                refresh.initiation_indexes.insert(u32::from_le_bytes(
-                    datagram[4..8].try_into().expect("initiation index"),
-                ));
             }
         }
         if initiating {
@@ -1523,7 +1731,15 @@ impl Driver {
             }
         }
         if let Some(endpoint) = endpoint.filter(|_| !moved) {
-            self.send_to(datagram, endpoint).await;
+            let sent_before = self.last_initiation_sent;
+            let sent = self.send_to(datagram, endpoint).await;
+            if initiating && !sent && self.last_initiation_sent == sent_before {
+                self.deferred_initiation = Some(DeferredInitiation {
+                    bytes: datagram.to_vec(),
+                    gap: REKEY_TIMEOUT,
+                    target: Some(endpoint),
+                });
+            }
             if initiating {
                 self.tried.insert(endpoint);
             }
@@ -1533,29 +1749,50 @@ impl Driver {
         }
     }
 
-    async fn send_to(&mut self, datagram: &[u8], to: SocketAddr) {
+    async fn send_to(&mut self, datagram: &[u8], to: SocketAddr) -> bool {
         #[cfg(test)]
         if SEND_ERROR.get() == Some((Arc::as_ptr(&self.shared) as usize, self.socket_generation)) {
             tracing::debug!(endpoint = %to, "injected tunnel socket send error");
-            return;
+            return false;
         }
         #[cfg(test)]
         if SILENT_SOCKET.get() == Some((Arc::as_ptr(&self.shared) as usize, self.socket_generation))
         {
-            return;
+            return self.record_sent(datagram);
         }
         if let Err(e) = self.sockets.ensure(to) {
             tracing::debug!(error = %e, endpoint = %to, "binding the tunnel socket");
-            return;
+            return false;
         }
         let Some(socket) = self.sockets.get(to.is_ipv4()) else {
-            return;
+            return false;
         };
         if let Err(e) = socket.send_to(datagram, to).await {
             tracing::debug!(error = %e, endpoint = %to, "tunnel socket send");
-        } else if is_handshake_initiation(datagram) {
-            self.transmitted_initiation = true;
+            false
+        } else {
+            self.record_sent(datagram)
         }
+    }
+
+    fn record_sent(&mut self, datagram: &[u8]) -> bool {
+        if is_handshake_initiation(datagram) {
+            self.observe_gap();
+            let at = Instant::now();
+            let index = u32::from_le_bytes(datagram[4..8].try_into().expect("initiation index"));
+            self.wire.lock().tunn.note_initiation_sent(index, at);
+            self.last_initiation_sent = Some(at);
+            self.deferred_initiation = None;
+            self.transmitted_initiation = true;
+            #[cfg(test)]
+            self.progress_tx
+                .send_modify(|progress| progress.initiations_sent += 1);
+            if let Some(refresh) = &mut self.active_refresh {
+                refresh.sent(datagram, at);
+                refresh.needs_initiation = false;
+            }
+        }
+        true
     }
 
     #[cfg(test)]
