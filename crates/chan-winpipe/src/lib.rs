@@ -15,10 +15,20 @@
 
 #[cfg(windows)]
 pub use sys::{
-    create_owner_only, create_owner_only_dir, create_with_sddl, current_account_sid,
-    file_security_sddl, grants_account_alone, open_dir, open_owner_only_file, sddl_sid,
-    security_sddl, server_account_sid,
+    allow_server_foreground, create_owner_only, create_owner_only_dir, create_with_sddl,
+    current_account_sid, file_security_sddl, grants_account_alone, open_dir, open_owner_only_file,
+    sddl_sid, security_sddl, server_account_sid,
 };
+
+#[cfg(any(windows, test))]
+fn grant_to_pipe_server(
+    read_server: impl FnOnce() -> std::io::Result<u32>,
+    grant: impl FnOnce(u32) -> std::io::Result<()>,
+) -> std::io::Result<u32> {
+    let pid = read_server()?;
+    grant(pid)?;
+    Ok(pid)
+}
 
 /// The SDDL of a security descriptor that grants the account `sid` alone:
 /// owned by it, with a protected DACL whose one entry gives it full access,
@@ -249,15 +259,41 @@ mod sys {
         Ok(Local(descriptor))
     }
 
-    /// The SID of the account the server of `pipe`, a client's end, runs as:
-    /// the account of the process serving it, read from that process's token.
-    /// A process or token this account may not open is an error.
-    pub fn server_account_sid(pipe: &impl AsRawHandle) -> io::Result<String> {
+    fn server_pid(pipe: &impl AsRawHandle) -> io::Result<u32> {
         let mut pid = 0u32;
         // SAFETY: the handle is open for the borrow of `pipe`.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(pid)
+    }
+
+    /// Pass this launch's foreground permission to the connected pipe's server.
+    /// The caller must authenticate the pipe's account before calling this.
+    /// A refused grant is not a failed handoff: Windows may deny foreground
+    /// permission to a launch that was not itself started by user input.
+    pub fn allow_server_foreground(pipe: &impl AsRawHandle) -> io::Result<u32> {
+        super::grant_to_pipe_server(
+            || server_pid(pipe),
+            |pid| {
+                // SAFETY: PID comes from the connected, borrowed pipe, not a request.
+                if unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+                } == 0
+                {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    /// The SID of the account the server of `pipe`, a client's end, runs as:
+    /// the account of the process serving it, read from that process's token.
+    /// A process or token this account may not open is an error.
+    pub fn server_account_sid(pipe: &impl AsRawHandle) -> io::Result<String> {
+        let pid = server_pid(pipe)?;
         // SAFETY: a plain call, whose error is a null handle.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
@@ -436,6 +472,37 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_grant_uses_only_the_connected_server() {
+        let granted = std::cell::Cell::new(None);
+        let result = grant_to_pipe_server(
+            || Ok(712),
+            |pid| {
+                granted.set(Some(pid));
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), 712);
+        assert_eq!(granted.get(), Some(712));
+        granted.set(None);
+        let error = grant_to_pipe_server(
+            || Err(std::io::Error::from_raw_os_error(6)),
+            |pid| {
+                granted.set(Some(pid));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(6));
+        assert_eq!(granted.get(), None);
+        assert_eq!(
+            grant_to_pipe_server(|| Ok(712), |_| Err(std::io::Error::from_raw_os_error(5)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5)
+        );
+    }
 
     #[test]
     fn the_owner_only_descriptor_names_the_account_as_owner_and_sole_entry() {

@@ -910,7 +910,7 @@ fn claim_endpoint_in(socket_path: &Path, dir: &Path) -> Result<EndpointClaim, Cl
             return Err(ClaimError::Held(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 "desktop claim is held",
-            )))
+            )));
         }
         Err(std::fs::TryLockError::Error(error)) => return Err(unavailable(error)),
     }
@@ -1723,16 +1723,55 @@ async fn request_endpoint(
         .ok_or(EndpointError::NoDesktop)?;
     let mut payload = serde_json::to_vec(req).map_err(|_| EndpointError::NoDesktop)?;
     payload.push(b'\n');
-    #[cfg(unix)]
-    let (read, mut write) = stream.into_split();
-    #[cfg(windows)]
-    let (read, mut write) = tokio::io::split(stream);
-    let io = exchange_line::<Response, _, _>(read, &mut write, &payload);
+    let io = exchange_connected(stream, &payload, |stream| {
+        #[cfg(windows)]
+        {
+            requests_foreground(req).then(|| chan_winpipe::allow_server_foreground(stream))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = stream;
+            None
+        }
+    });
     match tokio::time::timeout(budget, io).await {
         Ok(Ok(line)) if !line.trim().is_empty() => Ok(line),
         Ok(_) => Err(EndpointError::Closed),
         Err(_) => Err(EndpointError::NoReply),
     }
+}
+
+#[cfg(any(windows, test))]
+fn requests_foreground(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Activate { .. }
+            | Request::OpenPath { .. }
+            | Request::OpenTerminal { .. }
+            | Request::OpenWorkspace { .. }
+    )
+}
+
+/// The connection has already authenticated its peer. Grant foreground before
+/// writing anything; the grant is advisory and never gates the protocol reply.
+#[cfg(any(unix, windows))]
+async fn exchange_connected<S>(
+    stream: S,
+    payload: &[u8],
+    before_send: impl FnOnce(&S) -> Option<std::io::Result<u32>>,
+) -> std::io::Result<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match before_send(&stream) {
+        Some(Ok(pid)) => tracing::info!(pid, "granted foreground permission to handoff server"),
+        Some(Err(error)) => {
+            tracing::warn!(%error, "foreground grant refused; sending handoff without it")
+        }
+        None => {}
+    }
+    let (read, mut write) = tokio::io::split(stream);
+    exchange_line::<Response, _, _>(read, &mut write, payload).await
 }
 
 /// Report whether the same-user desktop endpoint accepts a local connection.
@@ -1991,7 +2030,7 @@ async fn try_devserver_control_at(socket_path: &Path, req: Request) -> Devserver
     let line = match request_endpoint(socket_path, &req, budget).await {
         Ok(line) => line,
         Err(EndpointError::NoDesktop | EndpointError::Closed) => {
-            return DevserverControlOutcome::NoDesktop
+            return DevserverControlOutcome::NoDesktop;
         }
         Err(EndpointError::NoReply) => return DevserverControlOutcome::NoReply { budget },
     };
@@ -2552,6 +2591,48 @@ fn map_upgrade_response(line: &str) -> UpgradeOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn foreground_grant_precedes_send_even_when_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for permitted in [true, false] {
+            let granted = AtomicBool::new(false);
+            let (client, mut server) = tokio::io::duplex(128);
+            let sending = exchange_connected(client, b"activate\n", |_| {
+                assert!(!granted.swap(true, Ordering::SeqCst));
+                Some(if permitted {
+                    Ok(712)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(5))
+                })
+            });
+            let receiving = async {
+                let mut request = [0; 9];
+                server.read_exact(&mut request).await.unwrap();
+                assert!(granted.load(Ordering::SeqCst));
+                assert_eq!(&request, b"activate\n");
+                server.write_all(b"reply\n").await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(sending, receiving);
+            assert_eq!(reply.unwrap(), "reply\n");
+        }
+    }
+
+    #[test]
+    fn foreground_permission_is_only_for_window_requests() {
+        let activate: Request = serde_json::from_value(serde_json::json!({
+            "type":"activate", "protocol":PROTOCOL_VERSION, "cli_version":CHAN_VERSION
+        }))
+        .unwrap();
+        let list = Request::ListDevservers {
+            protocol: PROTOCOL_VERSION,
+            cli_version: CHAN_VERSION.into(),
+        };
+        assert!(requests_foreground(&activate));
+        assert!(!requests_foreground(&list));
+    }
+
     async fn request_deadline_case(drip: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -2792,14 +2873,14 @@ mod tests {
                     DevserverControlOutcome::NoDesktop => false,
                     DevserverControlOutcome::Reply(Response::Devservers { .. }) => true,
                     other => panic!("unexpected control outcome: {other:?}"),
-                }
+                };
             }
             ClientVerb::Upgrade => {
                 return match try_upgrade_at(path, true).await {
                     UpgradeOutcome::NoDesktop => false,
                     UpgradeOutcome::Started { .. } => true,
                     other => panic!("unexpected upgrade outcome: {other:?}"),
-                }
+                };
             }
             ClientVerb::Probe => return desktop_is_live_at(path).await,
         };
