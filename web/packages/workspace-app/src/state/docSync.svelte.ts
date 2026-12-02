@@ -1,5 +1,6 @@
 import { clientDetached } from "../api/clientSession";
 import { onMobileTransportReplaced } from "../api/mobileRecovery";
+import { setWindowDiscardedReader } from "../api/windowDiscard";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
@@ -80,6 +81,16 @@ import {
   type FileTab,
   type PushSettlement,
 } from "./tabs.svelte";
+// Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
+// before `store.svelte` registers its top-level sinks. Because `store.svelte`
+// statically imports this module, registering the discard reader here ensures
+// `api/windowDiscard.ts` tracks `isWindowDiscardedByLibrary()` whenever the
+// store is loaded, even without `windowReload.ts`.
+import { isWindowDiscardedByLibrary } from "./store.svelte";
+
+setWindowDiscardedReader(
+  () => typeof isWindowDiscardedByLibrary === "function" && isWindowDiscardedByLibrary(),
+);
 
 /// Feature flag. Default ON (the server half is live); localStorage
 /// `chan.docsync = "0"` opts a browser out, and the capability probe

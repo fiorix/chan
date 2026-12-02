@@ -111,6 +111,7 @@
     effectiveHybridSurfaceTheme,
     fileOps,
     dismissCliReloadNotice,
+    isWindowDiscardedByLibrary,
     scheduleSessionSave,
     openCommandLauncherFromMenu,
     setTransientStatus,
@@ -512,9 +513,11 @@
   // The hold's cap while a probe runs: past the longest deadline a probe can
   // have, so the probe's verdict is what normally ends the hold.
   const INPUT_HOLD_BACKSTOP_MS = WS_PROBE_DEADLINE_MAX_MS + 1_000;
+  const windowDiscarded = () =>
+    typeof isWindowDiscardedByLibrary === "function" && isWindowDiscardedByLibrary();
   const wakeProbe = createTerminalWakeProbe({
     onSilent: () => {
-      if (ws?.readyState !== WebSocket.OPEN) return;
+      if (ws?.readyState !== WebSocket.OPEN || windowDiscarded()) return;
       inputHold.awaitReplacement(WS_CONNECT_DEADLINE_MS);
       void connect();
     },
@@ -1214,7 +1217,7 @@
   // socket already closed and is waiting in reconnect backoff, skip the backoff
   // and dial immediately.
   function probePtySocketAfterWake(holdInput = true): void {
-    if (status === "exited" || ui.terminalControl) return;
+    if (status === "exited" || ui.terminalControl || windowDiscarded()) return;
     if (reconnectTimer !== null && opened !== null) {
       cancelReconnect();
       reconnectBackoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
@@ -1645,7 +1648,7 @@
   }
 
   async function connect(): Promise<void> {
-    if (clientDetached()) return;
+    if (clientDetached() || windowDiscarded()) return;
     if (!opened) return;
     // Single-dial guard: an explicit (re)connect -- mount, wake recycle, a
     // restart -- supersedes any scheduled backoff redial, so exactly one dial
@@ -1659,7 +1662,7 @@
     if (!tab.terminalSessionId && tab.pendingGlobalName) {
       setTerminalPendingGlobalName(tab, false);
       await applyGlobalTerminalName(tab);
-      if (!opened) return; // torn down during the fetch
+      if (!opened || clientDetached() || windowDiscarded()) return; // torn down or discarded during the fetch
     }
     closeSocket();
     status = "connecting";
@@ -1702,6 +1705,12 @@
     ws.binaryType = "arraybuffer";
     armConnectDeadline();
     ws.onopen = () => {
+      if (clientDetached() || windowDiscarded()) {
+        closeSocket();
+        if (status !== "exited") status = "closed";
+        statusDetail = "";
+        return;
+      }
       status = "connected";
       statusDetail = `${opened?.term.cols ?? 0}x${opened?.term.rows ?? 0}`;
       // This connection's heartbeat: the app-level ping (client
@@ -1972,7 +1981,7 @@
       // never redials; everything else -- the gateway idle cut, a tunnel
       // bounce, the read-deadline forcing a zombie closed, a failed dial --
       // redials.
-      if (status === "exited" || ui.terminalControl) return;
+      if (status === "exited" || ui.terminalControl || clientDetached() || windowDiscarded()) return;
       inputHold.awaitReplacement(WS_CONNECT_DEADLINE_MS);
       statusDetail = "reconnecting";
       const delay = reconnectBackoffMs;
