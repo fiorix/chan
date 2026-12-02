@@ -397,7 +397,7 @@ function applyPushes(base: string, pushes: Record<string, unknown>[]): string {
 }
 
 describe("settlement recovery in FileEditorTab", () => {
-  test("M1 a source -> wysiwyg toggle with a push in flight: the answered push leaves the new editor live", async () => {
+  test("a source -> wysiwyg toggle with a push in flight: the answered push leaves the new editor live", async () => {
     const { tab, target, s0 } = await mountAttachedTab("source");
     typeAtEnd(editorView(target), "A");
     await settle();
@@ -419,7 +419,7 @@ describe("settlement recovery in FileEditorTab", () => {
       { shown: "PhelloA", stateAfterPeer: "attached", pushes: 2, lastVersion: 2, authority: "PhelloAB", editor: "PhelloAB", sockets: 1 });
   });
 
-  test("M2 control: the same toggle with nothing in flight keeps the editor live", async () => {
+  test("a source to wysiwyg toggle with nothing in flight keeps the editor live", async () => {
     const { tab, target, s0 } = await mountAttachedTab("source");
     typeAtEnd(editorView(target), "A");
     await settle();
