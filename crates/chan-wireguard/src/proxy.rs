@@ -11552,14 +11552,14 @@ mod tests {
         );
 
         // Still inside the same 10 s window -> 13th failure is also suppressed (total 5).
-        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(9_500));
+        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(8_000));
         let (_, status) =
             raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
         assert_eq!(status, 400);
         assert_eq!(events.by_message("proxy open failed").len(), 8);
 
         // Cross the 10 s window -> next allowed line carries suppressed = 5.
-        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(1_000));
+        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(2_500));
         let (_, status) =
             raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
         assert_eq!(status, 400);
@@ -12163,6 +12163,318 @@ mod tests {
             protected.total_lookups_for_test(),
             0,
             "protected proxy must not look up a root-dot mapped host"
+        );
+    }
+
+    /// At the best phase (an outage starting 1 s after the last segment heard),
+    /// a 236 s outage ends before the fourth probe at 240 s and survives, while
+    /// a 244 s outage misses all four probes and aborts at 300 s.
+    #[tokio::test]
+    async fn tunnel_outage_at_best_phase_survives_under_four_minutes_and_aborts_past_it() {
+        let _stack_clock = crate::stack::frozen_test_clock_guard();
+        let phase = 1u64;
+
+        // 236 s outage at phase 1 s (< 240 s best-case tail): probes at 60, 120,
+        // 180 s are lost, then the path returns at 237 s before the 240 s probe.
+        {
+            let (a, b, relay) = UdpRelay::start().await;
+            let mut tunnel_listener = b.listen(0).unwrap();
+            let proxy = ConnectProxy::bind_routed(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            let (mut client, mut server) =
+                open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+            crate::stack::advance_polled_for_test(Duration::from_secs(phase)).await;
+            let dropped_before = relay.dropped_from_a();
+            relay.set_online(false);
+            crate::stack::advance_polled_for_test(Duration::from_secs(236)).await;
+            assert!(relay.dropped_from_a() - dropped_before >= 3);
+
+            let status = a.status();
+            relay.set_online(true);
+            crate::stack::advance_polled_for_test(Duration::from_secs(5)).await;
+            wait_keepalive_exchange(&a, status.tx_bytes, status.rx_bytes).await;
+            crate::stack::advance_polled_for_test(Duration::from_secs(65)).await;
+            ping(&mut client, &mut server).await;
+        }
+
+        // 244 s outage at phase 1 s (> 240 s best-case tail): all four probes
+        // (60, 120, 180, 240 s) are lost before the path returns at 245 s, so
+        // the 300 s timeout aborts the stream.
+        {
+            let (a, b, relay) = UdpRelay::start().await;
+            let mut tunnel_listener = b.listen(0).unwrap();
+            let proxy = ConnectProxy::bind_routed(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("gw.invalid", &[B_ADDR])]),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap();
+            let (mut client, _server) =
+                open_tunnel_connect_pair(&proxy, &mut tunnel_listener, &b).await;
+
+            crate::stack::advance_polled_for_test(Duration::from_secs(phase)).await;
+            let dropped_before = relay.dropped_from_a();
+            relay.set_online(false);
+            crate::stack::advance_polled_for_test(Duration::from_secs(244)).await;
+            assert!(relay.dropped_from_a() - dropped_before >= 4);
+
+            relay.set_online(true);
+            crate::stack::advance_polled_for_test(Duration::from_secs(301 - phase - 244)).await;
+            ended(&mut client).await;
+        }
+    }
+
+    /// A bridged HTTP/1.1 WebSocket upgrade logs one `proxy open succeeded`
+    /// debug event with `status=101` and zero warn events.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_bridged_upgrade_logs_101_success_and_no_warn() {
+        let (events, _second, _guard) = capture_outcomes();
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let server_at = listener.local_addr().unwrap();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let proxy_addr = proxy.local_addr().to_string();
+        let server_str = server_at.to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            proxy_addr.as_str(),
+            server_str.as_str(),
+            "/ws",
+        ];
+
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let request = format!(
+            "GET http://{server_at}/ws HTTP/1.1\r\nHost: {server_at}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut server, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        let _ = timeout(WAIT, read_head(&mut server))
+            .await
+            .unwrap()
+            .unwrap();
+        server
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head), 101);
+        exchange(client, server).await;
+        wait_active_connections(&proxy, 0).await;
+
+        let ok = events.by_message("proxy open succeeded");
+        let warns = events.warns_on_proxy();
+        assert_eq!(ok.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(ok[0].level, "DEBUG");
+        assert_eq!(ok[0].field("status"), Some("101"));
+        assert_eq!(ok[0].field("route"), Some("direct"));
+        assert_eq!(ok[0].field("local_handshake"), Some("not_sampled"));
+        assert_outcome_privacy(&ok[0], &forbidden, SUCCEEDED_ALLOWED_KEYS);
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    /// `max_ok_ms` in the per-minute summary tracks the slowest 2xx open.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_summary_max_ok_ms_tracks_slow_200() {
+        let (events, _second, _guard) = capture_outcomes();
+        let target = TcpListener::bind(loopback()).await.unwrap();
+        let authority = target.local_addr().unwrap().to_string();
+        let proxy = ConnectProxy::bind_routed_with_summary_interval_for_test(
+            Vec::new(),
+            loopback(),
+            false,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        wait_summary_ticks(&proxy, 1).await;
+
+        let (write_entered, write_release) = proxy.pause_next_client_write_for_test();
+        let mut client = send_connect(&proxy, &authority).await;
+        let (upstream, _) = timeout(WAIT, target.accept()).await.unwrap().unwrap();
+        timeout(WAIT, write_entered).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = write_release.send(());
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head), 200);
+
+        let ticks = proxy.summary_ticks_for_test();
+        wait_summary_ticks(&proxy, ticks + 2).await;
+        let summaries = events.by_message("proxy opens in the last minute");
+        let ok: u64 = summaries
+            .iter()
+            .map(|ev| ev.field("ok").unwrap().parse::<u64>().unwrap())
+            .sum();
+        let max_ok_ms: u64 = summaries
+            .iter()
+            .map(|ev| ev.field("max_ok_ms").unwrap().parse::<u64>().unwrap())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(ok, 1, "{summaries:?}");
+        assert!(max_ok_ms >= 60, "expected max_ok_ms >= 60, got {max_ok_ms}");
+        drop(client);
+        drop(upstream);
+    }
+
+    /// Drop warnings suppressed by the warn rate limit still increment the
+    /// summary's `dropped` and `suppressed` counters.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_suppressed_drop_lines_count_for_summary() {
+        let (events, _second, _guard) = capture_outcomes();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        for _ in 0..8 {
+            let (_, status) =
+                raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n")
+                    .await;
+            assert_eq!(status, 400);
+        }
+        for _ in 0..2 {
+            let finished_before = proxy.connections_finished_for_test();
+            let mut partial = TcpStream::connect(proxy.local_addr()).await.unwrap();
+            partial
+                .write_all(b"CONNECT incomplete:443 HTTP/1.1\r\n")
+                .await
+                .unwrap();
+            drop(partial);
+            wait_connections_finished(&proxy, finished_before + 1).await;
+        }
+        assert_eq!(events.warns_on_proxy().len(), 8);
+        assert_eq!(
+            (
+                proxy.metrics.dropped.load(Ordering::Acquire),
+                proxy.metrics.summary_suppressed.load(Ordering::Acquire),
+            ),
+            (2, 2)
+        );
+    }
+
+    /// A policy refusal (`403` loopback disabled or `508` self-target) on a
+    /// mapped host name reports `route="mapped"` and the route's tunnel
+    /// handshake state rather than `route="none"`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_mapped_policy_refusals_report_mapped_route_and_handshake() {
+        let (events, _second, _guard) = capture_outcomes();
+        let (tunnel, _peer) = full_route_tunnel().await;
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "all".into(),
+                mapped(
+                    tunnel,
+                    vec![host("mapped-loopback.example.test", &["127.0.0.1"])],
+                ),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        let proxy_port = proxy.local_addr().port();
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            proxy_addr.as_str(),
+            "mapped-loopback.example.test",
+        ];
+
+        proxy.set_loopback_allowed(false);
+        events.clear();
+        let (_, status) = raw_request_status(
+            &proxy,
+            "CONNECT mapped-loopback.example.test:80 HTTP/1.1\r\nHost: mapped-loopback.example.test:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403);
+        let fails = events.by_message("proxy open failed");
+        assert_eq!(fails.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(fails[0].field("route"), Some("mapped"));
+        assert_eq!(fails[0].field("stage"), Some("policy"));
+        assert_eq!(fails[0].field("status"), Some("403"));
+        assert_eq!(fails[0].field("error"), Some("none"));
+        assert_eq!(fails[0].field("local_handshake"), Some("never"));
+        assert_outcome_privacy(&fails[0], &forbidden, WARN_ALLOWED_KEYS);
+
+        proxy.set_loopback_allowed(true);
+        events.clear();
+        let (_, status) = raw_request_status(
+            &proxy,
+            &format!(
+                "CONNECT mapped-loopback.example.test:{proxy_port} HTTP/1.1\r\nHost: mapped-loopback.example.test:{proxy_port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 508);
+        let fails = events.by_message("proxy open failed");
+        assert_eq!(fails.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(fails[0].field("route"), Some("mapped"));
+        assert_eq!(fails[0].field("stage"), Some("policy"));
+        assert_eq!(fails[0].field("status"), Some("508"));
+        assert_eq!(fails[0].field("error"), Some("none"));
+        assert_eq!(fails[0].field("local_handshake"), Some("never"));
+        assert_outcome_privacy(&fails[0], &forbidden, WARN_ALLOWED_KEYS);
+    }
+
+    /// A name that passes pre-selection policy as a mapped route, is unmapped
+    /// before selection, and then resolves to loopback against a broad tunnel
+    /// address route is still refused with `403` rather than opened into the
+    /// tunnel.
+    #[tokio::test]
+    async fn unmapped_name_resolving_to_loopback_with_address_route_is_refused() {
+        let Pair { a, .. } = pair().await;
+        let (full_tunnel, _peer) = full_route_tunnel().await;
+        let proxy = ConnectProxy::bind_routed(
+            vec![
+                (
+                    "mapped".into(),
+                    mapped(a, vec![host("flip-addr.example.test", &[B_ADDR])]),
+                ),
+                ("all".into(), route(full_tunnel)),
+            ],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        proxy.set_loopback_allowed(false);
+        proxy.set_session_timeout_for_test(Duration::from_millis(50));
+        proxy.set_resolution_for_test(
+            "flip-addr.example.test",
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+
+        let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
+        let mut client = send_connect(&proxy, "flip-addr.example.test:9").await;
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        assert!(proxy.remove_route("mapped"));
+        let _ = release.send(());
+
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("refusal head");
+        assert_eq!(
+            status_of(&head),
+            403,
+            "unmapped name resolving to loopback into an address route must return 403"
         );
     }
 }
