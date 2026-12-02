@@ -8,7 +8,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
@@ -40,7 +41,10 @@ pub struct EmbeddedServer {
     /// `shutdown_all` drains them; phone hosts construct no tenants.
     #[cfg_attr(not(test), allow(dead_code))]
     extension_runtime: Option<chan_server::ExtensionRuntime>,
-    addr: SocketAddr,
+    addr: Arc<Mutex<SocketAddr>>,
+    port_store: Option<Arc<Mutex<ConfigStore>>>,
+    /// A failed proof poisons this origin across throttled retries.
+    origin_unproved: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     router: Option<Router>,
     serve_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -63,6 +67,7 @@ pub struct EmbeddedServer {
     launcher_bearer: Arc<std::sync::RwLock<String>>,
     /// Private MAC key used only to identify this loopback listener.
     listener_proof: Arc<[u8; 32]>,
+    proof_addr: Arc<std::sync::RwLock<Option<SocketAddr>>>,
     #[cfg(test)]
     local_tenants_allowed: bool,
 }
@@ -70,6 +75,8 @@ pub struct EmbeddedServer {
 struct ListenerIdentity {
     launcher_bearer: Arc<std::sync::RwLock<String>>,
     listener_proof: Arc<[u8; 32]>,
+    proof_addr: Arc<std::sync::RwLock<Option<SocketAddr>>>,
+    port_store: Option<Arc<Mutex<ConfigStore>>>,
     #[cfg(test)]
     local_tenants_allowed: bool,
 }
@@ -98,17 +105,34 @@ pub struct RegistryDeps {
     pub server_config_hook: chan_server::ServerConfigHook,
 }
 
-fn bind_embedded_port(saved_port: Option<u16>) -> std::io::Result<(TcpListener, bool)> {
+fn bind_embedded_port(
+    saved_port: Option<u16>,
+    retired_ports: &[u16],
+) -> std::io::Result<(TcpListener, bool)> {
+    let mut excluded = retired_ports.to_vec();
     if let Some(port) = saved_port.filter(|port| *port != 0) {
-        if let Ok(listener) = bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-        {
-            return Ok((listener, false));
+        if !retired_ports.contains(&port) {
+            if let Ok(listener) =
+                bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            {
+                return Ok((listener, false));
+            }
         }
-        return bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .map(|listener| (listener, true));
+        excluded.push(port);
     }
-    bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .map(|listener| (listener, false))
+    let mut last = None;
+    for _ in 0..16 {
+        let listener = bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        if !excluded.contains(&listener.local_addr()?.port()) {
+            return Ok((listener, saved_port.is_some()));
+        }
+        last = Some(listener);
+    }
+    tracing::warn!("embedded port allocation exhausted its retired-port retries");
+    Ok((
+        last.expect("at least one candidate was bound"),
+        saved_port.is_some(),
+    ))
 }
 
 pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -188,11 +212,14 @@ impl EmbeddedServer {
             server_config_hook,
         } = deps;
         let port_store = Arc::clone(&config_store);
-        let saved_port = match config_store.lock().unwrap().get() {
-            Ok(cfg) => cfg.embedded_port.filter(|port| *port != 0),
+        let (saved_port, retired_ports) = match config_store.lock().unwrap().get() {
+            Ok(cfg) => (
+                cfg.embedded_port.filter(|port| *port != 0),
+                cfg.embedded_retired_ports,
+            ),
             Err(e) => {
                 tracing::warn!(error = %e, "reading saved embedded port failed");
-                None
+                (None, Vec::new())
             }
         };
         let library = chan_workspace::Library::open()
@@ -258,6 +285,7 @@ impl EmbeddedServer {
         let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
         let listener_proof = new_listener_proof_key()?;
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
+        let proof_addr = Arc::new(std::sync::RwLock::new(None));
         // The bearer parameter is a shared cell so recovery can invalidate
         // a launcher page's old credential before loading it again.
         chan_server::install_phone_launcher_root_fallback(
@@ -265,8 +293,9 @@ impl EmbeddedServer {
             Some(Arc::clone(&launcher_bearer)),
             addr_cell.clone(),
             Arc::clone(&listener_proof),
+            Arc::clone(&proof_addr),
         );
-        let (listener, fell_back) = bind_embedded_port(saved_port)
+        let (listener, fell_back) = bind_embedded_port(saved_port, &retired_ports)
             .map_err(|e| format!("binding embedded chan server: {e}"))?;
         listener
             .set_nonblocking(true)
@@ -275,12 +304,19 @@ impl EmbeddedServer {
             .local_addr()
             .map_err(|e| format!("reading embedded listener addr: {e}"))?;
         if fell_back {
+            if let Some(saved) = saved_port {
+                port_store
+                    .lock()
+                    .unwrap()
+                    .retire_embedded_port(saved)
+                    .map_err(|error| format!("retiring unavailable launcher port: {error}"))?;
+            }
             tracing::warn!(
                 saved_port = ?saved_port,
                 actual_port = addr.port(),
-                "saved embedded port unavailable; using fallback for this run"
+                "saved embedded port unavailable; using a fresh launcher origin"
             );
-        } else if saved_port.is_none() {
+        } else if saved_port.is_none() && !retired_ports.contains(&addr.port()) {
             if let Err(e) = port_store
                 .lock()
                 .unwrap()
@@ -290,6 +326,7 @@ impl EmbeddedServer {
             }
         }
         let _ = addr_cell.set(addr);
+        *proof_addr.write().unwrap() = Some(addr);
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| format!("adopting embedded listener: {e}"))?;
         let (shutdown_tx, _) = watch::channel(false);
@@ -305,6 +342,8 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer,
                 listener_proof,
+                proof_addr,
+                port_store: Some(port_store),
                 #[cfg(test)]
                 local_tenants_allowed: false,
             },
@@ -336,6 +375,8 @@ impl EmbeddedServer {
         let ListenerIdentity {
             launcher_bearer,
             listener_proof,
+            proof_addr,
+            port_store,
             #[cfg(test)]
             local_tenants_allowed,
         } = identity;
@@ -348,7 +389,9 @@ impl EmbeddedServer {
         Self {
             host,
             extension_runtime,
-            addr,
+            addr: Arc::new(Mutex::new(addr)),
+            port_store,
+            origin_unproved: AtomicBool::new(false),
             shutdown_tx,
             router,
             serve_task: Arc::new(Mutex::new(serve_task)),
@@ -364,6 +407,7 @@ impl EmbeddedServer {
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
             launcher_bearer,
             listener_proof,
+            proof_addr,
             #[cfg(test)]
             local_tenants_allowed,
         }
@@ -393,6 +437,8 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer: Arc::new(std::sync::RwLock::new(String::new())),
                 listener_proof: new_listener_proof_key().unwrap(),
+                proof_addr: Arc::new(std::sync::RwLock::new(None)),
+                port_store: None,
                 local_tenants_allowed: true,
             },
         )
@@ -408,16 +454,19 @@ impl EmbeddedServer {
         let launcher_bearer = Arc::new(std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()));
         let listener_proof = new_listener_proof_key().unwrap();
         let addr_cell: Arc<OnceLock<SocketAddr>> = Arc::new(OnceLock::new());
+        let proof_addr = Arc::new(std::sync::RwLock::new(None));
         chan_server::install_phone_launcher_root_fallback(
             &host,
             Some(Arc::clone(&launcher_bearer)),
             addr_cell.clone(),
             Arc::clone(&listener_proof),
+            Arc::clone(&proof_addr),
         );
         let listener = tokio::net::TcpListener::from_std(bind_test_embedded_listener())
             .expect("adopt test embedded listener");
         let addr = listener.local_addr().expect("read test embedded addr");
         let _ = addr_cell.set(addr);
+        *proof_addr.write().unwrap() = Some(addr);
         let (shutdown_tx, _) = watch::channel(false);
         let router = chan_server::metrics::with_metrics(Arc::clone(&host).router());
         let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
@@ -431,6 +480,8 @@ impl EmbeddedServer {
             ListenerIdentity {
                 launcher_bearer,
                 listener_proof,
+                proof_addr,
+                port_store: None,
                 local_tenants_allowed: false,
             },
         )
@@ -519,13 +570,14 @@ impl EmbeddedServer {
         }
         let mut nonce = [0u8; 32];
         getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
+        let addr = self.addr();
         tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            let mut socket = tokio::net::TcpStream::connect(self.addr).await?;
+            let mut socket = tokio::net::TcpStream::connect(addr).await?;
             let client_addr = socket.local_addr()?;
             let server_addr = socket.peer_addr()?;
             let request = format!(
                 "POST /_chan/mobile/listener-proof HTTP/1.1\r\nHost: {}\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
-                self.addr
+                addr
             );
             socket.write_all(request.as_bytes()).await?;
             socket.write_all(&nonce).await?;
@@ -604,7 +656,10 @@ impl EmbeddedServer {
         for attempt in 1..=MAX_ATTEMPTS {
             match self
                 .host
-                .open_or_get_registered_workspace(Path::new(key), serve_config(self.addr, &prefix))
+                .open_or_get_registered_workspace(
+                    Path::new(key),
+                    serve_config(self.addr(), &prefix),
+                )
                 .await
             {
                 Ok(hosted) => return Ok(hosted.handle.launch_url()),
@@ -727,7 +782,7 @@ impl EmbeddedServer {
         let hosted = self
             .host
             .open_terminal_session(
-                serve_config(self.addr, PREFIX),
+                serve_config(self.addr(), PREFIX),
                 session_dir,
                 // The desktop host's per-library draft store roots at the
                 // chan home itself (`~/.chan/Drafts`); a same-machine
@@ -757,7 +812,7 @@ impl EmbeddedServer {
         let hosted = self
             .host
             .open_terminal_session_with_command(
-                serve_config(self.addr, &prefix),
+                serve_config(self.addr(), &prefix),
                 Some(command),
                 None,
             )
@@ -776,7 +831,46 @@ impl EmbeddedServer {
     /// tenant URL (`http://{addr}{prefix}...`) is assembled from this plus
     /// the record's prefix/token.
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        *self.addr.lock().unwrap()
+    }
+
+    pub(crate) fn retire_unproved_origin(&self) -> Result<(), String> {
+        self.origin_unproved.store(true, Ordering::Release);
+        if let Some(store) = &self.port_store {
+            store
+                .lock()
+                .unwrap()
+                .retire_embedded_port(self.addr().port())
+                .map_err(|error| format!("retiring unproved launcher port: {error}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn origin_unproved(&self) -> bool {
+        self.origin_unproved.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_origin_proved(&self) {
+        self.origin_unproved.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn save_proved_port(&self) {
+        let Some(store) = &self.port_store else {
+            return;
+        };
+        let port = self.addr().port();
+        let mut store = store.lock().unwrap();
+        match store.get() {
+            Ok(cfg) if cfg.embedded_retired_ports.contains(&port) => {
+                tracing::warn!(port, "proved launcher port is in the retired set; next start will choose a new origin");
+            }
+            Ok(_) => {
+                if let Err(error) = store.save_embedded_port_if_absent(port) {
+                    tracing::warn!(%error, port, "saving proved launcher port failed");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "reading launcher port state failed"),
+        }
     }
 
     pub(crate) fn listener_started(&self) -> bool {
@@ -801,9 +895,8 @@ impl EmbeddedServer {
             .map(|task| task.id())
     }
 
-    /// Replace the accept socket at the page's existing origin. A failed
-    /// bind is reported to the native caller; changing ports here would
-    /// strand the current page and its origin-scoped storage.
+    /// Exercise same-origin accept socket replacement in listener tests.
+    #[cfg(test)]
     pub async fn restart_listener(&self) -> Result<(), String> {
         let router = self
             .router
@@ -813,7 +906,7 @@ impl EmbeddedServer {
         let serve_task = Arc::clone(&self.serve_task);
         let restart_lock = Arc::clone(&self.restart_lock);
         let shutdown = self.shutdown_tx.subscribe();
-        let addr = self.addr;
+        let addr = self.addr();
         #[cfg(test)]
         let pause = Arc::clone(&self.restart_pause);
         // The owned task finishes the close/rebind sequence even if a
@@ -856,6 +949,57 @@ impl EmbeddedServer {
         })
         .await
         .map_err(|error| format!("embedded listener restart task ended: {error}"))?
+    }
+
+    /// Retire an unproved launcher origin and start on a new loopback port.
+    /// The old origin's WebView storage is intentionally left behind.
+    pub async fn restart_listener_on_fresh_port(&self) -> Result<(), String> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or("embedded listener was not started")?
+            .clone();
+        let serve_task = Arc::clone(&self.serve_task);
+        let restart_lock = Arc::clone(&self.restart_lock);
+        let shutdown = self.shutdown_tx.subscribe();
+        let addr = Arc::clone(&self.addr);
+        let proof_addr = Arc::clone(&self.proof_addr);
+        let port_store = self.port_store.clone();
+        tokio::spawn(async move {
+            let _guard = restart_lock.lock().await;
+            let old_addr = *addr.lock().unwrap();
+            let mut retired_ports = vec![old_addr.port()];
+            if let Some(store) = port_store {
+                let mut store = store.lock().unwrap();
+                store
+                    .retire_embedded_port(old_addr.port())
+                    .map_err(|error| format!("retiring unproved launcher port: {error}"))?;
+                retired_ports = store
+                    .get()
+                    .map_err(|error| format!("reading retired launcher ports: {error}"))?
+                    .embedded_retired_ports;
+            }
+            let old = serve_task.lock().unwrap().take();
+            if let Some(old) = old {
+                old.abort();
+                let _ = old.await;
+            }
+            let (listener, _) = bind_embedded_port(None, &retired_ports)
+                .map_err(|error| format!("binding a fresh embedded listener: {error}"))?;
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .map_err(|error| format!("adopting a fresh embedded listener: {error}"))?;
+            let new_addr = listener.local_addr().map_err(|error| error.to_string())?;
+            let task = spawn_server(listener, router, shutdown);
+            *addr.lock().unwrap() = new_addr;
+            *proof_addr.write().unwrap() = Some(new_addr);
+            *serve_task.lock().unwrap() = Some(task);
+            if old_addr.port() != new_addr.port() {
+                tracing::warn!(old_port = old_addr.port(), new_port = new_addr.port(), "launcher origin changed after listener proof failed; origin-local settings were reset");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("embedded listener port change task ended: {error}"))?
     }
 
     #[cfg(test)]
@@ -1673,7 +1817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_websocket_slow_response_and_idle_keepalive_survive_listener_restart() {
+    async fn accepted_websocket_slow_response_and_idle_keepalive_survive_fresh_listener_restart() {
         use axum::extract::ws::WebSocketUpgrade;
         use futures::{SinkExt, StreamExt};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1769,9 +1913,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
             .await
             .unwrap();
-        let (first, second) = tokio::join!(server.restart_listener(), server.restart_listener());
-        first.unwrap();
-        second.unwrap();
+        server.restart_listener_on_fresh_port().await.unwrap();
+        assert_ne!(server.addr(), addr);
         idle_get(&mut idle).await;
         ws.send(Message::Text("after".into())).await.unwrap();
         assert_eq!(
@@ -1846,6 +1989,62 @@ mod tests {
         let refusal = refusal.unwrap_err();
         assert!(refusal.contains("local windows are unavailable on mobile"));
         server.shutdown_all().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_launcher_origin_is_not_reused_after_a_second_start() {
+        if !in_own_chan_home(
+            "embedded::tests::retired_launcher_origin_is_not_reused_after_a_second_start",
+        ) {
+            return;
+        }
+        let store = Arc::new(Mutex::new(ConfigStore::new().unwrap()));
+        let deps = || RegistryDeps {
+            config_store: Arc::clone(&store),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        };
+        let first = EmbeddedServer::start(deps()).await.unwrap();
+        let old_port = first.addr().port();
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().embedded_port,
+            Some(old_port)
+        );
+        first.shutdown_all().await.unwrap();
+        drop(first);
+        store
+            .lock()
+            .unwrap()
+            .retire_embedded_port(old_port)
+            .unwrap();
+        let second = EmbeddedServer::start(deps()).await.unwrap();
+        assert_ne!(second.addr().port(), old_port);
+        let cfg = store.lock().unwrap().get().unwrap();
+        assert!(cfg.embedded_retired_ports.contains(&old_port));
+        assert_eq!(cfg.embedded_port, Some(second.addr().port()));
+        let blocked_port = second.addr().port();
+        drop(cfg);
+        // The live second server holds its saved port while the third starts.
+        let third = EmbeddedServer::start(deps()).await.unwrap();
+        assert_ne!(third.addr().port(), blocked_port);
+        let cfg = store.lock().unwrap().get().unwrap();
+        assert_eq!(cfg.embedded_port, None);
+        assert!(cfg.embedded_retired_ports.contains(&blocked_port));
+        drop(cfg);
+        assert!(third.probe_listener().await.unwrap());
+        third.save_proved_port();
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().embedded_port,
+            Some(third.addr().port())
+        );
+        third.shutdown_all().await.unwrap();
+        second.shutdown_all().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2101,13 +2300,13 @@ mod tests {
             .contains(LOCAL_TENANT_REFUSAL));
         assert!(server
             .host
-            .open_terminal_session(serve_config(server.addr, "/terminal"), None, None)
+            .open_terminal_session(serve_config(server.addr(), "/terminal"), None, None)
             .await
             .is_err());
         let prefix = chan_server::registered_workspace_prefix(&root).unwrap();
         assert!(server
             .host
-            .open_or_get_registered_workspace(&root, serve_config(server.addr, &prefix))
+            .open_or_get_registered_workspace(&root, serve_config(server.addr(), &prefix))
             .await
             .is_err());
         assert!(server.host.mounted_prefixes().unwrap().is_empty());
@@ -2204,14 +2403,14 @@ mod tests {
         fn reuse_a_freed_port(mut take: impl FnMut(u16) -> bool) -> usize {
             let mut lost = 0;
             for _ in 0..REUSE_ATTEMPTS {
-                let (first, _) = bind_embedded_port(None).unwrap();
+                let (first, _) = bind_embedded_port(None, &[]).unwrap();
                 let port = first.local_addr().unwrap().port();
                 drop(first);
                 if !take(port) {
                     continue;
                 }
 
-                let (second, fell_back) = bind_embedded_port(Some(port)).unwrap();
+                let (second, fell_back) = bind_embedded_port(Some(port), &[]).unwrap();
                 if !fell_back {
                     assert_eq!(second.local_addr().unwrap().port(), port);
                     return lost;
@@ -2261,9 +2460,19 @@ mod tests {
         fn occupied_port_falls_back() {
             let occupying = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = occupying.local_addr().unwrap().port();
-            let (listener, fell_back) = bind_embedded_port(Some(port)).unwrap();
+            let (listener, fell_back) = bind_embedded_port(Some(port), &[]).unwrap();
             assert!(fell_back);
             assert_ne!(listener.local_addr().unwrap().port(), port);
+        }
+
+        #[test]
+        fn retired_saved_port_is_not_reused_on_the_next_start() {
+            let (first, _) = bind_embedded_port(None, &[]).unwrap();
+            let retired = first.local_addr().unwrap().port();
+            drop(first);
+            let (second, fell_back) = bind_embedded_port(Some(retired), &[retired]).unwrap();
+            assert!(fell_back);
+            assert_ne!(second.local_addr().unwrap().port(), retired);
         }
     }
 

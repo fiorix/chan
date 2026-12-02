@@ -2865,6 +2865,7 @@ pub(crate) mod tests {
             assert!(crate::gateway::is_roster_poll_suspended(&state));
             assert!(signin_attempt_is_current("gw-keychain", &attempt));
             let ticket = crate::mobile_auth::foreground_resume_ticket(app.handle()).unwrap();
+            fabric.queue_proxy_probe_for_test(Ok(true));
             let resume =
                 crate::mobile_auth::complete_mobile_foreground_resume(app.handle(), ticket).await;
             assert_eq!(resume, Ok(crate::mobile_auth::ResumeOutcome::Complete));

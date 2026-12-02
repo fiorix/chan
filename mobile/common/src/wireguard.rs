@@ -446,6 +446,8 @@ pub(crate) struct Fabric {
     pub(crate) release_seams: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    proxy_probe_answers: Mutex<std::collections::VecDeque<Result<bool, std::io::ErrorKind>>>,
 }
 
 impl Fabric {
@@ -470,6 +472,8 @@ impl Fabric {
             release_seams: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             on_suspend: Mutex::new(None),
+            #[cfg(test)]
+            proxy_probe_answers: Mutex::new(std::collections::VecDeque::new()),
         }))
     }
 
@@ -481,20 +485,32 @@ impl Fabric {
         #[cfg(test)]
         return !self.release_seams.load(Ordering::Relaxed);
         #[cfg(not(test))]
-        false
+        true
     }
 
-    /// Identity proof seam; the proxy crate owns the listening socket and
-    /// must authenticate its answer rather than just forward a CONNECT.
+    /// The proxy owner authenticates a fresh listener answer without a
+    /// launcher credential or a forwarded CONNECT.
     pub(crate) async fn probe_proxy_listener(&self) -> std::io::Result<bool> {
         #[cfg(test)]
-        if !self.release_seams.load(Ordering::Relaxed) {
-            return Ok(true);
+        let answer = { self.proxy_probe_answers.lock().unwrap().pop_front() };
+        #[cfg(test)]
+        if let Some(answer) = answer {
+            return answer.map_err(std::io::Error::from);
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "WireGuard: proxy listener identity proof is unavailable",
-        ))
+        tokio::time::timeout(Duration::from_millis(500), self.proxy.probe_listener())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy probe timed out")
+            })?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_proxy_probe_for_test(&self, answer: Result<bool, std::io::ErrorKind>) {
+        self.proxy_probe_answers.lock().unwrap().push_back(answer);
+    }
+
+    pub(crate) fn set_proxy_loopback_allowed(&self, allowed: bool) {
+        self.proxy.set_loopback_allowed(allowed);
     }
 
     /// Proxy listener seam. The transport supplies the same-port replacement;
@@ -504,11 +520,29 @@ impl Fabric {
             port = self.address().port(),
             "proxy listener restart requested"
         );
-        #[cfg(test)]
-        if !self.release_seams.load(Ordering::Relaxed) {
-            return Ok(());
+        let proxy = Arc::clone(&self.proxy);
+        // Close/rebind must finish even if a foreground command is cancelled.
+        let addr = tokio::spawn(async move { proxy.restart_listener().await })
+            .await
+            .map_err(|error| format!("WireGuard: proxy listener restart task failed: {error}"))?
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    format!(
+                        "WireGuard: local proxy port {} is taken: {error}",
+                        self.address().port()
+                    )
+                } else {
+                    format!("WireGuard: restarting local proxy listener: {error}")
+                }
+            })?;
+        if addr != self.address() {
+            return Err(format!(
+                "WireGuard: proxy listener moved from {} to {addr}",
+                self.address()
+            ));
         }
-        Err("WireGuard: local proxy listener replacement is unavailable".into())
+        tracing::info!(port = addr.port(), "proxy listener restarted");
+        Ok(())
     }
 
     pub(crate) fn install_native_proxy(&self) -> Result<(), String> {
@@ -747,8 +781,8 @@ impl Fabric {
             .is_some_and(|row| row.configured)
     }
 
-    /// Refresh every ingress in parallel without discarding live streams.
-    /// The tunnel owner supplies the authenticated socket refresh operation.
+    /// Refresh every ingress in parallel without discarding live streams
+    /// when the tunnel owner exposes an authenticated refresh operation.
     pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
         if !self.can_refresh_tunnels() {
             return Ok(());
@@ -1311,9 +1345,6 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     let Some(selected) = selected else {
         return;
     };
-    let Ok(home) = crate::mobile_auth::mobile_launcher_url(state) else {
-        return;
-    };
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -1334,18 +1365,13 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
             {
                 tracing::warn!(%error, "stopping the WireGuard page failed");
             }
-            if let Err(error) = window.navigate(home.clone()) {
-                tracing::warn!(%error, "returning from WireGuard page failed");
-            } else {
-                *state.main_url.lock().unwrap() = Some(home);
-                if state.navigation_epoch.load(Ordering::Acquire) == selected.navigation_epoch {
-                    let mut last = state.last_remote_origin.lock().unwrap();
-                    if last.as_ref().is_some_and(|(origin, owner_id)| {
-                        origin == &selected.origin && owner_id == &selected.id
-                    }) {
-                        *last = None;
-                    }
+            if state.listeners_proved.load(Ordering::Acquire) {
+                if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(&window, &state) {
+                    tracing::warn!(%error, "returning from WireGuard page failed");
                 }
+            } else {
+                crate::show_computers_unavailable(&window, &state);
+                crate::mobile_auth::schedule_listener_recovery(&app_for_stop);
             }
         }
         let _ = send.send(());

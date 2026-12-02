@@ -49,6 +49,7 @@ pub fn run(
                 .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
             let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind())
                 .map_err(std::io::Error::other)?;
+            fabric.set_proxy_loopback_allowed(false);
             let prepared = {
                 let mut store = state_for_setup.store.lock().unwrap();
                 let mut config = store.get()?;
@@ -96,10 +97,6 @@ pub fn run(
             let server =
                 tauri::async_runtime::block_on(embedded::EmbeddedServer::start(registry_deps))
                     .map_err(std::io::Error::other)?;
-            tracing::info!(addr = %server.addr(), "mobile WebView loading loopback launcher");
-            let url =
-                crate::mobile_auth::launcher_url_for_addr(server.addr(), &server.launcher_token())
-                    .expect("the loopback launcher URL is always valid");
             if state_for_setup.embedded.set(server).is_err() {
                 tracing::warn!("embedded local server initialized more than once");
             }
@@ -167,10 +164,23 @@ pub fn run(
                     });
                 },
             ));
+            match tauri::async_runtime::block_on(
+                crate::mobile_auth::restart_listeners(app.handle(), &state_for_setup),
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "mobile listeners are not proved at boot");
+                }
+            }
+            let url = boot_page_url(&state_for_setup).map_err(std::io::Error::other)?;
             WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
                 .title("Chan")
                 .build()?;
+            let unavailable = url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
+            if unavailable {
+                crate::mobile_auth::schedule_listener_recovery(app.handle());
+            }
             state_for_setup.platform().map_err(std::io::Error::other)?.on_main_webview_ready();
             // Reconnect enabled gateways from the last run. Never opens a
             // browser: PAT-less rows park as sign-in required until the
@@ -214,4 +224,70 @@ pub fn run(
     app.run(|_app, _event| {
         // The platform owns process lifecycle and foreground delivery.
     });
+}
+
+fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
+    if state
+        .listeners_proved
+        .load(std::sync::atomic::Ordering::Acquire)
+        && state.gateway_manager.fabric.get().is_some()
+        && state
+            .embedded()
+            .is_some_and(|server| server.listener_started())
+    {
+        crate::mobile_auth::mobile_launcher_url(state)
+    } else {
+        state
+            .computers_error_page
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(crate::computers_unavailable_url())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_stays_on_native_page_until_listener_proof_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+
+        assert_eq!(boot_page_url(&state).unwrap().scheme(), "data");
+        assert!(state
+            .computers_error_page
+            .load(std::sync::atomic::Ordering::Acquire));
+        state
+            .listeners_proved
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(boot_page_url(&state).unwrap().scheme(), "data");
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        state
+            .listeners_proved
+            .store(false, std::sync::atomic::Ordering::Release);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        fabric.queue_proxy_probe_for_test(Ok(true));
+        crate::mobile_auth::restart_listeners(app.handle(), &state)
+            .await
+            .unwrap();
+        assert_eq!(
+            boot_page_url(&state).unwrap(),
+            crate::mobile_auth::mobile_launcher_url(&state).unwrap()
+        );
+    }
 }

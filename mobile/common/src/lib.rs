@@ -196,6 +196,14 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         return;
     };
     let state = app.state::<Arc<AppState>>();
+    if !state
+        .listeners_proved
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        show_computers_unavailable(&window, &state);
+        mobile_auth::schedule_listener_recovery(app);
+        return;
+    }
     let home = match mobile_auth::mobile_launcher_url(&state) {
         Ok(url) => url,
         Err(error) => {
@@ -624,18 +632,21 @@ pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) {
-    // This page is native navigation and has no dependency on either local
-    // listener or the remote gateway.
-    let page = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20app%20is%20reconnecting%20to%20its%20local%20server.%20This%20can%20take%20a%20minute%20or%20more.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
     state
         .computers_error_page
         .store(true, std::sync::atomic::Ordering::Release);
-    if let Err(error) = window.navigate(page.parse().expect("static error page URL")) {
+    if let Err(error) = window.navigate(computers_unavailable_url()) {
         tracing::warn!(%error, "native Computers error page navigation failed");
         if let Err(close_error) = window.close() {
             tracing::warn!(%close_error, "closing unsafe mobile webview failed");
         }
     }
+}
+
+pub(crate) fn computers_unavailable_url() -> url::Url {
+    // This page has no dependency on either local listener or the remote gateway.
+    const PAGE: &str = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20app%20is%20reconnecting%20to%20its%20local%20server.%20This%20can%20take%20a%20minute%20or%20more.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
+    PAGE.parse().expect("static error page URL")
 }
 
 pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
@@ -1759,6 +1770,7 @@ pub(crate) async fn set_devserver_workspace_on_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use tauri::Listener;
     use tracing_subscriber::prelude::*;
@@ -1848,6 +1860,28 @@ mod tests {
         assert_eq!(main_is_launcher(app.handle()), Ok(true));
     }
 
+    #[tokio::test]
+    async fn forced_wireguard_return_parks_without_listener_proof() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://proxy.example.test";
+        let main = runtime_capability::tests::window_at(&app, "main", &format!("{origin}/notes"));
+        wireguard::select_for_test(&state, "gw:unproved", origin);
+        state.bump_native_policy_generation("gw:unproved");
+
+        wireguard::stop_selected(app.handle(), &state, "gw:unproved");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while main.url().unwrap().scheme() != "data" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("forced return must open the native unavailable page");
+        state.cancel_listener_recovery();
+    }
+
     fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
@@ -1924,6 +1958,7 @@ mod tests {
     async fn launcher_navigation_records_home_after_a_remote_page() {
         let (_dir, state) = test_state();
         let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let remote: url::Url = "https://example.com/notes".parse().unwrap();
         let app = runtime_capability::tests::mock_mobile_app();
@@ -1973,6 +2008,7 @@ mod tests {
     async fn back_to_computers_uses_recorded_state_when_webview_disagrees() {
         let (_dir, state) = test_state();
         let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let remote: url::Url = "https://example.com/notes".parse().unwrap();
         let app = runtime_capability::tests::mock_mobile_app();
@@ -1986,6 +2022,22 @@ mod tests {
         back_to_computers(app.handle());
         assert_eq!(main.url().unwrap(), remote);
         assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+    }
+
+    #[tokio::test]
+    async fn back_to_computers_parks_without_listener_proof() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote);
+
+        back_to_computers(app.handle());
+
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        state.cancel_listener_recovery();
     }
 
     #[tokio::test]
@@ -3558,6 +3610,7 @@ mod tests {
 
         let (_dir, state) = test_state();
         let (_lib_home, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let gateway_id = "gw-reconn";
         {
             let mut store = state.store.lock().unwrap();
@@ -4299,7 +4352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn show_computers_displays_native_error_when_its_origin_is_taken() {
+    async fn show_computers_switches_to_a_proved_origin_when_its_port_is_taken() {
         let (_dir, state) = test_state();
         let library_home = tempfile::tempdir().unwrap();
         let library =
@@ -4319,18 +4372,57 @@ mod tests {
             Some(("https://alice--aaaa.proxy.example".into(), "gw:1".into()));
         state.embedded().unwrap().stop_listener_for_test().await;
         let blocker = embedded::bind_test_port_with_retry(addr).unwrap();
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
             show_computers_for_window_impl(&main, &state),
         )
         .await
         .unwrap()
-        .unwrap_err();
-        assert!(error.contains("cannot be rebound"), "{error}");
-        assert_eq!(main.url().unwrap().scheme(), "data");
+        .unwrap();
+        assert_ne!(state.embedded().unwrap().addr(), addr);
+        assert_eq!(
+            main.url().unwrap(),
+            mobile_auth::mobile_launcher_url(&state).unwrap()
+        );
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         assert!(state.last_listener_restart.lock().unwrap().1.is_some());
-        assert!(state.listener_recovery.lock().unwrap().is_some());
-        state.cancel_listener_recovery();
+        drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn abandon_uses_a_fresh_proved_launcher_origin() {
+        let (_dir, state) = test_state();
+        let library_dir = tempfile::tempdir().unwrap();
+        let server = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(library_dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(server).ok().unwrap();
+        let fabric = wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let addr = state.embedded().unwrap().addr();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let blocker = embedded::bind_test_port_with_retry(addr).unwrap();
+        fabric.queue_proxy_probe_for_test(Ok(true));
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main =
+            runtime_capability::tests::window_at(&app, "main", "https://remote.example/notes");
+
+        abandon_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .unwrap();
+        assert_ne!(state.embedded().unwrap().addr(), addr);
+        assert_eq!(
+            main.url().unwrap(),
+            mobile_auth::mobile_launcher_url(&state).unwrap()
+        );
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         drop(blocker);
     }
 
@@ -4338,6 +4430,7 @@ mod tests {
     async fn native_reload_reissues_the_current_url_without_page_javascript() {
         let (_dir, state) = test_state();
         let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let app = runtime_capability::tests::mock_mobile_app();
         let remote = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1&lib=lib-1";
         let main = runtime_capability::tests::window_at(&app, "main", remote);
@@ -4368,16 +4461,17 @@ mod tests {
         let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
         *state.main_url.lock().unwrap() = Some(remote.clone());
         app.manage(Arc::clone(&state));
+        state.listeners_proved.store(true, Ordering::Release);
         mobile_auth::suspend_mobile(app.handle()).unwrap();
-        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
 
         back_to_computers(app.handle());
-        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(main.url().unwrap().scheme(), "data");
         assert!(toggle_launcher_panel_impl(&main, &state).is_err());
-        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(main.url().unwrap().scheme(), "data");
         assert!(request_close_window_impl(&main, &state).await.is_err());
-        assert_eq!(main.url().unwrap(), remote);
-        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -4399,20 +4493,26 @@ mod tests {
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
         mobile_auth::suspend_mobile(app.handle()).unwrap();
-        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
         reload_window_impl(&main, &state).await.unwrap();
-        assert!(state.launcher_origin_proved.load(Ordering::Acquire));
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         assert_eq!(main.url().unwrap(), home);
 
-        let addr = state.embedded().unwrap().addr();
-        state.embedded().unwrap().stop_listener_for_test().await;
-        let holder = embedded::bind_test_port_with_retry(addr).unwrap();
-        state.launcher_origin_proved.store(false, Ordering::Release);
+        let server = state.embedded().unwrap();
+        let old_addr = server.addr();
+        let old_bearer = server.launcher_token();
+        server.stop_listener_for_test().await;
+        let holder = embedded::bind_test_port_with_retry(old_addr).unwrap();
         *state.last_reload.lock().unwrap() = None;
-        assert!(reload_window_impl(&main, &state).await.is_err());
+        reload_window_impl(&main, &state).await.unwrap();
+        assert_ne!(server.addr(), old_addr);
+        assert_ne!(server.launcher_token(), old_bearer);
+        assert_eq!(
+            main.url().unwrap(),
+            mobile_auth::mobile_launcher_url(&state).unwrap()
+        );
         assert_ne!(main.url().unwrap(), home);
-        assert_eq!(main.url().unwrap().scheme(), "data");
-        state.cancel_listener_recovery();
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         drop(holder);
     }
 
@@ -4833,6 +4933,7 @@ mod tests {
 
         let (_dir, state) = test_state();
         let (_lib_home, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let gateway_id = "gw-mw";
         {
             let mut store = state.store.lock().unwrap();
@@ -4945,15 +5046,17 @@ mod tests {
 
         // Missing ?w= query param reconnects the devserver and returns main home.
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
-        state.launcher_origin_proved.store(false, Ordering::Release);
+        state.listeners_proved.store(false, Ordering::Release);
         assert!(
             reconnect_devserver_for_window_impl(app.handle(), &state, &main)
                 .await
                 .unwrap_err()
                 .contains("not proved")
         );
-        assert_eq!(main.url().unwrap().as_str(), url_without_w);
-        state.launcher_origin_proved.store(true, Ordering::Release);
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        main.navigate(url_without_w.parse().unwrap()).unwrap();
+        *state.main_url.lock().unwrap() = Some(url_without_w.parse().unwrap());
+        state.listeners_proved.store(true, Ordering::Release);
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect("reconnect without ?w= returns home");
@@ -6455,6 +6558,7 @@ mod tests {
             },
         );
         let (_lib_home, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let reg = config::DevserverConfigRegistry::new(
             Arc::clone(&state.store),
@@ -6607,6 +6711,7 @@ mod tests {
 
         let (_dir, state) = test_state();
         let (_lib_home, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let exact_origin = format!("http://127.0.0.1:{}", addr.port());
         let gateway = devserver::GatewayConn::new(
