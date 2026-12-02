@@ -1533,11 +1533,7 @@ impl Routing {
 
     fn mapped(&self, host: &Host) -> Option<(Tunnel, Vec<IpAddr>)> {
         let Host::Name(name) = host else { return None };
-        let name = if self.protected.is_some() {
-            name.strip_suffix('.').unwrap_or(name)
-        } else {
-            name
-        };
+        let name = name.strip_suffix('.').unwrap_or(name);
         if !is_dns_name(name) {
             return None;
         }
@@ -12285,5 +12281,88 @@ mod tests {
         assert_eq!(drops[0].field("local_handshake"), Some("not_sampled"));
         assert_eq!(proxy.metrics.dropped.load(Ordering::Acquire), 1);
         assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
+    }
+
+    /// A mapped host name spelled with a terminal DNS root dot matches the
+    /// configured host route with zero host lookups and connects through the
+    /// tunnel in both plain routed and protected proxy modes.
+    #[tokio::test]
+    async fn mapped_name_with_root_dot_routes_through_tunnel_without_dns_in_both_modes() {
+        let Pair { a, b, .. } = pair().await;
+        let mut listener = b.listen(0).unwrap();
+        let port = listener.port();
+        let request = format!(
+            "CONNECT mapped-dot.example.test.:{port} HTTP/1.1\r\nHost: mapped-dot.example.test.:{port}\r\n\r\n"
+        );
+
+        let plain = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("mapped-dot.example.test", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        plain.set_resolution_for_test(
+            "mapped-dot.example.test.",
+            vec!["127.0.0.2".parse().unwrap()],
+        );
+        let mut client = TcpStream::connect(plain.local_addr()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("200 head");
+        assert_eq!(
+            status_of(&head),
+            200,
+            "plain routed proxy must open root-dot mapped host through tunnel"
+        );
+        let mut accepted = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        ping(&mut client, &mut accepted).await;
+        assert_eq!(
+            plain.total_lookups_for_test(),
+            0,
+            "plain routed proxy must not look up a root-dot mapped host"
+        );
+        drop(accepted);
+        drop(client);
+        drop(plain);
+
+        let protected = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        protected
+            .replace_protected_routes(
+                vec![(
+                    "gw".into(),
+                    mapped(a.clone(), vec![host("mapped-dot.example.test", &[B_ADDR])]),
+                )],
+                ProtectedDestinations::default(),
+            )
+            .unwrap()
+            .wait()
+            .await;
+        protected.set_resolution_for_test(
+            "mapped-dot.example.test.",
+            vec!["127.0.0.2".parse().unwrap()],
+        );
+        let mut client = TcpStream::connect(protected.local_addr()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("200 head");
+        assert_eq!(
+            status_of(&head),
+            200,
+            "protected proxy must open root-dot mapped host through tunnel"
+        );
+        let mut accepted = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        ping(&mut client, &mut accepted).await;
+        assert_eq!(
+            protected.total_lookups_for_test(),
+            0,
+            "protected proxy must not look up a root-dot mapped host"
+        );
     }
 }
