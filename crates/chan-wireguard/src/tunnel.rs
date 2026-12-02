@@ -571,10 +571,14 @@ struct DeferredInitiation {
 
 impl DeferredInitiation {
     fn retire_on_matching_send(slot: &mut Option<Self>, datagram: &[u8]) {
-        if slot
-            .as_ref()
-            .is_some_and(|held| held.bytes.get(4..8) == datagram.get(4..8))
-        {
+        // A cookie reply can change an initiation's MAC. Its sender index
+        // identifies the attempt even when the full datagrams differ.
+        if slot.as_ref().is_some_and(|held| {
+            held.bytes
+                .get(4..8)
+                .zip(datagram.get(4..8))
+                .is_some_and(|(deferred, sent)| deferred == sent)
+        }) {
             *slot = None;
         }
     }
@@ -872,6 +876,46 @@ impl Driver {
         self.last_tick_interval = interval;
     }
 
+    fn finish_refresh_wait(&mut self, started: Instant, planned: Duration) {
+        let clock = Instant::now();
+        let interval = std::time::Instant::now();
+        if self
+            .wake_gap
+            .as_ref()
+            .is_some_and(|gap| gap.operation != "tick")
+        {
+            let gap = self.wake_gap.take().expect("non-tick wake gap");
+            tracing::info!(
+                target: "chan_wireguard::wake",
+                operation = gap.operation,
+                to_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
+                to_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
+                "refresh wait followed work after a gap"
+            );
+        }
+        if clock.duration_since(started) > planned + Duration::from_secs(1) {
+            if self.freshness_gap(clock, interval)
+                && gap_date_due(self.last_gap_clock, self.last_tick_clock, clock)
+            {
+                self.last_gap_clock = Some(clock);
+            }
+            tracing::info!(
+                target: "chan_wireguard::wake",
+                operation = "refresh",
+                since_clock_ms = clock.duration_since(self.last_tick_clock).as_millis() as u64,
+                since_interval_ms = interval.duration_since(self.last_tick_interval).as_millis() as u64,
+                "driver returned from refresh wait after a clock gap"
+            );
+            self.wake_gap = Some(WakeGap {
+                operation: "refresh",
+                clock,
+                interval,
+            });
+        }
+        self.last_tick_clock = clock;
+        self.last_tick_interval = interval;
+    }
+
     async fn start_refresh(&mut self, mut request: RefreshRequest, work: &mut [u8]) {
         if request.reply.is_closed() {
             return;
@@ -880,13 +924,15 @@ impl Driver {
         #[cfg(test)]
         self.progress_tx
             .send_modify(|progress| progress.refresh_entered_at_tick = Some(progress.ticks));
+        let mut v4 = vec![0u8; MAX_DATAGRAM];
+        let mut v6 = vec![0u8; MAX_DATAGRAM];
         let unanswered = self.wire.lock().tunn.newest_unanswered_initiation();
         if let Some(sent) = unanswered {
             let age = sent.elapsed();
             if age < Duration::from_secs(1) {
-                let deadline = tokio::time::Instant::now() + (Duration::from_secs(1) - age);
-                let mut v4 = vec![0u8; MAX_DATAGRAM];
-                let mut v6 = vec![0u8; MAX_DATAGRAM];
+                let planned = Duration::from_secs(1) - age;
+                let started = Instant::now();
+                let deadline = tokio::time::Instant::now() + planned;
                 while self
                     .wire
                     .lock()
@@ -896,7 +942,10 @@ impl Driver {
                 {
                     let received = tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => break,
-                        _ = request.reply.closed() => return,
+                        _ = request.reply.closed() => {
+                            self.finish_refresh_wait(started, planned);
+                            return;
+                        },
                         result = Sockets::receive(&self.sockets.v4, &mut v4) => result.map(|(len, from)| (len, from, true)),
                         result = Sockets::receive(&self.sockets.v6, &mut v6) => result.map(|(len, from)| (len, from, false)),
                     };
@@ -913,13 +962,16 @@ impl Driver {
                         }
                     }
                 }
+                self.finish_refresh_wait(started, planned);
                 if request.reply.is_closed() {
                     return;
                 }
-                self.observe_gap();
-                self.last_tick_clock = Instant::now();
-                self.last_tick_interval = std::time::Instant::now();
             }
+        }
+        tokio::task::yield_now().await;
+        self.drain_before_tick(&mut v4, &mut v6, work).await;
+        if request.reply.is_closed() {
+            return;
         }
         let endpoint = self.wire.lock().endpoint;
         let adopted = if endpoint.is_some()
