@@ -1659,4 +1659,40 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn newest_unanswered_initiation_uses_only_confirmed_sends_in_both_slots() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        assert!(client.newest_unanswered_initiation().is_none());
+        let first = create_handshake_init(&mut client);
+        assert!(client.newest_unanswered_initiation().is_none());
+        let first_sent = clock::Instant::now();
+        client.note_initiation_sent(
+            u32::from_le_bytes(first[4..8].try_into().unwrap()),
+            first_sent,
+        );
+        assert_eq!(client.newest_unanswered_initiation(), Some(first_sent));
+        clock::advance(Duration::from_millis(5200));
+        let retry = match client.format_handshake_initiation(&mut work, true) {
+            TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+            other => panic!("retry: {other:?}"),
+        };
+        assert_eq!(client.newest_unanswered_initiation(), Some(first_sent));
+        let retry_sent = clock::Instant::now();
+        client.note_initiation_sent(
+            u32::from_le_bytes(retry[4..8].try_into().unwrap()),
+            retry_sent,
+        );
+        assert_eq!(client.newest_unanswered_initiation(), Some(retry_sent));
+        clock::advance(Duration::from_millis(300));
+        let peer_init = create_handshake_init(&mut peer);
+        let _ = create_handshake_response(&mut client, &peer_init);
+        assert!(!client.initiator_attempt_in_progress());
+        assert_eq!(client.newest_unanswered_initiation(), Some(retry_sent));
+        let answer = create_handshake_response(&mut peer, &retry);
+        let _ = parse_handshake_resp(&mut client, &answer);
+        assert!(client.newest_unanswered_initiation().is_none());
+    }
 }
