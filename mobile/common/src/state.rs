@@ -59,6 +59,9 @@ pub struct AppState {
     /// connect coalesces into the first instead of spawning another
     /// control terminal.
     pub devserver_connecting: Arc<Mutex<HashSet<String>>>,
+    /// One cancel handle per live connect. Kept separately from the feed
+    /// token because a connection is registered only when its connect ends.
+    devserver_attempts: Mutex<HashMap<String, Arc<tokio_util::sync::CancellationToken>>>,
     /// Current scripted control run per devserver. The generation
     /// binds the prefix and connect result so a stale run cannot emit
     /// against or overwrite a newer connect attempt.
@@ -175,6 +178,9 @@ pub struct AppState {
     pub(crate) connect_before_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     #[cfg(test)]
+    pub(crate) connect_after_commit:
+        Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    #[cfg(test)]
     pub(crate) teardown_observed_urls:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
@@ -198,6 +204,7 @@ impl AppState {
             devservers: Arc::new(DevserverConns::default()),
             devserver_feed: Arc::new(DevserverFeed::default()),
             devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_attempts: Mutex::new(HashMap::new()),
             control_terminal_runs: Mutex::new(HashMap::new()),
             control_terminal_dead: Mutex::new(HashSet::new()),
             native_policy_locks: Mutex::new(HashMap::new()),
@@ -244,6 +251,8 @@ impl AppState {
             #[cfg(test)]
             connect_before_commit: Mutex::new(None),
             #[cfg(test)]
+            connect_after_commit: Mutex::new(None),
+            #[cfg(test)]
             teardown_observed_urls: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
@@ -266,6 +275,60 @@ impl AppState {
         if let Some(token) = self.devserver_cancels.lock().unwrap().remove(id) {
             token.cancel();
         }
+    }
+
+    /// Start one connect under the same commit lock as Abandon, so a cancel
+    /// cannot land between the connecting mark and its token.
+    pub(crate) fn begin_devserver_connect(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Result<Option<Arc<tokio_util::sync::CancellationToken>>, String> {
+        let _commit = self.native_policy_commit.lock().unwrap();
+        crate::require_connect_generation(self, id, generation)?;
+        if self.devservers.is_connected(id) {
+            return Ok(None);
+        }
+        if !self
+            .devserver_connecting
+            .lock()
+            .unwrap()
+            .insert(id.to_string())
+        {
+            return Err("the devserver is already reconnecting".into());
+        }
+        let cancel = Arc::new(tokio_util::sync::CancellationToken::new());
+        self.devserver_attempts
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Arc::clone(&cancel));
+        Ok(Some(cancel))
+    }
+
+    /// An old canceled attempt must not erase a newer attempt's connecting
+    /// mark when its future is finally dropped.
+    pub(crate) fn finish_devserver_connect(
+        &self,
+        id: &str,
+        cancel: &Arc<tokio_util::sync::CancellationToken>,
+    ) {
+        let _commit = self.native_policy_commit.lock().unwrap();
+        let mut attempts = self.devserver_attempts.lock().unwrap();
+        if attempts
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            attempts.remove(id);
+            self.devserver_connecting.lock().unwrap().remove(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn devserver_cancel_for_test(
+        &self,
+        id: &str,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.devserver_cancels.lock().unwrap().get(id).cloned()
     }
 
     pub(crate) fn cancel_recovery_jobs(&self) {
@@ -360,6 +423,10 @@ impl AppState {
     /// boundary. A feed spawned just after this sees its cancelled token.
     pub(crate) fn invalidate_devserver_connect(&self, id: &str) {
         let _commit = self.native_policy_commit.lock().unwrap();
+        if let Some(attempt) = self.devserver_attempts.lock().unwrap().remove(id) {
+            attempt.cancel();
+            self.devserver_connecting.lock().unwrap().remove(id);
+        }
         self.cancel_devserver(id);
         let mut generations = self.native_policy_generations.lock().unwrap();
         let generation = generations.entry(id.to_string()).or_insert(0);
@@ -950,6 +1017,27 @@ mod tests {
         assert_eq!(state.bump_native_policy_generation("gw:1"), 2);
         assert_eq!(state.native_policy_generation("gw:1"), 2);
         assert_eq!(state.native_policy_generation("gw:2"), 0);
+    }
+
+    #[test]
+    fn canceled_connect_cannot_clear_a_new_connecting_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = AppState::with_store(store);
+        let id = "gw:owner:server";
+        let old = state.begin_devserver_connect(id, 0).unwrap().unwrap();
+        state.invalidate_devserver_connect(id);
+        assert!(old.is_cancelled());
+        assert!(!state.devserver_connecting.lock().unwrap().contains(id));
+
+        let new = state.begin_devserver_connect(id, 1).unwrap().unwrap();
+        state.finish_devserver_connect(id, &old);
+        assert!(state.devserver_connecting.lock().unwrap().contains(id));
+        assert!(!new.is_cancelled());
+        state.finish_devserver_connect(id, &new);
+        assert!(!state.devserver_connecting.lock().unwrap().contains(id));
     }
 
     #[test]

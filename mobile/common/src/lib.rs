@@ -322,14 +322,20 @@ pub(crate) fn native_vocabulary_for<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn native_vocabulary(
+async fn native_vocabulary(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     first_paint_ms: Option<u32>,
 ) -> NativeVocabulary {
     #[cfg(feature = "diagnostic-log")]
     if let Some(navigation_ms) = first_paint_ms {
-        if window.label() == "main" {
+        if window.label() == "main"
+            && app.try_state::<Arc<AppState>>().is_some_and(|state| {
+                window
+                    .url()
+                    .is_ok_and(|url| is_loopback_launcher_page(state.inner(), &url))
+            })
+        {
             tracing::info!(
                 target: "chan_mobile::timing",
                 stage = "launcher.first_paint",
@@ -1461,28 +1467,18 @@ async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
             "connecting a direct devserver is not supported on this build; connect through a gateway (id {id})"
         ));
     };
-    require_connect_generation(&state, &id, generation)?;
-    if state.devservers.is_connected(&id) {
+    let Some(cancel) = state.begin_devserver_connect(&id, generation)? else {
         return Ok(());
-    }
-    {
-        let mut connecting = state.devserver_connecting.lock().unwrap();
-        if !connecting.insert(id.clone()) {
-            return Err("the devserver is already reconnecting".into());
-        }
-    }
+    };
     struct ConnectingGuard<R: tauri::Runtime> {
         app: tauri::AppHandle<R>,
         state: Arc<AppState>,
         id: String,
+        cancel: Arc<tokio_util::sync::CancellationToken>,
     }
     impl<R: tauri::Runtime> Drop for ConnectingGuard<R> {
         fn drop(&mut self) {
-            self.state
-                .devserver_connecting
-                .lock()
-                .unwrap()
-                .remove(&self.id);
+            self.state.finish_devserver_connect(&self.id, &self.cancel);
             refresh_launcher(&self.app, &self.state);
         }
     }
@@ -1490,18 +1486,26 @@ async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
         app: app.clone(),
         state: Arc::clone(&state),
         id: id.clone(),
+        cancel: Arc::clone(&cancel),
     };
     refresh_launcher(&app, &state);
-    connect_rostered_devserver_inner(
-        &app,
-        &state,
-        &id,
-        &gateway_id,
-        &owner,
-        &devserver_id,
-        generation,
-    )
-    .await
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("devserver connection was canceled".into()),
+        result = connect_rostered_devserver_inner(
+            &app,
+            &state,
+            &id,
+            &gateway_id,
+            &owner,
+            &devserver_id,
+            generation,
+        ) => result,
+    };
+    if cancel.is_cancelled() {
+        return Err("devserver connection was canceled".into());
+    }
+    result
 }
 
 async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
@@ -1665,6 +1669,13 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
             (snapshot, cancel)
         })
         .ok_or_else(|| "the devserver connection was superseded".to_string())?;
+    #[cfg(test)]
+    let after_commit_gate = state.connect_after_commit.lock().unwrap().clone();
+    #[cfg(test)]
+    if let Some((entered, release)) = after_commit_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
     window_feed::spawn_rostered_devserver_feed(
         Arc::clone(state),
         id.to_string(),
@@ -2224,10 +2235,12 @@ mod tests {
         let remote: url::Url = "https://example.com/notes".parse().unwrap();
         let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
         *state.main_url.lock().unwrap() = Some(remote);
+        let epoch_before = state.navigation_epoch.load(Ordering::Acquire);
 
         back_to_computers(app.handle());
 
         assert_eq!(main.url().unwrap().scheme(), "data");
+        assert!(state.navigation_epoch.load(Ordering::Acquire) > epoch_before);
         state.cancel_listener_recovery();
     }
 
@@ -3326,6 +3339,15 @@ mod tests {
         assert_eq!(vocab.commands, expected);
     }
 
+    #[test]
+    fn native_vocabulary_runs_as_an_async_command() {
+        fn require_future<F: std::future::Future<Output = NativeVocabulary>>(
+            _: impl Fn(tauri::AppHandle, tauri::WebviewWindow, Option<u32>) -> F,
+        ) {
+        }
+        require_future(native_vocabulary);
+    }
+
     #[tokio::test]
     async fn focus_library_window_validates_unhides_and_avoids_reloading_same_window() {
         let windows_store = Arc::new(Mutex::new(vec![
@@ -3880,6 +3902,7 @@ mod tests {
             .seed_library_id(synth_id.clone(), "lib-reconn".into());
 
         let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
         let stale_url = format!("{proxy_origin}/notes/index.html?w=w-reopen&lib=lib-reconn");
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -4019,6 +4042,121 @@ mod tests {
         *state.connect_before_commit.lock().unwrap() = None;
         hold_workspaces.store(true, Ordering::Release);
 
+        // Abandon must cancel the registered feed before its own teardown:
+        // hold that teardown at listener proof while the connect leaves commit.
+        hold_workspaces.store(false, Ordering::Release);
+        let after_commit_entered = Arc::new(tokio::sync::Notify::new());
+        let after_commit_release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_after_commit.lock().unwrap() = Some((
+            Arc::clone(&after_commit_entered),
+            Arc::clone(&after_commit_release),
+        ));
+        state.remove_devserver(&synth_id);
+        main.navigate(stale_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() = Some((proxy_origin.clone(), synth_id.clone()));
+        let proof_guard = state.listener_recovery_lock.lock().await;
+        let app_for_connect = app.handle().clone();
+        let state_for_connect = Arc::clone(&state);
+        let main_for_connect = main.clone();
+        let pending = tokio::spawn(async move {
+            reconnect_devserver_for_window_impl(
+                &app_for_connect,
+                &state_for_connect,
+                &main_for_connect,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            after_commit_entered.notified(),
+        )
+        .await
+        .expect("connection committed before the feed task starts");
+        let feed_cancel = state
+            .devserver_cancel_for_test(&synth_id)
+            .expect("committed connection owns a feed cancel token");
+        let app_for_abandon = app.handle().clone();
+        let state_for_abandon = Arc::clone(&state);
+        let main_for_abandon = main.clone();
+        let abandoning = tokio::spawn(async move {
+            abandon_devserver_for_window_impl(
+                &app_for_abandon,
+                &state_for_abandon,
+                &main_for_abandon,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), feed_cancel.cancelled())
+            .await
+            .expect("Abandon cancels the committed feed before listener proof");
+        assert!(state.devservers.is_connected(&synth_id));
+        let feed_starts = state.feed_connect_starts.lock().unwrap().len();
+        after_commit_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("reconnect settled after feed cancellation")
+                .expect("reconnect task did not panic")
+                .is_err()
+        );
+        assert_eq!(state.feed_connect_starts.lock().unwrap().len(), feed_starts);
+        drop(proof_guard);
+        abandoning.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+            .await
+            .expect("Abandon teardown completed")
+            .expect("Abandon event delivered");
+        assert!(!state.devservers.is_connected(&synth_id));
+        assert!(same_page(&main.url().unwrap(), &home));
+        *state.connect_after_commit.lock().unwrap() = None;
+
+        // The generation belongs to the attempt's start, before it queues
+        // behind another holder of this devserver's policy lock.
+        state.remove_devserver(&synth_id);
+        main.navigate(stale_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() = Some((proxy_origin.clone(), synth_id.clone()));
+        let policy_lock = state.native_policy_lock(&synth_id);
+        let policy_guard = policy_lock.lock().await;
+        let app_for_connect = app.handle().clone();
+        let state_for_connect = Arc::clone(&state);
+        let id_for_connect = synth_id.clone();
+        let pending = tokio::spawn(async move {
+            connect_rostered_devserver(app_for_connect, state_for_connect, id_for_connect).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if state
+                    .devserver_connecting
+                    .lock()
+                    .unwrap()
+                    .contains(&synth_id)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connect reached the held policy lock");
+        abandon_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+            .await
+            .expect("Abandon teardown completed")
+            .expect("Abandon event delivered");
+        drop(policy_guard);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("connect settled after policy lock released")
+                .expect("connect task did not panic")
+                .is_err()
+        );
+        assert!(!state.devservers.is_connected(&synth_id));
+        assert!(same_page(&main.url().unwrap(), &home));
+        hold_workspaces.store(true, Ordering::Release);
+
         // Computers, Close, and Back leave the connection usable, but a
         // reconnect started on their old page must not undo their navigation.
         for departure in ["computers", "close", "back"] {
@@ -4057,6 +4195,137 @@ mod tests {
                     .is_err()
             );
             assert!(same_page(&main.url().unwrap(), &home));
+        }
+
+        // Show and the Back command can wait for listener proof while a
+        // reconnect answers. Their early epoch claim must win during that wait.
+        for departure in ["computers", "back"] {
+            state.remove_devserver(&synth_id);
+            main.navigate(stale_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some((proxy_origin.clone(), synth_id.clone()));
+            let proof_guard = state.listener_recovery_lock.lock().await;
+            let app_for_connect = app.handle().clone();
+            let state_for_connect = Arc::clone(&state);
+            let main_for_connect = main.clone();
+            let pending = tokio::spawn(async move {
+                reconnect_devserver_for_window_impl(
+                    &app_for_connect,
+                    &state_for_connect,
+                    &main_for_connect,
+                )
+                .await
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("reconnect reached the held workspace response");
+            let epoch_before = state.navigation_epoch.load(Ordering::Acquire);
+            let main_for_departure = main.clone();
+            let state_for_departure = Arc::clone(&state);
+            let app_for_departure = app.handle().clone();
+            let leaving = tokio::spawn(async move {
+                if departure == "computers" {
+                    show_computers_for_window_impl(&main_for_departure, &state_for_departure).await
+                } else {
+                    mobile_auth::mobile_back_to_computers(
+                        main_for_departure,
+                        app_for_departure.state::<Arc<AppState>>(),
+                    )
+                    .await
+                }
+            });
+            let claimed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let current = state.navigation_epoch.load(Ordering::Acquire);
+                    if current != epoch_before {
+                        break current;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("departure claimed navigation before listener proof");
+            assert!(!leaving.is_finished());
+            release_workspaces.notify_one();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                    .await
+                    .expect("reconnect settled during listener proof")
+                    .expect("reconnect task did not panic")
+                    .is_err()
+            );
+            assert_eq!(main.url().unwrap().as_str(), stale_url);
+            assert_eq!(state.navigation_epoch.load(Ordering::Acquire), claimed);
+            drop(proof_guard);
+            leaving.await.unwrap().unwrap();
+            assert!(same_page(&main.url().unwrap(), &home));
+        }
+
+        // The old request must stop when Abandon wins, so a new Connect from
+        // Computers can reach the remote even while that old reply is held.
+        for restart in [true, false] {
+            state.remove_devserver(&synth_id);
+            main.navigate(stale_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some((proxy_origin.clone(), synth_id.clone()));
+            hold_workspaces.store(true, Ordering::Release);
+            let app_for_old = app.handle().clone();
+            let state_for_old = Arc::clone(&state);
+            let main_for_old = main.clone();
+            let id_for_old = synth_id.clone();
+            let old = tokio::spawn(async move {
+                if restart {
+                    reconnect_devserver_for_window_impl(&app_for_old, &state_for_old, &main_for_old)
+                        .await
+                } else {
+                    connect_rostered_devserver(app_for_old, state_for_old, id_for_old).await
+                }
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("old connect reached the held workspace reply");
+            abandon_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+                .await
+                .expect("Abandon teardown completed")
+                .expect("Abandon event delivered");
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(2), old)
+                .await
+                .expect("Abandon must stop the old connect without a remote reply")
+                .expect("old connect task did not panic")
+                .is_err());
+            assert!(!state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .contains(&synth_id));
+            let app_for_new = app.handle().clone();
+            let state_for_new = Arc::clone(&state);
+            let id_for_new = synth_id.clone();
+            let new = tokio::spawn(async move {
+                connect_rostered_devserver(app_for_new, state_for_new, id_for_new).await
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("new Connect reached the remote before the old reply was released");
+            release_workspaces.notify_waiters();
+            tokio::time::timeout(std::time::Duration::from_secs(3), new)
+                .await
+                .expect("new Connect settled")
+                .expect("new Connect task did not panic")
+                .expect("new Connect succeeded");
+            assert!(state.devservers.is_connected(&synth_id));
         }
 
         auth::test_gateway_pats()
