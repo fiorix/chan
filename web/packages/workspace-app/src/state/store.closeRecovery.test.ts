@@ -123,6 +123,31 @@ test("a pre-discard write settling after recovery does not repeat the DELETE", a
   expect(stored).not.toBeNull();
 });
 
+test("a library discard during a close's in-flight PUT keeps the repeat DELETE", async () => {
+  delayPut = true;
+  await save();
+  const discarded = discardWindowSession();
+  expect(count("DELETE")).toBe(1);
+  onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "window_discarded" });
+  holdPut!();
+  await discarded;
+  expect(count("DELETE")).toBe(2);
+  expect(stored).toBeNull();
+});
+
+test("a follower discard cleans up an in-flight PUT without reaping", async () => {
+  delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  delayPut = true;
+  await save();
+  onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "window_discarded" });
+  holdPut!();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(stored).toBeNull();
+  const deletes = requests.filter((request) => request.path === "/api/session" && request.method === "DELETE");
+  expect(deletes.length).toBeGreaterThan(0);
+  expect(deletes.every((request) => request.query.get("moved") === "1")).toBe(true);
+});
+
 test.each([false, true])("an empty recovered window does not repeat its discard before the next edit (delayed DELETE: %s)", async (delayed) => {
   resetLayout([]);
   delayDelete = delayed;

@@ -2225,15 +2225,20 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     if (failedWindowCloseReason !== null && ui.status === windowCloseFailureMessage(failedWindowCloseReason, false)) {
       setTransientStatus(windowCloseFailureMessage(failedWindowCloseReason, true));
     }
+    // A PUT already in flight can land after the leader's DELETE. If no
+    // follow-up DELETE is armed for that write, clean it up without reaping.
+    if (sessionWrite && discardAfterWrite !== sessionWrite) {
+      void discardWindowSession({ reap: false });
+    } else {
+      discardWindowSessionLocal();
+    }
     // The leader discarded this window's record (gone server-side). A native
     // desktop window is torn down by the watcher; chan-ios's single webview
     // returns to Computers; a plain browser raises the leader-close cover.
     if (isTauriDesktop()) {
-      discardWindowSessionLocal();
       void returnMobileToComputersIfSupported();
       return;
     }
-    discardWindowSessionLocal();
     markWindowDiscarded();
     return;
   }
@@ -4014,7 +4019,7 @@ function applyOverlaysFromHash(): void {
 const HASH_DEBOUNCE_MS = 150;
 // All layout writers share this rolling budget. The headroom covers the
 // infrequent URL rewrites outside layout persistence, with two slots kept
-// for the final unload flush. No-op writes use no slot.
+// for discard or final unload. No-op writes use no slot.
 const HASH_WRITE_WINDOW_MS = 10_250;
 const HASH_WRITE_BUDGET = 80;
 const HASH_EXIT_RESERVE = 2;
@@ -4022,6 +4027,14 @@ let hashDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let hashFocusTask: object | null = null;
 const hashWriteTimes: number[] = [];
 let hashRetryAfter = 0;
+
+export function __testResetHashWriteBudget(): void {
+  hashWriteTimes.length = 0;
+  hashRetryAfter = 0;
+  if (hashDebounceTimer !== null) clearTimeout(hashDebounceTimer);
+  hashDebounceTimer = null;
+  hashFocusTask = null;
+}
 
 function hashWriteDelay(now: number, exiting: boolean): number {
   while (hashWriteTimes.length && hashWriteTimes[0] <= now - HASH_WRITE_WINDOW_MS) {
@@ -4048,11 +4061,12 @@ function queueHashWrite(delay = HASH_DEBOUNCE_MS): void {
 /// entirely so a hash never grows orphans.
 ///
 /// Synchronous while the shared write budget has capacity. The unload
-/// caller can use its reserved slots; other callers defer until capacity
-/// returns. Hot reactive callers use `schedulePersistStateToHash` instead.
+/// and discard callers can use the reserved slots; other callers defer until
+/// capacity returns. Hot reactive callers use
+/// `schedulePersistStateToHash` instead.
 /// An explicit flush supersedes queued work; discarded windows omit layout
 /// and search state.
-export function persistStateToHash({ exiting = false }: { exiting?: boolean } = {}): void {
+export function persistStateToHash({ exiting = false, discard = false }: { exiting?: boolean; discard?: boolean } = {}): void {
   hashFocusTask = null;
   if (hashDebounceTimer !== null) {
     clearTimeout(hashDebounceTimer);
@@ -4091,7 +4105,7 @@ export function persistStateToHash({ exiting = false }: { exiting?: boolean } = 
   // registry churn and recomputes the same hash each time; this
   // collapses that storm to zero writes.
   if (href !== window.location.href) {
-    const delay = hashWriteDelay(performance.now(), exiting);
+    const delay = hashWriteDelay(performance.now(), exiting || discard);
     if (delay > 0) {
       queueHashWrite(delay);
       return;
@@ -4219,6 +4233,8 @@ let layoutPersistenceReady = false;
 // library has already removed the window itself.
 let sessionDiscarded = false;
 let sessionDiscardGeneration = 0;
+// The in-flight PUT whose post-write DELETE has already been armed.
+let discardAfterWrite: Promise<void> | null = null;
 // The library owns window identity; a session PUT cannot restore its row.
 // Once told the row is gone, this page must never persist it again.
 let windowDiscardedByLibrary = false;
@@ -4700,7 +4716,9 @@ export function discardWindowSession(opts?: {
 }): Promise<void> {
   const inFlight = sessionWrite;
   discardWindowSessionLocal();
+  sessionDiscardGeneration += 1;
   const generation = sessionDiscardGeneration;
+  discardAfterWrite = inFlight;
   // sessionPath() always carries `?w=`, so `&moved=1` is always a valid append.
   let url = withTokenQuery(sessionPath());
   if (opts?.reap === false) {
@@ -4824,11 +4842,10 @@ export async function closeWindowFromLastPane(opts: {
 /// Local half of a window discard: stop this window from persisting or
 /// resurrecting its session (clear the debounce, drop the reload snapshot, set
 /// the discarded guard and remove the layout and search from the hash). No
-/// server call, so a follower whose record the leader already removed tears
-/// down cleanly without a redundant DELETE.
+/// server call. A follower with an in-flight PUT gets a non-reaping cleanup
+/// DELETE from the window command handler.
 export function discardWindowSessionLocal(): void {
   sessionDiscarded = true;
-  sessionDiscardGeneration += 1;
   if (sessionTimer) {
     clearTimeout(sessionTimer);
     sessionTimer = null;
@@ -4837,7 +4854,7 @@ export function discardWindowSessionLocal(): void {
   writeLayoutReloadSnapshot(null);
   writeCliReloadBits("", []);
   seedSessionSnapshot("");
-  persistStateToHash();
+  persistStateToHash({ discard: true });
 }
 
 /// Keep a window whose native close failed usable; ended terminals stay ended.
@@ -4877,6 +4894,7 @@ export function __testResetSessionWrites(): void {
   if (sessionTimer) clearTimeout(sessionTimer);
   sessionTimer = null;
   sessionWrite = null;
+  discardAfterWrite = null;
   sessionSaveQueued = false;
   if (sessionRetryTimer) clearTimeout(sessionRetryTimer);
   sessionRetryTimer = null;
