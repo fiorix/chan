@@ -16,6 +16,7 @@ path = "src/lib.rs"
 
 [features]
 test-support = []
+diagnostic-log = []
 
 [dependencies]
 # Shared library stack (no embeddings: the embedded loopback server runs

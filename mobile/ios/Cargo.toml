@@ -10,6 +10,9 @@ homepage = "https://chan.app"
 readme = "../../README.md"
 publish = false
 
+[features]
+diagnostic-log = ["chan-mobile/diagnostic-log"]
+
 [lib]
 name = "app"
 path = "src/lib.rs"

@@ -73,6 +73,11 @@ pub(crate) const NATIVE_TRUST_REQUIRED: &str = "native_trust_required";
 /// Process-wide tracing: `CHAN_LOG` wins, else warnings everywhere and info
 /// from the shared and platform crates, to stderr (the platform console).
 fn default_log_filter() -> tracing_subscriber::EnvFilter {
+    #[cfg(feature = "diagnostic-log")]
+    return tracing_subscriber::EnvFilter::new(
+        "warn,chan_mobile=info,app=info,chan_android=info,chan_wireguard::proxy=info,chan_wireguard::wake=info",
+    );
+    #[cfg(not(feature = "diagnostic-log"))]
     tracing_subscriber::EnvFilter::new("warn,chan_mobile=info,app=info,chan_android=info")
 }
 
@@ -1781,6 +1786,15 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             assert!(tracing::enabled!(tracing::Level::INFO));
             assert!(!tracing::enabled!(target: "unrelated_crate", tracing::Level::INFO));
+            assert_eq!(
+                tracing::enabled!(target: "chan_wireguard::proxy", tracing::Level::INFO),
+                cfg!(feature = "diagnostic-log")
+            );
+            assert_eq!(
+                tracing::enabled!(target: "chan_wireguard::wake", tracing::Level::INFO),
+                cfg!(feature = "diagnostic-log")
+            );
+            assert!(!tracing::enabled!(target: "chan_wireguard::endpoint", tracing::Level::INFO));
         });
     }
 
