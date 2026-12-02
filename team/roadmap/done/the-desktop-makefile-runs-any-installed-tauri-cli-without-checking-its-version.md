@@ -1,6 +1,6 @@
 # The desktop Makefile runs any installed tauri-cli without checking its version
 
-Status: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
+Status: shipped in v0.137.0: `desktop/Makefile` checks `tauri --version` against its pin and reinstalls the pinned CLI under `.build-tools` when another version answers, in the owner's baseline commit `f0dba0b10` (reviewed in ReviewA1 report 1); read in an sdme guest with tauri-cli 2.13.0 installed globally, where `make -C desktop ci-linux` installed 2.12.6 under `.build-tools` and bundled with it (acceptance 3, at `5e7508dd2`), and on the Windows test VM in session 323, where make installed and ran the pinned 2.12.6 and left the global 2.12.4 unchanged (acceptance 4); closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
 
 Record: found at the v0.136.0 release, in the review of the tauri-cli pin that release merged (`60ec60f54`): tauri-cli 2.13.0, published 2026-11-28, bundles an AppImage whose root desktop file is linuxdeploy's, and the pin to 2.12.6 is the repair ([release-v0.136.0](../../release/release-v0.136.0.md), "The tauri-cli pin", and its candidate rows). This row is the first of those candidates: the pin holds only where no other CLI is installed.
 

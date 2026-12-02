@@ -1,6 +1,6 @@
 # A WireGuard resolution test times out on the macOS runner at a tagged release
 
-Status: accepted for v0.136.0 by the owner on 2026-11-27, after the v0.135.0 tagged Release run went red on it; not started. [v0.128.0's record](../../release/release-v0.128.0.md) called for this row after the same failure and it was never written. Moved to v0.137.0 at the v0.136.0 GA on 2026-11-29, not built in v0.136.0.
+Status: shipped in v0.137.0: the WireGuard resolution tests bounded by driver progress instead of wall time, built by team B (`ae5130050` and the follow-up `a04cb04db`) and merged at `10edc0d4d` and `bbb8055ef` (B deliveries 2 and 3); read by B under load in its guests (the `session_notice` case 0/288 at the tip against 11/288 at the base, the other resolution tests 240/240) and on macOS in A's CI run 46560810665 (`chan_wireguard` 144 passed) and the round's later `ci-macos` runs; further macOS readings across runs were not taken as a separate measurement; closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.136.0 by the owner on 2026-11-27, after the v0.135.0 tagged Release run went red on it; not started. [v0.128.0's record](../../release/release-v0.128.0.md) called for this row after the same failure and it was never written. Moved to v0.137.0 at the v0.136.0 GA on 2026-11-29, not built in v0.136.0.
 
 ## What is there now
 

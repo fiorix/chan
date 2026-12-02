@@ -1,6 +1,6 @@
 # The shipped AppImages are built without the desktop entries check
 
-Status: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
+Status: shipped in v0.137.0: the release build checks each shipped AppImage's desktop entries before signing, merged at `e87b29b75` with the bundled-tool verification at `573a01a76` and its edge cases at `68201a17f`; read in `release.yml` and `release-desktop.yml` dry runs on both architectures, with a planted fault red at the check before signing (acceptances 2 and 3); closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
 
 Record: found at the v0.136.0 release, in the review of the tauri-cli pin, as one of its candidate rows ([release-v0.136.0](../../release/release-v0.136.0.md), "Candidate rows for the owner"). At that release's first cut, under tauri-cli 2.13.0, `make ci-linux` failed the AppImage entries check while the release dry run's two Linux desktop package jobs, which build the AppImages that ship, were green.
 

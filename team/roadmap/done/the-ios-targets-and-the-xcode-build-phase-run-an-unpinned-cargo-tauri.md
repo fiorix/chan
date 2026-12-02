@@ -1,6 +1,6 @@
 # The iOS targets and the Xcode build phase run an unpinned cargo tauri
 
-Status: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
+Status: shipped in v0.137.0: the iOS targets and Xcode's build phase resolve the pinned tauri-cli through `desktop`'s target, in the owner's baseline commit `f0dba0b10` (reviewed in ReviewA1 report 1); read by the stand-in suite in `make build-matrix-check` on every gate of the round and on the owner's Mac at `e21408128`, where `ios-build` passed with the pinned 2.12.6 (acceptance 2); closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
 
 Record: found at the v0.136.0 release, in the review of the tauri-cli pin, as one of its candidate rows ([release-v0.136.0](../../release/release-v0.136.0.md), "Candidate rows for the owner").
 

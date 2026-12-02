@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "chan"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "anyhow",
  "chan-llm",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "chan-android"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "chan-desktop"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "arboard",
  "axum",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "chan-ios"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "chan-library"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "chan-llm"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "base64 0.22.1",
  "chan-workspace",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "chan-metrics"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "serde",
  "tokio",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "chan-mobile"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "chan-report"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "chrono",
  "encoding_rs_io",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "chan-revtunnel"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "chan-metrics",
  "chan-tls",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "chan-server"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "chan-shell"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1331,14 +1331,14 @@ dependencies = [
 
 [[package]]
 name = "chan-systemd"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "rustix 1.1.4",
 ]
 
 [[package]]
 name = "chan-tls"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "ring",
  "rustls",
@@ -1350,14 +1350,14 @@ dependencies = [
 
 [[package]]
 name = "chan-tmux"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "chan-tunnel-client"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tunnel-proto"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "chan-tunnel-server"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "chan-winpipe"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "tokio",
  "windows-sys 0.59.0",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "chan-wireguard"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "chan-workspace"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "fetch-models"
-version = "0.136.0"
+version = "0.137.0"
 dependencies = [
  "anyhow",
  "chan-workspace",

@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [v0.137.0] - 2026-12-02
+
+v0.137.0 makes the phone apps recover after sleep and network changes and keeps them on your computers only, stops live documents from doubling text, brings Chan's window forward on a second start on Windows, and checks iOS gateway certificates through the system.
 
 ### Added
 

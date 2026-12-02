@@ -1,6 +1,6 @@
 # The AppImage bundling downloads linuxdeploy-plugin-appimage from a floating release
 
-Status: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
+Status: shipped in v0.137.0: the bundling seeds linuxdeploy-plugin-appimage `1-alpha-20250213-1` from its upstream versioned release, checked by SHA-256, with no chan-hosted copy (the owner's survey answer), merged at `e87b29b75` with the runtime pin and bundle-cache verification at `573a01a76`; read by the seeding test red at the base, the arm64 shipped job green in a dry run, and `make ci-linux` green in CI; closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
 
 Record: found at the v0.136.0 release, in the review of the tauri-cli pin, as one of its candidate rows ([release-v0.136.0](../../release/release-v0.136.0.md), "Candidate rows for the owner"): pinning the CLI does not pin every tool its AppImage bundling uses.
 

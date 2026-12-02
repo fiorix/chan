@@ -1,6 +1,6 @@
 # Nothing holds the tauri-cli pin's copies equal or to the locked tauri runtime
 
-Status: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
+Status: shipped in v0.137.0: `scripts/check-build-matrix.py` holds the Makefile's pin, every workflow copy and `Cargo.lock`'s tauri major.minor in lockstep, in the owner's baseline commit `f0dba0b10` and hardened against bypasses at `5e7508dd2` (merged at `e87b29b75`); read by its contract cases, each red without the contract (acceptance 1), and `make build-matrix-check` green on every gate of the round (acceptance 2); closed at [v0.137.0](../../release/release-v0.137.0.md). Record before the close: accepted for v0.137.0 by the owner on 2026-11-29, after the v0.136.0 release ("create them too, all of them"); not started.
 
 Record: found at the v0.136.0 release, in the review of the tauri-cli pin, as one of its candidate rows ([release-v0.136.0](../../release/release-v0.136.0.md), "Candidate rows for the owner"). Until that release every copy read `^2` or `tauri-cli@2`, so a fresh install took whatever was newest; [an earlier row](../done/a-candidates-release-dry-run-cannot-bundle-the-linux-desktop-packages-under-the-unpinned-tauri-cli.md) met the same float in v0.109.0 and chose not to pin.
 
