@@ -9156,14 +9156,21 @@ mod tests {
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
             assert_eq!(proxy.lookups_for_test("to-prot.test"), 0);
 
-            proxy.set_resolution_for_test("unmapped-to-prot.test", vec![B_ADDR.parse().unwrap()]);
+            proxy.set_loopback_allowed(true);
+            proxy.set_resolution_for_test(
+                "unmapped-to-prot.test",
+                vec!["127.0.0.1".parse().unwrap()],
+            );
             let (entered, release) = proxy.pause_next_connect_after_policy_for_test();
             let req = tokio::spawn({
                 let addr = proxy.local_addr();
                 async move {
                     let mut client = TcpStream::connect(addr).await.unwrap();
                     client
-                        .write_all(b"CONNECT unmapped-to-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .write_all(
+                            format!("CONNECT unmapped-to-prot.test:{target_port} HTTP/1.1\r\n\r\n")
+                                .as_bytes(),
+                        )
                         .await
                         .unwrap();
                     let head = timeout(WAIT, read_head(&mut client))
@@ -9184,6 +9191,9 @@ mod tests {
                 .await;
             release.send(()).unwrap();
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
+            assert!(timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err());
         }
 
         // 8. Protected -> Mapped (safe connects; loopback refuses 403), both with zero lookups.
@@ -9328,8 +9338,7 @@ mod tests {
         //      the connection immediately and retirement completes.
         {
             let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
-            proxy.set_loopback_allowed(false);
-            proxy.set_resolution_for_test("late-prot.test", vec![B_ADDR.parse().unwrap()]);
+            proxy.set_resolution_for_test("late-prot.test", vec!["127.0.0.1".parse().unwrap()]);
 
             let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
             let req = tokio::spawn({
@@ -9337,7 +9346,10 @@ mod tests {
                 async move {
                     let mut client = TcpStream::connect(addr).await.unwrap();
                     client
-                        .write_all(b"CONNECT late-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .write_all(
+                            format!("CONNECT late-prot.test:{target_port} HTTP/1.1\r\n\r\n")
+                                .as_bytes(),
+                        )
                         .await
                         .unwrap();
                     timeout(WAIT, read_head(&mut client))
@@ -9353,15 +9365,17 @@ mod tests {
             let _ = release.send(());
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), None);
             timeout(WAIT, retirement.wait()).await.unwrap();
+            assert!(timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err());
         }
 
         // 10b. Unmapped -> Resolved address protected between select and
-        //      connect_resolved_checked: table.select catches the protected
-        //      resolved IP and answers 502 without dialing.
+        //      connect_resolved_checked: connect_resolved_checked catches the
+        //      protected resolved IP and answers 502 without dialing the sentinel.
         {
             let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
-            proxy.set_loopback_allowed(false);
-            proxy.set_resolution_for_test("late-ip-prot.test", vec![B_ADDR.parse().unwrap()]);
+            proxy.set_resolution_for_test("late-ip-prot.test", vec!["127.0.0.1".parse().unwrap()]);
 
             let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
             let req = tokio::spawn({
@@ -9369,7 +9383,10 @@ mod tests {
                 async move {
                     let mut client = TcpStream::connect(addr).await.unwrap();
                     client
-                        .write_all(b"CONNECT late-ip-prot.test:9 HTTP/1.1\r\n\r\n")
+                        .write_all(
+                            format!("CONNECT late-ip-prot.test:{target_port} HTTP/1.1\r\n\r\n")
+                                .as_bytes(),
+                        )
                         .await
                         .unwrap();
                     let head = timeout(WAIT, read_head(&mut client))
@@ -9381,11 +9398,14 @@ mod tests {
             });
             timeout(WAIT, entered).await.unwrap().unwrap();
             let retirement = proxy
-                .replace_protected_routes(Vec::new(), protection(&[], &[B_ADDR]))
+                .replace_protected_routes(Vec::new(), protection(&[], &["127.0.0.1"]))
                 .unwrap();
             release.send(()).unwrap();
             assert_eq!(timeout(WAIT, req).await.unwrap().unwrap(), 502);
             timeout(WAIT, retirement.wait()).await.unwrap();
+            assert!(timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err());
         }
     }
 
