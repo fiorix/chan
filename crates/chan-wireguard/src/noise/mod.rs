@@ -253,6 +253,10 @@ impl Tunn {
         self.handshake.timer().is_some()
     }
 
+    pub(crate) fn newest_unanswered_initiation(&self) -> Option<crate::clock::Instant> {
+        self.handshake.newest_unanswered_initiation()
+    }
+
     pub(crate) fn can_adopt_initiation(&self) -> bool {
         self.handshake
             .timer()
@@ -1603,5 +1607,56 @@ mod tests {
             TunnResult::Err(WireGuardError::UnexpectedPacket)
         ));
         assert!(client.is_expired());
+    }
+
+    #[test]
+    fn sent_retry_survives_the_tick_after_a_late_previous_answer() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        let first = create_handshake_init(&mut client);
+        let index = u32::from_le_bytes(first[4..8].try_into().unwrap());
+        client.note_initiation_sent(index, clock::Instant::now());
+        clock::advance(Duration::from_millis(89_500));
+        let retry = match client.update_timers(&mut work) {
+            TunnResult::WriteToNetwork(bytes) if is_initiation(bytes) => bytes.to_vec(),
+            other => panic!("no retry: {other:?}"),
+        };
+        let retry_index = u32::from_le_bytes(retry[4..8].try_into().unwrap());
+        client.note_initiation_sent(retry_index, clock::Instant::now());
+        clock::advance(Duration::from_millis(100));
+        let answer = create_handshake_response(&mut peer, &first);
+        let _ = parse_handshake_resp(&mut client, &answer);
+        clock::advance(Duration::from_millis(600));
+        assert!(!matches!(
+            client.update_timers(&mut work),
+            TunnResult::Err(_)
+        ));
+        assert!(client.time_since_last_handshake().is_some());
+        assert!(!client.is_expired());
+    }
+
+    #[test]
+    fn unsent_retry_is_discarded_by_the_previous_answer() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        let first = create_handshake_init(&mut client);
+        let index = u32::from_le_bytes(first[4..8].try_into().unwrap());
+        client.note_initiation_sent(index, clock::Instant::now());
+        clock::advance(Duration::from_millis(5200));
+        assert!(matches!(
+            client.update_timers(&mut work),
+            TunnResult::WriteToNetwork(_)
+        ));
+        let answer = create_handshake_response(&mut peer, &first);
+        let _ = parse_handshake_resp(&mut client, &answer);
+        assert!(!client.initiator_attempt_in_progress());
+        for _ in 0..80 {
+            clock::advance(Duration::from_millis(250));
+            assert!(
+                !matches!(client.update_timers(&mut work), TunnResult::WriteToNetwork(bytes) if is_initiation(bytes))
+            );
+        }
     }
 }

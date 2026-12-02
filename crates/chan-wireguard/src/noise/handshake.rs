@@ -364,6 +364,16 @@ impl Handshake {
         }
     }
 
+    pub(crate) fn newest_unanswered_initiation(&self) -> Option<Instant> {
+        [&self.state, &self.previous]
+            .into_iter()
+            .filter_map(|state| match state {
+                HandshakeState::InitSent(sent) if sent.sent_confirmed => Some(sent.time_sent),
+                _ => None,
+            })
+            .max()
+    }
+
     pub(crate) fn note_initiation_sent(&mut self, index: u32, at: Instant) {
         for state in [&mut self.state, &mut self.previous] {
             if let HandshakeState::InitSent(sent) = state {
