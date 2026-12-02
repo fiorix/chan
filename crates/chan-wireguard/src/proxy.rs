@@ -10290,8 +10290,8 @@ mod tests {
         // Direct path on the proxy's own port resolves once and reuses that answer.
         let direct_proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
         let own_port = direct_proxy.local_addr().port();
-        direct_proxy
-            .set_resolution_for_test("once-direct.test", vec!["127.0.0.2".parse().unwrap()]);
+        // macOS needs an alias for 127.0.0.2; ::1 is distinct from the IPv4 listener.
+        direct_proxy.set_resolution_for_test("once-direct.test", vec!["::1".parse().unwrap()]);
         let status = send_raw_status(
             &direct_proxy,
             &format!(
