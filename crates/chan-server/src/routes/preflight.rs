@@ -263,11 +263,11 @@ fn model_step(_workspace: &chan_workspace::Workspace) -> Option<PreflightStep> {
     None
 }
 
-fn build_snapshot(
+fn build_snapshot_with_readiness(
     workspace: &chan_workspace::Workspace,
     status: &IndexStatus,
+    readiness: WorkspaceReadiness,
 ) -> PreflightSnapshot {
-    let readiness = workspace.readiness();
     let mut steps = vec![index_step(
         status,
         readiness,
@@ -286,6 +286,14 @@ fn build_snapshot(
         steps,
         summary: None,
     }
+}
+
+#[cfg(test)]
+fn build_snapshot(
+    workspace: &chan_workspace::Workspace,
+    status: &IndexStatus,
+) -> PreflightSnapshot {
+    build_snapshot_with_readiness(workspace, status, workspace.readiness())
 }
 
 /// The phase a snapshot of `steps` reports, and whether it locks the boot.
@@ -359,8 +367,9 @@ fn workspace_and_indexer(
 fn settled_snapshot(
     workspace: &chan_workspace::Workspace,
     status: &IndexStatus,
+    readiness: WorkspaceReadiness,
 ) -> PreflightSnapshot {
-    let mut snapshot = build_snapshot(workspace, status);
+    let mut snapshot = build_snapshot_with_readiness(workspace, status, readiness);
     if snapshot.is_settled() {
         snapshot.summary = Some(workspace_summary(workspace));
     }
@@ -375,7 +384,8 @@ pub async fn api_preflight(State(state): State<Arc<AppState>>) -> Response {
     // Semantic reads hit sqlite + the model resolver touches the filesystem,
     // so do the whole derivation on the blocking pool.
     match run_blocking("preflight", move || {
-        settled_snapshot(&workspace, &indexer.snapshot())
+        let readiness = workspace.readiness();
+        settled_snapshot(&workspace, &indexer.snapshot(), readiness)
     })
     .await
     {
@@ -429,7 +439,8 @@ async fn index_decision(state: &Arc<AppState>, choice: &str) -> Response {
     };
     indexer.request_rebuild();
     match run_blocking("preflight decision", move || {
-        settled_snapshot(&workspace, &indexer.snapshot())
+        let readiness = workspace.readiness();
+        settled_snapshot(&workspace, &indexer.snapshot(), readiness)
     })
     .await
     {
@@ -487,7 +498,8 @@ async fn model_decision(state: &Arc<AppState>, choice: &str) -> Response {
                     )));
                 }
             }
-            Ok(settled_snapshot(&workspace, &indexer.snapshot()))
+            let readiness = workspace.readiness();
+            Ok(settled_snapshot(&workspace, &indexer.snapshot(), readiness))
         },
     )
     .await
@@ -623,7 +635,9 @@ mod tests {
     #[test]
     fn settled_snapshot_attaches_the_summary_only_when_settled() {
         let (_c, _r, ws) = workspace();
-        assert!(settled_snapshot(&ws, &idle()).summary.is_some());
+        assert!(settled_snapshot(&ws, &idle(), ws.readiness())
+            .summary
+            .is_some());
         // Build work on a ready generation is settled (`is_settled` does not
         // wait for it), so the summary rides along with the unlocked boot.
         let building = IndexStatus::Building {
@@ -631,13 +645,15 @@ mod tests {
             total: 10,
             file: "a.md".into(),
         };
-        assert!(settled_snapshot(&ws, &building).summary.is_some());
+        assert!(settled_snapshot(&ws, &building, ws.readiness())
+            .summary
+            .is_some());
         // A failed index reports phase Failed, which is not settled, so the
         // onboarding summary stays off the snapshot.
         let failed = IndexStatus::Error {
             message: "boom".into(),
         };
-        let snap = settled_snapshot(&ws, &failed);
+        let snap = settled_snapshot(&ws, &failed, ws.readiness());
         assert_eq!(snap.phase, Phase::Failed);
         assert!(snap.summary.is_none());
     }
