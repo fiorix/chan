@@ -2175,7 +2175,6 @@ impl OpenAttempt {
 /// answer using the latest route, stage, and tunnel observed.
 struct RequestGuard {
     metrics: Arc<ProxyMetrics>,
-    request_dropped: Arc<AtomicBool>,
     seq: u64,
     started: Instant,
     attempt: OpenAttempt,
@@ -2183,11 +2182,10 @@ struct RequestGuard {
 }
 
 impl RequestGuard {
-    fn new(metrics: Arc<ProxyMetrics>, request_dropped: Arc<AtomicBool>, seq: u64) -> Self {
-        request_dropped.store(false, Ordering::Relaxed);
+    fn new(metrics: Arc<ProxyMetrics>, request_seen: &AtomicBool, seq: u64) -> Self {
+        request_seen.store(true, Ordering::Release);
         Self {
             metrics,
-            request_dropped,
             seq,
             started: Instant::now(),
             attempt: OpenAttempt::new(),
@@ -2222,7 +2220,6 @@ impl RequestGuard {
 
     fn drop_before_answer(mut self, error: Option<io::ErrorKind>) {
         self.armed = false;
-        self.request_dropped.store(true, Ordering::Release);
         self.metrics.record_request_dropped(
             self.seq,
             self.attempt.route,
@@ -2240,7 +2237,6 @@ impl Drop for RequestGuard {
             return;
         }
         self.armed = false;
-        self.request_dropped.store(true, Ordering::Release);
         self.metrics.record_request_dropped(
             self.seq,
             self.attempt.route,
@@ -2326,7 +2322,7 @@ struct Connection {
     loopback_allowed: Arc<AtomicBool>,
     metrics: Arc<ProxyMetrics>,
     seq: u64,
-    request_dropped: Arc<AtomicBool>,
+    request_seen: AtomicBool,
     local: SocketAddr,
     peer: SocketAddr,
     side: Mutex<JoinSet<()>>,
@@ -2371,7 +2367,7 @@ async fn serve(
         loopback_allowed,
         metrics,
         seq,
-        request_dropped: Arc::new(AtomicBool::new(false)),
+        request_seen: AtomicBool::new(false),
         local,
         peer,
         side: Mutex::new(JoinSet::new()),
@@ -2409,8 +2405,13 @@ async fn serve(
             result = &mut served => Some(result),
         }
     };
-    // `served` is already dropped here, so any in-flight `RequestGuard` has
-    // already fired and marked `request_dropped`.
+    // Any request that reached the handler owns its own outcome (through its
+    // `RequestGuard`, whether dropped inline, moved to a CONNECT/101 side task,
+    // or consumed after forwarding a response head). Restricting hyper's
+    // `IncompleteMessage` drop line to connections with `!request_seen` prevents
+    // double-logging an answered forward whose client closes mid-body or an
+    // already-guarded CONNECT; the cost is that a partial head on a reused
+    // keep-alive connection is not logged.
     if let Some(Err(e)) = served_result {
         tracing::debug!(%peer, error = %e, "proxy connection ended");
         let elapsed_ms = elapsed_millis(conn_started);
@@ -2420,6 +2421,15 @@ async fn serve(
                 RouteKind::None,
                 Stage::Head,
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                None,
+                elapsed_ms,
+                None,
+            );
+        } else if e.is_parse_version_h2() || e.is_parse_status() {
+            connection.metrics.record_request_dropped(
+                connection.seq,
+                RouteKind::None,
+                Stage::Head,
                 None,
                 elapsed_ms,
                 None,
@@ -2434,7 +2444,7 @@ async fn serve(
                 elapsed_ms,
                 None,
             );
-        } else if e.is_incomplete_message() && !connection.request_dropped.load(Ordering::Acquire) {
+        } else if e.is_incomplete_message() && !connection.request_seen.load(Ordering::Acquire) {
             connection.metrics.record_request_dropped(
                 connection.seq,
                 RouteKind::None,
@@ -2549,8 +2559,7 @@ impl Connection {
         mut request: Request<Incoming>,
         loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
-        let mut guard =
-            RequestGuard::new(self.metrics.clone(), self.request_dropped.clone(), self.seq);
+        let mut guard = RequestGuard::new(self.metrics.clone(), &self.request_seen, self.seq);
         let Some(authority) = connect_authority(request.uri()) else {
             guard.fail(StatusCode::BAD_REQUEST, Stage::Head, None);
             return Err(StatusCode::BAD_REQUEST);
@@ -2589,8 +2598,7 @@ impl Connection {
         mut request: Request<Incoming>,
         loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
-        let mut guard =
-            RequestGuard::new(self.metrics.clone(), self.request_dropped.clone(), self.seq);
+        let mut guard = RequestGuard::new(self.metrics.clone(), &self.request_seen, self.seq);
         let (authority, origin_form) = match forward_target(request.uri()) {
             Ok(target) => target,
             Err(status) => {
@@ -12094,5 +12102,188 @@ mod tests {
         drop(live2);
         drop(live1);
         drop(held);
+    }
+
+    /// A forwarded response whose client disconnects mid-body has already been
+    /// answered and must keep one outcome (`ok=1, dropped=0`), never a second
+    /// drop warning from the connection task.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_forward_client_leaves_mid_body_has_one_outcome() {
+        let (events, _second, _guard) = capture_outcomes();
+        let origin = TcpListener::bind(loopback()).await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let _ = read_head(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n0123456789")
+                .await
+                .unwrap();
+            let _ = close_rx.await;
+            drop(sock);
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let _ = read_head(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let request =
+            format!("GET http://{origin_addr}/stream HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+
+        let finished_before = proxy.connections_finished_for_test();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("response head");
+        assert_eq!(status_of(&head), 200);
+        let mut body = [0u8; 10];
+        timeout(WAIT, client.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = close_tx.send(());
+        wait_connections_finished(&proxy, finished_before + 1).await;
+
+        let ok_1 = proxy.metrics.ok.load(Ordering::Acquire);
+        let dropped_1 = proxy.metrics.dropped.load(Ordering::Acquire);
+        let drops = events.by_message("proxy request ended before an answer");
+        let succeeded_1 = events.by_message("proxy open succeeded").len();
+        assert_eq!(
+            (ok_1, dropped_1, succeeded_1, drops.len()),
+            (1, 0, 1, 0),
+            "answered forward abandoned mid-body must have one outcome: {:?}",
+            events.snapshot()
+        );
+        assert!(
+            events.warns_on_proxy().is_empty(),
+            "{:?}",
+            events.snapshot()
+        );
+
+        // Control: body read to the end, then closed.
+        let finished_before = proxy.connections_finished_for_test();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("control response head");
+        assert_eq!(status_of(&head), 200);
+        let mut body = [0u8; 2];
+        timeout(WAIT, client.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+        origin_task.await.unwrap();
+        let ok_2 = proxy.metrics.ok.load(Ordering::Acquire) - ok_1;
+        let dropped_2 = proxy.metrics.dropped.load(Ordering::Acquire) - dropped_1;
+        assert_eq!((ok_2, dropped_2), (1, 0));
+        assert!(
+            events.warns_on_proxy().is_empty(),
+            "{:?}",
+            events.snapshot()
+        );
+    }
+
+    /// A client leaving while a CONNECT open is waiting for a WireGuard
+    /// session logs exactly one drop warning with the `session-wait` stage and
+    /// `mapped` route (never a second `head` drop from the connection task).
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_client_drop_during_session_wait_logs_one_drop() {
+        let (events, _second, _guard) = capture_outcomes();
+        let (silent, _silent_sock) = silent_tunnel().await;
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "silent".into(),
+                mapped(
+                    silent,
+                    vec![host("session-wait-drop.example.test", &[B_ADDR])],
+                ),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            B_ADDR,
+            proxy_addr.as_str(),
+            "session-wait-drop.example.test",
+        ];
+
+        let finished_before = proxy.connections_finished_for_test();
+        let client = send_connect(&proxy, "session-wait-drop.example.test:80").await;
+        wait_active_connections(&proxy, 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(client);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let drops = events.by_message("proxy request ended before an answer");
+        let fails = events.by_message("proxy open failed");
+        let dropped = proxy.metrics.dropped.load(Ordering::Acquire);
+        assert_eq!(
+            (drops.len(), fails.len(), dropped),
+            (1, 0, 1),
+            "{:?}",
+            events.snapshot()
+        );
+        assert_eq!(drops[0].level, "WARN");
+        assert_eq!(drops[0].field("stage"), Some("session-wait"));
+        assert_eq!(drops[0].field("route"), Some("mapped"));
+        assert_eq!(drops[0].field("status"), Some("0"));
+        assert_eq!(drops[0].field("local_handshake"), Some("never"));
+        assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
+    }
+
+    /// A head parse failure for which hyper writes no response (such as an
+    /// HTTP/2 connection preface) is logged as a drop (`status=0`), not as a
+    /// `400` refusal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_h2_preface_without_response_logs_drop_not_400() {
+        let (events, _second, _guard) = capture_outcomes();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = ["127.0.0.1", "::1", proxy_addr.as_str(), "PRI", "HTTP/2.0"];
+
+        let finished_before = proxy.connections_finished_for_test();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = timeout(WAIT, client.read_to_end(&mut answer)).await;
+        wait_connections_finished(&proxy, finished_before + 1).await;
+
+        assert!(
+            answer.is_empty(),
+            "hyper sends no HTTP/1 response to an HTTP/2 preface: {:?}",
+            String::from_utf8_lossy(&answer)
+        );
+        let fails = events.by_message("proxy open failed");
+        let drops = events.by_message("proxy request ended before an answer");
+        assert!(
+            fails.is_empty(),
+            "a no-response head failure must not log proxy open failed: {fails:?}"
+        );
+        assert_eq!(drops.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(drops[0].level, "WARN");
+        assert_eq!(drops[0].field("route"), Some("none"));
+        assert_eq!(drops[0].field("stage"), Some("head"));
+        assert_eq!(drops[0].field("status"), Some("0"));
+        assert_eq!(drops[0].field("error"), Some("none"));
+        assert_eq!(drops[0].field("local_handshake"), Some("not_sampled"));
+        assert_eq!(proxy.metrics.dropped.load(Ordering::Acquire), 1);
+        assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
     }
 }
