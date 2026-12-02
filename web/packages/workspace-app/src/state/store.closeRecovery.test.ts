@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { sessionWindowId } from "../api/client";
-import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, __testSetSessionLoad, closeEmptiedWindow, discardWindowSessionLocal, installSessionFlushHook, onWatchEvent, scheduleSessionSave, stopSessionSyncRefetch, ui } from "./store.svelte";
+import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, __testSetSessionLoad, closeEmptiedWindow, discardWindowSession, discardWindowSessionLocal, installSessionFlushHook, onWatchEvent, scheduleSessionSave, stopSessionSyncRefetch, ui } from "./store.svelte";
 import { layout, serializeLayout } from "./tabs.svelte";
 
 let stored: unknown;
@@ -135,4 +135,48 @@ test.each([false, true])("an empty recovered window does not repeat its discard 
   await save();
   expect(count("PUT")).toBe(1);
   expect(stored).not.toBeNull();
+});
+
+test("two failed closes restore the record when the first DELETE answers last", async () => {
+  delayDelete = true;
+  await closeEmptiedWindow({ movedOut: null });
+  const firstDelete = holdDelete!;
+  await save();
+  await closeEmptiedWindow({ movedOut: null });
+  const secondDelete = holdDelete!;
+  secondDelete();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(stored).not.toBeNull();
+  firstDelete();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("DELETE")).toBe(2);
+  expect(count("PUT")).toBe(3);
+  expect(stored).not.toBeNull();
+});
+
+test.each([false, true])("a recovered window that empties before saving sends no second DELETE (delayed DELETE: %s)", async (delayed) => {
+  delayDelete = delayed;
+  await closeEmptiedWindow({ movedOut: null });
+  // A late discard can answer before the reaped terminal's closed frame.
+  holdDelete?.();
+  await vi.advanceTimersByTimeAsync(0);
+  resetLayout([]);
+  await vi.advanceTimersByTimeAsync(750);
+  expect(count("DELETE")).toBe(1);
+  expect(count("PUT")).toBe(0);
+});
+
+test("a superseded discard does not repeat its reaping DELETE after a write settles", async () => {
+  delayPut = true;
+  await save();
+  const firstDiscard = discardWindowSession();
+  const movedDiscard = discardWindowSession({ reap: false, movedSession: "moved-session" });
+  expect(count("DELETE")).toBe(2);
+  holdPut!();
+  await Promise.all([firstDiscard, movedDiscard]);
+  const deletes = requests.filter((request) => request.path === "/api/session" && request.method === "DELETE");
+  expect(deletes).toHaveLength(3);
+  expect(deletes.filter((request) => !request.query.has("moved"))).toHaveLength(1);
+  expect(deletes[2]!.query.get("session")).toBe("moved-session");
+  expect(stored).toBeNull();
 });
