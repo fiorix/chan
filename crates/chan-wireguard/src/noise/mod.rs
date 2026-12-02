@@ -384,6 +384,9 @@ impl Tunn {
         self.sessions[index] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
+        if self.handshake.timer().is_some() {
+            self.timer_tick(TimerName::TimeLastHandshakeStarted);
+        }
         self.timer_tick_session_established(true, index, Some(initiated_at)); // New session established, we are the initiator
         self.set_current_session(l_idx);
 
@@ -1330,20 +1333,99 @@ mod tests {
         ));
     }
 
-    fn rvp_is_initiation(packet: &[u8]) -> bool {
+    /// The answer to the first initiation arrives just after the
+    /// five-second retry left, then the answer to the retry. A kernel
+    /// responder drops the unconfirmed key pair of the first initiation
+    /// when it answers the second, so only the second answer names a
+    /// session both ends hold.
+    #[test]
+    fn answer_to_the_retry_is_accepted_after_the_answer_to_the_previous_initiation() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        let first = create_handshake_init(&mut client);
+        // The driver's note of a successful send, for both initiations.
+        client.note_initiation_sent(
+            u32::from_le_bytes(first[4..8].try_into().unwrap()),
+            clock::Instant::now(),
+        );
+        clock::advance(Duration::from_millis(5200));
+        let second = match client.update_timers(&mut work) {
+            TunnResult::WriteToNetwork(retry) if is_initiation(retry) => retry.to_vec(),
+            other => panic!("no retry at 5.2 s: {other:?}"),
+        };
+        client.note_initiation_sent(
+            u32::from_le_bytes(second[4..8].try_into().unwrap()),
+            clock::Instant::now(),
+        );
+        let answer1 = create_handshake_response(&mut peer, &first);
+        let answer2 = create_handshake_response(&mut peer, &second);
+        clock::advance(Duration::from_millis(100));
+        let _confirmation1 = parse_handshake_resp(&mut client, &answer1);
+        let second_result = match client.decapsulate(None, &answer2, &mut work) {
+            TunnResult::WriteToNetwork(_) => "accepted".to_string(),
+            TunnResult::Err(error) => format!("refused ({error:?})"),
+            _ => "something else".to_string(),
+        };
+        let data = match client.encapsulate(&create_ipv4_udp_packet(), &mut work) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("client data: {other:?}"),
+        };
+        let session = if data[4..8] == answer2[4..8] {
+            "the retry"
+        } else if data[4..8] == answer1[4..8] {
+            "the first initiation"
+        } else {
+            "neither"
+        };
+        let text = format!(
+            "late-first-answer: answer to the retry after the first answer was accepted: {second_result}; the client then sends on the session of {session}"
+        );
+
+        assert!(session == "the retry", "{text}");
+    }
+
+    #[test]
+    fn a_copy_does_not_change_the_initiators_session_date() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let first = create_handshake_init(&mut client);
+        let index = u32::from_le_bytes(first[4..8].try_into().unwrap());
+        client.note_initiation_sent(index, clock::Instant::now());
+        clock::advance(Duration::from_secs(10));
+        client.note_initiation_sent(index, clock::Instant::now());
+        let answer = create_handshake_response(&mut peer, &first);
+        let _ = parse_handshake_resp(&mut client, &answer);
+        assert!(client.time_since_last_handshake().unwrap() >= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_initiation_older_than_the_attempt_limit_is_not_adoptable() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, _) = create_two_tuns();
+        let first = create_handshake_init(&mut client);
+        let index = u32::from_le_bytes(first[4..8].try_into().unwrap());
+        client.note_initiation_sent(index, clock::Instant::now());
+        clock::advance(Duration::from_secs(89));
+        assert!(client.can_adopt_initiation());
+        clock::advance(Duration::from_secs(2));
+        assert!(!client.can_adopt_initiation());
+    }
+
+    fn is_initiation(packet: &[u8]) -> bool {
         packet.len() == 148 && packet[..4] == [1, 0, 0, 0]
     }
 
     /// Seconds from the first send until `sender` asks for a new handshake,
     /// with data sealed at the whole seconds in `sends`, a tick every
     /// 250 ms, and nothing ever received.
-    fn rvp_first_initiation(sender: &mut Tunn, sends: &[u64], limit: u64) -> Option<f64> {
+    fn first_initiation(sender: &mut Tunn, sends: &[u64], limit: u64) -> Option<f64> {
         let mut work = [0u8; 2048];
         let packet = create_ipv4_udp_packet();
         for quarter in 0..limit * 4 {
             if quarter % 4 == 0 && sends.contains(&(quarter / 4)) {
                 let initiated = match sender.encapsulate(&packet, &mut work) {
-                    TunnResult::WriteToNetwork(out) => rvp_is_initiation(out),
+                    TunnResult::WriteToNetwork(out) => is_initiation(out),
                     other => panic!("send at {}s: {other:?}", quarter / 4),
                 };
                 if initiated {
@@ -1352,7 +1434,7 @@ mod tests {
             }
             clock::advance(Duration::from_millis(250));
             let initiated = match sender.update_timers(&mut work) {
-                TunnResult::WriteToNetwork(out) => rvp_is_initiation(out),
+                TunnResult::WriteToNetwork(out) => is_initiation(out),
                 TunnResult::Err(error) => panic!("tick {quarter}: {error:?}"),
                 _ => false,
             };
@@ -1364,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn rvp_unanswered_data_is_noticed_in_fifteen_seconds_while_sends_continue() {
+    fn unanswered_data_is_noticed_in_fifteen_seconds_while_sends_continue() {
         let _clock = clock::test_offset_guard();
         let patterns: Vec<(&str, Vec<u64>)> = vec![
             ("single", vec![0]),
@@ -1378,7 +1460,7 @@ mod tests {
             for initiator in [true, false] {
                 let (mut a, mut b) = create_two_tuns_and_handshake();
                 let sender = if initiator { &mut a } else { &mut b };
-                let at = rvp_first_initiation(sender, sends, 200);
+                let at = first_initiation(sender, sends, 200);
                 if !at.is_some_and(|seconds| seconds <= 15.5) {
                     late += 1;
                 }
@@ -1387,22 +1469,19 @@ mod tests {
             }
         }
         let report = report.join(" ");
-        println!("RVP unanswered-data first initiation (s): {report}");
-        assert_eq!(
-            late, 0,
-            "RVP unanswered-data first initiation (s): {report}"
-        );
+
+        assert_eq!(late, 0, "unanswered-data first initiation (s): {report}");
     }
 
     #[test]
-    fn rvp_session_from_a_late_answer_to_the_previous_initiation_survives_the_next_tick() {
+    fn session_from_a_late_answer_to_the_previous_initiation_survives_the_next_tick() {
         let _clock = clock::test_offset_guard();
         let (mut client, mut peer) = create_two_tuns();
         let mut work = [0u8; 2048];
         let first = create_handshake_init(&mut client);
         clock::advance(Duration::from_millis(89_500));
         let retried = match client.update_timers(&mut work) {
-            TunnResult::WriteToNetwork(retry) => rvp_is_initiation(retry),
+            TunnResult::WriteToNetwork(retry) => is_initiation(retry),
             other => panic!("no retry at 89.5 s: {other:?}"),
         };
         assert!(retried, "the tick at 89.5 s sent something else");
@@ -1418,17 +1497,15 @@ mod tests {
         let tick_error = matches!(client.update_timers(&mut work), TunnResult::Err(_));
         let age_after = client.time_since_last_handshake();
         let expired = client.is_expired();
-        println!(
-            "RVP previous-answer: accepted age={age_at_accept:?}; next tick error={tick_error} session={age_after:?} expired={expired}"
-        );
+
         assert!(
             !tick_error && age_after.is_some() && !expired,
-            "RVP previous-answer: accepted age={age_at_accept:?}; next tick error={tick_error} session={age_after:?} expired={expired}"
+            "previous-answer: accepted age={age_at_accept:?}; next tick error={tick_error} session={age_after:?} expired={expired}"
         );
     }
 
     #[test]
-    fn rvp_queued_packet_leaves_on_the_session_a_late_previous_answer_installs() {
+    fn queued_packet_leaves_on_the_session_a_late_previous_answer_installs() {
         let _clock = clock::test_offset_guard();
         let (mut client, mut peer) = create_two_tuns();
         let mut work = [0u8; 2048];
@@ -1437,7 +1514,7 @@ mod tests {
             TunnResult::WriteToNetwork(out) => out.to_vec(),
             other => panic!("no initiation for the queued packet: {other:?}"),
         };
-        assert!(rvp_is_initiation(&first));
+        assert!(is_initiation(&first));
         assert_eq!(client.queued_packets(), 1);
         clock::advance(Duration::from_millis(89_500));
         assert!(matches!(
@@ -1449,7 +1526,7 @@ mod tests {
         let _confirmation = parse_handshake_resp(&mut client, &answer);
         let released = match client.decapsulate(None, &[], &mut work) {
             TunnResult::WriteToNetwork(out) => {
-                if rvp_is_initiation(out) {
+                if is_initiation(out) {
                     "a new initiation"
                 } else if out.len() >= 32 && out[..4] == [4, 0, 0, 0] {
                     "the sealed packet"
@@ -1462,10 +1539,10 @@ mod tests {
         };
         let session = client.time_since_last_handshake();
         let expired = client.is_expired();
-        println!("RVP previous-answer queue: released {released}; session={session:?} expired={expired} queued={}", client.queued_packets());
+
         assert!(
             released == "the sealed packet" && session.is_some() && !expired,
-            "RVP previous-answer queue: released {released}; session={session:?} expired={expired} queued={}",
+            "previous-answer queue: released {released}; session={session:?} expired={expired} queued={}",
             client.queued_packets()
         );
     }

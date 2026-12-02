@@ -155,7 +155,6 @@ struct Inner {
     #[cfg(test)]
     defer_test_tx: mpsc::UnboundedSender<DeferredInitiation>,
     #[cfg(test)]
-    defer_on_refresh_test_tx: mpsc::UnboundedSender<DeferredInitiation>,
     #[cfg(test)]
     floor_test_tx: mpsc::UnboundedSender<()>,
 }
@@ -219,8 +218,6 @@ impl Tunnel {
         let (progress_tx, progress) = watch::channel(DriverProgress::new());
         #[cfg(test)]
         let (defer_test_tx, defer_test_rx) = mpsc::unbounded_channel();
-        #[cfg(test)]
-        let (defer_on_refresh_test_tx, defer_on_refresh_test_rx) = mpsc::unbounded_channel();
         let tunn = Tunn::new(
             config.private_key,
             config.peer.public_key,
@@ -249,6 +246,8 @@ impl Tunnel {
             refresh_rx,
             active_refresh: None,
             last_initiation_sent: None,
+            sent_initiation_indexes: VecDeque::new(),
+            last_initiation_unowned: false,
             deferred_initiation: None,
             last_tick_clock: Instant::now(),
             last_tick_interval: std::time::Instant::now(),
@@ -259,7 +258,6 @@ impl Tunnel {
             #[cfg(test)]
             defer_test_rx,
             #[cfg(test)]
-            defer_on_refresh_test_rx,
             #[cfg(test)]
             floor_test_rx,
             looked_up_at: None,
@@ -291,7 +289,6 @@ impl Tunnel {
                 #[cfg(test)]
                 defer_test_tx,
                 #[cfg(test)]
-                defer_on_refresh_test_tx,
                 #[cfg(test)]
                 floor_test_tx,
             }),
@@ -548,8 +545,13 @@ struct ActiveRefresh {
 impl ActiveRefresh {
     fn sent(&mut self, datagram: &[u8], at: Instant) {
         let index = u32::from_le_bytes(datagram[4..8].try_into().expect("initiation index"));
-        self.initiation_indexes
-            .retain(|(recorded, _)| *recorded != index);
+        if self
+            .initiation_indexes
+            .iter()
+            .any(|(recorded, _)| *recorded == index)
+        {
+            return;
+        }
         self.initiation_indexes.push_back((index, at));
         while self.initiation_indexes.len() > 2 {
             self.initiation_indexes.pop_front();
@@ -695,6 +697,8 @@ struct Driver {
     refresh_rx: mpsc::UnboundedReceiver<RefreshRequest>,
     active_refresh: Option<ActiveRefresh>,
     last_initiation_sent: Option<Instant>,
+    sent_initiation_indexes: VecDeque<u32>,
+    last_initiation_unowned: bool,
     deferred_initiation: Option<DeferredInitiation>,
     last_tick_clock: Instant,
     last_tick_interval: std::time::Instant,
@@ -705,7 +709,6 @@ struct Driver {
     #[cfg(test)]
     defer_test_rx: mpsc::UnboundedReceiver<DeferredInitiation>,
     #[cfg(test)]
-    defer_on_refresh_test_rx: mpsc::UnboundedReceiver<DeferredInitiation>,
     #[cfg(test)]
     floor_test_rx: mpsc::UnboundedReceiver<()>,
     /// When the latest lookup ended: an answer, a failure or its deadline.
@@ -750,11 +753,16 @@ impl Driver {
             || interval.duration_since(self.last_tick_interval) > Duration::from_secs(1)
     }
 
+    fn freshness_gap(&self, clock: Instant, interval: std::time::Instant) -> bool {
+        clock.duration_since(self.last_tick_clock) > REKEY_TIMEOUT
+            || interval.duration_since(self.last_tick_interval) > REKEY_TIMEOUT
+    }
+
     fn observe_gap(&mut self) {
         let clock = Instant::now();
-        if self.tick_gap(clock, std::time::Instant::now())
+        if self.freshness_gap(clock, std::time::Instant::now())
             && self.last_gap_clock.is_none_or(|gap| {
-                gap <= self.last_tick_clock || clock.duration_since(gap) > Duration::from_secs(1)
+                gap <= self.last_tick_clock || clock.duration_since(gap) > REKEY_TIMEOUT
             })
         {
             self.last_gap_clock = Some(clock);
@@ -788,7 +796,9 @@ impl Driver {
         if !self.tick_gap(clock, interval) {
             return;
         }
-        self.last_gap_clock = Some(clock);
+        if self.freshness_gap(clock, interval) {
+            self.last_gap_clock = Some(clock);
+        }
         tracing::info!(
             target: "chan_wireguard::wake",
             operation,
@@ -829,7 +839,9 @@ impl Driver {
         if !paired && self.wake_gap.is_none() && self.tick_gap(clock, interval) {
             let since_clock = clock.duration_since(self.last_tick_clock);
             let since_interval = interval.duration_since(self.last_tick_interval);
-            self.last_gap_clock = Some(clock);
+            if self.freshness_gap(clock, interval) {
+                self.last_gap_clock = Some(clock);
+            }
             tracing::info!(
                 target: "chan_wireguard::wake",
                 operation = "tick",
@@ -852,6 +864,46 @@ impl Driver {
             return;
         }
         self.note_wake_gap("refresh");
+        if let Some(sent) = self.last_initiation_sent {
+            if self.wire.lock().tunn.initiator_attempt_in_progress()
+                && sent.elapsed() < Duration::from_secs(1)
+            {
+                let deadline =
+                    tokio::time::Instant::now() + (Duration::from_secs(1) - sent.elapsed());
+                let mut v4 = vec![0u8; MAX_DATAGRAM];
+                let mut v6 = vec![0u8; MAX_DATAGRAM];
+                while self.wire.lock().tunn.initiator_attempt_in_progress()
+                    && !request.reply.is_closed()
+                {
+                    let received = tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        result = Sockets::receive(&self.sockets.v4, &mut v4) => result.map(|(len, from)| (len, from, true)),
+                        result = Sockets::receive(&self.sockets.v6, &mut v6) => result.map(|(len, from)| (len, from, false)),
+                    };
+                    match received {
+                        Ok((len, from, true)) => self.handle_datagram(&v4[..len], from, work).await,
+                        Ok((len, from, false)) => {
+                            self.handle_datagram(&v6[..len], from, work).await
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "tunnel socket receive while refreshing")
+                        }
+                    }
+                }
+                if request.reply.is_closed() {
+                    return;
+                }
+            }
+        }
+        let recent_answer = self.last_initiation_unowned
+            && self.last_initiation_sent.is_some_and(|sent| {
+                self.wire
+                    .lock()
+                    .last_handshake
+                    .is_some_and(|(answered, _)| {
+                        answered >= sent && answered.elapsed() < Duration::from_secs(1)
+                    })
+            });
         let endpoint = self.wire.lock().endpoint;
         let adopted = if endpoint.is_some()
             && self.deferred_initiation.is_none()
@@ -892,11 +944,28 @@ impl Driver {
         });
         self.pending_initiation = false;
         self.tried.clear();
-        #[cfg(test)]
-        if let Ok(deferred) = self.defer_on_refresh_test_rx.try_recv() {
-            self.deferred_initiation = Some(deferred);
-        }
         self.deferred_initiation = None;
+        self.resolver.start_for_refresh();
+        if recent_answer {
+            let keepalive_len = {
+                let mut wire = self.wire.lock();
+                match wire.tunn.encapsulate(&[], work) {
+                    TunnResult::WriteToNetwork(packet) if !is_handshake_initiation(packet) => {
+                        packet.len()
+                    }
+                    _ => 0,
+                }
+            };
+            if let Some(to) = endpoint {
+                if keepalive_len > 0 && self.send_to(&work[..keepalive_len], to).await {
+                    #[cfg(test)]
+                    self.progress_tx
+                        .send_modify(|progress| progress.refreshes_started += 1);
+                    let _ = request.reply.send(Ok(()));
+                    return;
+                }
+            }
+        }
         self.active_refresh = Some(ActiveRefresh {
             reply: request.reply,
             initiation_indexes: VecDeque::new(),
@@ -905,7 +974,6 @@ impl Driver {
         #[cfg(test)]
         self.progress_tx
             .send_modify(|progress| progress.refreshes_started += 1);
-        self.resolver.start_for_refresh();
         if let (Some(bytes), Some(to)) = (adopted, endpoint) {
             if !self.send_to(&bytes, to).await {
                 // The old socket sent this index already. Retrying its copy
@@ -932,13 +1000,17 @@ impl Driver {
             .is_none_or(|sent| sent.elapsed() >= gap)
     }
 
-    async fn drive_refresh(&mut self, work: &mut [u8]) {
-        if self.active_refresh.as_ref().is_some_and(|refresh| {
+    fn cancelled_refresh_releasable(&self) -> bool {
+        self.active_refresh.as_ref().is_some_and(|refresh| {
             refresh.reply.is_closed()
                 && (!refresh.needs_initiation
                     || !refresh.initiation_indexes.is_empty()
                     || self.wire.lock().endpoint.is_none())
-        }) {
+        })
+    }
+
+    async fn drive_refresh(&mut self, work: &mut [u8]) {
+        if self.cancelled_refresh_releasable() {
             self.active_refresh = None;
             return;
         }
@@ -965,10 +1037,7 @@ impl Driver {
                 self.transmit(&work[..len]).await;
             }
         }
-        if self.active_refresh.as_ref().is_some_and(|refresh| {
-            refresh.reply.is_closed()
-                && (!refresh.needs_initiation || self.wire.lock().endpoint.is_none())
-        }) {
+        if self.cancelled_refresh_releasable() {
             self.active_refresh = None;
         }
     }
@@ -1256,8 +1325,6 @@ impl Driver {
                         if let Some(refresh) = self.active_refresh.take() {
                             let _ = refresh.reply.send(Ok(()));
                         }
-                    } else if let Some(refresh) = &mut self.active_refresh {
-                        refresh.needs_initiation = true;
                     }
                 }
                 if wire.endpoint != Some(from) {
@@ -1359,15 +1426,16 @@ impl Driver {
         }
         let fresh_attempt = wire.tunn.initiator_attempt_in_progress();
         drop(wire);
+        if fresh_attempt {
+            return;
+        }
         if let Some(initiation) = &mut self.initiation {
             initiation.probed = false;
             initiation.retargeted = false;
         }
-        if !fresh_attempt {
-            self.pending_initiation = false;
-            self.initiation = None;
-            self.deferred_initiation = None;
-        }
+        self.pending_initiation = false;
+        self.initiation = None;
+        self.deferred_initiation = None;
         self.tried.clear();
         self.looked_up_at = None;
         if let Some(refresh) = &mut self.active_refresh {
@@ -1377,12 +1445,7 @@ impl Driver {
 
     async fn tick(&mut self, work: &mut [u8]) {
         self.note_driver_tick();
-        if self.active_refresh.as_ref().is_some_and(|refresh| {
-            refresh.reply.is_closed()
-                && (!refresh.needs_initiation
-                    || !refresh.initiation_indexes.is_empty()
-                    || self.wire.lock().endpoint.is_none())
-        }) {
+        if self.cancelled_refresh_releasable() {
             self.active_refresh = None;
         }
         let prior_expiry = self.wire.lock().tunn.expiry_applied_since_last_tick();
@@ -1446,7 +1509,8 @@ impl Driver {
                         self.send_held_initiation(&deferred.bytes, target, deferred.gap)
                             .await;
                     } else {
-                        self.transmit(&deferred.bytes).await;
+                        self.transmit_with_gap(&deferred.bytes, Some(deferred.gap))
+                            .await;
                     }
                 }
             }
@@ -1675,6 +1739,10 @@ impl Driver {
     }
 
     async fn transmit(&mut self, datagram: &[u8]) {
+        self.transmit_with_gap(datagram, None).await;
+    }
+
+    async fn transmit_with_gap(&mut self, datagram: &[u8], held_gap: Option<Duration>) {
         let endpoint = self.wire.lock().endpoint;
         let initiating = is_handshake_initiation(datagram);
         if initiating && (endpoint.is_some() || !self.answers.is_empty()) {
@@ -1682,12 +1750,14 @@ impl Driver {
                 .active_refresh
                 .as_ref()
                 .is_some_and(|refresh| !refresh.initiation_indexes.is_empty());
-            let gap = REKEY_TIMEOUT
-                + if retry {
-                    Duration::from_millis(u64::from(OsRng.next_u32() % 334))
-                } else {
-                    Duration::ZERO
-                };
+            let gap = held_gap.unwrap_or_else(|| {
+                REKEY_TIMEOUT
+                    + if retry {
+                        Duration::from_millis(u64::from(OsRng.next_u32() % 334))
+                    } else {
+                        Duration::ZERO
+                    }
+            });
             if !self.initiation_floor_passed_after(gap) {
                 self.deferred_initiation = Some(DeferredInitiation {
                     bytes: datagram.to_vec(),
@@ -1781,8 +1851,21 @@ impl Driver {
             let at = Instant::now();
             let index = u32::from_le_bytes(datagram[4..8].try_into().expect("initiation index"));
             self.wire.lock().tunn.note_initiation_sent(index, at);
-            self.last_initiation_sent = Some(at);
-            self.deferred_initiation = None;
+            if !self.sent_initiation_indexes.contains(&index) {
+                self.last_initiation_sent = Some(at);
+                self.last_initiation_unowned = self.active_refresh.is_none();
+                self.sent_initiation_indexes.push_back(index);
+                if self.sent_initiation_indexes.len() > 2 {
+                    self.sent_initiation_indexes.pop_front();
+                }
+            }
+            if self
+                .deferred_initiation
+                .as_ref()
+                .is_some_and(|held| held.bytes.get(4..8) == Some(&datagram[4..8]))
+            {
+                self.deferred_initiation = None;
+            }
             self.transmitted_initiation = true;
             #[cfg(test)]
             self.progress_tx
@@ -2434,6 +2517,7 @@ mod refresh_tests {
         queued.abort();
         first.abort();
         let third = call(&peer.a);
+        peer.deliver(&reply1, from1).await;
         let mut progress = peer.a.progress_rx();
         timeout(WAIT, async {
             while progress.borrow_and_update().refreshes_started < 2 {
@@ -2442,9 +2526,14 @@ mod refresh_tests {
         })
         .await
         .unwrap();
-        let (init3, from3) = peer.initiation().await;
-        assert_eq!(init3, init1, "the next call adopts the in-flight attempt");
-        peer.deliver(&reply1, from3).await;
+        for _ in 0..18 {
+            clock::advance(Duration::from_millis(300));
+            driver_tick(&peer.a).await;
+        }
+        let (third_init, third_port) = peer.initiation().await;
+        assert_ne!(&third_init[4..8], &init1[4..8]);
+        let third_answer = peer.response(&third_init, third_port);
+        peer.deliver(&third_answer, third_port).await;
         timeout(WAIT, third).await.unwrap().unwrap().unwrap();
     }
 
@@ -2643,7 +2732,7 @@ mod refresh_tests {
     }
 
     #[tokio::test]
-    async fn refresh_adopts_timer_initiation_and_accepts_its_answer() {
+    async fn refresh_preserves_a_recent_timer_answer_before_socket_swap() {
         let _offset = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         let connecting = {
@@ -2673,10 +2762,7 @@ mod refresh_tests {
         );
         let timer_answer = peer.response(&timer_init, timer_from);
         let refreshing = call(&peer.a);
-        let (adopted, refresh_from) = peer.initiation().await;
-        assert_eq!(adopted, timer_init);
-        assert_ne!(refresh_from, timer_from);
-        peer.deliver(&timer_answer, refresh_from).await;
+        peer.deliver(&timer_answer, timer_from).await;
         timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
     }
 
@@ -2968,13 +3054,14 @@ mod refresh_tests {
         timeout(WAIT, first).await.unwrap().unwrap().unwrap();
         peer.a
             .inner
-            .defer_on_refresh_test_tx
+            .defer_test_tx
             .send(DeferredInitiation {
                 bytes: old.clone(),
-                gap: Duration::ZERO,
+                gap: REKEY_TIMEOUT,
                 target: Some(peer.socket.local_addr().unwrap()),
             })
             .unwrap();
+        driver_tick(&peer.a).await;
         let refreshing = call(&peer.a);
         let mut progress = peer.a.progress_rx();
         timeout(WAIT, async {
@@ -3486,14 +3573,15 @@ mod wake_log_tests {
             let _ = peer.initiation().await;
             driver_tick(&peer.a).await;
             let events = events.lock().unwrap();
-            if since_clock.elapsed() < Duration::from_secs(1)
-                && since_interval.elapsed() < Duration::from_secs(1)
-            {
-                assert!(
-                    events.is_empty(),
-                    "wake logged without a measured gap: {events:?}"
-                );
-            }
+            assert!(
+                since_clock.elapsed() < Duration::from_secs(1)
+                    && since_interval.elapsed() < Duration::from_secs(1),
+                "the no-gap schedule took long enough to include a gap"
+            );
+            assert!(
+                events.is_empty(),
+                "wake logged without a measured gap: {events:?}"
+            );
             for event in events.iter().filter(|event| event.since_clock_ms.is_some()) {
                 assert!(
                     event.since_clock_ms.unwrap() > 1000 || event.since_interval_ms.unwrap() > 1000
@@ -3505,7 +3593,7 @@ mod wake_log_tests {
 
     /// The overdue tick runs before the refresh after a wake.
     #[tokio::test]
-    async fn rvp_wake_is_reported_when_the_tick_runs_before_the_refresh() {
+    async fn wake_is_reported_when_the_tick_runs_before_the_refresh() {
         let _clock = clock::test_offset_guard();
         let (events, _guard, _second) = capture();
         let peer = RefreshPeer::new().await;
@@ -3550,7 +3638,7 @@ mod wake_log_tests {
 
 // Driver regression schedules.
 #[cfg(test)]
-mod rvp {
+mod refresh_regression_tests {
     use super::*;
     use crate::clock;
     use crate::testing::{b_port, pair, RefreshPeer, WAIT};
@@ -3634,7 +3722,7 @@ mod rvp {
     /// An answer sent before a tick gap cannot complete the call, even
     /// when the core still accepts it against the previous initiation.
     #[tokio::test]
-    async fn rvp_previous_answer_after_a_gap_waits_for_a_new_attempt() {
+    async fn previous_answer_after_a_gap_waits_for_a_new_attempt() {
         let _clock = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         let refreshing = call(&peer.a);
@@ -3661,17 +3749,17 @@ mod rvp {
         driver_tick(&peer.a).await;
         let after = peer.a.status().handshake;
         let expired = peer.a.inner.wire.lock().tunn.is_expired();
-        println!("RVP previous-answer: result={result:?}; next tick status={after:?} core_expired={expired}");
+
         assert!(
             result.is_ok() && matches!(after, HandshakeState::Live(_)) && !expired,
-            "RVP previous-answer: result={result:?}; next tick status={after:?} core_expired={expired}"
+            "previous-answer: result={result:?}; next tick status={after:?} core_expired={expired}"
         );
     }
 
     /// The call's initiation is lost and the peer's own initiation crosses
     /// it. The call must still retry its own initiation from 5 s on.
     #[tokio::test]
-    async fn rvp_refresh_retries_after_a_peer_initiation_displaced_its_own() {
+    async fn refresh_retries_after_a_peer_initiation_displaced_its_own() {
         let _clock = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         let refreshing = call(&peer.a);
@@ -3716,17 +3804,17 @@ mod rvp {
         let finished = refreshing.is_finished();
         let retried = retry.as_ref().map(|(bytes, _)| bytes[4..8] != init1[4..8]);
         refreshing.abort();
-        println!("RVP crossing: after the peer's handshake status={status_after_peer:?} call_finished={finished_on_peer_handshake}; own retry={retried:?} after {waited:?}; status={status:?} call_finished={finished}");
+
         assert!(
-            retry.is_some(),
-            "RVP crossing: after the peer's handshake status={status_after_peer:?} call_finished={finished_on_peer_handshake}; no retry of the call's initiation in {waited:?}; status={status:?} call_finished={finished}"
+            retried == Some(true),
+            "crossing: after the peer's handshake status={status_after_peer:?} call_finished={finished_on_peer_handshake}; no retry of the call's initiation in {waited:?}; status={status:?} call_finished={finished}"
         );
     }
 
     /// A deferred initiation whose attempt a dial retired before the first
     /// tick after a jump must not be sent later.
     #[tokio::test]
-    async fn rvp_deferred_bytes_of_a_retired_attempt_are_not_sent_after_a_dial_first_wake() {
+    async fn deferred_bytes_of_a_retired_attempt_are_not_sent_after_a_dial_first_wake() {
         let _clock = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         let first_dial = {
@@ -3770,17 +3858,17 @@ mod rvp {
         }
         first_dial.abort();
         second_dial.abort();
-        println!("RVP deferred: old bytes sent after the new handshake={seen_old} (dial handled before a tick={dial_first}, other initiations={others})");
+
         assert!(
             !seen_old,
-            "RVP deferred: the held initiation of the retired attempt was sent after the new handshake completed (dial handled before a tick={dial_first}, other initiations={others})"
+            "deferred: the held initiation of the retired attempt was sent after the new handshake completed (dial handled before a tick={dial_first}, other initiations={others})"
         );
     }
 
     /// Measurement: a wake whose first tick precedes the refresh. The tick
     /// rekeys on the old socket; how long until the refresh initiates?
     #[tokio::test]
-    async fn rvp_refresh_after_the_first_wake_tick_initiates_within_a_second() {
+    async fn refresh_after_the_first_wake_tick_initiates_after_the_bounded_wait() {
         let _clock = clock::test_offset_guard();
         let mut report = Vec::new();
         let mut slow = 0;
@@ -3813,7 +3901,7 @@ mod rvp {
                 }
             }
             let waited = asked.elapsed();
-            if own.is_none() || waited > Duration::from_secs(1) {
+            if own.is_none() || waited > Duration::from_millis(1250) {
                 slow += 1;
             }
             report.push(format!(
@@ -3824,14 +3912,14 @@ mod rvp {
             dial.abort();
         }
         let report = report.join("; ");
-        println!("RVP tick-first wake: {report}");
-        assert_eq!(slow, 0, "RVP tick-first wake: {report}");
+
+        assert_eq!(slow, 0, "tick-first wake: {report}");
     }
 
     /// Measurement: the first initiation of a refresh fails locally (the
     /// interface is not up yet); how long until the next one leaves?
     #[tokio::test]
-    async fn rvp_refresh_initiation_after_a_local_send_error_leaves_within_a_second() {
+    async fn refresh_initiation_after_a_local_send_error_leaves_within_a_second() {
         let _clock = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         SEND_ERROR.set(Some((Arc::as_ptr(&peer.a.inner.shared) as usize, 1)));
@@ -3854,15 +3942,12 @@ mod rvp {
         peer.deliver(&answer, *from).await;
         timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
         let age = peer.a.status().handshake;
-        println!(
-            "RVP send-error: next initiation {} after {waited:?}",
-            if seen.is_some() { "left" } else { "absent" }
-        );
+
         assert!(
             seen.is_some()
                 && waited <= Duration::from_secs(1)
                 && matches!(age, HandshakeState::Live(age) if age < Duration::from_secs(1)),
-            "RVP send-error: next initiation {} after {waited:?} of protocol time; session {age:?}",
+            "send-error: next initiation {} after {waited:?} of protocol time; session {age:?}",
             if seen.is_some() { "left" } else { "absent" }
         );
     }
@@ -3870,7 +3955,7 @@ mod rvp {
     /// A refresh that must wait for the floor has already swapped the
     /// sockets: does the peer's data still reach a healthy tunnel?
     #[tokio::test]
-    async fn rvp_peer_data_arrives_while_a_refresh_waits_for_the_floor() {
+    async fn peer_data_arrives_while_a_refresh_waits_for_the_floor() {
         let _clock = clock::test_offset_guard();
         let crate::testing::Pair { a, b, .. } = pair().await;
         let mut listener = b.listen(0).unwrap();
@@ -3903,17 +3988,17 @@ mod rvp {
         let dark_for = started.elapsed();
         let pending = !second.is_finished();
         second.abort();
-        println!("RVP floor-wait: peer data arrived within 900 ms={arrived} (waited {dark_for:?}, refresh pending={pending})");
+
         assert!(
             arrived && pending,
-            "RVP floor-wait: peer data did not arrive in {dark_for:?} while the refresh waited for the floor (refresh pending={pending})"
+            "floor-wait: peer data did not arrive in {dark_for:?} while the refresh waited for the floor (refresh pending={pending})"
         );
     }
 
     /// Expected green: junk datagrams aimed at a live session's index do
     /// not keep the tick or a refresh from running.
     #[tokio::test]
-    async fn rvp_junk_flood_keeps_ticks_and_refresh_alive() {
+    async fn junk_flood_keeps_ticks_and_refresh_alive() {
         let _clock = clock::test_offset_guard();
         let mut peer = RefreshPeer::new().await;
         let first = call(&peer.a);
@@ -3972,22 +4057,18 @@ mod rvp {
         stop.store(true, Ordering::Relaxed);
         let _ = flooding.await;
         let live = matches!(peer.a.status().handshake, HandshakeState::Live(_));
-        println!("RVP flood: {sent_in_window} junk datagrams in {window:?}, ticks={ticks}; refresh under flood={refreshed:?} in {refresh_took:?} after {deliveries} deliveries; total sent={}; live={live}", sent.load(Ordering::Relaxed));
+
         assert!(
             ticks >= 5 && matches!(refreshed, Ok(Ok(true))) && live,
-            "RVP flood: {sent_in_window} junk datagrams in {window:?}, ticks={ticks}; refresh under flood={refreshed:?} in {refresh_took:?}; live={live}"
+            "flood: {sent_in_window} junk datagrams in {window:?}, ticks={ticks}; refresh under flood={refreshed:?} in {refresh_took:?}; live={live}"
         );
     }
 
-    /// The answer to this call's initiation was in flight when the process
-    /// froze. At wake the call returns `Ok` and the status reads a new
-    /// session: does the peer, which derived its keys before the freeze,
-    /// still hold that session?
+    /// An answer made before a long driver gap cannot complete the call.
+    /// A later answer on the replacement path proves the call can complete.
     #[tokio::test]
-    async fn rvp_refresh_ok_on_an_answer_from_before_a_freeze_is_a_session_the_peer_holds() {
+    async fn answer_from_before_a_gap_waits_for_a_fresh_initiation() {
         let _clock = clock::test_offset_guard();
-        let mut report = Vec::new();
-        let mut bad = 0;
         for freeze in [0u64, 100, 200] {
             let mut peer = RefreshPeer::new().await;
             let first = call(&peer.a);
@@ -4001,50 +4082,35 @@ mod rvp {
             let answer2 = peer.response(&init2, from2);
             clock::advance(Duration::from_secs(freeze));
             peer.deliver(&answer2, from2).await;
-            let outcome = match timeout(Duration::from_secs(3), &mut second).await {
-                Ok(joined) => format!("{:?}", joined.unwrap()),
-                Err(_) => {
-                    second.abort();
-                    "pending".to_string()
-                }
-            };
-            let status = peer.a.status().handshake;
-            let mut buf = [0u8; 2048];
-            let mut work = [0u8; 2048];
-            let confirmation = timeout(Duration::from_secs(2), async {
-                loop {
-                    let (len, _) = peer.socket.recv_from(&mut buf).await.unwrap();
-                    if len >= 32 && buf[..4] == [4, 0, 0, 0] && buf[4..8] == answer2[4..8] {
-                        return buf[..len].to_vec();
-                    }
-                }
-            })
-            .await;
-            let peer_verdict = match confirmation {
-                Ok(packet) => format!(
-                    "{:?}",
-                    peer.responder
-                        .decapsulate(Some(from2.ip()), &packet, &mut work)
-                ),
-                Err(_) => "no packet on that session".to_string(),
-            };
-            if outcome == "Ok(())" && peer_verdict != "Done" {
-                bad += 1;
+            let completed = timeout(Duration::from_secs(3), &mut second).await;
+            if freeze == 0 {
+                completed
+                    .expect("a current answer completes the refresh")
+                    .unwrap()
+                    .unwrap();
+            } else {
+                assert!(
+                    completed.is_err(),
+                    "an answer from before the gap completed the refresh"
+                );
+                let (fresh, source) = timeout(WAIT, peer.initiation()).await.unwrap();
+                assert_ne!(&fresh[4..8], &init2[4..8]);
+                let fresh_answer = peer.response(&fresh, source);
+                peer.deliver(&fresh_answer, source).await;
+                timeout(WAIT, second)
+                    .await
+                    .expect("a fresh answer completes the refresh")
+                    .unwrap()
+                    .unwrap();
             }
-            report.push(format!(
-                "freeze {freeze}s: refresh={outcome} status={status:?} peer on the tunnel's first packet={peer_verdict}"
-            ));
         }
-        let report = report.join("; ");
-        println!("RVP stale-answer: {report}");
-        assert_eq!(bad, 0, "RVP stale-answer: {report}");
     }
 
     /// A stream keeps writing into a path that went dark (a peer that lost
     /// its sessions, a dead mapping): when does the tunnel ask for a new
     /// handshake? One byte every 5 s of protocol time, TCP retransmitting.
     #[tokio::test]
-    async fn rvp_writes_into_a_dark_path_start_a_handshake_within_twenty_seconds() {
+    async fn writes_into_a_dark_path_start_a_handshake_within_twenty_seconds() {
         let _clock = clock::test_offset_guard();
         let crate::testing::Pair { a, b, .. } = pair().await;
         let mut listener = b.listen(0).unwrap();
@@ -4084,10 +4150,10 @@ mod rvp {
             }
         }
         drop(server);
-        println!("RVP dark-path: new handshake asked after {asked_after:?} of protocol time, {writes} writes");
+
         assert!(
             asked_after.is_some_and(|after| after <= Duration::from_secs(20)),
-            "RVP dark-path: new handshake asked after {asked_after:?} of protocol time, {writes} one-byte writes 5 s apart"
+            "dark-path: new handshake asked after {asked_after:?} of protocol time, {writes} one-byte writes 5 s apart"
         );
     }
 
@@ -4129,7 +4195,7 @@ mod rvp {
     /// design.md: "the driver warns once per loss". Three orders after a
     /// 541 s gap: the tick first, a datagram first, a dial first.
     #[tokio::test]
-    async fn rvp_session_loss_is_warned_whatever_applies_the_expiry_first() {
+    async fn session_loss_is_warned_whatever_applies_the_expiry_first() {
         let _clock = clock::test_offset_guard();
         let mut report = Vec::new();
         let mut missing = 0;
@@ -4180,7 +4246,648 @@ mod rvp {
             }
         }
         let report = report.join("; ");
-        println!("RVP loss-warning: {report}");
-        assert_eq!(missing, 0, "RVP loss-warning: {report}");
+
+        assert_eq!(missing, 0, "loss-warning: {report}");
+    }
+}
+
+#[cfg(test)]
+mod refresh_edge_tests {
+    use super::*;
+    use crate::clock;
+    use crate::testing::{b_port, RefreshPeer, WAIT};
+    use tokio::time::timeout;
+
+    fn call(tunnel: &Tunnel) -> tokio::task::JoinHandle<io::Result<()>> {
+        let tunnel = tunnel.clone();
+        tokio::spawn(async move { tunnel.refresh().await })
+    }
+
+    async fn driver_tick(tunnel: &Tunnel) {
+        let mut progress = tunnel.progress_rx();
+        let first = progress.borrow_and_update().ticks;
+        timeout(WAIT, async {
+            while progress.borrow_and_update().ticks == first {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn is_initiation(datagram: &[u8]) -> bool {
+        datagram.len() == 148 && datagram[..4] == [1, 0, 0, 0]
+    }
+
+    /// One driver tick, then every initiation that reached the peer socket.
+    async fn initiations_after_tick(peer: &RefreshPeer) -> Vec<(Vec<u8>, SocketAddr)> {
+        driver_tick(&peer.a).await;
+        let mut found = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Ok(Ok((len, from))) =
+            timeout(Duration::from_millis(20), peer.socket.recv_from(&mut buf)).await
+        {
+            if is_initiation(&buf[..len]) {
+                found.push((buf[..len].to_vec(), from));
+            }
+        }
+        found
+    }
+
+    /// The peer's answer, with its limiter reset first: the bare `Tunn`
+    /// of `RefreshPeer` is never ticked, so its handshake count only grows.
+    fn answer_of(peer: &mut RefreshPeer, initiation: &[u8], from: SocketAddr) -> Vec<u8> {
+        let mut work = [0u8; 2048];
+        let _ = peer.responder.update_timers(&mut work);
+        let answer = peer.response(initiation, from);
+        assert_eq!(answer.len(), 92, "the peer answered with something else");
+        answer
+    }
+
+    #[test]
+    fn answer_matches_its_own_fresh_index() {
+        let _clock = clock::test_offset_guard();
+        let old = Instant::now();
+        clock::advance(REKEY_TIMEOUT + Duration::from_secs(1));
+        let gap = Instant::now();
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let refresh = ActiveRefresh {
+            reply,
+            initiation_indexes: VecDeque::from([(1, old), (2, gap)]),
+            needs_initiation: false,
+        };
+        assert!(!refresh.answered(1, Some(gap)));
+        assert!(refresh.answered(2, Some(gap)));
+        assert!(!refresh.answered(3, Some(gap)));
+    }
+
+    #[tokio::test]
+    async fn receive_failure_drains_the_other_socket_before_its_tick() {
+        use crate::x25519::{PublicKey, StaticSecret};
+
+        let key = StaticSecret::random_from_rng(OsRng);
+        let peer = PublicKey::from(&StaticSecret::random_from_rng(OsRng));
+        let inbound = UdpSocket::bind("[::1]:0").await.unwrap();
+        let endpoint = UdpSocket::bind("[::1]:0").await.unwrap();
+        let to = inbound.local_addr().unwrap();
+        let tunnel = Tunnel::start_on(
+            crate::testing::config(
+                key,
+                peer,
+                "10.7.0.1",
+                "10.7.0.2",
+                endpoint.local_addr().unwrap(),
+            ),
+            inbound,
+            endpoint.local_addr().unwrap(),
+        )
+        .unwrap();
+        driver_tick(&tunnel).await;
+        DRAIN_COUNT.set(0);
+        RECEIVE_ERROR.set(Some((
+            Arc::as_ptr(&tunnel.inner.shared) as usize,
+            io::ErrorKind::Other,
+        )));
+        tunnel.inner.shared.kick();
+        timeout(Duration::from_millis(150), async {
+            while RECEIVE_ERROR.get().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("receive failure was not selected");
+        endpoint.send_to(&[0x5a; 64], to).await.unwrap();
+        driver_tick(&tunnel).await;
+        assert!(
+            DRAIN_COUNT.get() > 0,
+            "the remaining socket was not drained"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_tick_dates_the_freshness_gap() {
+        let _clock = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let mut refreshing = call(&peer.a);
+        let (old, old_port) = peer.initiation().await;
+        let old_answer = answer_of(&mut peer, &old, old_port);
+        driver_tick(&peer.a).await;
+        clock::advance(REKEY_TIMEOUT + Duration::from_secs(1));
+        driver_tick(&peer.a).await;
+        peer.deliver(&old_answer, old_port).await;
+        assert!(timeout(Duration::from_millis(300), &mut refreshing)
+            .await
+            .is_err());
+        let (fresh, source) = timeout(WAIT, peer.initiation()).await.unwrap();
+        assert_ne!(&fresh[4..8], &old[4..8]);
+        let fresh_answer = answer_of(&mut peer, &fresh, source);
+        peer.deliver(&fresh_answer, source).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_newer_deferred_index_prevents_adoption_of_the_old_one() {
+        let _clock = clock::test_offset_guard();
+        let peer = RefreshPeer::new().await;
+        let dial = {
+            let tunnel = peer.a.clone();
+            tokio::spawn(async move { tunnel.connect(b_port(80)).await })
+        };
+        let (old, _) = peer.initiation().await;
+        let newer = {
+            let mut work = [0u8; 2048];
+            let mut wire = peer.a.inner.wire.lock();
+            match wire.tunn.format_handshake_initiation(&mut work, true) {
+                TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+                other => panic!("newer initiation: {other:?}"),
+            }
+        };
+        assert_ne!(&old[4..8], &newer[4..8]);
+        peer.a
+            .inner
+            .defer_test_tx
+            .send(DeferredInitiation {
+                bytes: newer,
+                gap: REKEY_TIMEOUT,
+                target: None,
+            })
+            .unwrap();
+        driver_tick(&peer.a).await;
+        let sent_before = peer.a.progress_rx().borrow().initiations_sent;
+        let refreshing = call(&peer.a);
+        let mut progress = peer.a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started < 1 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            peer.a.progress_rx().borrow().initiations_sent,
+            sent_before,
+            "the old index was adopted despite a newer deferred initiation"
+        );
+        let mut buf = [0u8; 2048];
+        if let Ok(Ok((len, _))) =
+            timeout(Duration::from_millis(300), peer.socket.recv_from(&mut buf)).await
+        {
+            assert!(
+                len != 148 || buf[4..8] != old[4..8],
+                "the old index was adopted"
+            );
+        }
+        refreshing.abort();
+        dial.abort();
+    }
+
+    /// The call's initiation is answered before a freeze and the answer
+    /// waits. After the wake the refresh's own lookup ends first, with a
+    /// second address: a copy of the same initiation goes there and is
+    /// stamped after the gap. Does the answer from before the freeze then
+    /// complete the call?
+    #[tokio::test]
+    async fn copy_to_a_second_answer_does_not_make_a_pre_freeze_answer_fresh() {
+        use crate::resolver::Lookup;
+        use crate::x25519::{PublicKey, StaticSecret};
+        use tokio::sync::{mpsc, oneshot};
+
+        let _clock = clock::test_offset_guard();
+        let mut report = Vec::new();
+        let mut bad = 0;
+        for freeze in [0u64, 100, 200] {
+            let a_key = StaticSecret::random_from_rng(OsRng);
+            let b_key = StaticSecret::random_from_rng(OsRng);
+            let a_pub = PublicKey::from(&a_key);
+            let b_pub = PublicKey::from(&b_key);
+            let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let new = UdpSocket::bind("[::1]:0").await.unwrap();
+            let old_at = old.local_addr().unwrap();
+            let new_at = new.local_addr().unwrap();
+            let a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut config = crate::testing::config(a_key, b_pub, "10.7.0.1", "10.7.0.2", old_at);
+            config.peer.endpoint.host = "peer.test".into();
+            let (queries, mut answers) =
+                mpsc::unbounded_channel::<oneshot::Sender<Vec<SocketAddr>>>();
+            let lookup: Lookup = Arc::new(move |_| {
+                let (answer, result) = oneshot::channel();
+                queries.send(answer).unwrap();
+                Box::pin(async move { Ok(result.await.unwrap()) })
+            });
+            let resolver = Resolver::with_lookup(config.peer.endpoint.clone(), lookup);
+            let mut sockets = Sockets::default();
+            sockets.insert(a_udp).unwrap();
+            let a = Tunnel::build(config, sockets, Some(old_at), resolver).unwrap();
+            let mut resolution = a.inner.resolution.clone();
+            answers.recv().await.unwrap().send(vec![old_at]).unwrap();
+            timeout(WAIT, resolution.changed()).await.unwrap().unwrap();
+            let mut responder = Tunn::new(b_key, a_pub, None, None, 0x234567, None);
+            let mut refreshing = call(&a);
+            let mut buf = [0u8; 2048];
+            let (len, from1) = timeout(WAIT, old.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(len, 148);
+            let init1 = buf[..len].to_vec();
+            let pending_lookup = timeout(WAIT, answers.recv()).await.unwrap().unwrap();
+            let mut work = [0u8; 2048];
+            let answer1 = match responder.decapsulate(Some(from1.ip()), &init1, &mut work) {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("peer response: {other:?}"),
+            };
+            driver_tick(&a).await;
+            assert!(!refreshing.is_finished());
+            let ticks_before = a.progress_rx().borrow().ticks;
+            clock::advance(Duration::from_secs(freeze));
+            pending_lookup.send(vec![old_at, new_at]).unwrap();
+            let (len, _) = timeout(WAIT, new.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let same_index = len == 148 && buf[4..8] == init1[4..8];
+            old.send_to(&answer1, from1).await.unwrap();
+            let outcome = match timeout(Duration::from_secs(1), &mut refreshing).await {
+                Ok(joined) => format!("{:?}", joined.unwrap()),
+                Err(_) => {
+                    refreshing.abort();
+                    "pending".to_string()
+                }
+            };
+            let ticks_between = a.progress_rx().borrow().ticks - ticks_before;
+            let at_answer = a.status().handshake;
+            driver_tick(&a).await;
+            driver_tick(&a).await;
+            let after = a.status().handshake;
+            if freeze > 0 && outcome == "Ok(())" {
+                bad += 1;
+            }
+            report.push(format!(
+                "freeze {freeze}s: copy of the same index to the second address={same_index} refresh={outcome} (ticks before the outcome={ticks_between}) status={at_answer:?}; two ticks later={after:?}"
+            ));
+        }
+        let report = report.join("; ");
+
+        assert_eq!(bad, 0, "copy-restamp: {report}");
+    }
+
+    /// A replayed copy does not move the retry floor, and a later index
+    /// can still complete the refresh after the peer rejects that replay.
+    #[tokio::test]
+    async fn next_index_after_an_unanswered_adopted_copy_keeps_the_five_second_cadence() {
+        let _clock = clock::test_offset_guard();
+        let mut report = Vec::new();
+        let mut late = 0;
+        for delay_ms in [1000u64, 4000] {
+            let mut peer = RefreshPeer::new().await;
+            let dial = {
+                let a = peer.a.clone();
+                tokio::spawn(async move { a.connect(b_port(80)).await })
+            };
+            let (first, from0) = peer.initiation().await;
+            let _answer_to_first_copy = answer_of(&mut peer, &first, from0);
+            let sent = Instant::now();
+            driver_tick(&peer.a).await;
+            clock::advance(Duration::from_millis(delay_ms));
+            let refreshing = call(&peer.a);
+            let asked = Instant::now();
+            let (copy, from1) = peer.initiation().await;
+            let adopted = copy == first && from1 != from0;
+            let mut work = [0u8; 2048];
+            assert!(
+                matches!(
+                    peer.responder
+                        .decapsulate(Some(from1.ip()), &copy, &mut work),
+                    TunnResult::Err(WireGuardError::WrongTai64nTimestamp)
+                ),
+                "the peer accepted a replayed initiation"
+            );
+            let mut next = None;
+            while sent.elapsed() < Duration::from_secs(14) && next.is_none() {
+                clock::advance(Duration::from_millis(100));
+                next = initiations_after_tick(&peer)
+                    .await
+                    .into_iter()
+                    .find(|(bytes, _)| bytes[4..8] != first[4..8]);
+            }
+            let since_first = sent.elapsed();
+            let since_call = asked.elapsed();
+            let found = next.is_some();
+            if !adopted || next.is_none() || since_first > Duration::from_millis(6000) {
+                late += 1;
+            }
+            if let Some((bytes, source)) = next {
+                let answer = answer_of(&mut peer, &bytes, source);
+                peer.deliver(&answer, source).await;
+                timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+            } else {
+                refreshing.abort();
+            }
+            report.push(format!(
+                "refresh {delay_ms} ms after the first send: adopted={adopted}; next index {} {since_first:?} after the first send, {since_call:?} after the call",
+                if found { "left" } else { "absent" }
+            ));
+            dial.abort();
+        }
+        let report = report.join("; ");
+
+        assert_eq!(late, 0, "adopted-floor: {report}");
+    }
+
+    /// A deferred initiation from an expired attempt cannot leave after
+    /// a peer handshake establishes another session.
+    #[tokio::test]
+    async fn deferred_bytes_are_not_sent_after_expiry_and_a_peer_handshake() {
+        let _clock = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let dial = {
+            let a = peer.a.clone();
+            tokio::spawn(async move { a.connect(b_port(80)).await })
+        };
+        let (old, from) = peer.initiation().await;
+        dial.abort();
+        let _ = dial.await;
+        driver_tick(&peer.a).await;
+        driver_tick(&peer.a).await;
+        peer.a
+            .inner
+            .defer_test_tx
+            .send(DeferredInitiation {
+                bytes: old.clone(),
+                gap: REKEY_TIMEOUT,
+                target: None,
+            })
+            .unwrap();
+        clock::advance(Duration::from_secs(541));
+        peer.a.inner.shared.kick();
+        driver_tick(&peer.a).await;
+        let expired = peer.a.inner.wire.lock().tunn.is_expired();
+        let mut buf = [0u8; 2048];
+        let mut early_old = false;
+        while let Ok((len, _)) = peer.socket.try_recv_from(&mut buf) {
+            if buf[..len] == old[..] {
+                early_old = true;
+            }
+        }
+        let mut work = [0u8; 2048];
+        let peer_init = match peer.responder.format_handshake_initiation(&mut work, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("peer initiation: {other:?}"),
+        };
+        peer.deliver(&peer_init, from).await;
+        let response = timeout(WAIT, async {
+            loop {
+                let (len, _) = peer.socket.recv_from(&mut buf).await.unwrap();
+                if len == 92 && buf[..4] == [2, 0, 0, 0] {
+                    return buf[..len].to_vec();
+                }
+                if buf[..len] == old[..] {
+                    early_old = true;
+                }
+            }
+        })
+        .await
+        .expect("the tunnel answers the peer's initiation");
+        let keepalive = match peer
+            .responder
+            .decapsulate(Some(from.ip()), &response, &mut work)
+        {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("peer handshake completion: {other:?}"),
+        };
+        peer.deliver(&keepalive, from).await;
+        let mut seen_old = false;
+        let mut others = 0;
+        for _ in 0..4 {
+            clock::advance(Duration::from_secs(2));
+            for (bytes, _) in initiations_after_tick(&peer).await {
+                if bytes == old {
+                    seen_old = true;
+                } else {
+                    others += 1;
+                }
+            }
+        }
+        let status = peer.a.status().handshake;
+        let text = format!(
+            "deferred-after-peer-handshake: core expired at the first tick={expired}; old bytes sent before the peer's handshake={early_old}, after it={seen_old}; other initiations={others}; status={status:?}"
+        );
+
+        assert!(expired && !early_old && !seen_old, "{text}");
+    }
+
+    /// A refresh handled before the first tick after
+    /// 541 s. Its keepalive finds the core expired and produces the call's
+    /// initiation; the next tick books the expiry. How many indexes does
+    /// the first retry mint, and is the first one still answerable then?
+    #[tokio::test]
+    async fn first_retry_after_an_expiry_booked_one_tick_late_mints_one_index() {
+        let _clock = clock::test_offset_guard();
+        let mut report = Vec::new();
+        let mut skipped = 0;
+        for trial in 0..6 {
+            // Odd trials are the control: the tick sees the expiry itself.
+            let tick_first = trial % 2 == 1;
+            let mut peer = RefreshPeer::new().await;
+            let first = call(&peer.a);
+            let (init, from) = peer.initiation().await;
+            let answer = answer_of(&mut peer, &init, from);
+            peer.deliver(&answer, from).await;
+            timeout(WAIT, first).await.unwrap().unwrap().unwrap();
+            driver_tick(&peer.a).await;
+            let ticks_before = peer.a.progress_rx().borrow().ticks;
+            clock::advance(Duration::from_secs(541));
+            if tick_first {
+                driver_tick(&peer.a).await;
+            }
+            let ticks_at_call = peer.a.progress_rx().borrow().ticks;
+            let mut second = call(&peer.a);
+            let (k1, from1) = peer.initiation().await;
+            let refresh_first = !tick_first
+                && ticks_at_call == ticks_before
+                && peer.a.progress_rx().borrow().ticks == ticks_before;
+            let answer1 = answer_of(&mut peer, &k1, from1);
+            let sent = Instant::now();
+            let mut k2 = None;
+            while sent.elapsed() < Duration::from_secs(8) && k2.is_none() {
+                clock::advance(Duration::from_millis(50));
+                k2 = initiations_after_tick(&peer)
+                    .await
+                    .into_iter()
+                    .find(|(bytes, _)| bytes[4..8] != k1[4..8]);
+            }
+            let waited = sent.elapsed();
+            let step = k2.as_ref().map(|(bytes, _)| bytes[4].wrapping_sub(k1[4]));
+            peer.deliver(&answer1, from1).await;
+            let outcome = match timeout(Duration::from_millis(700), &mut second).await {
+                Ok(joined) => format!("{:?}", joined.unwrap()),
+                Err(_) => {
+                    second.abort();
+                    "pending".to_string()
+                }
+            };
+            if step != Some(1) {
+                skipped += 1;
+            }
+            report.push(format!(
+                "trial {trial}: tick before the refresh={tick_first} refresh before any tick={refresh_first} retry after {waited:?} index step={step:?} answer to the first initiation -> {outcome}"
+            ));
+        }
+        let report = report.join("; ");
+
+        assert_eq!(skipped, 0, "late-booked-expiry: {report}");
+    }
+
+    /// No sleep or clock jump is needed for a driver thread
+    /// that does not run for a while between the call's initiation and
+    /// its answer.
+    #[tokio::test]
+    async fn a_driver_stall_between_initiation_and_answer_does_not_cost_a_handshake() {
+        let _clock = clock::test_offset_guard();
+        let mut report = Vec::new();
+        let mut refused = 0;
+        for stall_ms in [600u64, 1300] {
+            let mut peer = RefreshPeer::new().await;
+            let mut refreshing = call(&peer.a);
+            let (init1, from1) = peer.initiation().await;
+            let answer1 = answer_of(&mut peer, &init1, from1);
+            let sent = Instant::now();
+            driver_tick(&peer.a).await;
+            std::thread::sleep(Duration::from_millis(stall_ms));
+            peer.deliver(&answer1, from1).await;
+            let outcome = match timeout(Duration::from_secs(1), &mut refreshing).await {
+                Ok(joined) => format!("{:?}", joined.unwrap()),
+                Err(_) => "pending".to_string(),
+            };
+            let status = peer.a.status().handshake;
+            let mut done_after = None;
+            if outcome == "pending" {
+                refused += 1;
+                let mut next = None;
+                while sent.elapsed() < Duration::from_secs(12) && next.is_none() {
+                    clock::advance(Duration::from_millis(250));
+                    next = initiations_after_tick(&peer)
+                        .await
+                        .into_iter()
+                        .find(|(bytes, _)| bytes[4..8] != init1[4..8]);
+                }
+                if let Some((init2, from2)) = next {
+                    let answer2 = answer_of(&mut peer, &init2, from2);
+                    peer.deliver(&answer2, from2).await;
+                    if let Ok(joined) = timeout(Duration::from_secs(2), &mut refreshing).await {
+                        if joined.unwrap().is_ok() {
+                            done_after = Some(sent.elapsed());
+                        }
+                    }
+                }
+                refreshing.abort();
+            }
+            report.push(format!(
+                "stall {stall_ms} ms: refresh on the first answer={outcome} status={status:?} completed after a second handshake at {done_after:?} of protocol time"
+            ));
+        }
+        let report = report.join("; ");
+
+        assert_eq!(refused, 0, "driver-stall: {report}");
+    }
+
+    /// An authenticated answer retires bytes held by the driver for a retry.
+    #[tokio::test]
+    async fn answered_initiation_discards_a_deferred_retry() {
+        let _clock = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let refreshing = call(&peer.a);
+        let (first, source) = peer.initiation().await;
+        let answer = answer_of(&mut peer, &first, source);
+        peer.a
+            .inner
+            .defer_test_tx
+            .send(DeferredInitiation {
+                bytes: first,
+                gap: REKEY_TIMEOUT,
+                target: Some(peer.socket.local_addr().unwrap()),
+            })
+            .unwrap();
+        driver_tick(&peer.a).await;
+        peer.deliver(&answer, source).await;
+        timeout(WAIT, refreshing).await.unwrap().unwrap().unwrap();
+        for _ in 0..7 {
+            clock::advance(Duration::from_secs(1));
+            let sent = initiations_after_tick(&peer).await;
+            assert!(
+                sent.is_empty(),
+                "a deferred initiation left after its answer"
+            );
+        }
+    }
+
+    /// A refresh can use an answer the peer sends to the old port just
+    /// before or during the bounded wait, then move the peer with a keepalive.
+    #[tokio::test]
+    async fn refresh_waits_for_the_reached_peers_answer_before_swapping() {
+        let _clock = clock::test_offset_guard();
+        for answer_before_call in [false, true] {
+            let mut peer = RefreshPeer::new().await;
+            let dial = {
+                let a = peer.a.clone();
+                tokio::spawn(async move { a.connect(b_port(80)).await })
+            };
+            let (first, old_port) = peer.initiation().await;
+            let answer = answer_of(&mut peer, &first, old_port);
+            peer.deliver(&answer, old_port).await;
+            timeout(WAIT, async {
+                while peer.a.progress_rx().borrow().initiator_handshakes < 1 {
+                    driver_tick(&peer.a).await;
+                }
+            })
+            .await
+            .unwrap();
+            driver_tick(&peer.a).await;
+            clock::advance(Duration::from_secs(121));
+            let (timer_init, timer_port) = peer.initiation().await;
+            assert_eq!(timer_port, old_port);
+            let timer_answer = answer_of(&mut peer, &timer_init, timer_port);
+            if answer_before_call {
+                peer.deliver(&timer_answer, timer_port).await;
+                timeout(WAIT, async {
+                    while peer.a.progress_rx().borrow().initiator_handshakes < 2 {
+                        driver_tick(&peer.a).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let started = std::time::Instant::now();
+            let refreshing = call(&peer.a);
+            if !answer_before_call {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                peer.deliver(&timer_answer, timer_port).await;
+            }
+            timeout(Duration::from_secs(2), refreshing)
+                .await
+                .expect("the answer should complete the refresh")
+                .unwrap()
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let mut buf = [0u8; 2048];
+            let (len, new_port) = timeout(Duration::from_secs(1), async {
+                loop {
+                    let (len, source) = peer.socket.recv_from(&mut buf).await.unwrap();
+                    if source != old_port && len >= 32 && buf[..4] == [4, 0, 0, 0] {
+                        return (len, source);
+                    }
+                }
+            })
+            .await
+            .expect("the new port sends a keepalive");
+            let mut work = [0u8; 2048];
+            assert!(matches!(
+                peer.responder
+                    .decapsulate(Some(new_port.ip()), &buf[..len], &mut work),
+                TunnResult::Done
+            ));
+            dial.abort();
+        }
     }
 }

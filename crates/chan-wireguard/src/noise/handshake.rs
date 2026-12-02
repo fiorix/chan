@@ -563,10 +563,14 @@ impl Handshake {
         let time_sent = state.time_sent;
         self.last_rtt = Some(rtt_time.as_millis() as u32);
 
-        // Either answer completes this attempt; an unacknowledged retry
-        // cannot later retire the session the accepted answer installed.
+        // Keep a sent retry so its answer can install the session the peer
+        // holds after it replaced the previous unconfirmed key pair.
+        let newer_was_sent = matches!(&self.state, HandshakeState::InitSent(s)
+            if s.local_index != local_index && s.sent_confirmed);
         self.previous = HandshakeState::None;
-        self.state = HandshakeState::None;
+        if !newer_was_sent {
+            self.state = HandshakeState::None;
+        }
         Ok((
             Session::new(local_index, peer_index, temp3, temp2),
             time_sent,
