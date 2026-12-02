@@ -959,7 +959,7 @@ describe("where a menu row's words come from", () => {
     respellTables();
     const conflicted = await render(seat(fileTab({ diskConflicted: true })));
     expect(conflicted.target.querySelector(".recovery-banner-restore")?.textContent?.trim()).toBe(
-      "<app.editor.reloadFromDisk>",
+      "Use disk text (replace everyone's live edits)",
     );
 
     const refused = await render(
@@ -1477,8 +1477,8 @@ describe("recovering unsaved work from an earlier page load", () => {
     const tab = seat(fileTab());
     const { target } = await render(tab);
 
-    expect(banner(target)?.textContent).toContain("Unsaved changes from a previous session");
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    expect(banner(target)?.textContent).toContain("A recovery copy from an earlier page load");
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
     expect(tab.content).toBe("# Plan\n\nWork that never reached disk.\n");
     expect(banner(target)).toBeNull();
@@ -1489,7 +1489,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     strandBuffer("notes/plan.md", "# Plan\n\nWork that never reached disk.\n");
     const { target, tab } = await inPane(fileTab());
 
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
     expect(tab.content).toBe("# Plan\n\nWork that never reached disk.\n");
     expect(warnings()).toEqual([]);
@@ -1502,7 +1502,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     strandBuffer("notes/plan.md", "# Plan\n\nRecovered.\n");
     const tab = seat(fileTab());
     const { target } = await render(tab);
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
 
     tab.content = "# Plan\n\nRecovered, then edited.\n";
@@ -1519,7 +1519,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     tab.content = "# Plan\n\nDirty.\n";
     await settle(2);
 
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Discard")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Discard recovery copy")!.click();
     await tick();
     expect(banner(target)).toBeNull();
     expect(localStorage.getItem(bufferKey("notes/plan.md"))).toBeNull();
@@ -1623,7 +1623,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     const tab = seat(strandBufferBeforeTheWrite(open(), unsaved));
     const { target } = await render(tab);
     const atOpen = offered(target, tab);
-    [...(banner(target)?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === "Restore")?.click();
+    banner(target)?.querySelector<HTMLButtonElement>(".recovery-banner-restore")?.click();
     await settle(2);
 
     expect({ atOpen, restored: tab.content === unsaved }).toEqual({
@@ -2621,7 +2621,7 @@ describe("the not-saved line", () => {
     unflushedIds.add(tab.id);
     const { target } = await render(tab);
     expect({ line: line(target), editor: target.querySelector(".cm-content") !== null }).toEqual({
-      line: "Not saved: the server could not write it (disk full)",
+      line: "Not saved to disk: the server could not write it (disk full)",
       editor: true,
     });
   });
@@ -2635,13 +2635,13 @@ describe("the not-saved line", () => {
   test("keeps the editor and unsaved line when a live push has no answer", async () => {
     const tab = seat(fileTab({
       id: "not-saved-3",
-      saveError: "the previous live push has not been confirmed",
+      saveError: "Save unconfirmed: checking whether the last sent edits reached the server.",
       unresolvedLivePush: true,
       unresolvedLiveSave: true,
     }));
     const { target } = await render(tab);
     expect({ line: line(target), editor: target.querySelector(".cm-content") !== null }).toEqual({
-      line: "Not saved: the previous live push has not been confirmed",
+      line: "Save unconfirmed: checking whether the last sent edits reached the server.",
       editor: true,
     });
   });
@@ -2920,7 +2920,7 @@ describe("a drawing whose save is refused", () => {
         }).toEqual({
           conflict: true,
           held: true,
-          reason: undefined,
+          reason: "Not saved: the file changed before this save.",
           body: `This drawing has not been saved. Use Source mode (${chordFor("app.editor.toggleMode")}) to review it.`,
           board: false,
           disk: SAVED,
@@ -3082,5 +3082,34 @@ describe("same-page recovery owners", () => {
     expect(readEditorBuffer(dirty.path)?.content, "the clean sibling cannot clear the hold").toBe(DOC);
     flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
     expect(readEditorBuffer(dirty.path), "the last hold ended clean").toBeNull();
+  });
+});
+
+
+describe("document save notices", () => {
+  beforeEach(() => { resetDocSyncForTests(); localStorage.setItem("chan.docsync", "0"); });
+
+  test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
+    const tab = seat(fileTab({ content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } }));
+    if (fail) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+    const { target } = await render(tab);
+    expect(target.textContent).toContain("Your text differs from the server text. Automatic saving is paused.");
+    expect(target.textContent).not.toContain("Save confirmation is missing.");
+    expect(target.textContent).toContain("No recovery copy is available.");
+    await new Promise(resolve => setTimeout(resolve, 550)); await settle();
+    expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
+    tab.doc!.firstAttachChoice = false; await settle();
+    expect(target.textContent).not.toContain("No recovery copy is available.");
+    expect(target.textContent).not.toContain("Your text differs from the server text.");
+  });
+
+  test("the silence banner and complete save sentence disappear with their state", async () => {
+    const tab = seat(fileTab({ unresolvedLiveSave: true, saveError: "Save unconfirmed: reconnecting after the server did not answer.", doc: { state: "degraded", peers: 0, answerTimedOut: true } }));
+    const { target } = await render(tab);
+    expect(target.textContent).toContain("The server has not answered yet. Your text is still in this tab. Reconnecting...");
+    expect(target.querySelector(".editor-toolbar .error")?.textContent).toBe("Save unconfirmed: reconnecting after the server did not answer.");
+    tab.doc!.answerTimedOut = false; tab.unresolvedLiveSave = false; tab.saveError = null; await settle();
+    expect(target.textContent).not.toContain("The server has not answered yet.");
+    expect(target.querySelector(".editor-toolbar .error")).toBeNull();
   });
 });

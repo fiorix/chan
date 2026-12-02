@@ -69,7 +69,7 @@ import {
 import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
-import { flushPendingBufferWrites } from "./editorBuffer";
+import { flushPendingBufferWrites, readEditorBuffer } from "./editorBuffer";
 import {
   clearCaretsUnder,
   readCaret,
@@ -259,12 +259,50 @@ export type DocSyncStatus =
   | "degraded"
   | "off";
 
+export type DocChoiceReason = "first_attach" | "unconfirmed" | "combine" | "commit";
+
+export const DOC_CHOICE_COPY = {
+  first_attach: {
+    banner: "Your text differs from the server text. Automatic saving is paused.",
+    body: "This tab and the server contain different edits.",
+  },
+  unconfirmed: {
+    banner: "Save confirmation is missing. Your text is still in this tab; automatic saving is paused.",
+    body: "It is not known whether your last sent edits reached the server. Your text is still in this tab.",
+  },
+  combine: {
+    banner: "Automatic syncing could not combine these edits. Your text is still in this tab.",
+    body: "Automatic syncing could not combine these edits. Your text is still in this tab.",
+  },
+  commit: {
+    banner: "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text.",
+    body: "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text.",
+  },
+} satisfies Record<DocChoiceReason, { banner: string; body: string }>;
+
+export const DOC_RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
+export const DOC_DISK_CONFLICT_BODY = "Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.";
+
+/// Presentation only: a stale or unreadable entry cannot back a copy claim.
+export function hasCurrentRecoveryCopy(path: string, content: string): boolean {
+  try {
+    const entry = readEditorBuffer(path);
+    return entry?.path === path && entry.content === content;
+  } catch {
+    return false;
+  }
+}
+
 /// Live doc-session presence mirrored onto a FileTab (`FileTab.doc`).
 export type DocTabState = {
   state: DocSyncStatus;
-  /// The first snapshot differs from this tab's dirty base. The live
-  /// session keeps save authority while the user chooses what to keep.
+  /// The live answer cannot reconcile this tab's edits. The session
+  /// keeps save authority while the user chooses what to keep.
   firstAttachChoice?: boolean;
+  /// Presentation only; these fields do not grant or release save ownership.
+  choiceReason?: DocChoiceReason;
+  answerTimedOut?: boolean;
+  saveUnconfirmedReason?: string;
   /// Number of distinct OTHER WINDOWS with a live cursor on the same
   /// path. Self-window attaches are excluded and a peer's split panes
   /// collapse to one: the badge counts people, not editor mounts.
@@ -6513,7 +6551,7 @@ export type DocSaveDelegate = (
 
 export type PushSettlement = "settled" | "unresolved";
 
-const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
+const UNRESOLVED_LIVE_PUSH_REASON = "Save unconfirmed: checking whether the last sent edits reached the server.";
 
 /// Preserve a save refusal on the tab object the layout holds now. A move
 /// can replace it while the flush and settle bounds are running.
@@ -6521,7 +6559,7 @@ export function withholdUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = true;
   live.unresolvedLiveSave = true;
-  live.saveError = UNRESOLVED_LIVE_PUSH_REASON;
+  live.saveError = live.doc?.saveUnconfirmedReason ?? UNRESOLVED_LIVE_PUSH_REASON;
 }
 
 /// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer.
@@ -6529,7 +6567,7 @@ export function clearUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = false;
   live.unresolvedLiveSave = false;
-  if (live.saveError === UNRESOLVED_LIVE_PUSH_REASON) live.saveError = null;
+  if (live.saveError?.startsWith("Save unconfirmed:")) live.saveError = null;
 }
 
 /// One live-session kind's whole integration with the classic save path.
@@ -6665,7 +6703,9 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
     return;
   }
   if (t.doc && t.doc.state === doc.state && t.doc.peers === doc.peers &&
-      t.doc.firstAttachChoice === doc.firstAttachChoice) return;
+      t.doc.firstAttachChoice === doc.firstAttachChoice &&
+      t.doc.choiceReason === doc.choiceReason && t.doc.answerTimedOut === doc.answerTimedOut &&
+      t.doc.saveUnconfirmedReason === doc.saveUnconfirmedReason) return;
   t.doc = doc;
 }
 
@@ -9384,9 +9424,10 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   if (t.content !== t.saved || t.diskConflicted || isDocUnflushed(t.id)) {
     const ok = await uiConfirm({
       title: "Reload from disk?",
-      message:
-        "Unsaved changes in this tab will be replaced by the file on disk.",
-      confirmLabel: "Reload",
+      message: isDocAttached(t) || t.diskConflicted
+        ? DOC_DISK_CONFLICT_BODY
+        : "Unsaved changes in this tab will be replaced by the file on disk.",
+      confirmLabel: isDocAttached(t) || t.diskConflicted ? "Use disk text (replace everyone's live edits)" : "Reload",
       destructive: true,
     });
     if (!ok) return;
@@ -9412,16 +9453,15 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
 }
 
 /// Resolve a retained session conflict in favor of the live authority:
-/// what the user sees overwrites the external edit on disk. Destructive
+/// the server's live text overwrites the external edit on disk. Destructive
 /// for the OTHER writer's content, so it confirms like the reload half.
 export async function overwriteDiskConflict(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
   const ok = await uiConfirm({
-    title: "Keep your version?",
-    message:
-      "The external changes on disk will be replaced by this tab's content.",
-    confirmLabel: "Keep mine",
+    title: "Choose the live document or the disk file",
+    message: DOC_DISK_CONFLICT_BODY,
+    confirmLabel: "Overwrite disk (revert external edits)",
     destructive: true,
   });
   if (!ok) return;

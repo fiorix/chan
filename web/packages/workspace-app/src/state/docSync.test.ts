@@ -464,6 +464,7 @@ describe("attach", () => {
     first.open();
     first.frame(snap("hello there"));
     expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.doc?.choiceReason).toBe("first_attach");
     session.discardFirstAttachChoice();
     tab.content = "disk reload";
     tab.saved = "disk reload";
@@ -474,6 +475,7 @@ describe("attach", () => {
     second.frame(snap("newer peer edit", 1));
     await flushMicro();
     expect(tab.doc?.firstAttachChoice).toBe(false);
+    expect(tab.doc?.choiceReason).toBeUndefined();
     expect(tab.content).toBe("newer peer edit");
     expect(tab.saved).toBe("newer peer edit");
     expect(second.frames("push")).toHaveLength(0);
@@ -603,7 +605,7 @@ describe("attach", () => {
     const two = await attached(b, "hello elsewhere");
     expect(conflictDialog.tabId).toBe(a.id);
     expect(b.doc?.firstAttachChoice).toBe(true);
-    expect(b.saveError).toContain("choose Reload or Overwrite");
+    expect(b.saveError).toContain("choose which text to keep");
     dismissConflict();
     await saveTab(b);
     expect(conflictDialog.tabId).toBe(b.id);
@@ -626,7 +628,7 @@ describe("attach", () => {
     expect(write).not.toHaveBeenCalled();
     expect(sock.frames("push")).toHaveLength(0);
     expect(live.doc?.firstAttachChoice).toBe(true);
-    expect(live.saveError).toContain("choose Reload or Overwrite");
+    expect(live.saveError).toContain("choose which text to keep");
     cleanup();
   });
 
@@ -641,7 +643,7 @@ describe("attach", () => {
     expect(live.doc?.firstAttachChoice).toBe(true);
     expect(live.content).toBe("hello!");
     expect(live.saved).toBe("hello");
-    expect(live.saveError).toContain("Reconnect before");
+    expect(live.saveError).toBe("Saving paused: reconnect before overwriting the server text.");
     expect(conflictDialog.tabId).toBe(live.id);
     cleanup();
   });
@@ -764,6 +766,7 @@ describe("attach", () => {
     expect(warn).toHaveBeenCalled();
     unregister();
     cleanup();
+    expect(tab.doc?.choiceReason).toBe("commit");
   });
 
   test("clean tab attaches: shadow -> tab.saved, status attached, nothing pushed", async () => {
@@ -2116,7 +2119,7 @@ describe("save funnel", () => {
     await saving;
     expect(write, "unresolved document push must not race a PUT").not.toHaveBeenCalled();
     expect(t.content).toBe("hello!");
-    expect(t.saveError).toContain("push");
+    expect(t.saveError).toContain("last sent edits");
     expect(t.error).toBeNull();
     expect(isDirty(t)).toBe(true);
     expect(isDocUnflushed(t.id)).toBe(true);
@@ -2164,7 +2167,7 @@ describe("save funnel", () => {
     expect(write, "retirement cannot settle an unanswered push").not.toHaveBeenCalled();
     expect(t.doc?.state).toBe("off");
     expect(t.content).toBe("hello!");
-    expect(t.saveError).toContain("push");
+    expect(t.saveError).toContain("last sent edits");
     expect(t.error).toBeNull();
     expect(isDirty(t)).toBe(true);
     cleanup();
@@ -2187,7 +2190,7 @@ describe("save funnel", () => {
     await vi.advanceTimersByTimeAsync(DOC_FALLBACK_SETTLE_MS + 1);
     await saving;
     expect({ reason: moved.saveError, dirty: isDirty(moved), buffer: moved.content }).toEqual({
-      reason: "the previous live push has not been confirmed",
+      reason: "Save unconfirmed: checking whether the last sent edits reached the server.",
       dirty: true,
       buffer: "hello!",
     });
@@ -2417,7 +2420,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(2);
     expect(t.doc?.state).toBe("attached");
-    expect(t.saveError).toBe("the previous live push has not been confirmed");
+    expect(t.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
     expect(isDirty(t)).toBe(true);
     expect(isDocUnflushed(t.id)).toBe(true);
 
@@ -2428,7 +2431,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(confirmState.open).toBe(true);
     expect(confirmState.title).toBe("Close without saving?");
-    expect(confirmState.message).toContain("the previous live push has not been confirmed");
+    expect(confirmState.message).toContain("Save unconfirmed: checking whether the last sent edits reached the server.");
     resolveConfirm(false);
     await closing;
     expect(readTab(t.id)).toBeDefined();
@@ -2712,7 +2715,7 @@ describe("save funnel", () => {
     cleanup();
   });
 
-  test("saving a clean tab during a redial hold and then re-acquiring a new session does not raise an External edit detected prompt", async () => {
+  test("saving a clean tab during a redial hold and then re-acquiring a new session does not raise a text choice", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     resetLayout([tab]);
@@ -2925,7 +2928,7 @@ describe("save funnel", () => {
     const cleanSave = saveTab(tc);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await cleanSave;
-    expect(tc.saveError).toBe("the previous live push has not been confirmed");
+    expect(tc.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
 
     repClean.frame(snap("hello", 6));
     await flushMicro();
@@ -2953,13 +2956,13 @@ describe("save funnel", () => {
     const dirtySave = saveTab(td);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await dirtySave;
-    expect(td.saveError).toBe("the previous live push has not been confirmed");
+    expect(td.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
 
     repDirty.frame(snap("hello", 6));
     await flushMicro();
     expect(repDirty.frames("push")).toHaveLength(1);
     expect(td.saveError, "must keep saveError while local edit X is still unconfirmed/unflushed").toBe(
-      "the previous live push has not been confirmed",
+      "Save unconfirmed: checking whether the last sent edits reached the server.",
     );
     expect(td.unresolvedLiveSave).toBe(true);
 

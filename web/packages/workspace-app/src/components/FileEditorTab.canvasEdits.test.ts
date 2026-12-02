@@ -1383,7 +1383,7 @@ describe("a live drawing", () => {
     }).toEqual({
       mounted: true,
       buffer: true,
-      reason: "Not saved: the previous live push has not been confirmed",
+      reason: "Save unconfirmed: checking whether the last sent edits reached the server.",
       fatal: null,
       dirty: true,
       pushes: 1,
@@ -1938,7 +1938,7 @@ describe("a live drawing", () => {
         },
       ],
       [
-        "the conflict banner's Keep mine",
+        "the conflict banner's Overwrite disk",
         async (tab: FileTab) => {
           tab.diskConflicted = true;
           const kept = overwriteDiskConflict(tab.id);

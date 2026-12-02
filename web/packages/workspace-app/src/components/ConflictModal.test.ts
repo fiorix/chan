@@ -14,12 +14,14 @@ vi.mock("../state/tabs.svelte", async (importOriginal) => {
   };
 });
 
+import { fileTab, resetLayout, readTab } from "../__tests__/tabs";
 import ConflictModal from "./ConflictModal.svelte";
 import {
   conflictDialog,
   dismissConflict,
   overwriteConflictedTab,
   reloadConflictedTab,
+  type DocChoiceReason,
 } from "../state/tabs.svelte";
 import {
   clickBackdrop,
@@ -74,7 +76,8 @@ describe("ConflictModal", () => {
     await open(target);
     const dialog = dialogIn(target)!;
     expect(dialog.getAttribute("aria-modal")).toBe("true");
-    expect(dialogName(dialog)).toBe("External edit detected");
+    expect(dialogName(dialog)).toBe("The file changed before your save");
+    expect(target.textContent).toContain("The server refused this save because the file changed. Reload replaces this tab with the file text the server returns. Overwrite retries this tab's text and replaces other people's changes if the file has not changed again. Decide later closes this dialog without changing either text.");
   });
 
   test("takes focus when it opens, away from the surface behind it", async () => {
@@ -87,12 +90,12 @@ describe("ConflictModal", () => {
   test("Reload and Overwrite run their state actions and Cancel dismisses", async () => {
     const target = mountDialog(ConflictModal);
     await open(target);
-    button(target, "Reload").click();
+    button(target, "Reload file (discard this tab's edits)").click();
     expect(reloadConflictedTab).toHaveBeenCalledTimes(1);
-    button(target, "Overwrite").click();
+    button(target, "Overwrite file (revert others' edits)").click();
     expect(overwriteConflictedTab).toHaveBeenCalledTimes(1);
 
-    button(target, "Cancel").click();
+    button(target, "Decide later").click();
     await settle();
     expect(conflictDialog.open).toBe(false);
     expect(dialogIn(target)).toBeNull();
@@ -113,7 +116,7 @@ describe("ConflictModal", () => {
     const target = mountDialog(ConflictModal);
     const origin = focusOrigin();
     await open(target);
-    button(target, "Cancel").click();
+    button(target, "Decide later").click();
     await settle();
     expect(document.activeElement).toBe(origin);
   });
@@ -121,10 +124,10 @@ describe("ConflictModal", () => {
   test("Tab and Shift+Tab wrap between its first and last buttons", async () => {
     const target = mountDialog(ConflictModal);
     await open(target);
-    const reload = button(target, "Reload");
+    const reload = button(target, "Reload file (discard this tab's edits)");
     reload.focus();
     press(reload, "Tab");
-    expect(document.activeElement, "Tab past Reload").toBe(button(target, "Cancel"));
+    expect(document.activeElement, "Tab past Reload").toBe(button(target, "Decide later"));
     press(document.activeElement!, "Tab", { shiftKey: true });
     expect(document.activeElement, "Shift+Tab before Cancel").toBe(reload);
   });
@@ -141,5 +144,44 @@ describe("ConflictModal", () => {
     await settle();
     expect(conflictDialog.open).toBe(false);
     expect(dialogIn(target)).toBeNull();
+  });
+});
+
+
+describe("document conflict wording", () => {
+  test.each([
+    ["first_attach", "This tab and the server contain different edits."],
+    ["unconfirmed", "It is not known whether your last sent edits reached the server. Your text is still in this tab."],
+    ["combine", "Automatic syncing could not combine these edits. Your text is still in this tab."],
+    ["commit", "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text."],
+  ] as const)("the %s hold explains its own reason", async (reason, body) => {
+    resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: reason as DocChoiceReason } })]);
+    const target = mountDialog(ConflictModal);
+    conflictDialog.kind = "first_attach";
+    await open(target);
+    expect(dialogName(dialogIn(target)!)).toBe("Choose which text to keep");
+    expect(target.textContent).toContain(body);
+    expect(target.textContent).toContain("Use server text replaces this tab with the last server text received. Overwrite server text sends this tab's text and reverts other people's edits that are missing from it. Decide later changes neither text and leaves saving paused.");
+    expect(target.textContent).not.toContain("changed on disk since");
+    expect(target.textContent).toContain("No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.");
+    button(target, "Use server text (discard this tab's edits)").click();
+    button(target, "Overwrite server text (revert others' edits)").click();
+    expect(reloadConflictedTab).toHaveBeenCalledOnce();
+    expect(overwriteConflictedTab).toHaveBeenCalledOnce();
+    readTab("tab-1")!.doc!.choiceReason = reason === "first_attach" ? "unconfirmed" : "first_attach";
+    await settle();
+    expect(target.textContent).not.toContain(body);
+  });
+
+  test("a retained disk conflict names the shared live text and the disk file", async () => {
+    const target = mountDialog(ConflictModal);
+    conflictDialog.diskConflicted = true;
+    await open(target);
+    expect(dialogName(dialogIn(target)!)).toBe("Choose the live document or the disk file");
+    expect(target.textContent).toContain("Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.");
+    button(target, "Use disk text (replace everyone's live edits)").click();
+    button(target, "Overwrite disk (revert external edits)").click();
+    expect(reloadConflictedTab).toHaveBeenCalledOnce();
+    expect(overwriteConflictedTab).toHaveBeenCalledOnce();
   });
 });

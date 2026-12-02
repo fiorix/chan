@@ -1,66 +1,59 @@
 <script lang="ts">
-  // Three-button modal that surfaces a CAS conflict on save: the
-  // user's buffer can't go to disk because the file changed under us
-  // since the last read.
-  //
-  // Choices:
-  //   Reload    -> explicitly resolve a live-session conflict in
-  //                favor of disk, or refetch the classic disk version. Local
-  //                edits are lost; the disk wins. Right answer when
-  //                the user's edits are minor or duplicate.
-  //   Overwrite -> explicitly resolve in favor of live authority, or
-  //                push the classic buffer with the new disk-side mtime.
-  //                The external edit is destroyed but
-  //                the user keeps their work. Right answer when the
-  //                external edit was an unintended autoreformat or a
-  //                stale sibling tab catching up.
-  //   Cancel    -> close the dialog. The tab stays dirty; the user
-  //                can manually copy parts of either side around or
-  //                pick Reload / Overwrite later.
-  //
-  // Three-way diff is deliberately outside this modal; a future
-  // "show diff" button can extend the flow without changing the
-  // conflict-resolution choices.
-
+  // A tab choice, a retained disk conflict and a classic refusal replace
+  // different text. Keep their explanations tied to those existing actions.
   import {
     conflictDialog,
     dismissConflict,
     reloadConflictedTab,
     overwriteConflictedTab,
+    liveFileTabById,
+    DOC_CHOICE_COPY,
+    DOC_DISK_CONFLICT_BODY,
+    DOC_RECOVERY_UNAVAILABLE,
+    hasCurrentRecoveryCopy,
   } from "../state/tabs.svelte";
   import ModalShell from "./ModalShell.svelte";
 
-  function onReload(): void {
-    void reloadConflictedTab();
-  }
-  function onOverwrite(): void {
-    void overwriteConflictedTab();
-  }
+  const held = $derived(conflictDialog.kind === "first_attach");
+  const disk = $derived(!held && conflictDialog.diskConflicted);
+  const tab = $derived(conflictDialog.tabId ? liveFileTabById(conflictDialog.tabId) : null);
+  const reason = $derived(tab?.doc?.choiceReason ?? "first_attach");
+  let recoveryUnavailable = $state(false);
+  $effect(() => {
+    const path = tab?.path;
+    const content = tab?.content;
+    const showing = conflictDialog.open && held;
+    const check = () => showing && (path === undefined || content === undefined || !hasCurrentRecoveryCopy(path, content));
+    recoveryUnavailable = check();
+    if (!showing) return;
+    // The held editor owns the 500 ms write; the dialog only checks its result.
+    const timer = setTimeout(() => { recoveryUnavailable = check(); }, 510);
+    return () => clearTimeout(timer);
+  });
+
+  function onReload(): void { void reloadConflictedTab(); }
+  function onOverwrite(): void { void overwriteConflictedTab(); }
 </script>
 
 {#if conflictDialog.open}
   <ModalShell labelledby="conflict-title" onClose={dismissConflict} minWidth="380px">
-    <div id="conflict-title" class="title">External edit detected</div>
+    <div id="conflict-title" class="title">{held ? "Choose which text to keep" : disk ? "Choose the live document or the disk file" : "The file changed before your save"}</div>
     <div class="body">
-      {#if conflictDialog.kind === "first_attach"}
-        <p><code>{conflictDialog.path}</code> changed in the live document before your edits joined it.</p>
-        <p class="muted">Reload uses the live document and discards this tab's edits. Overwrite sends this tab's edits to the live document. Cancel keeps the edits waiting in this tab.</p>
+      <p><code>{conflictDialog.path}</code></p>
+      {#if held}
+        <p>{DOC_CHOICE_COPY[reason].body}</p>
+        <p class="muted">Use server text replaces this tab with the last server text received. Overwrite server text sends this tab's text and reverts other people's edits that are missing from it. Decide later changes neither text and leaves saving paused.</p>
+        {#if recoveryUnavailable}<p class="muted">{DOC_RECOVERY_UNAVAILABLE}</p>{/if}
+      {:else if disk}
+        <p>{DOC_DISK_CONFLICT_BODY}</p>
       {:else}
-        <p>
-          <code>{conflictDialog.path}</code> changed on disk since you opened it.
-          Saving now would clobber the external version.
-        </p>
-        <p class="muted">
-          Reload discards your unsaved edits. Overwrite keeps yours and
-          drops the external change. Cancel leaves the dialog and the
-          tab dirty.
-        </p>
+        <p>The server refused this save because the file changed. Reload replaces this tab with the file text the server returns. Overwrite retries this tab's text and replaces other people's changes if the file has not changed again. Decide later closes this dialog without changing either text.</p>
       {/if}
     </div>
     <div class="actions">
-      <button class="cancel" onclick={dismissConflict}>Cancel</button>
-      <button class="overwrite" onclick={onOverwrite}>Overwrite</button>
-      <button class="reload" onclick={onReload}>Reload</button>
+      <button class="cancel" onclick={dismissConflict}>Decide later</button>
+      <button class="overwrite" onclick={onOverwrite}>{held ? "Overwrite server text (revert others' edits)" : disk ? "Overwrite disk (revert external edits)" : "Overwrite file (revert others' edits)"}</button>
+      <button class="reload" onclick={onReload}>{held ? "Use server text (discard this tab's edits)" : disk ? "Use disk text (replace everyone's live edits)" : "Reload file (discard this tab's edits)"}</button>
     </div>
   </ModalShell>
 {/if}
@@ -95,9 +88,7 @@
     font: inherit;
   }
   .actions button:hover { border-color: var(--btn-hover); }
-  /* Reload is the recommended path (disk wins); accent it like the
-     OK button on PromptModal. Overwrite stays neutral so users have
-     to deliberately pick the destructive option. */
+  /* Keep the replacement action visible and the overwrite action neutral. */
   .actions .reload {
     background: var(--link);
     border-color: var(--link);

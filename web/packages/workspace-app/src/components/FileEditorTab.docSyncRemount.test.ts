@@ -252,6 +252,11 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
     await settle();
     expect(editorView(target).state.doc.toString()).toBe("helloAB");
     expect(tab.doc?.firstAttachChoice).toBe(true);
+    expect(tab.doc?.choiceReason).toBe(kind === "rebase-error" ? "combine" : "unconfirmed");
+    expect(target.textContent).toContain(kind === "rebase-error"
+      ? "Automatic syncing could not combine these edits. Your text is still in this tab."
+      : "Save confirmation is missing. Your text is still in this tab; automatic saving is paused.");
+    expect(target.textContent).not.toContain("Your text differs from the server text.");
     expect(replacement.frames("push")).toHaveLength(0);
     flushPendingBufferWrites();
     const stored = readEditorBuffer(PATH);

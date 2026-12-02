@@ -913,6 +913,7 @@ describe("initial answer deadline", () => {
     expect(api.write).toHaveBeenCalledTimes(1);
     expect(vi.mocked(api.write).mock.calls[0]?.[1]).toBe("helloX");
     expect(text(f.view)).toBe("helloX");
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBeFalsy();
   });
 
   test("hello-only attempts close at the bound and back off until a complete answer", async () => {
@@ -1522,7 +1523,7 @@ describe("recovered authority answers", () => {
 
 const WAIT = "Overwrite waits for the server to confirm or refuse the last sent edits.";
 const DISCARDED = "Saving resumes when the server confirms or refuses the last sent edits.";
-const CHOICE = "External edit detected; choose Reload or Overwrite before saving.";
+const CHOICE = "Saving paused: choose which text to keep.";
 function settlementState(f: Fixture, session: DocSession = f.session) {
   const tab = readTab(f.tab.id)!;
   return { writer: text(f.view), observer: text(f.observer), authority: f.authority.text.toString(), disk: f.authority.disk,
@@ -1669,14 +1670,17 @@ describe("document refusal and choice settlement", () => {
   test("a settling snapshot from a dirty authority keeps the unsaved mark until its flush", async () => {
     const f = await setup(); await pending(f, 1, "");
     f.authority.process(f.socket);
-    const replacement = await drop(f.socket);
+    f.socket.drop();
+    expect(readTab(f.tab.id)!.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = last();
     const dropped = saveState(f);
     f.authority.attach(replacement, true); await replacement.drain();
     const snapshot = saveState(f);
     f.authority.flush(); await replacement.drain(); await f.observerSocket.drain();
     expect({ dropped, snapshot, flushed: saveState(f), writer: text(f.view) }).toEqual({
-      dropped: { saveError: "the previous live push has not been confirmed", dirty: true, state: "reconnecting", livePush: true, liveSave: true },
-      snapshot: { saveError: "the previous live push has not been confirmed", dirty: true, state: "attached", livePush: false, liveSave: true },
+      dropped: { saveError: "Save unconfirmed: checking whether the last sent edits reached the server.", dirty: true, state: "reconnecting", livePush: true, liveSave: true },
+      snapshot: { saveError: "Save unconfirmed: waiting for the server to write the document to disk.", dirty: true, state: "attached", livePush: false, liveSave: true },
       flushed: { saveError: null, dirty: false, state: "attached", livePush: false, liveSave: false }, writer: "helloA" });
   });
 
@@ -1736,5 +1740,33 @@ describe("document refusal and choice settlement", () => {
       settled: { saveError: null, dirty: false, state: "attached", livePush: false, liveSave: false, choice: false },
       typing: { saveError: null, dirty: true, state: "attached", livePush: false, liveSave: false },
       end: { saveError: null, dirty: false, state: "attached", livePush: false, liveSave: false }, writer: "helloCD", authority: "helloCD" });
+  });
+});
+
+
+describe("document answer notices", () => {
+  test.each(["snapshot", "choice", "closed"])("the silence notice lasts across retries and ends on %s", async answer => {
+    const f = await setup(); await pending(f);
+    const replacement = await drop(f.socket);
+    replacement.open(); replacement.inbound.push({ type: "hello" }); await replacement.drain();
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBeFalsy();
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS);
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBe(true);
+    expect(readTab(f.tab.id)!.saveError).toBe("Save unconfirmed: reconnecting after the server did not answer.");
+    await vi.advanceTimersByTimeAsync(1000);
+    const next = last();
+    next.open(); next.inbound.push({ type: "hello" }); await next.drain();
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBe(true);
+    if (answer === "closed") {
+      next.inbound.push({ type: "closed" }); await next.drain();
+      expect(readTab(f.tab.id)!.saveError).toBe("Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab.");
+    } else {
+      f.authority.attach(next, true);
+      if (answer === "choice") next.inbound[next.inbound.length - 1] = { ...f.authority.snapshot(), doc: "peer", version: 1 };
+      await next.drain();
+      expect(f.session.firstAttachChoicePending()).toBe(answer === "choice");
+    }
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBeFalsy();
+    held(f, "helloAB");
   });
 });

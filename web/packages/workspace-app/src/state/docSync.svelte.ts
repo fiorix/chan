@@ -75,6 +75,7 @@ import {
   showFirstAttachConflict,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
+  type DocChoiceReason,
   type FileTab,
   type PushSettlement,
 } from "./tabs.svelte";
@@ -141,8 +142,8 @@ const DOC_CURSOR_THROTTLE_MS = 100;
 const DOC_MAX_LEN = 2 * 1024 * 1024;
 
 const WAITING_FOR_EDITOR_REASON = "Waiting for this editor to attach before saving.";
-const FIRST_ATTACH_CHOICE_REASON = "External edit detected; choose Reload or Overwrite before saving.";
-const FIRST_ATTACH_RECONNECT_REASON = "Reconnect before choosing Overwrite.";
+const FIRST_ATTACH_CHOICE_REASON = "Saving paused: choose which text to keep.";
+const FIRST_ATTACH_RECONNECT_REASON = "Saving paused: reconnect before overwriting the server text.";
 const FIRST_ATTACH_WAIT_REASON = "Overwrite waits for the server to confirm or refuse the last sent edits.";
 const DISCARDED_PUSH_REASON = "Saving resumes when the server confirms or refuses the last sent edits.";
 
@@ -361,6 +362,9 @@ export class DocSession {
   private firstAttachBase: string | null = null;
   /// Commit, rebase or lineage failure requires an explicit choice, even at equal text.
   private firstAttachMustHold = false;
+  /// Presentation follows the hold cause and answer deadline, never save ownership.
+  private choiceReason: DocChoiceReason = "first_attach";
+  private answerTimedOut = false;
   private firstAttachUnknownPush = false;
   private snapshotSocket: WebSocket | null = null;
   /// True until a fresh snapshot or an unresolved batch's versioned
@@ -792,6 +796,7 @@ export class DocSession {
         flushTabEdits([this.tab]);
       } catch (e) {
         this.firstAttachMustHold = true;
+        this.choiceReason = "commit";
         console.warn("[chan] doc first attach: editor commit failed", e);
       }
     }
@@ -804,6 +809,8 @@ export class DocSession {
     if (hold) {
       const enteringHold = !this.firstAttachChoice;
       this.firstAttachChoice = true;
+      this.answerTimedOut = false;
+      if (!this.firstAttachMustHold) this.choiceReason = this.firstAttachUnknownPush ? "unconfirmed" : "first_attach";
       this.tab.diskConflicted = false;
       this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
       this.mirror();
@@ -885,7 +892,7 @@ export class DocSession {
           annotations: Transaction.addToHistory.of(false) }).state.field(historyField);
       } catch (e) {
         console.warn("[chan] doc attach: history mapping failed, holding local edits", e);
-        this.holdLocalText();
+        this.holdLocalText("combine");
         return;
       }
     }
@@ -1035,7 +1042,8 @@ export class DocSession {
     } catch { return false; }
   }
 
-  private holdLocalText(): void {
+  private holdLocalText(reason: DocChoiceReason = "unconfirmed"): void {
+    this.choiceReason = reason;
     if (this.view) this.tab.content = this.view.state.doc.toString();
     if (this.collabInstalled && this.view && this.slot) {
       this.view.dispatch({ effects: this.slot.reconfigure([]) });
@@ -1051,13 +1059,13 @@ export class DocSession {
   /// over the confirmed shadow so settlement cannot erase intervening peer text.
   private attachAfterBatch(batch: SentBatch | null): void {
     if (!batch || !this.view || this.collabInstalled || this.firstAttachChoice || batch.slot === this.slot) return;
-    if (batch.remountBaseText === null) { this.holdLocalText(); return; }
+    if (batch.remountBaseText === null) { this.holdLocalText("combine"); return; }
     const base = batch.remountBaseText ?? (batch.echoed ? batch.sentText : batch.baseText);
     try {
       this.tryAttach(textChange(base, this.view.state.doc.toString()).map(textChange(base, this.shadowText.toString())));
     } catch (e) {
       console.warn("[chan] doc remount: rebase failed, holding local edits", e);
-      this.holdLocalText();
+      this.holdLocalText("combine");
     }
   }
 
@@ -1182,11 +1190,14 @@ export class DocSession {
             console.warn("[chan] doc session: no snapshot after the hello, degrading", this.path);
             const doubtful = this.batchInDoubt();
             if (doubtful) {
+              this.answerTimedOut = true;
               this.needsSnapshot = true;
               this.closeSocket();
             }
             this.degrade();
             if (doubtful) this.onSocketClosed();
+            if (doubtful) this.tab.saveError = "Save unconfirmed: reconnecting after the server did not answer.";
+            this.mirror();
           }, DOC_SNAPSHOT_TIMEOUT_MS);
         }
       }
@@ -1196,6 +1207,7 @@ export class DocSession {
     ws.onerror = () => {
       // onclose follows; nothing to do here.
     };
+    this.mirror();
   }
 
   private onChannelUp(): void {
@@ -1239,6 +1251,7 @@ export class DocSession {
     const delay = this.backoffMs;
     this.backoffMs = Math.min(this.backoffMs * 2, WS_RECONNECT_BACKOFF_MAX_MS);
     this.reconnectTimer = setTimeout(() => this.dial(), delay);
+    this.mirror();
   }
 
   /// Live-channel desync recovery: drop the socket and redial WITHOUT a
@@ -1278,6 +1291,7 @@ export class DocSession {
     if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict && !this.awaitingInitialSnapshot) {
       this.initialConflict = false;
       this.resumedAnswerOpen = false;
+      this.answerTimedOut = false;
       this.clearAttachTimer();
       this.onChannelUp();
       this.promoteIfChannelUp();
@@ -1368,11 +1382,13 @@ export class DocSession {
           this.endFirstAttachChoice();
           this.retryStopped = true;
           this.degrade();
+          this.mirror();
         }
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
         return;
       case "closed":
+        this.answerTimedOut = false;
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume.
         if (this.discardedVersion !== null) {
@@ -1420,6 +1436,7 @@ export class DocSession {
         flushTabEdits([this.tab]);
       } catch (e) {
         this.firstAttachMustHold = true;
+        this.choiceReason = "commit";
         console.warn("[chan] doc first attach: editor commit failed", e);
       }
       this.firstAttachBase = lf(this.tab.saved);
@@ -1428,6 +1445,7 @@ export class DocSession {
         const priorVersion = this.tab.authorityVersion;
         if (priorVersion == null || sent === undefined || f.version === priorVersion) {
           this.firstAttachMustHold = true;
+          if (this.choiceReason !== "commit") this.choiceReason = "unconfirmed";
           this.discardedVersion = priorVersion ?? f.version;
         }
         if (sent !== undefined && f.doc === sent) this.firstAttachBase = sent;
@@ -1439,7 +1457,8 @@ export class DocSession {
     const batch = this.batch;
     let keepState = false;
     let hold = this.firstAttachChoice;
-    try { flushTabEdits([this.tab]); } catch { hold = true; }
+    let holdReason: DocChoiceReason = hold ? this.choiceReason : "unconfirmed";
+    try { flushTabEdits([this.tab]); } catch { hold = true; holdReason = "commit"; }
     const local = this.view?.state.doc.toString() ?? lf(this.tab.content);
     // With one authority, a changed base version or text rules out the old batch.
     const batchBaseChanged = batch !== null &&
@@ -1467,6 +1486,7 @@ export class DocSession {
         } catch (e) {
           console.warn("[chan] doc resync: rebase failed, holding local edits", e);
           hold = true;
+          holdReason = "combine";
         }
       }
     }
@@ -1479,6 +1499,7 @@ export class DocSession {
     this.snapshotSocket = this.ws;
     this.awaitingInitialSnapshot = false;
     this.resumedAnswerOpen = false;
+    this.answerTimedOut = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
@@ -1504,7 +1525,7 @@ export class DocSession {
       this.cursors.set(c.id, { w: c.w, anchor: c.anchor, head: c.head, version: c.version });
     }
     if (hold) {
-      this.holdLocalText();
+      this.holdLocalText(holdReason);
     } else if (keepState) {
       this.tab.authorityVersion = f.version;
       this.stampMtime(f.mtime_ns ?? null);
@@ -1627,6 +1648,7 @@ export class DocSession {
   private endFirstAttachChoice(): void {
     if (!this.firstAttachChoice) return;
     this.firstAttachChoice = false;
+    this.answerTimedOut = false;
     if (this.tab.saveError === FIRST_ATTACH_CHOICE_REASON ||
         this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON ||
         this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
@@ -1771,11 +1793,24 @@ export class DocSession {
 
   private mirror(): void {
     if (this.closedByUs) return;
+    const saveUnconfirmedReason = this.retryStopped
+      ? "Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab."
+      : this.answerTimedOut
+        ? "Save unconfirmed: reconnecting after the server did not answer."
+        : this.ws === null
+          ? "Save unconfirmed: reconnecting. Your text is still in this tab."
+          : this.serverDirty && !this.pushOutcomeUnresolved && !this.awaitingInitialSnapshot
+            ? "Save unconfirmed: waiting for the server to write the document to disk."
+            : "Save unconfirmed: checking whether the last sent edits reached the server.";
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),
       firstAttachChoice: this.firstAttachChoice,
+      choiceReason: this.firstAttachChoice ? this.choiceReason : undefined,
+      answerTimedOut: this.answerTimedOut,
+      saveUnconfirmedReason,
     });
+    if (this.tab.saveError?.startsWith("Save unconfirmed:")) this.tab.saveError = saveUnconfirmedReason;
   }
 
   private allLocalConfirmed(): boolean {

@@ -3,6 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
+  import { conflictDialog, DOC_CHOICE_COPY, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -338,6 +339,18 @@
   /// banner in place of its offer while the entry stays.
   let restoreTookNothing: string | null = $state(null);
   const bufferOwner = Symbol("editor buffer owner");
+  let recoveryUnavailable = $state(false);
+
+  $effect(() => {
+    const held = tab.doc?.firstAttachChoice === true;
+    const path = tab.path;
+    const content = tab.content;
+    recoveryUnavailable = held && !hasCurrentRecoveryCopy(path, content);
+    if (!held) return;
+    // Re-read after the existing 500 ms buffer debounce; this never writes storage.
+    const timer = setTimeout(() => { recoveryUnavailable = !hasCurrentRecoveryCopy(path, content); }, 510);
+    return () => clearTimeout(timer);
+  });
 
   $effect(() => {
     // Recovery decision. Deliberately depends on the on-disk content
@@ -460,8 +473,16 @@
   /// from what it last saved, or a live session holds what it could not
   /// write (its confirmed text counts as saved, so the tab is clean).
   const notSaved = $derived(
-    tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
+    tab.diskConflicted && !tab.doc?.firstAttachChoice
+      ? "Not saved to disk: the live document conflicts with the disk file."
+      : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
+        ? "Not saved: the file changed before this save."
+        : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
+
+  const saveLine = $derived(notSaved === null ? null
+    : /^(Save unconfirmed:|Saving paused:|Not saved:|Not saved to disk:|Overwrite waits |Saving resumes |Waiting for this editor )/.test(notSaved)
+      ? notSaved : `${notSaved.startsWith("the server could not write it (") ? "Not saved to disk" : "Not saved"}: ${notSaved}`);
 
   /// 0-indexed source line under the caret. Workspaces the outline's
   /// active-heading marker (Google-Docs-style "you are here" bar
@@ -1189,21 +1210,21 @@
          why, and stays. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        {restoreTookNothing ?? "Unsaved changes from a previous session were found."}
+        {restoreTookNothing ?? (isExcalidraw(tab.path) ? "Unsaved changes from a previous session were found." : "A recovery copy from an earlier page load differs from this file. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.")}
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={restoreFromBuffer}
       >
-        Restore
+        {isExcalidraw(tab.path) ? "Restore" : "Restore copy (may overwrite others' edits)"}
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={discardBuffer}
       >
-        Discard
+        {isExcalidraw(tab.path) ? "Discard" : "Discard recovery copy"}
       </button>
     </div>
   {/if}
@@ -1217,7 +1238,7 @@
          recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This file changed on disk.
+        This file changed. Your text is still in this tab.
       </span>
       <button
         type="button"
@@ -1239,22 +1260,28 @@
   {#if tab.doc?.firstAttachChoice}
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This document changed before live editing started. Your edits are waiting for your choice.
+        {DOC_CHOICE_COPY[tab.doc.choiceReason ?? "first_attach"].banner}
+        {#if recoveryUnavailable}<span>{DOC_RECOVERY_UNAVAILABLE}</span>{/if}
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={() => chooseFirstAttachForTab(tab.id, "reload")}
       >
-        Reload authority
+        Use server text (discard this tab's edits)
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={() => chooseFirstAttachForTab(tab.id, "overwrite")}
       >
-        Overwrite authority
+        Overwrite server text (revert others' edits)
       </button>
+    </div>
+  {/if}
+  {#if tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
+    <div class="recovery-banner" role="alert">
+      <span class="recovery-banner-text">The server has not answered yet. Your text is still in this tab. Reconnecting...</span>
     </div>
   {/if}
   {#if tab.diskConflicted && !tab.doc?.firstAttachChoice}
@@ -1265,21 +1292,21 @@
          overwrites it). Reuses the recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        This file changed on disk and conflicts with your edits.
+        The live document and the file on disk differ. Writing the live document to disk is paused.
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
         onclick={() => void forceReloadFromDisk(tab.id)}
       >
-        {commandTitle("app.editor.reloadFromDisk")}
+        Use disk text (replace everyone's live edits)
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
         onclick={() => void overwriteDiskConflict(tab.id)}
       >
-        Keep mine
+        Overwrite disk (revert external edits)
       </button>
     </div>
   {/if}
@@ -1590,7 +1617,7 @@
     </div>
   {:else if notSaved}
     <div class="editor-toolbar">
-      <span class="error">Not saved: {notSaved}</span>
+      <span class="error">{saveLine}</span>
     </div>
   {/if}
   {#if tab.fileMissing && isWorkspaceDraftTab}
