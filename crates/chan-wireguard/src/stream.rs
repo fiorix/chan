@@ -362,3 +362,94 @@ impl std::fmt::Debug for Listener {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{b_port, pair, WAIT};
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+
+    async fn burst(
+        a: &crate::Tunnel,
+        port: u16,
+        count: usize,
+    ) -> Vec<(io::Result<Stream>, Duration)> {
+        let mut pending = Vec::new();
+        // Spawning on a current-thread runtime does not yield to either driver.
+        for _ in 0..count {
+            let a = a.clone();
+            pending.push(tokio::spawn(async move {
+                let started = Instant::now();
+                (a.connect(b_port(port)).await, started.elapsed())
+            }));
+        }
+        let mut results = Vec::new();
+        for task in pending {
+            results.push(task.await.unwrap());
+        }
+        results
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fifth_syn_without_an_accept_is_reset() {
+        let pair = pair().await;
+        assert_eq!(
+            pair.b.listen_with_backlog(0, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let listener = pair.b.listen(0).unwrap();
+        let results = timeout(WAIT, burst(&pair.a, listener.port(), BACKLOG + 1))
+            .await
+            .expect("all five connection attempts finish");
+        assert!(
+            results[..BACKLOG].iter().all(|(result, _)| result.is_ok()),
+            "{results:?}"
+        );
+        let (fifth, elapsed) = &results[BACKLOG];
+        assert_eq!(
+            fifth.as_ref().unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(
+            *elapsed < Duration::from_secs(1),
+            "fifth SYN took {elapsed:?} to reset"
+        );
+
+        let mut accepting = pair.b.listen(0).unwrap();
+        let port = accepting.port();
+        let accepts = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            loop {
+                streams.push(accepting.accept().await.unwrap());
+            }
+        });
+        let accepted_burst = timeout(WAIT, burst(&pair.a, port, BACKLOG + 1))
+            .await
+            .expect("burst with accept loop finishes");
+        let successes = accepted_burst
+            .iter()
+            .filter(|(result, _)| result.is_ok())
+            .count();
+        let refused = accepted_burst
+            .iter()
+            .filter(|(result, _)| {
+                result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+            })
+            .count();
+        assert_eq!((successes, refused), (BACKLOG, 1), "{accepted_burst:?}");
+        accepts.abort();
+        let _ = accepts.await;
+
+        let wider = pair.b.listen_with_backlog(0, 64).unwrap();
+        let twenty = timeout(WAIT, burst(&pair.a, wider.port(), 20))
+            .await
+            .expect("all twenty connection attempts finish");
+        assert!(
+            twenty.iter().all(|(result, _)| result.is_ok()),
+            "{twenty:?}"
+        );
+    }
+}

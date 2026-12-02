@@ -322,6 +322,17 @@ impl Tunnel {
     /// Listen for connections the peer opens to `port` at any tunnel
     /// address; 0 picks a free port.
     pub fn listen(&self, port: u16) -> io::Result<Listener> {
+        self.listen_with_backlog(port, BACKLOG)
+    }
+
+    /// Listen with `backlog` pending connection slots; 0 picks a free port. The default [`Self::listen`] keeps four slots.
+    pub fn listen_with_backlog(&self, port: u16, backlog: usize) -> io::Result<Listener> {
+        if backlog == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener backlog must be positive",
+            ));
+        }
         let shared = &self.inner.shared;
         let (port, handles) = {
             let mut stack = shared.stack.lock();
@@ -331,7 +342,7 @@ impl Tunnel {
                     "the tunnel is closed",
                 ));
             }
-            stack.listen(port, BACKLOG)?
+            stack.listen(port, backlog)?
         };
         Ok(Listener::new(shared.clone(), port, handles))
     }
