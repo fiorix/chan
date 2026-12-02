@@ -137,16 +137,16 @@ pub(crate) fn same_page(left: &url::Url, right: &url::Url) -> bool {
 /// Reload through the native WebView so a stalled page need not fetch its
 /// own reload script before the request reaches the repaired listener.
 #[tauri::command]
-fn reload_window<R: tauri::Runtime>(
+async fn reload_window<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     state: tauri::State<'_, Arc<AppState>>,
     token_stored: Option<bool>,
 ) -> Result<(), String> {
     let _ = token_stored;
-    reload_window_impl(&window, state.inner())
+    reload_window_impl(&window, state.inner()).await
 }
 
-fn reload_window_impl<R: tauri::Runtime>(
+async fn reload_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) -> Result<(), String> {
@@ -156,13 +156,25 @@ fn reload_window_impl<R: tauri::Runtime>(
     let current = window
         .url()
         .map_err(|error| format!("reading window URL: {error}"))?;
+    {
+        let last = state.last_reload.lock().unwrap();
+        if last.as_ref().is_some_and(|(url, at)| {
+            same_page(url, &current) && at.elapsed() < std::time::Duration::from_secs(2)
+        }) {
+            return Err("mobile reload was requested too recently".into());
+        }
+    }
+    let launcher = is_loopback_launcher_page(state, &current);
+    if launcher {
+        ensure_computers_listener(window, state).await?;
+    }
     let mut last = state.last_reload.lock().unwrap();
     if last.as_ref().is_some_and(|(url, at)| {
         same_page(url, &current) && at.elapsed() < std::time::Duration::from_secs(2)
     }) {
         return Err("mobile reload was requested too recently".into());
     }
-    let target = if is_loopback_launcher_page(state, &current) {
+    let target = if launcher {
         mobile_auth::mobile_launcher_url(state)?
     } else {
         current.clone()
@@ -4329,19 +4341,79 @@ mod tests {
         let app = runtime_capability::tests::mock_mobile_app();
         let remote = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1&lib=lib-1";
         let main = runtime_capability::tests::window_at(&app, "main", remote);
-        reload_window_impl(&main, &state).unwrap();
+        reload_window_impl(&main, &state).await.unwrap();
         assert_eq!(main.url().unwrap().as_str(), remote);
         assert_eq!(
             state.main_url.lock().unwrap().as_ref().unwrap().as_str(),
             remote
         );
         assert!(reload_window_impl(&main, &state)
+            .await
             .unwrap_err()
             .contains("too recently"));
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         main.navigate(home.clone()).unwrap();
-        reload_window_impl(&main, &state).unwrap();
+        reload_window_impl(&main, &state).await.unwrap();
         assert_eq!(main.url().unwrap(), home);
+    }
+
+    #[tokio::test]
+    async fn suspended_unproved_launcher_blocks_back_toggle_and_close() {
+        use std::sync::atomic::Ordering;
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        let remote: url::Url = "https://example.test/notes".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote.clone());
+        app.manage(Arc::clone(&state));
+        mobile_auth::suspend_mobile(app.handle()).unwrap();
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+
+        back_to_computers(app.handle());
+        assert_eq!(main.url().unwrap(), remote);
+        assert!(toggle_launcher_panel_impl(&main, &state).is_err());
+        assert_eq!(main.url().unwrap(), remote);
+        assert!(request_close_window_impl(&main, &state).await.is_err());
+        assert_eq!(main.url().unwrap(), remote);
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn launcher_reload_requires_a_fresh_embedded_proof() {
+        use std::sync::atomic::Ordering;
+
+        let (dir, state) = test_state();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        mobile_auth::suspend_mobile(app.handle()).unwrap();
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        reload_window_impl(&main, &state).await.unwrap();
+        assert!(state.launcher_origin_proved.load(Ordering::Acquire));
+        assert_eq!(main.url().unwrap(), home);
+
+        let addr = state.embedded().unwrap().addr();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let holder = embedded::bind_test_port_with_retry(addr).unwrap();
+        state.launcher_origin_proved.store(false, Ordering::Release);
+        *state.last_reload.lock().unwrap() = None;
+        assert!(reload_window_impl(&main, &state).await.is_err());
+        assert_ne!(main.url().unwrap(), home);
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        state.cancel_listener_recovery();
+        drop(holder);
     }
 
     #[tokio::test]
@@ -4352,12 +4424,17 @@ mod tests {
         let second = "https://bob--bbbb.proxy.example/workspace";
         let main = runtime_capability::tests::window_at(&app, "main", first);
         app.manage(Arc::clone(&state));
-        reload_window(main.clone(), app.state(), Some(true)).unwrap();
+        reload_window(main.clone(), app.state(), Some(true))
+            .await
+            .unwrap();
         assert_eq!(main.url().unwrap().as_str(), first);
         main.navigate(second.parse().unwrap()).unwrap();
-        reload_window(main.clone(), app.state(), Some(false)).unwrap();
+        reload_window(main.clone(), app.state(), Some(false))
+            .await
+            .unwrap();
         assert_eq!(main.url().unwrap().as_str(), second);
         assert!(reload_window(main.clone(), app.state(), Some(true))
+            .await
             .unwrap_err()
             .contains("too recently"));
     }
@@ -4868,6 +4945,15 @@ mod tests {
 
         // Missing ?w= query param reconnects the devserver and returns main home.
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        state.launcher_origin_proved.store(false, Ordering::Release);
+        assert!(
+            reconnect_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .unwrap_err()
+                .contains("not proved")
+        );
+        assert_eq!(main.url().unwrap().as_str(), url_without_w);
+        state.launcher_origin_proved.store(true, Ordering::Release);
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect("reconnect without ?w= returns home");

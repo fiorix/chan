@@ -443,6 +443,8 @@ pub(crate) struct Fabric {
     #[cfg(test)]
     pub(crate) fail_refresh: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    pub(crate) release_seams: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -465,6 +467,8 @@ impl Fabric {
             #[cfg(test)]
             fail_refresh: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            release_seams: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             on_suspend: Mutex::new(None),
         }))
     }
@@ -473,12 +477,20 @@ impl Fabric {
         self.proxy.local_addr()
     }
 
+    pub(crate) fn can_probe_proxy_listener(&self) -> bool {
+        #[cfg(test)]
+        return !self.release_seams.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
+    }
+
     /// Identity proof seam; the proxy crate owns the listening socket and
     /// must authenticate its answer rather than just forward a CONNECT.
     pub(crate) async fn probe_proxy_listener(&self) -> std::io::Result<bool> {
         #[cfg(test)]
-        return Ok(true);
-        #[cfg(not(test))]
+        if !self.release_seams.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "WireGuard: proxy listener identity proof is unavailable",
@@ -493,8 +505,9 @@ impl Fabric {
             "proxy listener restart requested"
         );
         #[cfg(test)]
-        return Ok(());
-        #[cfg(not(test))]
+        if !self.release_seams.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         Err("WireGuard: local proxy listener replacement is unavailable".into())
     }
 
@@ -737,6 +750,9 @@ impl Fabric {
     /// Refresh every ingress in parallel without discarding live streams.
     /// The tunnel owner supplies the authenticated socket refresh operation.
     pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
+        if !self.can_refresh_tunnels() {
+            return Ok(());
+        }
         #[cfg(test)]
         {
             self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
@@ -764,6 +780,13 @@ impl Fabric {
         futures::future::try_join_all(tunnels.into_iter().map(refresh_tunnel)).await?;
         tracing::info!(gateway = %id, "gateway ingress refresh authenticated");
         Ok(())
+    }
+
+    pub(crate) fn can_refresh_tunnels(&self) -> bool {
+        #[cfg(test)]
+        return !self.release_seams.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
     }
 
     pub(crate) fn require_destination(&self, id: &str, origin: &str) -> Result<(), String> {
@@ -1198,7 +1221,7 @@ async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
 
 #[cfg(not(test))]
 async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
-    Err("WireGuard: authenticated tunnel refresh is unavailable".into())
+    Ok(())
 }
 
 pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), String> {

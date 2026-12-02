@@ -82,6 +82,16 @@ fn reconnect_devserver_for_window() -> &'static str {
 }
 
 #[tauri::command]
+fn mobile_recover_connection() -> &'static str {
+    "stub-recover"
+}
+
+#[tauri::command]
+fn reload_window() -> &'static str {
+    "stub-reload"
+}
+
+#[tauri::command]
 fn abandon_devserver_for_window() -> &'static str {
     "stub-abandon"
 }
@@ -122,6 +132,8 @@ pub fn mock_ios_app() -> tauri::App<tauri::test::MockRuntime> {
         toggle_launcher_panel,
         show_computers_for_window,
         reconnect_devserver_for_window,
+        mobile_recover_connection,
+        reload_window,
         abandon_devserver_for_window,
         mobile_deliver_pending_show_card,
     ])

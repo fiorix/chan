@@ -45,6 +45,8 @@ stub_command!(open_new_window);
 stub_command!(toggle_launcher_panel);
 stub_command!(show_computers_for_window);
 stub_command!(reconnect_devserver_for_window);
+stub_command!(mobile_recover_connection);
+stub_command!(reload_window);
 stub_command!(abandon_devserver_for_window);
 stub_command!(mobile_deliver_pending_show_card);
 
@@ -66,6 +68,8 @@ fn mock_android_app() -> tauri::App<tauri::test::MockRuntime> {
             toggle_launcher_panel,
             show_computers_for_window,
             reconnect_devserver_for_window,
+            mobile_recover_connection,
+            reload_window,
             abandon_devserver_for_window,
             mobile_deliver_pending_show_card,
         ])

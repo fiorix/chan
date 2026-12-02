@@ -783,6 +783,7 @@ impl EmbeddedServer {
         self.router.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn listener_task_alive(&self) -> bool {
         self.serve_task
             .lock()
@@ -1844,6 +1845,80 @@ mod tests {
         .unwrap();
         let refusal = refusal.unwrap_err();
         assert!(refusal.contains("local windows are unavailable on mobile"));
+        server.shutdown_all().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phone_start_wires_refusal_proof_and_shared_rotating_bearer() {
+        if !in_own_chan_home(
+            "embedded::tests::phone_start_wires_refusal_proof_and_shared_rotating_bearer",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        chan_workspace::Library::open()
+            .unwrap()
+            .register_workspace(&root)
+            .unwrap();
+        let deps = RegistryDeps {
+            config_store: Arc::new(Mutex::new(ConfigStore::new().unwrap())),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        };
+        let server = EmbeddedServer::start(deps).await.unwrap();
+        let addr = server.addr();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let old_bearer = server.launcher_token();
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/library/workspaces"))
+                .bearer_auth(&old_bearer)
+                .json(&serde_json::json!({"path": root}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/library/windows"))
+                .bearer_auth(&old_bearer)
+                .json(&serde_json::json!({"kind":"terminal"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert!(server.host.mounted_prefixes().unwrap().is_empty());
+        assert!(server.probe_listener().await.unwrap());
+        server.rotate_launcher_bearer();
+        let new_bearer = server.launcher_token();
+        assert_ne!(old_bearer, new_bearer);
+        for (bearer, expected) in [
+            (&old_bearer, reqwest::StatusCode::UNAUTHORIZED),
+            (&new_bearer, reqwest::StatusCode::OK),
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("http://{addr}/api/library/devservers"))
+                    .bearer_auth(bearer)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                expected
+            );
+        }
         server.shutdown_all().await.unwrap();
     }
 
