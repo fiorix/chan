@@ -628,11 +628,16 @@ static COORDINATOR_PASS_PAUSES: std::sync::OnceLock<
 
 #[cfg(test)]
 static COORDINATOR_AFTER_FINISH_PAUSES: std::sync::OnceLock<
-    Mutex<HashMap<std::path::PathBuf, CoordinatorAfterFinishPause>>,
+    Mutex<HashMap<std::path::PathBuf, CoordinatorFinishPause>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
-struct CoordinatorAfterFinishPause {
+static COORDINATOR_BEFORE_FINISH_PAUSES: std::sync::OnceLock<
+    Mutex<HashMap<std::path::PathBuf, CoordinatorFinishPause>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+struct CoordinatorFinishPause {
     outcome: RecoveryOutcome,
     pause: CoordinatorPassPause,
 }
@@ -653,7 +658,7 @@ fn arm_coordinator_after_finish_pause(
         .unwrap()
         .insert(
             root,
-            CoordinatorAfterFinishPause {
+            CoordinatorFinishPause {
                 outcome,
                 pause: CoordinatorPassPause {
                     reached: reached_tx,
@@ -671,6 +676,58 @@ fn arm_coordinator_after_finish_pause(
 #[cfg(test)]
 fn coordinator_after_finish_pause(root: &std::path::Path, outcome: RecoveryOutcome) {
     let mut pauses = COORDINATOR_AFTER_FINISH_PAUSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    let pause = if pauses
+        .get(root)
+        .is_some_and(|pause| pause.outcome == outcome)
+    {
+        pauses.remove(root)
+    } else {
+        None
+    };
+    drop(pauses);
+    if let Some(pause) = pause {
+        let _ = pause.pause.reached.send(());
+        let _ = pause.pause.release.recv();
+    }
+}
+
+#[cfg(test)]
+fn arm_coordinator_before_finish_pause(
+    root: std::path::PathBuf,
+    outcome: RecoveryOutcome,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let previous = COORDINATOR_BEFORE_FINISH_PAUSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            root,
+            CoordinatorFinishPause {
+                outcome,
+                pause: CoordinatorPassPause {
+                    reached: reached_tx,
+                    release: release_rx,
+                },
+            },
+        );
+    assert!(
+        previous.is_none(),
+        "coordinator before-finish pause already armed"
+    );
+    (reached_rx, release_tx)
+}
+
+#[cfg(test)]
+fn coordinator_before_finish_pause(root: &std::path::Path, outcome: RecoveryOutcome) {
+    let mut pauses = COORDINATOR_BEFORE_FINISH_PAUSES
         .get_or_init(Default::default)
         .lock()
         .unwrap();
@@ -921,13 +978,14 @@ fn spawn_coordinator(
                 // A ready generation must never expose the prior pass's Building
                 // or Error status. Publish the terminal status before finish_recovery
                 // makes that generation ready.
+                let mut published_idle_stats = false;
                 let final_status_published = match (&result, outcome) {
                     (Ok(RecoveryPassResult::Complete), RecoveryOutcome::Complete)
                     | (
                         Ok(RecoveryPassResult::ReportRefreshFailed(_)),
                         RecoveryOutcome::CompleteWithReportRefreshOwed,
                     ) if final_pass => {
-                        set_idle(&workspace_w, &shared);
+                        published_idle_stats = publish_idle_status(&workspace_w, &shared);
                         true
                     }
                     (Ok(RecoveryPassResult::ActionFailed(error)), RecoveryOutcome::Failed) => {
@@ -941,6 +999,8 @@ fn spawn_coordinator(
                     }
                     _ => false,
                 };
+                #[cfg(test)]
+                coordinator_before_finish_pause(workspace_w.root(), outcome);
                 let finished = match claim {
                     Some(claim) => claim.finish(&workspace_w, outcome),
                     // The run panicked or never started, and dropping its
@@ -956,6 +1016,11 @@ fn spawn_coordinator(
                         break;
                     }
                 };
+                // A request can arrive after the final-pass snapshot. Only the
+                // completed recovery state can justify a settled timestamp.
+                if published_idle_stats && recovery.is_ready() {
+                    stamp_settled(&shared.telemetry);
+                }
                 #[cfg(test)]
                 coordinator_after_finish_pause(workspace_w.root(), outcome);
                 if full_rebuild {
@@ -1949,6 +2014,18 @@ fn idle_unknown(embedding: Option<EmbedProgress>) -> IndexStatus {
 }
 
 fn set_idle(workspace: &Workspace, shared: &IndexerShared) {
+    if publish_idle_status(workspace, shared) {
+        stamp_settled(&shared.telemetry);
+    }
+}
+
+fn stamp_settled(telemetry: &Mutex<IndexerTelemetry>) {
+    let mut telemetry = telemetry.lock().unwrap();
+    telemetry.last_settled_at = Some(now_unix());
+    telemetry.coalesced_rebuild = false;
+}
+
+fn publish_idle_status(workspace: &Workspace, shared: &IndexerShared) -> bool {
     // Read the shared embed signal rather than forcing None: if a cold-build
     // embed pass is still running, an incremental watcher reindex that lands
     // here must RE-ATTACH the chip, not drop it. The coordinator clears the
@@ -1966,14 +2043,13 @@ fn set_idle(workspace: &Workspace, shared: &IndexerShared) {
                     embedding,
                 },
             };
-            let mut telemetry = shared.telemetry.lock().unwrap();
-            telemetry.last_settled_at = Some(now_unix());
-            telemetry.coalesced_rebuild = false;
+            true
         }
         Err(e) => {
             *shared.status.lock().unwrap() = IndexStatus::Error {
                 message: format!("stats: {e}"),
             };
+            false
         }
     }
 }
@@ -4155,6 +4231,119 @@ mod tests {
             "a rebuild under the cap did not build: {status_at_finish:?}"
         );
 
+        drop(tx);
+        coordinator.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_final_pass_publishes_status_before_finish_but_stamps_after_readiness() {
+        let (_cfg, dir, workspace) = setup_workspace();
+        fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let root = workspace.root().to_path_buf();
+        let status = idle_status();
+        let shared = test_shared(status.clone());
+        let telemetry = shared.telemetry.clone();
+        let (reached, release) =
+            arm_coordinator_before_finish_pause(root.clone(), RecoveryOutcome::Complete);
+        let (finished, finish_release) =
+            arm_coordinator_after_finish_pause(root, RecoveryOutcome::Complete);
+        let (tx, rx) = mpsc::unbounded_channel::<WorkspaceGeneration>();
+        let coordinator = spawn_coordinator(
+            Arc::downgrade(&workspace),
+            shared,
+            rx,
+            Arc::new(chan_workspace::NoProgress),
+            Duration::from_millis(10),
+        );
+        let first = workspace.request_recovery(RecoveryAction::FullRebuild);
+        tx.send(first).unwrap();
+        tokio::task::spawn_blocking(move || reached.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the first pass did not reach finish");
+
+        let recovery = workspace.recovery_status();
+        let status_before_finish = status.lock().unwrap().clone();
+        let settled_before_finish = telemetry.lock().unwrap().last_settled_at;
+        assert_eq!(recovery.active.map(|pass| pass.generation), Some(first));
+        assert!(!recovery.is_ready(), "the pass finished before its pause");
+        assert!(
+            matches!(status_before_finish, IndexStatus::Idle { .. }),
+            "the final status was not published before finish: {status_before_finish:?}"
+        );
+        assert_eq!(
+            settled_before_finish, None,
+            "an active pass must not have a settled timestamp"
+        );
+
+        let second = workspace.request_recovery(RecoveryAction::FullRebuild);
+        tx.send(second).unwrap();
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(move || finished.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the first pass did not finish");
+        let after_first = workspace.recovery_status();
+        let settled_after_first = telemetry.lock().unwrap().last_settled_at;
+        finish_release.send(()).unwrap();
+        assert_eq!(
+            after_first.pending.map(|pass| pass.generation),
+            Some(second)
+        );
+        assert!(!after_first.is_ready(), "the queued pass was lost");
+        assert_eq!(
+            settled_after_first, None,
+            "a nonfinal pass was stamped settled"
+        );
+        await_generation(&workspace, second).await;
+        drop(tx);
+        coordinator.await.unwrap();
+        assert!(telemetry.lock().unwrap().last_settled_at.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_pass_does_not_publish_the_active_pass_as_final() {
+        let (_cfg, dir, workspace) = setup_workspace();
+        fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let root = workspace.root().to_path_buf();
+        let status = idle_status();
+        let shared = test_shared(status.clone());
+        let (running, resume_run) = arm_coordinator_pass_pause(root.clone());
+        let (finishing, resume_finish) =
+            arm_coordinator_before_finish_pause(root, RecoveryOutcome::Complete);
+        let (tx, rx) = mpsc::unbounded_channel::<WorkspaceGeneration>();
+        let coordinator = spawn_coordinator(
+            Arc::downgrade(&workspace),
+            shared,
+            rx,
+            Arc::new(chan_workspace::NoProgress),
+            Duration::from_millis(10),
+        );
+        let first = workspace.request_recovery(RecoveryAction::FullRebuild);
+        tx.send(first).unwrap();
+        tokio::task::spawn_blocking(move || running.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the first pass did not start");
+        let second = workspace.request_recovery(RecoveryAction::FullRebuild);
+        tx.send(second).unwrap();
+        resume_run.send(()).unwrap();
+        tokio::task::spawn_blocking(move || finishing.recv_timeout(CONVERGENCE_BUDGET))
+            .await
+            .unwrap()
+            .expect("the first pass did not reach finish");
+
+        let recovery = workspace.recovery_status();
+        let status_before_finish = status.lock().unwrap().clone();
+        assert_eq!(recovery.active.map(|pass| pass.generation), Some(first));
+        assert_eq!(recovery.pending.map(|pass| pass.generation), Some(second));
+        assert!(
+            matches!(status_before_finish, IndexStatus::Building { .. }),
+            "a queued pass was published as final: {status_before_finish:?}"
+        );
+
+        resume_finish.send(()).unwrap();
+        await_generation(&workspace, second).await;
         drop(tx);
         coordinator.await.unwrap();
     }
