@@ -27,6 +27,7 @@ import {
 import { hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
 import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
+import { isWindowDiscarded } from "./windowDiscard";
 
 type UnlistenFn = () => void;
 
@@ -416,24 +417,29 @@ export interface MobileRecoverResult {
 /// `reload_window` IPC with whether the page still holds its token in session
 /// storage, falling back to `window.location.reload()` on web or IPC failure.
 export async function reloadWindow(): Promise<void> {
+  if (isWindowDiscarded()) return;
   if (isTauriDesktop()) {
     const vocab =
       peekHostVocabulary() ??
       (isTauriMobileMainWebview() || isMobileUserAgent() ? await hostVocabulary() : null);
+    if (isWindowDiscarded()) return;
     if (vocab?.has("mobile_recover_connection")) {
       runPreRecoveryFlushHooks();
       try {
         await tauriInvoke<MobileRecoverResult | void>("mobile_recover_connection");
       } catch (err) {
+        if (isWindowDiscarded()) return;
         console.warn("reloadWindow: mobile_recover_connection IPC failed", err);
         throw err instanceof Error ? err : new Error(errorText(err));
       }
+      if (isWindowDiscarded()) return;
     }
     runBeforeReloadHooks();
     try {
       await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
       return;
     } catch (err) {
+      if (isWindowDiscarded()) return;
       console.warn(
         "reloadWindow: reload_window IPC failed, falling back",
         err,
@@ -442,6 +448,7 @@ export async function reloadWindow(): Promise<void> {
   } else {
     runBeforeReloadHooks();
   }
+  if (isWindowDiscarded()) return;
   window.location.reload();
 }
 

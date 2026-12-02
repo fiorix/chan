@@ -1,5 +1,6 @@
 import { clientDetached } from "../api/clientSession";
 import { onMobileTransportReplaced } from "../api/mobileRecovery";
+import { isWindowDiscarded } from "../api/windowDiscard";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live Excalidraw scene sessions: the client half of chan-server's
 /// per-scene authority (`/api/scene/ws`). While a canvas tab is ATTACHED,
@@ -491,7 +492,13 @@ export class SceneSession {
   /// On generic wake, only expedite a socket already waiting in reconnect
   /// backoff; never close an OPEN, CONNECTING, or pre-snapshot scene socket.
   private expediteReconnectAfterWake(): void {
-    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+    if (
+      this.closedByUs ||
+      this.retryStopped ||
+      serverSupportsSceneSync === false ||
+      clientDetached() ||
+      isWindowDiscarded()
+    ) {
       return;
     }
     if (this.reconnectTimer === null || this.ws !== null) return;
@@ -506,7 +513,13 @@ export class SceneSession {
   /// Never close a socket whose stroke/push is in flight or unresolved: the ack
   /// or the socket's own close ends it.
   private recoverAfterTransportReplacement(): void {
-    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+    if (
+      this.closedByUs ||
+      this.retryStopped ||
+      serverSupportsSceneSync === false ||
+      clientDetached() ||
+      isWindowDiscarded()
+    ) {
       return;
     }
     if (this.reconnectTimer !== null && this.ws === null) {
@@ -1102,7 +1115,7 @@ export class SceneSession {
   // ---- socket lifecycle ------------------------------------------------
 
   private dial(): void {
-    if (clientDetached()) return;
+    if (clientDetached() || isWindowDiscarded()) return;
     this.clearReconnectTimer();
     this.clearAttachTimer();
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
@@ -1165,7 +1178,7 @@ export class SceneSession {
     this.releaseUnaccepted();
     this.clearPushInFlight("unresolved");
     this.queued = null;
-    if (this.closedByUs || this.retryStopped) return;
+    if (this.closedByUs || this.retryStopped || isWindowDiscarded()) return;
     // Capability probe: the first scene-ws connect that closes before
     // any frame means an old server; latch module-wide and go quiet.
     if (serverSupportsSceneSync === null && !this.sawFrameOnSocket) {

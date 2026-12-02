@@ -19,6 +19,7 @@ import { clientHolder, clientDetached, markClientDetached, onClientDetached } fr
 import { ApiError, UncertainOutcomeError, apiErrorFromText, readApiError } from "./errors";
 import { createConnectionProbe, type ConnectionProbe } from "./connectionProbe";
 import { onMobileTransportReplaced } from "./mobileRecovery";
+import { isWindowDiscarded } from "./windowDiscard";
 import type { WsClientFrame, WsPingFrame } from "./types";
 import { installResumeWakeListeners, installWakeGapDetector } from "../wakeGap";
 
@@ -682,7 +683,7 @@ export function openWatch(
   };
 
   const scheduleReconnect = (drop?: WatchDrop) => {
-    if (closed) return;
+    if (closed || isWindowDiscarded()) return;
     attempt += 1;
     onStatus("reconnecting", attempt, drop);
     // A status observer may synchronously nudge this watcher. Its new dial
@@ -705,7 +706,7 @@ export function openWatch(
   // CLOSING without an event, so its close handshake cannot gate the redial.
   const forceReconnect = () => {
     const stale = ws;
-    if (!stale || closed) return;
+    if (!stale || closed || isWindowDiscarded()) return;
     const drop: WatchDrop = { reason: "deadline", lastFrameAt: connectionProbe.lastFrameAt };
     ws = null;
     clearLiveness();
@@ -734,7 +735,7 @@ export function openWatch(
   // The ping rides a raw `ws.send` (it is not part of the scope-control
   // `WsClientFrame` union) but uses the same OPEN-only guard as `send`.
   const sendPing = () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || isWindowDiscarded()) return;
     // Reported first: a socket that answers in place delivers the pong
     // inside `send`.
     connectionProbe.pingSent();
@@ -771,6 +772,7 @@ export function openWatch(
   };
 
   const onFrontChange = () => {
+    if (closed || isWindowDiscarded()) return;
     const was = inFront;
     const hadPendingPing = connectionProbe.hasPendingPing;
     inFront = pageInFront();
@@ -781,7 +783,7 @@ export function openWatch(
   };
 
   const connect = () => {
-    if (clientDetached()) return;
+    if (clientDetached() || isWindowDiscarded()) return;
     if (closed) return;
     if (backoffTimer !== null) {
       clearTimeout(backoffTimer);
@@ -871,7 +873,7 @@ export function openWatch(
   };
 
   const probe = () => {
-    if (closed) return;
+    if (closed || isWindowDiscarded()) return;
     if (backoffTimer !== null || ws === null) {
       connect();
       return;
@@ -1020,7 +1022,7 @@ function openRootPushWatch(
   };
 
   const connect = () => {
-    if (clientDetached() || closed) return;
+    if (clientDetached() || closed || isWindowDiscarded()) return;
     clearReconnectTimer();
     closeSocket();
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -1039,7 +1041,7 @@ function openRootPushWatch(
       onMessage(String(m.data));
     };
     socket.onclose = () => {
-      if (closed || ws !== socket) return;
+      if (closed || ws !== socket || isWindowDiscarded()) return;
       ws = null;
       sawMessageOnSocket = false;
       const delay = backoff;
@@ -1052,7 +1054,7 @@ function openRootPushWatch(
   };
 
   const disposeWake = installResumeWakeListeners(() => {
-    if (closed || clientDetached()) return;
+    if (closed || clientDetached() || isWindowDiscarded()) return;
     // Generic wake only expedites a socket already waiting in reconnect
     // backoff; never close an OPEN, CONNECTING, or pre-first-message watch.
     if (reconnectTimer === null || ws !== null) return;
@@ -1061,7 +1063,7 @@ function openRootPushWatch(
   });
 
   const disposeTransportReplaced = onMobileTransportReplaced(() => {
-    if (closed || clientDetached()) return;
+    if (closed || clientDetached() || isWindowDiscarded()) return;
     if (reconnectTimer !== null && ws === null) {
       backoff = WS_RECONNECT_BACKOFF_MIN_MS;
       connect();

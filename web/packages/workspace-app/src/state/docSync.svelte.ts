@@ -1,5 +1,6 @@
 import { clientDetached } from "../api/clientSession";
 import { onMobileTransportReplaced } from "../api/mobileRecovery";
+import { isWindowDiscarded, setWindowDiscardedReader } from "../api/windowDiscard";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
@@ -80,6 +81,16 @@ import {
   type FileTab,
   type PushSettlement,
 } from "./tabs.svelte";
+// Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
+// before `store.svelte` registers its top-level sinks. Because `store.svelte`
+// statically imports this module, registering the discard reader here ensures
+// `api/windowDiscard.ts` tracks `isWindowDiscardedByLibrary()` whenever the
+// store is loaded, even without `windowReload.ts`.
+import { isWindowDiscardedByLibrary } from "./store.svelte";
+
+setWindowDiscardedReader(
+  () => typeof isWindowDiscardedByLibrary === "function" && isWindowDiscardedByLibrary(),
+);
 
 /// Feature flag. Default ON (the server half is live); localStorage
 /// `chan.docsync = "0"` opts a browser out, and the capability probe
@@ -404,7 +415,13 @@ export class DocSession {
   /// On generic wake, only expedite a socket already waiting in reconnect
   /// backoff; never close an OPEN, CONNECTING, or pre-snapshot doc socket.
   private expediteReconnectAfterWake(): void {
-    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+    if (
+      this.closedByUs ||
+      this.retryStopped ||
+      serverSupportsDocSync === false ||
+      clientDetached() ||
+      isWindowDiscarded()
+    ) {
       return;
     }
     if (this.reconnectTimer === null || this.ws !== null) return;
@@ -419,7 +436,13 @@ export class DocSession {
   /// Never close a socket whose push is in flight or unresolved: the ack or
   /// the socket's own close ends it.
   private recoverAfterTransportReplacement(): void {
-    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+    if (
+      this.closedByUs ||
+      this.retryStopped ||
+      serverSupportsDocSync === false ||
+      clientDetached() ||
+      isWindowDiscarded()
+    ) {
       return;
     }
     if (this.reconnectTimer !== null && this.ws === null) {
@@ -978,7 +1001,7 @@ export class DocSession {
   // ---- socket lifecycle --------------------------------------------------
 
   private dial(fresh = false): void {
-    if (clientDetached()) return;
+    if (clientDetached() || isWindowDiscarded()) return;
     this.clearReconnectTimer();
     this.clearAttachTimer();
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
@@ -1059,7 +1082,7 @@ export class DocSession {
     this.ws = null;
     this.clearPushInFlight("unresolved");
     this.staleLatch = null;
-    if (this.closedByUs || this.retryStopped) return;
+    if (this.closedByUs || this.retryStopped || isWindowDiscarded()) return;
     // Capability probe: the first doc-ws connect the SERVER closes
     // before any frame means an old server; latch module-wide and go
     // quiet. A close this client inflicted on itself (the attach
@@ -1093,6 +1116,7 @@ export class DocSession {
   /// version so the server answers with a fresh snapshot; the snapshot
   /// path rebases unconfirmed local edits by diff.
   private hardResync(): void {
+    if (isWindowDiscarded()) return;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.closeSocket();
     this.dial(true);
