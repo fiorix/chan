@@ -66,6 +66,12 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [portalwebview]: v0.138.0/the-portals-older-android-webview-cannot-run-workspace-pages.md
 [tauriinit]: v0.138.0/android-runs-taurus-init-scripts-twice-on-the-loopback-launcher.md
 [winhandoffsid]: v0.138.0/the-windows-handoffs-account-check-reads-the-pipes-pid.md
+[docepoch]: v0.138.0/a-document-version-does-not-identify-which-server-incarnation-issued-it.md
+[degradedsave]: v0.138.0/an-ordinary-save-while-live-saving-is-degraded-can-double-an-edit.md
+[renameversions]: v0.138.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md
+[crosswinrecovery]: v0.138.0/a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy.md
+[sleepdiscard]: v0.138.0/a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded.md
+[nativeclose]: v0.138.0/native-closes-of-the-last-visible-window-do-not-ask-the-last-window-question.md
 [wgmacwait]: v0.137.0/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: v0.137.0/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: v0.137.0/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -106,7 +112,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 
 ### v0.138.0
 
-Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]). The same day the owner added two phone rows ("we can add new roadmap item for mobile: support the page refresh and support `cs tunnel` in case it does not yet"), each not started ([phonerefresh], [phonetunnel]).
+Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]). At the close of v0.137.0 the lead moved the Windows claim's remaining readings here under the owner's plan B ([winclaimread]) and added the rows that round found ([phonerefreshcall], [phonehardening], [portalwebview], [tauriinit], [winhandoffsid]), and team B added its six for documents and windows ([docepoch], [degradedsave], [renameversions], [crosswinrecovery], [sleepdiscard], [nativeclose]), each not started. The same day the owner added two phone rows ("we can add new roadmap item for mobile: support the page refresh and support `cs tunnel` in case it does not yet"), each not started ([phonerefresh], [phonetunnel]).
 
 | Item | State | Next |
 | --- | --- | --- |
@@ -119,6 +125,12 @@ Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out o
 | [the Portal's older Android WebView cannot run workspace pages][portalwebview] | not started | read |
 | [Android runs Tauri's init scripts twice on the loopback launcher][tauriinit] | not started | read |
 | [the Windows handoff's account check reads the pipe's PID][winhandoffsid] | not started | design |
+| [a document version does not say which server incarnation issued it][docepoch] | not started | design |
+| [an ordinary save while live saving is degraded can double an edit][degradedsave] | not started | build |
+| [a renamed file's editor compares versions of two different documents][renameversions] | not started | build |
+| [a clean tab in another window can clear or offer a live recovery copy][crosswinrecovery] | not started | design |
+| [a discarded library window can reconnect and save before learning it was discarded][sleepdiscard] | not started | build |
+| [native closes of the last visible window do not ask the last-window question][nativeclose] | not started | design |
 
 
 ## Completed
