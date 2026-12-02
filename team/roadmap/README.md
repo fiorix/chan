@@ -58,7 +58,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [livetail]: done/a-live-sockets-lossy-recovery-past-a-lost-alternate-screen-exit-drops-the-retained-tail.md
 [trackris]: done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md
 [invrange]: done/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md
-[resume7577]: v0.137.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
+[resume7577]: v0.138.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
 [wgmacwait]: v0.137.0/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: v0.137.0/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: v0.137.0/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -88,7 +88,6 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [restarts keep dead keys, repeat rows][restartmodes] | not started | measure |
 | [a cs command takes its terminal's focus][csfocus] | not started | build |
 | [the app terminal's xterm-era scaffolding][termwrites] | not started | later |
-| [program resume through OSC 7577][resume7577] | not started | design |
 | [the AppImage is unread in FUSE mode][fusemode] | read in part | later |
 | [the Windows claim's installed readings][winclaimread] | part read | later |
 | [a WireGuard test times out on macOS][wgmacwait] | not started | build |
@@ -98,6 +97,14 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the shipped AppImages are not checked][appimgcheck] | not started | build |
 | [an AppImage tool floats on continuous][plugpin] | not started | design |
 | [the AUR desktop build is killed in CI][aurkill] | not started | measure |
+
+### v0.138.0
+
+Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]).
+
+| Item | State | Next |
+| --- | --- | --- |
+| [program resume through OSC 7577][resume7577] | not started | design |
 
 
 ## Completed
