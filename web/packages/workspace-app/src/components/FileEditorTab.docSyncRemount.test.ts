@@ -383,3 +383,57 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
     expect(movedTab.saved).toBe("PhelloX");
   });
 });
+
+import { Text as RvText } from "@codemirror/state";
+
+function rvSame(actual: unknown, expected: unknown): void {
+  expect(actual).toEqual(expected);
+}
+function rvAfterPushes(base: string, pushes: Record<string, unknown>[]): string {
+  let doc = RvText.of(base.split("\n"));
+  for (const push of pushes) {
+    for (const u of push.updates as { changes: unknown }[]) doc = ChangeSet.fromJSON(u.changes).apply(doc);
+  }
+  return doc.toString();
+}
+
+describe("settlement recovery in FileEditorTab", () => {
+  test("M1 a source -> wysiwyg toggle with a push in flight: the answered push leaves the new editor live", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    expect(s0.frames("push")).toHaveLength(1);
+    setMode(tab, "wysiwyg");
+    await settle();
+    expect(docSockets).toHaveLength(1);
+    await ackLastPush(s0, 0);
+    // A peer prepends "P" at version 1; the authority is now "PhelloA".
+    s0.frame({ type: "updates", version: 1, updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 0, insert: "P" }, 6).toJSON() }] });
+    await settle();
+    const shown = editorView(target).state.doc.toString();
+    const stateAfterPeer = tab.doc?.state;
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const pushes = s0.frames("push");
+    rvSame({ shown, stateAfterPeer, pushes: pushes.length, lastVersion: pushes.at(-1)!.version,
+      authority: rvAfterPushes("PhelloA", pushes.slice(1)), editor: editorView(target).state.doc.toString(), sockets: docSockets.length },
+    { shown: "PhelloA", stateAfterPeer: "attached", pushes: 2, lastVersion: 2, authority: "PhelloAB", editor: "PhelloAB", sockets: 1 });
+  });
+
+  test("M2 control: the same toggle with nothing in flight keeps the editor live", async () => {
+    const { tab, target, s0 } = await mountAttachedTab("source");
+    typeAtEnd(editorView(target), "A");
+    await settle();
+    await ackLastPush(s0, 0);
+    setMode(tab, "wysiwyg");
+    await settle();
+    s0.frame({ type: "updates", version: 1, updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 0, insert: "P" }, 6).toJSON() }] });
+    await settle();
+    const shown = editorView(target).state.doc.toString();
+    typeAtEnd(editorView(target), "B");
+    await settle();
+    const pushes = s0.frames("push");
+    rvSame({ shown, pushes: pushes.length, lastVersion: pushes.at(-1)!.version, authority: rvAfterPushes("PhelloA", pushes.slice(1)) },
+      { shown: "PhelloA", pushes: 2, lastVersion: 2, authority: "PhelloAB" });
+  });
+});

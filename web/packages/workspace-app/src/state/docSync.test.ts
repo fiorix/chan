@@ -1082,7 +1082,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("typing and flushing after open but before a fresh dial's initial snapshot holds all pushes and preserves push identity", async () => {
+  test("typing and flushing during a versioned catch-up holds pushes and preserves the original batch", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -1231,7 +1231,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("a fresh socket without an in-flight push ignores stray push-ok and push-stale frames", async () => {
+  test("a versioned replacement without its own in-flight push ignores stray acknowledgments", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -1272,7 +1272,7 @@ describe("resync", () => {
     cleanup();
   });
 
-  test("a lone stray push-stale on a fresh socket leaves tab.unresolvedLivePush set", async () => {
+  test("a stray push-stale during versioned catch-up leaves tab.unresolvedLivePush set", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     const { session, sock, view, cleanup } = await attached(tab, "hello");
@@ -2527,7 +2527,7 @@ describe("save funnel", () => {
     cleanup();
   });
 
-  test("a fresh-dial hold with a real prior unresolved push keeps classic save withheld past the 30 s snapshot bound", async () => {
+  test("a versioned catch-up with an unresolved push keeps classic save withheld past the answer bound", async () => {
     vi.useFakeTimers();
     const tab = fileTab();
     resetLayout([tab]);
