@@ -5614,10 +5614,8 @@ mod tests {
     /// DELIBERATE_EXCLUSIONS.
     #[test]
     fn origin_aware_acl_grants_spa_invoke_vocabulary_per_window_class() {
-        const MOBILE_ONLY_COMMANDS: &[&str] = &[
-            "mobile_back_to_computers",
-            "mobile_recover_connection",
-        ];
+        const MOBILE_ONLY_COMMANDS: &[&str] =
+            &["mobile_back_to_computers", "mobile_recover_connection"];
         const MOBILE_RUNTIME: &str =
             include_str!("../../../mobile/common/src/runtime_capability.rs");
         let mobile_grants = MOBILE_RUNTIME

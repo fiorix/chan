@@ -1706,10 +1706,8 @@ mod tests {
     fn the_launcher_ipc_answers_every_invoke_the_launcher_makes() {
         const LAUNCHER_DESKTOP_TS: &str =
             include_str!("../../../web/packages/launcher/src/api/desktop.ts");
-        const MOBILE_ONLY_LAUNCHER_COMMANDS: &[&str] = &[
-            "native_vocabulary",
-            "mobile_recover_connection",
-        ];
+        const MOBILE_ONLY_LAUNCHER_COMMANDS: &[&str] =
+            &["native_vocabulary", "mobile_recover_connection"];
         let spa = spa_tauri_invokes(LAUNCHER_DESKTOP_TS);
         // Parser honesty: both plain and generic tauriInvoke calls parse into
         // this exact list; the function definition line takes a parameter name,
