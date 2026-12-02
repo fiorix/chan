@@ -10,9 +10,11 @@ import {
   runCanvasAnimation,
   runWebgl2Animation,
   runWebglAnimation,
+  setCanvasAnimationsPaused,
 } from "./canvasAnimation";
 
 afterEach(() => {
+  setCanvasAnimationsPaused(false);
   document.body.innerHTML = "";
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -622,5 +624,155 @@ describe("GPU frame probe", () => {
     for (let index = 0; index < 40; index += 1) vsync();
     expect(judgeGpuProbe(await reading), "complete slow window").toBe("swap");
     cleanup();
+  });
+
+  test("pausing canvas animations ends a measured window empty", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { canvas, vsync, cleanup, pendingCount } = cadenceClock(60);
+    const reading = probeGpuFrames(canvas, 1500);
+    for (let index = 0; index < 18; index += 1) vsync();
+    try {
+      setCanvasAnimationsPaused(true);
+      expect(pendingCount(), "paused loop has no callback").toBe(0);
+      vi.advanceTimersByTime(3000);
+      expect(await reading, "paused at 300 ms").toEqual({
+        windowMs: 1500, callbackCount: 0, frames: [],
+      });
+    } finally {
+      setCanvasAnimationsPaused(false);
+      cleanup();
+    }
+  });
+});
+
+describe("canvas animation pause gate", () => {
+  function setupCanvas(reducedMatches = false) {
+    const canvas = document.createElement("canvas");
+    document.body.append(canvas);
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    vi.spyOn(canvas, "getContext").mockReturnValue({
+      clearRect: vi.fn(),
+      setTransform: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe = vi.fn();
+        disconnect = vi.fn();
+      },
+    );
+    let intersect: (entries: { isIntersecting: boolean }[]) => void = () => {};
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: typeof intersect) {
+          intersect = callback;
+        }
+        observe = vi.fn();
+        disconnect = vi.fn();
+      },
+    );
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        matches: reducedMatches,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    let frameId = 0;
+    const requestFrame = vi.fn(() => ++frameId);
+    const cancelFrame = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", requestFrame);
+    vi.stubGlobal("cancelAnimationFrame", cancelFrame);
+    const start = vi.fn();
+    const reducedMotion = vi.fn();
+    const setHidden = (hidden: boolean): void => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    return {
+      canvas,
+      requestFrame,
+      cancelFrame,
+      start,
+      reducedMotion,
+      setHidden,
+      intersect: (isIntersecting: boolean) => intersect([{ isIntersecting }]),
+    };
+  }
+
+  test("pauses frames, ignores view and visibility resumes while paused, and resumes when unpaused", () => {
+    const env = setupCanvas();
+    const cleanup = runCanvasAnimation(env.canvas, () => ({
+      resize: vi.fn(),
+      frame: vi.fn(),
+      reducedMotion: env.reducedMotion,
+      start: env.start,
+    }));
+    try {
+      expect(env.requestFrame).toHaveBeenCalledTimes(1);
+
+      setCanvasAnimationsPaused(true);
+      expect(env.cancelFrame).toHaveBeenCalledWith(1);
+
+      env.intersect(false);
+      env.intersect(true);
+      env.setHidden(true);
+      env.setHidden(false);
+      expect(env.requestFrame, "no resume while paused").toHaveBeenCalledTimes(1);
+
+      setCanvasAnimationsPaused(false);
+      expect(env.requestFrame, "resumes when unpaused").toHaveBeenCalledTimes(2);
+      expect(env.start).toHaveBeenCalledTimes(2);
+
+      // Unpausing while hidden must keep the loop stopped until visible again.
+      setCanvasAnimationsPaused(true);
+      env.setHidden(true);
+      setCanvasAnimationsPaused(false);
+      expect(env.requestFrame, "stays stopped while hidden").toHaveBeenCalledTimes(2);
+      env.setHidden(false);
+      expect(env.requestFrame, "resumes once visible again").toHaveBeenCalledTimes(3);
+    } finally {
+      setCanvasAnimationsPaused(false);
+      cleanup();
+    }
+  });
+
+  test("schedules no frames on start when already paused and keeps reduced motion static", () => {
+    setCanvasAnimationsPaused(true);
+    const env = setupCanvas();
+    const cleanup = runCanvasAnimation(env.canvas, () => ({
+      resize: vi.fn(),
+      frame: vi.fn(),
+      reducedMotion: env.reducedMotion,
+      start: env.start,
+    }));
+    try {
+      expect(env.requestFrame, "no frame on mount while paused").not.toHaveBeenCalled();
+      setCanvasAnimationsPaused(false);
+      expect(env.requestFrame, "starts once unpaused").toHaveBeenCalledTimes(1);
+    } finally {
+      setCanvasAnimationsPaused(false);
+      cleanup();
+    }
+
+    const reduced = setupCanvas(true);
+    const cleanupReduced = runCanvasAnimation(reduced.canvas, () => ({
+      resize: vi.fn(),
+      frame: vi.fn(),
+      reducedMotion: reduced.reducedMotion,
+      start: reduced.start,
+    }));
+    try {
+      expect(reduced.reducedMotion).toHaveBeenCalledTimes(1);
+      expect(reduced.requestFrame).not.toHaveBeenCalled();
+      setCanvasAnimationsPaused(true);
+      setCanvasAnimationsPaused(false);
+      expect(reduced.requestFrame, "reduced motion stays free of rAF").not.toHaveBeenCalled();
+    } finally {
+      setCanvasAnimationsPaused(false);
+      cleanupReduced();
+    }
   });
 });

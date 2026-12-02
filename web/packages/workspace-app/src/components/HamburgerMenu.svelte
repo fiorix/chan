@@ -23,6 +23,7 @@
   import { tick, type Snippet } from "svelte";
   import { clampToViewport, triggerMenuX } from "./menuClamp";
   import { portal } from "./portal";
+  import { registerOpenMenu } from "../state/openMenus.svelte";
   import { appInputBlocked } from "../state/store.svelte";
 
   let {
@@ -50,6 +51,11 @@
   let pos = $state<{ top: number; left: number }>({ top: 0, left: 0 });
   let triggerEl: HTMLButtonElement | undefined = $state();
   let menuEl: HTMLElement | undefined = $state();
+
+  $effect(() => {
+    if (!open) return;
+    return registerOpenMenu();
+  });
 
   /// Two-phase placement: first paint at the estimated position so
   /// the bubble doesn't pop in at (0,0); then, once mounted, measure

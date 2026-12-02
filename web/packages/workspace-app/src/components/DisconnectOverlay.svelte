@@ -523,12 +523,11 @@
   .overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.55);
+    background: rgba(0, 0, 0, 0.62);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 30000;
-    backdrop-filter: blur(2px);
   }
   .overlay:focus { outline: none; }
   .card {

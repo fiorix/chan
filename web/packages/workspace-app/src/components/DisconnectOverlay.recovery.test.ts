@@ -539,6 +539,12 @@ describe("the reconnect overlay", () => {
     expect(source).not.toMatch(/\.actions\s+button:focus(?:-visible)?\s*\{\s*outline:\s*none;/);
   });
 
+  test("the cover overlay uses a darker scrim without backdrop-filter blur", () => {
+    const source = readFileSync("src/components/DisconnectOverlay.svelte", "utf8");
+    expect(source).not.toMatch(/backdrop-filter\s*:/);
+    expect(source).toMatch(/\.overlay\s*\{[^}]*background:\s*rgba\(0,\s*0,\s*0,\s*0\.62\);/s);
+  });
+
   test("waits eight seconds after the watcher leaves before showing recovery actions", async () => {
     desktopWindow("dev-1");
     const target = await dropConnection();

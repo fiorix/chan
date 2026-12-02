@@ -22,8 +22,10 @@
   // renderer (see emptyPaneAnimationChoices). An animation named by the
   // caller is shown as given.
 
-  import { onMount, tick, untrack, type Component } from "svelte";
-  import { mayFocus } from "../state/keyboardOwner.svelte";
+  import { tick, untrack, type Component } from "svelte";
+  import { keyboardOwnedAbovePanes, mayFocus } from "../state/keyboardOwner.svelte";
+  import { anyMenuOpen } from "../state/openMenus.svelte";
+  import { appInputBlocked } from "../state/store.svelte";
   import AmberRecursion from "./AmberRecursion.svelte";
   import BeadedTorus from "./BeadedTorus.svelte";
   import BranchingWreath from "./BranchingWreath.svelte";
@@ -36,7 +38,7 @@
   import ExponentialEcho from "./ExponentialEcho.svelte";
   import ExponentialThread from "./ExponentialThread.svelte";
   import FourteenfoldBloom from "./FourteenfoldBloom.svelte";
-  import { probeGpuFrames } from "./canvasAnimation";
+  import { probeGpuFrames, setCanvasAnimationsPaused } from "./canvasAnimation";
   import {
     EMPTY_PANE_ANIMATIONS,
     EMPTY_PANE_ANIMATION_START_DELAY_MS,
@@ -151,11 +153,21 @@
     return initialEmptyPaneAnimation(undefined, undefined, choices());
   }
 
-  // False until the delay has passed. Nothing is chosen, saved or drawn
-  // before then, so a pane replaced within the delay leaves no trace.
+  // True while a full-window cover, overlay/modal above the panes, or popup
+  // menu sits over the workspace: pause running canvas frames (frozen frame,
+  // no unmount flash) and defer starting a new canvas, WebGL context or GPU
+  // probe until clear.
+  const blocked = $derived(
+    appInputBlocked() || keyboardOwnedAbovePanes() || anyMenuOpen(),
+  );
+
+  // False until the delay has passed (and nothing covers the pane). Nothing is
+  // chosen, saved or drawn before then, so a pane replaced within the delay or
+  // covered before start leaves no trace.
   const startsAtOnce = untrack(() => startDelayMs) <= 0;
-  let started = $state(startsAtOnce);
-  if (startsAtOnce) animation ??= firstChoice();
+  const startNow = startsAtOnce && !untrack(() => blocked);
+  let started = $state(startNow);
+  if (startNow) animation ??= firstChoice();
 
   let welcome = $state<HTMLDivElement | undefined>();
   let speed = $state(1);
@@ -169,12 +181,25 @@
     started && animation ? ANIMATION_COMPONENTS[animation] : null,
   );
 
-  onMount(() => {
-    if (startsAtOnce) return;
+  $effect(() => {
+    if (!blocked) return;
+    setCanvasAnimationsPaused(true);
+    return () => setCanvasAnimationsPaused(false);
+  });
+
+  $effect(() => {
+    if (started || blocked) return;
+    if (startsAtOnce) {
+      untrack(() => {
+        animation ??= firstChoice();
+        started = true;
+      });
+      return;
+    }
     const timer = setTimeout(() => {
       animation ??= firstChoice();
       started = true;
-    }, startDelayMs);
+    }, untrack(() => startDelayMs));
     return () => clearTimeout(timer);
   });
 
@@ -194,7 +219,7 @@
   function maybeProbeWelcome(): void {
     const surface = welcome;
     const current = animation;
-    if (!surface || !started || callerNamed || welcomeGpuProbed || !current) {
+    if (!surface || !started || blocked || callerNamed || welcomeGpuProbed || !current) {
       return;
     }
     if (
@@ -210,7 +235,7 @@
     void probeGpuFrames(canvas, gpuProbeWindowMs).then(async (probe) => {
       if (probe.frames.length === 0) {
         welcomeGpuProbed = false;
-        if (surface.isConnected) {
+        if (surface.isConnected && !blocked) {
           await tick();
           maybeProbeWelcome();
         }

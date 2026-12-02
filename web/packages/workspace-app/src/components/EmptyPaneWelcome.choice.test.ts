@@ -67,6 +67,7 @@ interface Page {
   press(key: string): Promise<Shown>;
   /// The runner an animation asks for when it is shown by name.
   runnerOf(id: EmptyPaneAnimationId): AnimationRun["runner"] | undefined;
+  setCover(blocking: boolean): void;
 }
 
 const closers: Array<() => void> = [];
@@ -99,6 +100,7 @@ async function openPage(
   }
   vi.resetModules();
   const svelte = await import("svelte");
+  const { setCoverBlocking } = await import("../state/store.svelte");
   const EmptyPaneWelcome = (await import("./EmptyPaneWelcome.svelte")).default;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const getContext = vi
@@ -162,7 +164,11 @@ async function openPage(
     close();
     return runner;
   };
-  return { getContext, show, wait, settle, close, shown, press, runnerOf };
+  const setCover = (blocking: boolean): void => {
+    setCoverBlocking("reconnect", blocking);
+    svelte.flushSync();
+  };
+  return { getContext, show, wait, settle, close, shown, press, runnerOf, setCover };
 }
 
 function probes(page: Page): unknown[][] {
@@ -509,5 +515,26 @@ describe("EmptyPaneWelcome GPU probe", () => {
     expect(page.shown().id, "same choice remains shown").toBe("threefold-veil");
     expect(gpuProbe, "same choice is retried").toHaveBeenCalledTimes(2);
     expect(gpuProbe.mock.calls[1]?.[0], "shown canvas is retried").toBe(canvas);
+  });
+
+  test("starts no WebGL context or GPU probe while a cover is up, and probes once lowered", async () => {
+    gpuProbe.mockResolvedValue(fast);
+    const page = await openPage(MASKED);
+    window.sessionStorage.setItem(SAVED_ANIMATION_KEY, "sixfold-vortex");
+    page.setCover(true);
+    page.show(undefined, START_DELAY_MS * 3);
+    await page.settle();
+
+    expect(probes(page), "no WebGL renderer probe under cover").toHaveLength(0);
+    expect(gpuProbe, "no GPU frame probe under cover").not.toHaveBeenCalled();
+    expect(document.querySelector(".welcome canvas"), "no canvas under cover").toBeNull();
+
+    page.setCover(false);
+    page.wait(START_DELAY_MS);
+    await page.settle();
+
+    expect(probes(page), "renderer probed once uncovered").toHaveLength(1);
+    expect(gpuProbe, "GPU frame probe runs once uncovered").toHaveBeenCalledOnce();
+    expect(page.shown()).toEqual({ id: "sixfold-vortex", runner: "webgl2" });
   });
 });
