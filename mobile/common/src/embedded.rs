@@ -1875,6 +1875,17 @@ mod tests {
         };
         let server = EmbeddedServer::start(deps).await.unwrap();
         let addr = server.addr();
+        let prefix = chan_library::allocate_workspace_prefix(&root).unwrap();
+        let direct_open = server
+            .host
+            .open_registered_workspace(&root, serve_config(addr, &prefix))
+            .await;
+        assert!(
+            direct_open.is_err_and(|error| error
+                .to_string()
+                .contains("local workspaces are unavailable on mobile")),
+            "the production host must refuse a tenant before the launcher policy"
+        );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let old_bearer = server.launcher_token();
         assert_eq!(

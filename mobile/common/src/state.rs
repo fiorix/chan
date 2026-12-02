@@ -155,7 +155,10 @@ pub struct AppState {
         Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     pub(crate) launcher_origin_proved: std::sync::atomic::AtomicBool,
+    pub(crate) launcher_proof_epoch: Mutex<u64>,
     pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) listener_probe_started: tokio::sync::Notify,
     pub(crate) recovery_event_sequence: std::sync::atomic::AtomicU64,
     pub(crate) recovery_event_lock: Mutex<()>,
     #[cfg(test)]
@@ -217,7 +220,10 @@ impl AppState {
             last_listener_restart: Mutex::new((None, None)),
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
             launcher_origin_proved: std::sync::atomic::AtomicBool::new(true),
+            launcher_proof_epoch: Mutex::new(0),
             mobile_suspended: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            listener_probe_started: tokio::sync::Notify::new(),
             recovery_event_sequence: std::sync::atomic::AtomicU64::new(0),
             recovery_event_lock: Mutex::new(()),
             #[cfg(test)]

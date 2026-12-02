@@ -790,12 +790,16 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
-    state
-        .mobile_suspended
-        .store(true, std::sync::atomic::Ordering::Release);
-    state
-        .launcher_origin_proved
-        .store(false, std::sync::atomic::Ordering::Release);
+    {
+        let mut epoch = state.launcher_proof_epoch.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        state
+            .mobile_suspended
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .launcher_origin_proved
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     state.recovery_now.lock().unwrap().clear();
     state.cancel_recovery_jobs();
     if let Some(fabric) = state.gateway_manager.fabric.get() {
@@ -1025,6 +1029,9 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
 ) -> Result<(), String> {
+    let proof_epoch = *state.launcher_proof_epoch.lock().unwrap();
+    #[cfg(test)]
+    state.listener_probe_started.notify_one();
     let _owner = state.listener_recovery_lock.lock().await;
     let proxy = state.gateway_manager.fabric.get();
     let embedded = state.embedded().filter(|server| server.listener_started());
@@ -1107,9 +1114,15 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (Ok(()), Err(embedded)) => Err(embedded),
         (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
     }?;
-    state
-        .launcher_origin_proved
-        .store(true, std::sync::atomic::Ordering::Release);
+    {
+        let epoch = state.launcher_proof_epoch.lock().unwrap();
+        if *epoch != proof_epoch {
+            return Err("mobile listener proof was superseded by a background transition".into());
+        }
+        state
+            .launcher_origin_proved
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if state
         .computers_error_page
         .load(std::sync::atomic::Ordering::Acquire)
@@ -1604,7 +1617,26 @@ mod tests {
             .unwrap()
             .cancel
             .is_cancelled());
+        let (mut first, finished) = {
+            let jobs = state.recovery_jobs.lock().unwrap();
+            let job = jobs.get("gw-finished").unwrap();
+            (job.first.clone(), Arc::clone(&job.finished))
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.borrow().is_none() {
+                first.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the replacement worker reaches its first attempt");
         state.cancel_recovery_jobs();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real worker marks its exit after cancellation");
     }
 
     #[tokio::test]
@@ -2019,6 +2051,56 @@ mod tests {
             .iter()
             .any(|ingress| ingress.status != "connected"));
         state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn late_listener_proof_does_not_reprove_a_suspended_launcher() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote: url::Url = "https://example.test/notes".parse().unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote.clone());
+        app.manage(Arc::clone(&state));
+
+        // Queue the proof before suspension, then let it settle afterward.
+        let proof_lock = state.listener_recovery_lock.lock().await;
+        let proof_started = state.listener_probe_started.notified();
+        let app_for_probe = app.handle().clone();
+        let state_for_probe = Arc::clone(&state);
+        let late =
+            tokio::spawn(async move { restart_listeners(&app_for_probe, &state_for_probe).await });
+        proof_started.await;
+        suspend_mobile(app.handle()).unwrap();
+        drop(proof_lock);
+        let _ = tokio::time::timeout(Duration::from_secs(2), late)
+            .await
+            .expect("the late proof settles")
+            .unwrap();
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+
+        let server = state.embedded().unwrap();
+        let addr = server.addr();
+        server.stop_listener_for_test().await;
+        let holder = crate::embedded::bind_test_port_with_retry(addr).unwrap();
+        crate::back_to_computers(app.handle());
+        assert_eq!(main.url().unwrap(), remote);
+        drop(holder);
     }
 
     #[tokio::test]
