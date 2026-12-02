@@ -57,11 +57,35 @@ done
 FAIL_COUNT=0
 PREREQ_COUNT=0
 PASS_COUNT=0
+RUN_COMPLETE=0
 
 mkdir -p "$REPO/target/e2e-ios"
 RUN_DIR="$(mktemp -d "$REPO/target/e2e-ios/run.XXXXXX")"
 
-trap 'if [ "$FAIL_COUNT" -eq 0 ] && [ "$PREREQ_COUNT" -eq 0 ]; then rm -rf "${RUN_DIR:?}"; fi' EXIT
+# Called by the EXIT trap after command and expansion failures.
+# shellcheck disable=SC2329
+runner_exit() {
+    local rc="$1"
+    trap - EXIT
+    if [ "$RUN_COMPLETE" -eq 0 ]; then
+        if [ "$FAIL_COUNT" -eq 0 ] && [ "$PREREQ_COUNT" -eq 0 ]; then
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+            echo "verdict runner runner-abort 1 FAIL stopped before summary (rc=$rc)" >&2
+        fi
+        if [ "$rc" -eq 0 ]; then
+            if [ "$PREREQ_COUNT" -gt 0 ]; then
+                rc=2
+            else
+                rc=1
+            fi
+        fi
+    fi
+    if [ "$rc" -eq 0 ] && [ "$FAIL_COUNT" -eq 0 ] && [ "$PREREQ_COUNT" -eq 0 ]; then
+        rm -rf "${RUN_DIR:?}"
+    fi
+    exit "$rc"
+}
+trap 'runner_exit "$?"' EXIT
 
 run_cmd_verdict() {
     local tier="$1"
@@ -431,7 +455,7 @@ run_tier4() {
     if [ "$SKIP_SIM_BUILD" = 1 ]; then
         sim_args+=(--skip-build)
     fi
-    run_stream_verdicts "$SCRIPT_DIR/run-simulator-smoke.sh" "${sim_args[@]}"
+    run_stream_verdicts "$SCRIPT_DIR/run-simulator-smoke.sh" "${sim_args[@]+"${sim_args[@]}"}"
     run_cmd_verdict tier4 scenario-s2-wireguard-enroll-and-proxy "$SCRIPT_DIR/run-wireguard-mock-e2e.sh"
     run_cmd_verdict tier4 scenario-s5-stopped-tunnel-recovery "$SCRIPT_DIR/run-wireguard-mock-e2e.sh" --s5
     run_cargo_verdict tier4 scenario-s6-adversarial-boundaries test --manifest-path "$REPO/Cargo.toml" -p chan-ios --test ios_e2e_harness
@@ -456,8 +480,13 @@ case "$MODE" in
         ;;
 esac
 
+if [ "$((PASS_COUNT + FAIL_COUNT + PREREQ_COUNT))" -eq 0 ]; then
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo "verdict $MODE runner-empty 1 FAIL selected run produced no verdicts"
+fi
 echo "summary mode=$MODE sha=$SHA pass=$PASS_COUNT fail=$FAIL_COUNT prereq=$PREREQ_COUNT"
 
+RUN_COMPLETE=1
 if [ "$PREREQ_COUNT" -gt 0 ]; then
     exit 2
 fi
