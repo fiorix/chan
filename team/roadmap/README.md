@@ -59,6 +59,8 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [trackris]: done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md
 [invrange]: done/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md
 [resume7577]: v0.138.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
+[phonerefresh]: v0.138.0/a-page-on-the-phone-apps-cannot-be-refreshed.md
+[phonetunnel]: v0.138.0/cs-tunnel-does-not-reach-the-phone-apps.md
 [wgmacwait]: v0.137.0/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: v0.137.0/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: v0.137.0/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -100,11 +102,13 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 
 ### v0.138.0
 
-Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]).
+Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]). The same day the owner added two phone rows ("we can add new roadmap item for mobile: support the page refresh and support `cs tunnel` in case it does not yet"), each not started ([phonerefresh], [phonetunnel]).
 
 | Item | State | Next |
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
+| [a page on the phone apps cannot be refreshed][phonerefresh] | not started | read |
+| [`cs tunnel` does not reach the phone apps][phonetunnel] | not started | read |
 
 
 ## Completed
