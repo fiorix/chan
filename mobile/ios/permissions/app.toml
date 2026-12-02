@@ -22,6 +22,16 @@ description = "Enables the mobile_back_to_computers command (back-to-Computers n
 commands.allow = ["mobile_back_to_computers"]
 
 [[permission]]
+identifier = "allow-mobile-recover-connection"
+description = "Enables native listener, gateway, and stream recovery."
+commands.allow = ["mobile_recover_connection"]
+
+[[permission]]
+identifier = "allow-reload-window"
+description = "Enables native reload of the single WebView."
+commands.allow = ["reload_window"]
+
+[[permission]]
 identifier = "allow-native-vocabulary"
 description = "Enables the native_vocabulary command (the granted command list plus build identity)."
 commands.allow = ["native_vocabulary"]

@@ -28,7 +28,28 @@ pub(crate) fn tls_client_builder() -> Result<reqwest::ClientBuilder, String> {
             }
         })));
     }
+    #[cfg(test)]
+    let builder = builder.dns_resolver(Arc::new(TestLocaltestResolver));
     crate::wireguard::client_builder(builder)
+}
+
+#[cfg(test)]
+// Gateway fixtures use tenant hostnames while their listeners bind loopback.
+struct TestLocaltestResolver;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for TestLocaltestResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if host == "localtest.me" || host.ends_with(".localtest.me") {
+                let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+                return Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs);
+            }
+            let addrs = tokio::net::lookup_host((host, 0)).await?;
+            Ok(Box::new(addrs) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// `config` with HTTP/1.1 ALPN alone, as the desktop's HTTP clients
@@ -935,7 +956,7 @@ pub async fn discover_gateway(url: &str) -> Result<GatewayDiscovery, GatewayDisc
         .send()
         .await
         // reqwest's own message stops before the cause, which for a gateway
-        // behind a CA in neither trust store is the refused certificate.
+        // behind a CA the platform does not trust is the refused certificate.
         .map_err(|e| {
             GatewayDiscoveryError::Transport(format!(
                 "checking chan-gateway discovery: {}",

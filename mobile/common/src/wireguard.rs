@@ -438,6 +438,14 @@ pub(crate) struct Fabric {
     capability: OnceLock<Result<(), String>>,
     policy: Mutex<Policy>,
     lifecycle: AtomicU64,
+    #[cfg(test)]
+    pub(crate) refresh_attempts: AtomicU64,
+    #[cfg(test)]
+    pub(crate) fail_refresh: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) release_seams: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Fabric {
@@ -454,11 +462,53 @@ impl Fabric {
             capability: OnceLock::new(),
             policy: Mutex::new(Policy::default()),
             lifecycle: AtomicU64::new(0),
+            #[cfg(test)]
+            refresh_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_refresh: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            release_seams: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_suspend: Mutex::new(None),
         }))
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
         self.proxy.local_addr()
+    }
+
+    pub(crate) fn can_probe_proxy_listener(&self) -> bool {
+        #[cfg(test)]
+        return !self.release_seams.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Identity proof seam; the proxy crate owns the listening socket and
+    /// must authenticate its answer rather than just forward a CONNECT.
+    pub(crate) async fn probe_proxy_listener(&self) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if !self.release_seams.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "WireGuard: proxy listener identity proof is unavailable",
+        ))
+    }
+
+    /// Proxy listener seam. The transport supplies the same-port replacement;
+    /// foreground recovery proves the listener before starting gateway work.
+    pub(crate) async fn restart_proxy_listener(&self) -> Result<(), String> {
+        tracing::info!(
+            port = self.address().port(),
+            "proxy listener restart requested"
+        );
+        #[cfg(test)]
+        if !self.release_seams.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err("WireGuard: local proxy listener replacement is unavailable".into())
     }
 
     pub(crate) fn install_native_proxy(&self) -> Result<(), String> {
@@ -655,17 +705,11 @@ impl Fabric {
                 Some(epoch.wrapping_add(2) | 1)
             })
             .expect("infallible lifecycle update");
-    }
-
-    pub(crate) fn resume_gateway(&self, id: &str, ticket: u64) -> bool {
-        let mut policy = self.policy.lock().unwrap();
-        if self.lifecycle.load(Ordering::Acquire) != ticket {
-            return false;
+        drop(policy);
+        #[cfg(test)]
+        if let Some(hook) = self.on_suspend.lock().unwrap().as_ref() {
+            hook();
         }
-        if let Some(row) = policy.rows.get_mut(id) {
-            row.suspended = false;
-        }
-        true
     }
 
     pub(crate) fn resume_ticket(&self) -> u64 {
@@ -701,6 +745,48 @@ impl Fabric {
             .rows
             .get(id)
             .is_some_and(|row| row.configured)
+    }
+
+    /// Refresh every ingress in parallel without discarding live streams.
+    /// The tunnel owner supplies the authenticated socket refresh operation.
+    pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
+        if !self.can_refresh_tunnels() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_refresh.load(Ordering::Relaxed) {
+                return Err("WireGuard: test refresh failed".into());
+            }
+        }
+        let tunnels = {
+            let policy = self.policy.lock().unwrap();
+            let row = policy
+                .rows
+                .get(id)
+                .ok_or("WireGuard: gateway route is missing")?;
+            if !row.configured {
+                return Ok(());
+            }
+            if row.routes.is_empty() {
+                return Err("WireGuard: no active ingress to refresh".into());
+            }
+            row.routes
+                .iter()
+                .map(|ingress| ingress.route.tunnel.clone())
+                .collect::<Vec<_>>()
+        };
+        futures::future::try_join_all(tunnels.into_iter().map(refresh_tunnel)).await?;
+        tracing::info!(gateway = %id, "gateway ingress refresh authenticated");
+        Ok(())
+    }
+
+    pub(crate) fn can_refresh_tunnels(&self) -> bool {
+        #[cfg(test)]
+        return !self.release_seams.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
     }
 
     pub(crate) fn require_destination(&self, id: &str, origin: &str) -> Result<(), String> {
@@ -867,6 +953,17 @@ impl Fabric {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_retirement_for_test(&self, gateway_id: &str) -> CancellationToken {
+        let fence = CancellationToken::new();
+        self.policy
+            .lock()
+            .unwrap()
+            .retiring
+            .push((gateway_id.into(), fence.clone()));
+        fence
     }
 
     #[cfg(test)]
@@ -1117,6 +1214,16 @@ fn parse_public_key(value: &str) -> Result<chan_wireguard::x25519::PublicKey, ()
 }
 
 /// Persist newly validated policy before admitting its destinations.
+#[cfg(test)]
+async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
+    Ok(())
+}
+
 pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), String> {
     let Some(fabric) = state.gateway_manager.fabric.get() else {
         return Ok(());
@@ -1476,12 +1583,13 @@ pub(crate) mod tests {
         fabric.suspend();
         assert!(guard.check("https://tenant.private.example").is_err());
         let ticket = fabric.resume_ticket();
-        assert!(fabric.resume_gateway(&gateway.id, ticket));
+        assert!(fabric.resume(ticket));
+        fabric.reconcile(&gateway, prepare(&gateway)).unwrap();
+        fabric.settled_gateway(&gateway.id).await.unwrap();
         let recovered_epoch = guard.epoch().unwrap();
         guard
             .check_epoch("https://tenant.private.example", recovered_epoch)
             .unwrap();
-        assert!(fabric.resume(ticket));
         guard
             .check_epoch("https://tenant.private.example", recovered_epoch)
             .unwrap();
@@ -1694,7 +1802,9 @@ pub(crate) mod tests {
             .retiring
             .push((first.id.clone(), pending.clone()));
         fabric.settled_gateway(&second.id).await.unwrap();
-        assert!(fabric.resume_gateway(&second.id, ticket));
+        assert!(fabric.resume(ticket));
+        fabric.reconcile(&second, prepare(&second)).unwrap();
+        fabric.settled_gateway(&second.id).await.unwrap();
         assert!(fabric
             .require_destination(&second.id, "https://tenant.second.example")
             .is_ok());
@@ -2175,10 +2285,9 @@ pub(crate) mod tests {
         let ticket = fabric.resume_ticket();
         fabric.settled_gateway(&gw.id).await.unwrap();
         while signal_rx.try_recv().is_ok() {}
+        assert!(fabric.resume(ticket));
         reconcile_saved(&state, &gw.id).unwrap();
         fabric.settled_gateway(&gw.id).await.unwrap();
-        assert!(fabric.resume_gateway(&gw.id, ticket));
-        assert!(fabric.resume(ticket));
 
         assert!(!state.devservers.is_connected(&synth_id));
         assert!(state.native_policy_generation(&synth_id) > gen_before);
@@ -3172,10 +3281,9 @@ pub(crate) mod tests {
             let ticket = fabric.resume_ticket();
             fabric.settled_gateway(&gw_id).await.unwrap();
             while signal_rx.try_recv().is_ok() {}
+            assert!(fabric.resume(ticket));
             reconcile_saved(&state, &gw_id).unwrap();
             fabric.settled_gateway(&gw_id).await.unwrap();
-            assert!(fabric.resume_gateway(&gw_id, ticket));
-            assert!(fabric.resume(ticket));
 
             let after_instances: BTreeMap<String, u64> =
                 fabric.ingress_instances(&gw_id).into_iter().collect();

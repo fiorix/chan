@@ -43,7 +43,6 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "read_dropped_file",
     "read_dropped_paths",
     "read_primary_selection",
-    "reload_window",
     "set_titlebar_tabs",
     "set_titlebar_tabs_preference",
     "titlebar_chrome",

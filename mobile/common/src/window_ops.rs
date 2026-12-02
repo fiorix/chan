@@ -4,21 +4,16 @@
 //! mpsc channel (see `chan_server::DesktopBridge`); this module owns the
 //! receiver and turns each [`DesktopWindowOp`] into the matching Tauri action,
 //! then completes the op's `oneshot` so the blocked caller unblocks. The
-//! requests come from two surfaces: the `cs window new|open|rm|hide|title` CLI,
-//! and the launcher's `/api/library/*` HTTP routes (window open/hide, the
-//! devserver Connect button, the New-Workspace folder picker).
+//! requests include launcher window open/hide and remote connection actions.
 //!
 //! Tauri window operations (build / show / destroy / set_title / dialogs)
 //! must run on the main thread, so the handlers hop there via
-//! `on_main`; the async terminal-open path mirrors the existing
-//! `spawn_terminal_window` flow (async-runtime task, build dispatches to
-//! main internally). Each op runs in its own task so a blocking folder
-//! picker cannot stall unrelated ops.
+//! `on_main`. Each op runs in its own task so a slow native action cannot
+//! stall unrelated ops.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use chan_server::{DesktopWindowOp, NewWindowKind};
+use chan_server::DesktopWindowOp;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::mpsc;
 
@@ -30,6 +25,9 @@ use crate::AppState;
 /// host that owns the sender). Spawned once from Tauri `.setup()`.
 pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<DesktopWindowOp>) {
     while let Some(op) = rx.recv().await {
+        let Some(op) = refuse_local_new(op) else {
+            continue;
+        };
         let app = app.clone();
         let state = Arc::clone(&state);
         tauri::async_runtime::spawn(async move {
@@ -38,28 +36,19 @@ pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<De
     }
 }
 
+pub(crate) fn refuse_local_new(op: DesktopWindowOp) -> Option<DesktopWindowOp> {
+    if let DesktopWindowOp::New { reply, .. } = op {
+        let _ = reply.send(Err("local windows are unavailable on mobile".into()));
+        None
+    } else {
+        Some(op)
+    }
+}
+
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        // Mobile has no local window watcher: a minted row creates no view or
-        // live socket. Navigating the one WebView would replace its current
-        // page, so this bridge leaves the native focus request unused.
-        DesktopWindowOp::New {
-            kind,
-            focus: _,
-            reply,
-        } => {
-            let result = match kind {
-                NewWindowKind::Terminal => {
-                    let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;
-                    if let Ok(id) = &result {
-                        let label = serve::resolve_window_label(&app, id);
-                        crate::raise_new_terminal_window(app, state, label, None);
-                    }
-                    result
-                }
-                NewWindowKind::Workspace { key } => new_workspace_window(&state, &key).await,
-            };
-            let _ = reply.send(result);
+        DesktopWindowOp::New { reply, .. } => {
+            let _ = reply.send(Err("local windows are unavailable on mobile".into()));
         }
         DesktopWindowOp::Open { id, reply } => {
             let remote = state
@@ -211,27 +200,6 @@ mod mobile_picker_tests {
     }
 }
 
-/// `cs window new` (workspace tenant): open another window of the
-/// workspace rooted at `key` by minting a window into the library registry
-/// (the watcher opens it). Errors when no workspace runtime of the embedded
-/// host goes by `key`. The host is asked rather than the desktop's own map
-/// of what it mounted, since the launcher's on and off mount and unmount
-/// through the host alone; it answers from the keys it stores, and `key`,
-/// the root the workspace's registry row stores as its control socket sends
-/// it, is one of them, so nothing is resolved. Returns the new window's id
-/// as the registry stores it: the id `cs window list` shows and `--window`
-/// takes, not the native label the desktop names its view by.
-async fn new_workspace_window(state: &Arc<AppState>, key: &str) -> Result<String, String> {
-    let embedded = state
-        .embedded()
-        .ok_or_else(|| "embedded local server is unavailable".to_string())?;
-    if !embedded.is_workspace_mounted_by_key(Path::new(key)) {
-        return Err(format!("workspace {key} is not running"));
-    }
-    let record = embedded.mint_workspace_window(Path::new(key))?;
-    Ok(record.window_id)
-}
-
 /// `cs window hide` / the launcher window hide: route through the OS
 /// close-button path so the existing bury handler (which knows this window's
 /// restore key) runs. `close()` requests a close -- the handler hides SPA
@@ -295,8 +263,7 @@ async fn close_window(
 
     // A remote row's registry lives on its devserver. Delete it there and let
     // the devserver watch reconcile close the local native view. This preserves
-    // the existing remote-close behavior while local rows below gain proper
-    // bare-id -> composite-label resolution.
+    // the remote-close behavior without a local registry on the phone.
     if state
         .devserver_feed
         .record_for_window_id(&id)
@@ -408,40 +375,6 @@ pub(crate) async fn on_main<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn new_terminal_requests_raise_with_native_label_and_replies_with_registry_id() {
-        let source = include_str!("window_ops.rs")
-            .split_once("\n#[cfg(test)]")
-            .expect("production precedes tests")
-            .0;
-        let arm = source
-            .split_once("NewWindowKind::Terminal => {")
-            .expect("terminal window creation arm")
-            .1
-            .split_once("NewWindowKind::Workspace { key } =>")
-            .expect("workspace arm follows terminal arm")
-            .0;
-        assert!(
-            arm.contains("crate::raise_new_terminal_window("),
-            "terminal window creation must request the shared raise"
-        );
-        let calls = [
-            "let result = serve::spawn_local_terminal_window(Arc::clone(&state)).await;",
-            "if let Ok(id) = &result {",
-            "let label = serve::resolve_window_label(&app, id);",
-            "crate::raise_new_terminal_window(app, state, label, None);",
-            "}\n                    result",
-        ];
-        let mut after = 0;
-        for call in calls {
-            let at = arm[after..]
-                .find(call)
-                .unwrap_or_else(|| panic!("terminal creation must include {call}"));
-            after += at + call.len();
-        }
-        assert_eq!(arm.matches("raise_new_terminal_window(").count(), 1);
-    }
-
     /// The removal's reply is the guard's, before the close discards or
     /// destroys anything; `close_window` takes the production app, which the
     /// mock runtime cannot stand in for, so its order is pinned here.

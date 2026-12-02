@@ -23,10 +23,156 @@
 //! instead of waiting out the poll period.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use tauri::Manager;
 
 use crate::gateway::GatewayAttempt;
+
+const RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const RECOVERY_COMMAND_COOLDOWN: Duration = Duration::from_secs(30);
+const LISTENER_RESTART_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+enum RecoveryPhase {
+    Connecting,
+    Retrying,
+    ListenersReady,
+    Ready,
+}
+
+impl RecoveryPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Retrying => "retrying",
+            Self::ListenersReady => "listeners-ready",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryImpact<'a> {
+    Gateway(&'a str),
+    Listeners { proxy: bool, embedded: bool },
+    CurrentPage,
+}
+
+fn recovery_event(
+    phase: RecoveryPhase,
+    sequence: u64,
+    impact: RecoveryImpact<'_>,
+    affects_current_page: bool,
+    error: Option<&str>,
+    replaced: bool,
+) -> serde_json::Value {
+    let gateway_id = match impact {
+        RecoveryImpact::Gateway(id) => Some(id),
+        RecoveryImpact::Listeners { .. } | RecoveryImpact::CurrentPage => None,
+    };
+    serde_json::json!({
+        "phase": phase.as_str(),
+        "sequence": sequence,
+        "affectsCurrentPage": affects_current_page,
+        "gatewayId": gateway_id,
+        "error": error,
+        "replaced": replaced,
+    })
+}
+
+fn emit_recovery_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+    phase: RecoveryPhase,
+    impact: RecoveryImpact<'_>,
+    error: Option<&str>,
+    replaced: bool,
+) {
+    let _owner = state.recovery_event_lock.lock().unwrap();
+    let sequence = state
+        .recovery_event_sequence
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    let affects_current_page = app
+        .get_webview_window("main")
+        .and_then(|window| window.url().ok())
+        .is_some_and(|url| {
+            let launcher = crate::is_loopback_launcher_page(state, &url);
+            let remote = crate::is_remote_devserver_page(state, &url);
+            match impact {
+                RecoveryImpact::Gateway(id) => crate::resolve_devserver_id_for_window(state, &url)
+                    .and_then(|row| crate::gateway::parse_synthesized_id(&row))
+                    .is_some_and(|(gateway, _, _)| gateway == id),
+                RecoveryImpact::Listeners { proxy, embedded } => {
+                    (proxy && (launcher || remote)) || (embedded && launcher)
+                }
+                RecoveryImpact::CurrentPage => launcher || remote,
+            }
+        });
+    let payload = recovery_event(
+        phase,
+        sequence,
+        impact,
+        affects_current_page,
+        error,
+        replaced,
+    );
+    let _ = tauri::Emitter::emit(app, "mobile-recovery-state", payload);
+}
+
+pub(crate) type RecoveryAnswer = watch::Receiver<Option<Result<(), String>>>;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) enum RecoveryScope {
+    All,
+    Gateway(String),
+    ListenersOnly(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RecoveryCommandOutcome {
+    Recovered,
+    TooSoon,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct RecoveryCommandResult {
+    outcome: RecoveryCommandOutcome,
+}
+
+impl RecoveryCommandResult {
+    fn recovered() -> Self {
+        Self {
+            outcome: RecoveryCommandOutcome::Recovered,
+        }
+    }
+
+    fn too_soon() -> Self {
+        Self {
+            outcome: RecoveryCommandOutcome::TooSoon,
+        }
+    }
+}
+
+type RecoveryCommandAnswer = watch::Receiver<Option<Result<RecoveryCommandResult, String>>>;
+
+pub(crate) struct RecoveryInvocation {
+    finished: Arc<OnceLock<std::time::Instant>>,
+    answer: RecoveryCommandAnswer,
+}
+
+pub(crate) struct RecoveryJob {
+    pub(crate) generation: u64,
+    pub(crate) cancel: CancellationToken,
+    first: RecoveryAnswer,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
 
 /// The OAuth callback the mobile leg sends to `/mobile/authorize` as
 /// `redirect_uri` and the authentication session intercepts. Exact value,
@@ -334,7 +480,7 @@ pub(crate) fn mobile_launcher_url(state: &crate::AppState) -> Result<url::Url, S
     let embedded = state
         .embedded()
         .ok_or_else(|| "the local library is not running".to_string())?;
-    launcher_url_for_addr(embedded.addr(), embedded.launcher_token())
+    launcher_url_for_addr(embedded.addr(), &embedded.launcher_token())
 }
 
 /// The launcher root URL for an embedded loopback address and bearer token.
@@ -352,16 +498,25 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &crate::AppState,
 ) -> Result<(), String> {
+    if !state
+        .launcher_origin_proved
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err("the local launcher listener is not proved".into());
+    }
     let url = mobile_launcher_url(state)?;
+    window
+        .navigate(url.clone())
+        .map_err(|e| format!("returning to Computers: {e}"))?;
     state
         .navigation_epoch
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     state.selected_wireguard.lock().unwrap().take();
     state.last_remote_origin.lock().unwrap().take();
+    state
+        .computers_error_page
+        .store(false, std::sync::atomic::Ordering::Release);
     state.devserver_feed.ping_now();
-    window
-        .navigate(url.clone())
-        .map_err(|e| format!("returning to Computers: {e}"))?;
     *state.main_url.lock().unwrap() = Some(url);
     Ok(())
 }
@@ -370,27 +525,46 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
 /// launcher URL. Registered on the mobile build only; the native affordance
 /// that invokes it lives in the app scaffold.
 #[tauri::command]
-pub(crate) fn mobile_back_to_computers(
-    window: tauri::WebviewWindow,
+pub(crate) async fn mobile_back_to_computers<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
     state: tauri::State<'_, Arc<crate::AppState>>,
 ) -> Result<(), String> {
+    if let Err(error) = restart_listeners(window.app_handle(), state.inner()).await {
+        crate::show_computers_unavailable(&window, state.inner());
+        schedule_listener_recovery(window.app_handle());
+        return Err(error);
+    }
     navigate_main_to_launcher(&window, state.inner())
 }
 
-/// Recover saved WireGuard gateways on foreground resume. A failure on one
-/// gateway logs and keeps that gateway parked while healthy gateways still
-/// unpark; an interleaved suspend supersedes the ticket and stops early.
-pub(crate) async fn resume_wireguard(
-    state: &crate::AppState,
+#[cfg(test)]
+pub(crate) fn start_wireguard_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
     ticket: Option<u64>,
-) -> Result<(), String> {
+) -> Result<Vec<RecoveryAnswer>, String> {
+    start_wireguard_recovery_scoped(app, state, ticket, &RecoveryScope::All)
+}
+
+/// Start one retry worker per selected saved gateway. A later suspend
+/// supersedes the ticket; a failed refresh keeps retrying without dropping
+/// protected traffic outside the tunnel.
+fn start_wireguard_recovery_scoped<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+    scope: &RecoveryScope,
+) -> Result<Vec<RecoveryAnswer>, String> {
     #[cfg(test)]
     if let Some(error) = state.resume_error.lock().unwrap().clone() {
         return Err(error);
     }
     let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    if fabric.resume_ticket() & !1 != ticket & !1 {
+        return Err("WireGuard: foreground attempt superseded".into());
+    }
     let ids = state
         .store
         .lock()
@@ -399,32 +573,202 @@ pub(crate) async fn resume_wireguard(
         .map_err(|error| error.to_string())?
         .gateways
         .into_iter()
-        .filter(|gateway| gateway.enabled)
+        .filter(|gateway| {
+            gateway.enabled
+                && match scope {
+                    RecoveryScope::All => true,
+                    RecoveryScope::Gateway(id) => gateway.id == *id,
+                    RecoveryScope::ListenersOnly(_) => false,
+                }
+        })
         .map(|gateway| gateway.id)
         .collect::<Vec<_>>();
-    let mut refused = None;
+    let mut first_attempts = Vec::with_capacity(ids.len());
     for id in ids {
-        let result = async {
-            fabric.settled_gateway(&id).await?;
-            crate::wireguard::reconcile_saved(state, &id)?;
-            fabric.settled_gateway(&id).await
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                if !fabric.resume_gateway(&id, ticket) {
-                    return Err("WireGuard: foreground attempt superseded".into());
+        let existing = {
+            let mut jobs = state.recovery_jobs.lock().unwrap();
+            if let Some(job) = jobs.get(&id).filter(|job| {
+                job.generation == ticket && !job.finished.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+                Some(job.first.clone())
+            } else {
+                if let Some(old) = jobs.remove(&id) {
+                    old.cancel.cancel();
                 }
+                let cancel = CancellationToken::new();
+                let (first_tx, first_rx) = watch::channel(None);
+                let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                jobs.insert(
+                    id.clone(),
+                    RecoveryJob {
+                        generation: ticket,
+                        cancel: cancel.clone(),
+                        first: first_rx.clone(),
+                        finished: Arc::clone(&finished),
+                    },
+                );
+                let app = app.clone();
+                let state = Arc::clone(state);
+                tauri::async_runtime::spawn(async move {
+                    recover_gateway(app, state, id, ticket, cancel, first_tx).await;
+                    finished.store(true, std::sync::atomic::Ordering::Release);
+                });
+                Some(first_rx)
             }
-            Err(error) => {
-                tracing::warn!(gateway = %id, %error, "gateway foreground recovery refused");
-                refused = Some(error);
-            }
+        };
+        if let Some(first) = existing {
+            first_attempts.push(first);
         }
     }
-    match refused {
-        Some(error) => Err(error),
-        None => Ok(()),
+    Ok(first_attempts)
+}
+
+async fn recover_gateway<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: Arc<crate::AppState>,
+    id: String,
+    ticket: u64,
+    cancel: CancellationToken,
+    first: watch::Sender<Option<Result<(), String>>>,
+) {
+    let fabric = state
+        .gateway_manager
+        .fabric
+        .get()
+        .expect("recovery fabric exists");
+    let mut delay = RECOVERY_INITIAL_BACKOFF;
+    let mut first_pending = true;
+    loop {
+        if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
+            break;
+        }
+        let enabled = state.store.lock().unwrap().get().is_ok_and(|cfg| {
+            cfg.gateways
+                .iter()
+                .any(|gateway| gateway.id == id && gateway.enabled)
+        });
+        if !enabled {
+            break;
+        }
+        let result = async {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                settled = fabric.settled_gateway(&id) => settled?,
+            }
+            if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
+                return Err("WireGuard: foreground attempt superseded".into());
+            }
+            crate::wireguard::reconcile_saved(&state, &id)?;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                settled = fabric.settled_gateway(&id) => settled?,
+            }
+            let (_, _, refusal) = fabric.view(&id);
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+            if fabric.can_refresh_tunnels() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                    result = tokio::time::timeout(Duration::from_secs(12), fabric.refresh_gateway(&id)) => {
+                        result.map_err(|_| "WireGuard: authenticated tunnel refresh timed out".to_string())??;
+                    }
+                }
+                if fabric.is_configured(&id) {
+                    // The tunnel driver ticks every 250 ms. Read its status after
+                    // two ticks so a refresh that loses its session is retried.
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+                    }
+                    let (_, ingresses, refusal) = fabric.view(&id);
+                    if let Some(refusal) = refusal {
+                        return Err(refusal);
+                    }
+                    if ingresses.is_empty()
+                        || ingresses.iter().any(|ingress| ingress.status != "connected")
+                    {
+                        return Err("WireGuard: no connected session after foreground refresh".into());
+                    }
+                }
+            }
+            let current = fabric.resume_ticket();
+            if current & !1 != ticket & !1 {
+                return Err("WireGuard: foreground attempt superseded".into());
+            }
+            Ok(())
+        }
+        .await;
+        if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
+            break;
+        }
+        if first_pending {
+            let _ = first.send(Some(result.clone()));
+            first_pending = false;
+        }
+        match result {
+            Ok(()) => {
+                let (status, _, _) = fabric.view(&id);
+                tracing::info!(gateway = %id, status = status.as_deref().unwrap_or("unconfigured"), "gateway transport after foreground attempt");
+                crate::gateway::resync_roster_polls(&app, &state);
+                crate::resync_rostered_devserver_polls(&state);
+                state.devserver_feed.ping_now();
+                let (_, ingresses, _) = fabric.view(&id);
+                if !fabric.can_refresh_tunnels()
+                    || !fabric.is_configured(&id)
+                    || (!ingresses.is_empty()
+                        && ingresses
+                            .iter()
+                            .all(|ingress| ingress.status == "connected"))
+                {
+                    if !cancel.is_cancelled() && fabric.resume_ticket() & 1 == 0 {
+                        crate::refresh_launcher(&app, &state);
+                        emit_recovery_state(
+                            &app,
+                            &state,
+                            RecoveryPhase::Ready,
+                            RecoveryImpact::Gateway(&id),
+                            None,
+                            false,
+                        );
+                    }
+                    tracing::info!(gateway = %id, "gateway foreground recovery ready");
+                    break;
+                }
+                if !cancel.is_cancelled() && fabric.resume_ticket() & 1 == 0 {
+                    emit_recovery_state(
+                        &app,
+                        &state,
+                        RecoveryPhase::Connecting,
+                        RecoveryImpact::Gateway(&id),
+                        None,
+                        false,
+                    );
+                }
+                delay = Duration::from_secs(10);
+            }
+            Err(error) => {
+                tracing::warn!(gateway = %id, %error, "gateway foreground recovery retry scheduled");
+                if !cancel.is_cancelled() && fabric.resume_ticket() & 1 == 0 {
+                    emit_recovery_state(
+                        &app,
+                        &state,
+                        RecoveryPhase::Retrying,
+                        RecoveryImpact::Gateway(&id),
+                        Some(&error),
+                        false,
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
+    }
+    if first_pending {
+        let _ = first.send(Some(Err("WireGuard: foreground attempt superseded".into())));
     }
 }
 
@@ -432,9 +776,8 @@ pub(crate) async fn resume_wireguard(
 #[derive(Clone, Copy, Debug)]
 pub struct ResumeTicket(Option<u64>);
 
-/// Whether the current foreground recovery barrier completed. A failed
-/// gateway recovery finishes the barrier with that gateway still parked;
-/// only `Superseded` marks a stale transition that cannot release a callback.
+/// Whether the current foreground recovery barrier completed. Gateway
+/// attempts continue independently after the listeners and global resume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeOutcome {
     Complete,
@@ -447,6 +790,18 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
+    {
+        let mut epoch = state.launcher_proof_epoch.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        state
+            .mobile_suspended
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .launcher_origin_proved
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    state.recovery_now.lock().unwrap().clear();
+    state.cancel_recovery_jobs();
     if let Some(fabric) = state.gateway_manager.fabric.get() {
         fabric.suspend();
     }
@@ -471,9 +826,8 @@ pub fn foreground_resume_ticket<R: tauri::Runtime>(
     ))
 }
 
-/// Wait for WireGuard reconciliation and foreground poll resync. A stale
-/// generation returns `Superseded`; `RecoveryFailed` completes the barrier
-/// while reporting that one or more protected gateways remain parked.
+/// Release the global suspension and foreground polls after listener proof.
+/// Gateway workers continue independently and report their own events.
 pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     ticket: ResumeTicket,
@@ -484,6 +838,415 @@ pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     Ok(complete_foreground_resume(app, &state, ticket.0).await)
 }
 
+/// Retry the current page's listener and gateway path. Calls for the same
+/// page scope join one run; other scopes proceed after listener proof.
+#[tauri::command]
+pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    state: tauri::State<'_, Arc<crate::AppState>>,
+) -> Result<RecoveryCommandResult, String> {
+    let state = Arc::clone(state.inner());
+    let scope = recovery_scope_for_window(&window, &state)?;
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .gateway_manager
+            .fabric
+            .get()
+            .is_some_and(|fabric| fabric.resume_ticket() & 1 != 0)
+    {
+        return Err("mobile recovery is unavailable while the app is suspended".into());
+    }
+    let mut answer = {
+        let mut slots = state.recovery_now.lock().unwrap();
+        slots.retain(|_, active| {
+            (active.answer.borrow().is_none() && active.answer.has_changed().is_ok())
+                || active
+                    .finished
+                    .get()
+                    .is_some_and(|at| at.elapsed() < RECOVERY_COMMAND_COOLDOWN)
+        });
+        if let Some(active) = slots.get(&scope) {
+            if let Some(result) = active.answer.borrow().as_ref() {
+                return match result {
+                    Ok(_) => Ok(RecoveryCommandResult::too_soon()),
+                    Err(error) => Err(error.clone()),
+                };
+            }
+            active.answer.clone()
+        } else {
+            let (send, receive) = watch::channel(None);
+            let finished = Arc::new(OnceLock::new());
+            slots.insert(
+                scope.clone(),
+                RecoveryInvocation {
+                    finished: Arc::clone(&finished),
+                    answer: receive.clone(),
+                },
+            );
+            let app = app.clone();
+            let state = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                #[cfg(test)]
+                {
+                    state
+                        .recovery_runs
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let gate = state.recovery_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                }
+                let ticket = state
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .map(|fabric| fabric.resume_ticket());
+                if state
+                    .mobile_suspended
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || ticket.is_some_and(|ticket| ticket & 1 != 0)
+                {
+                    let _ = finished.set(std::time::Instant::now());
+                    let _ = send.send(Some(Err(
+                        "mobile recovery is unavailable while the app is suspended".into(),
+                    )));
+                    return;
+                }
+                match &scope {
+                    RecoveryScope::All => {}
+                    RecoveryScope::Gateway(id) => state.cancel_recovery_gateway(id),
+                    RecoveryScope::ListenersOnly(_) => {}
+                }
+                let result = tokio::time::timeout(Duration::from_secs(30), async {
+                    match complete_foreground_resume_scoped(&app, &state, ticket, &scope).await {
+                        ResumeOutcome::Complete => {}
+                        ResumeOutcome::Superseded => {
+                            return Err(
+                                "mobile recovery was superseded by another background transition"
+                                    .into(),
+                            );
+                        }
+                        ResumeOutcome::RecoveryFailed(error) => return Err(error),
+                    }
+                    if let RecoveryScope::Gateway(id) = &scope {
+                        wait_gateway_first_attempt(&state, id, ticket).await?;
+                    }
+                    Ok(RecoveryCommandResult::recovered())
+                })
+                .await
+                .unwrap_or_else(|_| Err("mobile recovery timed out after 30 seconds".into()));
+                let _ = finished.set(std::time::Instant::now());
+                let _ = send.send(Some(result));
+            });
+            receive
+        }
+    };
+    while answer.borrow().is_none() {
+        answer
+            .changed()
+            .await
+            .map_err(|_| "mobile recovery stopped without an answer".to_string())?;
+    }
+    let result = answer.borrow().clone().expect("recovery answer is set");
+    result
+}
+
+async fn wait_gateway_first_attempt(
+    state: &crate::AppState,
+    id: &str,
+    ticket: Option<u64>,
+) -> Result<(), String> {
+    let Some(fabric) = state.gateway_manager.fabric.get() else {
+        return Ok(());
+    };
+    let mut first = {
+        let jobs = state.recovery_jobs.lock().unwrap();
+        let job = jobs
+            .get(id)
+            .filter(|job| Some(job.generation) == ticket)
+            .ok_or("this gateway has no foreground recovery attempt")?;
+        job.first.clone()
+    };
+    loop {
+        if let Some(answer) = first.borrow().clone() {
+            if fabric.resume_ticket() != ticket.unwrap_or_default() {
+                return Err(
+                    "mobile recovery was superseded by another background transition".into(),
+                );
+            }
+            return answer;
+        }
+        first
+            .changed()
+            .await
+            .map_err(|_| "gateway recovery stopped without an answer".to_string())?;
+    }
+}
+
+fn recovery_scope_for_window<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &crate::AppState,
+) -> Result<RecoveryScope, String> {
+    if window.label() != "main" {
+        return Err("mobile recovery requires the main window".into());
+    }
+    // Tauri grants the invoking frame's origin, but exposes the current
+    // WebView URL here; a queued old-frame call can only affect the page now
+    // selected in this single WebView.
+    let current = window
+        .url()
+        .map_err(|error| format!("reading window URL: {error}"))?;
+    if crate::is_loopback_launcher_page(state, &current) {
+        return Ok(RecoveryScope::All);
+    }
+    let origin = current.origin().ascii_serialization();
+    let id = state
+        .last_remote_origin
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|(known, id)| (known == &origin).then(|| id.clone()))
+        .ok_or("mobile recovery requires the currently selected remote origin")?;
+    Ok(crate::gateway::parse_synthesized_id(&id)
+        .map(|(gateway, _, _)| RecoveryScope::Gateway(gateway))
+        .unwrap_or(RecoveryScope::ListenersOnly(origin)))
+}
+
+fn listener_probe_failed(proof: &std::io::Result<bool>) -> bool {
+    matches!(proof, Ok(false))
+        || matches!(proof, Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset))
+}
+
+fn embedded_probe_failed(proof: &std::io::Result<bool>) -> bool {
+    !matches!(proof, Ok(true))
+        && !matches!(proof, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+pub(crate) async fn restart_listeners<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+) -> Result<(), String> {
+    let proof_epoch = *state.launcher_proof_epoch.lock().unwrap();
+    #[cfg(test)]
+    state.listener_probe_started.notify_one();
+    let _owner = state.listener_recovery_lock.lock().await;
+    let proxy = state.gateway_manager.fabric.get();
+    let embedded = state.embedded().filter(|server| server.listener_started());
+    let proxy_proof = match proxy {
+        Some(fabric) if fabric.can_probe_proxy_listener() => fabric.probe_proxy_listener().await,
+        None => Ok(true),
+        Some(_) => Ok(true),
+    };
+    let embedded_proof = match embedded {
+        Some(server) => server.probe_listener().await,
+        None => Ok(true),
+    };
+    let proxy_failed = listener_probe_failed(&proxy_proof);
+    let embedded_failed = embedded_probe_failed(&embedded_proof);
+    let proxy_unsafe = proxy_failed
+        || matches!(&proxy_proof, Err(error) if error.kind() != std::io::ErrorKind::WouldBlock);
+    let embedded_unsafe = embedded_failed;
+    if !matches!(&embedded_proof, Ok(true)) {
+        state
+            .launcher_origin_proved
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    if proxy_unsafe || embedded_unsafe {
+        park_for_listener_failure(app, state, proxy_unsafe);
+    }
+    if proxy_failed || embedded_failed {
+        let mut last = state.last_listener_restart.lock().unwrap();
+        if (proxy_failed
+            && last
+                .0
+                .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN))
+            || (embedded_failed
+                && last
+                    .1
+                    .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN))
+        {
+            return Err("mobile listener recovery is already retrying".into());
+        }
+        let now = std::time::Instant::now();
+        if proxy_failed {
+            last.0 = Some(now);
+        }
+        if embedded_failed {
+            last.1 = Some(now);
+        }
+    }
+    let proxy_result = match (proxy, proxy_proof) {
+        (Some(_), Ok(true)) => Ok(()),
+        (Some(fabric), _) if proxy_failed => match fabric.restart_proxy_listener().await {
+            Ok(()) => match fabric.probe_proxy_listener().await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("WireGuard: proxy listener identity is still unproven".into()),
+                Err(error) => Err(error.to_string()),
+            },
+            Err(error) => Err(error),
+        },
+        (Some(_), Err(error)) => Err(format!(
+            "WireGuard: proxy listener identity is unknown: {error}"
+        )),
+        (Some(_), Ok(false)) => unreachable!("failed proof restarts"),
+        (None, _) => Ok(()),
+    };
+    let embedded_result = match (embedded, embedded_proof) {
+        (Some(_), Ok(true)) => Ok(()),
+        (Some(server), _) if embedded_failed => match server.restart_listener().await {
+            Ok(()) => match server.probe_listener().await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("embedded listener identity is still unproven".into()),
+                Err(error) => Err(error.to_string()),
+            },
+            Err(error) => Err(error),
+        },
+        (Some(_), Err(error)) => Err(format!("embedded listener identity is unknown: {error}")),
+        (Some(_), Ok(false)) => unreachable!("failed proof restarts"),
+        (None, _) => Ok(()),
+    };
+    match (proxy_result, embedded_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(proxy), Ok(())) => Err(proxy),
+        (Ok(()), Err(embedded)) => Err(embedded),
+        (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
+    }?;
+    {
+        let epoch = state.launcher_proof_epoch.lock().unwrap();
+        if *epoch != proof_epoch {
+            return Err("mobile listener proof was superseded by a background transition".into());
+        }
+        state
+            .launcher_origin_proved
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    if state
+        .computers_error_page
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            navigate_main_to_launcher(&window, state)?;
+        }
+    }
+    let replaced = proxy_failed || embedded_failed;
+    emit_recovery_state(
+        app,
+        state,
+        RecoveryPhase::ListenersReady,
+        RecoveryImpact::Listeners {
+            proxy: proxy_failed,
+            embedded: embedded_failed,
+        },
+        None,
+        replaced,
+    );
+    Ok(())
+}
+
+fn park_for_listener_failure<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+    proxy_unsafe: bool,
+) {
+    if let Some(server) = state.embedded() {
+        server.rotate_launcher_bearer();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let remote_page = window
+            .url()
+            .is_ok_and(|url| crate::is_remote_devserver_page(state, &url));
+        if proxy_unsafe || !remote_page {
+            crate::show_computers_unavailable(&window, state);
+        }
+    }
+}
+
+fn retry_listeners<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+) {
+    let generation = ticket.unwrap_or(0);
+    let cancel = {
+        let mut slot = state.listener_recovery.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|(old, cancel)| *old == generation && !cancel.is_cancelled())
+        {
+            return;
+        }
+        if let Some((_, old)) = slot.take() {
+            old.cancel();
+        }
+        let cancel = CancellationToken::new();
+        *slot = Some((generation, cancel.clone()));
+        cancel
+    };
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        let mut delay = RECOVERY_INITIAL_BACKOFF;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if cancel.is_cancelled()
+                || state
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .is_some_and(|fabric| fabric.resume_ticket() & !1 != generation & !1)
+            {
+                break;
+            }
+            match restart_listeners(&app, &state).await {
+                Ok(()) if !cancel.is_cancelled() => {
+                    let outcome = complete_foreground_resume(&app, &state, ticket).await;
+                    if matches!(outcome, ResumeOutcome::Superseded)
+                        || !state
+                            .computers_error_page
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
+                }
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "mobile loopback listeners still unavailable");
+                    if !cancel.is_cancelled() {
+                        emit_recovery_state(
+                            &app,
+                            &state,
+                            RecoveryPhase::Retrying,
+                            RecoveryImpact::CurrentPage,
+                            Some(&error),
+                            false,
+                        );
+                    }
+                    delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn schedule_listener_recovery<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(state) = app.try_state::<Arc<crate::AppState>>() else {
+        return;
+    };
+    let ticket = state
+        .gateway_manager
+        .fabric
+        .get()
+        .map(|fabric| fabric.resume_ticket());
+    retry_listeners(app, state.inner(), ticket);
+}
+
 /// Complete the foreground lifecycle transition: reconcile WireGuard gateways,
 /// release the global suspend epoch if still current, and immediately resync
 /// gateway roster and connected-devserver polls.
@@ -492,7 +1255,30 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     state: &Arc<crate::AppState>,
     ticket: Option<u64>,
 ) -> ResumeOutcome {
-    let ready = resume_wireguard(state, ticket).await;
+    complete_foreground_resume_scoped(app, state, ticket, &RecoveryScope::All).await
+}
+
+async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+    scope: &RecoveryScope,
+) -> ResumeOutcome {
+    if let Err(error) = restart_listeners(app, state).await {
+        crate::gateway::set_roster_poll_suspended(state, true);
+        state.devserver_feed.set_focused(false);
+        retry_listeners(app, state, ticket);
+        emit_recovery_state(
+            app,
+            state,
+            RecoveryPhase::Retrying,
+            RecoveryImpact::CurrentPage,
+            Some(&error),
+            false,
+        );
+        return ResumeOutcome::RecoveryFailed(error);
+    }
+    state.cancel_listener_recovery();
     if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
         if fabric.resume_ticket() != ticket {
             return ResumeOutcome::Superseded;
@@ -501,14 +1287,42 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
             return ResumeOutcome::Superseded;
         }
     }
-    if let Err(error) = &ready {
-        tracing::warn!(%error, "foreground WireGuard access remains parked");
-    }
+    state
+        .mobile_suspended
+        .store(false, std::sync::atomic::Ordering::Release);
+    let recovery = start_wireguard_recovery_scoped(app, state, ticket, scope);
     // Public identity polling also serves gateways without WireGuard.
     crate::gateway::set_roster_poll_suspended(state, false);
     state.devserver_feed.set_focused(true);
     crate::gateway::resync_roster_polls(app, state);
     crate::resync_rostered_devserver_polls(state);
+    emit_recovery_state(
+        app,
+        state,
+        RecoveryPhase::Connecting,
+        RecoveryImpact::CurrentPage,
+        None,
+        false,
+    );
+    let ready = recovery.map(|_| ());
+    if let (Some(fabric), Some(ticket)) = (state.gateway_manager.fabric.get(), ticket) {
+        if fabric.resume_ticket() & !1 != ticket & !1 {
+            return ResumeOutcome::Superseded;
+        }
+    }
+    if let Err(error) = &ready {
+        tracing::warn!(%error, "foreground WireGuard recovery could not start");
+    }
+    if let Err(error) = &ready {
+        emit_recovery_state(
+            app,
+            state,
+            RecoveryPhase::Retrying,
+            RecoveryImpact::CurrentPage,
+            Some(error),
+            false,
+        );
+    }
     match ready {
         Ok(()) => ResumeOutcome::Complete,
         Err(error) => ResumeOutcome::RecoveryFailed(error),
@@ -518,6 +1332,1389 @@ pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_events_have_the_full_field_set_in_every_phase() {
+        let expected = std::collections::BTreeSet::from([
+            "phase",
+            "sequence",
+            "affectsCurrentPage",
+            "gatewayId",
+            "error",
+            "replaced",
+        ]);
+        for phase in [
+            RecoveryPhase::Connecting,
+            RecoveryPhase::Retrying,
+            RecoveryPhase::ListenersReady,
+            RecoveryPhase::Ready,
+        ] {
+            let event = recovery_event(phase, 7, RecoveryImpact::CurrentPage, false, None, false);
+            let keys = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(keys, expected, "{}", phase.as_str());
+            assert_eq!(event["phase"], phase.as_str());
+            assert_eq!(event["sequence"], 7);
+            assert!(event["gatewayId"].is_null());
+            assert!(event["error"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_events_arrive_in_sequence_order() {
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("mobile-recovery-state", move |event| {
+            let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let _ = tx.send(value["sequence"].as_u64().unwrap());
+        });
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let app = app.handle().clone();
+            let state = Arc::clone(&state);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                emit_recovery_state(
+                    &app,
+                    &state,
+                    RecoveryPhase::Connecting,
+                    RecoveryImpact::CurrentPage,
+                    None,
+                    false,
+                );
+            }));
+        }
+        barrier.wait().await;
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            [rx.recv().await.unwrap(), rx.recv().await.unwrap()]
+        })
+        .await
+        .expect("both recovery events arrive");
+        assert_eq!(received, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn recover_now_coalesces_concurrent_invokes() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *state.recovery_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote = "https://alice--aaaa.proxy.example/notes";
+        let window = crate::runtime_capability::tests::window_at(&app, "main", remote);
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://alice--aaaa.proxy.example".into(),
+            "direct-devserver".into(),
+        ));
+        app.manage(Arc::clone(&state));
+        let release = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while state.recovery_runs.load(Ordering::Relaxed) == 0 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "recovery worker did not start"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gate.notify_one();
+            }
+        });
+        let (first, second, released) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                mobile_recover_connection(app.handle().clone(), window.clone(), app.state()),
+                mobile_recover_connection(app.handle().clone(), window.clone(), app.state()),
+                release,
+            )
+        })
+        .await
+        .expect("coalesced recovery calls must finish together");
+        released.unwrap();
+        assert_eq!(first, Ok(RecoveryCommandResult::recovered()));
+        assert_eq!(second, Ok(RecoveryCommandResult::recovered()));
+        assert_eq!(
+            serde_json::to_value(RecoveryCommandResult::recovered()).unwrap(),
+            serde_json::json!({"outcome":"recovered"})
+        );
+        assert_eq!(
+            serde_json::to_value(RecoveryCommandResult::too_soon()).unwrap(),
+            serde_json::json!({"outcome":"tooSoon"})
+        );
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window, app.state()).await,
+            Ok(RecoveryCommandResult::too_soon())
+        );
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn different_page_scopes_recover_while_the_first_is_in_flight() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *state.recovery_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let first_url = "https://first.example.test/page";
+        let second_url = "https://second.example.test/page";
+        let window = crate::runtime_capability::tests::window_at(&app, "main", first_url);
+        *state.last_remote_origin.lock().unwrap() =
+            Some(("https://first.example.test".into(), "direct-first".into()));
+        app.manage(Arc::clone(&state));
+
+        let first = mobile_recover_connection(app.handle().clone(), window.clone(), app.state());
+        let second = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while state.recovery_runs.load(Ordering::Acquire) < 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "first recovery never started"
+                );
+                tokio::task::yield_now().await;
+            }
+            window.navigate(second_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some(("https://second.example.test".into(), "direct-second".into()));
+            let second = mobile_recover_connection(app.handle().clone(), window, app.state());
+            let release = async {
+                while state.recovery_runs.load(Ordering::Acquire) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "second scope was blocked"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                gate.notify_one();
+                gate.notify_one();
+            };
+            let (answer, ()) = tokio::join!(second, release);
+            answer
+        };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("both independent scopes must finish");
+        assert_eq!(first, Ok(RecoveryCommandResult::recovered()));
+        assert_eq!(second, Ok(RecoveryCommandResult::recovered()));
+        assert_eq!(state.recovery_runs.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn launcher_recovery_keeps_another_pages_gateway_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let window = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let (_send, first) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-other".into(),
+            RecoveryJob {
+                generation: 0,
+                cancel: cancel.clone(),
+                first,
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        app.manage(Arc::clone(&state));
+
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window, app.state()).await,
+            Ok(RecoveryCommandResult::recovered())
+        );
+        assert!(!cancel.is_cancelled());
+        assert!(state.recovery_jobs.lock().unwrap().contains_key("gw-other"));
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn finished_gateway_worker_is_replaced_within_the_same_foreground() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let mut config = store.lock().unwrap().get().unwrap();
+        config.gateways.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"gw-finished",
+                "url":"https://example.test",
+                "enabled":true
+            }))
+            .unwrap(),
+        );
+        store.lock().unwrap().save(&config).unwrap();
+        let old_cancel = CancellationToken::new();
+        let (_, first) = watch::channel(None);
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-finished".into(),
+            RecoveryJob {
+                generation: fabric.resume_ticket(),
+                cancel: old_cancel.clone(),
+                first,
+                finished: Arc::new(AtomicBool::new(true)),
+            },
+        );
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        start_wireguard_recovery(app.handle(), &state, Some(fabric.resume_ticket())).unwrap();
+        assert!(old_cancel.is_cancelled());
+        assert!(!state
+            .recovery_jobs
+            .lock()
+            .unwrap()
+            .get("gw-finished")
+            .unwrap()
+            .cancel
+            .is_cancelled());
+        let (mut first, finished) = {
+            let jobs = state.recovery_jobs.lock().unwrap();
+            let job = jobs.get("gw-finished").unwrap();
+            (job.first.clone(), Arc::clone(&job.finished))
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.borrow().is_none() {
+                first.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the replacement worker reaches its first attempt");
+        state.cancel_recovery_jobs();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real worker marks its exit after cancellation");
+    }
+
+    #[tokio::test]
+    async fn failed_recover_now_retries_and_success_cache_ends_on_suspend() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let window = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://alice--aaaa.proxy.example/notes",
+        );
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://alice--aaaa.proxy.example".into(),
+            "direct-devserver".into(),
+        ));
+        *state.resume_error.lock().unwrap() = Some("transient".into());
+        app.manage(Arc::clone(&state));
+        assert!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
+                .await
+                .unwrap_err()
+                .contains("transient")
+        );
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state()).await,
+            Err("transient".into())
+        );
+        *state.resume_error.lock().unwrap() = None;
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state()).await,
+            Err("transient".into()),
+            "a failed answer remains an error throughout the command limit"
+        );
+        suspend_mobile(app.handle()).unwrap();
+        assert!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
+                .await
+                .unwrap_err()
+                .contains("suspended")
+        );
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            complete_foreground_resume(app.handle(), &state, None).await,
+            ResumeOutcome::Complete
+        );
+        mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state()).await,
+            Ok(RecoveryCommandResult::too_soon()),
+            "only a successful run is a resolved tooSoon answer"
+        );
+        suspend_mobile(app.handle()).unwrap();
+        assert_eq!(
+            complete_foreground_resume(app.handle(), &state, None).await,
+            ResumeOutcome::Complete
+        );
+        mobile_recover_connection(app.handle().clone(), window, app.state())
+            .await
+            .unwrap();
+        assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn remote_recovery_is_scoped_to_selected_gateway_and_refuses_stale_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let first = "https://alice--aaaa.proxy.example/notes";
+        let second = "https://bob--bbbb.proxy.example/notes";
+        let window = crate::runtime_capability::tests::window_at(&app, "main", first);
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://alice--aaaa.proxy.example".into(),
+            "gw:aaaa:alice:devserver".into(),
+        ));
+        assert!(matches!(
+            recovery_scope_for_window(&window, &state),
+            Ok(RecoveryScope::Gateway(id)) if id == "gw-aaaa"
+        ));
+
+        let (first_tx, first_rx) = watch::channel(None);
+        let first_cancel = CancellationToken::new();
+        let second_cancel = CancellationToken::new();
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-aaaa".into(),
+            RecoveryJob {
+                generation: 0,
+                cancel: first_cancel.clone(),
+                first: first_rx.clone(),
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-bbbb".into(),
+            RecoveryJob {
+                generation: 0,
+                cancel: second_cancel.clone(),
+                first: first_rx,
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let _ = first_tx;
+        app.manage(Arc::clone(&state));
+        mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
+            .await
+            .unwrap();
+        assert!(first_cancel.is_cancelled());
+        assert!(!second_cancel.is_cancelled());
+        assert!(state.recovery_jobs.lock().unwrap().contains_key("gw-bbbb"));
+
+        window.navigate(second.parse().unwrap()).unwrap();
+        assert!(recovery_scope_for_window(&window, &state).is_err());
+        assert!(
+            mobile_recover_connection(app.handle().clone(), window.clone(), app.state())
+                .await
+                .unwrap_err()
+                .contains("currently selected remote origin")
+        );
+        assert!(!second_cancel.is_cancelled());
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://bob--bbbb.proxy.example".into(),
+            "gw:bbbb:bob:devserver".into(),
+        ));
+        assert!(matches!(
+            recovery_scope_for_window(&window, &state),
+            Ok(RecoveryScope::Gateway(id)) if id == "gw-bbbb"
+        ));
+        assert_eq!(
+            mobile_recover_connection(app.handle().clone(), window, app.state()).await,
+            Ok(RecoveryCommandResult::recovered())
+        );
+        assert!(second_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn listener_port_collision_retries_until_same_origin_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let library = chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(library).await;
+        let addr = embedded.addr();
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "already installed")
+            .unwrap();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let blocker = crate::embedded::bind_test_port_with_retry(addr).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        // A failed listener proof must answer before gateway recovery starts.
+        *state.resume_error.lock().unwrap() = Some("gateway recovery ran first".into());
+        let outcome = complete_mobile_foreground_resume(
+            app.handle(),
+            foreground_resume_ticket(app.handle()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error.contains("cannot be rebound"))
+        );
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        drop(blocker);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                drop(stream);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener retry did not reclaim its original port"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.embedded().unwrap().addr(), addr);
+        suspend_mobile(app.handle()).unwrap();
+        assert!(state.listener_recovery.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn healthy_embedded_listener_is_proved_without_replacement() {
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
+        let before = state.embedded().unwrap().listener_task_id();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("mobile-recovery-state", move |event| {
+            let _ =
+                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        let (first, second) = tokio::join!(
+            complete_foreground_resume(app.handle(), &state, None),
+            complete_foreground_resume(app.handle(), &state, None),
+        );
+        assert_eq!(first, ResumeOutcome::Complete);
+        assert_eq!(second, ResumeOutcome::Complete);
+        assert_eq!(state.embedded().unwrap().listener_task_id(), before);
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.last_listener_restart.lock().unwrap(), (None, None));
+        let mut previous = 0;
+        let mut ready = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ready.len() < 2 {
+                let event = events_rx.recv().await.unwrap();
+                let sequence = event["sequence"].as_u64().unwrap();
+                assert!(
+                    sequence > previous,
+                    "recovery events must be ordered for the page"
+                );
+                previous = sequence;
+                if event["phase"] == "listeners-ready" {
+                    ready.push(event);
+                }
+            }
+        })
+        .await
+        .expect("both listener proofs must report readiness");
+        for event in &ready {
+            assert_eq!(event["phase"], "listeners-ready");
+            assert_eq!(event["replaced"], false);
+            assert_eq!(event["affectsCurrentPage"], false);
+            assert!(event["gatewayId"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn release_seams_leave_the_page_live_after_a_foreground_wake() {
+        use std::sync::atomic::Ordering;
+
+        for launcher in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(crate::AppState::with_store(store));
+            let fabric = crate::wireguard::tests::fabric().await;
+            fabric.release_seams.store(true, Ordering::Release);
+            state
+                .gateway_manager
+                .fabric
+                .set(Arc::clone(&fabric))
+                .ok()
+                .unwrap();
+            let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+                chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+            )
+            .await;
+            state
+                .embedded
+                .set(embedded)
+                .map_err(|_| "installed")
+                .unwrap();
+            let home = mobile_launcher_url(&state).unwrap();
+            let page = if launcher {
+                home.clone()
+            } else {
+                "https://example.test/notes".parse().unwrap()
+            };
+            let original_bearer = state.embedded().unwrap().launcher_token();
+            let app = crate::runtime_capability::tests::mock_mobile_app();
+            let main = crate::runtime_capability::tests::window_at(&app, "main", page.as_str());
+            app.manage(Arc::clone(&state));
+
+            suspend_mobile(app.handle()).unwrap();
+            assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+            let ticket = foreground_resume_ticket(app.handle()).unwrap();
+            assert_eq!(
+                complete_mobile_foreground_resume(app.handle(), ticket)
+                    .await
+                    .unwrap(),
+                ResumeOutcome::Complete
+            );
+            assert_eq!(main.url().unwrap(), page);
+            assert_eq!(state.embedded().unwrap().launcher_token(), original_bearer);
+            assert!(!state.computers_error_page.load(Ordering::Acquire));
+            assert!(!state.mobile_suspended.load(Ordering::Acquire));
+            assert!(state.launcher_origin_proved.load(Ordering::Acquire));
+            assert!(!fabric.can_probe_proxy_listener());
+            assert!(!fabric.can_refresh_tunnels());
+            assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
+            assert_eq!(fabric.refresh_gateway("absent-operation").await, Ok(()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn release_seams_ready_does_not_require_a_tunnel_handshake() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        fabric.release_seams.store(true, Ordering::Release);
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let conf = dir.path().join("gw.conf");
+        let private = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let peer = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        std::fs::write(
+            &conf,
+            format!("[Interface]\nPrivateKey = {private}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id":"gw-release-seam",
+            "url":"https://status.example.test",
+            "enabled":true,
+        }))
+        .unwrap();
+        gateway.wireguard = Some(conf);
+        gateway.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gateway.wireguard_protection = crate::wireguard::prepare(&gateway).protection;
+        let mut config = store.lock().unwrap().get().unwrap();
+        config.gateways.push(gateway);
+        store.lock().unwrap().save(&config).unwrap();
+        crate::wireguard::reconcile_saved(&state, "gw-release-seam").unwrap();
+        fabric.settled().await.unwrap();
+        assert!(fabric
+            .view("gw-release-seam")
+            .1
+            .iter()
+            .any(|ingress| ingress.status != "connected"));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let home = mobile_launcher_url(&state).unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("mobile-recovery-state", move |event| {
+            let _ =
+                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        suspend_mobile(app.handle()).unwrap();
+        let ticket = foreground_resume_ticket(app.handle()).unwrap();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Complete
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = events_rx.recv().await.unwrap();
+                if event["gatewayId"] == "gw-release-seam" && event["phase"] == "ready" {
+                    assert_eq!(event["replaced"], false);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("unchecked tunnel does not stall application recovery");
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
+        assert!(fabric
+            .view("gw-release-seam")
+            .1
+            .iter()
+            .any(|ingress| ingress.status != "connected"));
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn late_listener_proof_does_not_reprove_a_suspended_launcher() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote: url::Url = "https://example.test/notes".parse().unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        *state.main_url.lock().unwrap() = Some(remote.clone());
+        app.manage(Arc::clone(&state));
+
+        // Queue the proof before suspension, then let it settle afterward.
+        let proof_lock = state.listener_recovery_lock.lock().await;
+        let proof_started = state.listener_probe_started.notified();
+        let app_for_probe = app.handle().clone();
+        let state_for_probe = Arc::clone(&state);
+        let late =
+            tokio::spawn(async move { restart_listeners(&app_for_probe, &state_for_probe).await });
+        proof_started.await;
+        suspend_mobile(app.handle()).unwrap();
+        drop(proof_lock);
+        let _ = tokio::time::timeout(Duration::from_secs(2), late)
+            .await
+            .expect("the late proof settles")
+            .unwrap();
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+
+        let server = state.embedded().unwrap();
+        let addr = server.addr();
+        server.stop_listener_for_test().await;
+        let holder = crate::embedded::bind_test_port_with_retry(addr).unwrap();
+        crate::back_to_computers(app.handle());
+        assert_eq!(main.url().unwrap(), remote);
+        drop(holder);
+    }
+
+    #[tokio::test]
+    async fn every_unsafe_embedded_probe_error_rotates_and_rebinds() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::Ordering;
+
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::Other,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(crate::AppState::with_store(store));
+            let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+                chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+            )
+            .await;
+            state
+                .embedded
+                .set(embedded)
+                .map_err(|_| "installed")
+                .unwrap();
+            let server = state.embedded().unwrap();
+            let bearer = server.launcher_token();
+            server.fail_next_probe_for_test(kind);
+            let app = crate::runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            restart_listeners(app.handle(), &state).await.unwrap();
+            assert_ne!(server.launcher_token(), bearer, "{kind:?}");
+            assert!(
+                state.last_listener_restart.lock().unwrap().1.is_some(),
+                "{kind:?}"
+            );
+            assert!(
+                state.launcher_origin_proved.load(Ordering::Acquire),
+                "{kind:?}"
+            );
+            assert!(server.probe_listener().await.unwrap(), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_would_block_is_unknown_without_a_rebind() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let bearer = server.launcher_token();
+        server.fail_next_probe_for_test(ErrorKind::WouldBlock);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        assert!(restart_listeners(app.handle(), &state).await.is_err());
+        assert_eq!(server.launcher_token(), bearer);
+        assert!(state.last_listener_restart.lock().unwrap().1.is_none());
+        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn foreign_embedded_port_that_accepts_and_closes_is_rebound_or_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let old_bearer = server.launcher_token();
+        let home = mobile_launcher_url(&state).unwrap();
+        let addr = server.addr();
+        server.stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::from_std(
+            crate::embedded::bind_test_port_with_retry(addr).unwrap(),
+        )
+        .unwrap();
+        let holder = tokio::spawn(async move {
+            while let Ok((socket, _)) = fake.accept().await {
+                drop(socket);
+            }
+        });
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        let outcome = complete_foreground_resume(app.handle(), &state, None).await;
+        assert!(matches!(outcome, ResumeOutcome::RecoveryFailed(_)));
+        state.cancel_listener_recovery();
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert_ne!(server.launcher_token(), old_bearer);
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        holder.abort();
+        let _ = holder.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_recovery_retries_when_refresh_has_no_connected_session() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let conf = dir.path().join("gw.conf");
+        let private = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let peer = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        std::fs::write(
+            &conf,
+            format!("[Interface]\nPrivateKey = {private}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id":"gw-status",
+            "url":"https://status.example.test",
+            "enabled":true,
+        }))
+        .unwrap();
+        gateway.wireguard = Some(conf);
+        gateway.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gateway.wireguard_protection = crate::wireguard::prepare(&gateway).protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut config = guard.get().unwrap();
+            config.gateways.push(gateway);
+            guard.save(&config).unwrap();
+        }
+        crate::wireguard::reconcile_saved(&state, "gw-status").unwrap();
+        fabric.settled().await.unwrap();
+        assert!(fabric
+            .view("gw-status")
+            .1
+            .iter()
+            .any(|ingress| ingress.status != "connected"));
+
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("mobile-recovery-state", move |event| {
+            let _ =
+                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        start_wireguard_recovery(app.handle(), &state, Some(fabric.resume_ticket())).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = events_rx.recv().await.unwrap();
+                if event["gatewayId"] == "gw-status" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("gateway must report its first status");
+        assert_eq!(event["phase"], "retrying");
+        assert!(event["error"]
+            .as_str()
+            .unwrap()
+            .contains("no connected session"));
+        assert!(event["sequence"].as_u64().unwrap() > 0);
+        state.cancel_recovery_jobs();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_recovery_waits_for_its_gateway_failure() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        fabric
+            .fail_refresh
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .gateway_manager
+            .fabric
+            .set(fabric.clone())
+            .ok()
+            .unwrap();
+        let conf = dir.path().join("gw.conf");
+        let private = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let peer = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        std::fs::write(
+            &conf,
+            format!("[Interface]\nPrivateKey = {private}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-wait",
+            "url": "https://wait.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        gateway.wireguard = Some(conf);
+        gateway.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gateway.wireguard_protection = crate::wireguard::prepare(&gateway).protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut config = guard.get().unwrap();
+            config.gateways.push(gateway);
+            guard.save(&config).unwrap();
+        }
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote = "https://wait.example.test/page";
+        let window = crate::runtime_capability::tests::window_at(&app, "main", remote);
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://wait.example.test".into(),
+            "gw:wait:owner:devserver".into(),
+        ));
+        app.manage(Arc::clone(&state));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            mobile_recover_connection(app.handle().clone(), window, app.state()),
+        )
+        .await
+        .expect("scoped recovery must answer within the first-attempt bound");
+        assert!(result.unwrap_err().contains("test refresh failed"));
+        assert!(
+            fabric
+                .refresh_attempts
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+        );
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn gateway_ready_signals_launcher_library_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": "gw-ready",
+            "url": "https://ready.example.test",
+            "enabled": true,
+        }))
+        .unwrap();
+        {
+            let mut guard = store.lock().unwrap();
+            let mut config = guard.get().unwrap();
+            config.gateways.push(gateway);
+            guard.save(&config).unwrap();
+        }
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(fabric.clone())
+            .ok()
+            .unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        let changed = embedded.library_change_notify();
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let waiter = tokio::spawn(async move { changed.notified().await });
+        tokio::task::yield_now().await;
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let mut attempts =
+            start_wireguard_recovery(app.handle(), &state, Some(fabric.resume_ticket())).unwrap();
+        let mut first = attempts.pop().expect("enabled gateway has a worker");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.borrow().is_none() {
+                first.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("gateway first attempt answers");
+        assert_eq!(first.borrow().clone(), Some(Ok(())));
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("gateway ready re-lists the launcher")
+            .unwrap();
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn embedded_timeout_with_live_accept_task_rotates_and_rebinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let original_bearer = server.launcher_token();
+        let original_url = mobile_launcher_url(&state).unwrap();
+        assert!(server.listener_task_alive());
+        server.fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", original_url.as_str());
+        app.manage(Arc::clone(&state));
+
+        restart_listeners(app.handle(), &state).await.unwrap();
+
+        assert!(server.listener_task_alive());
+        assert!(server.probe_listener().await.unwrap());
+        assert_ne!(server.launcher_token(), original_bearer);
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
+    }
+
+    #[tokio::test]
+    async fn embedded_only_timeout_keeps_remote_page_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let server = state.embedded().unwrap();
+        let original_bearer = server.launcher_token();
+        server.fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote = "https://proxy.example.test/page?lib=lib-example";
+        let main = crate::runtime_capability::tests::window_at(&app, "main", remote);
+        app.manage(Arc::clone(&state));
+
+        restart_listeners(app.handle(), &state).await.unwrap();
+
+        assert_eq!(main.url().unwrap().as_str(), remote);
+        assert_ne!(server.launcher_token(), original_bearer);
+        assert!(!state
+            .computers_error_page
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(server.probe_listener().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn foreign_embedded_port_parks_page_rotates_bearer_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state.gateway_manager.fabric.set(fabric).ok().unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let old = state.embedded().unwrap().launcher_token();
+        let home = mobile_launcher_url(&state).unwrap();
+        let addr = state.embedded().unwrap().addr();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::from_std(
+            crate::embedded::bind_test_port_with_retry(addr).unwrap(),
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let received = Arc::clone(&seen);
+        let impostor = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = fake.accept().await {
+                let mut buf = [0u8; 2048];
+                let read = socket.read(&mut buf).await.unwrap();
+                received
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..read]).into_owned());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(&[0u8; 32]).await.unwrap();
+            }
+        });
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        assert!(matches!(
+            complete_foreground_resume(app.handle(), &state, None).await,
+            ResumeOutcome::RecoveryFailed(_)
+        ));
+        state.cancel_listener_recovery();
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert!(mobile_back_to_computers(main.clone(), app.state())
+            .await
+            .is_err());
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert_ne!(state.embedded().unwrap().launcher_token(), old);
+        assert!(crate::gateway::is_roster_poll_suspended(&state));
+        for request in seen.lock().unwrap().iter() {
+            assert!(!request.contains("Authorization:"));
+            assert!(!request.contains("Cookie:"));
+            assert!(!request.contains(&old));
+        }
+        impostor.abort();
+        let _ = impostor.await;
+        *state.last_listener_restart.lock().unwrap() = (None, None);
+        assert_eq!(
+            complete_foreground_resume(app.handle(), &state, None).await,
+            ResumeOutcome::Complete
+        );
+        let new_home = mobile_launcher_url(&state).unwrap();
+        assert_eq!(main.url().unwrap(), new_home);
+        assert_ne!(new_home, home);
+        assert!(state.embedded().unwrap().probe_listener().await.unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/api/library/devservers"))
+            .bearer_auth(&old)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn silent_foreign_port_is_parked_and_rebind_is_attempted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let old = state.embedded().unwrap().launcher_token();
+        let home = mobile_launcher_url(&state).unwrap();
+        let addr = state.embedded().unwrap().addr();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let fake = tokio::net::TcpListener::from_std(
+            crate::embedded::bind_test_port_with_retry(addr).unwrap(),
+        )
+        .unwrap();
+        let holder = tokio::spawn(async move {
+            let (_socket, _) = fake.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        let outcome = complete_foreground_resume(app.handle(), &state, None).await;
+        assert!(matches!(outcome, ResumeOutcome::RecoveryFailed(_)));
+        state.cancel_listener_recovery();
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert_ne!(state.embedded().unwrap().launcher_token(), old);
+        assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        assert!(!state.embedded().unwrap().listener_task_alive());
+        holder.abort();
+    }
+
+    #[tokio::test]
+    async fn page_recovery_cannot_resume_a_suspended_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let window = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://alice--aaaa.proxy.example/notes",
+        );
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://alice--aaaa.proxy.example".into(),
+            "gw:aaaa:alice:devserver".into(),
+        ));
+        app.manage(Arc::clone(&state));
+        suspend_mobile(app.handle()).unwrap();
+        assert!(
+            mobile_recover_connection(app.handle().clone(), window, app.state())
+                .await
+                .unwrap_err()
+                .contains("suspended")
+        );
+        assert_eq!(fabric.resume_ticket() & 1, 1);
+        assert!(crate::gateway::is_roster_poll_suspended(&state));
+        assert!(state.recovery_now.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn suspend_does_not_cancel_a_worker_registered_after_its_cancel_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let fresh = CancellationToken::new();
+        let fresh_for_hook = fresh.clone();
+        let state_for_hook = Arc::clone(&state);
+        *fabric.on_suspend.lock().unwrap() = Some(Arc::new(move || {
+            let (_, first) = watch::channel(None);
+            state_for_hook.recovery_jobs.lock().unwrap().insert(
+                "new-foreground".into(),
+                RecoveryJob {
+                    generation: 2,
+                    cancel: fresh_for_hook.clone(),
+                    first,
+                    finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+            );
+        }));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        suspend_mobile(app.handle()).unwrap();
+        assert!(
+            !fresh.is_cancelled(),
+            "suspend may cancel only workers it owned before advancing the epoch"
+        );
+        assert!(state
+            .recovery_jobs
+            .lock()
+            .unwrap()
+            .contains_key("new-foreground"));
+        *fabric.on_suspend.lock().unwrap() = None;
+        state.cancel_recovery_jobs();
+    }
 
     #[tokio::test]
     async fn foreground_resume_reports_complete_and_superseded_tickets() {
@@ -1993,6 +4190,7 @@ mod tests {
             },
         );
         let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
         crate::gateway::connect_gateway(
             app.handle().clone(),
             Arc::clone(&state),
@@ -2016,12 +4214,63 @@ mod tests {
             guard.save(&cfg).unwrap();
         }
 
+        let healthy_before = fabric.ingress_instances("gw-healthy");
+        fabric
+            .fail_refresh
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         fabric.suspend();
         crate::gateway::set_roster_poll_suspended(&state, true);
         let hits_before = roster_hits.load(Ordering::Relaxed);
         let ticket = fabric.resume_ticket();
-
-        complete_foreground_resume(app.handle(), &state, Some(ticket)).await;
+        let held = fabric.hold_retirement_for_test("gw-failing");
+        let first_owner = start_wireguard_recovery(app.handle(), &state, Some(ticket)).unwrap();
+        let same_owner = start_wireguard_recovery(app.handle(), &state, Some(ticket)).unwrap();
+        assert_eq!(first_owner.len(), 2);
+        assert!(
+            first_owner
+                .iter()
+                .zip(&same_owner)
+                .all(|(a, b)| a.same_channel(b)),
+            "one foreground generation must keep one worker per gateway"
+        );
+        assert_eq!(state.recovery_jobs.lock().unwrap().len(), 2);
+        let app_for_resume = app.handle().clone();
+        let state_for_resume = Arc::clone(&state);
+        let resume = tokio::spawn(async move {
+            complete_foreground_resume(&app_for_resume, &state_for_resume, Some(ticket)).await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while fabric
+            .require_destination("gw-healthy", "https://box.p1.localtest.me:8080")
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the blocked sibling delayed healthy gateway recovery"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while fabric.refresh_attempts.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "foreground did not attempt an authenticated refresh"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), resume)
+                .await
+                .expect("the foreground barrier must not wait for the held gateway")
+                .unwrap(),
+            ResumeOutcome::Complete
+        );
+        held.cancel();
+        assert_eq!(
+            fabric.ingress_instances("gw-healthy"),
+            healthy_before,
+            "a failed refresh leaves the open ingress in place"
+        );
 
         assert!(
             fabric
@@ -2054,6 +4303,19 @@ mod tests {
             crate::gateway::CascadeReason::UserDisconnect,
         )
         .await;
+        assert!(
+            !state
+                .recovery_jobs
+                .lock()
+                .unwrap()
+                .contains_key("gw-healthy"),
+            "disconnect must cancel its recovery worker"
+        );
+        suspend_mobile(app.handle()).unwrap();
+        assert!(
+            state.recovery_jobs.lock().unwrap().is_empty(),
+            "backgrounding must cancel all remaining recovery workers"
+        );
         crate::auth::test_gateway_pats()
             .lock()
             .unwrap()
@@ -2117,12 +4379,11 @@ mod tests {
         // Interleaved suspend moves the lifecycle epoch past stale_ticket.
         fabric.suspend();
 
-        let err = resume_wireguard(&state, Some(stale_ticket))
-            .await
-            .expect_err("interleaved suspend must cancel resume_gateway");
+        let app = tauri::test::mock_app();
+        let err = start_wireguard_recovery(app.handle(), &state, Some(stale_ticket))
+            .expect_err("interleaved suspend must cancel recovery before scheduling");
         assert!(err.contains("superseded"), "{err}");
 
-        let app = tauri::test::mock_app();
         complete_foreground_resume(app.handle(), &state, Some(stale_ticket)).await;
         assert!(
             state.gateway_manager.is_roster_poll_suspended(),
@@ -2260,12 +4521,21 @@ mod tests {
             guard.save(&cfg).unwrap();
         }
 
-        // Path 1: direct reconcile_saved unparks gw-repair when fabric is not globally suspended.
-        crate::wireguard::reconcile_saved(&state, "gw-repair").unwrap();
-        fabric.settled_gateway("gw-repair").await.unwrap();
+        // The failed foreground attempt owns a retry after the saved config is repaired.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fabric
+            .require_destination("gw-repair", "https://box.p1.localtest.me:8080")
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed foreground recovery was not retried"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         fabric
             .require_destination("gw-repair", "https://box.p1.localtest.me:8080")
-            .expect("repaired gateway must unpark on foreground reconcile_saved");
+            .expect("repaired gateway must unpark on its retry");
 
         // Path 2: fabric.deny clears row.suspended when not globally suspended, and subsequent
         // reconcile_saved unparks gw-deny cleanly.

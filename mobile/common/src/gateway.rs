@@ -2093,6 +2093,7 @@ fn invalidate_gateway(
     gateway_id: &str,
     reason: CascadeReason,
 ) -> GatewayTeardown {
+    state.cancel_recovery_gateway(gateway_id);
     let mut store = state.store.lock().unwrap();
     let mut live = state.gateway_manager.state.lock().unwrap();
     if reason == CascadeReason::UserDisconnect {

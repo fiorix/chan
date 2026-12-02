@@ -142,6 +142,34 @@ pub struct AppState {
     pub(crate) feed_connect_starts: Mutex<Vec<tokio::time::Instant>>,
     #[cfg(test)]
     pub(crate) resume_error: Mutex<Option<String>>,
+    /// One retry worker per gateway and foreground generation.
+    pub(crate) recovery_jobs: Mutex<HashMap<String, crate::mobile_auth::RecoveryJob>>,
+    pub(crate) recovery_now:
+        Mutex<HashMap<crate::mobile_auth::RecoveryScope, crate::mobile_auth::RecoveryInvocation>>,
+    /// Last native reload target and time; another page can reload immediately.
+    pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
+    pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
+    pub(crate) listener_recovery_lock: tokio::sync::Mutex<()>,
+    /// Proxy and embedded restart throttles are independent.
+    pub(crate) last_listener_restart:
+        Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
+    pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
+    pub(crate) launcher_origin_proved: std::sync::atomic::AtomicBool,
+    pub(crate) launcher_proof_epoch: Mutex<u64>,
+    pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) listener_probe_started: tokio::sync::Notify,
+    pub(crate) recovery_event_sequence: std::sync::atomic::AtomicU64,
+    pub(crate) recovery_event_lock: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) recovery_runs: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) recovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    #[cfg(test)]
+    pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
+    pub(crate) teardown_observed_urls:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
     /// poll tasks on disconnect or replacement.
     devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
@@ -184,6 +212,28 @@ impl AppState {
             feed_connect_starts: Mutex::new(Vec::new()),
             #[cfg(test)]
             resume_error: Mutex::new(None),
+            recovery_jobs: Mutex::new(HashMap::new()),
+            recovery_now: Mutex::new(HashMap::new()),
+            last_reload: Mutex::new(None),
+            listener_recovery: Mutex::new(None),
+            listener_recovery_lock: tokio::sync::Mutex::new(()),
+            last_listener_restart: Mutex::new((None, None)),
+            computers_error_page: std::sync::atomic::AtomicBool::new(false),
+            launcher_origin_proved: std::sync::atomic::AtomicBool::new(true),
+            launcher_proof_epoch: Mutex::new(0),
+            mobile_suspended: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            listener_probe_started: tokio::sync::Notify::new(),
+            recovery_event_sequence: std::sync::atomic::AtomicU64::new(0),
+            recovery_event_lock: Mutex::new(()),
+            #[cfg(test)]
+            recovery_runs: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            recovery_gate: Mutex::new(None),
+            #[cfg(test)]
+            reconnect_timeout_for_test: Mutex::new(None),
+            #[cfg(test)]
+            teardown_observed_urls: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
     }
@@ -204,6 +254,25 @@ impl AppState {
     pub(crate) fn cancel_devserver(&self, id: &str) {
         if let Some(token) = self.devserver_cancels.lock().unwrap().remove(id) {
             token.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_recovery_jobs(&self) {
+        for (_, job) in self.recovery_jobs.lock().unwrap().drain() {
+            job.cancel.cancel();
+        }
+        self.cancel_listener_recovery();
+    }
+
+    pub(crate) fn cancel_listener_recovery(&self) {
+        if let Some((_, cancel)) = self.listener_recovery.lock().unwrap().take() {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_recovery_gateway(&self, id: &str) {
+        if let Some(job) = self.recovery_jobs.lock().unwrap().remove(id) {
+            job.cancel.cancel();
         }
     }
 

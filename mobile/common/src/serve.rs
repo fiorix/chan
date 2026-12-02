@@ -1,6 +1,6 @@
 //! Serve helpers the window-ops consumer and the gateway leg share:
-//! the serves-changed event, tenant prefix slugs, and the local
-//! window mint/resolve/open helpers. The single-webview mobile app has no
+//! the serves-changed event, tenant prefix slugs, and remote
+//! window resolve/open helpers. The single-webview mobile app has no
 //! multi-window watcher, retargeting, or geometry persistence.
 
 use std::sync::{Arc, OnceLock};
@@ -37,25 +37,6 @@ pub fn workspace_window_prefix(key: &str) -> String {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
     format!("workspace-{:016x}", h.finish())
-}
-
-/// Mint a standalone terminal window on the local library: ensure the
-/// shared `/terminal` tenant is mounted, then mint the registry row.
-/// Returns the new window's id as the registry stores it, which is
-/// what `cs window new` prints. The desktop's window watcher opens a
-/// native window for the row; on mobile the single webview's launcher
-/// lists the row and the page navigates, so minting is the whole op.
-pub(crate) async fn spawn_local_terminal_window(state: Arc<AppState>) -> Result<String, String> {
-    let Some(embedded) = state.embedded() else {
-        return Err("embedded local server is unavailable".to_string());
-    };
-    // Ensure the shared terminal tenant is mounted (records its prefix
-    // so the minted record resolves to it); cached after the first mount.
-    embedded.open_terminal().await?;
-    // Mint the window. The registry is the sole window authority, so
-    // the terminal can never be double-opened and it persists.
-    let record = embedded.mint_window(chan_server::WindowKind::Terminal, None)?;
-    Ok(record.window_id)
 }
 
 /// Resolve the id an open/hide op carries to a native window label.
