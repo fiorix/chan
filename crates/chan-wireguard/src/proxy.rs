@@ -1761,8 +1761,9 @@ impl RouteKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 enum Stage {
-    Policy,
+    Policy = 0,
     Resolve,
     SessionWait,
     SynReset,
@@ -1774,6 +1775,8 @@ enum Stage {
 }
 
 impl Stage {
+    const COUNT: usize = 9;
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Policy => "policy",
@@ -1787,6 +1790,12 @@ impl Stage {
             Self::Local => "local",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum WarnOutcome {
+    Failed(StatusCode),
+    Dropped,
 }
 
 /// Formats only an `io::ErrorKind` variant name (or `"none"`), so error
@@ -1875,22 +1884,19 @@ impl WarnRateLimiter {
     }
 }
 
+fn next_seq() -> u64 {
+    let mut bytes = [0u8; 8];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 struct ProxyMetrics {
     started: Instant,
     active_connections: AtomicUsize,
-    seq_fallback: AtomicU64,
     warn_limiter: WarnRateLimiter,
     ok: AtomicU64,
     max_ok_ms: AtomicU64,
-    policy: AtomicU64,
-    resolve: AtomicU64,
-    session_wait: AtomicU64,
-    syn_reset: AtomicU64,
-    tunnel_closed: AtomicU64,
-    dial: AtomicU64,
-    deadline: AtomicU64,
-    head: AtomicU64,
-    local: AtomicU64,
+    stages: [AtomicU64; Stage::COUNT],
     dropped: AtomicU64,
     summary_suppressed: AtomicU64,
     #[cfg(test)]
@@ -1906,19 +1912,10 @@ impl ProxyMetrics {
         Self {
             started: Instant::now(),
             active_connections: AtomicUsize::new(0),
-            seq_fallback: AtomicU64::new(0),
             warn_limiter: WarnRateLimiter::new(),
             ok: AtomicU64::new(0),
             max_ok_ms: AtomicU64::new(0),
-            policy: AtomicU64::new(0),
-            resolve: AtomicU64::new(0),
-            session_wait: AtomicU64::new(0),
-            syn_reset: AtomicU64::new(0),
-            tunnel_closed: AtomicU64::new(0),
-            dial: AtomicU64::new(0),
-            deadline: AtomicU64::new(0),
-            head: AtomicU64::new(0),
-            local: AtomicU64::new(0),
+            stages: std::array::from_fn(|_| AtomicU64::new(0)),
             dropped: AtomicU64::new(0),
             summary_suppressed: AtomicU64::new(0),
             #[cfg(test)]
@@ -1941,21 +1938,6 @@ impl ProxyMetrics {
         self.active_connections.load(Ordering::Relaxed)
     }
 
-    fn next_seq(&self) -> u64 {
-        let mut bytes = [0u8; 8];
-        if SystemRandom::new().fill(&mut bytes).is_ok() {
-            u64::from_le_bytes(bytes)
-        } else {
-            let mut x = self
-                .seq_fallback
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(0x9e37_79b9_7f4a_7c15);
-            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            x ^ (x >> 31)
-        }
-    }
-
     fn now_ms(&self) -> u64 {
         let base = elapsed_millis(self.started);
         #[cfg(test)]
@@ -1968,28 +1950,12 @@ impl ProxyMetrics {
         }
     }
 
-    fn increment_stage(&self, stage: Stage) {
-        let counter = match stage {
-            Stage::Policy => &self.policy,
-            Stage::Resolve => &self.resolve,
-            Stage::SessionWait => &self.session_wait,
-            Stage::SynReset => &self.syn_reset,
-            Stage::TunnelClosed => &self.tunnel_closed,
-            Stage::Dial => &self.dial,
-            Stage::Deadline => &self.deadline,
-            Stage::Head => &self.head,
-            Stage::Local => &self.local,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn record_open_succeeded(
         &self,
         seq: u64,
-        route: RouteKind,
+        attempt: &OpenAttempt,
         status: StatusCode,
         elapsed_ms: u64,
-        tunnel: Option<&Tunnel>,
     ) {
         if status.is_success() {
             self.max_ok_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
@@ -1998,12 +1964,12 @@ impl ProxyMetrics {
         // increment observed by a summary already published its `max_ok_ms`.
         self.ok.fetch_add(1, Ordering::Release);
         if tracing::enabled!(target: "chan_wireguard::proxy", tracing::Level::DEBUG) {
-            let local_handshake = sample_local_handshake(tunnel);
+            let local_handshake = sample_local_handshake(attempt.tunnel.as_ref());
             let active_connections = self.active_connections();
             tracing::debug!(
                 target: "chan_wireguard::proxy",
                 seq,
-                route = route.as_str(),
+                route = attempt.route.as_str(),
                 status = status.as_u16(),
                 elapsed_ms,
                 local_handshake,
@@ -2013,67 +1979,42 @@ impl ProxyMetrics {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_open_failed(
+    fn record_warn(
         &self,
+        outcome: WarnOutcome,
         seq: u64,
-        route: RouteKind,
-        stage: Stage,
-        status: StatusCode,
+        attempt: &OpenAttempt,
         error: Option<io::ErrorKind>,
         elapsed_ms: u64,
-        tunnel: Option<&Tunnel>,
     ) {
-        self.increment_stage(stage);
+        let (status, message) = match outcome {
+            WarnOutcome::Failed(status) => {
+                self.stages[attempt.stage as usize].fetch_add(1, Ordering::Relaxed);
+                (status.as_u16(), "proxy open failed")
+            }
+            WarnOutcome::Dropped => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                (0u16, "proxy request ended before an answer")
+            }
+        };
         let Some(suppressed) = self.warn_limiter.try_acquire(self.now_ms()) else {
             self.summary_suppressed.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let local_handshake = sample_local_handshake(tunnel);
+        let local_handshake = sample_local_handshake(attempt.tunnel.as_ref());
         let active_connections = self.active_connections();
         tracing::warn!(
             target: "chan_wireguard::proxy",
             seq,
-            route = route.as_str(),
-            stage = stage.as_str(),
-            status = status.as_u16(),
+            route = attempt.route.as_str(),
+            stage = attempt.stage.as_str(),
+            status,
             error = %ErrorKindLabel(error),
             elapsed_ms,
             local_handshake,
             active_connections,
             suppressed = (suppressed > 0).then_some(suppressed),
-            "proxy open failed"
-        );
-    }
-
-    fn record_request_dropped(
-        &self,
-        seq: u64,
-        route: RouteKind,
-        stage: Stage,
-        error: Option<io::ErrorKind>,
-        elapsed_ms: u64,
-        tunnel: Option<&Tunnel>,
-    ) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
-        let Some(suppressed) = self.warn_limiter.try_acquire(self.now_ms()) else {
-            self.summary_suppressed.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let local_handshake = sample_local_handshake(tunnel);
-        let active_connections = self.active_connections();
-        tracing::warn!(
-            target: "chan_wireguard::proxy",
-            seq,
-            route = route.as_str(),
-            stage = stage.as_str(),
-            status = 0u16,
-            error = %ErrorKindLabel(error),
-            elapsed_ms,
-            local_handshake,
-            active_connections,
-            suppressed = (suppressed > 0).then_some(suppressed),
-            "proxy request ended before an answer"
+            "{message}"
         );
     }
 
@@ -2086,45 +2027,27 @@ impl ProxyMetrics {
         } else {
             0
         };
-        let policy = self.policy.swap(0, Ordering::Relaxed);
-        let resolve = self.resolve.swap(0, Ordering::Relaxed);
-        let session_wait = self.session_wait.swap(0, Ordering::Relaxed);
-        let syn_reset = self.syn_reset.swap(0, Ordering::Relaxed);
-        let tunnel_closed = self.tunnel_closed.swap(0, Ordering::Relaxed);
-        let dial = self.dial.swap(0, Ordering::Relaxed);
-        let deadline = self.deadline.swap(0, Ordering::Relaxed);
-        let head = self.head.swap(0, Ordering::Relaxed);
-        let local = self.local.swap(0, Ordering::Relaxed);
+        let stages = std::array::from_fn::<u64, { Stage::COUNT }, _>(|i| {
+            self.stages[i].swap(0, Ordering::Relaxed)
+        });
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         let suppressed = self.summary_suppressed.swap(0, Ordering::Relaxed);
-        if ok == 0
-            && policy == 0
-            && resolve == 0
-            && session_wait == 0
-            && syn_reset == 0
-            && tunnel_closed == 0
-            && dial == 0
-            && deadline == 0
-            && head == 0
-            && local == 0
-            && dropped == 0
-            && suppressed == 0
-        {
+        if ok == 0 && dropped == 0 && suppressed == 0 && stages.iter().all(|&n| n == 0) {
             return;
         }
         let active_connections = self.active_connections();
         tracing::info!(
             target: "chan_wireguard::proxy",
             ok,
-            policy,
-            resolve,
-            session_wait,
-            syn_reset,
-            tunnel_closed,
-            dial,
-            deadline,
-            head,
-            local,
+            policy = stages[Stage::Policy as usize],
+            resolve = stages[Stage::Resolve as usize],
+            session_wait = stages[Stage::SessionWait as usize],
+            syn_reset = stages[Stage::SynReset as usize],
+            tunnel_closed = stages[Stage::TunnelClosed as usize],
+            dial = stages[Stage::Dial as usize],
+            deadline = stages[Stage::Deadline as usize],
+            head = stages[Stage::Head as usize],
+            local = stages[Stage::Local as usize],
             dropped,
             suppressed,
             active_connections,
@@ -2164,6 +2087,12 @@ impl OpenAttempt {
             tunnel: None,
         }
     }
+
+    fn set_protected(&mut self) {
+        self.route = RouteKind::Protected;
+        self.tunnel = None;
+        self.stage = Stage::Policy;
+    }
 }
 
 /// Tracks a single CONNECT or forwarded request until a response is written or
@@ -2193,54 +2122,46 @@ impl RequestGuard {
         self.armed = false;
         self.metrics.record_open_succeeded(
             self.seq,
-            self.attempt.route,
+            &self.attempt,
             status,
             elapsed_millis(self.started),
-            self.attempt.tunnel.as_ref(),
         );
     }
 
     fn fail(&mut self, status: StatusCode, stage: Stage, error: Option<io::ErrorKind>) {
         self.armed = false;
         self.attempt.stage = stage;
-        self.metrics.record_open_failed(
+        self.metrics.record_warn(
+            WarnOutcome::Failed(status),
             self.seq,
-            self.attempt.route,
-            stage,
-            status,
+            &self.attempt,
             error,
             elapsed_millis(self.started),
-            self.attempt.tunnel.as_ref(),
+        );
+    }
+
+    fn record_drop(&mut self, error: Option<io::ErrorKind>) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.metrics.record_warn(
+            WarnOutcome::Dropped,
+            self.seq,
+            &self.attempt,
+            error,
+            elapsed_millis(self.started),
         );
     }
 
     fn drop_before_answer(mut self, error: Option<io::ErrorKind>) {
-        self.armed = false;
-        self.metrics.record_request_dropped(
-            self.seq,
-            self.attempt.route,
-            self.attempt.stage,
-            error,
-            elapsed_millis(self.started),
-            self.attempt.tunnel.as_ref(),
-        );
+        self.record_drop(error);
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        self.metrics.record_request_dropped(
-            self.seq,
-            self.attempt.route,
-            self.attempt.stage,
-            None,
-            elapsed_millis(self.started),
-            self.attempt.tunnel.as_ref(),
-        );
+        self.record_drop(None);
     }
 }
 
@@ -2355,7 +2276,7 @@ async fn serve(
     router.hooks.record_accepted_keepalive(&client);
     let (cancel, mut cancellation) = watch::channel(false);
     let (ended, completion) = watch::channel(());
-    let seq = metrics.next_seq();
+    let seq = next_seq();
     let conn_started = Instant::now();
     let connection = Arc::new(Connection {
         router,
@@ -2410,44 +2331,27 @@ async fn serve(
     // keep-alive connection is not logged.
     if let Some(Err(e)) = served_result {
         tracing::debug!(%peer, error = %e, "proxy connection ended");
-        let elapsed_ms = elapsed_millis(conn_started);
-        if e.is_parse_too_large() {
-            connection.metrics.record_open_failed(
-                connection.seq,
-                RouteKind::None,
-                Stage::Head,
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        let outcome = if e.is_parse_too_large() {
+            Some((
+                WarnOutcome::Failed(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
                 None,
-                elapsed_ms,
-                None,
-            );
+            ))
         } else if e.is_parse_version_h2() || e.is_parse_status() {
-            connection.metrics.record_request_dropped(
-                connection.seq,
-                RouteKind::None,
-                Stage::Head,
-                None,
-                elapsed_ms,
-                None,
-            );
+            Some((WarnOutcome::Dropped, None))
         } else if e.is_parse() {
-            connection.metrics.record_open_failed(
-                connection.seq,
-                RouteKind::None,
-                Stage::Head,
-                StatusCode::BAD_REQUEST,
-                None,
-                elapsed_ms,
-                None,
-            );
+            Some((WarnOutcome::Failed(StatusCode::BAD_REQUEST), None))
         } else if e.is_incomplete_message() && !connection.request_seen.load(Ordering::Acquire) {
-            connection.metrics.record_request_dropped(
+            Some((WarnOutcome::Dropped, hyper_io_error_kind(&e)))
+        } else {
+            None
+        };
+        if let Some((outcome, error)) = outcome {
+            connection.metrics.record_warn(
+                outcome,
                 connection.seq,
-                RouteKind::None,
-                Stage::Head,
-                hyper_io_error_kind(&e),
-                elapsed_ms,
-                None,
+                &OpenAttempt::new(),
+                error,
+                elapsed_millis(conn_started),
             );
         }
     }
@@ -2994,25 +2898,6 @@ fn is_dns_name(host: &str) -> bool {
 /// resolved on the host, every time, so a name that moves is followed,
 /// and goes through the tunnel of the first route whose AllowedIPs
 /// contain a resolved address, or directly when none does.
-#[cfg(test)]
-async fn connect(
-    router: &Arc<Router>,
-    authority: &Authority,
-    control: &Arc<ConnectionControl>,
-    local: SocketAddr,
-    loopback_allowed: bool,
-) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
-    connect_tracked(
-        router,
-        authority,
-        control,
-        local,
-        loopback_allowed,
-        &mut OpenAttempt::new(),
-    )
-    .await
-}
-
 async fn connect_tracked(
     router: &Arc<Router>,
     authority: &Authority,
@@ -3032,35 +2917,7 @@ async fn connect_tracked(
     };
     let (route, attempt) = {
         let mut table = router.table.write();
-        let route = match table.select(&authority.host, &initial) {
-            Ok(route) => route,
-            Err(error) => {
-                open_attempt.route = RouteKind::Protected;
-                open_attempt.tunnel = None;
-                open_attempt.stage = Stage::Policy;
-                return Err(error.into());
-            }
-        };
-        match &route {
-            Some(Routed::Mapped(tunnel, _)) => {
-                open_attempt.route = RouteKind::Mapped;
-                open_attempt.tunnel = Some(tunnel.clone());
-            }
-            Some(Routed::Address(tunnel, _)) => {
-                open_attempt.route = RouteKind::Address;
-                open_attempt.tunnel = Some(tunnel.clone());
-            }
-            None => {
-                open_attempt.route = if table.bypasses_loopback(&authority.host) {
-                    RouteKind::Loopback
-                } else if matches!(authority.host, Host::Ip(_)) {
-                    RouteKind::Direct
-                } else {
-                    RouteKind::None
-                };
-                open_attempt.tunnel = None;
-            }
-        }
+        let route = table.select_tracked(&authority.host, &initial, open_attempt)?;
         let attempt = if route.is_none() {
             let attempt = Arc::new(DirectAttempt {
                 host: authority.host.clone(),
@@ -3076,7 +2933,6 @@ async fn connect_tracked(
         (route, attempt)
     };
     if let Some(route) = route {
-        open_attempt.stage = Stage::Policy;
         check_selected_route(&route, authority.port, local, loopback_allowed)?;
         return Ok(route
             .connect(
@@ -3093,7 +2949,6 @@ async fn connect_tracked(
         Host::Name(name) => match resolved {
             Some(addresses) => addresses,
             None => {
-                open_attempt.stage = Stage::Policy;
                 check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)?;
                 open_attempt.stage = Stage::Resolve;
                 resolve_authority(router, name, authority.port).await?
@@ -3260,35 +3115,6 @@ fn same_listener_ip(target: IpAddr, local: IpAddr) -> bool {
     target.is_unspecified() || target == normalize(local)
 }
 
-fn classify_ip_route(table: &Routing, host: &Host, ip: IpAddr) -> (RouteKind, Option<Tunnel>) {
-    if table.bypasses_loopback(host) {
-        (RouteKind::Loopback, None)
-    } else if let Some((tunnel, _)) = table.tunnel_for(ip) {
-        (RouteKind::Address, Some(tunnel))
-    } else if table.protects_address(ip) {
-        (RouteKind::Protected, None)
-    } else {
-        (RouteKind::Direct, None)
-    }
-}
-
-#[cfg(test)]
-async fn destination_policy(
-    router: &Arc<Router>,
-    authority: &Authority,
-    local: SocketAddr,
-    loopback_allowed: bool,
-) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
-    destination_policy_tracked(
-        router,
-        authority,
-        local,
-        loopback_allowed,
-        &mut OpenAttempt::new(),
-    )
-    .await
-}
-
 /// Check destination policy before route selection, returning a single
 /// host-resolver snapshot only when policy needs host DNS.
 ///
@@ -3303,43 +3129,28 @@ async fn destination_policy_tracked(
     loopback_allowed: bool,
     open_attempt: &mut OpenAttempt,
 ) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
+    open_attempt.stage = Stage::Policy;
     if let Host::Ip(ip) = &authority.host {
-        open_attempt.stage = Stage::Policy;
         if let Err(failure) = check_policy_ips(&[*ip], authority.port, local, loopback_allowed) {
-            let (route, tunnel) = classify_ip_route(&router.table.read(), &authority.host, *ip);
-            open_attempt.route = route;
-            open_attempt.tunnel = tunnel;
+            let _ = router.table.read().select_tracked(
+                &authority.host,
+                &[SocketAddr::new(*ip, authority.port)],
+                open_attempt,
+            );
             return Err(failure);
         }
         return Ok(None);
     }
-    let (mapped, protected_host) = {
-        let table = router.table.read();
-        if table.bypasses_loopback(&authority.host) {
-            open_attempt.route = RouteKind::Loopback;
-            open_attempt.tunnel = None;
-            (None, false)
-        } else if let Some((tunnel, addresses)) = table.mapped(&authority.host) {
-            open_attempt.route = RouteKind::Mapped;
-            open_attempt.tunnel = Some(tunnel);
-            (Some(addresses), false)
-        } else if table.protects_host(&authority.host) {
-            open_attempt.route = RouteKind::Protected;
-            open_attempt.tunnel = None;
-            (None, true)
-        } else {
-            open_attempt.route = RouteKind::None;
-            open_attempt.tunnel = None;
-            (None, false)
-        }
-    };
-    open_attempt.stage = Stage::Policy;
-    if let Some(addresses) = mapped {
+    let selected = router
+        .table
+        .read()
+        .select_tracked(&authority.host, &[], open_attempt);
+    if let Ok(Some(Routed::Mapped(_, addresses))) = selected {
         check_policy_ips(&addresses, authority.port, local, loopback_allowed)?;
         return Ok(None);
     }
     check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)?;
-    if protected_host {
+    if selected.is_err() {
         return Ok(None);
     }
     let Host::Name(name) = &authority.host else {
@@ -3391,24 +3202,6 @@ async fn resolve_authority(
     }
 }
 
-#[cfg(test)]
-async fn connect_resolved(
-    router: &Arc<Router>,
-    attempt: Arc<DirectAttempt>,
-    addresses: Vec<SocketAddr>,
-    port: u16,
-) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
-    connect_resolved_checked(
-        router,
-        attempt,
-        addresses,
-        port,
-        None,
-        &mut OpenAttempt::new(),
-    )
-    .await
-}
-
 async fn connect_resolved_checked(
     router: &Arc<Router>,
     attempt: Arc<DirectAttempt>,
@@ -3428,44 +3221,20 @@ async fn connect_resolved_checked(
     let route = {
         let table = router.table.write();
         if attempt.connection.cancelled() {
-            open_attempt.route = RouteKind::Protected;
-            open_attempt.tunnel = None;
-            open_attempt.stage = Stage::Policy;
+            open_attempt.set_protected();
             return Err(protected_destination().into());
         }
-        let route = match table.select(&attempt.host, &addresses) {
-            Ok(route) => route,
-            Err(error) => {
-                open_attempt.route = RouteKind::Protected;
-                open_attempt.tunnel = None;
-                open_attempt.stage = Stage::Policy;
-                return Err(error.into());
-            }
-        };
-        match &route {
-            Some(Routed::Mapped(tunnel, _)) => {
-                open_attempt.route = RouteKind::Mapped;
-                open_attempt.tunnel = Some(tunnel.clone());
-            }
-            Some(Routed::Address(tunnel, _)) => {
-                open_attempt.route = RouteKind::Address;
-                open_attempt.tunnel = Some(tunnel.clone());
-            }
-            None => {
-                open_attempt.route = if table.bypasses_loopback(&attempt.host) {
-                    RouteKind::Loopback
-                } else {
-                    RouteKind::Direct
-                };
-                open_attempt.tunnel = None;
-            }
-        }
+        let route = table.select_tracked(&attempt.host, &addresses, open_attempt)?;
         if let Some((local, allowed)) = policy {
-            open_attempt.stage = Stage::Policy;
             match &route {
                 Some(route @ Routed::Mapped(_, _)) => {
                     check_selected_route(route, port, local, allowed)?;
                 }
+                // These checks only refuse a connection that would otherwise go
+                // into a tunnel (for example, a name that was mapped or
+                // protected during pre-selection policy, then unmapped before
+                // selection and resolved to a loopback or self address inside
+                // a tunnel's AllowedIPs).
                 Some(route @ Routed::Address(_, _)) => {
                     check_localhost_policy(&attempt.host, port, local, allowed)?;
                     check_selected_route(route, port, local, allowed)?;
@@ -3512,11 +3281,7 @@ async fn connect_resolved_checked(
         Ok(stream) => stream,
         Err(error) => {
             if denied_by_policy {
-                open_attempt.route = RouteKind::Protected;
-                open_attempt.tunnel = None;
-                open_attempt.stage = Stage::Policy;
-            } else {
-                open_attempt.stage = Stage::Dial;
+                open_attempt.set_protected();
             }
             return Err(error.into());
         }
@@ -3620,6 +3385,37 @@ impl Routing {
         }
         Ok(None)
     }
+
+    fn select_tracked(
+        &self,
+        host: &Host,
+        addresses: &[SocketAddr],
+        open_attempt: &mut OpenAttempt,
+    ) -> io::Result<Option<Routed>> {
+        let result = self.select(host, addresses);
+        match &result {
+            Ok(Some(Routed::Mapped(tunnel, _))) => {
+                open_attempt.route = RouteKind::Mapped;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            Ok(Some(Routed::Address(tunnel, _))) => {
+                open_attempt.route = RouteKind::Address;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            Ok(None) => {
+                open_attempt.route = if self.bypasses_loopback(host) {
+                    RouteKind::Loopback
+                } else if !addresses.is_empty() {
+                    RouteKind::Direct
+                } else {
+                    RouteKind::None
+                };
+                open_attempt.tunnel = None;
+            }
+            Err(_) => open_attempt.set_protected(),
+        }
+        result
+    }
 }
 
 /// Synchronize each direct IO poll with policy publication. Bytes already
@@ -3707,14 +3503,10 @@ async fn connect_mapped(
         .await
         {
             Ok(stream) => return Ok((Box::new(stream), addr, "tunnel")),
-            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
-                open_attempt.stage = Stage::Local;
-                lacking = e;
-            }
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => lacking = e,
             Err(e) => return Err(e),
         }
     }
-    open_attempt.stage = Stage::Local;
     Err(lacking)
 }
 
@@ -3749,7 +3541,7 @@ async fn connect_tunnel(
     #[cfg(test)] hooks: &TestHooks,
 ) -> io::Result<crate::Stream> {
     let status = tunnel.status();
-    let stream = if matches!(status.handshake, crate::HandshakeState::Live(_))
+    let result = if matches!(status.handshake, crate::HandshakeState::Live(_))
         || status.endpoint.is_none()
     {
         open_attempt.stage = if status.endpoint.is_none() {
@@ -3757,13 +3549,7 @@ async fn connect_tunnel(
         } else {
             Stage::Dial
         };
-        match tunnel.connect(addr).await {
-            Ok(stream) => stream,
-            Err(e) => {
-                open_attempt.stage = classify_tunnel_error(tunnel, &e);
-                return Err(e);
-            }
-        }
+        tunnel.connect(addr).await
     } else {
         open_attempt.stage = Stage::SessionWait;
         #[cfg(test)]
@@ -3773,26 +3559,13 @@ async fn connect_tunnel(
         let connecting = tunnel.connect(addr);
         tokio::pin!(connecting);
         tokio::select! {
-            result = &mut connecting => match result {
-                Ok(stream) => stream,
-                Err(e) => {
-                    open_attempt.stage = classify_tunnel_error(tunnel, &e);
-                    return Err(e);
-                }
-            },
+            result = &mut connecting => result,
             _ = tokio::time::sleep(session_timeout) => {
                 let status = tunnel.status();
                 if matches!(status.handshake, crate::HandshakeState::Live(_)) {
                     open_attempt.stage = Stage::Dial;
-                    match connecting.await {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            open_attempt.stage = classify_tunnel_error(tunnel, &e);
-                            return Err(e);
-                        }
-                    }
+                    connecting.await
                 } else {
-                    open_attempt.stage = Stage::SessionWait;
                     tracing::debug!(
                         target = %addr,
                         route = "tunnel",
@@ -3802,6 +3575,13 @@ async fn connect_tunnel(
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "the tunnel has no session"));
                 }
             }
+        }
+    };
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(e) => {
+            open_attempt.stage = classify_tunnel_error(tunnel, &e);
+            return Err(e);
         }
     };
     stream.set_keepalive(TUNNEL_KEEPALIVE_INTERVAL, TUNNEL_KEEPALIVE_TIMEOUT);
@@ -3827,6 +3607,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
     use tokio::sync::{mpsc, AcquireError, TryAcquireError};
+
+    async fn connect_resolved(
+        router: &Arc<Router>,
+        attempt: Arc<DirectAttempt>,
+        addresses: Vec<SocketAddr>,
+        port: u16,
+    ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
+        connect_resolved_checked(
+            router,
+            attempt,
+            addresses,
+            port,
+            None,
+            &mut OpenAttempt::new(),
+        )
+        .await
+    }
 
     impl ConnectProxy {
         async fn kill_listener_for_test(&self) {
@@ -6623,7 +6420,7 @@ mod tests {
                 cancel,
                 ended: completion,
             });
-            let error = match connect(
+            let error = match connect_tracked(
                 &proxy.router,
                 &Authority {
                     host: Host::Name(name.into()),
@@ -6632,6 +6429,7 @@ mod tests {
                 &control,
                 proxy.local_addr(),
                 true,
+                &mut OpenAttempt::new(),
             )
             .await
             {
@@ -9663,7 +9461,7 @@ mod tests {
         .await
         .unwrap();
         loopback_mapped.set_resolution_pending_for_test("mapped-loop.test");
-        let err = destination_policy(
+        let err = destination_policy_tracked(
             &loopback_mapped.router,
             &Authority {
                 host: Host::Name("mapped-loop.test".into()),
@@ -9671,11 +9469,12 @@ mod tests {
             },
             loopback_mapped.local_addr(),
             false,
+            &mut OpenAttempt::new(),
         )
         .await
         .unwrap_err();
         assert!(matches!(err, ConnectFailure::LoopbackDisabled), "{err:?}");
-        let err = destination_policy(
+        let err = destination_policy_tracked(
             &loopback_mapped.router,
             &Authority {
                 host: Host::Name("mapped-loop.test".into()),
@@ -9683,6 +9482,7 @@ mod tests {
             },
             loopback_mapped.local_addr(),
             true,
+            &mut OpenAttempt::new(),
         )
         .await
         .unwrap_err();
