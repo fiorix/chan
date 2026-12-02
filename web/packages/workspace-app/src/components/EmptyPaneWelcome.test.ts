@@ -4,8 +4,15 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { recordingContext2d, type CanvasOp } from "../__tests__/canvas";
 import EmptyPaneWelcome from "./EmptyPaneWelcome.svelte";
+import HamburgerMenu from "./HamburgerMenu.svelte";
 import { LAUNCHER_SHOWN_ATTR } from "../state/keyboardOwner.svelte";
-import { COVER_ROOT_ATTR, setCoverBlocking } from "../state/store.svelte";
+import { confirmState } from "../state/confirm.svelte";
+import {
+  COVER_ROOT_ATTR,
+  FULL_WINDOW_COVERS,
+  overlayStack,
+  setCoverBlocking,
+} from "../state/store.svelte";
 import type { EmptyPaneAnimationId } from "./emptyPaneAnimations";
 
 const START_DELAY_MS = 2000;
@@ -16,6 +23,9 @@ let mounted: Record<string, unknown> | null = null;
 afterEach(() => {
   if (mounted) unmount(mounted);
   mounted = null;
+  for (const cover of FULL_WINDOW_COVERS) setCoverBlocking(cover, false);
+  overlayStack.ids = [];
+  confirmState.open = false;
   document.body.innerHTML = "";
   window.sessionStorage.clear();
   vi.restoreAllMocks();
@@ -477,5 +487,225 @@ describe("EmptyPaneWelcome and the keyboard's owner", () => {
       setCoverBlocking("reconnect", false);
       cover.remove();
     }
+  });
+});
+
+describe("EmptyPaneWelcome cover, deck, and menu pausing", () => {
+  test("raising any full-window cover pauses a running animation on its frozen canvas and lowering resumes", () => {
+    const page = stage();
+    show(page.target, "radial-ribbons");
+    wait(START_DELAY_MS);
+    const canvasBefore = page.target.querySelector("canvas");
+    expect(canvasBefore).not.toBeNull();
+    expect(page.requestFrame).toHaveBeenCalledTimes(1);
+
+    let expectedCancels = 0;
+    let expectedRequests = 1;
+    for (const cover of FULL_WINDOW_COVERS) {
+      setCoverBlocking(cover, true);
+      flushSync();
+      expectedCancels += 1;
+      expect(page.cancelFrame, `pause on ${cover}`).toHaveBeenCalledTimes(expectedCancels);
+      expect(page.target.querySelector("canvas"), `frozen canvas kept on ${cover}`).toBe(canvasBefore);
+
+      setCoverBlocking(cover, false);
+      flushSync();
+      expectedRequests += 1;
+      expect(page.requestFrame, `resume after ${cover}`).toHaveBeenCalledTimes(expectedRequests);
+      expect(page.target.querySelector("canvas"), `same canvas after ${cover}`).toBe(canvasBefore);
+    }
+    expect(vi.getTimerCount(), "no start timers left after pause/resume").toBe(0);
+  });
+
+  test("defers the start while a cover is up on mount or raised before the delay ends", () => {
+    const page = stage();
+    setCoverBlocking("reconnect", true);
+    show(page.target);
+    wait(START_DELAY_MS * 3);
+
+    expect(page.target.querySelector("canvas"), "no canvas while covered on mount").toBeNull();
+    expect(page.getContext, "no context while covered on mount").not.toHaveBeenCalled();
+    expect(page.requestFrame, "no rAF while covered on mount").not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(SAVED_ANIMATION_KEY), "no choice saved while covered").toBeNull();
+    expect(vi.getTimerCount(), "no start timer armed under cover").toBe(0);
+
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    wait(START_DELAY_MS - 1);
+    expect(page.target.querySelector("canvas"), "still waits start delay after cover lowers").toBeNull();
+    wait(1);
+    expect(page.target.querySelector("canvas"), "starts after cover lowers").not.toBeNull();
+    expect(page.requestFrame, "rAF starts after cover lowers").toHaveBeenCalledTimes(1);
+
+    // Mid-delay cover cancels the pending start until the cover drops.
+    if (mounted) unmount(mounted);
+    mounted = null;
+    page.target.innerHTML = "";
+    page.getContext.mockClear();
+    page.requestFrame.mockClear();
+    window.sessionStorage.clear();
+
+    show(page.target, "radial-ribbons");
+    wait(START_DELAY_MS / 2);
+    setCoverBlocking("reconnect", true);
+    flushSync();
+    wait(START_DELAY_MS * 3);
+    expect(page.target.querySelector("canvas"), "no canvas when covered mid-delay").toBeNull();
+    expect(page.getContext, "no context when covered mid-delay").not.toHaveBeenCalled();
+    expect(page.requestFrame, "no rAF when covered mid-delay").not.toHaveBeenCalled();
+
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    wait(START_DELAY_MS);
+    expect(page.target.querySelector("canvas"), "starts once mid-delay cover lowers").not.toBeNull();
+    expect(page.requestFrame).toHaveBeenCalledTimes(1);
+  });
+
+  test("command deck, modal dialog, and HamburgerMenu pause a running animation and resume on close", () => {
+    const page = stage();
+    show(page.target, "radial-ribbons");
+    wait(START_DELAY_MS);
+    const canvasBefore = page.target.querySelector("canvas");
+    expect(canvasBefore).not.toBeNull();
+    expect(page.requestFrame).toHaveBeenCalledTimes(1);
+
+    // Command deck overlay.
+    overlayStack.ids = ["launcher"];
+    flushSync();
+    expect(page.cancelFrame, "deck pauses").toHaveBeenCalledTimes(1);
+    expect(page.target.querySelector("canvas")).toBe(canvasBefore);
+    overlayStack.ids = [];
+    flushSync();
+    expect(page.requestFrame, "closing deck resumes").toHaveBeenCalledTimes(2);
+
+    // Modal dialog.
+    confirmState.open = true;
+    flushSync();
+    expect(page.cancelFrame, "modal dialog pauses").toHaveBeenCalledTimes(2);
+    confirmState.open = false;
+    flushSync();
+    expect(page.requestFrame, "closing dialog resumes").toHaveBeenCalledTimes(3);
+
+    // Real HamburgerMenu popover.
+    const menuHost = document.createElement("div");
+    document.body.append(menuHost);
+    const menu = mount(HamburgerMenu, { target: menuHost });
+    flushSync();
+    try {
+      const trigger = menuHost.querySelector<HTMLButtonElement>(".hamburger-trigger");
+      expect(trigger).not.toBeNull();
+      trigger!.click();
+      flushSync();
+      expect(document.querySelector('[role="menu"]'), "menu opened").not.toBeNull();
+      expect(page.cancelFrame, "opening menu pauses").toHaveBeenCalledTimes(3);
+      expect(page.target.querySelector("canvas")).toBe(canvasBefore);
+
+      // HamburgerMenu calls one-shot requestAnimationFrame to refine its own
+      // popover position on open; record the count after open so the resume
+      // checks isolate EmptyPaneWelcome's animation frames.
+      const framesAfterMenuOpen = page.requestFrame.mock.calls.length;
+
+      // Raising a cover while the menu is open keeps it paused after the menu closes.
+      setCoverBlocking("reconnect", true);
+      flushSync();
+      trigger!.click();
+      flushSync();
+      expect(document.querySelector('[role="menu"]'), "menu closed").toBeNull();
+      expect(page.requestFrame, "stays paused while cover remains up").toHaveBeenCalledTimes(framesAfterMenuOpen);
+
+      setCoverBlocking("reconnect", false);
+      flushSync();
+      expect(page.requestFrame, "resumes once both menu and cover clear").toHaveBeenCalledTimes(framesAfterMenuOpen + 1);
+    } finally {
+      unmount(menu);
+      menuHost.remove();
+    }
+  });
+
+  test("reduced-motion and hidden-page paths stay unchanged across cover pause and resume", () => {
+    const page = stage();
+    show(page.target, "radial-ribbons");
+    wait(START_DELAY_MS);
+    expect(page.requestFrame).toHaveBeenCalledTimes(1);
+
+    // Hidden page stays stopped even after a cover raises and lowers.
+    page.setHidden(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(page.cancelFrame).toHaveBeenCalledTimes(1);
+    setCoverBlocking("reconnect", true);
+    flushSync();
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    expect(page.requestFrame, "hidden page does not resume on cover lower").toHaveBeenCalledTimes(1);
+    page.setHidden(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(page.requestFrame, "resumes when page becomes visible").toHaveBeenCalledTimes(2);
+
+    // Reduced motion draws one still frame and never starts rAF after cover pause/resume.
+    if (mounted) unmount(mounted);
+    mounted = null;
+    page.target.innerHTML = "";
+    page.requestFrame.mockClear();
+    page.ops.length = 0;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        matches: true,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    show(page.target, "radial-ribbons");
+    wait(START_DELAY_MS);
+    expect(page.ops.length).toBeGreaterThan(0);
+    expect(page.requestFrame).not.toHaveBeenCalled();
+
+    setCoverBlocking("reconnect", true);
+    flushSync();
+    setCoverBlocking("reconnect", false);
+    flushSync();
+    expect(page.requestFrame, "reduced motion never starts rAF").not.toHaveBeenCalled();
+  });
+
+  test("an open HamburgerMenu defers an unstarted welcome, and unmounting while covered clears pause state", () => {
+    const page = stage();
+    const menuHost = document.createElement("div");
+    document.body.append(menuHost);
+    const menu = mount(HamburgerMenu, { target: menuHost });
+    flushSync();
+    try {
+      menuHost.querySelector<HTMLButtonElement>(".hamburger-trigger")!.click();
+      flushSync();
+      // Ignore HamburgerMenu's own one-shot popover-clamp rAF from open.
+      page.requestFrame.mockClear();
+      show(page.target, "radial-ribbons");
+      wait(START_DELAY_MS * 2);
+      expect(page.target.querySelector("canvas"), "menu defers start").toBeNull();
+      expect(page.getContext, "no context while menu open before start").not.toHaveBeenCalled();
+      expect(page.requestFrame, "no rAF while menu open before start").not.toHaveBeenCalled();
+
+      // Unmounting an open menu releases its hold and lets the welcome start.
+      unmount(menu);
+      flushSync();
+      wait(START_DELAY_MS);
+      expect(page.target.querySelector("canvas"), "starts after menu unmounts").not.toBeNull();
+      expect(page.requestFrame).toHaveBeenCalledTimes(1);
+    } finally {
+      menuHost.remove();
+    }
+
+    // Unmounting while a cover holds pause must not leave later welcomes stuck paused.
+    setCoverBlocking("reconnect", true);
+    flushSync();
+    expect(page.cancelFrame).toHaveBeenCalledTimes(1);
+    if (mounted) unmount(mounted);
+    mounted = null;
+    setCoverBlocking("reconnect", false);
+    flushSync();
+
+    page.target.innerHTML = "";
+    page.requestFrame.mockClear();
+    show(page.target, "radial-ribbons", 0);
+    expect(page.requestFrame, "fresh welcome animates after prior covered unmount").toHaveBeenCalledTimes(1);
   });
 });

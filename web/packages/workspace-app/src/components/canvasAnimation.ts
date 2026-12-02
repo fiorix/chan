@@ -41,6 +41,18 @@ interface ActiveGpuFrameProbe {
 
 const gpuFrameProbes = new WeakMap<HTMLCanvasElement, ActiveGpuFrameProbe>();
 
+let animationsPaused = false;
+const pauseListeners = new Set<() => void>();
+
+/// Pause or resume all canvas animation loops (for example while a full-window
+/// cover, overlay, or popup menu sits over the workspace). Leaves each canvas
+/// mounted on its frozen frame and stops requestAnimationFrame work.
+export function setCanvasAnimationsPaused(paused: boolean): void {
+  if (animationsPaused === paused) return;
+  animationsPaused = paused;
+  for (const listener of [...pauseListeners]) listener();
+}
+
 export function probeGpuFrames(
   canvas: HTMLCanvasElement,
   windowMs: number,
@@ -352,7 +364,7 @@ function animate(
 
   function start(): void {
     stop();
-    if (document.hidden || !inView) return;
+    if (document.hidden || !inView || animationsPaused) return;
     if (reduced?.matches) {
       callbacks.reducedMotion();
       return;
@@ -379,6 +391,11 @@ function animate(
     else start();
   }
 
+  function onPauseChange(): void {
+    if (animationsPaused) stop();
+    else start();
+  }
+
   const observer =
     typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
   observer?.observe(canvas);
@@ -398,6 +415,7 @@ function animate(
   intersection?.observe(canvas);
   window.addEventListener("resize", resize);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  pauseListeners.add(onPauseChange);
   reduced?.addEventListener?.("change", start);
 
   resize();
@@ -410,6 +428,7 @@ function animate(
     intersection?.disconnect();
     window.removeEventListener("resize", resize);
     document.removeEventListener("visibilitychange", onVisibilityChange);
+    pauseListeners.delete(onPauseChange);
     reduced?.removeEventListener?.("change", start);
     callbacks.destroy?.();
   };
