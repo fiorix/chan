@@ -3,8 +3,6 @@
 // event listener regardless of how many doc, scene, and root watches are open,
 // with no static import edge from `api/transport.ts` back to `api/desktop.ts`.
 
-import { isWindowDiscarded } from "./windowDiscard";
-
 export interface MobileRecoveryStatePayload {
   phase?: "connecting" | "retrying" | "listeners-ready" | "ready" | string;
   sequence?: number;
@@ -25,7 +23,6 @@ let listenEpoch = 0;
 let lastPageSequence = Number.NEGATIVE_INFINITY;
 
 function dispatch(payload: MobileRecoveryStatePayload): void {
-  if (isWindowDiscarded()) return;
   if (payload?.affectsCurrentPage !== true) return;
   if (typeof payload.sequence === "number" && Number.isFinite(payload.sequence)) {
     if (payload.sequence <= lastPageSequence) return;

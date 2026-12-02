@@ -388,4 +388,143 @@ describe("windowReload departure hooks", () => {
       unregisterEdit();
     }
   });
+
+  test("window_discarded arriving while native_vocabulary is pending cancels recovery, hooks, and reload", async () => {
+    const editorFlush = vi.fn();
+    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    const vocabResolvers: Array<(v: unknown) => void> = [];
+    const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
+      if (cmd === "native_vocabulary") {
+        return await new Promise((resolve) => {
+          vocabResolvers.push(resolve);
+        });
+      }
+      return undefined;
+    });
+    (window as W).__TAURI_INTERNALS__ = { invoke };
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+    });
+
+    try {
+      scheduleSessionSave();
+      const pending = reloadWindow();
+      await vi.waitFor(() => expect(vocabResolvers.length).toBeGreaterThanOrEqual(1));
+
+      onWatchEvent({
+        type: "window_command",
+        window_id: sessionWindowId(),
+        command: "window_discarded",
+      });
+      recoverFailedWindowClose("navigation failed");
+
+      const vocab = {
+        version: "0.137.0",
+        build: "mobile-test",
+        commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+      };
+      for (const resolve of vocabResolvers.splice(0)) resolve(vocab);
+      await pending;
+
+      expect(editorFlush).not.toHaveBeenCalled();
+      expect(invoke.mock.calls.some(([cmd]) => cmd === "mobile_recover_connection")).toBe(false);
+      expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
+      expect(locationReload).not.toHaveBeenCalled();
+      expect(sessionRequests("PUT")).toHaveLength(0);
+      expect(sessionStorage.getItem(`chan.layout.ownReload:${sessionWindowId()}`)).toBeNull();
+    } finally {
+      unregisterEdit();
+    }
+  });
+
+  test("window_discarded arriving while mobile_recover_connection rejects settles quietly without throwing or reloading", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const editorFlush = vi.fn();
+    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    let rejectRecovery!: (err: Error) => void;
+    const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
+      if (cmd === "native_vocabulary") {
+        return {
+          version: "0.137.0",
+          build: "mobile-test",
+          commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+        };
+      }
+      if (cmd === "mobile_recover_connection") {
+        return await new Promise<void>((_resolve, reject) => {
+          rejectRecovery = reject;
+        });
+      }
+      return undefined;
+    });
+    (window as W).__TAURI_INTERNALS__ = { invoke };
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+    });
+
+    try {
+      scheduleSessionSave();
+      const pending = reloadWindow();
+      await vi.waitFor(() => expect(rejectRecovery).toBeDefined());
+      expect(editorFlush).toHaveBeenCalledTimes(1);
+
+      onWatchEvent({
+        type: "window_command",
+        window_id: sessionWindowId(),
+        command: "window_discarded",
+      });
+      recoverFailedWindowClose("navigation failed");
+
+      rejectRecovery(new Error("tunnel offline"));
+      await expect(pending).resolves.toBeUndefined();
+
+      expect(editorFlush).toHaveBeenCalledTimes(1);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
+      expect(locationReload).not.toHaveBeenCalled();
+      expect(sessionRequests("PUT")).toHaveLength(0);
+      expect(sessionStorage.getItem(`chan.layout.ownReload:${sessionWindowId()}`)).toBeNull();
+    } finally {
+      unregisterEdit();
+    }
+  });
+
+  test("window_discarded arriving while reload_window is in flight and fails refuses fallback location.reload", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let rejectReload!: (err: Error) => void;
+    const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
+      if (cmd === "reload_window") {
+        return await new Promise<void>((_resolve, reject) => {
+          rejectReload = reject;
+        });
+      }
+      return undefined;
+    });
+    (window as W).__TAURI_INTERNALS__ = { invoke };
+
+    scheduleSessionSave();
+    const pending = reloadWindow();
+    await vi.waitFor(() => expect(rejectReload).toBeDefined());
+    // Departure flush already ran before reload_window was invoked.
+    expect(sessionRequests("PUT")).toHaveLength(1);
+    expect(sessionRequests("DELETE")).toHaveLength(0);
+
+    onWatchEvent({
+      type: "window_command",
+      window_id: sessionWindowId(),
+      command: "window_discarded",
+    });
+    recoverFailedWindowClose("navigation failed");
+
+    rejectReload(new Error("webview reload failed"));
+    await expect(pending).resolves.toBeUndefined();
+
+    // After the discard frame: no fallback location.reload, no extra PUT/DELETE.
+    expect(locationReload).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(sessionRequests("PUT")).toHaveLength(1);
+    expect(sessionRequests("DELETE")).toHaveLength(0);
+  });
 });

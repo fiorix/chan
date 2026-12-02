@@ -1,6 +1,6 @@
 import { clientDetached } from "../api/clientSession";
 import { onMobileTransportReplaced } from "../api/mobileRecovery";
-import { isWindowDiscarded, setWindowDiscardedReader } from "../api/windowDiscard";
+import { setWindowDiscardedReader } from "../api/windowDiscard";
 import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
@@ -415,13 +415,7 @@ export class DocSession {
   /// On generic wake, only expedite a socket already waiting in reconnect
   /// backoff; never close an OPEN, CONNECTING, or pre-snapshot doc socket.
   private expediteReconnectAfterWake(): void {
-    if (
-      this.closedByUs ||
-      this.retryStopped ||
-      serverSupportsDocSync === false ||
-      clientDetached() ||
-      isWindowDiscarded()
-    ) {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
       return;
     }
     if (this.reconnectTimer === null || this.ws !== null) return;
@@ -436,13 +430,7 @@ export class DocSession {
   /// Never close a socket whose push is in flight or unresolved: the ack or
   /// the socket's own close ends it.
   private recoverAfterTransportReplacement(): void {
-    if (
-      this.closedByUs ||
-      this.retryStopped ||
-      serverSupportsDocSync === false ||
-      clientDetached() ||
-      isWindowDiscarded()
-    ) {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
       return;
     }
     if (this.reconnectTimer !== null && this.ws === null) {
@@ -1001,7 +989,7 @@ export class DocSession {
   // ---- socket lifecycle --------------------------------------------------
 
   private dial(fresh = false): void {
-    if (clientDetached() || isWindowDiscarded()) return;
+    if (clientDetached()) return;
     this.clearReconnectTimer();
     this.clearAttachTimer();
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
@@ -1082,7 +1070,7 @@ export class DocSession {
     this.ws = null;
     this.clearPushInFlight("unresolved");
     this.staleLatch = null;
-    if (this.closedByUs || this.retryStopped || isWindowDiscarded()) return;
+    if (this.closedByUs || this.retryStopped) return;
     // Capability probe: the first doc-ws connect the SERVER closes
     // before any frame means an old server; latch module-wide and go
     // quiet. A close this client inflicted on itself (the attach
@@ -1116,7 +1104,6 @@ export class DocSession {
   /// version so the server answers with a fresh snapshot; the snapshot
   /// path rebases unconfirmed local edits by diff.
   private hardResync(): void {
-    if (isWindowDiscarded()) return;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.closeSocket();
     this.dial(true);

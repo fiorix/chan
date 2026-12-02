@@ -448,7 +448,6 @@ export async function reloadWindow(): Promise<void> {
   } else {
     runBeforeReloadHooks();
   }
-  if (isWindowDiscarded()) return;
   window.location.reload();
 }
 

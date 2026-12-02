@@ -362,4 +362,45 @@ describe("TerminalTab post-wake PTY recovery", () => {
 
     expect(TerminalSocket.all.length).toBe(socketsBefore);
   });
+
+  test("an in-flight PTY redial closes immediately on open without sending frames if window_discarded arrived while connecting", async () => {
+    const { socket } = await mountAttachedTerminal();
+    TerminalSocket.connecting = true;
+    try {
+      // Trigger a redial that stays CONNECTING while window_discarded arrives.
+      socket.close();
+      setVisibility("hidden");
+      setVisibility("visible");
+      await tick();
+
+      const inFlight = TerminalSocket.all.at(-1)!;
+      expect(inFlight).not.toBe(socket);
+      expect(inFlight.readyState).toBe(0);
+      const countAtDial = TerminalSocket.all.length;
+
+      onWatchEvent({
+        type: "window_command",
+        window_id: sessionWindowId(),
+        command: "window_discarded",
+      });
+      recoverFailedWindowClose("navigation failed");
+      expect(isWindowDiscardedByLibrary()).toBe(true);
+
+      // The in-flight dial opens after discard: it must close immediately, send
+      // zero attach/heartbeat/resize/focus frames, and never redial again.
+      inFlight.open();
+      await tick();
+
+      expect(inFlight.readyState).toBe(3);
+      expect(sentFrames(inFlight)).toEqual([]);
+
+      setVisibility("hidden");
+      setVisibility("visible");
+      await tick();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(TerminalSocket.all.length).toBe(countAtDial);
+    } finally {
+      TerminalSocket.connecting = false;
+    }
+  });
 });

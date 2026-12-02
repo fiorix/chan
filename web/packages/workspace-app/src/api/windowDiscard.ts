@@ -1,8 +1,8 @@
-// Read-only bridge so `api/` transports, mobile recovery fan-out, and
-// `reloadWindow()` can check `isWindowDiscardedByLibrary()` from
-// `state/store.svelte.ts` without introducing an `api/ -> state/` import edge.
-// Registered at module load by `state/windowReload.ts` and
-// `state/docSync.svelte.ts` (which `store.svelte.ts` statically imports).
+// Read-only bridge so `api/` window transports and `reloadWindow()` can check
+// `isWindowDiscardedByLibrary()` from `state/store.svelte.ts` without
+// introducing an `api/ -> state/` import edge. Registered at module load by
+// `state/windowReload.ts` and `state/docSync.svelte.ts` (which `store.svelte.ts`
+// statically imports).
 
 let reader: (() => boolean) | null = null;
 

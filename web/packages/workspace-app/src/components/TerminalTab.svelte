@@ -1705,6 +1705,12 @@
     ws.binaryType = "arraybuffer";
     armConnectDeadline();
     ws.onopen = () => {
+      if (clientDetached() || windowDiscarded()) {
+        closeSocket();
+        if (status !== "exited") status = "closed";
+        statusDetail = "";
+        return;
+      }
       status = "connected";
       statusDetail = `${opened?.term.cols ?? 0}x${opened?.term.rows ?? 0}`;
       // This connection's heartbeat: the app-level ping (client
