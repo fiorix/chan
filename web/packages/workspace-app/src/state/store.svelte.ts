@@ -4023,6 +4023,14 @@ let hashFocusTask: object | null = null;
 const hashWriteTimes: number[] = [];
 let hashRetryAfter = 0;
 
+export function __testResetHashWriteBudget(): void {
+  hashWriteTimes.length = 0;
+  hashRetryAfter = 0;
+  if (hashDebounceTimer !== null) clearTimeout(hashDebounceTimer);
+  hashDebounceTimer = null;
+  hashFocusTask = null;
+}
+
 function hashWriteDelay(now: number, exiting: boolean): number {
   while (hashWriteTimes.length && hashWriteTimes[0] <= now - HASH_WRITE_WINDOW_MS) {
     hashWriteTimes.shift();
