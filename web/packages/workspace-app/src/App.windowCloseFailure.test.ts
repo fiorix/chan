@@ -19,12 +19,13 @@ import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } 
 import { json, recordRequests } from "./__tests__/fetch";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
+import { sessionWindowId } from "./api/client";
 import { resetHostVocabularyForTests } from "./api/nativeVocabulary";
 import { allCommands } from "./state/commands";
 import { closeConfirmState, resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { resolveConfirm } from "./state/confirm.svelte";
-import { assignOverride } from "./state/keymapOverrides.svelte";
-import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, clearRemoteApplyEmptyWindow, scheduleSessionSave, ui } from "./state/store.svelte";
+import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
+import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, clearRemoteApplyEmptyWindow, flushSessionSaveOnExit, isWindowDiscardedByLibrary, onWatchEvent, scheduleSessionSave, searchPanel, ui } from "./state/store.svelte";
 import { closeTab, hasAnyTab, layout, removeExplicitlyClosedTerminalTab } from "./state/tabs.svelte";
 import { resetConnectionHealthForTests } from "./state/connectionHealth.svelte";
 import { __resetWindowLifecycle, windowLifecycle } from "./state/windowLifecycle.svelte";
@@ -36,6 +37,7 @@ let mobileReturns = 0;
 let stored: unknown = null;
 let requests: ReturnType<typeof recordRequests>;
 let mode: string;
+let navigationAnswer: Promise<void> | null;
 
 async function drain(): Promise<void> {
   for (let i = 0; i < 15; i++) await settle();
@@ -43,6 +45,9 @@ async function drain(): Promise<void> {
 
 beforeEach(() => {
   failure = true;
+  navigationAnswer = null;
+  __testResetSessionDiscarded();
+  __testResetSessionWrites();
   nativeCloses = 0;
   mobileReturns = 0;
   stored = null;
@@ -60,6 +65,9 @@ beforeEach(() => {
       }
       if (cmd === "mobile_back_to_computers") {
         mobileReturns += 1;
+        const answer = navigationAnswer;
+        navigationAnswer = null;
+        await answer;
         if (failure) throw "  navigation failed  ";
       }
     } },
@@ -68,6 +76,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  hydrateOverrides(undefined);
   resolveCloseConfirm("cancel");
   resolveConfirm(false);
   ui.disconnectBlocking = false;
@@ -169,5 +178,74 @@ describe.each(["desktop", "mobile non-ACL", "mobile fallback"])("failed close on
     scheduleSessionSave();
     await vi.advanceTimersByTimeAsync(750);
     expect(requests.filter((r) => r.path === "/api/session" && r.method === "PUT")).toHaveLength(1);
+  });
+});
+
+describe("discard and failed-close ordering", () => {
+  async function mountRecordedWindow(standalone = false): Promise<ReturnType<typeof resetLayout>> {
+    mode = standalone ? "desktop" : "mobile fallback";
+    caps.workspace = !standalone;
+    ui.terminalArmed = false;
+    await mountApp();
+    const pane = resetLayout([fileTab({ id: "first", path: "README.md", content: "hello", saved: "hello" })]);
+    await drain();
+    if (standalone) expect(ui.terminalArmed).toBe(true);
+    requests = recordRequests((request) => {
+      if (request.path === "/api/session") {
+        if (request.method === "DELETE") stored = null;
+        if (request.method === "PUT") stored = request.body;
+        if (request.method === "GET") return json(stored);
+      }
+      return json({});
+    });
+    return pane;
+  }
+
+  test.each(["before", "after"])("a library discard %s the failed close answer permanently stops saving", async (order) => {
+    await mountRecordedWindow();
+    let answer!: () => void;
+    navigationAnswer = new Promise((resolve) => { answer = resolve; });
+    hostCommand("app.window.close");
+    await drain();
+    expect(nativeCloses).toBe(1);
+    expect(mobileReturns).toBe(1);
+    const discardFrame = () => onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command: "window_discarded" });
+    if (order === "before") {
+      discardFrame();
+      await drain();
+    }
+    answer();
+    await drain();
+    if (order === "after") {
+      expect(ui.status).toContain("saving continues");
+      discardFrame();
+      await drain();
+    }
+    expect(ui.status).toBe("Window could not be closed: navigation failed; its terminals may have ended; this window was discarded.");
+    expect(isWindowDiscardedByLibrary()).toBe(true);
+    vi.useFakeTimers();
+    __testSetBootstrapHydrated(true);
+    layout.focusColor = "green";
+    scheduleSessionSave();
+    await vi.advanceTimersByTimeAsync(750);
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    flushSessionSaveOnExit();
+    expect(writes).not.toHaveBeenCalled();
+    expect(requests.filter((r) => r.path === "/api/session" && r.method === "PUT")).toHaveLength(0);
+    expect(requests.filter((r) => r.path === "/api/session" && r.method === "DELETE")).toHaveLength(1);
+    expect(new URLSearchParams(window.location.hash.slice(1)).has("s")).toBe(false);
+    expect(stored).toBeNull();
+  });
+
+  test("search details do not close a recovered standalone window again", async () => {
+    const pane = await mountRecordedWindow(true);
+    await closeTab(pane.id, "first", { force: true });
+    await drain();
+    expect(nativeCloses).toBe(1);
+    expect(ui.status).toContain("saving continues");
+    searchPanel.inspectorOpen = !searchPanel.inspectorOpen;
+    await drain();
+    expect(nativeCloses).toBe(1);
+    expect(requests.filter((r) => r.path === "/api/session" && r.method === "DELETE")).toHaveLength(1);
   });
 });

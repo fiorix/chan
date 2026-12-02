@@ -110,3 +110,38 @@ test("an undiscarded window keeps its hash and split layout on reload", async ()
   await reload();
   expect(tabs.serializeLayout()).toEqual(before);
 });
+
+test.each(["queued save", "retry"])("a discarded window keeps its reload snapshot empty through a %s", async (pending) => {
+  const { api } = await import("../api/client");
+  let resolveWrite!: () => void;
+  let rejectWrite!: (error: Error) => void;
+  const put = vi.spyOn(api, "putSession").mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+    resolveWrite = resolve;
+    rejectWrite = reject;
+  }));
+  store.scheduleSessionSave();
+  await vi.advanceTimersByTimeAsync(750);
+  expect(put).toHaveBeenCalledTimes(1);
+  store.scheduleSessionSave();
+  await vi.advanceTimersByTimeAsync(750);
+  store.discardWindowSessionLocal();
+  expect(store.__testReadLayoutReloadSnapshot()).toBeNull();
+  if (pending === "retry") rejectWrite(new Error("write failed"));
+  else resolveWrite();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(store.__testReadLayoutReloadSnapshot()).toBeNull();
+  expect(put).toHaveBeenCalledTimes(1);
+  await reload();
+  expect(tabs.hasAnyTab()).toBe(false);
+});
+
+test("discard followed by pagehide leaves no layout to restore on reload", async () => {
+  store.discardWindowSessionLocal();
+  const writes = vi.spyOn(sessionStorage.__proto__, "setItem");
+  pagehide();
+  expect(store.__testReadLayoutReloadSnapshot()).toBeNull();
+  expect(writes.mock.calls.filter(([key]) => key === "chan.layout.reload:discard-hash")).toHaveLength(0);
+  expect(fetch).not.toHaveBeenCalled();
+  await reload();
+  expect(tabs.hasAnyTab()).toBe(false);
+});

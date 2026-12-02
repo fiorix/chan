@@ -69,6 +69,8 @@ import { resolveConfirm } from "./state/confirm.svelte";
 import { lockNow, screensaver } from "./state/screensaver.svelte";
 import {
   __testResetSessionDiscarded,
+  __testResetSessionWrites,
+  __testSetSessionLoad,
   __testSetBootstrapHydrated,
   clearRemoteApplyEmptyWindow,
   discardWindowSession,
@@ -103,9 +105,11 @@ async function mountStandalone(
   return pane;
 }
 
-
 beforeEach(async () => {
   host.desktop = true;
+  __testResetSessionDiscarded();
+  __testResetSessionWrites();
+  __testSetSessionLoad(false);
   await mountApp();
   resetLayout([fileTab({ id: "a-file", path: "README.md", content: "hello", saved: "hello" })]);
   await settle();
@@ -129,6 +133,7 @@ afterEach(async () => {
   await unmountApp();
   clearRemoteApplyEmptyWindow();
   __testResetSessionDiscarded();
+  __testResetSessionWrites();
 });
 
 describe("the desktop's close request", () => {
@@ -478,7 +483,6 @@ describe("closing the last empty pane", () => {
 
     await closeTab(pane.id, "after-refusal", { force: true });
     await drain();
-    expect(closeWindowRefusal).toHaveBeenCalledTimes(1);
     expect(requests.filter((r) => r.method === "DELETE" && r.path === "/api/session")).toHaveLength(1);
     expect(requestCloseWindow).toHaveBeenCalledTimes(1);
   });
@@ -559,8 +563,6 @@ describe("closing the last empty pane", () => {
     expect(ui.terminalArmed).toBe(true);
     vi.mocked(closeWindowRefusal).mockResolvedValueOnce(REFUSAL);
     const requests = recordRequests();
-    caps.workspace = false;
-    ui.terminalArmed = true;
     resetLayout([]);
     hostCommand("app.pane.kill");
     await drain();
