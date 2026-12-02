@@ -1,4 +1,6 @@
 import { clientDetached } from "../api/clientSession";
+import { onMobileTransportReplaced } from "../api/mobileRecovery";
+import { installResumeWakeListeners } from "../wakeGap";
 /// Live document sessions: the client half of chan-server's per-document
 /// authority (`/api/doc/ws`). While a file tab is ATTACHED, the server owns
 /// the document and disk; local edits ride `@codemirror/collab` update logs
@@ -322,6 +324,8 @@ export class DocSession {
   /// Holds the first-frame timer, then the post-hello snapshot timer.
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposeWake: (() => void) | null = null;
+  private disposeTransportReplaced: (() => void) | null = null;
 
   /// Confirmed shadow: the authority text/version as of the last frame.
   private shadowText: Text = Text.empty;
@@ -390,7 +394,45 @@ export class DocSession {
     this.path = tab.path;
     this.boundTab = tab;
     this.mirror();
+    this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
+    this.disposeTransportReplaced = onMobileTransportReplaced(() =>
+      this.recoverAfterTransportReplacement(),
+    );
     this.dial();
+  }
+
+  /// On generic wake, only expedite a socket already waiting in reconnect
+  /// backoff; never close an OPEN, CONNECTING, or pre-snapshot doc socket.
+  private expediteReconnectAfterWake(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer === null || this.ws !== null) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.dial(this.pushOutcomeUnresolved);
+  }
+
+  /// On mobile, when the native core reports that a listener or tunnel backing
+  /// this page was actually replaced, redial once if already OPEN, synced, and
+  /// idle with nothing in flight or unresolved (or expedite backoff), without
+  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
+  /// Never close a socket whose push is in flight or unresolved: the ack or
+  /// the socket's own close ends it.
+  private recoverAfterTransportReplacement(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer !== null && this.ws === null) {
+      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      this.dial(this.pushOutcomeUnresolved);
+      return;
+    }
+    if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
+    // Any in-flight push also sets pushOutcomeUnresolved; never close until answered or dropped.
+    if (this.pushOutcomeUnresolved) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    if (this.status === "attached") this.setStatus("reconnecting");
+    this.dial(false);
   }
 
   // ---- public surface ------------------------------------------------------
@@ -400,6 +442,7 @@ export class DocSession {
   /// The mirrored status covers the normal attached/connecting states;
   /// the delegate covers a degraded but still-unbound first attach.
   ownsSaves(): boolean {
+    if (this.closedByUs) return false;
     return (
       this.firstAttachChoice ||
       (this.firstAttachBase !== null && !this.collabInstalled && !this.retryStopped) ||
@@ -965,8 +1008,9 @@ export class DocSession {
     }, DOC_ATTACH_TIMEOUT_MS);
     ws.onopen = () => {
       // An editor with collab installed is attached on open, including on
-      // a fresh redial. A resumed socket may have nothing to send; a fresh
-      // one still needs its next snapshot before it owns saves.
+      // a fresh redial (so single-writer ownership holds while awaiting the
+      // snapshot). `maybePush()` still holds every push until a fresh dial's
+      // initial snapshot has been adopted (`awaitingInitialSnapshot`).
       if (this.collabInstalled && !this.pushOutcomeUnresolved) {
         this.onChannelUp();
         this.setStatus("attached");
@@ -1211,7 +1255,7 @@ export class DocSession {
         const sent = this.tab.lastLivePushText;
         if (sent !== undefined && f.doc === sent) this.firstAttachBase = sent;
         else if (f.doc !== this.firstAttachBase) this.firstAttachUnknownPush = true;
-        this.tab.unresolvedLivePush = false;
+        clearUnresolvedLiveSave(this.tab);
         this.tab.lastLivePushText = undefined;
       }
     }
@@ -1255,6 +1299,8 @@ export class DocSession {
     this.awaitingInitialSnapshot = false;
     const wasHoldWithheld = this.holdWithheldSave;
     this.holdWithheldSave = false;
+    const retiredUnresolvedPush =
+      !sameSocket && !pushOwnedByThisSocket && this.pushOutcomeUnresolved;
     // A same-socket snapshot or a push owned by this socket precedes or rides
     // on this socket and cannot be retired by its snapshot. A fresh socket
     // starts a new authority epoch; only an earlier socket's unresolved push
@@ -1300,7 +1346,7 @@ export class DocSession {
       // fully absorbed; the next bindView attaches against it.
       this.promoteIfChannelUp();
     }
-    if (wasHoldWithheld && !this.serverDirty && !this.pushOutcomeUnresolved &&
+    if ((wasHoldWithheld || retiredUnresolvedPush) && !this.serverDirty && !this.pushOutcomeUnresolved &&
         this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
       clearUnresolvedLiveSave(this.tab);
     }
@@ -1534,6 +1580,10 @@ export class DocSession {
     this.closedByUs = true;
     this.awaitingInitialSnapshot = false;
     this.releaseHoldWithheldSave();
+    this.disposeWake?.();
+    this.disposeWake = null;
+    this.disposeTransportReplaced?.();
+    this.disposeTransportReplaced = null;
     this.endFirstAttachChoice();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;

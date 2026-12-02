@@ -20,7 +20,12 @@ import {
 import { closeCurrentLibraryWindow, type ScopedWindowKind } from "./libraryCommand";
 import { transferSuffix, type TransferRoot } from "./client";
 import { errorText } from "./errors";
-import { hostVocabulary, isAclRefusal } from "./nativeVocabulary";
+import {
+  setMobileRecoveryEventBridge,
+  type MobileRecoveryStatePayload,
+} from "./mobileRecovery";
+import { hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
+import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 
 type UnlistenFn = () => void;
@@ -171,6 +176,9 @@ export function blockedWindowMessage(browserMessage: string): string {
 // transport own source ordering and retry behavior. Plain browsers register no
 // reader, so their cookie path never pays even the one-time hydration turn.
 setGatewayCsrfTokenReader(isTauriDesktop() ? readGatewayCsrfToken : null);
+setMobileRecoveryEventBridge((handler) =>
+  onTauriEvent<MobileRecoveryStatePayload>("mobile-recovery-state", handler),
+);
 
 /// Read clipboard text without tripping WebKit's DOM-paste "Paste" button.
 ///
@@ -370,14 +378,58 @@ export async function writeTerminalBackgroundOpacity(percent: number): Promise<n
   return await tauriInvoke<number>("set_terminal_background_opacity", { percent });
 }
 
-/// Reload the chan window. On chan-desktop calls the `reload_window` IPC
-/// with whether the page still holds its token in session storage: the
-/// desktop reloads the page in place, navigates a local window whose stored
-/// token is gone to its tokened URL, or retargets a devserver window from its
-/// feed. Falls back to `window.location.reload()` on web or on IPC failure so
-/// the user still gets the reload they asked for.
+/// True when running inside mobile's single-webview Tauri shell (`main`),
+/// read directly from Tauri's injected window metadata (available even when
+/// `native_vocabulary` IPC is refused or unavailable). Desktop workspace
+/// windows always carry `local::*`, `lib-*`, or `terminal-mode` labels, never
+/// `main`.
+export function isTauriMobileMainWebview(): boolean {
+  if (!isTauriDesktop()) return false;
+  const { windowLabel, webviewLabel } = tauriLabels();
+  return windowLabel === "main" || webviewLabel === "main";
+}
+
+/// True on an iOS or Android mobile browser / WebView user agent (including an
+/// iPad reporting the desktop MacIntel platform with touch points). Desktop
+/// browsers and jsdom read false.
+export function isMobileUserAgent(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent ?? "";
+  if (/iPhone|iPad|iPod|Android/i.test(ua)) return true;
+  return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+/// Outcome returned by `mobile_recover_connection` on resolution. Any
+/// resolved outcome (`"recovered"` or `"tooSoon"`) proceeds to reload; only a
+/// rejection stops the reload and surfaces its error.
+export interface MobileRecoverResult {
+  outcome: "recovered" | "tooSoon";
+}
+
+/// Reload the chan window. On mobile shells advertising
+/// `mobile_recover_connection`, flushes non-destructive editor recovery buffers,
+/// invokes core recovery first, and propagates any explicit rejection without
+/// running departure hooks or falling through to a doomed
+/// `window.location.reload()`. Any resolved recovery result (`recovered` or
+/// `tooSoon`) proceeds to the reload boundary, running departure hooks (editor
+/// flush, layout hash, and any registered session exit hooks) before invoking
+/// `reload_window` IPC with whether the page still holds its token in session
+/// storage, falling back to `window.location.reload()` on web or IPC failure.
 export async function reloadWindow(): Promise<void> {
   if (isTauriDesktop()) {
+    const vocab =
+      peekHostVocabulary() ??
+      (isTauriMobileMainWebview() || isMobileUserAgent() ? await hostVocabulary() : null);
+    if (vocab?.has("mobile_recover_connection")) {
+      runPreRecoveryFlushHooks();
+      try {
+        await tauriInvoke<MobileRecoverResult | void>("mobile_recover_connection");
+      } catch (err) {
+        console.warn("reloadWindow: mobile_recover_connection IPC failed", err);
+        throw err instanceof Error ? err : new Error(errorText(err));
+      }
+    }
+    runBeforeReloadHooks();
     try {
       await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
       return;
@@ -387,6 +439,8 @@ export async function reloadWindow(): Promise<void> {
         err,
       );
     }
+  } else {
+    runBeforeReloadHooks();
   }
   window.location.reload();
 }
@@ -484,13 +538,18 @@ export async function returnMobileToComputersIfSupported(): Promise<boolean> {
   }
 }
 
+/// Upper bound on best-effort library discard during the legacy mobile close
+/// fallback when `request_close_window` is withheld by ACL.
+const MOBILE_FALLBACK_CLOSE_TIMEOUT_MS = 1500;
+
 /// Close the current workspace window and return focus to the
 /// launcher (the native-desktop workspace list, or Computers on chan-ios).
 /// Called when the last tab or last pane is closed. Reports failure off-desktop,
 /// where the browser owns its window/tab lifecycle. An older mobile shell that
-/// withholds `request_close_window` discards the library record and returns to
-/// Computers. Every failure is returned so callers can resume saving; no error
-/// is thrown into the keymap.
+/// withholds `request_close_window` discards the library record (bounded so an
+/// unresponsive server cannot stall navigation) and returns to Computers. Every
+/// failure is returned so callers can resume saving; no error is thrown into
+/// the keymap.
 export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!isTauriDesktop()) return { ok: false, reason: "The browser owns this window's lifecycle" };
   try {
@@ -502,7 +561,7 @@ export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; 
       const vocab = await hostVocabulary();
       if (vocab?.has("mobile_back_to_computers")) {
         try {
-          await closeCurrentLibraryWindow();
+          await closeCurrentLibraryWindow({ timeoutMs: MOBILE_FALLBACK_CLOSE_TIMEOUT_MS });
           await tauriInvoke("mobile_back_to_computers");
           return { ok: true };
         } catch (fallbackError) {

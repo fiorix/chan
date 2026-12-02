@@ -7,6 +7,7 @@
 // page's storage only paints it first; elsewhere the page's storage is the
 // only store.
 
+import { installResumeWakeListeners } from "@chan/web-shared/wake-gap";
 import { authToken } from "./authToken";
 import { hasDesktopBridge } from "./capabilities";
 
@@ -170,13 +171,51 @@ export function setThemeChoice(next: ThemeChoice): void {
  * to be carried to the store: its carry-over is in flight, or failed and runs
  * again at the next load, so the store's null says nothing about it yet.
  */
+const themeWatchTransportReplacedListeners = new Set<() => void>();
+
+/** Notify mounted local-theme watches that the mobile core replaced the
+ *  loopback listener backing this page. */
+export function notifyThemeWatchTransportReplaced(): void {
+  for (const cb of [...themeWatchTransportReplacedListeners]) {
+    try {
+      cb();
+    } catch (err) {
+      console.error("[chan-launcher] theme watch replacement callback failed", err);
+    }
+  }
+}
+
 export function watchLocalTheme(): () => void {
   if (typeof WebSocket === "undefined" || typeof location === "undefined") return () => {};
 
   let socket: WebSocket | null = null;
+  let sawMessageOnSocket = false;
   let stopped = false;
   let attempt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearReconnectTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const closeSocket = (): void => {
+    const current = socket;
+    socket = null;
+    sawMessageOnSocket = false;
+    if (!current) return;
+    current.onopen = null;
+    current.onmessage = null;
+    current.onclose = null;
+    current.onerror = null;
+    try {
+      current.close();
+    } catch {
+      // Already closed.
+    }
+  };
 
   const scheduleReconnect = (): void => {
     if (stopped || timer !== null) return;
@@ -189,11 +228,18 @@ export function watchLocalTheme(): () => void {
   };
 
   const open = (): void => {
+    if (stopped) return;
+    clearReconnectTimer();
+    closeSocket();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const token = authToken();
     const query = token ? `?t=${encodeURIComponent(token)}` : "";
-    socket = new WebSocket(`${proto}//${location.host}/api/library/local-theme/watch${query}`);
-    socket.onmessage = (event) => {
+    const current = new WebSocket(`${proto}//${location.host}/api/library/local-theme/watch${query}`);
+    socket = current;
+    sawMessageOnSocket = false;
+    current.onmessage = (event) => {
+      if (stopped || socket !== current) return;
+      sawMessageOnSocket = true;
       attempt = 0;
       try {
         const frame = JSON.parse(event.data) as { theme?: unknown };
@@ -204,15 +250,44 @@ export function watchLocalTheme(): () => void {
         // Drop malformed frames; the next full value self-heals.
       }
     };
-    socket.onclose = scheduleReconnect;
-    socket.onerror = () => socket?.close();
+    current.onclose = () => {
+      if (socket !== current) return;
+      socket = null;
+      sawMessageOnSocket = false;
+      scheduleReconnect();
+    };
+    current.onerror = () => current.close();
   };
+
+  const disposeWake = installResumeWakeListeners(() => {
+    if (stopped) return;
+    // Generic wake only expedites a socket waiting in reconnect backoff;
+    // never close an OPEN, CONNECTING, or pre-first-message watch.
+    if (timer === null || socket !== null) return;
+    attempt = 0;
+    open();
+  });
+
+  const onTransportReplaced = (): void => {
+    if (stopped) return;
+    if (timer !== null && socket === null) {
+      attempt = 0;
+      open();
+      return;
+    }
+    if (socket?.readyState !== WebSocket.OPEN || !sawMessageOnSocket) return;
+    attempt = 0;
+    open();
+  };
+  themeWatchTransportReplacedListeners.add(onTransportReplaced);
 
   open();
   return () => {
     stopped = true;
-    if (timer !== null) clearTimeout(timer);
-    socket?.close();
+    disposeWake();
+    themeWatchTransportReplacedListeners.delete(onTransportReplaced);
+    clearReconnectTimer();
+    closeSocket();
   };
 }
 

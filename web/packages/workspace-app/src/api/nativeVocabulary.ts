@@ -54,6 +54,10 @@ export async function hostVocabulary(): Promise<ReadonlySet<string> | null> {
   }
 }
 
+export function peekHostVocabulary(): ReadonlySet<string> | null {
+  return cached;
+}
+
 export function resetHostVocabularyForTests(): void {
   cached = null;
 }

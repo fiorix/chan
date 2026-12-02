@@ -313,4 +313,26 @@ describe("wake-gap probe", () => {
     vi.advanceTimersByTime(500);
     expect(FakeSocket.instances).toHaveLength(1);
   });
+
+  test("online and persisted pageshow probe or skip backoff immediately", () => {
+    const handle = openWatch(() => {});
+    const s0 = FakeSocket.instances[0];
+    s0.open();
+    s0.close();
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    window.dispatchEvent(new Event("online"));
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    const s1 = FakeSocket.instances[1];
+    s1.open();
+    s1.sent.length = 0;
+    const pageshow = new Event("pageshow");
+    Object.defineProperty(pageshow, "persisted", { value: true });
+    window.dispatchEvent(pageshow);
+    expect(s1.sent).toContain('{"type":"ping"}');
+    vi.advanceTimersByTime(3_000);
+    expect(s1.readyState).toBe(FakeSocket.CLOSED);
+    handle.close();
+  });
 });

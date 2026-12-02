@@ -50,6 +50,7 @@
     Plug,
     Plus,
     Power,
+    RotateCw,
     Server,
     ShieldOff,
     SquareCheckBig,
@@ -66,7 +67,7 @@
     WindowRecord,
     WorkspaceEntry,
   } from "../api/library";
-  import { isLauncherHost, requestDesktopQuit } from "../api/desktop";
+  import { isLauncherHost, reloadLauncher, requestDesktopQuit } from "../api/desktop";
   import { LOCAL_LIBRARY_ID, rootName, windowRowLabel } from "../lib/windowLabel";
   import {
     buildMachineTree,
@@ -77,6 +78,7 @@
   import {
     library,
     clearError,
+    isTransportDisconnectError,
     reportError,
     connectGateway,
     disconnectDevserver,
@@ -420,6 +422,7 @@
         addGateway: hasDesktopBridge,
         renameGateway: hasDesktopBridge,
         showCard: hasDesktopBridge,
+        reload: true,
       },
       // Select mode is the screen's own, offered wherever its top bar
       // offers the button.
@@ -530,6 +533,8 @@
             return setThemeChoice(command.theme);
           case "select":
             return toggleSelectMode();
+          case "reload":
+            return reloadLauncher();
           case "quit":
             return requestDesktopQuit();
         }
@@ -586,6 +591,7 @@
       light: Sun,
       dark: Moon,
       select: SquareCheckBig,
+      reload: RotateCw,
       quit: LogOut,
     },
   };
@@ -697,6 +703,10 @@
   }
 
   function commandFailed(item: DeckItem, error: unknown): void {
+    if (isTransportDisconnectError(error)) {
+      reportError(error);
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     reportError(new Error(`${item.title}: ${message}`));
   }

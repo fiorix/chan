@@ -6,6 +6,7 @@
 // socket + defuses the reconnect. A structural twin of localColorWatch.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import "./desktop";
 import { openLocalThemeWatch } from "./transport";
 
 class FakeWebSocket {
@@ -87,5 +88,75 @@ describe("openLocalThemeWatch", () => {
     dispose();
     expect(ws.readyState).toBe(3); // CLOSED
     expect(ws.onclose).toBeNull();
+  });
+
+  test("generic wake never closes an open or connecting watch, expedites backoff once per burst, and redials on mobile replaced ready", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    Object.defineProperty(window, "__TAURI__", {
+      configurable: true,
+      value: {
+        event: {
+          listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
+            let set = listeners.get(event);
+            if (!set) {
+              set = new Set();
+              listeners.set(event, set);
+            }
+            set.add(handler);
+            return () => set?.delete(handler);
+          },
+        },
+      },
+    });
+    try {
+      let visibility: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visibility,
+      });
+      const dispose = openLocalThemeWatch(() => {});
+      await Promise.resolve();
+      const s0 = latest();
+      s0.open();
+      s0.message(JSON.stringify({ theme: "dark" }));
+
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      expect(s0.readyState).toBe(FakeWebSocket.OPEN);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      for (const fn of listeners.get("mobile-recovery-state") ?? []) {
+        fn({ payload: { phase: "ready", replaced: false, affectsCurrentPage: true } });
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: false } });
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      for (const fn of listeners.get("mobile-recovery-state") ?? []) {
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: true } });
+        fn({ payload: { phase: "ready", replaced: true, affectsCurrentPage: true } });
+      }
+      expect(s0.readyState).toBe(3);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+
+      const s1 = latest();
+      s1.open();
+      s1.onclose?.();
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      vi.setSystemTime(Date.now() + 1_000);
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      expect(FakeWebSocket.instances).toHaveLength(3);
+      dispose();
+    } finally {
+      delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
+      vi.useRealTimers();
+    }
   });
 });

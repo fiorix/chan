@@ -175,34 +175,62 @@ export function runScopedLibraryAction(
 }
 
 /** Best-effort discard of THIS window's library record without liveness-backoff
- * delays, for a browser or fallback mobile close that is tearing down now. */
-export async function closeCurrentLibraryWindow(): Promise<void> {
+ * delays, for a browser or fallback mobile close that is tearing down now.
+ * When `timeoutMs` is given, the whole mint + close sequence shares that single
+ * deadline so an offline server cannot stall the caller. */
+export async function closeCurrentLibraryWindow(options?: { timeoutMs?: number }): Promise<void> {
   const windowId = sessionWindowId();
   if (!windowId) return;
+  const timeoutMs = options?.timeoutMs;
+  const bounded = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const controller = bounded ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const deadline = controller
+    ? new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve();
+        }, timeoutMs);
+      })
+    : null;
   const action: ScopedLibraryAction = { action: "close_window", window_id: windowId };
+  const postRoot = <T>(path: string, body: unknown): Promise<T> =>
+    controller
+      ? requestRoot<T>("POST", path, body, controller.signal, timeoutMs)
+      : requestRoot<T>("POST", path, body);
   const mintOnce = (): Promise<MintedLibraryCommandCapability> =>
-    requestRoot<MintedLibraryCommandCapability>(
-      "POST",
+    postRoot<MintedLibraryCommandCapability>(
       "/api/library/command-capabilities",
       { window_id: windowId, tenant_prefix: tenantPrefix() },
     );
-  try {
-    let minted = capability;
-    if (!minted) {
-      minted = await mintOnce();
-      capability = minted;
-    }
+  const run = (async () => {
     try {
-      await requestRoot("POST", capabilityPath(minted.token, "/actions"), action);
-    } catch (error) {
-      if (!capabilityRejected(error)) return;
-      capability = null;
-      minted = await mintOnce();
-      capability = minted;
-      await requestRoot("POST", capabilityPath(minted.token, "/actions"), action);
+      let minted = capability;
+      if (!minted) {
+        minted = await mintOnce();
+        capability = minted;
+      }
+      try {
+        await postRoot(capabilityPath(minted.token, "/actions"), action);
+      } catch (error) {
+        if (controller?.signal.aborted || !capabilityRejected(error)) return;
+        capability = null;
+        minted = await mintOnce();
+        capability = minted;
+        await postRoot(capabilityPath(minted.token, "/actions"), action);
+      }
+    } catch {
+      /* Unregistered browser tabs or standalone servers without a library ignore. */
     }
-  } catch {
-    /* Unregistered browser tabs or standalone servers without a library ignore. */
+  })();
+  try {
+    if (deadline) {
+      await Promise.race([run, deadline]);
+    } else {
+      await run;
+    }
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 

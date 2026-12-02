@@ -1,3 +1,5 @@
+import { installResumeWakeListeners } from "@chan/web-shared/wake-gap";
+
 // The launcher's HTTP client against the chan-library loopback server.
 //
 // The launcher is a pure HTTP client: it never opens native windows, never
@@ -850,35 +852,74 @@ export const liveApi: LibraryApi = {
   watchWindows: (onSet) => {
     // The feed is the live resync channel: the server pushes a FULL snapshot on
     // connect and on every change, so a fresh connection re-syncs the whole world.
-    // Reconnect with capped backoff when the socket drops -- a closed socket left
-    // un-rearmed is how a row strands on a stale `starting`/`connecting` status
-    // (the dangling spinner), since no further push ever lands. The reconnect's
-    // on-connect snapshot is the consolidation step that corrects it.
+    // Heartbeat (`{"type":"ping"}` -> `{"type":"pong"}`) and resume-wake probes
+    // retire half-open sockets left behind by sleep or mobile suspension, and
+    // waking during backoff dials immediately.
+    const WS_PING_MS = 15_000;
+    const WS_READ_DEADLINE_MS = 45_000;
+    const WS_WAKE_PROBE_MS = 3_000;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     let ws: WebSocket | null = null;
     let stopped = false;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    let probePending = false;
 
-    const open = (): void => {
-      const token = authToken();
-      const q = token ? `?t=${encodeURIComponent(token)}` : "";
-      ws = new WebSocket(`${proto}//${location.host}/api/library/windows/watch${q}`);
-      ws.onmessage = (ev) => {
-        attempt = 0; // a frame proves the link is healthy: reset the backoff
-        try {
-          onSet(JSON.parse(ev.data) as WindowSet);
-        } catch {
-          // A malformed frame is dropped; the next full snapshot self-heals.
-        }
-      };
-      ws.onclose = () => {
-        if (!stopped) scheduleReconnect();
-      };
-      ws.onerror = () => {
-        // Surface the failure as a close so the single reconnect path runs.
-        ws?.close();
-      };
+    const clearReconnectTimer = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const clearLiveness = (): void => {
+      probePending = false;
+      if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+    };
+
+    const closeSocket = (): void => {
+      const current = ws;
+      ws = null;
+      if (!current) return;
+      current.onopen = null;
+      current.onmessage = null;
+      current.onclose = null;
+      current.onerror = null;
+      try {
+        current.close();
+      } catch {
+        // Already closed.
+      }
+    };
+
+    const sendPing = (): void => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send('{"type":"ping"}');
+      } catch {
+        // The close or deadline path handles recovery.
+      }
+    };
+
+    const armDeadline = (ms: number): void => {
+      if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(() => {
+        deadlineTimer = null;
+        if (stopped) return;
+        clearLiveness();
+        closeSocket();
+        attempt = 0;
+        open();
+      }, ms);
     };
 
     const scheduleReconnect = (): void => {
@@ -892,11 +933,74 @@ export const liveApi: LibraryApi = {
       }, delay);
     };
 
+    const open = (): void => {
+      if (stopped) return;
+      clearReconnectTimer();
+      clearLiveness();
+      closeSocket();
+      const token = authToken();
+      const q = token ? `?t=${encodeURIComponent(token)}` : "";
+      const socket = new WebSocket(`${proto}//${location.host}/api/library/windows/watch${q}`);
+      ws = socket;
+      socket.onopen = () => {
+        if (stopped || ws !== socket) return;
+        armDeadline(WS_READ_DEADLINE_MS);
+        pingTimer = setInterval(sendPing, WS_PING_MS);
+      };
+      socket.onmessage = (ev) => {
+        if (stopped || ws !== socket) return;
+        attempt = 0; // a frame proves the link is healthy: reset the backoff
+        probePending = false;
+        armDeadline(WS_READ_DEADLINE_MS);
+        try {
+          const frame = JSON.parse(ev.data) as Partial<WindowSet> & { type?: unknown };
+          if (frame.type === "pong" || !Array.isArray(frame.windows)) return;
+          onSet(frame as WindowSet);
+        } catch {
+          // A malformed frame is dropped; the next full snapshot self-heals.
+        }
+      };
+      socket.onclose = () => {
+        if (ws !== socket) return;
+        ws = null;
+        clearLiveness();
+        if (!stopped) scheduleReconnect();
+      };
+      socket.onerror = () => {
+        // Surface the failure as a close so the single reconnect path runs.
+        socket.close();
+      };
+    };
+
+    const probeAfterWake = (): void => {
+      if (stopped) return;
+      if (timer !== null || ws === null) {
+        attempt = 0;
+        open();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        if (!probePending) {
+          probePending = true;
+          armDeadline(WS_WAKE_PROBE_MS);
+          sendPing();
+        }
+        return;
+      }
+      if (ws.readyState !== WebSocket.CONNECTING) {
+        attempt = 0;
+        open();
+      }
+    };
+
+    const disposeWake = installResumeWakeListeners(probeAfterWake);
     open();
     return () => {
       stopped = true;
-      if (timer !== null) clearTimeout(timer);
-      ws?.close();
+      disposeWake();
+      clearReconnectTimer();
+      clearLiveness();
+      closeSocket();
     };
   },
   createWindow: (kind, opts) =>

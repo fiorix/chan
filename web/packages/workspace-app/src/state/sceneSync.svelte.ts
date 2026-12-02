@@ -1,4 +1,6 @@
 import { clientDetached } from "../api/clientSession";
+import { onMobileTransportReplaced } from "../api/mobileRecovery";
+import { installResumeWakeListeners } from "../wakeGap";
 /// Live Excalidraw scene sessions: the client half of chan-server's
 /// per-scene authority (`/api/scene/ws`). While a canvas tab is ATTACHED,
 /// the server owns the scene and disk; local changes ride element-level
@@ -470,6 +472,8 @@ export class SceneSession {
     resolve: (ok: boolean) => void;
     timer: ReturnType<typeof setTimeout>;
   }[] = [];
+  private disposeWake: (() => void) | null = null;
+  private disposeTransportReplaced: (() => void) | null = null;
 
   constructor(tab: FileTab) {
     this.tabId = tab.id;
@@ -477,6 +481,45 @@ export class SceneSession {
     this.boundTab = tab;
     this.appStateClaim = takeHandedOnClaim(tab.id);
     this.mirror();
+    this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
+    this.disposeTransportReplaced = onMobileTransportReplaced(() =>
+      this.recoverAfterTransportReplacement(),
+    );
+    this.dial();
+  }
+
+  /// On generic wake, only expedite a socket already waiting in reconnect
+  /// backoff; never close an OPEN, CONNECTING, or pre-snapshot scene socket.
+  private expediteReconnectAfterWake(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer === null || this.ws !== null) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.dial();
+  }
+
+  /// On mobile, when the native core reports that a listener or tunnel backing
+  /// this page was actually replaced, redial once if already OPEN, synced, and
+  /// idle with nothing in flight or unresolved (or expedite backoff), without
+  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
+  /// Never close a socket whose stroke/push is in flight or unresolved: the ack
+  /// or the socket's own close ends it.
+  private recoverAfterTransportReplacement(): void {
+    if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
+      return;
+    }
+    if (this.reconnectTimer !== null && this.ws === null) {
+      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      this.dial();
+      return;
+    }
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.haveSnapshot) return;
+    // Every in-flight, unacked, queued, or unbound-replay stroke sets
+    // pushOutcomeUnresolved; never close until answered or dropped.
+    if (this.pushOutcomeUnresolved) return;
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();
   }
 
@@ -1468,6 +1511,10 @@ export class SceneSession {
 
   private destroy(): void {
     this.closedByUs = true;
+    this.disposeWake?.();
+    this.disposeWake = null;
+    this.disposeTransportReplaced?.();
+    this.disposeTransportReplaced = null;
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
     this.clearReconnectTimer();

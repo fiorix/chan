@@ -17,7 +17,8 @@
   import CommandLauncher from "./components/CommandLauncher.svelte";
   import Modal from "./components/Modal.svelte";
   import NoticeBubbles from "./components/NoticeBubbles.svelte";
-  import { library, loadLibrary, reportError, resync } from "./state/library.svelte";
+  import DisconnectedBanner from "./components/DisconnectedBanner.svelte";
+  import { clearDisconnected, library, loadLibrary, reportError, resync } from "./state/library.svelte";
   import { pushNotice, type Notice } from "./state/notices.svelte";
   import { dialog } from "./state/dialog.svelte";
   import { confirm } from "./state/confirm.svelte";
@@ -31,7 +32,7 @@
   } from "./state/controlAttention.svelte";
   import { hasTauriEvents, hideLauncherPanel, onTauriEvent, restartDesktopAfterUpdate } from "./api/desktop";
   import { activeCommandLauncherDraft } from "./state/commandLauncher.svelte";
-  import { applyTheme, reconcileLocalTheme, watchLocalTheme } from "./state/theme.svelte";
+  import { applyTheme, notifyThemeWatchTransportReplaced, reconcileLocalTheme, watchLocalTheme } from "./state/theme.svelte";
   import { hasDesktopBridge, readOnly, isMobile } from "./state/capabilities";
   import { showDevserverCard, type DevserverCardRequest } from "./state/computerActions";
 
@@ -145,6 +146,7 @@
     let unlistenAuthChanged: (() => void) | null = null;
     let unlistenNotice: (() => void) | null = null;
     let unlistenCard: (() => void) | null = null;
+    let unlistenRecovery: (() => void) | null = null;
     void onTauriEvent("devserver-control-attention", onControlAttentionEvent).then((un) => {
       unlistenAttention = un;
     });
@@ -176,6 +178,39 @@
     void onTauriEvent<DevserverCardRequest | null>("launcher-show-devserver-card", onShowDevserverCard).then((un) => {
       unlistenCard = un;
     });
+    // Mobile core recovery progress (`phase`: connecting | retrying |
+    // listeners-ready | ready, `sequence`, `affectsCurrentPage`, `gatewayId`,
+    // `error`, `replaced`): act only on events affecting this page in monotonic
+    // sequence order; reload registries and clear errors on both `ready` and
+    // `listeners-ready`, and redial local theme watch only when `replaced` is true.
+    let lastRecoverySequence = Number.NEGATIVE_INFINITY;
+    void onTauriEvent<{
+      phase?: string;
+      sequence?: number;
+      affectsCurrentPage?: boolean;
+      gatewayId?: string | null;
+      error?: string | null;
+      replaced?: boolean;
+    }>("mobile-recovery-state", (payload) => {
+      if (payload?.affectsCurrentPage !== true) return;
+      if (typeof payload.sequence === "number" && Number.isFinite(payload.sequence)) {
+        if (payload.sequence <= lastRecoverySequence) return;
+        lastRecoverySequence = payload.sequence;
+      }
+      if (payload.phase === "ready" || payload.phase === "listeners-ready") {
+        if (payload.replaced === true) {
+          notifyThemeWatchTransportReplaced();
+        }
+        library.disconnectError = null;
+        void loadLibrary().then(() => {
+          if (!library.disconnected) clearDisconnected();
+        });
+      } else if (typeof payload.error === "string" && payload.error && library.disconnected) {
+        library.disconnectError = payload.error;
+      }
+    }).then((un) => {
+      unlistenRecovery = un;
+    });
     return () => {
       unlistenAttention?.();
       unlistenRestored?.();
@@ -184,6 +219,7 @@
       unlistenAuthChanged?.();
       unlistenNotice?.();
       unlistenCard?.();
+      unlistenRecovery?.();
       unwatchLocalTheme?.();
     };
   });
@@ -288,6 +324,7 @@
   </Modal>
 {/if}
 
+<DisconnectedBanner />
 <NoticeBubbles />
 
 <style>

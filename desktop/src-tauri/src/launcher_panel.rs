@@ -1665,8 +1665,9 @@ mod tests {
         assert!(TransitionGuard::take("local::w-guard").is_some());
     }
 
-    /// The invoke names in a source: `tauriInvoke("…")` calls in the SPA's
-    /// desktop module and `invoke('…'` calls in the key bridge.
+    /// The invoke names in a source: `tauriInvoke("...")` or
+    /// `tauriInvoke<T>("...")` calls in the SPA's desktop module, and
+    /// `invoke('...'` calls in the key bridge.
     fn invoked(src: &str, needle: &str, quote: char) -> Vec<String> {
         src.match_indices(needle)
             .filter_map(|(at, _)| {
@@ -1676,22 +1677,66 @@ mod tests {
             .collect()
     }
 
+    fn spa_tauri_invokes(src: &str) -> Vec<String> {
+        let mut commands = Vec::new();
+        for (at, _) in src.match_indices("tauriInvoke") {
+            let rest = &src[at + "tauriInvoke".len()..];
+            let rest = match rest.strip_prefix('<') {
+                Some(generics) => match generics.find(">(") {
+                    Some(close) => &generics[close + 1..],
+                    None => continue,
+                },
+                None => rest,
+            };
+            let Some(args) = rest.strip_prefix('(') else {
+                continue;
+            };
+            let Some(quoted) = args.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let Some((name, _)) = quoted.split_once('"') else {
+                continue;
+            };
+            commands.push(name.to_string());
+        }
+        commands
+    }
+
     #[test]
     fn the_launcher_ipc_answers_every_invoke_the_launcher_makes() {
         const LAUNCHER_DESKTOP_TS: &str =
             include_str!("../../../web/packages/launcher/src/api/desktop.ts");
-        let spa = invoked(LAUNCHER_DESKTOP_TS, "tauriInvoke(\"", '"');
-        // Parser honesty: the module's own definition line spells the
-        // function with a type parameter, so only real calls are found.
+        const MOBILE_ONLY_LAUNCHER_COMMANDS: &[&str] = &[
+            "native_vocabulary",
+            "mobile_recover_connection",
+        ];
+        let spa = spa_tauri_invokes(LAUNCHER_DESKTOP_TS);
+        // Parser honesty: both plain and generic tauriInvoke calls parse into
+        // this exact list; the function definition line takes a parameter name,
+        // not a quoted literal, so only real calls are found.
         assert_eq!(
             spa,
             vec![
                 "toggle_launcher_panel",
+                "native_vocabulary",
+                "mobile_recover_connection",
+                "reload_window",
                 "restart_desktop_after_update",
                 "request_app_quit"
             ],
             "the launcher's invoke vocabulary changed; teach LauncherCommand the new command",
         );
+        for command in MOBILE_ONLY_LAUNCHER_COMMANDS {
+            assert!(
+                spa.iter().any(|entry| entry == command),
+                "mobile-only launcher command `{command}` is no longer invoked by launcher desktop.ts",
+            );
+            assert_eq!(
+                LauncherCommand::parse(command),
+                None,
+                "mobile-only launcher command `{command}` is answered by desktop LauncherCommand; remove the stale exclusion",
+            );
+        }
         let bridge = invoked(LAUNCHER_BRIDGE_JS, "invoke('", '\'');
         assert_eq!(
             bridge,
@@ -1703,7 +1748,11 @@ mod tests {
                 "zoom_reset"
             ]
         );
-        for command in spa.iter().chain(bridge.iter()) {
+        for command in spa
+            .iter()
+            .filter(|cmd| !MOBILE_ONLY_LAUNCHER_COMMANDS.contains(&cmd.as_str()))
+            .chain(bridge.iter())
+        {
             assert!(
                 LauncherCommand::parse(command).is_some(),
                 "the launcher invokes `{command}` but the in-window IPC does not answer it",
@@ -1850,6 +1899,7 @@ mod tests {
     #[test]
     fn every_event_the_launcher_listens_to_reaches_it() {
         const LAUNCHER_APP: &str = include_str!("../../../web/packages/launcher/src/App.svelte");
+        const MOBILE_ONLY_LAUNCHER_EVENTS: &[&str] = &["mobile-recovery-state"];
         let mut listened: Vec<String> = LAUNCHER_APP
             .match_indices("onTauriEvent")
             .skip(1) // the import line
@@ -1862,11 +1912,22 @@ mod tests {
             .collect();
         listened.extend(invoked(crate::privacy::BRIDGE, "listen('", '\''));
         listened.sort();
+        for event in MOBILE_ONLY_LAUNCHER_EVENTS {
+            assert!(
+                listened.iter().any(|entry| entry == event),
+                "mobile-only launcher event `{event}` is no longer subscribed in launcher App.svelte",
+            );
+            assert!(
+                !FORWARDED_EVENTS.contains(event) && *event != SHOW_CARD_EVENT,
+                "mobile-only launcher event `{event}` is forwarded by desktop; remove the stale exclusion",
+            );
+        }
         // The card event is the one the desktop addresses to a single
         // launcher, and the only one.
         let mut delivered: Vec<String> = FORWARDED_EVENTS
             .iter()
             .chain([&SHOW_CARD_EVENT])
+            .chain(MOBILE_ONLY_LAUNCHER_EVENTS.iter())
             .map(|e| e.to_string())
             .collect();
         delivered.sort();

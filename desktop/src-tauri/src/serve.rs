@@ -5614,7 +5614,10 @@ mod tests {
     /// DELIBERATE_EXCLUSIONS.
     #[test]
     fn origin_aware_acl_grants_spa_invoke_vocabulary_per_window_class() {
-        const MOBILE_ONLY_COMMANDS: &[&str] = &["mobile_back_to_computers"];
+        const MOBILE_ONLY_COMMANDS: &[&str] = &[
+            "mobile_back_to_computers",
+            "mobile_recover_connection",
+        ];
         const MOBILE_RUNTIME: &str =
             include_str!("../../../mobile/common/src/runtime_capability.rs");
         let mobile_grants = MOBILE_RUNTIME
@@ -5664,10 +5667,21 @@ mod tests {
 
         // Every app command in the vocabulary must be a registered
         // handler: catches both parser garbage and SPA calls to commands
-        // the desktop does not ship.
+        // the desktop does not ship. Mobile-only commands must still exist in
+        // the SPA vocabulary and must NOT be registered in the desktop handler.
         const MAIN_RS: &str = include_str!("main.rs");
         let registered: std::collections::HashSet<String> =
             invoke_handler_commands(MAIN_RS).into_iter().collect();
+        for command in MOBILE_ONLY_COMMANDS {
+            assert!(
+                vocabulary.contains(*command),
+                "mobile-only command `{command}` is no longer invoked by the SPA; remove the stale entry",
+            );
+            assert!(
+                !registered.contains(*command),
+                "mobile-only command `{command}` is registered in desktop generate_handler!; remove it from MOBILE_ONLY_COMMANDS",
+            );
+        }
         for command in vocabulary
             .iter()
             .filter(|c| !c.starts_with("plugin:") && !MOBILE_ONLY_COMMANDS.contains(&c.as_str()))

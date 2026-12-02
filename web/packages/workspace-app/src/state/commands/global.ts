@@ -41,6 +41,7 @@ import {
   tmuxRequestCarrier,
 } from "../tabs.svelte";
 import { flushAndCloseWindow, flushAndHideWindow } from "../closeConfirm.svelte";
+import "../windowReload";
 import { isTauriDesktop, openNewWindow, openWebInspector, reloadWindow } from "../../api/desktop";
 import { showTransfers, transfers } from "../transfers.svelte";
 import { uploadRequestCount } from "../uploadRequest.svelte";
@@ -279,7 +280,7 @@ registerCommands([
     requirement: "any",
     keywords: ["Reload", "refresh", "window"],
     available: () => true,
-    run: () => void reloadWindow(),
+    run: () => reloadWindow(),
   },
   {
     // Desktop-only: on web the browser owns DevTools and openWebInspector

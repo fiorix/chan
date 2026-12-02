@@ -18,10 +18,11 @@ import {
   writeClipboardText,
 } from "./desktop";
 import { readClipboardPayload } from "./clipboard";
+import { hostVocabulary, resetHostVocabularyForTests } from "./nativeVocabulary";
+import { registerBeforeReloadHook } from "./reloadHooks";
 import { sessionWindowId } from "./client";
 import { transfers } from "../state/transfers.svelte";
 import { closeCurrentLibraryWindow } from "./libraryCommand";
-import { resetHostVocabularyForTests } from "./nativeVocabulary";
 
 vi.mock("./libraryCommand", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./libraryCommand")>()),
@@ -354,6 +355,67 @@ describe("reloadWindow dispatch", () => {
     expect(reloadSpy).toHaveBeenCalledTimes(1);
     consoleWarn.mockRestore();
   });
+
+  test("runs departure hooks only at the reload boundary after mobile_recover_connection succeeds, never when recovery refuses", async () => {
+    resetHostVocabularyForTests();
+    const order: string[] = [];
+    const unregister = registerBeforeReloadHook(() => {
+      order.push("departure-flush");
+    });
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
+      order.push(cmd);
+      if (cmd === "native_vocabulary") {
+        return {
+          version: "0.137.0",
+          build: "mobile-test",
+          commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"],
+        };
+      }
+      return undefined;
+    });
+    setTauriInternals(invokeSpy);
+    try {
+      await hostVocabulary();
+      order.length = 0;
+
+      await reloadWindow();
+      expect(order).toEqual(["mobile_recover_connection", "departure-flush", "reload_window"]);
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // Any resolved outcome (recovered or tooSoon) must proceed to departure hooks + reload_window.
+      for (const outcome of ["recovered", "tooSoon"] as const) {
+        order.length = 0;
+        invokeSpy.mockImplementation(async (cmd: string) => {
+          order.push(cmd);
+          if (cmd === "mobile_recover_connection") return { outcome };
+          return undefined;
+        });
+        await reloadWindow();
+        expect(order, `resolved outcome ${outcome} must proceed to reload`).toEqual([
+          "mobile_recover_connection",
+          "departure-flush",
+          "reload_window",
+        ]);
+      }
+
+      order.length = 0;
+      invokeSpy.mockImplementation(async (cmd: string) => {
+        order.push(cmd);
+        if (cmd === "mobile_recover_connection") throw new Error("listener bind failed");
+        return undefined;
+      });
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await expect(reloadWindow()).rejects.toThrow("listener bind failed");
+      expect(order, "departure hooks must not run when recovery refuses").toEqual([
+        "mobile_recover_connection",
+      ]);
+      expect(reloadSpy).not.toHaveBeenCalled();
+      consoleWarn.mockRestore();
+    } finally {
+      unregister();
+      resetHostVocabularyForTests();
+    }
+  });
 });
 
 // chan-desktop reloads a page in place only while the page still holds its
@@ -510,7 +572,7 @@ describe("native streaming transfers", () => {
   afterEach(clearTauriGlobals);
 
   test("download delegates the URL to Rust without creating an XHR body", async () => {
-    const invokeSpy = vi.fn(async (cmd: string) => {
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_transfer_status") return null;
       if (cmd === "download_file_native") return { path: "/Downloads/a.bin" };
       throw new Error(`unexpected ${cmd}`);
@@ -535,7 +597,7 @@ describe("native streaming transfers", () => {
   });
 
   test("native upload returns server paths without File or byte IPC payloads", async () => {
-    const invokeSpy = vi.fn(async (cmd: string) => {
+    const invokeSpy = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_transfer_status") return null;
       if (cmd === "upload_files_native") return [{ path: "docs/a.bin", size: 9 }];
       throw new Error(`unexpected ${cmd}`);

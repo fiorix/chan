@@ -4148,9 +4148,14 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
   for (const id of ids) {
     const found = locateTab(id);
     if (!found) continue;
+    // Match closeTabOnce: detach before rememberClosedTab so teardown clears
+    // any hold-only save gate while preserving a real unresolved-push claim
+    // (preventing a competing classic PUT if reopened before a new session).
+    if (found.tab.kind === "file" && detachSessions) {
+      releaseDocSessionForTab(id, true);
+    }
     rememberClosedTab(found.paneId, found.side, found.tab, draftFileStays(found.tab));
     if (found.tab.kind === "file") {
-      if (detachSessions) releaseDocSessionForTab(id, true);
       endTabLoad(id);
     }
     found.tabs.splice(found.index, 1);
@@ -4256,12 +4261,19 @@ async function closeTabOnce(
   // deletes a file this tab never read. A draft that moved to another window
   // was not closed: that window holds it now.
   const movedDraft = opts?.file === "moved" && isDraftTab(now.tab);
-  if (!discarded && !movedDraft) rememberClosedTab(now.paneId, now.side, now.tab, keptDraft);
   // Close releases the doc session NOW (no remount linger): any dirty
   // buffer was flushed through the save funnel above, and the immediate
   // detach asks the server for a prompt flush of anything residual.
+  // Release before recording the closed tab so a hold-only save gate cleared
+  // by teardown does not leak into the reopen record, while a forced close
+  // with an in-flight push still records its real unresolved-push claim so a
+  // reopened tab withholds classic PUT until a new session reconciles it
+  // (endTabLoad still runs after rememberClosedTab so readFailed is captured).
   if (now.tab.kind === "file") {
     releaseDocSessionForTab(tabId, true);
+  }
+  if (!discarded && !movedDraft) rememberClosedTab(now.paneId, now.side, now.tab, keptDraft);
+  if (now.tab.kind === "file") {
     // Past every prompt, so a close the user cancelled or a draft flow that
     // refused has already returned above and left its load running.
     endTabLoad(tabId);

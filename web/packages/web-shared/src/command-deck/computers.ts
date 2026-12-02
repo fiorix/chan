@@ -158,6 +158,9 @@ export interface ComputersMay {
   /** The host is a window of an app whose own screen lists every computer,
    * and can show that screen. Its tree then ends with the way there. */
   allComputers?: boolean;
+  /** Reloading the Computers screen (and recovering the mobile connection first
+   * where the host supports it). */
+  reload?: boolean;
 }
 
 /** What a Computers screen's theme may be set to: the system's preference,
@@ -210,6 +213,7 @@ export type AppActionId =
   | "add-devserver"
   | "add-gateway"
   | "select"
+  | "reload"
   | "quit"
   | "all-computers";
 
@@ -272,6 +276,7 @@ export type ComputersIconName =
   | "light"
   | "dark"
   | "select"
+  | "reload"
   | "quit";
 
 /** The type filters of the Computers screen's rail. */
@@ -1175,6 +1180,13 @@ function screenEntries(b: Builder, sectioned: boolean): ComputersEntry[] {
       value: selecting ? "on" : "off",
     };
     rows.push(actEntry(b, select, undefined, select.label, layout));
+  }
+  if (b.model.may.reload) {
+    const reload: Act = {
+      ...appAct(b, "reload", "Reload", "refresh reconnect reload window page"),
+      icon: "reload",
+    };
+    rows.push(actEntry(b, reload, undefined, reload.label, layout));
   }
   if (desktop) {
     const quit: Act = {
