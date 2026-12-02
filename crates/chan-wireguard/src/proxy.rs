@@ -33,12 +33,10 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::{Either, Full};
 use hyper::body::{Bytes, Incoming};
@@ -95,6 +93,14 @@ const MAX_CONNECTIONS: usize = 256;
 /// The pause after a failed accept (out of descriptors, most likely), so
 /// the loop does not spin on the same error.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Maximum number of warn-level outcome lines emitted per 10 s window per
+/// proxy before counting and carrying `suppressed` on the next allowed line.
+const WARN_RATE_LIMIT_BURST: u64 = 8;
+const WARN_RATE_LIMIT_WINDOW_MS: u64 = 10_000;
+
+/// Cadence of the connection supervisor's per-minute activity summary.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// TCP keepalive on accepted loopback client sockets as belt and braces: probe
 /// after 60 s idle, then every 10 s for 3 tries (~90 s idle reap; a loopback
@@ -372,6 +378,8 @@ pub struct ConnectProxy {
     probe_key: Arc<hmac::Key>,
     loopback_allowed: Arc<AtomicBool>,
     router: Arc<Router>,
+    #[cfg(test)]
+    metrics: Arc<ProxyMetrics>,
     permits: Arc<Semaphore>,
     incoming: mpsc::UnboundedSender<Accepted>,
     supervisor: JoinHandle<()>,
@@ -456,7 +464,7 @@ impl ConnectProxy {
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
     ) -> io::Result<ConnectProxy> {
-        Self::bind_routed_inner(routes, bind, false).await
+        Self::bind_routed_inner(routes, bind, false, SUMMARY_INTERVAL).await
     }
 
     /// Bind a routed proxy that connects exact loopback authorities directly
@@ -473,13 +481,14 @@ impl ConnectProxy {
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
     ) -> io::Result<ConnectProxy> {
-        Self::bind_routed_inner(routes, bind, true).await
+        Self::bind_routed_inner(routes, bind, true, SUMMARY_INTERVAL).await
     }
 
     async fn bind_routed_inner(
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
         bypass_loopback: bool,
+        summary_interval: Duration,
     ) -> io::Result<ConnectProxy> {
         if !bind.ip().is_loopback() {
             return Err(io::Error::new(
@@ -514,12 +523,15 @@ impl ConnectProxy {
             #[cfg(test)]
             test_resolver: RwLock::new(HashMap::new()),
         });
+        let metrics = Arc::new(ProxyMetrics::new());
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let (incoming, incoming_rx) = mpsc::unbounded_channel();
         let supervisor = tokio::spawn(connection_supervisor(
             router.clone(),
             probe_key.clone(),
             loopback_allowed.clone(),
+            metrics.clone(),
+            summary_interval,
             incoming_rx,
             #[cfg(test)]
             test_hooks.track_task(false),
@@ -543,6 +555,8 @@ impl ConnectProxy {
             probe_key,
             loopback_allowed,
             router,
+            #[cfg(test)]
+            metrics,
             permits,
             incoming,
             supervisor,
@@ -1071,6 +1085,73 @@ struct TestHooks {
     direct_keepalives: Mutex<Vec<SocketKeepaliveSnapshot>>,
     tunnel_keepalives: Mutex<Vec<(Option<Duration>, Option<Duration>)>>,
     lookups: Mutex<Vec<String>>,
+    connect_timeout: Mutex<Option<Duration>>,
+    session_timeout: Mutex<Option<Duration>>,
+    next_client_write: Mutex<Option<NextClientWrite>>,
+}
+
+#[cfg(test)]
+enum NextClientWrite {
+    Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
+    Fail(io::ErrorKind),
+}
+
+#[cfg(test)]
+struct TestClientStream {
+    inner: TcpStream,
+    hooks: Arc<TestHooks>,
+    pending_release: Option<oneshot::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl AsyncRead for TestClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+impl AsyncWrite for TestClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(release) = this.pending_release.as_mut() {
+            if Pin::new(release).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.pending_release = None;
+        }
+        if let Some(action) = this.hooks.next_client_write.lock().take() {
+            match action {
+                NextClientWrite::Fail(kind) => {
+                    return Poll::Ready(Err(io::Error::new(kind, "injected client write failure")));
+                }
+                NextClientWrite::Pause(entered, mut release) => {
+                    let _ = entered.send(());
+                    if Pin::new(&mut release).poll(cx).is_pending() {
+                        this.pending_release = Some(release);
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
@@ -1093,6 +1174,9 @@ impl TestHooks {
             direct_keepalives: Mutex::new(Vec::new()),
             tunnel_keepalives: Mutex::new(Vec::new()),
             lookups: Mutex::new(Vec::new()),
+            connect_timeout: Mutex::new(None),
+            session_timeout: Mutex::new(None),
+            next_client_write: Mutex::new(None),
         }
     }
 
@@ -1188,6 +1272,14 @@ impl TestHooks {
         self.tunnel_keepalives
             .lock()
             .push(stream.keepalive_for_test());
+    }
+
+    fn connect_timeout(&self) -> Duration {
+        self.connect_timeout.lock().unwrap_or(CONNECT_TIMEOUT)
+    }
+
+    fn session_timeout(&self) -> Duration {
+        self.session_timeout.lock().unwrap_or(SESSION_TIMEOUT)
     }
 }
 
@@ -1649,10 +1741,523 @@ async fn accept_loop(mut run: ListenerRun) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteKind {
+    Mapped,
+    Address,
+    Direct,
+    Loopback,
+    Protected,
+    None,
+}
+
+impl RouteKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::Address => "address",
+            Self::Direct => "direct",
+            Self::Loopback => "loopback",
+            Self::Protected => "protected",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Policy,
+    Resolve,
+    SessionWait,
+    SynReset,
+    TunnelClosed,
+    Dial,
+    Deadline,
+    Head,
+    Local,
+}
+
+impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Resolve => "resolve",
+            Self::SessionWait => "session-wait",
+            Self::SynReset => "syn-reset",
+            Self::TunnelClosed => "tunnel-closed",
+            Self::Dial => "dial",
+            Self::Deadline => "deadline",
+            Self::Head => "head",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Formats only an `io::ErrorKind` variant name (or `"none"`), so error
+/// `Display` strings that can carry addresses or host names cannot reach logs.
+struct ErrorKindLabel(Option<io::ErrorKind>);
+
+impl fmt::Display for ErrorKindLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(kind) => fmt::Debug::fmt(&kind, f),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+fn sample_local_handshake(tunnel: Option<&Tunnel>) -> &'static str {
+    match tunnel.map(|t| t.status().handshake) {
+        Some(crate::HandshakeState::Live(_)) => "live",
+        Some(crate::HandshakeState::Lost(_)) => "lost",
+        Some(crate::HandshakeState::Never) => "never",
+        None => "not_sampled",
+    }
+}
+
+fn hyper_io_error_kind(error: &hyper::Error) -> Option<io::ErrorKind> {
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            return Some(io_err.kind());
+        }
+        source = err.source();
+    }
+    None
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Lock-free two-atomic rate limiter: allows at most [`WARN_RATE_LIMIT_BURST`]
+/// warn events per [`WARN_RATE_LIMIT_WINDOW_MS`] window anchored at the first
+/// event of each window, counting suppressed events for the next allowed line.
+struct WarnRateLimiter {
+    /// Packed `(window_start_ms << 8) | emitted_in_window`. A count of 0 marks
+    /// the initial empty state before any warn event has been emitted.
+    window_state: AtomicU64,
+    /// Suppressed warn events waiting to be reported on the next allowed line.
+    suppressed: AtomicU64,
+}
+
+impl WarnRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_state: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    fn try_acquire(&self, now_ms: u64) -> Option<u64> {
+        const MAX_MS: u64 = (1u64 << 56) - 1;
+        let now_ms = now_ms.min(MAX_MS);
+        let mut current = self.window_state.load(Ordering::Relaxed);
+        loop {
+            let cur_start = current >> 8;
+            let cur_count = current & 0xff;
+            let next = if cur_count == 0
+                || now_ms.saturating_sub(cur_start) >= WARN_RATE_LIMIT_WINDOW_MS
+            {
+                (now_ms << 8) | 1
+            } else if cur_count < WARN_RATE_LIMIT_BURST {
+                (cur_start << 8) | (cur_count + 1)
+            } else {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            match self.window_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.suppressed.swap(0, Ordering::AcqRel)),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+struct ProxyMetrics {
+    started: Instant,
+    active_connections: AtomicUsize,
+    seq_fallback: AtomicU64,
+    warn_limiter: WarnRateLimiter,
+    ok: AtomicU64,
+    max_ok_ms: AtomicU64,
+    policy: AtomicU64,
+    resolve: AtomicU64,
+    session_wait: AtomicU64,
+    syn_reset: AtomicU64,
+    tunnel_closed: AtomicU64,
+    dial: AtomicU64,
+    deadline: AtomicU64,
+    head: AtomicU64,
+    local: AtomicU64,
+    dropped: AtomicU64,
+    summary_suppressed: AtomicU64,
+    #[cfg(test)]
+    rate_limit_offset_ms: AtomicU64,
+    #[cfg(test)]
+    summary_ticks: AtomicU64,
+    #[cfg(test)]
+    connections_finished: AtomicU64,
+}
+
+impl ProxyMetrics {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            active_connections: AtomicUsize::new(0),
+            seq_fallback: AtomicU64::new(0),
+            warn_limiter: WarnRateLimiter::new(),
+            ok: AtomicU64::new(0),
+            max_ok_ms: AtomicU64::new(0),
+            policy: AtomicU64::new(0),
+            resolve: AtomicU64::new(0),
+            session_wait: AtomicU64::new(0),
+            syn_reset: AtomicU64::new(0),
+            tunnel_closed: AtomicU64::new(0),
+            dial: AtomicU64::new(0),
+            deadline: AtomicU64::new(0),
+            head: AtomicU64::new(0),
+            local: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            summary_suppressed: AtomicU64::new(0),
+            #[cfg(test)]
+            rate_limit_offset_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            summary_ticks: AtomicU64::new(0),
+            #[cfg(test)]
+            connections_finished: AtomicU64::new(0),
+        }
+    }
+
+    fn track_connection(self: &Arc<Self>) -> ActiveConnectionGuard {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        ActiveConnectionGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Relaxed)
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut bytes = [0u8; 8];
+        if SystemRandom::new().fill(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes)
+        } else {
+            let mut x = self
+                .seq_fallback
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        let base = elapsed_millis(self.started);
+        #[cfg(test)]
+        {
+            base.saturating_add(self.rate_limit_offset_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
+    fn increment_stage(&self, stage: Stage) {
+        let counter = match stage {
+            Stage::Policy => &self.policy,
+            Stage::Resolve => &self.resolve,
+            Stage::SessionWait => &self.session_wait,
+            Stage::SynReset => &self.syn_reset,
+            Stage::TunnelClosed => &self.tunnel_closed,
+            Stage::Dial => &self.dial,
+            Stage::Deadline => &self.deadline,
+            Stage::Head => &self.head,
+            Stage::Local => &self.local,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_open_succeeded(
+        &self,
+        seq: u64,
+        route: RouteKind,
+        status: StatusCode,
+        elapsed_ms: u64,
+        tunnel: Option<&Tunnel>,
+    ) {
+        if status.is_success() {
+            self.max_ok_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
+        }
+        // Release pairs with Acquire in `emit_summary_if_active` so any `ok`
+        // increment observed by a summary already published its `max_ok_ms`.
+        self.ok.fetch_add(1, Ordering::Release);
+        if tracing::enabled!(target: "chan_wireguard::proxy", tracing::Level::DEBUG) {
+            let local_handshake = sample_local_handshake(tunnel);
+            let active_connections = self.active_connections();
+            tracing::debug!(
+                target: "chan_wireguard::proxy",
+                seq,
+                route = route.as_str(),
+                status = status.as_u16(),
+                elapsed_ms,
+                local_handshake,
+                active_connections,
+                "proxy open succeeded"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_open_failed(
+        &self,
+        seq: u64,
+        route: RouteKind,
+        stage: Stage,
+        status: StatusCode,
+        error: Option<io::ErrorKind>,
+        elapsed_ms: u64,
+        tunnel: Option<&Tunnel>,
+    ) {
+        self.increment_stage(stage);
+        let Some(suppressed) = self.warn_limiter.try_acquire(self.now_ms()) else {
+            self.summary_suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let local_handshake = sample_local_handshake(tunnel);
+        let active_connections = self.active_connections();
+        tracing::warn!(
+            target: "chan_wireguard::proxy",
+            seq,
+            route = route.as_str(),
+            stage = stage.as_str(),
+            status = status.as_u16(),
+            error = %ErrorKindLabel(error),
+            elapsed_ms,
+            local_handshake,
+            active_connections,
+            suppressed = (suppressed > 0).then_some(suppressed),
+            "proxy open failed"
+        );
+    }
+
+    fn record_request_dropped(
+        &self,
+        seq: u64,
+        route: RouteKind,
+        stage: Stage,
+        error: Option<io::ErrorKind>,
+        elapsed_ms: u64,
+        tunnel: Option<&Tunnel>,
+    ) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let Some(suppressed) = self.warn_limiter.try_acquire(self.now_ms()) else {
+            self.summary_suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let local_handshake = sample_local_handshake(tunnel);
+        let active_connections = self.active_connections();
+        tracing::warn!(
+            target: "chan_wireguard::proxy",
+            seq,
+            route = route.as_str(),
+            stage = stage.as_str(),
+            status = 0u16,
+            error = %ErrorKindLabel(error),
+            elapsed_ms,
+            local_handshake,
+            active_connections,
+            suppressed = (suppressed > 0).then_some(suppressed),
+            "proxy request ended before an answer"
+        );
+    }
+
+    fn emit_summary_if_active(&self) {
+        #[cfg(test)]
+        self.summary_ticks.fetch_add(1, Ordering::Release);
+        let ok = self.ok.swap(0, Ordering::Acquire);
+        let max_ok_ms = if ok > 0 {
+            self.max_ok_ms.swap(0, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let policy = self.policy.swap(0, Ordering::Relaxed);
+        let resolve = self.resolve.swap(0, Ordering::Relaxed);
+        let session_wait = self.session_wait.swap(0, Ordering::Relaxed);
+        let syn_reset = self.syn_reset.swap(0, Ordering::Relaxed);
+        let tunnel_closed = self.tunnel_closed.swap(0, Ordering::Relaxed);
+        let dial = self.dial.swap(0, Ordering::Relaxed);
+        let deadline = self.deadline.swap(0, Ordering::Relaxed);
+        let head = self.head.swap(0, Ordering::Relaxed);
+        let local = self.local.swap(0, Ordering::Relaxed);
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        let suppressed = self.summary_suppressed.swap(0, Ordering::Relaxed);
+        if ok == 0
+            && policy == 0
+            && resolve == 0
+            && session_wait == 0
+            && syn_reset == 0
+            && tunnel_closed == 0
+            && dial == 0
+            && deadline == 0
+            && head == 0
+            && local == 0
+            && dropped == 0
+            && suppressed == 0
+        {
+            return;
+        }
+        let active_connections = self.active_connections();
+        tracing::info!(
+            target: "chan_wireguard::proxy",
+            ok,
+            policy,
+            resolve,
+            session_wait,
+            syn_reset,
+            tunnel_closed,
+            dial,
+            deadline,
+            head,
+            local,
+            dropped,
+            suppressed,
+            active_connections,
+            max_ok_ms,
+            "proxy opens in the last minute"
+        );
+    }
+}
+
+struct ActiveConnectionGuard {
+    metrics: Arc<ProxyMetrics>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.metrics
+            .connections_finished
+            .fetch_add(1, Ordering::Release);
+    }
+}
+
+struct OpenAttempt {
+    route: RouteKind,
+    stage: Stage,
+    tunnel: Option<Tunnel>,
+}
+
+impl OpenAttempt {
+    fn new() -> Self {
+        Self {
+            route: RouteKind::None,
+            stage: Stage::Head,
+            tunnel: None,
+        }
+    }
+}
+
+/// Tracks a single CONNECT or forwarded request until a response is written or
+/// an outcome is recorded; dropping while still armed logs a drop before an
+/// answer using the latest route, stage, and tunnel observed.
+struct RequestGuard {
+    metrics: Arc<ProxyMetrics>,
+    request_dropped: Arc<AtomicBool>,
+    seq: u64,
+    started: Instant,
+    attempt: OpenAttempt,
+    armed: bool,
+}
+
+impl RequestGuard {
+    fn new(metrics: Arc<ProxyMetrics>, request_dropped: Arc<AtomicBool>, seq: u64) -> Self {
+        request_dropped.store(false, Ordering::Relaxed);
+        Self {
+            metrics,
+            request_dropped,
+            seq,
+            started: Instant::now(),
+            attempt: OpenAttempt::new(),
+            armed: true,
+        }
+    }
+
+    fn succeed(mut self, status: StatusCode) {
+        self.armed = false;
+        self.metrics.record_open_succeeded(
+            self.seq,
+            self.attempt.route,
+            status,
+            elapsed_millis(self.started),
+            self.attempt.tunnel.as_ref(),
+        );
+    }
+
+    fn fail(&mut self, status: StatusCode, stage: Stage, error: Option<io::ErrorKind>) {
+        self.armed = false;
+        self.attempt.stage = stage;
+        self.metrics.record_open_failed(
+            self.seq,
+            self.attempt.route,
+            stage,
+            status,
+            error,
+            elapsed_millis(self.started),
+            self.attempt.tunnel.as_ref(),
+        );
+    }
+
+    fn drop_before_answer(mut self, error: Option<io::ErrorKind>) {
+        self.armed = false;
+        self.request_dropped.store(true, Ordering::Release);
+        self.metrics.record_request_dropped(
+            self.seq,
+            self.attempt.route,
+            self.attempt.stage,
+            error,
+            elapsed_millis(self.started),
+            self.attempt.tunnel.as_ref(),
+        );
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.request_dropped.store(true, Ordering::Release);
+        self.metrics.record_request_dropped(
+            self.seq,
+            self.attempt.route,
+            self.attempt.stage,
+            None,
+            elapsed_millis(self.started),
+            self.attempt.tunnel.as_ref(),
+        );
+    }
+}
+
 async fn connection_supervisor(
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
     loopback_allowed: Arc<AtomicBool>,
+    metrics: Arc<ProxyMetrics>,
+    summary_interval: Duration,
     mut incoming: mpsc::UnboundedReceiver<Accepted>,
     #[cfg(test)] _task: TaskGuard,
 ) {
@@ -1660,14 +2265,22 @@ async fn connection_supervisor(
     // replacing the listener preserves live connections while dropping the
     // proxy aborts this task and ends them all.
     let mut connections: JoinSet<()> = JoinSet::new();
+    let mut summary = tokio::time::interval_at(
+        tokio::time::Instant::now() + summary_interval,
+        summary_interval,
+    );
+    summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             accepted = incoming.recv() => match accepted {
                 Some(accepted) => {
+                    let active = metrics.track_connection();
                     connections.spawn(serve(
+                        active,
                         router.clone(),
                         probe_key.clone(),
                         loopback_allowed.clone(),
+                        metrics.clone(),
                         accepted.socket,
                         accepted.peer,
                         accepted.permit,
@@ -1681,6 +2294,9 @@ async fn connection_supervisor(
                         tracing::error!(error = %e, "a proxy connection task panicked");
                     }
                 }
+            }
+            _ = summary.tick() => {
+                metrics.emit_summary_if_active();
             }
         }
     }
@@ -1708,16 +2324,22 @@ struct Connection {
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
     loopback_allowed: Arc<AtomicBool>,
+    metrics: Arc<ProxyMetrics>,
+    seq: u64,
+    request_dropped: Arc<AtomicBool>,
     local: SocketAddr,
     peer: SocketAddr,
     side: Mutex<JoinSet<()>>,
     control: Arc<ConnectionControl>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
+    _active: ActiveConnectionGuard,
     router: Arc<Router>,
     probe_key: Arc<hmac::Key>,
     loopback_allowed: Arc<AtomicBool>,
+    metrics: Arc<ProxyMetrics>,
     client: TcpStream,
     peer: SocketAddr,
     _permit: OwnedSemaphorePermit,
@@ -1741,10 +2363,15 @@ async fn serve(
     router.hooks.record_accepted_keepalive(&client);
     let (cancel, mut cancellation) = watch::channel(false);
     let (ended, completion) = watch::channel(());
+    let seq = metrics.next_seq();
+    let conn_started = Instant::now();
     let connection = Arc::new(Connection {
         router,
         probe_key,
         loopback_allowed,
+        metrics,
+        seq,
+        request_dropped: Arc::new(AtomicBool::new(false)),
         local,
         peer,
         side: Mutex::new(JoinSet::new()),
@@ -1765,19 +2392,57 @@ async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(HEAD_TIMEOUT)
         .max_buf_size(MAX_HEAD);
-    {
-        let served = builder
-            .serve_connection(TokioIo::new(client), service)
-            .with_upgrades();
+    let served_result = {
+        #[cfg(test)]
+        let client_io = TokioIo::new(TestClientStream {
+            inner: client,
+            hooks: connection.router.hooks.clone(),
+            pending_release: None,
+        });
+        #[cfg(not(test))]
+        let client_io = TokioIo::new(client);
+        let served = builder.serve_connection(client_io, service).with_upgrades();
         tokio::pin!(served);
         tokio::select! {
             biased;
-            _ = cancelled(&mut cancellation) => {},
-            result = &mut served => {
-                if let Err(e) = result {
-                    tracing::debug!(%peer, error = %e, "proxy connection ended");
-                }
-            }
+            _ = cancelled(&mut cancellation) => None,
+            result = &mut served => Some(result),
+        }
+    };
+    // `served` is already dropped here, so any in-flight `RequestGuard` has
+    // already fired and marked `request_dropped`.
+    if let Some(Err(e)) = served_result {
+        tracing::debug!(%peer, error = %e, "proxy connection ended");
+        let elapsed_ms = elapsed_millis(conn_started);
+        if e.is_parse_too_large() {
+            connection.metrics.record_open_failed(
+                connection.seq,
+                RouteKind::None,
+                Stage::Head,
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                None,
+                elapsed_ms,
+                None,
+            );
+        } else if e.is_parse() {
+            connection.metrics.record_open_failed(
+                connection.seq,
+                RouteKind::None,
+                Stage::Head,
+                StatusCode::BAD_REQUEST,
+                None,
+                elapsed_ms,
+                None,
+            );
+        } else if e.is_incomplete_message() && !connection.request_dropped.load(Ordering::Acquire) {
+            connection.metrics.record_request_dropped(
+                connection.seq,
+                RouteKind::None,
+                Stage::Head,
+                hyper_io_error_kind(&e),
+                elapsed_ms,
+                None,
+            );
         }
     }
     // The HTTP connection is gone before side tasks are joined, so a cancelled
@@ -1884,15 +2549,27 @@ impl Connection {
         mut request: Request<Incoming>,
         loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
-        let authority = connect_authority(request.uri()).ok_or(StatusCode::BAD_REQUEST)?;
-        let (upstream, target, route) = self.open(&authority, loopback_allowed).await?;
+        let mut guard =
+            RequestGuard::new(self.metrics.clone(), self.request_dropped.clone(), self.seq);
+        let Some(authority) = connect_authority(request.uri()) else {
+            guard.fail(StatusCode::BAD_REQUEST, Stage::Head, None);
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let (upstream, target, route) = self.open(&authority, loopback_allowed, &mut guard).await?;
         let client = hyper::upgrade::on(&mut request);
         let peer = self.peer;
         tracing::debug!(%peer, %target, route, "CONNECT established");
+        guard.attempt.stage = Stage::Head;
         self.side.lock().spawn(async move {
             match client.await {
-                Ok(client) => splice(TokioIo::new(client), upstream, peer, target).await,
-                Err(e) => tracing::debug!(%peer, %target, error = %e, "CONNECT client left"),
+                Ok(client) => {
+                    guard.succeed(StatusCode::OK);
+                    splice(TokioIo::new(client), upstream, peer, target).await;
+                }
+                Err(e) => {
+                    guard.drop_before_answer(hyper_io_error_kind(&e));
+                    tracing::debug!(%peer, %target, error = %e, "CONNECT client left");
+                }
             }
         });
         let mut response = Response::new(empty());
@@ -1912,6 +2589,8 @@ impl Connection {
         mut request: Request<Incoming>,
         loopback_allowed: bool,
     ) -> Result<Response<ResponseBody>, StatusCode> {
+        let mut guard =
+            RequestGuard::new(self.metrics.clone(), self.request_dropped.clone(), self.seq);
         let (authority, origin_form) = match forward_target(request.uri()) {
             Ok(target) => target,
             Err(status) => {
@@ -1926,11 +2605,13 @@ impl Connection {
                             origin_form_policy(&authority, self.local, loopback_allowed)
                         {
                             if let Some(status) = failure.policy_status() {
+                                guard.fail(status, Stage::Policy, None);
                                 return Err(status);
                             }
                         }
                     }
                 }
+                guard.fail(status, Stage::Head, None);
                 return Err(status);
             }
         };
@@ -1938,10 +2619,19 @@ impl Connection {
         // The client's upgrade handle is taken before the request moves on
         // to hyper's client, which has no use for it.
         let client_upgrade = wants_upgrade(&request).then(|| hyper::upgrade::on(&mut request));
-        let (upstream, target, route) = self.open(&authority, loopback_allowed).await?;
-        let (mut sender, upstream) = client::handshake(TokioIo::new(upstream))
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let (upstream, target, route) = self.open(&authority, loopback_allowed, &mut guard).await?;
+        guard.attempt.stage = Stage::Head;
+        let (mut sender, upstream) = match client::handshake(TokioIo::new(upstream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                guard.fail(
+                    StatusCode::BAD_GATEWAY,
+                    Stage::Head,
+                    hyper_io_error_kind(&e),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+        };
         let peer = self.peer;
         self.side.lock().spawn(async move {
             if let Err(e) = upstream.with_upgrades().await {
@@ -1968,17 +2658,40 @@ impl Connection {
         }
         tracing::debug!(%peer, %target, route, "forwarding");
 
-        let mut response = sender.send_request(request).await.map_err(|e| {
-            tracing::debug!(%peer, %target, error = %e, "proxy destination gave no response");
-            StatusCode::BAD_GATEWAY
-        })?;
+        let mut response = match sender.send_request(request).await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::debug!(%peer, %target, error = %e, "proxy destination gave no response");
+                guard.fail(
+                    StatusCode::BAD_GATEWAY,
+                    Stage::Head,
+                    hyper_io_error_kind(&e),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+        };
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             // A 101 to a request that asked for no upgrade is the
             // destination's error, and hyper could not hand the client
             // connection over for it.
-            let client = client_upgrade.ok_or(StatusCode::BAD_GATEWAY)?;
+            let Some(client) = client_upgrade else {
+                guard.fail(StatusCode::BAD_GATEWAY, Stage::Head, None);
+                return Err(StatusCode::BAD_GATEWAY);
+            };
             let destination = hyper::upgrade::on(&mut response);
             self.side.lock().spawn(async move {
+                let client = async move {
+                    match client.await {
+                        Ok(upgraded) => {
+                            guard.succeed(StatusCode::SWITCHING_PROTOCOLS);
+                            Ok(upgraded)
+                        }
+                        Err(e) => {
+                            guard.drop_before_answer(hyper_io_error_kind(&e));
+                            Err(e)
+                        }
+                    }
+                };
                 match tokio::try_join!(client, destination) {
                     Ok((client, destination)) => {
                         splice(
@@ -2000,6 +2713,7 @@ impl Connection {
             parts.version = version;
             return Ok(Response::from_parts(parts, empty()));
         }
+        guard.succeed(response.status());
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers, false);
         parts.version = version;
@@ -2012,27 +2726,47 @@ impl Connection {
         &self,
         authority: &Authority,
         loopback_allowed: bool,
+        guard: &mut RequestGuard,
     ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), StatusCode> {
+        #[cfg(test)]
+        let connect_timeout = self.router.hooks.connect_timeout();
+        #[cfg(not(test))]
+        let connect_timeout = CONNECT_TIMEOUT;
         match timeout(
-            CONNECT_TIMEOUT,
-            connect(
+            connect_timeout,
+            connect_tracked(
                 &self.router,
                 authority,
                 &self.control,
                 self.local,
                 loopback_allowed,
+                &mut guard.attempt,
             ),
         )
         .await
         {
             Ok(Ok(opened)) => Ok(opened),
             Ok(Err(failure)) => {
-                if let ConnectFailure::Io(e) = &failure {
-                    tracing::debug!(peer = %self.peer, error = %e, "proxy destination unreachable");
-                }
-                Err(failure.policy_status().unwrap_or(StatusCode::BAD_GATEWAY))
+                let error_kind = match &failure {
+                    ConnectFailure::Io(e) => {
+                        tracing::debug!(peer = %self.peer, error = %e, "proxy destination unreachable");
+                        Some(e.kind())
+                    }
+                    ConnectFailure::SelfTarget | ConnectFailure::LoopbackDisabled => None,
+                };
+                let status = failure.policy_status().unwrap_or(StatusCode::BAD_GATEWAY);
+                let stage = if failure.policy_status().is_some() {
+                    Stage::Policy
+                } else {
+                    guard.attempt.stage
+                };
+                guard.fail(status, stage, error_kind);
+                Err(status)
             }
-            Err(_) => Err(StatusCode::GATEWAY_TIMEOUT),
+            Err(_) => {
+                guard.fail(StatusCode::GATEWAY_TIMEOUT, Stage::Deadline, None);
+                Err(StatusCode::GATEWAY_TIMEOUT)
+            }
         }
     }
 }
@@ -2256,6 +2990,7 @@ fn is_dns_name(host: &str) -> bool {
 /// resolved on the host, every time, so a name that moves is followed,
 /// and goes through the tunnel of the first route whose AllowedIPs
 /// contain a resolved address, or directly when none does.
+#[cfg(test)]
 async fn connect(
     router: &Arc<Router>,
     authority: &Authority,
@@ -2263,7 +2998,28 @@ async fn connect(
     local: SocketAddr,
     loopback_allowed: bool,
 ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
-    let resolved = destination_policy(router, authority, local, loopback_allowed).await?;
+    connect_tracked(
+        router,
+        authority,
+        control,
+        local,
+        loopback_allowed,
+        &mut OpenAttempt::new(),
+    )
+    .await
+}
+
+async fn connect_tracked(
+    router: &Arc<Router>,
+    authority: &Authority,
+    control: &Arc<ConnectionControl>,
+    local: SocketAddr,
+    loopback_allowed: bool,
+    open_attempt: &mut OpenAttempt,
+) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
+    let resolved =
+        destination_policy_tracked(router, authority, local, loopback_allowed, open_attempt)
+            .await?;
     #[cfg(test)]
     router.hooks.maybe_pause_after_policy().await;
     let initial = match authority.host {
@@ -2272,7 +3028,35 @@ async fn connect(
     };
     let (route, attempt) = {
         let mut table = router.table.write();
-        let route = table.select(&authority.host, &initial)?;
+        let route = match table.select(&authority.host, &initial) {
+            Ok(route) => route,
+            Err(error) => {
+                open_attempt.route = RouteKind::Protected;
+                open_attempt.tunnel = None;
+                open_attempt.stage = Stage::Policy;
+                return Err(error.into());
+            }
+        };
+        match &route {
+            Some(Routed::Mapped(tunnel, _)) => {
+                open_attempt.route = RouteKind::Mapped;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            Some(Routed::Address(tunnel, _)) => {
+                open_attempt.route = RouteKind::Address;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            None => {
+                open_attempt.route = if table.bypasses_loopback(&authority.host) {
+                    RouteKind::Loopback
+                } else if matches!(authority.host, Host::Ip(_)) {
+                    RouteKind::Direct
+                } else {
+                    RouteKind::None
+                };
+                open_attempt.tunnel = None;
+            }
+        }
         let attempt = if route.is_none() {
             let attempt = Arc::new(DirectAttempt {
                 host: authority.host.clone(),
@@ -2288,10 +3072,12 @@ async fn connect(
         (route, attempt)
     };
     if let Some(route) = route {
+        open_attempt.stage = Stage::Policy;
         check_selected_route(&route, authority.port, local, loopback_allowed)?;
         return Ok(route
             .connect(
                 authority.port,
+                open_attempt,
                 #[cfg(test)]
                 &router.hooks,
             )
@@ -2303,7 +3089,9 @@ async fn connect(
         Host::Name(name) => match resolved {
             Some(addresses) => addresses,
             None => {
+                open_attempt.stage = Stage::Policy;
                 check_localhost_policy(&authority.host, authority.port, local, loopback_allowed)?;
+                open_attempt.stage = Stage::Resolve;
                 resolve_authority(router, name, authority.port).await?
             }
         },
@@ -2316,6 +3104,7 @@ async fn connect(
         addresses,
         authority.port,
         Some((local, loopback_allowed)),
+        open_attempt,
     )
     .await
 }
@@ -2467,6 +3256,35 @@ fn same_listener_ip(target: IpAddr, local: IpAddr) -> bool {
     target.is_unspecified() || target == normalize(local)
 }
 
+fn classify_ip_route(table: &Routing, host: &Host, ip: IpAddr) -> (RouteKind, Option<Tunnel>) {
+    if table.bypasses_loopback(host) {
+        (RouteKind::Loopback, None)
+    } else if let Some((tunnel, _)) = table.tunnel_for(ip) {
+        (RouteKind::Address, Some(tunnel))
+    } else if table.protects_address(ip) {
+        (RouteKind::Protected, None)
+    } else {
+        (RouteKind::Direct, None)
+    }
+}
+
+#[cfg(test)]
+async fn destination_policy(
+    router: &Arc<Router>,
+    authority: &Authority,
+    local: SocketAddr,
+    loopback_allowed: bool,
+) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
+    destination_policy_tracked(
+        router,
+        authority,
+        local,
+        loopback_allowed,
+        &mut OpenAttempt::new(),
+    )
+    .await
+}
+
 /// Check destination policy before route selection, returning a single
 /// host-resolver snapshot only when policy needs host DNS.
 ///
@@ -2474,28 +3292,44 @@ fn same_listener_ip(target: IpAddr, local: IpAddr) -> bool {
 /// host lookup. Non-bypassed protected names skip host lookup so
 /// `Routing::select` refuses them before DNS. Literal `localhost` is checked
 /// before any lookup so resolver failures cannot turn 403 or 508 into 502.
-async fn destination_policy(
+async fn destination_policy_tracked(
     router: &Arc<Router>,
     authority: &Authority,
     local: SocketAddr,
     loopback_allowed: bool,
+    open_attempt: &mut OpenAttempt,
 ) -> Result<Option<Vec<SocketAddr>>, ConnectFailure> {
     if let Host::Ip(ip) = &authority.host {
-        check_policy_ips(&[*ip], authority.port, local, loopback_allowed)?;
+        open_attempt.stage = Stage::Policy;
+        if let Err(failure) = check_policy_ips(&[*ip], authority.port, local, loopback_allowed) {
+            let (route, tunnel) = classify_ip_route(&router.table.read(), &authority.host, *ip);
+            open_attempt.route = route;
+            open_attempt.tunnel = tunnel;
+            return Err(failure);
+        }
         return Ok(None);
     }
     let (mapped, protected_host) = {
         let table = router.table.read();
         if table.bypasses_loopback(&authority.host) {
+            open_attempt.route = RouteKind::Loopback;
+            open_attempt.tunnel = None;
             (None, false)
+        } else if let Some((tunnel, addresses)) = table.mapped(&authority.host) {
+            open_attempt.route = RouteKind::Mapped;
+            open_attempt.tunnel = Some(tunnel);
+            (Some(addresses), false)
+        } else if table.protects_host(&authority.host) {
+            open_attempt.route = RouteKind::Protected;
+            open_attempt.tunnel = None;
+            (None, true)
         } else {
-            let mapped = table
-                .mapped(&authority.host)
-                .map(|(_, addresses)| addresses);
-            let protected_host = mapped.is_none() && table.protects_host(&authority.host);
-            (mapped, protected_host)
+            open_attempt.route = RouteKind::None;
+            open_attempt.tunnel = None;
+            (None, false)
         }
     };
+    open_attempt.stage = Stage::Policy;
     if let Some(addresses) = mapped {
         check_policy_ips(&addresses, authority.port, local, loopback_allowed)?;
         return Ok(None);
@@ -2508,8 +3342,10 @@ async fn destination_policy(
         unreachable!("Host::Ip returned above");
     };
     if !loopback_allowed || authority.port == local.port() {
+        open_attempt.stage = Stage::Resolve;
         let addresses = resolve_authority(router, name, authority.port).await?;
         let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+        open_attempt.stage = Stage::Policy;
         check_policy_ips(&ips, authority.port, local, loopback_allowed)?;
         return Ok(Some(addresses));
     }
@@ -2558,7 +3394,15 @@ async fn connect_resolved(
     addresses: Vec<SocketAddr>,
     port: u16,
 ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
-    connect_resolved_checked(router, attempt, addresses, port, None).await
+    connect_resolved_checked(
+        router,
+        attempt,
+        addresses,
+        port,
+        None,
+        &mut OpenAttempt::new(),
+    )
+    .await
 }
 
 async fn connect_resolved_checked(
@@ -2567,8 +3411,10 @@ async fn connect_resolved_checked(
     addresses: Vec<SocketAddr>,
     port: u16,
     policy: Option<(SocketAddr, bool)>,
+    open_attempt: &mut OpenAttempt,
 ) -> Result<(Box<dyn Io>, SocketAddr, &'static str), ConnectFailure> {
     if addresses.is_empty() {
+        open_attempt.stage = Stage::Resolve;
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the authority resolved to no address",
@@ -2578,10 +3424,40 @@ async fn connect_resolved_checked(
     let route = {
         let table = router.table.write();
         if attempt.connection.cancelled() {
+            open_attempt.route = RouteKind::Protected;
+            open_attempt.tunnel = None;
+            open_attempt.stage = Stage::Policy;
             return Err(protected_destination().into());
         }
-        let route = table.select(&attempt.host, &addresses)?;
+        let route = match table.select(&attempt.host, &addresses) {
+            Ok(route) => route,
+            Err(error) => {
+                open_attempt.route = RouteKind::Protected;
+                open_attempt.tunnel = None;
+                open_attempt.stage = Stage::Policy;
+                return Err(error.into());
+            }
+        };
+        match &route {
+            Some(Routed::Mapped(tunnel, _)) => {
+                open_attempt.route = RouteKind::Mapped;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            Some(Routed::Address(tunnel, _)) => {
+                open_attempt.route = RouteKind::Address;
+                open_attempt.tunnel = Some(tunnel.clone());
+            }
+            None => {
+                open_attempt.route = if table.bypasses_loopback(&attempt.host) {
+                    RouteKind::Loopback
+                } else {
+                    RouteKind::Direct
+                };
+                open_attempt.tunnel = None;
+            }
+        }
         if let Some((local, allowed)) = policy {
+            open_attempt.stage = Stage::Policy;
             match &route {
                 Some(route @ Routed::Mapped(_, _)) => {
                     check_selected_route(route, port, local, allowed)?;
@@ -2607,23 +3483,40 @@ async fn connect_resolved_checked(
         return Ok(route
             .connect(
                 port,
+                open_attempt,
                 #[cfg(test)]
                 &router.hooks,
             )
             .await?);
     }
+    open_attempt.stage = Stage::Dial;
+    let mut denied_by_policy = false;
     let connecting = TcpStream::connect(addresses.as_slice());
     tokio::pin!(connecting);
-    let stream = poll_fn(|cx| {
+    let stream = match poll_fn(|cx| {
         let table = router.table.read();
         if attempt.connection.cancelled()
             || (table.protected.is_some() && !table.permits_direct(&attempt.host, &addresses))
         {
+            denied_by_policy = true;
             return Poll::Ready(Err(protected_destination()));
         }
         connecting.as_mut().poll(cx)
     })
-    .await?;
+    .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            if denied_by_policy {
+                open_attempt.route = RouteKind::Protected;
+                open_attempt.tunnel = None;
+                open_attempt.stage = Stage::Policy;
+            } else {
+                open_attempt.stage = Stage::Dial;
+            }
+            return Err(error.into());
+        }
+    };
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!(error = %e, "proxy destination socket nodelay");
     }
@@ -2664,6 +3557,7 @@ impl Routed {
     async fn connect(
         self,
         port: u16,
+        open_attempt: &mut OpenAttempt,
         #[cfg(test)] hooks: &TestHooks,
     ) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
         match self {
@@ -2672,6 +3566,7 @@ impl Routed {
                     &tunnel,
                     &addresses,
                     port,
+                    open_attempt,
                     #[cfg(test)]
                     hooks,
                 )
@@ -2681,6 +3576,7 @@ impl Routed {
                 let stream = connect_tunnel(
                     &tunnel,
                     address,
+                    open_attempt,
                     #[cfg(test)]
                     hooks,
                 )
@@ -2787,28 +3683,56 @@ async fn connect_mapped(
     tunnel: &Tunnel,
     addresses: &[IpAddr],
     port: u16,
+    open_attempt: &mut OpenAttempt,
     #[cfg(test)] hooks: &TestHooks,
 ) -> io::Result<(Box<dyn Io>, SocketAddr, &'static str)> {
     let mut lacking = io::Error::new(
         io::ErrorKind::AddrNotAvailable,
         "the mapped name has no address",
     );
+    open_attempt.stage = Stage::Local;
     for ip in addresses {
         let addr = SocketAddr::new(*ip, port);
         match connect_tunnel(
             tunnel,
             addr,
+            open_attempt,
             #[cfg(test)]
             hooks,
         )
         .await
         {
             Ok(stream) => return Ok((Box::new(stream), addr, "tunnel")),
-            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => lacking = e,
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                open_attempt.stage = Stage::Local;
+                lacking = e;
+            }
             Err(e) => return Err(e),
         }
     }
+    open_attempt.stage = Stage::Local;
     Err(lacking)
+}
+
+fn classify_tunnel_error(tunnel: &Tunnel, error: &io::Error) -> Stage {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused => Stage::SynReset,
+        io::ErrorKind::ConnectionAborted => Stage::TunnelClosed,
+        io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::AddrInUse
+        | io::ErrorKind::InvalidInput => Stage::Local,
+        _ => {
+            let status = tunnel.status();
+            if status.endpoint.is_none()
+                && (status.resolution_error.is_some() || status.resolution_stalled)
+            {
+                Stage::Resolve
+            } else {
+                Stage::Local
+            }
+        }
+    }
 }
 
 /// Keep the handshake's initiating SYN in flight while a tunnel with a
@@ -2817,23 +3741,54 @@ async fn connect_mapped(
 async fn connect_tunnel(
     tunnel: &Tunnel,
     addr: SocketAddr,
+    open_attempt: &mut OpenAttempt,
     #[cfg(test)] hooks: &TestHooks,
 ) -> io::Result<crate::Stream> {
     let status = tunnel.status();
     let stream = if matches!(status.handshake, crate::HandshakeState::Live(_))
         || status.endpoint.is_none()
     {
-        tunnel.connect(addr).await?
+        open_attempt.stage = if status.endpoint.is_none() {
+            Stage::Resolve
+        } else {
+            Stage::Dial
+        };
+        match tunnel.connect(addr).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                open_attempt.stage = classify_tunnel_error(tunnel, &e);
+                return Err(e);
+            }
+        }
     } else {
+        open_attempt.stage = Stage::SessionWait;
+        #[cfg(test)]
+        let session_timeout = hooks.session_timeout();
+        #[cfg(not(test))]
+        let session_timeout = SESSION_TIMEOUT;
         let connecting = tunnel.connect(addr);
         tokio::pin!(connecting);
         tokio::select! {
-            result = &mut connecting => result?,
-            _ = tokio::time::sleep(SESSION_TIMEOUT) => {
+            result = &mut connecting => match result {
+                Ok(stream) => stream,
+                Err(e) => {
+                    open_attempt.stage = classify_tunnel_error(tunnel, &e);
+                    return Err(e);
+                }
+            },
+            _ = tokio::time::sleep(session_timeout) => {
                 let status = tunnel.status();
                 if matches!(status.handshake, crate::HandshakeState::Live(_)) {
-                    connecting.await?
+                    open_attempt.stage = Stage::Dial;
+                    match connecting.await {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            open_attempt.stage = classify_tunnel_error(tunnel, &e);
+                            return Err(e);
+                        }
+                    }
                 } else {
+                    open_attempt.stage = Stage::SessionWait;
                     tracing::debug!(
                         target = %addr,
                         route = "tunnel",
@@ -3048,6 +4003,54 @@ mod tests {
 
         fn tunnel_keepalives_for_test(&self) -> Vec<(Option<Duration>, Option<Duration>)> {
             self.test_hooks.tunnel_keepalives.lock().clone()
+        }
+
+        async fn bind_routed_with_summary_interval_for_test(
+            routes: Vec<(String, ProxyRoute)>,
+            bind: SocketAddr,
+            bypass_loopback: bool,
+            summary_interval: Duration,
+        ) -> io::Result<ConnectProxy> {
+            Self::bind_routed_inner(routes, bind, bypass_loopback, summary_interval).await
+        }
+
+        fn set_connect_timeout_for_test(&self, duration: Duration) {
+            *self.test_hooks.connect_timeout.lock() = Some(duration);
+        }
+
+        fn set_session_timeout_for_test(&self, duration: Duration) {
+            *self.test_hooks.session_timeout.lock() = Some(duration);
+        }
+
+        fn advance_rate_limit_clock_for_test(&self, delta: Duration) {
+            let ms = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
+            self.metrics
+                .rate_limit_offset_ms
+                .fetch_add(ms, Ordering::Relaxed);
+        }
+
+        fn active_connections_for_test(&self) -> usize {
+            self.metrics.active_connections()
+        }
+
+        fn summary_ticks_for_test(&self) -> u64 {
+            self.metrics.summary_ticks.load(Ordering::Acquire)
+        }
+
+        fn connections_finished_for_test(&self) -> u64 {
+            self.metrics.connections_finished.load(Ordering::Acquire)
+        }
+
+        fn pause_next_client_write_for_test(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.test_hooks.next_client_write.lock() =
+                Some(NextClientWrite::Pause(entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+
+        fn fail_next_client_write_for_test(&self, kind: io::ErrorKind) {
+            *self.test_hooks.next_client_write.lock() = Some(NextClientWrite::Fail(kind));
         }
     }
 
@@ -9707,5 +10710,1389 @@ mod tests {
             "backed-off segment must retransmit within smoltcp's 60 s max RTO (waited={waited} s)"
         );
         assert_eq!(&got, b"backed-off");
+    }
+
+    #[derive(Clone, Debug)]
+    struct OutcomeEvent {
+        level: String,
+        target: String,
+        message: String,
+        fields: Vec<(String, String)>,
+    }
+
+    impl OutcomeEvent {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct OutcomeEvents(Arc<Mutex<Vec<OutcomeEvent>>>);
+
+    impl OutcomeEvents {
+        fn snapshot(&self) -> Vec<OutcomeEvent> {
+            self.0.lock().clone()
+        }
+
+        fn clear(&self) {
+            self.0.lock().clear();
+        }
+
+        fn by_message(&self, message: &str) -> Vec<OutcomeEvent> {
+            self.0
+                .lock()
+                .iter()
+                .filter(|event| event.message == message)
+                .cloned()
+                .collect()
+        }
+
+        fn warns_on_proxy(&self) -> Vec<OutcomeEvent> {
+            self.0
+                .lock()
+                .iter()
+                .filter(|event| event.target == "chan_wireguard::proxy" && event.level == "WARN")
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl tracing::Subscriber for OutcomeEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Visitor {
+                message: String,
+                fields: Vec<(String, String)>,
+            }
+            impl tracing::field::Visit for Visitor {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.message = value.to_owned();
+                    } else {
+                        self.fields.push((field.name().into(), value.to_owned()));
+                    }
+                }
+
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.fields.push((field.name().into(), value.to_string()));
+                }
+
+                fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                    self.fields.push((field.name().into(), value.to_string()));
+                }
+
+                fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                    self.fields.push((field.name().into(), value.to_string()));
+                }
+
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    let rendered = format!("{value:?}");
+                    if field.name() == "message" {
+                        self.message = rendered;
+                    } else {
+                        self.fields.push((field.name().into(), rendered));
+                    }
+                }
+            }
+            let mut visitor = Visitor {
+                message: String::new(),
+                fields: Vec::new(),
+            };
+            event.record(&mut visitor);
+            self.0.lock().push(OutcomeEvent {
+                level: event.metadata().level().to_string(),
+                target: event.metadata().target().to_owned(),
+                message: visitor.message,
+                fields: visitor.fields,
+            });
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_outcomes() -> (
+        OutcomeEvents,
+        tracing::Dispatch,
+        tracing::dispatcher::DefaultGuard,
+    ) {
+        let events = OutcomeEvents::default();
+        let dispatch = tracing::Dispatch::new(events.clone());
+        // Register a second dispatcher so tracing-core queries interest on
+        // every callsite even after parallel tests already touched it.
+        let second = tracing::Dispatch::new(OutcomeEvents::default());
+        let guard = tracing::dispatcher::set_default(&dispatch);
+        (events, second, guard)
+    }
+
+    fn assert_outcome_privacy(event: &OutcomeEvent, forbidden: &[&str], allowed_keys: &[&str]) {
+        assert_eq!(event.target, "chan_wireguard::proxy", "{event:?}");
+        for (key, value) in &event.fields {
+            assert!(
+                allowed_keys.contains(&key.as_str()),
+                "unexpected field {key:?}={value:?} in {event:?}"
+            );
+            for bad in forbidden {
+                assert!(
+                    !key.contains(bad) && !value.contains(bad),
+                    "forbidden token {bad:?} leaked into field {key:?}={value:?} of {event:?}"
+                );
+            }
+        }
+        for bad in forbidden {
+            assert!(
+                !event.message.contains(bad),
+                "forbidden token {bad:?} leaked into message of {event:?}"
+            );
+        }
+    }
+
+    const WARN_ALLOWED_KEYS: &[&str] = &[
+        "seq",
+        "route",
+        "stage",
+        "status",
+        "error",
+        "elapsed_ms",
+        "local_handshake",
+        "active_connections",
+        "suppressed",
+    ];
+
+    const SUCCEEDED_ALLOWED_KEYS: &[&str] = &[
+        "seq",
+        "route",
+        "status",
+        "elapsed_ms",
+        "local_handshake",
+        "active_connections",
+    ];
+
+    const SUMMARY_ALLOWED_KEYS: &[&str] = &[
+        "ok",
+        "policy",
+        "resolve",
+        "session_wait",
+        "syn_reset",
+        "tunnel_closed",
+        "dial",
+        "deadline",
+        "head",
+        "local",
+        "dropped",
+        "suppressed",
+        "active_connections",
+        "max_ok_ms",
+    ];
+
+    async fn wait_active_connections(proxy: &ConnectProxy, expected: usize) {
+        timeout(WAIT, async {
+            while proxy.active_connections_for_test() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("proxy active_connections did not reach expected value");
+    }
+
+    async fn wait_connections_finished(proxy: &ConnectProxy, target: u64) {
+        timeout(WAIT, async {
+            while proxy.connections_finished_for_test() < target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("proxy connections_finished did not advance");
+    }
+
+    async fn wait_summary_ticks(proxy: &ConnectProxy, target: u64) {
+        timeout(WAIT, async {
+            while proxy.summary_ticks_for_test() < target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("proxy summary_ticks did not reach target");
+    }
+
+    async fn wait_pair_live(a: &Tunnel, b: &Tunnel) {
+        let mut listener = b.listen(0).unwrap();
+        let port = listener.port();
+        let (c, s) = timeout(WAIT, async {
+            tokio::join!(a.connect(b_port(port)), listener.accept())
+        })
+        .await
+        .unwrap();
+        drop(c.unwrap());
+        drop(s.unwrap());
+        drop(listener);
+        timeout(WAIT, async {
+            while !matches!(a.status().handshake, crate::HandshakeState::Live(_)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tunnel handshake must become Live");
+    }
+
+    async fn unused_loopback_port() -> u16 {
+        let bound = TcpListener::bind(loopback()).await.unwrap();
+        let port = bound.local_addr().unwrap().port();
+        drop(bound);
+        port
+    }
+
+    async fn raw_request_status(proxy: &ConnectProxy, request: &str) -> (SocketAddr, u16) {
+        let finished_before = proxy.connections_finished_for_test();
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let peer = client.local_addr().unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("proxy must return a response head");
+        let status = status_of(&head);
+        drop(client);
+        wait_connections_finished(proxy, finished_before + 1).await;
+        (peer, status)
+    }
+
+    /// Pin every failure stage, every route label, every `local_handshake`
+    /// state, and confirm that no address, host name, request text, or error
+    /// `Display` string appears in any field of the emitted events.
+    // Current-thread so the thread-local tracing subscriber captures every
+    // spawned proxy task without cross-thread gaps.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_logs_cover_every_stage_route_handshake_and_omit_addresses() {
+        let (events, _second, _guard) = capture_outcomes();
+
+        // 1. Live tunnel pair for mapped, address, syn-reset, local, deadline,
+        //    and tunnel-closed stages.
+        let Pair { a, b, .. } = pair().await;
+        wait_pair_live(&a, &b).await;
+
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed_with_loopback_bypass(
+                vec![(
+                    "gw".into(),
+                    mapped(
+                        a.clone(),
+                        vec![
+                            host("mapped-secret.example.test", &[B_ADDR]),
+                            host("empty-family.example.test", &[]),
+                        ],
+                    ),
+                )],
+                loopback(),
+            )
+            .await
+            .unwrap(),
+        );
+        let proxy_addr = proxy.local_addr().to_string();
+        let base_forbidden = [
+            "127.0.0.1",
+            "::1",
+            A_ADDR,
+            B_ADDR,
+            "0.0.0.0",
+            proxy_addr.as_str(),
+            "mapped-secret.example.test",
+            "empty-family.example.test",
+            "secret-resolve.example.test",
+            "secret-empty.example.test",
+            "secret-pending.example.test",
+            "protected-secret.example.test",
+            "secret-req-path",
+            "secret-garbage-token",
+            "Zm9vOmJhcg==",
+            "test resolver failed",
+            "unconfigured test resolution",
+            "the mapped name has no address",
+            "the tunnel has no",
+            "the destination requires",
+            "the tunnel is closed",
+            "outside the peer's allowed IPs",
+            "connection refused",
+            "Connection refused",
+        ];
+
+        let assert_single_fail = |events: &OutcomeEvents,
+                                  peer: SocketAddr,
+                                  route: &str,
+                                  stage: &str,
+                                  status: u16,
+                                  error: &str,
+                                  handshake: &str| {
+            let fails = events.by_message("proxy open failed");
+            assert_eq!(fails.len(), 1, "stage={stage}: {:?}", events.snapshot());
+            let ev = &fails[0];
+            assert_eq!(ev.level, "WARN");
+            assert_eq!(ev.target, "chan_wireguard::proxy");
+            assert_eq!(ev.field("route"), Some(route), "{ev:?}");
+            assert_eq!(ev.field("stage"), Some(stage), "{ev:?}");
+            assert_eq!(
+                ev.field("status"),
+                Some(status.to_string().as_str()),
+                "{ev:?}"
+            );
+            assert_eq!(ev.field("error"), Some(error), "{ev:?}");
+            assert_eq!(ev.field("local_handshake"), Some(handshake), "{ev:?}");
+            assert!(
+                ev.field("seq")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some(),
+                "{ev:?}"
+            );
+            assert!(
+                ev.field("elapsed_ms")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some(),
+                "{ev:?}"
+            );
+            assert!(
+                ev.field("active_connections")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|n| n >= 1),
+                "{ev:?}"
+            );
+            assert!(ev.field("suppressed").is_none(), "{ev:?}");
+            let peer_str = peer.to_string();
+            let mut forbidden: Vec<&str> = base_forbidden.to_vec();
+            forbidden.push(peer_str.as_str());
+            assert_outcome_privacy(ev, &forbidden, WARN_ALLOWED_KEYS);
+        };
+
+        // Stage: head (bad CONNECT authority -> 400).
+        events.clear();
+        let (peer, status) =
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
+        assert_eq!(status, 400);
+        assert_single_fail(&events, peer, "none", "head", 400, "none", "not_sampled");
+
+        // Stage: head (origin-form forward -> 400).
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "GET /secret-req-path HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_single_fail(&events, peer, "none", "head", 400, "none", "not_sampled");
+
+        // Stage: head (hyper parse error -> 400).
+        events.clear();
+        let (peer, status) = raw_request_status(&proxy, "secret-garbage-token\r\n\r\n").await;
+        assert_eq!(status, 400);
+        assert_single_fail(&events, peer, "none", "head", 400, "none", "not_sampled");
+
+        // Stage: head (hyper head over 64 KiB -> 431).
+        events.clear();
+        let mut huge_client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let peer = huge_client.local_addr().unwrap();
+        let mut huge = b"GET http://127.0.0.1:80/secret-req-path HTTP/1.1\r\nX-Big: ".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', MAX_HEAD + 4096));
+        let _ = huge_client.write_all(&huge).await;
+        let head = timeout(WAIT, read_head(&mut huge_client))
+            .await
+            .unwrap()
+            .expect("oversized head must answer 431");
+        let status = status_of(&head);
+        drop(huge_client);
+        wait_active_connections(&proxy, 0).await;
+        assert_eq!(status, 431);
+        assert_single_fail(&events, peer, "none", "head", 431, "none", "not_sampled");
+
+        // Stage: head (forwarded upstream closes before sending a response head -> 502).
+        events.clear();
+        let eof_listener = TcpListener::bind(loopback()).await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_task = tokio::spawn(async move {
+            let (sock, _) = eof_listener.accept().await.unwrap();
+            drop(sock);
+        });
+        let (peer, status) = raw_request_status(
+            &proxy,
+            &format!("GET http://{eof_addr}/secret-req-path HTTP/1.1\r\nHost: {eof_addr}\r\n\r\n"),
+        )
+        .await;
+        eof_task.await.unwrap();
+        assert_eq!(status, 502);
+        let fails = events.by_message("proxy open failed");
+        assert_eq!(fails.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(fails[0].field("route"), Some("loopback"));
+        assert_eq!(fails[0].field("stage"), Some("head"));
+        assert_eq!(fails[0].field("status"), Some("502"));
+        assert_eq!(fails[0].field("local_handshake"), Some("not_sampled"));
+        assert_outcome_privacy(&fails[0], &base_forbidden, WARN_ALLOWED_KEYS);
+        let _ = peer;
+
+        // Stage: policy (self-target -> 508; origin-form -> 508; loopback disabled -> 403).
+        proxy.advance_rate_limit_clock_for_test(Duration::from_secs(11));
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            &format!("CONNECT {proxy_addr} HTTP/1.1\r\nHost: {proxy_addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 508);
+        assert_single_fail(
+            &events,
+            peer,
+            "loopback",
+            "policy",
+            508,
+            "none",
+            "not_sampled",
+        );
+
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            &format!("GET /secret-req-path HTTP/1.1\r\nHost: {proxy_addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 508);
+        assert_single_fail(&events, peer, "none", "policy", 508, "none", "not_sampled");
+
+        proxy.set_loopback_allowed(false);
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_single_fail(
+            &events,
+            peer,
+            "loopback",
+            "policy",
+            403,
+            "none",
+            "not_sampled",
+        );
+        proxy.set_loopback_allowed(true);
+
+        // Stage: resolve (resolver error with host name in Display -> 502; empty -> 502).
+        proxy.set_resolution_error_for_test("secret-resolve.example.test", io::ErrorKind::NotFound);
+        proxy.set_resolution_for_test("secret-empty.example.test", Vec::new());
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT secret-resolve.example.test:443 HTTP/1.1\r\nHost: secret-resolve.example.test:443\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "none",
+            "resolve",
+            502,
+            "NotFound",
+            "not_sampled",
+        );
+
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT secret-empty.example.test:443 HTTP/1.1\r\nHost: secret-empty.example.test:443\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "none",
+            "resolve",
+            502,
+            "NotFound",
+            "not_sampled",
+        );
+
+        // Stage: dial (loopback bypass -> route="loopback"; plain proxy -> route="direct").
+        let dead_port = unused_loopback_port().await;
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            &format!(
+                "CONNECT 127.0.0.1:{dead_port} HTTP/1.1\r\nHost: 127.0.0.1:{dead_port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "loopback",
+            "dial",
+            502,
+            "ConnectionRefused",
+            "not_sampled",
+        );
+
+        let direct_proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &direct_proxy,
+            &format!(
+                "CONNECT 127.0.0.1:{dead_port} HTTP/1.1\r\nHost: 127.0.0.1:{dead_port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "direct",
+            "dial",
+            502,
+            "ConnectionRefused",
+            "not_sampled",
+        );
+        drop(direct_proxy);
+
+        // Stage: syn-reset (mapped + address on live tunnel, nothing listening on port 81).
+        proxy.advance_rate_limit_clock_for_test(Duration::from_secs(11));
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT mapped-secret.example.test:81 HTTP/1.1\r\nHost: mapped-secret.example.test:81\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "mapped",
+            "syn-reset",
+            502,
+            "ConnectionRefused",
+            "live",
+        );
+
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            &format!("CONNECT {B_ADDR}:81 HTTP/1.1\r\nHost: {B_ADDR}:81\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "address",
+            "syn-reset",
+            502,
+            "ConnectionRefused",
+            "live",
+        );
+
+        // Stage: local (mapped host with no matching tunnel address family -> AddrNotAvailable).
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT empty-family.example.test:80 HTTP/1.1\r\nHost: empty-family.example.test:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "mapped",
+            "local",
+            502,
+            "AddrNotAvailable",
+            "live",
+        );
+
+        // Stage: policy on protected route (route="protected", error=PermissionDenied, status=502).
+        proxy
+            .replace_protected_routes(
+                vec![(
+                    "gw".into(),
+                    mapped(
+                        a.clone(),
+                        vec![
+                            host("mapped-secret.example.test", &[B_ADDR]),
+                            host("empty-family.example.test", &[]),
+                        ],
+                    ),
+                )],
+                protection(&["protected-secret.example.test"], &[]),
+            )
+            .unwrap()
+            .wait()
+            .await;
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT protected-secret.example.test:443 HTTP/1.1\r\nHost: protected-secret.example.test:443\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "protected",
+            "policy",
+            502,
+            "PermissionDenied",
+            "not_sampled",
+        );
+
+        // Stage: deadline on live tunnel with peer vanished -> 504, route="mapped", local_handshake="live".
+        drop(b);
+        proxy.set_connect_timeout_for_test(Duration::from_millis(80));
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT mapped-secret.example.test:80 HTTP/1.1\r\nHost: mapped-secret.example.test:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 504);
+        assert_single_fail(&events, peer, "mapped", "deadline", 504, "none", "live");
+        let deadline_ms: u64 = events.by_message("proxy open failed")[0]
+            .field("elapsed_ms")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(deadline_ms >= 50, "deadline_ms={deadline_ms}");
+
+        // Stage: deadline on pending host DNS -> 504, route="none", local_handshake="not_sampled".
+        proxy.set_resolution_pending_for_test("secret-pending.example.test");
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT secret-pending.example.test:443 HTTP/1.1\r\nHost: secret-pending.example.test:443\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 504);
+        assert_single_fail(
+            &events,
+            peer,
+            "none",
+            "deadline",
+            504,
+            "none",
+            "not_sampled",
+        );
+
+        // Stage: tunnel-closed (shut down live tunnel -> ConnectionAborted).
+        a.shut_down();
+        a.stopped().await;
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &proxy,
+            "CONNECT mapped-secret.example.test:80 HTTP/1.1\r\nHost: mapped-secret.example.test:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "mapped",
+            "tunnel-closed",
+            502,
+            "ConnectionAborted",
+            "live",
+        );
+        drop(proxy);
+
+        // Stage: session-wait with local_handshake="never".
+        let (silent, _silent_sock) = silent_tunnel().await;
+        let silent_proxy = ConnectProxy::bind_routed(
+            vec![(
+                "silent".into(),
+                mapped(silent, vec![host("mapped-secret.example.test", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        silent_proxy.set_session_timeout_for_test(Duration::from_millis(60));
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &silent_proxy,
+            "CONNECT mapped-secret.example.test:80 HTTP/1.1\r\nHost: mapped-secret.example.test:80\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "mapped",
+            "session-wait",
+            502,
+            "TimedOut",
+            "never",
+        );
+        drop(silent_proxy);
+
+        // Stage: session-wait with local_handshake="lost".
+        let _clock = crate::clock::test_offset_guard();
+        let Pair { a: a2, b: b2, .. } = pair().await;
+        wait_pair_live(&a2, &b2).await;
+        drop(b2);
+        crate::clock::advance(Duration::from_secs(181));
+        timeout(WAIT, async {
+            while !matches!(a2.status().handshake, crate::HandshakeState::Lost(_)) {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await
+        .expect("expired session must transition to Lost");
+        let lost_proxy = ConnectProxy::bind(vec![a2], loopback()).await.unwrap();
+        lost_proxy.set_session_timeout_for_test(Duration::from_millis(60));
+        events.clear();
+        let (peer, status) = raw_request_status(
+            &lost_proxy,
+            &format!("CONNECT {B_ADDR}:80 HTTP/1.1\r\nHost: {B_ADDR}:80\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_single_fail(
+            &events,
+            peer,
+            "address",
+            "session-wait",
+            502,
+            "TimedOut",
+            "lost",
+        );
+    }
+
+    /// A written 200 CONNECT emits zero warn events and one debug event after
+    /// hyper writes the 200; when the client resets the socket before hyper
+    /// writes the 200, zero 200 debug events are emitted and a drop-before-answer
+    /// warn is recorded instead.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_connect_200_logs_debug_only_after_write_and_warns_on_write_failure() {
+        let (events, _second, _guard) = capture_outcomes();
+        let Pair { a, b, .. } = pair().await;
+        wait_pair_live(&a, &b).await;
+        let mut listener = b.listen(0).unwrap();
+        let port = listener.port();
+
+        let proxy = ConnectProxy::bind_routed(
+            vec![(
+                "gw".into(),
+                mapped(a.clone(), vec![host("mapped-ok.example.test", &[B_ADDR])]),
+            )],
+            loopback(),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            A_ADDR,
+            B_ADDR,
+            proxy_addr.as_str(),
+            "mapped-ok.example.test",
+            "Zm9vOmJhcg==",
+        ];
+
+        // Part A: normal 200 CONNECT paused at hyper's socket write proves 0
+        // "proxy open succeeded" events before the write, then exactly 1 debug
+        // event (and 0 warns) after the write, with "CONNECT established" kept.
+        events.clear();
+        let (write_entered, write_release) = proxy.pause_next_client_write_for_test();
+        let mut client = send_connect(&proxy, &format!("mapped-ok.example.test:{port}")).await;
+        let ((), server) = timeout(WAIT, async {
+            tokio::join!(async { write_entered.await.unwrap() }, listener.accept())
+        })
+        .await
+        .unwrap();
+        let mut server = server.unwrap();
+        // `connect()` has already returned `Ok(200)` and hyper is poised at
+        // `poll_write`: the 200 outcome must NOT have been logged yet.
+        assert!(
+            events.by_message("proxy open succeeded").is_empty(),
+            "200 must not be logged before hyper writes it: {:?}",
+            events.snapshot()
+        );
+        let _ = write_release.send(());
+        let head = timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .expect("200 head");
+        assert_eq!(status_of(&head), 200);
+        ping(&mut client, &mut server).await;
+        drop(client);
+        drop(server);
+        wait_active_connections(&proxy, 0).await;
+
+        assert!(
+            events.warns_on_proxy().is_empty(),
+            "200 CONNECT must produce zero warns: {:?}",
+            events.snapshot()
+        );
+        let ok_events = events.by_message("proxy open succeeded");
+        assert_eq!(ok_events.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(ok_events[0].level, "DEBUG");
+        assert_eq!(ok_events[0].field("route"), Some("mapped"));
+        assert_eq!(ok_events[0].field("status"), Some("200"));
+        assert_eq!(ok_events[0].field("local_handshake"), Some("live"));
+        assert!(ok_events[0]
+            .field("elapsed_ms")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some());
+        assert!(ok_events[0]
+            .field("seq")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some());
+        assert!(ok_events[0]
+            .field("active_connections")
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n >= 1));
+        assert_outcome_privacy(&ok_events[0], &forbidden, SUCCEEDED_ALLOWED_KEYS);
+        assert_eq!(
+            events.by_message("CONNECT established").len(),
+            1,
+            "existing debug line must stay intact"
+        );
+
+        // Part B: hyper's write of 200 fails with BrokenPipe -> `OnUpgrade`
+        // resolves with `Err`: zero 200 debug events must be recorded, and one
+        // drop-before-answer warn must fire instead.
+        events.clear();
+        let finished_before = proxy.connections_finished_for_test();
+        proxy.fail_next_client_write_for_test(io::ErrorKind::BrokenPipe);
+        let fail_client = send_connect(&proxy, &format!("mapped-ok.example.test:{port}")).await;
+        let accepted = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        drop(accepted);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+        drop(fail_client);
+
+        assert!(
+            events.by_message("proxy open succeeded").is_empty(),
+            "200 must not be logged when hyper fails to write it: {:?}",
+            events.snapshot()
+        );
+        let drops = events.by_message("proxy request ended before an answer");
+        assert_eq!(drops.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(drops[0].level, "WARN");
+        assert_eq!(drops[0].field("route"), Some("mapped"));
+        assert_eq!(drops[0].field("stage"), Some("head"));
+        assert_eq!(drops[0].field("status"), Some("0"));
+        assert_eq!(drops[0].field("local_handshake"), Some("live"));
+        assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
+
+        // Part C: forwarded 200 and forwarded origin 404 produce zero warns.
+        let origin = TcpListener::bind(loopback()).await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = origin.accept().await.unwrap();
+                let _ = read_head(&mut sock).await;
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        events.clear();
+        let (_, s200) = raw_request_status(
+            &proxy,
+            &format!("GET http://{origin_addr}/ok HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(s200, 200);
+        let (_, s404) = raw_request_status(
+            &proxy,
+            &format!("GET http://{origin_addr}/missing HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(s404, 404);
+        origin_task.await.unwrap();
+        assert!(
+            events.warns_on_proxy().is_empty(),
+            "relayed forwarded responses must not warn: {:?}",
+            events.snapshot()
+        );
+        let fwd_ok = events.by_message("proxy open succeeded");
+        assert_eq!(fwd_ok.len(), 2, "{:?}", events.snapshot());
+        assert_eq!(fwd_ok[0].field("status"), Some("200"));
+        assert_eq!(fwd_ok[1].field("status"), Some("404"));
+    }
+
+    /// A connection cancelled mid-open or closed with an incomplete request head
+    /// logs "proxy request ended before an answer" without leaking any address;
+    /// an idle EOF and a local listener probe emit no outcome events.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_drop_before_answer_logs_on_cancel_and_incomplete_head() {
+        let (events, _second, _guard) = capture_outcomes();
+        let sentinel = TcpListener::bind(loopback()).await.unwrap();
+        let sentinel_port = sentinel.local_addr().unwrap().port();
+        let proxy = Arc::new(ConnectProxy::bind(Vec::new(), loopback()).await.unwrap());
+        proxy.set_resolution_for_test(
+            "cancel-secret.example.test",
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            proxy_addr.as_str(),
+            "cancel-secret.example.test",
+            "partial-secret.example.test",
+        ];
+
+        // Part A: publication cancels an in-flight direct attempt before an answer.
+        events.clear();
+        let (entered, release) = proxy.pause_next_connect_before_resolved_for_test();
+        let mut client = send_connect(
+            &proxy,
+            &format!("cancel-secret.example.test:{sentinel_port}"),
+        )
+        .await;
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let retirement = proxy
+            .replace_protected_routes(Vec::new(), protection(&["cancel-secret.example.test"], &[]))
+            .unwrap();
+        let _ = release.send(());
+        retirement.wait().await;
+        assert!(timeout(WAIT, read_head(&mut client))
+            .await
+            .unwrap()
+            .is_none());
+        drop(client);
+        wait_active_connections(&proxy, 0).await;
+
+        let drops = events.by_message("proxy request ended before an answer");
+        assert_eq!(drops.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(drops[0].level, "WARN");
+        assert_eq!(drops[0].field("status"), Some("0"));
+        assert_eq!(drops[0].field("local_handshake"), Some("not_sampled"));
+        assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
+
+        // Part B: incomplete HTTP head followed by EOF.
+        events.clear();
+        let finished_before = proxy.connections_finished_for_test();
+        let mut partial = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        partial
+            .write_all(b"CONNECT partial-secret.example.test:443 HTTP/1.1\r\nHost: partial")
+            .await
+            .unwrap();
+        drop(partial);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+
+        let drops = events.by_message("proxy request ended before an answer");
+        assert_eq!(drops.len(), 1, "{:?}", events.snapshot());
+        assert_eq!(drops[0].level, "WARN");
+        assert_eq!(drops[0].field("route"), Some("none"));
+        assert_eq!(drops[0].field("stage"), Some("head"));
+        assert_eq!(drops[0].field("status"), Some("0"));
+        assert_outcome_privacy(&drops[0], &forbidden, WARN_ALLOWED_KEYS);
+
+        // Part C: clean idle EOF with zero bytes and local probe emit nothing.
+        events.clear();
+        let finished_before = proxy.connections_finished_for_test();
+        let idle = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        drop(idle);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+        assert!(timeout(WAIT, proxy.probe_listener())
+            .await
+            .unwrap()
+            .unwrap());
+        wait_active_connections(&proxy, 0).await;
+        assert!(
+            events.warns_on_proxy().is_empty(),
+            "idle EOF and probe must not warn: {:?}",
+            events.snapshot()
+        );
+        assert!(events.by_message("proxy open succeeded").is_empty());
+    }
+
+    /// The per-proxy warn rate limit emits at most 8 warn lines per 10 s window,
+    /// counts suppressed events, reports `suppressed = n` on the next allowed
+    /// line after the window, and keeps one `seq` per client connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_warn_rate_limit_caps_burst_and_reports_suppressed() {
+        let (events, _second, _guard) = capture_outcomes();
+        let proxy = ConnectProxy::bind(Vec::new(), loopback()).await.unwrap();
+
+        // 12 failing CONNECT requests in one 10 s window -> 8 emitted, 4 suppressed.
+        for _ in 0..12 {
+            let (_, status) =
+                raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n")
+                    .await;
+            assert_eq!(status, 400);
+        }
+        let burst = events.by_message("proxy open failed");
+        assert_eq!(burst.len(), 8, "rate limit must cap burst at 8: {burst:?}");
+        assert!(burst.iter().all(|ev| ev.field("suppressed").is_none()));
+        let distinct_seqs: std::collections::HashSet<&str> =
+            burst.iter().filter_map(|ev| ev.field("seq")).collect();
+        assert_eq!(
+            distinct_seqs.len(),
+            8,
+            "separate connections must receive distinct random seq values"
+        );
+
+        // Still inside the same 10 s window -> 13th failure is also suppressed (total 5).
+        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(9_500));
+        let (_, status) =
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
+        assert_eq!(status, 400);
+        assert_eq!(events.by_message("proxy open failed").len(), 8);
+
+        // Cross the 10 s window -> next allowed line carries suppressed = 5.
+        proxy.advance_rate_limit_clock_for_test(Duration::from_millis(1_000));
+        let (_, status) =
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
+        assert_eq!(status, 400);
+        let after = events.by_message("proxy open failed");
+        assert_eq!(after.len(), 9, "{after:?}");
+        assert_eq!(after[8].field("suppressed"), Some("5"), "{:?}", after[8]);
+
+        // Following allowed line in the new window omits `suppressed`.
+        let (_, status) =
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n").await;
+        assert_eq!(status, 400);
+        let after2 = events.by_message("proxy open failed");
+        assert_eq!(after2.len(), 10, "{after2:?}");
+        assert!(after2[9].field("suppressed").is_none(), "{:?}", after2[9]);
+
+        // Two requests on one keep-alive connection share the same `seq`.
+        let origin = TcpListener::bind(loopback()).await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let _ = read_head(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        events.clear();
+        let mut keepalive = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let ok_req = format!(
+            "GET http://{origin_addr}/one HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        keepalive.write_all(ok_req.as_bytes()).await.unwrap();
+        let head1 = timeout(WAIT, read_head(&mut keepalive))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head1), 200);
+        let mut body = [0u8; 2];
+        timeout(WAIT, keepalive.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        keepalive
+            .write_all(b"CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n")
+            .await
+            .unwrap();
+        let head2 = timeout(WAIT, read_head(&mut keepalive))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_of(&head2), 400);
+        drop(keepalive);
+        origin_task.await.unwrap();
+        wait_active_connections(&proxy, 0).await;
+
+        let ok_seq = events.by_message("proxy open succeeded")[0]
+            .field("seq")
+            .unwrap()
+            .to_owned();
+        let fail_seq = events.by_message("proxy open failed")[0]
+            .field("seq")
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            ok_seq, fail_seq,
+            "requests on one client connection must share one seq"
+        );
+    }
+
+    /// The supervisor's per-minute summary stays silent when idle (including
+    /// across local probes), logs exact counts after activity, goes silent again
+    /// when idle, survives `restart_listener`, and still runs while the accept
+    /// task waits at `MAX_CONNECTIONS`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn outcome_minute_summary_logs_only_after_activity_and_survives_restart_and_cap() {
+        assert_eq!(SUMMARY_INTERVAL, Duration::from_secs(60));
+        let (events, _second, _guard) = capture_outcomes();
+        let Pair { a, b, .. } = pair().await;
+        wait_pair_live(&a, &b).await;
+        let mut tunnel_listener = b.listen(0).unwrap();
+        let tunnel_port = tunnel_listener.port();
+
+        // 1. Idle proxy (short 40 ms interval) emits zero summaries across
+        //    multiple ticks and across local probes.
+        let idle_proxy = ConnectProxy::bind_routed_with_summary_interval_for_test(
+            Vec::new(),
+            loopback(),
+            false,
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        assert!(timeout(WAIT, idle_proxy.probe_listener())
+            .await
+            .unwrap()
+            .unwrap());
+        wait_summary_ticks(&idle_proxy, 3).await;
+        assert!(
+            events
+                .by_message("proxy opens in the last minute")
+                .is_empty(),
+            "idle proxy must not emit a summary: {:?}",
+            events.snapshot()
+        );
+        drop(idle_proxy);
+
+        // 2. Activity counts, reset-to-silent, restart survival, and cap behavior.
+        events.clear();
+        let proxy = ConnectProxy::bind_routed_with_summary_interval_for_test(
+            vec![(
+                "gw".into(),
+                mapped(
+                    a.clone(),
+                    vec![host("summary-secret.example.test", &[B_ADDR])],
+                ),
+            )],
+            loopback(),
+            false,
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+        proxy
+            .set_resolution_error_for_test("summary-missing.example.test", io::ErrorKind::NotFound);
+        let proxy_addr = proxy.local_addr().to_string();
+        let forbidden = [
+            "127.0.0.1",
+            "::1",
+            A_ADDR,
+            B_ADDR,
+            proxy_addr.as_str(),
+            "summary-secret.example.test",
+            "summary-missing.example.test",
+        ];
+
+        // Start cleanly at a fresh tick boundary so the whole burst falls inside
+        // one summary window even on a single CPU.
+        wait_summary_ticks(&proxy, 1).await;
+        assert!(events
+            .by_message("proxy opens in the last minute")
+            .is_empty());
+
+        // 1x ok (200 CONNECT)
+        let mut ok_client = send_connect(
+            &proxy,
+            &format!("summary-secret.example.test:{tunnel_port}"),
+        )
+        .await;
+        let (head, srv) = timeout(WAIT, async {
+            tokio::join!(read_head(&mut ok_client), tunnel_listener.accept())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_of(&head.unwrap()), 200);
+        drop(ok_client);
+        drop(srv.unwrap());
+        wait_active_connections(&proxy, 0).await;
+
+        // 1x head (400), 1x policy (508), 1x resolve (502), 1x syn-reset (502),
+        // 1x dropped (partial head), and 6x dial (502) -> 11 total warns:
+        // 8 emitted + 3 suppressed!
+        assert_eq!(
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n")
+                .await
+                .1,
+            400
+        );
+        assert_eq!(
+            raw_request_status(
+                &proxy,
+                &format!("CONNECT {proxy_addr} HTTP/1.1\r\nHost: {proxy_addr}\r\n\r\n")
+            )
+            .await
+            .1,
+            508
+        );
+        assert_eq!(
+            raw_request_status(
+                &proxy,
+                "CONNECT summary-missing.example.test:443 HTTP/1.1\r\nHost: summary-missing.example.test:443\r\n\r\n"
+            )
+            .await
+            .1,
+            502
+        );
+        assert_eq!(
+            raw_request_status(
+                &proxy,
+                "CONNECT summary-secret.example.test:81 HTTP/1.1\r\nHost: summary-secret.example.test:81\r\n\r\n"
+            )
+            .await
+            .1,
+            502
+        );
+        let finished_before = proxy.connections_finished_for_test();
+        let mut partial = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        partial
+            .write_all(b"CONNECT incomplete:443 HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        drop(partial);
+        wait_connections_finished(&proxy, finished_before + 1).await;
+
+        let dead_port = unused_loopback_port().await;
+        for _ in 0..6 {
+            assert_eq!(
+                raw_request_status(
+                    &proxy,
+                    &format!("CONNECT 127.0.0.1:{dead_port} HTTP/1.1\r\nHost: 127.0.0.1:{dead_port}\r\n\r\n")
+                )
+                .await
+                .1,
+                502
+            );
+        }
+
+        let tick_after_burst = proxy.summary_ticks_for_test();
+        wait_summary_ticks(&proxy, tick_after_burst + 1).await;
+
+        let summaries = events.by_message("proxy opens in the last minute");
+        assert!(
+            !summaries.is_empty(),
+            "activity must emit at least one summary"
+        );
+        let sum_field = |name: &str| -> u64 {
+            summaries
+                .iter()
+                .map(|ev| ev.field(name).unwrap().parse::<u64>().unwrap())
+                .sum()
+        };
+        for ev in &summaries {
+            assert_eq!(ev.level, "INFO");
+            assert_outcome_privacy(ev, &forbidden, SUMMARY_ALLOWED_KEYS);
+            assert!(ev
+                .field("active_connections")
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some());
+            assert!(ev
+                .field("max_ok_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some());
+        }
+        assert_eq!(sum_field("ok"), 1, "{summaries:?}");
+        assert_eq!(sum_field("head"), 1, "{summaries:?}");
+        assert_eq!(sum_field("policy"), 1, "{summaries:?}");
+        assert_eq!(sum_field("resolve"), 1, "{summaries:?}");
+        assert_eq!(sum_field("syn_reset"), 1, "{summaries:?}");
+        assert_eq!(sum_field("dial"), 6, "{summaries:?}");
+        assert_eq!(sum_field("dropped"), 1, "{summaries:?}");
+        assert_eq!(sum_field("suppressed"), 3, "{summaries:?}");
+        assert_eq!(sum_field("session_wait"), 0, "{summaries:?}");
+        assert_eq!(sum_field("tunnel_closed"), 0, "{summaries:?}");
+        assert_eq!(sum_field("deadline"), 0, "{summaries:?}");
+        assert_eq!(sum_field("local"), 0, "{summaries:?}");
+
+        // Quiet again -> next tick emits no summary.
+        let count_before_quiet = events.by_message("proxy opens in the last minute").len();
+        let ticks_before_quiet = proxy.summary_ticks_for_test();
+        wait_summary_ticks(&proxy, ticks_before_quiet + 2).await;
+        assert_eq!(
+            events.by_message("proxy opens in the last minute").len(),
+            count_before_quiet,
+            "summary must go silent again when no new activity occurred"
+        );
+
+        // 3. Survives `restart_listener`.
+        timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw_request_status(&proxy, "CONNECT badhost HTTP/1.1\r\nHost: badhost\r\n\r\n")
+                .await
+                .1,
+            400
+        );
+        let ticks_after_restart = proxy.summary_ticks_for_test();
+        wait_summary_ticks(&proxy, ticks_after_restart + 1).await;
+        let summaries = events.by_message("proxy opens in the last minute");
+        assert_eq!(summaries.len(), count_before_quiet + 1, "{summaries:?}");
+        assert_eq!(summaries.last().unwrap().field("head"), Some("1"));
+
+        // 4. Runs while the accept task is genuinely parked at MAX_CONNECTIONS.
+        let origin = TcpListener::bind(loopback()).await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let _ = read_head(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let live1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        wait_active_connections(&proxy, 1).await;
+        // `live1` holds 1 permit and `accept_loop` holds 1 permit waiting in
+        // `accept()`; acquire the remaining MAX_CONNECTIONS - 2 permits, then
+        // connect `live2` so all MAX_CONNECTIONS permits are held and
+        // `accept_loop` blocks inside `acquire_owned()`.
+        let held = proxy
+            .try_acquire_permits_for_test((MAX_CONNECTIONS - 2) as u32)
+            .expect("remaining permits available");
+        let mut live2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        wait_active_connections(&proxy, 2).await;
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        // Overflow connection stays queued in the kernel backlog while capped.
+        let overflow = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(proxy.active_connections_for_test(), 2);
+
+        let before_cap_count = events.by_message("proxy opens in the last minute").len();
+        let cap_req = format!(
+            "GET http://{origin_addr}/cap HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        live2.write_all(cap_req.as_bytes()).await.unwrap();
+        let head = timeout(WAIT, read_head(&mut live2)).await.unwrap().unwrap();
+        assert_eq!(status_of(&head), 200);
+        let mut body = [0u8; 2];
+        timeout(WAIT, live2.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        origin_task.await.unwrap();
+
+        let ticks_at_cap = proxy.summary_ticks_for_test();
+        wait_summary_ticks(&proxy, ticks_at_cap + 1).await;
+        let summaries = events.by_message("proxy opens in the last minute");
+        assert_eq!(summaries.len(), before_cap_count + 1, "{summaries:?}");
+        let cap_summary = summaries.last().unwrap();
+        assert_eq!(cap_summary.field("ok"), Some("1"), "{cap_summary:?}");
+        assert_eq!(
+            cap_summary.field("active_connections"),
+            Some("2"),
+            "{cap_summary:?}"
+        );
+        assert_eq!(proxy.available_permits_for_test(), 0);
+        drop(overflow);
+        drop(live2);
+        drop(live1);
+        drop(held);
     }
 }
