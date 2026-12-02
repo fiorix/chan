@@ -34,9 +34,9 @@
 /// env) and SSR builds don't blow up; they return null / no-op when
 /// storage is unavailable.
 ///
-/// Two tabs open against the same path share a buffer key. That is
-/// acceptable: same file, same unsaved-content semantic, and whoever
-/// mounts first reads the banner.
+/// Dirty or held mounts register by path so a clean sibling in this
+/// page cannot erase their recovery entry. Two dirty tabs still share
+/// one entry: the last writer wins. Other pages have separate registries.
 
 import { storageKeyPart } from "../api/fileIdentity";
 import { workspace } from "./workspace.svelte";
@@ -97,11 +97,30 @@ const STORAGE_PROBE_KEY = "__chan_editor_buffer_probe__";
 /// so the flush can run independently of Svelte's component teardown,
 /// which `window.location.reload()` skips.
 interface PendingWrite {
+  owner?: symbol;
   content: string;
   path: string;
   timer: ReturnType<typeof setTimeout> | null;
 }
 const pendingWrites = new Map<string, PendingWrite>();
+const dirtyBufferOwners = new Map<string, Set<symbol>>();
+
+/// A mount registers while dirty or held and unregisters on clean,
+/// path change or teardown. This protects only siblings in this page.
+export function setBufferOwnerDirty(key: string, owner: symbol, dirty: boolean): void {
+  const owners = dirtyBufferOwners.get(key);
+  if (dirty) {
+    if (owners) owners.add(owner);
+    else dirtyBufferOwners.set(key, new Set([owner]));
+  } else {
+    owners?.delete(owner);
+    if (owners?.size === 0) dirtyBufferOwners.delete(key);
+  }
+}
+
+export function hasDirtyBufferOwner(key: string): boolean {
+  return dirtyBufferOwners.has(key);
+}
 
 const QUEUED_WRITE_DEBOUNCE_MS = 500;
 
@@ -113,12 +132,13 @@ export function queueBufferWrite(
   key: string,
   content: string,
   path: string,
+  owner?: symbol,
 ): void {
   const existing = pendingWrites.get(key);
   if (existing?.timer !== null && existing?.timer !== undefined) {
     clearTimeout(existing.timer);
   }
-  const entry: PendingWrite = { content, path, timer: null };
+  const entry: PendingWrite = { content, path, owner, timer: null };
   pendingWrites.set(key, entry);
   entry.timer = setTimeout(() => {
     writeEditorBuffer(key, entry.content, entry.path);
@@ -128,8 +148,10 @@ export function queueBufferWrite(
 
 /// Cancel any pending debounced write for `key`. Used on graceful tab
 /// close (Cmd+W) and when the editor transitions back to clean state.
-export function cancelPendingBufferWrite(key: string): void {
+/// With an owner, leave a sibling's newer queued write alone.
+export function cancelPendingBufferWrite(key: string, owner?: symbol): void {
   const entry = pendingWrites.get(key);
+  if (owner !== undefined && entry?.owner !== owner) return;
   if (entry?.timer !== null && entry?.timer !== undefined) {
     clearTimeout(entry.timer);
   }

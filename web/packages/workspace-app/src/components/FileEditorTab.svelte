@@ -11,7 +11,9 @@
     cancelPendingBufferWrite,
     clearEditorBuffer,
     divergentBufferOrNull,
+    hasDirtyBufferOwner,
     queueBufferWrite,
+    setBufferOwnerDirty,
     writeEditorBuffer,
     type EditorBuffer,
   } from "../state/editorBuffer";
@@ -335,6 +337,7 @@
   /// Why the last Restore took nothing of the offered entry, shown in the
   /// banner in place of its offer while the entry stays.
   let restoreTookNothing: string | null = $state(null);
+  const bufferOwner = Symbol("editor buffer owner");
 
   $effect(() => {
     // Recovery decision. Deliberately depends on the on-disk content
@@ -357,21 +360,24 @@
   });
 
   $effect(() => {
-    // Cancel any pending debounced write when the tab unmounts
+    // Cancel this mount's pending debounced write when the tab unmounts
     // gracefully (Cmd+W close / tab swap). Force-reload doesn't reach
     // this path; App.svelte's unload listeners flush instead.
     const path = tab.path;
-    return () => cancelPendingBufferWrite(path);
+    return () => {
+      setBufferOwnerDirty(path, bufferOwner, false);
+      cancelPendingBufferWrite(path, bufferOwner);
+    };
   });
 
   $effect(() => {
     // Keep the persisted buffer in step with the editor. Wait for the
     // disk content to load (`saved` defined) so the placeholder empty
     // content can't queue a write that races the fetch. While the
-    // editor is dirty, persist a debounced copy; once it returns to
-    // clean state, drop the buffer so a stale entry can't outlive the
-    // edit. A pending recovery buffer is left alone: it belongs to a
-    // previous load and its banner is still being offered, so clearing
+    // editor is dirty or held, persist a debounced copy; once every
+    // mounted sibling is clean, drop the buffer so a stale entry can't
+    // outlive the edit. A pending recovery buffer is left alone: it belongs
+    // to a previous load and its banner is still being offered, so clearing
     // it here would lose unsaved work if the user switches tabs before
     // acting. The recovery effect above drops that banner at a save
     // once the file holds the buffer or the stored entry is this
@@ -379,12 +385,17 @@
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    if (content === saved) {
-      cancelPendingBufferWrite(tab.path);
-      if (recoveredBuffer === null) clearEditorBuffer(tab.path);
+    const dirty = isDirty(tab) || tab.doc?.firstAttachChoice === true;
+    setBufferOwnerDirty(tab.path, bufferOwner, dirty);
+    if (!dirty) {
+      cancelPendingBufferWrite(tab.path, bufferOwner);
+      if (!hasDirtyBufferOwner(tab.path)) {
+        cancelPendingBufferWrite(tab.path);
+        if (recoveredBuffer === null) clearEditorBuffer(tab.path);
+      }
       return;
     }
-    queueBufferWrite(tab.path, content, tab.path);
+    queueBufferWrite(tab.path, content, tab.path, bufferOwner);
   });
 
   function restoreFromBuffer(): void {
