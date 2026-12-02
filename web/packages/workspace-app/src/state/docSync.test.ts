@@ -2420,7 +2420,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(2);
     expect(t.doc?.state).toBe("attached");
-    expect(t.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
+    expect(t.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
     expect(isDirty(t)).toBe(true);
     expect(isDocUnflushed(t.id)).toBe(true);
 
@@ -2431,7 +2431,7 @@ describe("save funnel", () => {
     expect(write).not.toHaveBeenCalled();
     expect(confirmState.open).toBe(true);
     expect(confirmState.title).toBe("Close without saving?");
-    expect(confirmState.message).toContain("Save unconfirmed: checking whether the last sent edits reached the server.");
+    expect(confirmState.message).toContain("Save unconfirmed: reconnecting. Your text is still in this tab.");
     resolveConfirm(false);
     await closing;
     expect(readTab(t.id)).toBeDefined();
@@ -2928,7 +2928,7 @@ describe("save funnel", () => {
     const cleanSave = saveTab(tc);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await cleanSave;
-    expect(tc.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
+    expect(tc.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
 
     repClean.frame(snap("hello", 6));
     await flushMicro();
@@ -2956,7 +2956,7 @@ describe("save funnel", () => {
     const dirtySave = saveTab(td);
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
     await dirtySave;
-    expect(td.saveError).toBe("Save unconfirmed: checking whether the last sent edits reached the server.");
+    expect(td.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
 
     repDirty.frame(snap("hello", 6));
     await flushMicro();
