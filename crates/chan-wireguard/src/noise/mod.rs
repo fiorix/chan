@@ -78,6 +78,7 @@ pub struct Tunn {
     tx_bytes: usize,
     rx_bytes: usize,
     rate_limiter: Arc<RateLimiter>,
+    expiry_applied_since_last_tick: bool,
 }
 
 type MessageType = u32;
@@ -244,7 +245,26 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
+            expiry_applied_since_last_tick: false,
         }
+    }
+
+    pub(crate) fn initiator_attempt_in_progress(&self) -> bool {
+        self.handshake.timer().is_some()
+    }
+
+    pub(crate) fn can_adopt_initiation(&self) -> bool {
+        self.handshake
+            .timer()
+            .is_some_and(|sent| sent.elapsed() < timers::REKEY_ATTEMPT_TIME)
+    }
+
+    pub(crate) fn note_initiation_sent(&mut self, index: u32, at: crate::clock::Instant) {
+        self.handshake.note_initiation_sent(index, at);
+    }
+
+    pub(crate) fn expiry_applied_since_last_tick(&self) -> bool {
+        self.expiry_applied_since_last_tick
     }
 
     /// Encapsulate a single packet from the tunnel interface.
@@ -255,7 +275,6 @@ impl Tunn {
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
         self.catch_up_timers();
-        self.expire_old_attempt();
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
             // Send the packet using an established session
@@ -338,7 +357,7 @@ impl Tunn {
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
-        self.timer_tick_session_established(false, index); // New session established, we are not the initiator
+        self.timer_tick_session_established(false, index, None); // New session established, we are not the initiator
 
         tracing::debug!(message = "Sending handshake_response", local_idx = index);
 
@@ -356,7 +375,7 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        let session = self.handshake.receive_handshake_response(p)?;
+        let (session, initiated_at) = self.handshake.receive_handshake_response(p)?;
 
         let keepalive_packet = session.format_packet_data(&[], dst);
         // Store new session in ring buffer
@@ -365,7 +384,7 @@ impl Tunn {
         self.sessions[index] = Some(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
-        self.timer_tick_session_established(true, index); // New session established, we are the initiator
+        self.timer_tick_session_established(true, index, Some(initiated_at)); // New session established, we are the initiator
         self.set_current_session(l_idx);
 
         tracing::debug!("Sending keepalive");
@@ -815,6 +834,39 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_data_rekeys_fifteen_seconds_after_first_send() {
+        let _clock = clock::test_offset_guard();
+        let packet = create_ipv4_udp_packet();
+        for sends in [vec![0], vec![0, 5, 10, 15], vec![0, 1, 3, 7, 15]] {
+            for initiator in [true, false] {
+                let (mut client, mut peer) = create_two_tuns_and_handshake();
+                let sender = if initiator { &mut client } else { &mut peer };
+                let mut work = [0u8; 2048];
+                for second in 0..=15 {
+                    if sends.contains(&second) {
+                        assert!(matches!(
+                            sender.encapsulate(&packet, &mut work),
+                            TunnResult::WriteToNetwork(_)
+                        ));
+                    }
+                    let initiation = matches!(
+                        sender.update_timers(&mut work),
+                        TunnResult::WriteToNetwork(bytes) if matches!(Tunn::parse_incoming_packet(bytes), Ok(Packet::HandshakeInit(_)))
+                    );
+                    assert_eq!(
+                        initiation,
+                        second == 15,
+                        "sends={sends:?} initiator={initiator} second={second}"
+                    );
+                    if second < 15 {
+                        clock::advance(Duration::from_secs(1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_valid_late_answer_can_finish_an_old_attempt_before_a_tick() {
         let _clock = clock::test_offset_guard();
         let (mut client, mut peer) = create_two_tuns();
@@ -832,7 +884,7 @@ mod tests {
         }
         assert!(client
             .time_since_last_handshake()
-            .is_some_and(|age| age < Duration::from_secs(5)));
+            .is_some_and(|age| age >= Duration::from_secs(91)));
     }
 
     #[test]
@@ -1276,5 +1328,203 @@ mod tests {
             my_tun.decapsulate(None, &resp, &mut dst),
             TunnResult::Err(WireGuardError::InvalidAeadTag)
         ));
+    }
+
+    fn rvp_is_initiation(packet: &[u8]) -> bool {
+        packet.len() == 148 && packet[..4] == [1, 0, 0, 0]
+    }
+
+    /// Seconds from the first send until `sender` asks for a new handshake,
+    /// with data sealed at the whole seconds in `sends`, a tick every
+    /// 250 ms, and nothing ever received.
+    fn rvp_first_initiation(sender: &mut Tunn, sends: &[u64], limit: u64) -> Option<f64> {
+        let mut work = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        for quarter in 0..limit * 4 {
+            if quarter % 4 == 0 && sends.contains(&(quarter / 4)) {
+                let initiated = match sender.encapsulate(&packet, &mut work) {
+                    TunnResult::WriteToNetwork(out) => rvp_is_initiation(out),
+                    other => panic!("send at {}s: {other:?}", quarter / 4),
+                };
+                if initiated {
+                    return Some(quarter as f64 / 4.0);
+                }
+            }
+            clock::advance(Duration::from_millis(250));
+            let initiated = match sender.update_timers(&mut work) {
+                TunnResult::WriteToNetwork(out) => rvp_is_initiation(out),
+                TunnResult::Err(error) => panic!("tick {quarter}: {error:?}"),
+                _ => false,
+            };
+            if initiated {
+                return Some((quarter + 1) as f64 / 4.0);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn rvp_unanswered_data_is_noticed_in_fifteen_seconds_while_sends_continue() {
+        let _clock = clock::test_offset_guard();
+        let patterns: Vec<(&str, Vec<u64>)> = vec![
+            ("single", vec![0]),
+            ("every-5s", (0..200).step_by(5).collect()),
+            ("every-10s", (0..200).step_by(10).collect()),
+            ("backoff-1-2-4-8-16-32", vec![0, 1, 3, 7, 15, 31, 63, 127]),
+        ];
+        let mut report = Vec::new();
+        let mut late = 0;
+        for (name, sends) in &patterns {
+            for initiator in [true, false] {
+                let (mut a, mut b) = create_two_tuns_and_handshake();
+                let sender = if initiator { &mut a } else { &mut b };
+                let at = rvp_first_initiation(sender, sends, 200);
+                if !at.is_some_and(|seconds| seconds <= 15.5) {
+                    late += 1;
+                }
+                let role = if initiator { "initiator" } else { "responder" };
+                report.push(format!("{name}/{role}={at:?}"));
+            }
+        }
+        let report = report.join(" ");
+        println!("RVP unanswered-data first initiation (s): {report}");
+        assert_eq!(
+            late, 0,
+            "RVP unanswered-data first initiation (s): {report}"
+        );
+    }
+
+    #[test]
+    fn rvp_session_from_a_late_answer_to_the_previous_initiation_survives_the_next_tick() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        let first = create_handshake_init(&mut client);
+        clock::advance(Duration::from_millis(89_500));
+        let retried = match client.update_timers(&mut work) {
+            TunnResult::WriteToNetwork(retry) => rvp_is_initiation(retry),
+            other => panic!("no retry at 89.5 s: {other:?}"),
+        };
+        assert!(retried, "the tick at 89.5 s sent something else");
+        clock::advance(Duration::from_millis(600));
+        let answer = create_handshake_response(&mut peer, &first);
+        let confirmation = parse_handshake_resp(&mut client, &answer);
+        parse_keepalive(&mut peer, &confirmation);
+        let age_at_accept = client.time_since_last_handshake();
+        assert!(
+            age_at_accept.is_some(),
+            "the late answer installed no session"
+        );
+        let tick_error = matches!(client.update_timers(&mut work), TunnResult::Err(_));
+        let age_after = client.time_since_last_handshake();
+        let expired = client.is_expired();
+        println!(
+            "RVP previous-answer: accepted age={age_at_accept:?}; next tick error={tick_error} session={age_after:?} expired={expired}"
+        );
+        assert!(
+            !tick_error && age_after.is_some() && !expired,
+            "RVP previous-answer: accepted age={age_at_accept:?}; next tick error={tick_error} session={age_after:?} expired={expired}"
+        );
+    }
+
+    #[test]
+    fn rvp_queued_packet_leaves_on_the_session_a_late_previous_answer_installs() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let mut work = [0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        let first = match client.encapsulate(&packet, &mut work) {
+            TunnResult::WriteToNetwork(out) => out.to_vec(),
+            other => panic!("no initiation for the queued packet: {other:?}"),
+        };
+        assert!(rvp_is_initiation(&first));
+        assert_eq!(client.queued_packets(), 1);
+        clock::advance(Duration::from_millis(89_500));
+        assert!(matches!(
+            client.update_timers(&mut work),
+            TunnResult::WriteToNetwork(_)
+        ));
+        clock::advance(Duration::from_millis(600));
+        let answer = create_handshake_response(&mut peer, &first);
+        let _confirmation = parse_handshake_resp(&mut client, &answer);
+        let released = match client.decapsulate(None, &[], &mut work) {
+            TunnResult::WriteToNetwork(out) => {
+                if rvp_is_initiation(out) {
+                    "a new initiation"
+                } else if out.len() >= 32 && out[..4] == [4, 0, 0, 0] {
+                    "the sealed packet"
+                } else {
+                    "something else"
+                }
+            }
+            TunnResult::Done => "nothing",
+            other => panic!("queue release: {other:?}"),
+        };
+        let session = client.time_since_last_handshake();
+        let expired = client.is_expired();
+        println!("RVP previous-answer queue: released {released}; session={session:?} expired={expired} queued={}", client.queued_packets());
+        assert!(
+            released == "the sealed packet" && session.is_some() && !expired,
+            "RVP previous-answer queue: released {released}; session={session:?} expired={expired} queued={}",
+            client.queued_packets()
+        );
+    }
+
+    #[test]
+    fn incoming_data_rejects_a_session_older_than_180_seconds_before_authentication() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns_and_handshake();
+        let mut work = [0u8; 2048];
+        let data = match peer.encapsulate(&create_ipv4_udp_packet(), &mut work) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("peer data: {other:?}"),
+        };
+        clock::advance(Duration::from_secs(181));
+        assert!(matches!(
+            client.decapsulate(None, &data, &mut work),
+            TunnResult::Err(WireGuardError::NoCurrentSession)
+        ));
+        assert!(client.time_since_last_handshake().is_none());
+    }
+
+    #[test]
+    fn cookie_reply_catches_up_core_expiry_before_stamping_its_receive() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let init = create_handshake_init(&mut client);
+        let mut work = [0u8; 2048];
+        let mut cookie = None;
+        for _ in 0..12 {
+            if let TunnResult::WriteToNetwork(packet) =
+                peer.decapsulate(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &init, &mut work)
+            {
+                if matches!(
+                    Tunn::parse_incoming_packet(packet),
+                    Ok(Packet::PacketCookieReply(_))
+                ) {
+                    cookie = Some(packet.to_vec());
+                    break;
+                }
+            }
+        }
+        let cookie = cookie.expect("rate limiter issued no cookie reply");
+        clock::advance(Duration::from_secs(541));
+        let _ = client.decapsulate(None, &cookie, &mut work);
+        assert!(client.is_expired(), "cookie receive skipped core expiry");
+    }
+
+    #[test]
+    fn response_after_core_expiry_is_rejected_before_authentication() {
+        let _clock = clock::test_offset_guard();
+        let (mut client, mut peer) = create_two_tuns();
+        let init = create_handshake_init(&mut client);
+        let answer = create_handshake_response(&mut peer, &init);
+        clock::advance(Duration::from_secs(541));
+        let mut work = [0u8; 2048];
+        assert!(matches!(
+            client.decapsulate(None, &answer, &mut work),
+            TunnResult::Err(WireGuardError::UnexpectedPacket)
+        ));
+        assert!(client.is_expired());
     }
 }

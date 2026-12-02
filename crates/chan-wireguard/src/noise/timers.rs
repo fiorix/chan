@@ -13,7 +13,7 @@ use std::time::Duration;
 // https://www.wireguard.com/papers/wireguard.pdf#page=14
 pub(crate) const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
 const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
-const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
+pub(crate) const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
@@ -22,7 +22,7 @@ const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 pub enum TimerName {
     /// Current time, caught up before packet and timer handling
     TimeCurrent,
-    /// Time when last handshake was completed
+    /// Time from which the last established session is aged
     TimeSessionEstablished,
     /// Time the last attempt for a new handshake began
     TimeLastHandshakeStarted,
@@ -34,6 +34,8 @@ pub enum TimerName {
     TimeLastDataPacketReceived,
     /// Time we last send a DATA packet
     TimeLastDataPacketSent,
+    /// Time the first unanswered DATA packet was sent
+    TimeFirstUnansweredDataSent,
     /// Time we last received a cookie
     TimeCookieReceived,
     /// Time we last sent persistent keepalive
@@ -152,7 +154,12 @@ impl Tunn {
             TimeLastPacketReceived => self.timers.want_handshake = false,
             TimeLastDataPacketReceived => self.timers.want_keepalive = true,
             TimeLastPacketSent => self.timers.want_keepalive = false,
-            TimeLastDataPacketSent => self.timers.want_handshake = true,
+            TimeLastDataPacketSent => {
+                if !self.timers.want_handshake {
+                    self.timers[TimeFirstUnansweredDataSent] = self.timers[TimeCurrent];
+                }
+                self.timers.want_handshake = true;
+            }
             _ => {}
         }
 
@@ -164,10 +171,13 @@ impl Tunn {
         &mut self,
         is_initiator: bool,
         session_idx: usize,
+        initiated_at: Option<Instant>,
     ) {
-        self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+        let established = initiated_at
+            .map(|sent| sent.duration_since(self.timers.time_started))
+            .unwrap_or(self.timers[TimeCurrent]);
+        self.timers[TimeSessionEstablished] = established;
+        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] = established;
         self.timers.is_initiator = is_initiator;
     }
 
@@ -181,6 +191,7 @@ impl Tunn {
         self.packet_queue.clear();
 
         self.timers.clear();
+        self.expiry_applied_since_last_tick = true;
     }
 
     fn update_session_timers(&mut self, time_now: Duration) {
@@ -249,16 +260,18 @@ impl Tunn {
         if self.timers.should_reset_rr {
             self.rate_limiter.reset_count();
         }
-        if expired || self.handshake.is_expired() || self.expire_old_attempt() {
+        let attempt_expired = !expired && !self.handshake.is_expired() && self.expire_old_attempt();
+        self.expiry_applied_since_last_tick = false;
+        if expired || self.handshake.is_expired() || attempt_expired {
             return TunnResult::Err(WireGuardError::ConnectionExpired);
         }
 
         // Load timers only once:
         let session_established = self.timers[TimeSessionEstablished];
-        let aut_packet_received = self.timers[TimeLastPacketReceived];
         let aut_packet_sent = self.timers[TimeLastPacketSent];
         let data_packet_received = self.timers[TimeLastDataPacketReceived];
         let data_packet_sent = self.timers[TimeLastDataPacketSent];
+        let first_unanswered_data_sent = self.timers[TimeFirstUnansweredDataSent];
         let persistent_keepalive = self.timers.persistent_keepalive;
 
         {
@@ -317,11 +330,9 @@ impl Tunn {
                 // packet after from that peer for (KEEPALIVE + REKEY_TIMEOUT) ms,
                 // we initiate a new handshake.
                 //
-                // The want_ flags record which packet came last when stamps
-                // coincide. The unanswered window starts with the data send,
+                // The unanswered window starts with the first data send,
                 // including one made after a clock jump but before a tick.
-                if data_packet_sent >= aut_packet_received
-                    && now - data_packet_sent >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
+                if now - first_unanswered_data_sent >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
                     && mem::take(&mut self.timers.want_handshake)
                 {
                     tracing::debug!("HANDSHAKE(KEEPALIVE + REKEY_TIMEOUT)");

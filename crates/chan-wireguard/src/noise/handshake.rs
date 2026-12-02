@@ -249,6 +249,7 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
+    sent_confirmed: bool,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -360,6 +361,18 @@ impl Handshake {
         match self.state {
             HandshakeState::InitSent(HandshakeInitSentState { time_sent, .. }) => Some(time_sent),
             _ => None,
+        }
+    }
+
+    pub(crate) fn note_initiation_sent(&mut self, index: u32, at: Instant) {
+        for state in [&mut self.state, &mut self.previous] {
+            if let HandshakeState::InitSent(sent) = state {
+                if sent.local_index == index && !sent.sent_confirmed {
+                    sent.time_sent = at;
+                    sent.sent_confirmed = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -478,11 +491,11 @@ impl Handshake {
     pub(super) fn receive_handshake_response(
         &mut self,
         packet: HandshakeResponse,
-    ) -> Result<Session, WireGuardError> {
+    ) -> Result<(Session, Instant), WireGuardError> {
         // Check if there is a handshake awaiting a response and return the correct one
-        let (state, is_previous) = match (&self.state, &self.previous) {
-            (HandshakeState::InitSent(s), _) if s.local_index == packet.receiver_idx => (s, false),
-            (_, HandshakeState::InitSent(s)) if s.local_index == packet.receiver_idx => (s, true),
+        let state = match (&self.state, &self.previous) {
+            (HandshakeState::InitSent(s), _) if s.local_index == packet.receiver_idx => s,
+            (_, HandshakeState::InitSent(s)) if s.local_index == packet.receiver_idx => s,
             _ => return Err(WireGuardError::UnexpectedPacket),
         };
 
@@ -547,14 +560,17 @@ impl Handshake {
         let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02]);
 
         let rtt_time = Instant::now().duration_since(state.time_sent);
+        let time_sent = state.time_sent;
         self.last_rtt = Some(rtt_time.as_millis() as u32);
 
-        if is_previous {
-            self.previous = HandshakeState::None;
-        } else {
-            self.state = HandshakeState::None;
-        }
-        Ok(Session::new(local_index, peer_index, temp3, temp2))
+        // Either answer completes this attempt; an unacknowledged retry
+        // cannot later retire the session the accepted answer installed.
+        self.previous = HandshakeState::None;
+        self.state = HandshakeState::None;
+        Ok((
+            Session::new(local_index, peer_index, temp3, temp2),
+            time_sent,
+        ))
     }
 
     pub(super) fn receive_cookie_reply(
@@ -693,6 +709,7 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
+                sent_confirmed: false,
             }),
         );
 
