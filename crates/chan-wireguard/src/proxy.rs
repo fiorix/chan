@@ -113,22 +113,21 @@ const CLIENT_KEEPALIVE_RETRIES: u32 = 3;
 
 /// TCP keepalive on direct upstream sockets: for an idle socket, probe after
 /// 60 s idle and then every 60 s for 4 tries (~300 s idle reap), so an outage
-/// under 3 minutes always survives and one up to 5 minutes survives depending
-/// on when in the probe period it starts. With unacknowledged data in flight,
-/// the kernel sends no keepalive probes and its own TCP retransmission limit
-/// governs reap. Only the configured option values are verified by the crate's
-/// tests on Linux; OS socket reap and non-Linux platforms are not established
-/// by tests here.
+/// under 3 minutes always survives, up to 4 minutes depending on when in the
+/// probe period it starts. With unacknowledged data in flight, the kernel sends
+/// no keepalive probes and its own TCP retransmission limit governs reap. Only
+/// the configured option values are verified by the crate's tests on Linux; OS
+/// socket reap and non-Linux platforms are not established by tests here.
 const DIRECT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const DIRECT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const DIRECT_KEEPALIVE_RETRIES: u32 = 4;
 
 /// smoltcp keepalive interval and abort timeout on proxy-opened tunnel streams:
 /// 60 s probe cadence and 300 s abort timeout (reap at 300 s of polled time,
-/// idle or with data in flight), so an outage under 3 minutes always survives
-/// and one up to 5 minutes survives depending on when in the probe period it
-/// starts, without enabling keepalive or an idle timeout on `Tunnel::connect`
-/// for other callers.
+/// idle or with data in flight), so an outage under 3 minutes always survives,
+/// up to 4 minutes depending on when in the probe period it starts, without
+/// enabling keepalive or an idle timeout on `Tunnel::connect` for other
+/// callers.
 const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const TUNNEL_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(300);
 
