@@ -214,7 +214,7 @@ afterEach(async () => {
 });
 
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
-  test("known gap: a clean same-path tab clears the ordinary recovery entry", async () => {
+  test("same-page recovery: a clean same-path tab preserves the ordinary recovery entry", async () => {
     const { tab, target } = await mountAttachedTab();
     typeAtEnd(editorView(target), "A"); await settle();
     typeAtEnd(editorView(target), "B"); await settle();
@@ -228,12 +228,10 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
     await settle();
     expect(editorView(target).state.doc.toString()).toBe("helloAB");
     expect(tab.content).toBe("helloAB");
-    // The ordinary buffer has one path key. This pins its limitation for
-    // callers; it cannot promise retention independently for each editor.
-    expect(readEditorBuffer(PATH)).toBeNull();
+    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
   });
 
-  test.each(["divergent", "missing-lineage", "rebase-error"])("%s retains the editor and offers its ordinary buffer on a later page", async kind => {
+  test.each(["divergent", "missing-lineage", "rebase-error"])("same-page recovery: %s hold survives a clean sibling and offers its buffer on a later page", async kind => {
     const { tab, target, s0 } = await mountAttachedTab();
     const early = kind === "rebase-error" ? triggerHardResync(s0) : null;
     typeAtEnd(editorView(target), "A");
@@ -258,6 +256,13 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
     flushPendingBufferWrites();
     const stored = readEditorBuffer(PATH);
     expect(stored?.content).toBe("helloAB");
+    localStorage.setItem("chan.docsync", "0");
+    const sibling = makeTab();
+    sibling.id = "clean-sibling";
+    const siblingTarget = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target: siblingTarget, props: { tab: sibling, active: true, focused: false } }));
+    await settle();
+    expect(readEditorBuffer(PATH)?.content, "a clean sibling cannot clear held work").toBe("helloAB");
 
     // The persisted bytes are unchanged; only the page identity differs on
     // the next load, as in the ordinary editor recovery tests.

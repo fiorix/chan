@@ -2975,3 +2975,112 @@ describe("a drawing whose save is refused", () => {
     });
   });
 });
+
+describe("same-page recovery owners", () => {
+  async function siblings(mountClean = true) {
+    localStorage.setItem("chan.docsync", "0");
+    const first = fileTab({ id: "recovery-owner" });
+    const second = fileTab({ id: "recovery-sibling" });
+    layout.nodes = { [PANE]: { kind: "leaf", id: PANE, tabs: [first, second], activeTabId: first.id } };
+    layout.rootId = PANE;
+    layout.activePaneId = PANE;
+    const [dirty, clean] = (layout.nodes[PANE] as LeafNode).tabs as FileTab[];
+    const owner = await render(dirty!);
+    const sibling = mountClean ? await render(clean!) : null;
+    return { dirty: dirty!, clean: clean!, owner, sibling };
+  }
+
+  async function remove(component: Record<string, unknown>): Promise<void> {
+    mounted.splice(mounted.indexOf(component), 1);
+    await unmount(component);
+    await tick();
+  }
+
+  function edit(tab: FileTab, content: string): void {
+    flushSync(() => { tab.content = content; });
+  }
+
+  test("a clean mount preserves a dirty sibling's queued recovery write", async () => {
+    const { dirty, clean } = await siblings(false);
+    edit(dirty, "unsaved owner");
+    await render(clean);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("a clean peer update preserves a dirty sibling's stored recovery entry", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "unsaved owner");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    flushSync(() => { clean.content = clean.saved = "peer saved text"; });
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("a sibling save leaves the other dirty tab's entry and cancels only its own queued write", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "unsaved owner");
+    flushPendingBufferWrites();
+    edit(clean, "sibling saved text");
+    await saveTab(clean);
+    await settle(2);
+    expect(clean.saved).toBe("sibling saved text");
+    expect(dirty.content).toBe("unsaved owner");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("closing a clean sibling does not cancel the dirty tab's pending write", async () => {
+    const { dirty, sibling } = await siblings();
+    edit(dirty, "survives sibling close");
+    await remove(sibling!.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling close");
+  });
+
+  test("swapping a clean sibling to another path does not cancel the old path's writer", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "survives sibling swap");
+    flushSync(() => { clean.path = "notes/another.md"; });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling swap");
+    expect(readEditorBuffer(clean.path)).toBeNull();
+  });
+
+  test("a queued write outlives another dirty owner closing and clears when its last owner saves", async () => {
+    const { dirty, clean, owner } = await siblings();
+    edit(dirty, "first owner's text");
+    flushPendingBufferWrites();
+    edit(clean, "last writer's text");
+    await remove(owner.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(clean.path)?.content).toBe("last writer's text");
+    flushSync(() => { clean.saved = clean.content; });
+    expect(readEditorBuffer(clean.path)).toBeNull();
+  });
+
+  test("one owner becoming clean cannot clear the other and the last clean transition clears", async () => {
+    const { dirty, clean } = await siblings();
+    edit(clean, "other unsaved text");
+    edit(dirty, "latest unsaved text");
+    flushPendingBufferWrites();
+    flushSync(() => { clean.saved = clean.content; });
+    expect(readEditorBuffer(dirty.path)?.content).toBe("latest unsaved text");
+    flushSync(() => { dirty.saved = dirty.content; });
+    expect(readEditorBuffer(dirty.path)).toBeNull();
+  });
+
+  test.each(["choice", "unresolved-save"] as const)("a %s hold registers even when the editor equals its saved text", async (hold) => {
+    const { dirty, clean } = await siblings();
+    flushSync(() => {
+      if (hold === "choice") dirty.doc = { state: "attached", peers: 0, firstAttachChoice: true };
+      else dirty.unresolvedLiveSave = true;
+    });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content, "the held tab has a recovery entry").toBe(DOC);
+    flushSync(() => { clean.content = clean.saved = "peer saved text"; });
+    expect(readEditorBuffer(dirty.path)?.content, "the clean sibling cannot clear the hold").toBe(DOC);
+    flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
+    expect(readEditorBuffer(dirty.path), "the last hold ended clean").toBeNull();
+  });
+});
