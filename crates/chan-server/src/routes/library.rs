@@ -71,11 +71,16 @@ struct LauncherState {
 
 struct LauncherPolicy {
     bearer: Option<LauncherBearer>,
-    listener_proof: Option<Arc<[u8; 32]>>,
+    listener_proof: Option<ListenerProof>,
     local_workspaces_allowed: bool,
     admission: Option<MountAdmission>,
     removal: Option<WorkspaceRemoval>,
     feed_gate: Option<WindowFeedGate>,
+}
+
+struct ListenerProof {
+    key: Arc<[u8; 32]>,
+    addr: Arc<std::sync::RwLock<Option<SocketAddr>>>,
 }
 
 /// A check the launcher's add asks before it registers a root and its on
@@ -325,6 +330,7 @@ pub(crate) fn installed_phone_launcher_router(
     bearer: Option<LauncherBearer>,
     serve_addr: Arc<OnceLock<SocketAddr>>,
     listener_proof: Arc<[u8; 32]>,
+    proof_addr: Arc<std::sync::RwLock<Option<SocketAddr>>>,
 ) -> Router {
     let router = build_launcher_router(
         LauncherHost::Installed(Arc::downgrade(host)),
@@ -332,7 +338,10 @@ pub(crate) fn installed_phone_launcher_router(
         Some(serve_addr),
         LauncherPolicy {
             bearer,
-            listener_proof: Some(listener_proof),
+            listener_proof: Some(ListenerProof {
+                key: listener_proof,
+                addr: proof_addr,
+            }),
             local_workspaces_allowed: false,
             admission: None,
             removal: None,
@@ -581,7 +590,6 @@ fn build_launcher_router(
             gate: feed_gate,
         }));
     // The workspace, config, gateway and devserver routes share one state.
-    let proof_addr = serve_addr.clone();
     let launcher_state = Arc::new(LauncherState {
         host: host.clone(),
         serve_addr,
@@ -746,14 +754,18 @@ fn build_launcher_router(
     // for every caller: the gateway admits only the owner and a grantee to a
     // devserver session, and a grant carries the owner's authority.
     let app = Router::new().merge(api);
-    let app = if let Some(key) = listener_proof {
+    let app = if let Some(ListenerProof {
+        key,
+        addr: proof_addr,
+    }) = listener_proof
+    {
         app.route(
             "/_chan/mobile/listener-proof",
             post(move |req: Request<Body>| {
                 let key = Arc::clone(&key);
                 let proof_addr = proof_addr.clone();
                 async move {
-                    let (Some(ConnectInfo(crate::metrics::MeteredPeerAddr(peer))), Some(local)) = (req.extensions().get::<ConnectInfo<crate::metrics::MeteredPeerAddr>>(), proof_addr.and_then(|cell| cell.get().copied())) else {
+                    let (Some(ConnectInfo(crate::metrics::MeteredPeerAddr(peer))), Some(local)) = (req.extensions().get::<ConnectInfo<crate::metrics::MeteredPeerAddr>>(), *proof_addr.read().unwrap()) else {
                         return crate::error::err(StatusCode::SERVICE_UNAVAILABLE, "listener proof transport is unavailable".into());
                     };
                     let peer = *peer;
@@ -3300,7 +3312,14 @@ mod launcher_host_lifetime_tests {
         let key = Arc::new([7u8; 32]);
         let addr = Arc::new(OnceLock::new());
         addr.set(local).unwrap();
-        let mobile = super::installed_phone_launcher_router(&host, None, addr, Arc::clone(&key));
+        let proof_addr = Arc::new(RwLock::new(Some(local)));
+        let mobile = super::installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&addr),
+            Arc::clone(&key),
+            Arc::clone(&proof_addr),
+        );
         let response = mobile.clone().oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let answer = to_bytes(response.into_body(), 32).await.unwrap();
@@ -3311,6 +3330,15 @@ mod launcher_host_lifetime_tests {
         assert_ne!(
             answer.as_ref(),
             launcher_listener_proof_mac(&key, &nonce, "127.0.0.1:47003".parse().unwrap(), local)
+        );
+        let rebound: SocketAddr = "127.0.0.1:47004".parse().unwrap();
+        *proof_addr.write().unwrap() = Some(rebound);
+        let response = mobile.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = to_bytes(response.into_body(), 32).await.unwrap();
+        assert_eq!(
+            answer.as_ref(),
+            launcher_listener_proof_mac(&key, &nonce, peer, rebound)
         );
         let mut short = Request::builder()
             .method("POST")
@@ -6096,7 +6124,13 @@ mod devserver_route_tests {
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
-        let router = super::installed_phone_launcher_router(&host, None, cell, Arc::new([7u8; 32]));
+        let router = super::installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&cell),
+            Arc::new([7u8; 32]),
+            Arc::new(std::sync::RwLock::new(cell.get().copied())),
+        );
         let (status, body) = request(
             &router,
             "POST",
@@ -6716,7 +6750,13 @@ mod gateway_route_tests {
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
-        let router = super::installed_phone_launcher_router(&host, None, cell, Arc::new([7u8; 32]));
+        let router = super::installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&cell),
+            Arc::new([7u8; 32]),
+            Arc::new(std::sync::RwLock::new(cell.get().copied())),
+        );
         let (status, body) = request(
             &router,
             "POST",
@@ -10233,7 +10273,13 @@ mod phone_launcher_policy_tests {
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
-        let router = installed_phone_launcher_router(&host, None, cell, Arc::new([7u8; 32]));
+        let router = installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&cell),
+            Arc::new([7u8; 32]),
+            Arc::new(std::sync::RwLock::new(cell.get().copied())),
+        );
         for (path, body, field, expected) in [
             (
                 "/api/library/local-color",
@@ -10299,7 +10345,13 @@ mod phone_launcher_policy_tests {
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
-        let phone = installed_phone_launcher_router(&host, None, cell, Arc::new([7u8; 32]));
+        let phone = installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&cell),
+            Arc::new([7u8; 32]),
+            Arc::new(std::sync::RwLock::new(cell.get().copied())),
+        );
         let request = Request::builder()
             .uri("/api/not-a-route")
             .body(Body::empty())
@@ -10349,7 +10401,13 @@ mod phone_launcher_policy_tests {
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())
             .unwrap();
-        let router = installed_phone_launcher_router(&host, None, cell, Arc::new([7u8; 32]));
+        let router = installed_phone_launcher_router(
+            &host,
+            None,
+            Arc::clone(&cell),
+            Arc::new([7u8; 32]),
+            Arc::new(std::sync::RwLock::new(cell.get().copied())),
+        );
         let label_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let label_calls_for_bridge = Arc::clone(&label_calls);
         tokio::spawn(async move {

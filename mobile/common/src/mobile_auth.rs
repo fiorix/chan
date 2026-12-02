@@ -37,6 +37,58 @@ const RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const RECOVERY_COMMAND_COOLDOWN: Duration = Duration::from_secs(30);
 const LISTENER_RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProxyProof {
+    Proved,
+    Restart,
+    Unknown,
+}
+
+fn classify_proxy_probe(proof: &std::io::Result<bool>) -> ProxyProof {
+    match proof {
+        Ok(true) => ProxyProof::Proved,
+        Ok(false) => ProxyProof::Restart,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Other
+            ) =>
+        {
+            ProxyProof::Unknown
+        }
+        Err(_) => ProxyProof::Restart,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProxyTimeoutTracker {
+    count: u8,
+    last: Option<std::time::Instant>,
+}
+
+impl ProxyTimeoutTracker {
+    fn observe(&mut self, proof: &std::io::Result<bool>, now: std::time::Instant) -> bool {
+        if matches!(proof, Err(error) if error.kind() == std::io::ErrorKind::TimedOut) {
+            if self
+                .last
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+            {
+                self.count = self.count.saturating_add(1);
+                self.last = Some(now);
+            }
+            if self.count >= 3 {
+                *self = Self::default();
+                return true;
+            }
+        } else {
+            *self = Self::default();
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RecoveryPhase {
     Connecting,
@@ -499,9 +551,11 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     state: &crate::AppState,
 ) -> Result<(), String> {
     if !state
-        .launcher_origin_proved
+        .listeners_proved
         .load(std::sync::atomic::Ordering::Acquire)
     {
+        crate::show_computers_unavailable(window, state);
+        schedule_listener_recovery(window.app_handle());
         return Err("the local launcher listener is not proved".into());
     }
     let url = mobile_launcher_url(state)?;
@@ -791,14 +845,17 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
     {
-        let mut epoch = state.launcher_proof_epoch.lock().unwrap();
+        let mut epoch = state.listener_proof_epoch.lock().unwrap();
         *epoch = epoch.wrapping_add(1);
         state
             .mobile_suspended
             .store(true, std::sync::atomic::Ordering::Release);
         state
-            .launcher_origin_proved
+            .listeners_proved
             .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(fabric) = state.gateway_manager.fabric.get() {
+            fabric.set_proxy_loopback_allowed(false);
+        }
     }
     state.recovery_now.lock().unwrap().clear();
     state.cancel_recovery_jobs();
@@ -938,6 +995,13 @@ pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
                 })
                 .await
                 .unwrap_or_else(|_| Err("mobile recovery timed out after 30 seconds".into()));
+                if result.is_err()
+                    && !state
+                        .listeners_proved
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    retry_listeners(&app, &state, ticket);
+                }
                 let _ = finished.set(std::time::Instant::now());
                 let _ = send.send(Some(result));
             });
@@ -1015,21 +1079,16 @@ fn recovery_scope_for_window<R: tauri::Runtime>(
         .unwrap_or(RecoveryScope::ListenersOnly(origin)))
 }
 
-fn listener_probe_failed(proof: &std::io::Result<bool>) -> bool {
-    matches!(proof, Ok(false))
-        || matches!(proof, Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset))
-}
-
 fn embedded_probe_failed(proof: &std::io::Result<bool>) -> bool {
-    !matches!(proof, Ok(true))
-        && !matches!(proof, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    matches!(proof, Ok(false))
+        || matches!(proof, Err(error) if error.kind() != std::io::ErrorKind::WouldBlock)
 }
 
 pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
 ) -> Result<(), String> {
-    let proof_epoch = *state.launcher_proof_epoch.lock().unwrap();
+    let proof_epoch = *state.listener_proof_epoch.lock().unwrap();
     #[cfg(test)]
     state.listener_probe_started.notify_one();
     let _owner = state.listener_recovery_lock.lock().await;
@@ -1044,42 +1103,57 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         Some(server) => server.probe_listener().await,
         None => Ok(true),
     };
-    let proxy_failed = listener_probe_failed(&proxy_proof);
-    let embedded_failed = embedded_probe_failed(&embedded_proof);
-    let proxy_unsafe = proxy_failed
-        || matches!(&proxy_proof, Err(error) if error.kind() != std::io::ErrorKind::WouldBlock);
-    let embedded_unsafe = embedded_failed;
-    if !matches!(&embedded_proof, Ok(true)) {
+    let proxy_restart_for_timeouts = state
+        .proxy_timeouts
+        .lock()
+        .unwrap()
+        .observe(&proxy_proof, std::time::Instant::now());
+    let proxy_failed =
+        classify_proxy_probe(&proxy_proof) == ProxyProof::Restart || proxy_restart_for_timeouts;
+    let embedded_failed = embedded.is_some_and(|server| server.origin_unproved())
+        || embedded_probe_failed(&embedded_proof);
+    let proxy_unsafe = !matches!(&proxy_proof, Ok(true));
+    let embedded_unsafe = embedded_failed || !matches!(&embedded_proof, Ok(true));
+    if proxy_unsafe || embedded_unsafe {
+        if let Some(fabric) = proxy {
+            fabric.set_proxy_loopback_allowed(false);
+        }
         state
-            .launcher_origin_proved
+            .listeners_proved
             .store(false, std::sync::atomic::Ordering::Release);
     }
     if proxy_unsafe || embedded_unsafe {
         park_for_listener_failure(app, state, proxy_unsafe);
     }
-    if proxy_failed || embedded_failed {
-        let mut last = state.last_listener_restart.lock().unwrap();
-        if (proxy_failed
-            && last
-                .0
-                .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN))
-            || (embedded_failed
-                && last
-                    .1
-                    .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN))
-        {
-            return Err("mobile listener recovery is already retrying".into());
-        }
-        let now = std::time::Instant::now();
-        if proxy_failed {
-            last.0 = Some(now);
-        }
-        if embedded_failed {
-            last.1 = Some(now);
+    if embedded_failed {
+        if let Some(server) = embedded {
+            server.retire_unproved_origin()?;
         }
     }
+    let (proxy_throttled, embedded_throttled) = {
+        let mut last = state.last_listener_restart.lock().unwrap();
+        let proxy_throttled = proxy_failed
+            && last
+                .0
+                .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN);
+        let embedded_throttled = embedded_failed
+            && last
+                .1
+                .is_some_and(|at| at.elapsed() < LISTENER_RESTART_COOLDOWN);
+        let now = std::time::Instant::now();
+        if proxy_failed && !proxy_throttled {
+            last.0 = Some(now);
+        }
+        if embedded_failed && !embedded_throttled {
+            last.1 = Some(now);
+        }
+        (proxy_throttled, embedded_throttled)
+    };
     let proxy_result = match (proxy, proxy_proof) {
         (Some(_), Ok(true)) => Ok(()),
+        (Some(_), _) if proxy_throttled => {
+            Err("WireGuard: proxy listener recovery is already retrying".into())
+        }
         (Some(fabric), _) if proxy_failed => match fabric.restart_proxy_listener().await {
             Ok(()) => match fabric.probe_proxy_listener().await {
                 Ok(true) => Ok(()),
@@ -1095,10 +1169,21 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (None, _) => Ok(()),
     };
     let embedded_result = match (embedded, embedded_proof) {
-        (Some(_), Ok(true)) => Ok(()),
-        (Some(server), _) if embedded_failed => match server.restart_listener().await {
+        (Some(server), Ok(true)) if !embedded_failed => {
+            server.save_proved_port();
+            Ok(())
+        }
+        (Some(_), _) if embedded_throttled => {
+            Err("embedded listener recovery is already retrying".into())
+        }
+        (Some(server), _) if embedded_failed => match server.restart_listener_on_fresh_port().await
+        {
             Ok(()) => match server.probe_listener().await {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    server.mark_origin_proved();
+                    server.save_proved_port();
+                    Ok(())
+                }
                 Ok(false) => Err("embedded listener identity is still unproven".into()),
                 Err(error) => Err(error.to_string()),
             },
@@ -1106,6 +1191,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         },
         (Some(_), Err(error)) => Err(format!("embedded listener identity is unknown: {error}")),
         (Some(_), Ok(false)) => unreachable!("failed proof restarts"),
+        (Some(_), Ok(true)) => Err("embedded listener origin remains unproved".into()),
         (None, _) => Ok(()),
     };
     match (proxy_result, embedded_result) {
@@ -1115,13 +1201,16 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
     }?;
     {
-        let epoch = state.launcher_proof_epoch.lock().unwrap();
+        let epoch = state.listener_proof_epoch.lock().unwrap();
         if *epoch != proof_epoch {
             return Err("mobile listener proof was superseded by a background transition".into());
         }
         state
-            .launcher_origin_proved
+            .listeners_proved
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(fabric) = proxy {
+            fabric.set_proxy_loopback_allowed(true);
+        }
     }
     if state
         .computers_error_page
@@ -1332,6 +1421,334 @@ async fn complete_foreground_resume_scoped<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_probe_result_classification_covers_owner_contract() {
+        use std::io::ErrorKind;
+
+        assert_eq!(classify_proxy_probe(&Ok(true)), ProxyProof::Proved);
+        assert_eq!(classify_proxy_probe(&Ok(false)), ProxyProof::Restart);
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut, ErrorKind::Other] {
+            assert_eq!(
+                classify_proxy_probe(&Err(std::io::Error::from(kind))),
+                ProxyProof::Unknown,
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_proxy_probe(&Err(std::io::Error::from(kind))),
+                ProxyProof::Restart,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_spaced_proxy_timeouts_trigger_rebind_and_other_answers_reset_count() {
+        use std::io::ErrorKind;
+
+        let timeout = || Err(std::io::Error::from(ErrorKind::TimedOut));
+        let mut tracker = ProxyTimeoutTracker::default();
+        let start = std::time::Instant::now();
+        assert!(!tracker.observe(&timeout(), start));
+        assert!(!tracker.observe(&timeout(), start + Duration::from_millis(500)));
+        assert!(!tracker.observe(&timeout(), start + Duration::from_millis(1100)));
+        assert!(!tracker.observe(
+            &Err(std::io::Error::from(ErrorKind::WouldBlock)),
+            start + Duration::from_millis(1200)
+        ));
+        assert!(!tracker.observe(&timeout(), start + Duration::from_millis(2200)));
+        assert!(!tracker.observe(&timeout(), start + Duration::from_millis(3300)));
+        assert!(tracker.observe(&timeout(), start + Duration::from_millis(4400)));
+        assert!(!tracker.observe(&timeout(), start + Duration::from_millis(5500)));
+    }
+
+    async fn proxy_loopback_status(
+        fabric: &crate::wireguard::Fabric,
+        target: std::net::SocketAddr,
+    ) -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut client = tokio::net::TcpStream::connect(fabric.address())
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::BufReader::new(client).read_line(&mut status_line),
+        )
+        .await
+        .expect("proxy response timed out")
+        .expect("proxy closed before a status line");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse()
+            .expect("numeric HTTP status")
+    }
+
+    #[tokio::test]
+    async fn proxy_loopback_gate_follows_boot_proof_and_suspend() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = target.accept().await.unwrap();
+                let mut request = [0; 256];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::Fabric::bind_for_mobile().await.unwrap();
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 403);
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 200);
+        suspend_mobile(app.handle()).unwrap();
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 403);
+        let ticket = foreground_resume_ticket(app.handle()).unwrap();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Complete
+        );
+        assert!(state.listeners_proved.load(Ordering::Acquire));
+        assert_eq!(proxy_loopback_status(&fabric, target_addr).await, 200);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_restart_requires_a_second_identity_proof() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::Ordering;
+
+        for (post_restart, expected) in [
+            (Ok(false), "identity is still unproven"),
+            (Err(ErrorKind::WouldBlock), "operation would block"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(crate::AppState::with_store(store));
+            let fabric = crate::wireguard::Fabric::bind_for_mobile().await.unwrap();
+            state
+                .gateway_manager
+                .fabric
+                .set(Arc::clone(&fabric))
+                .ok()
+                .unwrap();
+            let app = crate::runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            fabric.queue_proxy_probe_for_test(Ok(false));
+            fabric.queue_proxy_probe_for_test(post_restart);
+
+            let error = restart_listeners(app.handle(), &state).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(state.last_listener_restart.lock().unwrap().0.is_some());
+            assert!(!state.listeners_proved.load(Ordering::Acquire));
+            assert_eq!(
+                proxy_loopback_status(&fabric, "127.0.0.1:9".parse().unwrap()).await,
+                403
+            );
+            assert!(fabric.probe_proxy_listener().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_proxy_proof_parks_remote_page_and_recovery_reopens_launcher() {
+        use std::io::ErrorKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let remote = "https://proxy.example.test/notes";
+        let main = crate::runtime_capability::tests::window_at(&app, "main", remote);
+        *state.last_remote_origin.lock().unwrap() = Some((
+            "https://proxy.example.test".into(),
+            "gw:proxy:alice:devserver".into(),
+        ));
+        app.manage(Arc::clone(&state));
+
+        for kind in [ErrorKind::WouldBlock, ErrorKind::Other] {
+            fabric.queue_proxy_probe_for_test(Err(kind));
+            assert!(restart_listeners(app.handle(), &state).await.is_err());
+            assert_eq!(main.url().unwrap().scheme(), "data");
+            assert!(state.last_listener_restart.lock().unwrap().0.is_none());
+            assert!(!state
+                .listeners_proved
+                .load(std::sync::atomic::Ordering::Acquire));
+            let mut connection = tokio::net::TcpStream::connect(fabric.address())
+                .await
+                .unwrap();
+            connection
+                .write_all(
+                    format!(
+                        "GET http://{}/ HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                        state.embedded().unwrap().addr(),
+                        state.embedded().unwrap().addr()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = [0u8; 256];
+            let size = tokio::time::timeout(Duration::from_secs(2), connection.read(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(std::str::from_utf8(&response[..size])
+                .unwrap()
+                .starts_with("HTTP/1.1 403"));
+        }
+
+        fabric.queue_proxy_probe_for_test(Ok(true));
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
+        assert!(state
+            .listeners_proved
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(state.last_listener_restart.lock().unwrap().0.is_none());
+    }
+
+    #[tokio::test]
+    async fn third_proxy_timeout_attempts_rebind_and_keeps_failed_proof_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        *state.proxy_timeouts.lock().unwrap() = ProxyTimeoutTracker {
+            count: 2,
+            last: Some(std::time::Instant::now() - Duration::from_secs(2)),
+        };
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::TimedOut));
+
+        let result = restart_listeners(app.handle(), &state).await;
+        assert!(state.last_listener_restart.lock().unwrap().0.is_some());
+        match result {
+            Ok(()) => {
+                assert!(fabric.probe_proxy_listener().await.unwrap());
+                assert!(state
+                    .listeners_proved
+                    .load(std::sync::atomic::Ordering::Acquire));
+            }
+            Err(error) => {
+                assert!(
+                    error.contains("local proxy port") && error.contains("taken"),
+                    "{error}"
+                );
+                assert!(!state
+                    .listeners_proved
+                    .load(std::sync::atomic::Ordering::Acquire));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_restart_cooldown_does_not_skip_a_failed_embedded_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let prior_proxy_restart = std::time::Instant::now();
+        state.last_listener_restart.lock().unwrap().0 = Some(prior_proxy_restart);
+        fabric.queue_proxy_probe_for_test(Ok(false));
+        state
+            .embedded()
+            .unwrap()
+            .fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+
+        let error = restart_listeners(app.handle(), &state).await.unwrap_err();
+
+        assert!(error.contains("proxy listener recovery is already retrying"));
+        let last = state.last_listener_restart.lock().unwrap();
+        assert_eq!(last.0, Some(prior_proxy_restart));
+        assert!(last.1.is_some(), "embedded rebind must still be attempted");
+    }
 
     #[test]
     fn recovery_events_have_the_full_field_set_in_every_phase() {
@@ -1784,7 +2201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_port_collision_retries_until_same_origin_is_free() {
+    async fn listener_port_collision_switches_to_a_fresh_origin() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
@@ -1811,25 +2228,53 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error.contains("cannot be rebound"))
+            matches!(outcome, ResumeOutcome::RecoveryFailed(error) if error == "gateway recovery ran first")
         );
         assert!(state.last_listener_restart.lock().unwrap().1.is_some());
+        assert_ne!(state.embedded().unwrap().addr(), addr);
+        assert!(state.embedded().unwrap().probe_listener().await.unwrap());
         drop(blocker);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
-                drop(stream);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "listener retry did not reclaim its original port"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(state.embedded().unwrap().addr(), addr);
         suspend_mobile(app.handle()).unwrap();
         assert!(state.listener_recovery.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unproved_embedded_origin_stays_parked_during_restart_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let server = state.embedded().unwrap();
+        let original_addr = server.addr();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let home = mobile_launcher_url(&state).unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        server.fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        state.last_listener_restart.lock().unwrap().1 = Some(std::time::Instant::now());
+        assert!(restart_listeners(app.handle(), &state)
+            .await
+            .unwrap_err()
+            .contains("already retrying"));
+        assert!(server.origin_unproved());
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert!(restart_listeners(app.handle(), &state)
+            .await
+            .unwrap_err()
+            .contains("already retrying"));
+        assert_eq!(server.addr(), original_addr);
+        assert_eq!(main.url().unwrap().scheme(), "data");
+        state.last_listener_restart.lock().unwrap().1 = None;
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert_ne!(server.addr(), original_addr);
+        assert!(!server.origin_unproved());
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
     }
 
     #[tokio::test]
@@ -1896,7 +2341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_seams_leave_the_page_live_after_a_foreground_wake() {
+    async fn simulated_absent_transport_operations_leave_the_page_live_after_wake() {
         use std::sync::atomic::Ordering;
 
         for launcher in [true, false] {
@@ -1906,7 +2351,8 @@ mod tests {
             )));
             let state = Arc::new(crate::AppState::with_store(store));
             let fabric = crate::wireguard::tests::fabric().await;
-            fabric.release_seams.store(true, Ordering::Release);
+            fabric.probe_unavailable.store(true, Ordering::Release);
+            fabric.refresh_unavailable.store(true, Ordering::Release);
             state
                 .gateway_manager
                 .fabric
@@ -1934,7 +2380,7 @@ mod tests {
             app.manage(Arc::clone(&state));
 
             suspend_mobile(app.handle()).unwrap();
-            assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+            assert!(!state.listeners_proved.load(Ordering::Acquire));
             let ticket = foreground_resume_ticket(app.handle()).unwrap();
             assert_eq!(
                 complete_mobile_foreground_resume(app.handle(), ticket)
@@ -1946,7 +2392,7 @@ mod tests {
             assert_eq!(state.embedded().unwrap().launcher_token(), original_bearer);
             assert!(!state.computers_error_page.load(Ordering::Acquire));
             assert!(!state.mobile_suspended.load(Ordering::Acquire));
-            assert!(state.launcher_origin_proved.load(Ordering::Acquire));
+            assert!(state.listeners_proved.load(Ordering::Acquire));
             assert!(!fabric.can_probe_proxy_listener());
             assert!(!fabric.can_refresh_tunnels());
             assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
@@ -1956,7 +2402,18 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn release_seams_ready_does_not_require_a_tunnel_handshake() {
+    async fn simulated_absent_tunnel_refresh_does_not_require_a_handshake() {
+        assert_ready_without_refresh(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_shape_proves_proxy_and_reports_ready_without_refresh() {
+        assert_ready_without_refresh(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_ready_without_refresh(probe_available: bool) {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::Ordering;
@@ -1968,7 +2425,12 @@ mod tests {
         )));
         let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
         let fabric = crate::wireguard::tests::fabric().await;
-        fabric.release_seams.store(true, Ordering::Release);
+        fabric
+            .probe_unavailable
+            .store(!probe_available, Ordering::Release);
+        fabric.refresh_unavailable.store(true, Ordering::Release);
+        assert_eq!(fabric.can_probe_proxy_listener(), probe_available);
+        assert!(!fabric.can_refresh_tunnels());
         state
             .gateway_manager
             .fabric
@@ -2044,6 +2506,7 @@ mod tests {
         .await
         .expect("unchecked tunnel does not stall application recovery");
         assert_eq!(main.url().unwrap(), home);
+        assert!(state.listeners_proved.load(Ordering::Acquire));
         assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
         assert!(fabric
             .view("gw-release-seam")
@@ -2092,14 +2555,14 @@ mod tests {
             .expect("the late proof settles")
             .unwrap();
         assert!(state.mobile_suspended.load(Ordering::Acquire));
-        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
 
         let server = state.embedded().unwrap();
         let addr = server.addr();
         server.stop_listener_for_test().await;
         let holder = crate::embedded::bind_test_port_with_retry(addr).unwrap();
         crate::back_to_computers(app.handle());
-        assert_eq!(main.url().unwrap(), remote);
+        assert_eq!(main.url().unwrap().scheme(), "data");
         drop(holder);
     }
 
@@ -2143,10 +2606,7 @@ mod tests {
                 state.last_listener_restart.lock().unwrap().1.is_some(),
                 "{kind:?}"
             );
-            assert!(
-                state.launcher_origin_proved.load(Ordering::Acquire),
-                "{kind:?}"
-            );
+            assert!(state.listeners_proved.load(Ordering::Acquire), "{kind:?}");
             assert!(server.probe_listener().await.unwrap(), "{kind:?}");
         }
     }
@@ -2176,13 +2636,13 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         assert!(restart_listeners(app.handle(), &state).await.is_err());
-        assert_eq!(server.launcher_token(), bearer);
+        assert_ne!(server.launcher_token(), bearer);
         assert!(state.last_listener_restart.lock().unwrap().1.is_none());
-        assert!(!state.launcher_origin_proved.load(Ordering::Acquire));
+        assert!(!state.listeners_proved.load(Ordering::Acquire));
     }
 
     #[tokio::test]
-    async fn foreign_embedded_port_that_accepts_and_closes_is_rebound_or_parked() {
+    async fn foreign_embedded_port_that_accepts_and_closes_moves_to_fresh_origin() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
@@ -2215,9 +2675,11 @@ mod tests {
         let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
         let outcome = complete_foreground_resume(app.handle(), &state, None).await;
-        assert!(matches!(outcome, ResumeOutcome::RecoveryFailed(_)));
+        assert_eq!(outcome, ResumeOutcome::Complete);
+        assert_ne!(server.addr(), addr);
+        assert_ne!(main.url().unwrap(), home);
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
         state.cancel_listener_recovery();
-        assert_eq!(main.url().unwrap().scheme(), "data");
         assert_ne!(server.launcher_token(), old_bearer);
         assert!(state.last_listener_restart.lock().unwrap().1.is_some());
         holder.abort();
@@ -2555,46 +3017,38 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
-        assert!(matches!(
+        assert_eq!(
             complete_foreground_resume(app.handle(), &state, None).await,
-            ResumeOutcome::RecoveryFailed(_)
-        ));
-        state.cancel_listener_recovery();
-        assert_eq!(main.url().unwrap().scheme(), "data");
-        assert!(mobile_back_to_computers(main.clone(), app.state())
-            .await
-            .is_err());
-        assert_eq!(main.url().unwrap().scheme(), "data");
+            ResumeOutcome::Complete
+        );
         assert_ne!(state.embedded().unwrap().launcher_token(), old);
-        assert!(crate::gateway::is_roster_poll_suspended(&state));
+        assert_ne!(state.embedded().unwrap().addr(), addr);
         for request in seen.lock().unwrap().iter() {
             assert!(!request.contains("Authorization:"));
             assert!(!request.contains("Cookie:"));
             assert!(!request.contains(&old));
         }
-        impostor.abort();
-        let _ = impostor.await;
-        *state.last_listener_restart.lock().unwrap() = (None, None);
-        assert_eq!(
-            complete_foreground_resume(app.handle(), &state, None).await,
-            ResumeOutcome::Complete
-        );
         let new_home = mobile_launcher_url(&state).unwrap();
         assert_eq!(main.url().unwrap(), new_home);
         assert_ne!(new_home, home);
         assert!(state.embedded().unwrap().probe_listener().await.unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client
-            .get(format!("http://{addr}/api/library/devservers"))
+            .get(format!(
+                "http://{}/api/library/devservers",
+                state.embedded().unwrap().addr()
+            ))
             .bearer_auth(&old)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        impostor.abort();
+        let _ = impostor.await;
     }
 
     #[tokio::test]
-    async fn silent_foreign_port_is_parked_and_rebind_is_attempted() {
+    async fn silent_foreign_port_is_replaced_after_a_bounded_probe() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
@@ -2625,12 +3079,13 @@ mod tests {
         let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
         let outcome = complete_foreground_resume(app.handle(), &state, None).await;
-        assert!(matches!(outcome, ResumeOutcome::RecoveryFailed(_)));
-        state.cancel_listener_recovery();
-        assert_eq!(main.url().unwrap().scheme(), "data");
+        assert_eq!(outcome, ResumeOutcome::Complete);
+        assert_eq!(main.url().unwrap(), mobile_launcher_url(&state).unwrap());
+        assert_ne!(state.embedded().unwrap().addr(), addr);
         assert_ne!(state.embedded().unwrap().launcher_token(), old);
         assert!(state.last_listener_restart.lock().unwrap().1.is_some());
-        assert!(!state.embedded().unwrap().listener_task_alive());
+        assert!(state.embedded().unwrap().listener_task_alive());
+        assert!(state.embedded().unwrap().probe_listener().await.unwrap());
         holder.abort();
     }
 
@@ -3664,6 +4119,9 @@ mod tests {
         );
 
         // Concurrent navigate_main_to_launcher clears last_remote_origin and stays None if nav fails.
+        state
+            .listeners_proved
+            .store(true, std::sync::atomic::Ordering::Release);
         navigate_main_to_launcher(&main, &state).unwrap();
         assert!(state.last_remote_origin.lock().unwrap().is_none());
         let nav_err = crate::wireguard::navigate(
@@ -4234,6 +4692,7 @@ mod tests {
             "one foreground generation must keep one worker per gateway"
         );
         assert_eq!(state.recovery_jobs.lock().unwrap().len(), 2);
+        fabric.queue_proxy_probe_for_test(Ok(true));
         let app_for_resume = app.handle().clone();
         let state_for_resume = Arc::clone(&state);
         let resume = tokio::spawn(async move {

@@ -1820,18 +1820,21 @@ pub fn install_launcher_root_fallback(
 }
 
 /// Install the phone launcher with remote management, no local workspace routes,
-/// and a private listener identity key. Other launchers answer 404 on proof.
+/// and a private listener identity key. `proof_addr` follows a phone rebind.
+/// Other launchers answer 404 on proof.
 pub fn install_phone_launcher_root_fallback(
     host: &Arc<WorkspaceHost>,
     bearer: Option<routes::LauncherBearer>,
     serve_addr: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     listener_proof: Arc<[u8; 32]>,
+    proof_addr: Arc<std::sync::RwLock<Option<std::net::SocketAddr>>>,
 ) {
     host.install_root_fallback(routes::installed_phone_launcher_router(
         host,
         bearer,
         serve_addr,
         listener_proof,
+        proof_addr,
     ));
 }
 

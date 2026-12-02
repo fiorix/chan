@@ -320,6 +320,35 @@ fn gateway_enabled_default() -> bool {
     true
 }
 
+const MAX_RETIRED_EMBEDDED_PORTS: usize = 16;
+
+fn push_retired_embedded_port(ports: &mut Vec<u16>, port: u16) {
+    if port == 0 {
+        return;
+    }
+    ports.retain(|existing| *existing != port);
+    ports.push(port);
+    if ports.len() > MAX_RETIRED_EMBEDDED_PORTS {
+        ports.remove(0);
+    }
+}
+
+fn retired_embedded_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let mut ports = Vec::new();
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            if let Some(port) = item.as_u64().and_then(|port| u16::try_from(port).ok()) {
+                push_retired_embedded_port(&mut ports, port);
+            }
+        }
+    }
+    Ok(ports)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Client session name presented by native windows; empty keeps automatic naming.
@@ -328,6 +357,13 @@ pub struct Config {
     /// Preferred loopback port for the embedded local server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_port: Option<u16>,
+    /// Recently retired launcher ports are private transport state, not UI settings.
+    #[serde(
+        default,
+        deserialize_with = "retired_embedded_ports",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) embedded_retired_ports: Vec<u16>,
     /// Configured devservers (multi-workspace aggregators the desktop
     /// dials out to). Each renders its own `[DEVSERVER {host}]` launcher
     /// section. The per-workspace URLs/tokens are NOT persisted (the
@@ -516,6 +552,17 @@ impl ConfigStore {
             cfg.embedded_port = Some(port);
             self.save(&cfg)?;
         }
+        Ok(())
+    }
+
+    /// Forget the current launcher origin after its listener fails identity proof.
+    pub(crate) fn retire_embedded_port(&mut self, active_port: u16) -> io::Result<()> {
+        let mut cfg = self.get()?;
+        if let Some(saved) = cfg.embedded_port.take() {
+            push_retired_embedded_port(&mut cfg.embedded_retired_ports, saved);
+        }
+        push_retired_embedded_port(&mut cfg.embedded_retired_ports, active_port);
+        self.save(&cfg)?;
         Ok(())
     }
 
@@ -1665,6 +1712,26 @@ mod tests {
         assert_eq!(
             store.lock().unwrap().get().unwrap().embedded_port,
             Some(43210)
+        );
+    }
+
+    #[test]
+    fn retired_embedded_ports_are_bounded_and_ignore_corrupt_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"embedded_port":41000,"embedded_retired_ports":[40000,"bad",65536,-1,null,0,40001]}"#).unwrap();
+        let mut store = ConfigStore::at_path(path);
+        let cfg = store.get().unwrap();
+        assert_eq!(cfg.embedded_retired_ports, vec![40000, 40001]);
+        for port in 41000..41020 {
+            store.retire_embedded_port(port).unwrap();
+        }
+        let cfg = store.get().unwrap();
+        assert_eq!(cfg.embedded_port, None);
+        assert_eq!(cfg.embedded_retired_ports.len(), MAX_RETIRED_EMBEDDED_PORTS);
+        assert_eq!(
+            cfg.embedded_retired_ports,
+            (41004..41020).collect::<Vec<_>>()
         );
     }
 
