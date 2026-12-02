@@ -8,6 +8,7 @@ use rand_core::OsRng;
 use tokio::net::UdpSocket;
 
 use crate::config::{Cidr, Config, Endpoint, Peer};
+use crate::noise::{Tunn, TunnResult};
 use crate::tunnel::Tunnel;
 use crate::x25519::{PublicKey, StaticSecret};
 
@@ -83,4 +84,66 @@ pub(crate) async fn pair_at(a_addr: &str, b_addr: &str) -> Pair {
 /// `B_ADDR` at `port`, the address A dials.
 pub(crate) fn b_port(port: u16) -> SocketAddr {
     SocketAddr::new(B_ADDR.parse().unwrap(), port)
+}
+
+/// A peer whose authenticated handshake responses are released by the test.
+/// The socket exposes the source port of each initiation after a rebind.
+pub(crate) struct RefreshPeer {
+    pub(crate) a: Tunnel,
+    pub(crate) socket: UdpSocket,
+    pub(crate) responder: Tunn,
+}
+
+impl RefreshPeer {
+    pub(crate) async fn new() -> Self {
+        Self::with_cookie_load(false).await
+    }
+
+    pub(crate) async fn with_cookie_load(under_load: bool) -> Self {
+        let a_key = StaticSecret::random_from_rng(OsRng);
+        let b_key = StaticSecret::random_from_rng(OsRng);
+        let a_pub = PublicKey::from(&a_key);
+        let b_pub = PublicKey::from(&b_key);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_at = socket.local_addr().unwrap();
+        let a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a = Tunnel::start_on(config(a_key, b_pub, A_ADDR, B_ADDR, b_at), a_udp, b_at).unwrap();
+        let limiter = under_load
+            .then(|| std::sync::Arc::new(crate::noise::rate_limiter::RateLimiter::new(&b_pub, 0)));
+        let responder = Tunn::new(b_key, a_pub, None, None, 0x123456, limiter);
+        Self {
+            a,
+            socket,
+            responder,
+        }
+    }
+
+    pub(crate) async fn initiation(&self) -> (Vec<u8>, SocketAddr) {
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let (len, from) = self.socket.recv_from(&mut buf).await.unwrap();
+                if len == 148 && buf[..4] == [1, 0, 0, 0] {
+                    return (buf[..len].to_vec(), from);
+                }
+            }
+        })
+        .await
+        .expect("initiation reached the controlled peer")
+    }
+
+    pub(crate) fn response(&mut self, initiation: &[u8], from: SocketAddr) -> Vec<u8> {
+        let mut work = [0u8; 2048];
+        match self
+            .responder
+            .decapsulate(Some(from.ip()), initiation, &mut work)
+        {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("expected handshake response, got {other:?}"),
+        }
+    }
+
+    pub(crate) async fn deliver(&self, response: &[u8], to: SocketAddr) {
+        self.socket.send_to(response, to).await.unwrap();
+    }
 }

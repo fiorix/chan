@@ -949,8 +949,19 @@ async fn start_on_endpoint_stands_as_the_previous_answer() {
     .unwrap();
     let (mut a, mut b) = (a.unwrap(), b.unwrap());
     exchange(&mut a, &mut b).await;
+    let server_rx_before_roam = server.status().rx_bytes;
     roam(&relay, &client, &mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    until_progress(
+        &client,
+        &server,
+        "server receives roam acknowledgment",
+        |_, _| {
+            server.status().rx_bytes > server_rx_before_roam && !server.timer_state().want_handshake
+        },
+    )
+    .await;
+    settle_peers(&client, &server).await;
+    advance_for_rekey(&client, &server).await;
     let query = timeout(WAIT, queries.recv()).await.unwrap().unwrap();
     tokio::time::sleep(8 * TICK).await;
     relay.dark_initiations();
@@ -1150,8 +1161,9 @@ async fn an_unchanged_answer_does_not_undo_a_live_roam() {
     let mut relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     roam(&relay, &f.a, &mut a, &mut b).await;
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
     // Let both sides' post-jump timers (keepalives) flush before the answer.
     tokio::time::sleep(8 * TICK).await;
@@ -1176,8 +1188,9 @@ async fn a_rekey_lookup_answering_the_roamed_address_keeps_the_session() {
     let relay = Relay::new(f.b_at).await;
     let (mut a, mut b) = session_through(&relay, &mut f).await;
     roam(&relay, &f.a, &mut a, &mut b).await;
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
     tokio::time::sleep(8 * TICK).await;
     query.send(Ok(relay.new)).unwrap();
@@ -1275,7 +1288,10 @@ async fn the_responders_placeholder_does_not_capture_its_initiations() {
 
     relay.set(MUTE);
     while relay.from_peer.try_recv().is_ok() {}
+    let sealed_before = b.status().tx_bytes;
     server.write_all(b"unheard").await.unwrap();
+    // tx_bytes counts IP packet bytes sealed by the core, after the stack accepts the write.
+    until(|| b.status().tx_bytes > sealed_before).await;
     clock::advance(Duration::from_secs(16));
     timeout(WAIT, async {
         while !is_initiation(&relay.from_peer.recv().await.unwrap()) {}
@@ -1570,6 +1586,31 @@ async fn slow_lookup_starts_the_retry_clock_at_transmission() {
     connecting.abort();
 }
 
+#[tokio::test]
+async fn held_initiation_waits_for_the_driver_floor_after_lookup() {
+    let _clock = clock::test_offset_guard();
+    let mut f = Fixture::new().await;
+    let query = f.query().await;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let connecting = tokio::spawn({
+        let a = f.a.clone();
+        async move { a.connect(b_port(80)).await }
+    });
+    until(|| f.a.timer_state().handshake_in_progress).await;
+    f.a.inner.floor_test_tx.send(()).unwrap();
+    wait_ticks(&f.a, &f.b, 1).await;
+    query.send(Ok(silent.local_addr().unwrap())).unwrap();
+    wait_ticks(&f.a, &f.b, 1).await;
+    let mut bytes = [0u8; 256];
+    assert!(
+        silent.try_recv_from(&mut bytes).is_err(),
+        "held initiation ignored a recent send floor"
+    );
+    clock::advance(REKEY_TIMEOUT + Duration::from_millis(334));
+    initiation(&silent).await;
+    connecting.abort();
+}
+
 /// A differing answer received after a rekey waits for the next genuine
 /// attempt. Its probe carries no session data, and an answer naming the
 /// live endpoint leaves that endpoint alone.
@@ -1633,7 +1674,7 @@ const SLOW_ANSWER: Duration = Duration::from_secs(8);
 /// A rekey's lookup that answers after `SLOW_ANSWER`, with the time the
 /// tunnel asked for it; the rekey completes while it is held.
 async fn rekey_beside_a_slow_lookup(f: &mut Fixture) -> (Answer, tokio::time::Instant) {
-    clock::advance(Duration::from_secs(121));
+    advance_for_rekey(&f.a, &f.b).await;
     let query = f.query().await;
     let asked = tokio::time::Instant::now();
     timeout(SLOW_ANSWER - Duration::from_secs(1), async {
@@ -1654,11 +1695,33 @@ async fn a_slow_lookup_does_not_delay_a_rekey_to_the_known_endpoint() {
     let _clock = clock::test_offset_guard();
     let mut f = Fixture::new().await;
     let (mut a, mut b) = f.establish().await;
-    exchange(&mut a, &mut b).await;
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
     let (query, _) = rekey_beside_a_slow_lookup(&mut f).await;
     query.send(Ok(f.b_at)).unwrap();
     exchange(&mut a, &mut b).await;
     assert_eq!(f.a.status().endpoint, Some(f.b_at));
+}
+
+/// Finish the round trip only after B receives A's acknowledgment of pong.
+async fn exchange_and_wait_for_pong_ack(f: &Fixture, a: &mut Stream, b: &mut Stream) {
+    let before_ack = timeout(WAIT, async {
+        a.write_all(b"ping").await.unwrap();
+        let mut bytes = [0; 4];
+        b.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        let before_ack = f.b.status().rx_bytes;
+        b.write_all(b"pong").await.unwrap();
+        a.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        before_ack
+    })
+    .await
+    .unwrap();
+    until_progress(&f.a, &f.b, "B receives pong acknowledgment", |_, _| {
+        f.b.status().rx_bytes > before_ack && !f.b.timer_state().want_handshake
+    })
+    .await;
 }
 
 /// A differing slow answer arrives after the rekey completed. It is
@@ -1668,7 +1731,8 @@ async fn a_differing_slow_answer_waits_for_the_next_attempt() {
     let _clock = clock::test_offset_guard();
     let mut f = Fixture::new().await;
     let (mut a, mut b) = f.establish().await;
-    exchange(&mut a, &mut b).await;
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (query, _) = rekey_beside_a_slow_lookup(&mut f).await;
     query.send(Ok(other.local_addr().unwrap())).unwrap();
@@ -1677,8 +1741,9 @@ async fn a_differing_slow_answer_waits_for_the_next_attempt() {
         drain(&other).is_empty(),
         "a late answer starts no handshake"
     );
-    exchange(&mut a, &mut b).await;
-    clock::advance(Duration::from_secs(121));
+    exchange_and_wait_for_pong_ack(&f, &mut a, &mut b).await;
+    settle_peers(&f.a, &f.b).await;
+    advance_for_rekey(&f.a, &f.b).await;
     f.query().await.send(Ok(f.b_at)).unwrap();
     initiation_within(&other, REKEY_TIMEOUT / 2).await;
     assert_eq!(f.a.status().endpoint, Some(f.b_at));
