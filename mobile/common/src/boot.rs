@@ -8,6 +8,22 @@ use crate::config::ConfigStore;
 use crate::embedded;
 use crate::AppState;
 
+#[cfg(feature = "diagnostic-log")]
+const LAUNCHER_FIRST_PAINT_SCRIPT: &str = r#"(function () {
+  if (location.hostname !== '127.0.0.1' || !window.PerformanceObserver ||
+      !PerformanceObserver.supportedEntryTypes.includes('paint')) return;
+  var observer = new PerformanceObserver(function (list) {
+    for (var entry of list.getEntries()) {
+      if (entry.name !== 'first-paint') continue;
+      observer.disconnect();
+      var invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+      if (invoke) invoke('native_vocabulary', { firstPaintMs: Math.round(entry.startTime) }).catch(function () {});
+      break;
+    }
+  });
+  observer.observe({ type: 'paint', buffered: true });
+})();"#;
+
 /// Run a mobile app with the calling platform crate's generated context.
 /// The adapter is installed before setup starts native transport or WebView work.
 /// Call `chan_workspace::paths::set_app_data_dir` before `run`: the config
@@ -27,9 +43,22 @@ pub fn run(
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .on_page_load(|webview, payload| {
+            if webview.label() == "main" {
+                #[cfg(feature = "diagnostic-log")]
+                match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        crate::timing::mark("webview.page_load.start");
+                    }
+                    tauri::webview::PageLoadEvent::Finished => {
+                        crate::timing::mark("webview.page_load.finish");
+                    }
+                }
+            }
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
             {
+                #[cfg(feature = "diagnostic-log")]
+                let _timing = crate::timing::Span::new("webview.page_load.callback");
                 if let Some(state) = webview.app_handle().try_state::<Arc<AppState>>() {
                     if let Ok(platform) = state.platform() {
                         platform.on_main_webview_ready();
@@ -172,9 +201,12 @@ pub fn run(
                 }
             }
             let url = boot_page_url(&state_for_setup).map_err(std::io::Error::other)?;
-            WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
-                .title("Chan")
-                .build()?;
+            let builder =
+                WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
+                    .title("Chan");
+            #[cfg(feature = "diagnostic-log")]
+            let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
+            builder.build()?;
             let unavailable = url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
             if unavailable {

@@ -550,6 +550,8 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &crate::AppState,
 ) -> Result<(), String> {
+    #[cfg(feature = "diagnostic-log")]
+    let _timing = crate::timing::Span::new("launcher.navigate");
     if !state
         .listeners_proved
         .load(std::sync::atomic::Ordering::Acquire)
@@ -559,9 +561,13 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
         return Err("the local launcher listener is not proved".into());
     }
     let url = mobile_launcher_url(state)?;
+    #[cfg(feature = "diagnostic-log")]
+    crate::timing::mark("launcher.dispatch.before");
     window
         .navigate(url.clone())
         .map_err(|e| format!("returning to Computers: {e}"))?;
+    #[cfg(feature = "diagnostic-log")]
+    crate::timing::mark("launcher.dispatch.sent");
     state
         .navigation_epoch
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1088,19 +1094,33 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
 ) -> Result<(), String> {
+    #[cfg(feature = "diagnostic-log")]
+    let _timing = crate::timing::Span::new("listeners.proof");
     let proof_epoch = *state.listener_proof_epoch.lock().unwrap();
     #[cfg(test)]
     state.listener_probe_started.notify_one();
-    let _owner = state.listener_recovery_lock.lock().await;
+    let _owner = {
+        #[cfg(feature = "diagnostic-log")]
+        let _timing = crate::timing::Span::new("listeners.lock_wait");
+        state.listener_recovery_lock.lock().await
+    };
     let proxy = state.gateway_manager.fabric.get();
     let embedded = state.embedded().filter(|server| server.listener_started());
     let proxy_proof = match proxy {
-        Some(fabric) if fabric.can_probe_proxy_listener() => fabric.probe_proxy_listener().await,
+        Some(fabric) if fabric.can_probe_proxy_listener() => {
+            #[cfg(feature = "diagnostic-log")]
+            let _timing = crate::timing::Span::new("listeners.proxy_probe");
+            fabric.probe_proxy_listener().await
+        }
         None => Ok(true),
         Some(_) => Ok(true),
     };
     let embedded_proof = match embedded {
-        Some(server) => server.probe_listener().await,
+        Some(server) => {
+            #[cfg(feature = "diagnostic-log")]
+            let _timing = crate::timing::Span::new("listeners.embedded_probe");
+            server.probe_listener().await
+        }
         None => Ok(true),
     };
     let proxy_restart_for_timeouts = state
@@ -1154,8 +1174,16 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (Some(_), _) if proxy_throttled => {
             Err("WireGuard: proxy listener recovery is already retrying".into())
         }
-        (Some(fabric), _) if proxy_failed => match fabric.restart_proxy_listener().await {
-            Ok(()) => match fabric.probe_proxy_listener().await {
+        (Some(fabric), _) if proxy_failed => match {
+            #[cfg(feature = "diagnostic-log")]
+            let _timing = crate::timing::Span::new("listeners.proxy_restart");
+            fabric.restart_proxy_listener().await
+        } {
+            Ok(()) => match {
+                #[cfg(feature = "diagnostic-log")]
+                let _timing = crate::timing::Span::new("listeners.proxy_reprobe");
+                fabric.probe_proxy_listener().await
+            } {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("WireGuard: proxy listener identity is still unproven".into()),
                 Err(error) => Err(error.to_string()),
@@ -1170,17 +1198,28 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     };
     let embedded_result = match (embedded, embedded_proof) {
         (Some(server), Ok(true)) if !embedded_failed => {
+            #[cfg(feature = "diagnostic-log")]
+            let _timing = crate::timing::Span::new("listeners.save_port");
             server.save_proved_port();
             Ok(())
         }
         (Some(_), _) if embedded_throttled => {
             Err("embedded listener recovery is already retrying".into())
         }
-        (Some(server), _) if embedded_failed => match server.restart_listener_on_fresh_port().await
-        {
-            Ok(()) => match server.probe_listener().await {
+        (Some(server), _) if embedded_failed => match {
+            #[cfg(feature = "diagnostic-log")]
+            let _timing = crate::timing::Span::new("listeners.embedded_restart");
+            server.restart_listener_on_fresh_port().await
+        } {
+            Ok(()) => match {
+                #[cfg(feature = "diagnostic-log")]
+                let _timing = crate::timing::Span::new("listeners.embedded_reprobe");
+                server.probe_listener().await
+            } {
                 Ok(true) => {
                     server.mark_origin_proved();
+                    #[cfg(feature = "diagnostic-log")]
+                    let _timing = crate::timing::Span::new("listeners.save_port");
                     server.save_proved_port();
                     Ok(())
                 }

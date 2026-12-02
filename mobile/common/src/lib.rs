@@ -23,6 +23,8 @@ pub mod runtime_capability;
 pub(crate) mod serve;
 pub(crate) mod state;
 pub(crate) mod terminal_opacity;
+#[cfg(feature = "diagnostic-log")]
+pub(crate) mod timing;
 pub(crate) mod window_feed;
 pub(crate) mod window_ops;
 pub(crate) mod wireguard;
@@ -320,7 +322,25 @@ pub(crate) fn native_vocabulary_for<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn native_vocabulary(app: tauri::AppHandle) -> NativeVocabulary {
+fn native_vocabulary(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    first_paint_ms: Option<u32>,
+) -> NativeVocabulary {
+    #[cfg(feature = "diagnostic-log")]
+    if let Some(navigation_ms) = first_paint_ms {
+        if window.label() == "main" {
+            tracing::info!(
+                target: "chan_mobile::timing",
+                stage = "launcher.first_paint",
+                navigation_ms,
+                thread = ?std::thread::current().id(),
+                "mobile timing"
+            );
+        }
+    }
+    #[cfg(not(feature = "diagnostic-log"))]
+    let _ = (window, first_paint_ms);
     native_vocabulary_for(&app)
 }
 
@@ -564,9 +584,13 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &Arc<AppState>,
 ) -> Result<(), String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let current = {
+        #[cfg(feature = "diagnostic-log")]
+        let _timing = timing::Span::new("close.webview_url");
+        window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?
+    };
     if is_loopback_launcher_page(state, &current) {
         return Ok(());
     }
@@ -583,9 +607,19 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
             .record_for_window_id(wid)
             .is_some_and(|(owner, _)| owner == id)
         {
-            match devserver::discard_library_window(&conn, wid).await {
+            let discarded = {
+                #[cfg(feature = "diagnostic-log")]
+                let _timing = timing::Span::new("close.remote_discard");
+                devserver::discard_library_window(&conn, wid).await
+            };
+            match discarded {
                 Ok(()) => {
-                    if let Err(error) = refresh_devserver_windows(state, &id, &conn).await {
+                    let refreshed = {
+                        #[cfg(feature = "diagnostic-log")]
+                        let _timing = timing::Span::new("close.remote_refresh");
+                        refresh_devserver_windows(state, &id, &conn).await
+                    };
+                    if let Err(error) = refreshed {
                         tracing::warn!(
                             devserver = %id,
                             %error,
@@ -604,10 +638,14 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
             }
         }
     }
-    if window
-        .url()
-        .is_ok_and(|u| is_loopback_launcher_page(state, &u))
-    {
+    let already_launcher = {
+        #[cfg(feature = "diagnostic-log")]
+        let _timing = timing::Span::new("close.webview_url_after_discard");
+        window
+            .url()
+            .is_ok_and(|u| is_loopback_launcher_page(state, &u))
+    };
+    if already_launcher {
         return Ok(());
     }
     mobile_auth::navigate_main_to_launcher(window, state)
@@ -618,6 +656,8 @@ async fn request_close_window(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    #[cfg(feature = "diagnostic-log")]
+    let _timing = timing::Span::new("close.ipc");
     request_close_window_impl(&window, state.inner()).await
 }
 
@@ -658,14 +698,23 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) -> Result<(), String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let current = {
+        #[cfg(feature = "diagnostic-log")]
+        let _timing = timing::Span::new("show.webview_url");
+        window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?
+    };
     if !is_remote_devserver_page(state, &current) {
         return Err("window is not on a devserver page".to_string());
     }
     let card = resolve_devserver_id_for_window(state, &current);
-    if let Err(error) = ensure_computers_listener(window, state).await {
+    let listeners = {
+        #[cfg(feature = "diagnostic-log")]
+        let _timing = timing::Span::new("show.ensure_listeners");
+        ensure_computers_listener(window, state).await
+    };
+    if let Err(error) = listeners {
         show_computers_unavailable(window, state);
         return Err(error);
     }
@@ -682,6 +731,8 @@ async fn show_computers_for_window(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    #[cfg(feature = "diagnostic-log")]
+    let _timing = timing::Span::new("show.ipc");
     show_computers_for_window_impl(&window, state.inner()).await
 }
 
