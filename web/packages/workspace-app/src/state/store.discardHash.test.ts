@@ -89,6 +89,20 @@ test.each([false, true])("discard removes the layout and search before reload (o
   expect(Object.values(tabs.layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(1);
 });
 
+test("discard removes the hash when the history write budget is full", () => {
+  const now = performance.now();
+  vi.spyOn(performance, "now").mockReturnValue(now);
+  for (let i = 0; i < 90; i++) {
+    tabs.layout.focusColor = i % 2 === 0 ? "green" : "blue";
+    store.persistStateToHash();
+  }
+  expect(new URLSearchParams(window.location.hash.slice(1)).has("s")).toBe(true);
+  store.discardWindowSessionLocal();
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  expect(hash.has("s")).toBe(false);
+  expect(hash.has("search")).toBe(false);
+});
+
 test("a failed close immediately restores the hash so reload keeps the layout", async () => {
   const before = tabs.serializeLayout();
   Object.defineProperty(window, "__TAURI_INTERNALS__", {
