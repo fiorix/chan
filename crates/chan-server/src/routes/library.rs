@@ -3283,6 +3283,15 @@ mod launcher_host_lifetime_tests {
             request
         };
         let remote = launcher_router(Arc::clone(&host), None, None);
+        let get_proof = Request::builder()
+            .method("GET")
+            .uri("/_chan/mobile/listener-proof")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            remote.clone().oneshot(get_proof).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(
             remote.oneshot(request()).await.unwrap().status(),
             StatusCode::NOT_FOUND
