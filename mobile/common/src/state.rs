@@ -175,6 +175,9 @@ pub struct AppState {
     pub(crate) connect_before_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     #[cfg(test)]
+    pub(crate) connect_after_commit:
+        Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    #[cfg(test)]
     pub(crate) teardown_observed_urls:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
@@ -244,6 +247,8 @@ impl AppState {
             #[cfg(test)]
             connect_before_commit: Mutex::new(None),
             #[cfg(test)]
+            connect_after_commit: Mutex::new(None),
+            #[cfg(test)]
             teardown_observed_urls: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
@@ -266,6 +271,14 @@ impl AppState {
         if let Some(token) = self.devserver_cancels.lock().unwrap().remove(id) {
             token.cancel();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn devserver_cancel_for_test(
+        &self,
+        id: &str,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.devserver_cancels.lock().unwrap().get(id).cloned()
     }
 
     pub(crate) fn cancel_recovery_jobs(&self) {

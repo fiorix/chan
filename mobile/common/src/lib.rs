@@ -1665,6 +1665,13 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
             (snapshot, cancel)
         })
         .ok_or_else(|| "the devserver connection was superseded".to_string())?;
+    #[cfg(test)]
+    let after_commit_gate = state.connect_after_commit.lock().unwrap().clone();
+    #[cfg(test)]
+    if let Some((entered, release)) = after_commit_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
     window_feed::spawn_rostered_devserver_feed(
         Arc::clone(state),
         id.to_string(),
@@ -2224,10 +2231,12 @@ mod tests {
         let remote: url::Url = "https://example.com/notes".parse().unwrap();
         let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
         *state.main_url.lock().unwrap() = Some(remote);
+        let epoch_before = state.navigation_epoch.load(Ordering::Acquire);
 
         back_to_computers(app.handle());
 
         assert_eq!(main.url().unwrap().scheme(), "data");
+        assert!(state.navigation_epoch.load(Ordering::Acquire) > epoch_before);
         state.cancel_listener_recovery();
     }
 
@@ -3880,6 +3889,7 @@ mod tests {
             .seed_library_id(synth_id.clone(), "lib-reconn".into());
 
         let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
         let stale_url = format!("{proxy_origin}/notes/index.html?w=w-reopen&lib=lib-reconn");
         let main = tauri::WebviewWindowBuilder::new(
             &app,
@@ -4019,6 +4029,121 @@ mod tests {
         *state.connect_before_commit.lock().unwrap() = None;
         hold_workspaces.store(true, Ordering::Release);
 
+        // Abandon must cancel the registered feed before its own teardown:
+        // hold that teardown at listener proof while the connect leaves commit.
+        hold_workspaces.store(false, Ordering::Release);
+        let after_commit_entered = Arc::new(tokio::sync::Notify::new());
+        let after_commit_release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_after_commit.lock().unwrap() = Some((
+            Arc::clone(&after_commit_entered),
+            Arc::clone(&after_commit_release),
+        ));
+        state.remove_devserver(&synth_id);
+        main.navigate(stale_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() = Some((proxy_origin.clone(), synth_id.clone()));
+        let proof_guard = state.listener_recovery_lock.lock().await;
+        let app_for_connect = app.handle().clone();
+        let state_for_connect = Arc::clone(&state);
+        let main_for_connect = main.clone();
+        let pending = tokio::spawn(async move {
+            reconnect_devserver_for_window_impl(
+                &app_for_connect,
+                &state_for_connect,
+                &main_for_connect,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            after_commit_entered.notified(),
+        )
+        .await
+        .expect("connection committed before the feed task starts");
+        let feed_cancel = state
+            .devserver_cancel_for_test(&synth_id)
+            .expect("committed connection owns a feed cancel token");
+        let app_for_abandon = app.handle().clone();
+        let state_for_abandon = Arc::clone(&state);
+        let main_for_abandon = main.clone();
+        let abandoning = tokio::spawn(async move {
+            abandon_devserver_for_window_impl(
+                &app_for_abandon,
+                &state_for_abandon,
+                &main_for_abandon,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), feed_cancel.cancelled())
+            .await
+            .expect("Abandon cancels the committed feed before listener proof");
+        assert!(state.devservers.is_connected(&synth_id));
+        let feed_starts = state.feed_connect_starts.lock().unwrap().len();
+        after_commit_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("reconnect settled after feed cancellation")
+                .expect("reconnect task did not panic")
+                .is_err()
+        );
+        assert_eq!(state.feed_connect_starts.lock().unwrap().len(), feed_starts);
+        drop(proof_guard);
+        abandoning.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+            .await
+            .expect("Abandon teardown completed")
+            .expect("Abandon event delivered");
+        assert!(!state.devservers.is_connected(&synth_id));
+        assert!(same_page(&main.url().unwrap(), &home));
+        *state.connect_after_commit.lock().unwrap() = None;
+
+        // The generation belongs to the attempt's start, before it queues
+        // behind another holder of this devserver's policy lock.
+        state.remove_devserver(&synth_id);
+        main.navigate(stale_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() = Some((proxy_origin.clone(), synth_id.clone()));
+        let policy_lock = state.native_policy_lock(&synth_id);
+        let policy_guard = policy_lock.lock().await;
+        let app_for_connect = app.handle().clone();
+        let state_for_connect = Arc::clone(&state);
+        let id_for_connect = synth_id.clone();
+        let pending = tokio::spawn(async move {
+            connect_rostered_devserver(app_for_connect, state_for_connect, id_for_connect).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if state
+                    .devserver_connecting
+                    .lock()
+                    .unwrap()
+                    .contains(&synth_id)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connect reached the held policy lock");
+        abandon_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+            .await
+            .expect("Abandon teardown completed")
+            .expect("Abandon event delivered");
+        drop(policy_guard);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("connect settled after policy lock released")
+                .expect("connect task did not panic")
+                .is_err()
+        );
+        assert!(!state.devservers.is_connected(&synth_id));
+        assert!(same_page(&main.url().unwrap(), &home));
+        hold_workspaces.store(true, Ordering::Release);
+
         // Computers, Close, and Back leave the connection usable, but a
         // reconnect started on their old page must not undo their navigation.
         for departure in ["computers", "close", "back"] {
@@ -4056,6 +4181,73 @@ mod tests {
                     .expect("reconnect task did not panic")
                     .is_err()
             );
+            assert!(same_page(&main.url().unwrap(), &home));
+        }
+
+        // Show and the Back command can wait for listener proof while a
+        // reconnect answers. Their early epoch claim must win during that wait.
+        for departure in ["computers", "back"] {
+            state.remove_devserver(&synth_id);
+            main.navigate(stale_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some((proxy_origin.clone(), synth_id.clone()));
+            let proof_guard = state.listener_recovery_lock.lock().await;
+            let app_for_connect = app.handle().clone();
+            let state_for_connect = Arc::clone(&state);
+            let main_for_connect = main.clone();
+            let pending = tokio::spawn(async move {
+                reconnect_devserver_for_window_impl(
+                    &app_for_connect,
+                    &state_for_connect,
+                    &main_for_connect,
+                )
+                .await
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("reconnect reached the held workspace response");
+            let epoch_before = state.navigation_epoch.load(Ordering::Acquire);
+            let main_for_departure = main.clone();
+            let state_for_departure = Arc::clone(&state);
+            let app_for_departure = app.handle().clone();
+            let leaving = tokio::spawn(async move {
+                if departure == "computers" {
+                    show_computers_for_window_impl(&main_for_departure, &state_for_departure).await
+                } else {
+                    mobile_auth::mobile_back_to_computers(
+                        main_for_departure,
+                        app_for_departure.state::<Arc<AppState>>(),
+                    )
+                    .await
+                }
+            });
+            let claimed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let current = state.navigation_epoch.load(Ordering::Acquire);
+                    if current != epoch_before {
+                        break current;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("departure claimed navigation before listener proof");
+            assert!(!leaving.is_finished());
+            release_workspaces.notify_one();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                    .await
+                    .expect("reconnect settled during listener proof")
+                    .expect("reconnect task did not panic")
+                    .is_err()
+            );
+            assert_eq!(main.url().unwrap().as_str(), stale_url);
+            assert_eq!(state.navigation_epoch.load(Ordering::Acquire), claimed);
+            drop(proof_guard);
+            leaving.await.unwrap().unwrap();
             assert!(same_page(&main.url().unwrap(), &home));
         }
 
