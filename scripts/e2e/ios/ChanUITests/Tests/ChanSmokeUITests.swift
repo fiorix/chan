@@ -260,15 +260,11 @@ final class ChanSmokeUITests: XCTestCase {
     func testSimulatorEndToEndSmoke() throws {
         let chanHome = env("CHAN_E2E_HOME")
         let gatewayUrl = env("CHAN_E2E_GATEWAY_URL")
-        let sslCertFile = env("CHAN_E2E_SSL_CERT_FILE")
         let probeRed = env("CHAN_E2E_PROBE_RED") == "1"
 
         let app = XCUIApplication(bundleIdentifier: "app.chan.ios")
         if !chanHome.isEmpty {
             app.launchEnvironment["CHAN_HOME"] = chanHome
-        }
-        if !sslCertFile.isEmpty {
-            app.launchEnvironment["SSL_CERT_FILE"] = sslCertFile
         }
         app.launchEnvironment["CHAN_LOG"] = "info"
         app.launchEnvironment["RUST_BACKTRACE"] = "full"

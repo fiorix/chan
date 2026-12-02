@@ -25,11 +25,11 @@ tracing = { workspace = true }
 ring = { workspace = true, optional = true }
 
 # The operating system verifies each chain, its own distrust included.
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))'.dependencies]
 rustls-platform-verifier = { workspace = true }
 
 # WebPKI verifies against the system bundle beside the bundled roots.
-[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))'.dependencies]
 rustls-native-certs = { workspace = true }
 webpki-roots = { workspace = true }
 

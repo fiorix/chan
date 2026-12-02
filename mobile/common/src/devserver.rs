@@ -935,7 +935,7 @@ pub async fn discover_gateway(url: &str) -> Result<GatewayDiscovery, GatewayDisc
         .send()
         .await
         // reqwest's own message stops before the cause, which for a gateway
-        // behind a CA in neither trust store is the refused certificate.
+        // behind a CA the platform does not trust is the refused certificate.
         .map_err(|e| {
             GatewayDiscoveryError::Transport(format!(
                 "checking chan-gateway discovery: {}",
