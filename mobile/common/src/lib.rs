@@ -322,7 +322,7 @@ pub(crate) fn native_vocabulary_for<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn native_vocabulary(
+async fn native_vocabulary(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     first_paint_ms: Option<u32>,
@@ -3337,6 +3337,15 @@ mod tests {
             .map(|c| (*c).to_string())
             .collect();
         assert_eq!(vocab.commands, expected);
+    }
+
+    #[test]
+    fn native_vocabulary_runs_as_an_async_command() {
+        fn require_future<F: std::future::Future<Output = NativeVocabulary>>(
+            _: impl Fn(tauri::AppHandle, tauri::WebviewWindow, Option<u32>) -> F,
+        ) {
+        }
+        require_future(native_vocabulary);
     }
 
     #[tokio::test]
