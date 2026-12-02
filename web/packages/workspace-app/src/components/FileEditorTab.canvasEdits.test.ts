@@ -1938,7 +1938,7 @@ describe("a live drawing", () => {
         },
       ],
       [
-        "the conflict banner's Keep mine",
+        "the conflict banner's Overwrite disk",
         async (tab: FileTab) => {
           tab.diskConflicted = true;
           const kept = overwriteDiskConflict(tab.id);

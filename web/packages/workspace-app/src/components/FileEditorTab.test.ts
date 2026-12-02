@@ -11,6 +11,7 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import ConflictModal from "./ConflictModal.svelte";
 import Pane from "./Pane.svelte";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -21,6 +22,7 @@ import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { bufferKey, flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
+import * as editorBuffer from "../state/editorBuffer";
 import { assignOverride, clearOverride } from "../state/keymapOverrides.svelte";
 import { chordFor, SHORTCUTS } from "../state/shortcuts";
 import {
@@ -63,6 +65,7 @@ import {
   reloadTabFromDisk,
   saveTab,
   scheduleAutosave,
+  showFirstAttachConflict,
   setMode,
   setTabContent,
   type FileTab,
@@ -959,7 +962,7 @@ describe("where a menu row's words come from", () => {
     respellTables();
     const conflicted = await render(seat(fileTab({ diskConflicted: true })));
     expect(conflicted.target.querySelector(".recovery-banner-restore")?.textContent?.trim()).toBe(
-      "<app.editor.reloadFromDisk>",
+      "Use disk text (replace everyone's live edits)",
     );
 
     const refused = await render(
@@ -1477,8 +1480,8 @@ describe("recovering unsaved work from an earlier page load", () => {
     const tab = seat(fileTab());
     const { target } = await render(tab);
 
-    expect(banner(target)?.textContent).toContain("Unsaved changes from a previous session");
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    expect(banner(target)?.textContent).toContain("A recovery copy from an earlier page load");
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
     expect(tab.content).toBe("# Plan\n\nWork that never reached disk.\n");
     expect(banner(target)).toBeNull();
@@ -1489,7 +1492,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     strandBuffer("notes/plan.md", "# Plan\n\nWork that never reached disk.\n");
     const { target, tab } = await inPane(fileTab());
 
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
     expect(tab.content).toBe("# Plan\n\nWork that never reached disk.\n");
     expect(warnings()).toEqual([]);
@@ -1502,7 +1505,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     strandBuffer("notes/plan.md", "# Plan\n\nRecovered.\n");
     const tab = seat(fileTab());
     const { target } = await render(tab);
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Restore copy (may overwrite others' edits)")!.click();
     await settle(2);
 
     tab.content = "# Plan\n\nRecovered, then edited.\n";
@@ -1519,7 +1522,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     tab.content = "# Plan\n\nDirty.\n";
     await settle(2);
 
-    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Discard")!.click();
+    [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Discard recovery copy")!.click();
     await tick();
     expect(banner(target)).toBeNull();
     expect(localStorage.getItem(bufferKey("notes/plan.md"))).toBeNull();
@@ -1623,7 +1626,7 @@ describe("recovering unsaved work from an earlier page load", () => {
     const tab = seat(strandBufferBeforeTheWrite(open(), unsaved));
     const { target } = await render(tab);
     const atOpen = offered(target, tab);
-    [...(banner(target)?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === "Restore")?.click();
+    banner(target)?.querySelector<HTMLButtonElement>(".recovery-banner-restore")?.click();
     await settle(2);
 
     expect({ atOpen, restored: tab.content === unsaved }).toEqual({
@@ -2621,7 +2624,7 @@ describe("the not-saved line", () => {
     unflushedIds.add(tab.id);
     const { target } = await render(tab);
     expect({ line: line(target), editor: target.querySelector(".cm-content") !== null }).toEqual({
-      line: "Not saved: the server could not write it (disk full)",
+      line: "Not saved to disk: the server could not write it (disk full)",
       editor: true,
     });
   });
@@ -2635,13 +2638,13 @@ describe("the not-saved line", () => {
   test("keeps the editor and unsaved line when a live push has no answer", async () => {
     const tab = seat(fileTab({
       id: "not-saved-3",
-      saveError: "the previous live push has not been confirmed",
+      saveError: "Save unconfirmed: checking whether the last sent edits reached the server.",
       unresolvedLivePush: true,
       unresolvedLiveSave: true,
     }));
     const { target } = await render(tab);
     expect({ line: line(target), editor: target.querySelector(".cm-content") !== null }).toEqual({
-      line: "Not saved: the previous live push has not been confirmed",
+      line: "Save unconfirmed: checking whether the last sent edits reached the server.",
       editor: true,
     });
   });
@@ -2920,7 +2923,7 @@ describe("a drawing whose save is refused", () => {
         }).toEqual({
           conflict: true,
           held: true,
-          reason: undefined,
+          reason: "Not saved: the file changed before this save.",
           body: `This drawing has not been saved. Use Source mode (${chordFor("app.editor.toggleMode")}) to review it.`,
           board: false,
           disk: SAVED,
@@ -2973,5 +2976,285 @@ describe("a drawing whose save is refused", () => {
         doc: dialled("doc"),
       }).toEqual({ moved: true, releases: 0, scene: 0, doc: 0 });
     });
+  });
+});
+
+describe("same-page recovery owners", () => {
+  async function siblings(mountClean = true) {
+    localStorage.setItem("chan.docsync", "0");
+    const first = fileTab({ id: "recovery-owner" });
+    const second = fileTab({ id: "recovery-sibling" });
+    layout.nodes = { [PANE]: { kind: "leaf", id: PANE, tabs: [first, second], activeTabId: first.id } };
+    layout.rootId = PANE;
+    layout.activePaneId = PANE;
+    const [dirty, clean] = (layout.nodes[PANE] as LeafNode).tabs as FileTab[];
+    const owner = await render(dirty!);
+    const sibling = mountClean ? await render(clean!) : null;
+    return { dirty: dirty!, clean: clean!, owner, sibling };
+  }
+
+  async function remove(component: Record<string, unknown>): Promise<void> {
+    mounted.splice(mounted.indexOf(component), 1);
+    await unmount(component);
+    await tick();
+  }
+
+  function edit(tab: FileTab, content: string): void {
+    flushSync(() => { tab.content = content; });
+  }
+
+  test("a clean mount preserves a dirty sibling's queued recovery write", async () => {
+    const { dirty, clean } = await siblings(false);
+    edit(dirty, "unsaved owner");
+    await render(clean);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("a clean peer update preserves a dirty sibling's stored recovery entry", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "unsaved owner");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    flushSync(() => { clean.content = clean.saved = "peer saved text"; });
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("a sibling save leaves the other dirty tab's entry and cancels only its own queued write", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "unsaved owner");
+    flushPendingBufferWrites();
+    edit(clean, "sibling saved text");
+    await saveTab(clean);
+    await settle(2);
+    expect(clean.saved).toBe("sibling saved text");
+    expect(dirty.content).toBe("unsaved owner");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+  });
+
+  test("closing a clean sibling does not cancel the dirty tab's pending write", async () => {
+    const { dirty, sibling } = await siblings();
+    edit(dirty, "survives sibling close");
+    await remove(sibling!.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling close");
+  });
+
+  test("swapping a clean sibling to another path does not cancel the old path's writer", async () => {
+    const { dirty, clean } = await siblings();
+    edit(dirty, "survives sibling swap");
+    flushSync(() => { clean.path = "notes/another.md"; });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling swap");
+    expect(readEditorBuffer(clean.path)).toBeNull();
+  });
+
+  test("a queued write outlives another dirty owner closing and clears when its last owner saves", async () => {
+    const { dirty, clean, owner } = await siblings();
+    edit(dirty, "first owner's text");
+    flushPendingBufferWrites();
+    edit(clean, "last writer's text");
+    await remove(owner.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(clean.path)?.content).toBe("last writer's text");
+    flushSync(() => { clean.saved = clean.content; });
+    expect(readEditorBuffer(clean.path)).toBeNull();
+  });
+
+  test("one owner becoming clean cannot clear the other and the last clean transition clears", async () => {
+    const { dirty, clean } = await siblings();
+    edit(clean, "other unsaved text");
+    edit(dirty, "latest unsaved text");
+    flushPendingBufferWrites();
+    flushSync(() => { clean.saved = clean.content; });
+    expect(readEditorBuffer(dirty.path)?.content).toBe("latest unsaved text");
+    flushSync(() => { dirty.saved = dirty.content; });
+    expect(readEditorBuffer(dirty.path)).toBeNull();
+  });
+
+  test.each(["choice", "unresolved-save"] as const)("a %s hold registers even when the editor equals its saved text", async (hold) => {
+    const { dirty, clean } = await siblings();
+    flushSync(() => {
+      if (hold === "choice") dirty.doc = { state: "attached", peers: 0, firstAttachChoice: true };
+      else dirty.unresolvedLiveSave = true;
+    });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content, "the held tab has a recovery entry").toBe(DOC);
+    flushSync(() => { clean.content = clean.saved = "peer saved text"; });
+    expect(readEditorBuffer(dirty.path)?.content, "the clean sibling cannot clear the hold").toBe(DOC);
+    flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
+    expect(readEditorBuffer(dirty.path), "the last hold ended clean").toBeNull();
+  });
+  test.each(["clean", "close", "path change"])("the newest remaining owner supplies its latest text after a %s", async leaving => {
+    const { dirty, clean, sibling } = await siblings();
+    const leaf = layout.nodes[PANE] as LeafNode;
+    leaf.tabs.push(fileTab({ id: "third-owner" }));
+    const third = leaf.tabs.at(-1) as FileTab;
+    const lastOwner = await render(third);
+    edit(dirty, "older first text");
+    edit(clean, "second text");
+    edit(dirty, "updated first text");
+    edit(third, "last writer text");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("last writer text");
+    if (leaving === "clean") flushSync(() => { third.saved = third.content; });
+    else if (leaving === "close") await remove(lastOwner.component);
+    else flushSync(() => { third.path = "notes/moved.md"; });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
+    // Leaving an older owner must still preserve the newest remaining text.
+    await remove(sibling!.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
+  });
+
+  const NO_COPY = "No recovery copy is available.";
+  const entry = (path: string) => readEditorBuffer(path)?.content ?? null;
+  const hold = (tab: FileTab) => {
+    tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "unconfirmed" };
+  };
+
+  test("a held tab, then the other tab of the file is unsaved long enough to write the entry and becomes clean: the held text becomes the stored copy", async () => {
+    const { dirty: a, clean: b, owner } = await siblings();
+    vi.useFakeTimers();
+    try {
+      flushSync(() => { a.content = "held text"; hold(a); });
+      await tick();
+      await vi.advanceTimersByTimeAsync(600);
+      const atHold = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY) };
+      flushSync(() => { b.content = "typed in the other pane"; });
+      await tick();
+      await vi.advanceTimersByTimeAsync(600);
+      const bothUnsaved = entry(a.path);
+      flushSync(() => { b.saved = b.content; });
+      await tick();
+      await vi.advanceTimersByTimeAsync(3000);
+      const end = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY), held: a.doc?.firstAttachChoice === true, text: a.content };
+      const covered = end.entry === "held text" || end.warned;
+      expect({ atHold, bothUnsaved, end, covered }).toEqual({ atHold: { entry: "held text", warned: false }, bothUnsaved: "typed in the other pane",
+        end: { entry: "held text", warned: false, held: true, text: "held text" }, covered: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+  test("two unsaved tabs of a file, the one that typed last closes inside the debounce: the other tab's text is still to be stored", async () => {
+    const { dirty: a, clean: b, sibling } = await siblings();
+    flushSync(() => { a.content = "first unsaved text"; });
+    flushSync(() => { b.content = "second unsaved text"; });
+    await remove(sibling!.component);
+    const flushed = flushPendingBufferWrites();
+    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+  });
+
+  test("two unsaved tabs of a file, the one that typed last is saved inside the debounce: the other tab's text is still to be stored", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    flushSync(() => { a.content = "first unsaved text"; });
+    flushSync(() => { b.content = "second text"; });
+    flushSync(() => { b.saved = b.content; });
+    const flushed = flushPendingBufferWrites();
+    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+  });
+
+  test("an unsaved tab whose path changes: the owner leaves the old path and joins the new one", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    flushSync(() => { a.content = "unsaved before the rename"; });
+    flushPendingBufferWrites();
+    const before = entry("notes/plan.md");
+    flushSync(() => { a.path = "notes/renamed.md"; });
+    flushPendingBufferWrites();
+    const renamed = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    flushSync(() => { b.content = b.saved = "the clean tab of the old path moves"; });
+    const cleanMoved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    flushSync(() => { a.saved = a.content; });
+    const saved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    expect({ before, renamed, cleanMoved, saved }).toEqual({ before: "unsaved before the rename",
+      renamed: { old: "unsaved before the rename", now: "unsaved before the rename" },
+      cleanMoved: { old: null, now: "unsaved before the rename" }, saved: { old: null, now: null } });
+  });
+
+  test("a held tab and an unsaved tab of the file; the held one takes the server text: the stored copy is the unsaved tab's", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    vi.useFakeTimers();
+    try {
+      flushSync(() => { b.content = "unsaved in the other pane"; });
+      await tick(); await vi.advanceTimersByTimeAsync(600);
+      flushSync(() => { a.content = "held text"; hold(a); });
+      await tick(); await vi.advanceTimersByTimeAsync(600);
+      const both = entry(a.path);
+      flushSync(() => { a.content = "server"; a.saved = "server"; a.doc = { state: "attached", peers: 0, firstAttachChoice: false }; });
+      await tick(); await vi.advanceTimersByTimeAsync(3000);
+      expect({ both, end: entry(a.path), stillUnsaved: b.content !== b.saved }).toEqual({ both: "held text", end: "unsaved in the other pane", stillUnsaved: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+});
+
+
+describe("document save notices", () => {
+  beforeEach(() => { resetDocSyncForTests(); localStorage.setItem("chan.docsync", "0"); });
+
+  test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
+    const tab = seat(fileTab({ content: "base", saved: "base" }));
+    const { target } = await render(tab);
+    vi.useFakeTimers();
+    try {
+      if (fail) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+      flushSync(() => {
+        tab.content = "local";
+        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
+      });
+      await tick();
+      expect(target.textContent).toContain("Your text differs from the server text. Automatic saving is paused.");
+      expect(target.textContent).not.toContain("Save confirmation is missing.");
+      expect(target.textContent).toContain("No recovery copy is available.");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(readEditorBuffer(tab.path)?.content ?? null).toBe(fail ? null : "local");
+      expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
+      flushSync(() => { tab.doc!.firstAttachChoice = false; });
+      expect(target.textContent).not.toContain("No recovery copy is available.");
+      expect(target.textContent).not.toContain("Your text differs from the server text.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a slow persistence effect clears both copy warnings after its write", async () => {
+    const modal = document.createElement("div");
+    document.body.append(modal);
+    mounted.push(mount(ConflictModal, { target: modal }));
+    const tab = seat(fileTab({ content: "base", saved: "base" }));
+    const { target } = await render(tab);
+    vi.useFakeTimers();
+    try {
+      const queueWrite = editorBuffer.queueBufferWrite;
+      vi.spyOn(editorBuffer, "queueBufferWrite").mockImplementation((...args) => {
+        // Model a busy render between the notice effect and persistence.
+        vi.advanceTimersByTime(20);
+        queueWrite(...args);
+      });
+      flushSync(() => {
+        tab.content = "local";
+        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
+        showFirstAttachConflict(tab);
+      });
+      await tick();
+      for (const surface of [target, modal]) expect(surface.textContent).toContain("No recovery copy is available.");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(readEditorBuffer(tab.path)?.content).toBe("local");
+      expect([target, modal].map(surface => surface.textContent?.includes("No recovery copy is available."))).toEqual([false, false]);
+    } finally {
+      dismissConflict();
+      vi.useRealTimers();
+    }
+  });
+
+  test("the silence banner and complete save sentence disappear with their state", async () => {
+    const tab = seat(fileTab({ unresolvedLiveSave: true, saveError: "Save unconfirmed: reconnecting after the server did not answer.", doc: { state: "degraded", peers: 0, answerTimedOut: true } }));
+    const { target } = await render(tab);
+    expect(target.textContent).toContain("The server has not answered yet. Your text is still in this tab. Reconnecting...");
+    expect(target.querySelector(".editor-toolbar .error")?.textContent).toBe("Save unconfirmed: reconnecting after the server did not answer.");
+    tab.doc!.answerTimedOut = false; tab.unresolvedLiveSave = false; tab.saveError = null; await settle();
+    expect(target.textContent).not.toContain("The server has not answered yet.");
+    expect(target.querySelector(".editor-toolbar .error")).toBeNull();
   });
 });
