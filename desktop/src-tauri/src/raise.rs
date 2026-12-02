@@ -47,8 +47,10 @@
 //!   backends do not apply the id.
 //! - Windows: tao restores the window with `ShowWindow(SW_RESTORE)` and shows
 //!   it on the event loop's thread, setting its minimized and visible flags
-//!   in the same steps, before the focus call runs there, so `set_focus`
-//!   brings the window to the foreground by itself.
+//!   in the same steps before the focus call runs. The handoff client grants
+//!   the connected server foreground permission before sending its request.
+//!   Windows can still refuse focus; after the focus call the main thread
+//!   records the foreground HWND and flashes the taskbar button on refusal.
 
 use std::time::Duration;
 
@@ -148,6 +150,8 @@ pub(crate) fn raise_window<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Resu
     let _ = window.unminimize();
     window.show()?;
     window.set_focus()?;
+    #[cfg(windows)]
+    observe_windows_focus(window)?;
     match settle_for(Platform::CURRENT, was_minimized, was_visible) {
         Settle::ActivateApp => {
             #[cfg(target_os = "macos")]
@@ -157,6 +161,50 @@ pub(crate) fn raise_window<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Resu
         Settle::Nothing => {}
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn observe_windows_focus<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    let target = window.clone();
+    // This task follows set_focus on the same event loop, including when the
+    // caller is already on its main thread and dispatch executes immediately.
+    window.run_on_main_thread(move || {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_TRAY,
+        };
+        let hwnd = match target.hwnd() {
+            Ok(hwnd) => hwnd.0,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the raised window handle");
+                return;
+            }
+        };
+        // SAFETY: GetForegroundWindow takes no pointers or owned resources.
+        let foreground = unsafe { GetForegroundWindow() };
+        let focused = foreground == hwnd;
+        tracing::info!(
+            window = hwnd as usize,
+            foreground = foreground as usize,
+            focused,
+            "Windows foreground after requested raise"
+        );
+        if !focused {
+            let flash = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            // SAFETY: the main-thread window handle and local descriptor live
+            // through the call. Its BOOL reports prior activity, not success.
+            unsafe { FlashWindowEx(&flash) };
+            tracing::warn!(
+                window = hwnd as usize,
+                "foreground raise refused; flashed taskbar button"
+            );
+        }
+    })
 }
 
 /// The windowing platform a raise settles for.
