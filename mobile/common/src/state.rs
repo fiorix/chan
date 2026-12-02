@@ -82,9 +82,12 @@ pub struct AppState {
     native_cookie_writers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Monotonic policy generation per synthesized row. Connect
     /// captures it before entry work and rechecks it immediately
-    /// before registration; trust revocation and roster invalidation
-    /// bump it.
+    /// before registration; trust revocation, roster invalidation and
+    /// Abandon bump it.
     native_policy_generations: Mutex<HashMap<String, u64>>,
+    /// Orders short final writes against policy invalidation without holding
+    /// the generation map while callbacks inspect WireGuard access.
+    native_policy_commit: Mutex<()>,
     /// Teardown hook the launcher's `DevserverConfigRegistry` fires
     /// after an HTTP `DELETE /api/library/devservers/{id}` drops a
     /// row, so that path reaps a live connection through
@@ -169,6 +172,9 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
     #[cfg(test)]
+    pub(crate) connect_before_commit:
+        Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    #[cfg(test)]
     pub(crate) teardown_observed_urls:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
@@ -197,6 +203,7 @@ impl AppState {
             native_policy_locks: Mutex::new(HashMap::new()),
             native_cookie_writers: Mutex::new(HashMap::new()),
             native_policy_generations: Mutex::new(HashMap::new()),
+            native_policy_commit: Mutex::new(()),
             devserver_remove_hook: Arc::new(OnceLock::new()),
             devserver_reconnect_hook: Arc::new(OnceLock::new()),
             gateway_remove_hook: Arc::new(OnceLock::new()),
@@ -234,6 +241,8 @@ impl AppState {
             recovery_gate: Mutex::new(None),
             #[cfg(test)]
             reconnect_timeout_for_test: Mutex::new(None),
+            #[cfg(test)]
+            connect_before_commit: Mutex::new(None),
             #[cfg(test)]
             teardown_observed_urls: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
@@ -333,7 +342,32 @@ impl AppState {
             .or_insert(0)
     }
 
+    /// Serialize a final connection or navigation write with Abandon's generation bump.
+    pub(crate) fn at_native_policy_generation<T>(
+        &self,
+        id: &str,
+        expected: u64,
+        write: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _commit = self.native_policy_commit.lock().unwrap();
+        if self.native_policy_generation(id) != expected {
+            return None;
+        }
+        Some(write())
+    }
+
+    /// Stop the active feed and invalidate every older connect as one commit
+    /// boundary. A feed spawned just after this sees its cancelled token.
+    pub(crate) fn invalidate_devserver_connect(&self, id: &str) {
+        let _commit = self.native_policy_commit.lock().unwrap();
+        self.cancel_devserver(id);
+        let mut generations = self.native_policy_generations.lock().unwrap();
+        let generation = generations.entry(id.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+    }
+
     pub(crate) fn invalidate_gateway_native(&self, gateway: &str) -> Vec<String> {
+        let _commit = self.native_policy_commit.lock().unwrap();
         let mut ids = Vec::new();
         for (id, generation) in self.native_policy_generations.lock().unwrap().iter_mut() {
             if crate::gateway::parse_synthesized_id(id).is_some_and(|(held, _, _)| held == gateway)
@@ -346,6 +380,7 @@ impl AppState {
     }
 
     pub(crate) fn bump_native_policy_generation(&self, id: &str) -> u64 {
+        let _commit = self.native_policy_commit.lock().unwrap();
         let mut generations = self.native_policy_generations.lock().unwrap();
         let generation = generations.entry(id.to_string()).or_insert(0);
         *generation = generation.saturating_add(1);

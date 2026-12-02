@@ -1414,6 +1414,36 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
     url: url::Url,
     epoch: Option<u64>,
 ) -> Result<(), String> {
+    navigate_guarded(
+        app,
+        state,
+        id,
+        conn,
+        window,
+        url,
+        NavigationFence {
+            operation_epoch: epoch,
+            reconnect: None,
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NavigationFence {
+    pub operation_epoch: Option<u64>,
+    pub reconnect: Option<(u64, u64)>,
+}
+
+pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    id: &str,
+    conn: &crate::devserver::DevserverConn,
+    window: tauri::WebviewWindow<R>,
+    url: url::Url,
+    fence: NavigationFence,
+) -> Result<(), String> {
     let access = conn
         .gateway
         .as_ref()
@@ -1424,16 +1454,27 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
     let expired = CancellationToken::new();
     let queued = expired.clone();
     app.run_on_main_thread(move || {
-        let result = (|| {
+        let navigate = || {
             if queued.is_cancelled() {
                 return Err("gateway navigation expired".into());
             }
             let origin = url.origin().ascii_serialization();
             if let Some(access) = &access {
-                let epoch = epoch.ok_or("WireGuard: navigation has no operation epoch")?;
+                let epoch = fence
+                    .operation_epoch
+                    .ok_or("WireGuard: navigation has no operation epoch")?;
                 access.check_epoch(&origin, epoch)?;
             }
-            let navigation_epoch = state.navigation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let navigation_epoch = if let Some((_, expected)) = fence.reconnect {
+                let next = expected.wrapping_add(1);
+                state
+                    .navigation_epoch
+                    .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| "a newer navigation superseded the reconnect".to_string())?;
+                next
+            } else {
+                state.navigation_epoch.fetch_add(1, Ordering::AcqRel) + 1
+            };
             let previous_selected = {
                 let mut selected = state.selected_wireguard.lock().unwrap();
                 let previous = selected.clone();
@@ -1456,7 +1497,15 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
                 crate::mobile_auth::record_last_remote_origin(&state, &origin, &id);
             }
             Ok(())
-        })();
+        };
+        let result = if let Some((generation, _)) = fence.reconnect {
+            state
+                .at_native_policy_generation(&id, generation, navigate)
+                .ok_or_else(|| "the devserver connection was superseded".to_string())
+                .and_then(|result| result)
+        } else {
+            navigate()
+        };
         let _ = send.send(result);
     })
     .map_err(|error| error.to_string())?;
