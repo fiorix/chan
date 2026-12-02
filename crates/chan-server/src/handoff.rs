@@ -2593,28 +2593,65 @@ fn map_upgrade_response(line: &str) -> UpgradeOutcome {
 mod tests {
     #[tokio::test]
     async fn foreground_grant_precedes_send_even_when_refused() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::cell::Cell;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+        struct Observed<'a> {
+            granted: &'a Cell<bool>,
+            written: bool,
+            reply: &'static [u8],
+        }
+        impl AsyncRead for Observed<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                assert!(self.written);
+                Pin::new(&mut self.reply).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for Observed<'_> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                // Observe the write itself: a buffered write can finish before
+                // the receiving task runs and would hide an out-of-order grant.
+                assert!(self.granted.get(), "write preceded foreground grant");
+                assert_eq!(bytes, b"activate\n");
+                self.written = true;
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
         for permitted in [true, false] {
-            let granted = AtomicBool::new(false);
-            let (client, mut server) = tokio::io::duplex(128);
-            let sending = exchange_connected(client, b"activate\n", |_| {
-                assert!(!granted.swap(true, Ordering::SeqCst));
+            let granted = Cell::new(false);
+            let client = Observed {
+                granted: &granted,
+                written: false,
+                reply: b"reply\n",
+            };
+            let reply = exchange_connected(client, b"activate\n", |_| {
+                assert!(!granted.replace(true));
                 Some(if permitted {
                     Ok(712)
                 } else {
                     Err(std::io::Error::from_raw_os_error(5))
                 })
-            });
-            let receiving = async {
-                let mut request = [0; 9];
-                server.read_exact(&mut request).await.unwrap();
-                assert!(granted.load(Ordering::SeqCst));
-                assert_eq!(&request, b"activate\n");
-                server.write_all(b"reply\n").await.unwrap();
-            };
-            let (reply, ()) = tokio::join!(sending, receiving);
+            })
+            .await;
             assert_eq!(reply.unwrap(), "reply\n");
         }
     }
