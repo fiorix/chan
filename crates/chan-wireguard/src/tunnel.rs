@@ -710,6 +710,7 @@ impl Driver {
             return;
         }
         tracing::info!(
+            target: "chan_wireguard::wake",
             operation,
             since_clock_ms = since_clock.as_millis() as u64,
             since_interval_ms = since_interval.as_millis() as u64,
@@ -727,6 +728,7 @@ impl Driver {
         let interval = std::time::Instant::now();
         if let Some(gap) = self.wake_gap.take() {
             tracing::info!(
+                target: "chan_wireguard::wake",
                 operation = gap.operation,
                 to_tick_clock_ms = clock.duration_since(gap.clock).as_millis() as u64,
                 to_tick_interval_ms = interval.duration_since(gap.interval).as_millis() as u64,
@@ -2916,6 +2918,7 @@ mod wake_log_tests {
 
     #[derive(Clone, Debug, Default)]
     struct WakeFields {
+        target: Option<String>,
         operation: Option<String>,
         since_clock_ms: Option<u64>,
         since_interval_ms: Option<u64>,
@@ -2958,6 +2961,7 @@ mod wake_log_tests {
             let mut fields = WakeFields::default();
             event.record(&mut fields);
             if fields.operation.is_some() {
+                fields.target = Some(event.metadata().target().to_owned());
                 self.0.lock().unwrap().push(fields);
             }
         }
@@ -2989,9 +2993,11 @@ mod wake_log_tests {
     fn assert_pair(events: &Arc<StdMutex<Vec<WakeFields>>>, operation: &str) {
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2, "expected one wake pair: {events:?}");
+        assert_eq!(events[0].target.as_deref(), Some("chan_wireguard::wake"));
         assert_eq!(events[0].operation.as_deref(), Some(operation));
         assert!(events[0].since_clock_ms.unwrap() >= 121_000);
         assert!(events[0].since_interval_ms.is_some());
+        assert_eq!(events[1].target.as_deref(), Some("chan_wireguard::wake"));
         assert_eq!(events[1].operation.as_deref(), Some(operation));
         assert!(events[1].to_tick_clock_ms.is_some());
         assert!(events[1].to_tick_interval_ms.is_some());
