@@ -48,6 +48,9 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	routes::terminal::pty_tests::session_pty_omits_windows_host_metadata_for_tmux_panes \
 	routes::terminal::pty_tests::session_pty_parses_the_observed_windows_build \
 	routes::terminal::pty_tests::session_pty_does_not_invent_a_build_for_invalid_or_missing_values \
+	handoff::tests::foreground_permission_is_only_for_window_requests \
+	handoff::tests::foreground_grant_precedes_send_even_when_refused \
+	handoff::tests::the_windows_request_grants_only_after_authentication_and_before_exchange \
 	handoff::tests::well_known_path_is_named_pipe_on_windows \
 	handoff::tests::windows_claim_filenames_follow_endpoint_identity \
 	handoff::tests::listener_round_trip_upgrade_checked_pipe \

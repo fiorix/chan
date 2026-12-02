@@ -1743,13 +1743,22 @@ async fn request_endpoint(
 
 #[cfg(any(windows, test))]
 fn requests_foreground(req: &Request) -> bool {
-    matches!(
-        req,
+    match req {
         Request::Activate { .. }
-            | Request::OpenPath { .. }
-            | Request::OpenTerminal { .. }
-            | Request::OpenWorkspace { .. }
-    )
+        | Request::OpenPath { .. }
+        | Request::OpenTerminal { .. }
+        | Request::OpenWorkspace { .. } => true,
+        Request::Upgrade { .. }
+        | Request::OpenDevserver { .. }
+        | Request::CloseWorkspace { .. }
+        | Request::ListDevservers { .. }
+        | Request::ConnectDevserver { .. }
+        | Request::DisconnectDevserver { .. }
+        | Request::ForgetDevserver { .. }
+        | Request::ServeRemoteWorkspace { .. }
+        | Request::CloseRemoteWorkspace { .. }
+        | Request::ForgetRemoteWorkspace { .. } => false,
+    }
 }
 
 /// The connection has already authenticated its peer. Grant foreground before
@@ -2658,16 +2667,61 @@ mod tests {
 
     #[test]
     fn foreground_permission_is_only_for_window_requests() {
-        let activate: Request = serde_json::from_value(serde_json::json!({
-            "type":"activate", "protocol":PROTOCOL_VERSION, "cli_version":CHAN_VERSION
-        }))
-        .unwrap();
-        let list = Request::ListDevservers {
-            protocol: PROTOCOL_VERSION,
-            cli_version: CHAN_VERSION.into(),
-        };
-        assert!(requests_foreground(&activate));
-        assert!(!requests_foreground(&list));
+        for (kind, expected) in [
+            ("activate", true),
+            ("open_path", true),
+            ("open_terminal", true),
+            ("open_workspace", true),
+            ("upgrade", false),
+            ("open_devserver", false),
+            ("close_workspace", false),
+            ("list_devservers", false),
+            ("connect_devserver", false),
+            ("disconnect_devserver", false),
+            ("forget_devserver", false),
+            ("serve_remote_workspace", false),
+            ("close_remote_workspace", false),
+            ("forget_remote_workspace", false),
+        ] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "type": kind, "protocol": PROTOCOL_VERSION, "cli_version": CHAN_VERSION,
+                "path": "path", "workspace_path": "workspace", "cwd": "directory",
+                "url": "https://example.invalid", "target": "registered", "name": null,
+                "script": null, "startup_id": null, "check_only": false, "remove": false,
+                "force": false
+            }))
+            .unwrap();
+            assert_eq!(requests_foreground(&request), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_windows_request_grants_only_after_authentication_and_before_exchange() {
+        let production = include_str!("handoff.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .unwrap()
+            .0;
+        let request = production
+            .split_once("async fn request_endpoint(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let compact: String = request.split_whitespace().collect();
+        assert!(compact.contains(
+            "requests_foreground(req).then(||chan_winpipe::allow_server_foreground(stream))"
+        ));
+        assert!(
+            request.find("connect_endpoint(").unwrap()
+                < request.find("exchange_connected(").unwrap()
+        );
+        assert_eq!(
+            production
+                .matches("chan_winpipe::allow_server_foreground(")
+                .count(),
+            1
+        );
     }
 
     async fn request_deadline_case(drip: bool) {
