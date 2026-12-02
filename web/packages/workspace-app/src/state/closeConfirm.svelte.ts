@@ -100,7 +100,8 @@ export async function flushAndHideWindow(): Promise<string | null> {
 /// close is not asked about: the red dot on a window with no tab or under a
 /// reconnecting cover with no open watcher. A window whose last tab has closed closes through
 /// `closeEmptiedWindow` instead, each tab's own close having committed its
-/// input or, under force, dropped it.
+/// input or, under force, dropped it. This helper waits for the native close's
+/// answer and recovers a failure; terminals that ended stay ended.
 export async function flushAndCloseWindow(options?: {
   /// The caller's discard of the window's session (`discardWindowSession`
   /// with its options), run only once the desktop has not refused.

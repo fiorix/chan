@@ -10,9 +10,8 @@
   // a destructive request, so Close carries the --danger accent, Escape and the
   // default focus land on Cancel, and there is NO Enter-to-Close default button.
   //
-  // Desktop-only by construction: `requestCloseWindow` / the hide IPC are no-ops
-  // off desktop and the host only evals confirmClose in chan-desktop, so a plain
-  // browser never opens this overlay.
+  // The native host sends confirmClose only to its windows, so a plain browser
+  // never opens this overlay.
 
   import {
     cancelCloseConfirmForConnectionChange,
