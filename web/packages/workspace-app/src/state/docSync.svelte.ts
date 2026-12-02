@@ -407,6 +407,7 @@ export class DocSession {
   private needsSnapshot = false;
   /// A resumed answer ends with conflict then flush; later flushes cannot heal a degrade.
   private initialConflict = false;
+  private resumedAnswerOpen = false;
   /// A discarded packet can still land until the authority leaves its base version.
   private discardedVersion: number | null = null;
 
@@ -707,6 +708,7 @@ export class DocSession {
 
   private bindView(view: EditorView, slot: Compartment): void {
     if (this.releaseTimer !== null) this.retain();
+    if (this.view && this.view !== view) this.unbindView(this.view);
     this.view = view;
     this.slot = slot;
     this.collabInstalled = false;
@@ -835,7 +837,7 @@ export class DocSession {
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
     if (!this.haveSnapshot) return;
     if (this.firstAttachChoice || this.judgment !== null) return;
-    if (this.batch && this.batch.slot !== this.slot && !discardViewInput && pendingOverride === undefined) return;
+    if (this.batch && this.batch.slot !== this.slot && !discardViewInput) return;
     if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
@@ -1085,8 +1087,14 @@ export class DocSession {
           if (frame.type === "flush" && frame !== f) throw new Error("incomplete end marker");
         }
       }
-      if (!sameUpdates(b.updates, updates.slice(0, b.updates.length))) throw new Error("unproved batch");
-      if (updates.slice(b.updates.length).some(u => b.updates.some(sent => sent.clientID === u.clientID))) {
+      const accepted = sameUpdates(b.updates, updates.slice(0, b.updates.length));
+      // Another editor's different change at the base version refuses this
+      // batch. Its own changes under another id do not prove that refusal.
+      const refused = !accepted && updates.length > 0 &&
+        !updates.some(u => u.clientID.startsWith("$") || b.updates.some(sent => sent.clientID === u.clientID)) &&
+        !b.updates.every((sent, i) => updates[i] !== undefined && JSON.stringify(sent.changes) === JSON.stringify(updates[i]!.changes));
+      if (!accepted && !refused) throw new Error("unproved batch");
+      if (updates.slice(accepted ? b.updates.length : 0).some(u => b.updates.some(sent => sent.clientID === u.clientID))) {
         throw new Error("unexpected own update beyond the sent batch");
       }
       receiveUpdates(this.view!.state, updates.map(u => ({ clientID: u.clientID, changes: ChangeSet.fromJSON(u.changes) })));
@@ -1123,6 +1131,7 @@ export class DocSession {
     const version = !this.needsSnapshot && this.haveSnapshot ? this.shadowVersion : undefined;
     this.judgment = version !== undefined && this.batch ? [] : null;
     this.initialConflict = false;
+    this.resumedAnswerOpen = version !== undefined;
     this.awaitingInitialSnapshot = version === undefined || this.judgment !== null;
     let ws: WebSocket;
     try {
@@ -1265,9 +1274,10 @@ export class DocSession {
 
   private onFrame(f: ServerFrame): void {
     if (this.judgment !== null && this.judgeFrame(f)) return;
-    if (f.type === "conflict") this.initialConflict = true;
-    if (f.type === "flush" && this.initialConflict && !this.awaitingInitialSnapshot) {
+    if (f.type === "conflict" && this.resumedAnswerOpen) this.initialConflict = true;
+    if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict && !this.awaitingInitialSnapshot) {
       this.initialConflict = false;
+      this.resumedAnswerOpen = false;
       this.clearAttachTimer();
       this.onChannelUp();
       this.promoteIfChannelUp();
@@ -1301,9 +1311,8 @@ export class DocSession {
         return;
       case "push-stale":
         if (this.ws === null || this.pushSocket !== this.ws) return;
-        // A remount's attachment can pump, so latch before settling its batch.
-        this.staleLatch = this.shadowVersion < f.version ? f.version : null;
         this.clearPushInFlight("settled");
+        this.staleLatch = this.shadowVersion < f.version ? f.version : null;
         this.maybePush();
         return;
       case "cursor":
@@ -1469,16 +1478,15 @@ export class DocSession {
     this.haveSnapshot = true;
     this.snapshotSocket = this.ws;
     this.awaitingInitialSnapshot = false;
-    const wasHoldWithheld = this.holdWithheldSave;
-    this.initialConflict = false;
+    this.resumedAnswerOpen = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
     if (this.discardedVersion !== null && f.version !== this.discardedVersion) {
       this.discardedVersion = null;
-      if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
+    if (this.discardedVersion === null && this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
     if (batchBaseChanged) this.batch = null;
     this.holdWithheldSave = false;
     // A snapshot cannot acknowledge a request on its own socket. A retired
@@ -1535,8 +1543,7 @@ export class DocSession {
       this.promoteIfChannelUp();
     }
     // Snapshot replies stand alone; no later flush is promised to clear a settled save.
-    if ((wasHoldWithheld || (!sameSocket && !pushOwnedByThisSocket)) &&
-        !this.serverDirty && !this.pushOutcomeUnresolved &&
+    if (!this.serverDirty &&
         this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
       clearUnresolvedLiveSave(this.tab);
     }
@@ -1606,6 +1613,9 @@ export class DocSession {
       this.tryAttach();
     }
     this.writeSaved();
+    if (action === "reload" && this.discardedVersion === null && !this.batch && !this.serverDirty) {
+      clearUnresolvedLiveSave(this.tab);
+    }
     if (this.discardedVersion !== null) {
       withholdUnresolvedLiveSave(this.tab);
       this.tab.saveError = DISCARDED_PUSH_REASON;
@@ -1656,6 +1666,9 @@ export class DocSession {
         sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) this.batch.echoed = true;
     this.shadowText = text;
     this.shadowVersion += parsed.length;
+    if (parsed.length > 0 && this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
+      this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
+    }
     if (this.discardedVersion !== null && this.shadowVersion > this.discardedVersion) {
       this.discardedVersion = null;
       if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
@@ -1684,7 +1697,6 @@ export class DocSession {
         return;
       }
     }
-    if (this.batch?.echoed) this.attachAfterBatch(this.batch);
     if (this.staleLatch !== null && this.shadowVersion >= this.staleLatch) {
       this.staleLatch = null;
       this.maybePush();
