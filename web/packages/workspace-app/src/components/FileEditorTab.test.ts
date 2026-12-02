@@ -3086,6 +3086,107 @@ describe("same-page recovery owners", () => {
     flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
     expect(readEditorBuffer(dirty.path), "the last hold ended clean").toBeNull();
   });
+  test.each(["clean", "close", "path change"])("the newest remaining owner supplies its latest text after a %s", async leaving => {
+    const { dirty, clean, sibling } = await siblings();
+    const leaf = layout.nodes[PANE] as LeafNode;
+    leaf.tabs.push(fileTab({ id: "third-owner" }));
+    const third = leaf.tabs.at(-1) as FileTab;
+    const lastOwner = await render(third);
+    edit(dirty, "older first text");
+    edit(clean, "second text");
+    edit(dirty, "updated first text");
+    edit(third, "last writer text");
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("last writer text");
+    if (leaving === "clean") flushSync(() => { third.saved = third.content; });
+    else if (leaving === "close") await remove(lastOwner.component);
+    else flushSync(() => { third.path = "notes/moved.md"; });
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
+    // Leaving an older owner must still preserve the newest remaining text.
+    await remove(sibling!.component);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
+  });
+
+  const NO_COPY = "No recovery copy is available.";
+  const entry = (path: string) => readEditorBuffer(path)?.content ?? null;
+  const hold = (tab: FileTab) => {
+    tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "unconfirmed" };
+  };
+
+  test("a held tab, then the other tab of the file is unsaved long enough to write the entry and becomes clean: the held text becomes the stored copy", async () => {
+    const { dirty: a, clean: b, owner } = await siblings();
+    vi.useFakeTimers();
+    try {
+      flushSync(() => { a.content = "held text"; hold(a); });
+      await tick();
+      await vi.advanceTimersByTimeAsync(600);
+      const atHold = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY) };
+      flushSync(() => { b.content = "typed in the other pane"; });
+      await tick();
+      await vi.advanceTimersByTimeAsync(600);
+      const bothUnsaved = entry(a.path);
+      flushSync(() => { b.saved = b.content; });
+      await tick();
+      await vi.advanceTimersByTimeAsync(3000);
+      const end = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY), held: a.doc?.firstAttachChoice === true, text: a.content };
+      const covered = end.entry === "held text" || end.warned;
+      expect({ atHold, bothUnsaved, end, covered }).toEqual({ atHold: { entry: "held text", warned: false }, bothUnsaved: "typed in the other pane",
+        end: { entry: "held text", warned: false, held: true, text: "held text" }, covered: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+  test("two unsaved tabs of a file, the one that typed last closes inside the debounce: the other tab's text is still to be stored", async () => {
+    const { dirty: a, clean: b, sibling } = await siblings();
+    flushSync(() => { a.content = "first unsaved text"; });
+    flushSync(() => { b.content = "second unsaved text"; });
+    await remove(sibling!.component);
+    const flushed = flushPendingBufferWrites();
+    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+  });
+
+  test("two unsaved tabs of a file, the one that typed last is saved inside the debounce: the other tab's text is still to be stored", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    flushSync(() => { a.content = "first unsaved text"; });
+    flushSync(() => { b.content = "second text"; });
+    flushSync(() => { b.saved = b.content; });
+    const flushed = flushPendingBufferWrites();
+    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+  });
+
+  test("an unsaved tab whose path changes: the owner leaves the old path and joins the new one", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    flushSync(() => { a.content = "unsaved before the rename"; });
+    flushPendingBufferWrites();
+    const before = entry("notes/plan.md");
+    flushSync(() => { a.path = "notes/renamed.md"; });
+    flushPendingBufferWrites();
+    const renamed = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    flushSync(() => { b.content = b.saved = "the clean tab of the old path moves"; });
+    const cleanMoved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    flushSync(() => { a.saved = a.content; });
+    const saved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    expect({ before, renamed, cleanMoved, saved }).toEqual({ before: "unsaved before the rename",
+      renamed: { old: "unsaved before the rename", now: "unsaved before the rename" },
+      cleanMoved: { old: null, now: "unsaved before the rename" }, saved: { old: null, now: null } });
+  });
+
+  test("a held tab and an unsaved tab of the file; the held one takes the server text: the stored copy is the unsaved tab's", async () => {
+    const { dirty: a, clean: b } = await siblings();
+    vi.useFakeTimers();
+    try {
+      flushSync(() => { b.content = "unsaved in the other pane"; });
+      await tick(); await vi.advanceTimersByTimeAsync(600);
+      flushSync(() => { a.content = "held text"; hold(a); });
+      await tick(); await vi.advanceTimersByTimeAsync(600);
+      const both = entry(a.path);
+      flushSync(() => { a.content = "server"; a.saved = "server"; a.doc = { state: "attached", peers: 0, firstAttachChoice: false }; });
+      await tick(); await vi.advanceTimersByTimeAsync(3000);
+      expect({ both, end: entry(a.path), stillUnsaved: b.content !== b.saved }).toEqual({ both: "held text", end: "unsaved in the other pane", stillUnsaved: true });
+    } finally { vi.useRealTimers(); }
+  });
+
 });
 
 
