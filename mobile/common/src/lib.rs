@@ -594,6 +594,9 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
     if is_loopback_launcher_page(state, &current) {
         return Ok(());
     }
+    state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let window_id = current
         .query_pairs()
         .find(|(k, _)| k == "w")
@@ -678,6 +681,9 @@ pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
     state: &AppState,
 ) {
     state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    state
         .computers_error_page
         .store(true, std::sync::atomic::Ordering::Release);
     if let Err(error) = window.navigate(computers_unavailable_url()) {
@@ -708,6 +714,9 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     if !is_remote_devserver_page(state, &current) {
         return Err("window is not on a devserver page".to_string());
     }
+    state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let card = resolve_devserver_id_for_window(state, &current);
     let listeners = {
         #[cfg(feature = "diagnostic-log")]
@@ -815,6 +824,10 @@ async fn reconnect_devserver_for_window_unbounded<R: tauri::Runtime>(
     let Some(id) = resolve_devserver_id_for_window(state, &current) else {
         return Err("the active devserver could not be identified".into());
     };
+    let generation = state.native_policy_generation(&id);
+    let navigation_epoch = state
+        .navigation_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     if state.devserver_connecting.lock().unwrap().contains(&id) {
         return Err("the devserver is already reconnecting".into());
     }
@@ -822,8 +835,17 @@ async fn reconnect_devserver_for_window_unbounded<R: tauri::Runtime>(
         .query_pairs()
         .find(|(k, _)| k == "w")
         .map(|(_, v)| v.into_owned());
-    teardown_devserver_connection_with_page_stop(app, state, &id, false).await;
-    connect_rostered_devserver(app.clone(), Arc::clone(state), id.clone()).await?;
+    let bumped = teardown_devserver_connection_with_page_stop(app, state, &id, false).await;
+    let generation = generation.saturating_add(u64::from(bumped));
+    require_connect_generation(state, &id, generation)?;
+    connect_rostered_devserver_at_generation(
+        app.clone(),
+        Arc::clone(state),
+        id.clone(),
+        generation,
+    )
+    .await?;
+    require_connect_generation(state, &id, generation)?;
     let reconnected_record = if let Some(wid) = current_window_id.as_deref() {
         match state.devserver_feed.record_for_window_id(wid) {
             Some((owner_id, record)) if owner_id == id => Some(record),
@@ -838,8 +860,24 @@ async fn reconnect_devserver_for_window_unbounded<R: tauri::Runtime>(
     } else {
         None
     };
+    require_connect_generation(state, &id, generation)?;
+    if state
+        .navigation_epoch
+        .load(std::sync::atomic::Ordering::Acquire)
+        != navigation_epoch
+    {
+        return Err("a newer navigation superseded the reconnect".into());
+    }
     if let Some(record) = reconnected_record {
-        mobile_auth::mobile_open_existing_window_with_app(app, state, &id, &record).await?;
+        mobile_auth::mobile_open_existing_window_with_app_guarded(
+            app,
+            state,
+            &id,
+            &record,
+            generation,
+            navigation_epoch,
+        )
+        .await?;
     } else if let Ok(home) = mobile_auth::mobile_launcher_url(state) {
         if !window.url().is_ok_and(|u| same_page(&u, &home)) {
             mobile_auth::navigate_main_to_launcher(window, state)?;
@@ -866,6 +904,12 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
         .url()
         .map_err(|e| format!("reading window URL: {e}"))?;
     let id = resolve_devserver_id_for_window(state, &current);
+    state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Some(id) = id.as_deref() {
+        state.invalidate_devserver_connect(id);
+    }
     let navigation = match ensure_computers_listener(window, state).await {
         Ok(()) => mobile_auth::navigate_main_to_launcher(window, state),
         Err(error) => {
@@ -922,7 +966,7 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     state: &AppState,
     id: &str,
     stop_wireguard_page: bool,
-) {
+) -> bool {
     #[cfg(test)]
     if let Some(observe) = state.teardown_observed_urls.lock().unwrap().as_ref() {
         let url = app
@@ -944,7 +988,8 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
             .unwrap()
             .as_ref()
             .is_some_and(|selected| selected.id == id);
-    if removed_wireguard || selected_wireguard {
+    let bumped = removed_wireguard || selected_wireguard;
+    if bumped {
         state.bump_native_policy_generation(id);
     }
     if stop_wireguard_page {
@@ -957,6 +1002,18 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     state.devserver_feed.set_down(id, false);
     close_devserver_control_terminal(app, state, id).await;
     refresh_launcher(app, state);
+    bumped
+}
+
+pub(crate) fn require_connect_generation(
+    state: &AppState,
+    id: &str,
+    generation: u64,
+) -> Result<(), String> {
+    if state.native_policy_generation(id) != generation {
+        return Err("the devserver connection changed while connecting".into());
+    }
+    Ok(())
 }
 
 /// The roster row for a gateway devserver, refused when the roster no longer
@@ -1000,9 +1057,7 @@ fn require_rostered_native_policy_generation(
     devserver_id: &str,
     expected_generation: u64,
 ) -> Result<gateway::RosterDevserver, String> {
-    if state.native_policy_generation(id) != expected_generation {
-        return Err("devserver native trust changed while connecting".to_string());
-    }
+    require_connect_generation(state, id, expected_generation)?;
     require_rostered_native_policy(state, gateway_id, owner, devserver_id)
 }
 
@@ -1391,11 +1446,22 @@ pub(crate) async fn connect_rostered_devserver<R: tauri::Runtime>(
     state: Arc<AppState>,
     id: String,
 ) -> Result<(), String> {
+    let generation = state.native_policy_generation(&id);
+    connect_rostered_devserver_at_generation(app, state, id, generation).await
+}
+
+async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: Arc<AppState>,
+    id: String,
+    generation: u64,
+) -> Result<(), String> {
     let Some((gateway_id, owner, devserver_id)) = gateway::parse_synthesized_id(&id) else {
         return Err(format!(
             "connecting a direct devserver is not supported on this build; connect through a gateway (id {id})"
         ));
     };
+    require_connect_generation(&state, &id, generation)?;
     if state.devservers.is_connected(&id) {
         return Ok(());
     }
@@ -1426,7 +1492,16 @@ pub(crate) async fn connect_rostered_devserver<R: tauri::Runtime>(
         id: id.clone(),
     };
     refresh_launcher(&app, &state);
-    connect_rostered_devserver_inner(&app, &state, &id, &gateway_id, &owner, &devserver_id).await
+    connect_rostered_devserver_inner(
+        &app,
+        &state,
+        &id,
+        &gateway_id,
+        &owner,
+        &devserver_id,
+        generation,
+    )
+    .await
 }
 
 async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
@@ -1436,13 +1511,14 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     gateway_id: &str,
     owner: &str,
     devserver_id: &str,
+    policy_generation: u64,
 ) -> Result<(), String> {
     let policy_lock = state.native_policy_lock(id);
     let _policy_guard = policy_lock.lock().await;
+    require_connect_generation(state, id, policy_generation)?;
     if state.devservers.is_connected(id) {
         return Ok(());
     }
-    let policy_generation = state.native_policy_generation(id);
     let recheck = || {
         require_rostered_native_policy_generation(
             state,
@@ -1539,44 +1615,56 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     };
     recheck()?;
 
-    state.devservers.set(id.to_string(), conn.clone());
-    state.devserver_feed.set_down(id, false);
-    if let Some(lib_id) = windows
-        .first()
-        .map(|w| w.library_id.clone())
-        .filter(|lib_id| !lib_id.is_empty())
-        .or_else(|| {
-            tmux_connections
+    #[cfg(test)]
+    let commit_gate = state.connect_before_commit.lock().unwrap().clone();
+    #[cfg(test)]
+    if let Some((entered, release)) = commit_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
+    let (snapshot, cancel) = state
+        .at_native_policy_generation(id, policy_generation, || {
+            state.devservers.set(id.to_string(), conn.clone());
+            state.devserver_feed.set_down(id, false);
+            if let Some(lib_id) = windows
                 .first()
-                .map(|t| t.library_id.clone())
+                .map(|w| w.library_id.clone())
                 .filter(|lib_id| !lib_id.is_empty())
+                .or_else(|| {
+                    tmux_connections
+                        .first()
+                        .map(|t| t.library_id.clone())
+                        .filter(|lib_id| !lib_id.is_empty())
+                })
+            {
+                state.devserver_feed.seed_library_id(id.to_string(), lib_id);
+            }
+            let snapshot = Arc::new(std::sync::Mutex::new(state::DevserverWindowSnapshot {
+                windows: windows.clone(),
+                tmux_connections,
+                health: Default::default(),
+                feed_open: false,
+            }));
+            state
+                .devserver_feed
+                .register_windows(id.to_string(), Arc::clone(&snapshot));
+            let library_id = state.devserver_feed.library_id_of(id);
+            let mapped = rows
+                .iter()
+                .cloned()
+                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                .collect();
+            state.devserver_feed.set_workspaces(id.to_string(), mapped);
+            if let Some(os) = host_os {
+                state.devserver_feed.seed_os(id.to_string(), os, None);
+            }
+            if let Some(color) = color {
+                state.devserver_feed.set_color(id.to_string(), color);
+            }
+            let cancel = state.replace_devserver_cancel(id);
+            (snapshot, cancel)
         })
-    {
-        state.devserver_feed.seed_library_id(id.to_string(), lib_id);
-    }
-    let snapshot = Arc::new(std::sync::Mutex::new(state::DevserverWindowSnapshot {
-        windows: windows.clone(),
-        tmux_connections,
-        health: Default::default(),
-        feed_open: false,
-    }));
-    state
-        .devserver_feed
-        .register_windows(id.to_string(), Arc::clone(&snapshot));
-    let library_id = state.devserver_feed.library_id_of(id);
-    let mapped = rows
-        .iter()
-        .cloned()
-        .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-        .collect();
-    state.devserver_feed.set_workspaces(id.to_string(), mapped);
-    if let Some(os) = host_os {
-        state.devserver_feed.seed_os(id.to_string(), os, None);
-    }
-    if let Some(color) = color {
-        state.devserver_feed.set_color(id.to_string(), color);
-    }
-    let cancel = state.replace_devserver_cancel(id);
+        .ok_or_else(|| "the devserver connection was superseded".to_string())?;
     window_feed::spawn_rostered_devserver_feed(
         Arc::clone(state),
         id.to_string(),
@@ -2045,7 +2133,7 @@ mod tests {
         let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
-        *state.main_url.lock().unwrap() = Some(home);
+        *state.main_url.lock().unwrap() = Some(home.clone());
         let conn = devserver::DevserverConn {
             host: "example.com".into(),
             port: 443,
@@ -2066,7 +2154,45 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(main.url().unwrap(), remote);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+        assert_eq!(*state.main_url.lock().unwrap(), Some(remote.clone()));
+
+        let generation = state.native_policy_generation("gw:remote");
+        let navigation_epoch = state.navigation_epoch.load(Ordering::Acquire);
+        state.listeners_proved.store(true, Ordering::Release);
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        assert!(wireguard::navigate_guarded(
+            app.handle(),
+            &state,
+            "gw:remote",
+            &conn,
+            main.clone(),
+            remote.clone(),
+            wireguard::NavigationFence {
+                operation_epoch: None,
+                reconnect: Some((generation, navigation_epoch)),
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(main.url().unwrap(), home);
+
+        let navigation_epoch = state.navigation_epoch.load(Ordering::Acquire);
+        state.bump_native_policy_generation("gw:remote");
+        assert!(wireguard::navigate_guarded(
+            app.handle(),
+            &state,
+            "gw:remote",
+            &conn,
+            main.clone(),
+            remote,
+            wireguard::NavigationFence {
+                operation_epoch: None,
+                reconnect: Some((generation, navigation_epoch)),
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(main.url().unwrap(), home);
     }
 
     #[tokio::test]
@@ -3600,6 +3726,12 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_devserver_for_window_reconnects_and_reopens_active_window() {
+        let hold_workspaces = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workspaces_entered = Arc::new(tokio::sync::Notify::new());
+        let release_workspaces = Arc::new(tokio::sync::Notify::new());
+        let hold_for_route = Arc::clone(&hold_workspaces);
+        let entered_for_route = Arc::clone(&workspaces_entered);
+        let release_for_route = Arc::clone(&release_workspaces);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let identity_origin = format!("http://{addr}");
@@ -3647,7 +3779,18 @@ mod tests {
             )
             .route(
                 "/api/library/workspaces",
-                axum::routing::get(|| async { axum::Json(Vec::<chan_server::LauncherWorkspace>::new()) }),
+                axum::routing::get(move || {
+                    let hold = Arc::clone(&hold_for_route);
+                    let entered = Arc::clone(&entered_for_route);
+                    let release = Arc::clone(&release_for_route);
+                    async move {
+                        if hold.load(Ordering::Acquire) {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        axum::Json(Vec::<chan_server::LauncherWorkspace>::new())
+                    }
+                }),
             )
             .route(
                 "/api/library/windows",
@@ -3770,6 +3913,151 @@ mod tests {
             .await
             .expect("reconnect with gone window navigates home");
         assert!(same_page(&main.url().unwrap(), &home));
+
+        let (abandoned, mut abandon_events) = tokio::sync::mpsc::unbounded_channel();
+        app.listen("devserver-abandon", move |_| {
+            let _ = abandoned.send(());
+        });
+        state.remove_devserver(&synth_id);
+        for restart in [true, false] {
+            main.navigate(stale_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some((proxy_origin.clone(), synth_id.clone()));
+            hold_workspaces.store(true, Ordering::Release);
+            let app_for_connect = app.handle().clone();
+            let state_for_connect = Arc::clone(&state);
+            let main_for_connect = main.clone();
+            let id_for_connect = synth_id.clone();
+            let pending = tokio::spawn(async move {
+                if restart {
+                    reconnect_devserver_for_window_impl(
+                        &app_for_connect,
+                        &state_for_connect,
+                        &main_for_connect,
+                    )
+                    .await
+                } else {
+                    connect_rostered_devserver(app_for_connect, state_for_connect, id_for_connect)
+                        .await
+                }
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("pending connect reached the held workspace response");
+            abandon_devserver_for_window_impl(app.handle(), &state, &main)
+                .await
+                .expect("Abandon reaches Computers while a connect is pending");
+            tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+                .await
+                .expect("Abandon teardown completed")
+                .expect("Abandon event delivered");
+            assert!(same_page(&main.url().unwrap(), &home));
+            let feed_starts = state.feed_connect_starts.lock().unwrap().len();
+            release_workspaces.notify_one();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("pending connect settled after Abandon")
+                .expect("pending task did not panic");
+            assert!(
+                result.is_err(),
+                "Abandon must invalidate the pending connect"
+            );
+            assert!(!state.devservers.is_connected(&synth_id));
+            assert!(state
+                .devserver_feed
+                .record_for_window_id("w-reopen")
+                .is_none());
+            assert_eq!(state.feed_connect_starts.lock().unwrap().len(), feed_starts);
+            assert!(same_page(&main.url().unwrap(), &home));
+        }
+
+        // The final generation check must be atomic with registration: Abandon
+        // can arrive after the last remote fetch and its preceding recheck.
+        hold_workspaces.store(false, Ordering::Release);
+        let commit_entered = Arc::new(tokio::sync::Notify::new());
+        let commit_release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_before_commit.lock().unwrap() =
+            Some((Arc::clone(&commit_entered), Arc::clone(&commit_release)));
+        main.navigate(stale_url.parse().unwrap()).unwrap();
+        *state.last_remote_origin.lock().unwrap() = Some((proxy_origin.clone(), synth_id.clone()));
+        let app_for_connect = app.handle().clone();
+        let state_for_connect = Arc::clone(&state);
+        let main_for_connect = main.clone();
+        let pending = tokio::spawn(async move {
+            reconnect_devserver_for_window_impl(
+                &app_for_connect,
+                &state_for_connect,
+                &main_for_connect,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), commit_entered.notified())
+            .await
+            .expect("connect reached its final registration seam");
+        abandon_devserver_for_window_impl(app.handle(), &state, &main)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
+            .await
+            .expect("Abandon teardown completed")
+            .expect("Abandon event delivered");
+        let feed_starts = state.feed_connect_starts.lock().unwrap().len();
+        commit_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .expect("late commit settled")
+                .expect("late commit task did not panic")
+                .is_err()
+        );
+        assert!(!state.devservers.is_connected(&synth_id));
+        assert_eq!(state.feed_connect_starts.lock().unwrap().len(), feed_starts);
+        assert!(same_page(&main.url().unwrap(), &home));
+        *state.connect_before_commit.lock().unwrap() = None;
+        hold_workspaces.store(true, Ordering::Release);
+
+        // Computers, Close, and Back leave the connection usable, but a
+        // reconnect started on their old page must not undo their navigation.
+        for departure in ["computers", "close", "back"] {
+            state.remove_devserver(&synth_id);
+            main.navigate(stale_url.parse().unwrap()).unwrap();
+            *state.last_remote_origin.lock().unwrap() =
+                Some((proxy_origin.clone(), synth_id.clone()));
+            let app_for_connect = app.handle().clone();
+            let state_for_connect = Arc::clone(&state);
+            let main_for_connect = main.clone();
+            let pending = tokio::spawn(async move {
+                reconnect_devserver_for_window_impl(
+                    &app_for_connect,
+                    &state_for_connect,
+                    &main_for_connect,
+                )
+                .await
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                workspaces_entered.notified(),
+            )
+            .await
+            .expect("reconnect reached the held workspace response");
+            match departure {
+                "computers" => show_computers_for_window_impl(&main, &state).await.unwrap(),
+                "close" => request_close_window_impl(&main, &state).await.unwrap(),
+                _ => mobile_auth::navigate_main_to_launcher(&main, &state).unwrap(),
+            }
+            release_workspaces.notify_one();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                    .await
+                    .expect("reconnect settled after navigation")
+                    .expect("reconnect task did not panic")
+                    .is_err()
+            );
+            assert!(same_page(&main.url().unwrap(), &home));
+        }
 
         auth::test_gateway_pats()
             .lock()

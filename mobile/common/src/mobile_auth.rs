@@ -497,6 +497,48 @@ pub(crate) async fn mobile_open_existing_window_with_app<R: tauri::Runtime>(
     id: &str,
     record: &chan_server::WindowRecord,
 ) -> Result<(), String> {
+    mobile_open_existing_window_with_app_inner(app, state, id, record, None).await
+}
+
+pub(crate) async fn mobile_open_existing_window_with_app_guarded<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    id: &str,
+    record: &chan_server::WindowRecord,
+    generation: u64,
+    navigation_epoch: u64,
+) -> Result<(), String> {
+    mobile_open_existing_window_with_app_inner(
+        app,
+        state,
+        id,
+        record,
+        Some((generation, navigation_epoch)),
+    )
+    .await
+}
+
+async fn mobile_open_existing_window_with_app_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    id: &str,
+    record: &chan_server::WindowRecord,
+    guard: Option<(u64, u64)>,
+) -> Result<(), String> {
+    let recheck = || -> Result<(), String> {
+        if let Some((generation, navigation_epoch)) = guard {
+            crate::require_connect_generation(state, id, generation)?;
+            if state
+                .navigation_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != navigation_epoch
+            {
+                return Err("a newer navigation superseded the reconnect".into());
+            }
+        }
+        Ok(())
+    };
+    recheck()?;
     let conn = mobile_gateway_conn(&state.devservers, id)?;
     let epoch = conn
         .gateway
@@ -506,23 +548,39 @@ pub(crate) async fn mobile_open_existing_window_with_app<R: tauri::Runtime>(
         .flatten();
     if record.hidden {
         crate::devserver::set_window_visibility(&conn, &record.window_id, false).await?;
+        recheck()?;
         if let Some(gateway) = &conn.gateway {
             gateway.require_operation(epoch)?;
         }
         if let Err(error) = crate::refresh_devserver_windows(state, id, &conn).await {
             tracing::warn!(devserver = %id, %error, "refreshing devserver windows after unhide failed");
         }
+        recheck()?;
     }
     let target = crate::devserver::window_navigation_url(&conn, record).await?;
+    recheck()?;
     if let Some(gateway) = &conn.gateway {
         gateway.require_operation(epoch)?;
     }
     crate::devserver::install_gateway_webview_session(app, &conn, None)?;
+    recheck()?;
     let url = mobile_window_target_url(state, &target, record, crate::serve::desktop_holder_tag())?;
     let webview = app
         .get_webview_window("main")
         .ok_or_else(|| "no main webview to open the devserver in".to_string())?;
-    crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await
+    crate::wireguard::navigate_guarded(
+        app,
+        state,
+        id,
+        &conn,
+        webview,
+        url,
+        crate::wireguard::NavigationFence {
+            operation_epoch: epoch,
+            reconnect: guard,
+        },
+    )
+    .await
 }
 
 /// The loopback launcher URL back-to-Computers navigates home to: the
@@ -563,14 +621,16 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     let url = mobile_launcher_url(state)?;
     #[cfg(feature = "diagnostic-log")]
     crate::timing::mark("launcher.dispatch.before");
+    // Claim this navigation before dispatch so an older queued reconnect
+    // cannot reopen a remote page after the person chose Computers.
+    state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     window
         .navigate(url.clone())
         .map_err(|e| format!("returning to Computers: {e}"))?;
     #[cfg(feature = "diagnostic-log")]
     crate::timing::mark("launcher.dispatch.sent");
-    state
-        .navigation_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     state.selected_wireguard.lock().unwrap().take();
     state.last_remote_origin.lock().unwrap().take();
     state
@@ -589,6 +649,9 @@ pub(crate) async fn mobile_back_to_computers<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     state: tauri::State<'_, Arc<crate::AppState>>,
 ) -> Result<(), String> {
+    state
+        .navigation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Err(error) = restart_listeners(window.app_handle(), state.inner()).await {
         crate::show_computers_unavailable(&window, state.inner());
         schedule_listener_recovery(window.app_handle());
@@ -1174,22 +1237,30 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (Some(_), _) if proxy_throttled => {
             Err("WireGuard: proxy listener recovery is already retrying".into())
         }
-        (Some(fabric), _) if proxy_failed => match {
-            #[cfg(feature = "diagnostic-log")]
-            let _timing = crate::timing::Span::new("listeners.proxy_restart");
-            fabric.restart_proxy_listener().await
-        } {
-            Ok(()) => match {
+        (Some(fabric), _) if proxy_failed => {
+            let restart = {
                 #[cfg(feature = "diagnostic-log")]
-                let _timing = crate::timing::Span::new("listeners.proxy_reprobe");
-                fabric.probe_proxy_listener().await
-            } {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("WireGuard: proxy listener identity is still unproven".into()),
-                Err(error) => Err(error.to_string()),
-            },
-            Err(error) => Err(error),
-        },
+                let _timing = crate::timing::Span::new("listeners.proxy_restart");
+                fabric.restart_proxy_listener().await
+            };
+            match restart {
+                Ok(()) => {
+                    let reprobe = {
+                        #[cfg(feature = "diagnostic-log")]
+                        let _timing = crate::timing::Span::new("listeners.proxy_reprobe");
+                        fabric.probe_proxy_listener().await
+                    };
+                    match reprobe {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            Err("WireGuard: proxy listener identity is still unproven".into())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
         (Some(_), Err(error)) => Err(format!(
             "WireGuard: proxy listener identity is unknown: {error}"
         )),
@@ -1206,28 +1277,34 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         (Some(_), _) if embedded_throttled => {
             Err("embedded listener recovery is already retrying".into())
         }
-        (Some(server), _) if embedded_failed => match {
-            #[cfg(feature = "diagnostic-log")]
-            let _timing = crate::timing::Span::new("listeners.embedded_restart");
-            server.restart_listener_on_fresh_port().await
-        } {
-            Ok(()) => match {
+        (Some(server), _) if embedded_failed => {
+            let restart = {
                 #[cfg(feature = "diagnostic-log")]
-                let _timing = crate::timing::Span::new("listeners.embedded_reprobe");
-                server.probe_listener().await
-            } {
-                Ok(true) => {
-                    server.mark_origin_proved();
-                    #[cfg(feature = "diagnostic-log")]
-                    let _timing = crate::timing::Span::new("listeners.save_port");
-                    server.save_proved_port();
-                    Ok(())
+                let _timing = crate::timing::Span::new("listeners.embedded_restart");
+                server.restart_listener_on_fresh_port().await
+            };
+            match restart {
+                Ok(()) => {
+                    let reprobe = {
+                        #[cfg(feature = "diagnostic-log")]
+                        let _timing = crate::timing::Span::new("listeners.embedded_reprobe");
+                        server.probe_listener().await
+                    };
+                    match reprobe {
+                        Ok(true) => {
+                            server.mark_origin_proved();
+                            #[cfg(feature = "diagnostic-log")]
+                            let _timing = crate::timing::Span::new("listeners.save_port");
+                            server.save_proved_port();
+                            Ok(())
+                        }
+                        Ok(false) => Err("embedded listener identity is still unproven".into()),
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
-                Ok(false) => Err("embedded listener identity is still unproven".into()),
-                Err(error) => Err(error.to_string()),
-            },
-            Err(error) => Err(error),
-        },
+                Err(error) => Err(error),
+            }
+        }
         (Some(_), Err(error)) => Err(format!("embedded listener identity is unknown: {error}")),
         (Some(_), Ok(false)) => unreachable!("failed proof restarts"),
         (Some(_), Ok(true)) => Err("embedded listener origin remains unproved".into()),
