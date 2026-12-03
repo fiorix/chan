@@ -1252,7 +1252,7 @@ jobs:
           verify_file Formula/chan.rb "download/v$version/"
 
   # ---- container images (Docker Hub) ----------------------------------------
-  # Publishes chan + the four chan-gateway service images to Docker Hub under
+  # Publishes chan + the five chan-gateway images to Docker Hub under
   # ${{ vars.DOCKERHUB_NAMESPACE }}. Multi-arch is built on NATIVE runners
   # (amd64 on ubuntu-latest, arm64 on ubuntu-24.04-arm, matching the CLI and
   # gateway package jobs): each image runs a full from-scratch cargo build
@@ -1261,10 +1261,10 @@ jobs:
   # manifest list and asserts both platforms. A publish=false dry run BUILDS
   # every image (outputs type=cacheonly) WITHOUT a registry, so it needs no
   # Docker Hub secrets and never moves `latest`. The gateway Dockerfile's single
-  # builder stage compiles all four crates once; the four runtime --targets
-  # share one gha cache scope per arch. Auth is docker/login-action (no GitHub
-  # token scope), so these jobs keep the top-level contents: read. Tag map:
-  # immutable X.Y.Z always; `latest` only on a GA tag (prerelease == 'false').
+  # builder stage compiles all gateway release crates once; the five runtime
+  # --targets share one gha cache scope per arch. Auth is docker/login-action
+  # (no GitHub token scope), so these jobs keep the top-level contents: read.
+  # Tag map: immutable X.Y.Z always; `latest` only on a GA tag (prerelease == 'false').
   docker-build:
     name: docker ${{ matrix.component }} (${{ matrix.arch }})
     needs: context
@@ -1344,9 +1344,9 @@ jobs:
           cache-from: type=gha,scope=chan-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=chan-${{ matrix.arch }}
 
-      # gateway: one builder stage compiles all four crates; each runtime
-      # --target copies one binary. The four steps share one gha cache scope
-      # per arch so the builder compiles once.
+      # gateway: one builder stage compiles all gateway release crates; each
+      # runtime --target copies one binary. All five steps share one gha cache
+      # scope per arch so the builder compiles once.
       - name: Build chan-gateway-identity
         if: matrix.component == 'gateway'
         id: build_identity
@@ -1403,6 +1403,20 @@ jobs:
           cache-from: type=gha,scope=gateway-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=gateway-${{ matrix.arch }}
 
+      - name: Build chan-gateway-admin
+        if: matrix.component == 'gateway'
+        id: build_admin
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: packaging/docker/gateway.Dockerfile
+          target: admin
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          outputs: ${{ needs.context.outputs.publish == 'true' && format('type=image,name={0}/chan-gateway-admin,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true', vars.DOCKERHUB_NAMESPACE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=gateway-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=gateway-${{ matrix.arch }}
+
       # Persist each pushed digest (filename = image.arch, content = digest) so
       # the manifest job can group per image. Skipped on the dry run (no push,
       # no digests).
@@ -1416,6 +1430,7 @@ jobs:
           PROFILE_DIGEST: ${{ steps.build_profile.outputs.digest }}
           DEVSERVER_PROXY_DIGEST: ${{ steps.build_devserver_proxy.outputs.digest }}
           DEVSERVER_CONTROL_DIGEST: ${{ steps.build_devserver_control.outputs.digest }}
+          ADMIN_DIGEST: ${{ steps.build_admin.outputs.digest }}
         run: |
           set -e
           mkdir -p /tmp/digests
@@ -1426,6 +1441,7 @@ jobs:
             printf '%s' "$PROFILE_DIGEST" > "/tmp/digests/chan-gateway-profile.${ARCH}"
             printf '%s' "$DEVSERVER_PROXY_DIGEST" > "/tmp/digests/chan-gateway-devserver-proxy.${ARCH}"
             printf '%s' "$DEVSERVER_CONTROL_DIGEST" > "/tmp/digests/chan-gateway-devserver-control.${ARCH}"
+            printf '%s' "$ADMIN_DIGEST" > "/tmp/digests/chan-gateway-admin.${ARCH}"
           fi
           ls -la /tmp/digests
 
@@ -1454,6 +1470,7 @@ jobs:
           - chan-gateway-profile
           - chan-gateway-devserver-proxy
           - chan-gateway-devserver-control
+          - chan-gateway-admin
     steps:
       - uses: docker/setup-buildx-action@v4
 

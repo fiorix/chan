@@ -1404,7 +1404,13 @@ def check_docker_contract() -> None:
         'build "${CHAN_DF}" "" "chan:${TAG}"',
         "packaging/docker/build.sh",
     )
-    for target in ("identity", "profile", "devserver-proxy", "devserver-control"):
+    for target in (
+        "identity",
+        "profile",
+        "devserver-proxy",
+        "devserver-control",
+        "admin",
+    ):
         require(
             script,
             f'build "${{GW_DF}}" {target} "chan-gateway-{target}:${{TAG}}"',

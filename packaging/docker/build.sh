@@ -4,12 +4,12 @@
 # Engine-agnostic: prefers docker (BuildKit), falls back to podman, then
 # buildah. Diagnostics go to stderr; stdout stays clean for the image list.
 #
-#   packaging/docker/build.sh                 # build all five images, tag :dev
+#   packaging/docker/build.sh                 # build all six images, tag :dev
 #   packaging/docker/build.sh -t v0.49.0-rc1  # custom tag
 #   packaging/docker/build.sh --save          # also export OCI archives for `sdme fs import`
 #   packaging/docker/build.sh --model         # build the chan image with the embedded model
 #   packaging/docker/build.sh --chan-only     # build only the chan image
-#   packaging/docker/build.sh --gateway-only  # build only the four gateway images
+#   packaging/docker/build.sh --gateway-only  # build only the five gateway images
 #   packaging/docker/build.sh -v              # verbose (set -x)
 #
 # Output OCI archives (with --save) land in packaging/docker/_out/<image>.oci.tar, ready
@@ -94,6 +94,7 @@ if [ "$COMPONENT" != chan ]; then
     build "${GW_DF}" profile "chan-gateway-profile:${TAG}"
     build "${GW_DF}" devserver-proxy "chan-gateway-devserver-proxy:${TAG}"
     build "${GW_DF}" devserver-control "chan-gateway-devserver-control:${TAG}"
+    build "${GW_DF}" admin "chan-gateway-admin:${TAG}"
 fi
 
 if [ "$SAVE" = "1" ]; then
@@ -105,6 +106,7 @@ if [ "$SAVE" = "1" ]; then
     if [ "$COMPONENT" != chan ]; then
         images+=(chan-gateway-identity chan-gateway-profile)
         images+=(chan-gateway-devserver-proxy chan-gateway-devserver-control)
+        images+=(chan-gateway-admin)
     fi
     for img in "${images[@]}"; do
         out="${OUT_DIR}/${img}.oci.tar"
@@ -118,4 +120,4 @@ if [ "$SAVE" = "1" ]; then
 fi
 
 log "done; images:"
-"$ENGINE" images 2>/dev/null | grep -E 'chan(-gateway)?(-(identity|profile|devserver-proxy|devserver-control))?\s' || true
+"$ENGINE" images 2>/dev/null | grep -E 'chan(-gateway)?(-(identity|profile|devserver-proxy|devserver-control|admin))?\s' || true

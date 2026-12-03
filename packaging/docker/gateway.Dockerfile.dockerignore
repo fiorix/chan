@@ -15,3 +15,9 @@ dev/
 docs/
 web/packages/marketing/
 **/*.log
+**/.env
+**/.env.*
+!**/.env.example
+**/.secrets
+packaging/kube/secret.yaml
+packaging/docker/_out

@@ -1,9 +1,9 @@
-# chan-gateway service images (identity, profile, devserver-proxy,
-# devserver-control).
+# chan-gateway images (identity, profile, devserver-proxy, devserver-control,
+# admin).
 #
-# One builder stage compiles all four binaries once (a shared cargo build);
-# four thin runtime targets select one binary each. Build a specific service
-# with --target; the builder layer is cached and reused across the four:
+# One builder stage compiles all gateway release binaries once (a shared cargo
+# build); five thin runtime targets select one binary each. Build a specific
+# target with --target; the builder layer is cached and reused across all five:
 #
 #   docker build -f packaging/docker/gateway.Dockerfile --target identity \
 #       -t chan-gateway-identity:dev .
@@ -13,6 +13,8 @@
 #       -t chan-gateway-devserver-proxy:dev .
 #   docker build -f packaging/docker/gateway.Dockerfile --target devserver-control \
 #       -t chan-gateway-devserver-control:dev .
+#   docker build -f packaging/docker/gateway.Dockerfile --target admin \
+#       -t chan-gateway-admin:dev .
 #
 # Build context is the REPOSITORY ROOT. The gateway is a nested Cargo workspace
 # under gateway/, so its build artifacts land in gateway/target.
@@ -45,13 +47,13 @@ WORKDIR /src
 COPY . .
 
 # `make gateway-build` depends on `make gateway-spa` (npm build of the identity
-# SPA, the rust-embed input) then builds the three release crates. The flags add
-# --release; GATEWAY_RELEASE_CRATES in the Makefile fixes the -p set so a future
-# crate rename does not silently drop a binary here.
+# SPA, the rust-embed input) then builds all gateway release crates. The flags
+# add --release; GATEWAY_RELEASE_CRATES in the Makefile fixes the -p set so a
+# future crate rename does not silently drop a binary here.
 RUN make gateway-build GATEWAY_CARGO_FLAGS="--release"
 
 # ---- runtime base --------------------------------------------------------
-# Shared by all four service targets: matched glibc (bookworm), a CA bundle
+# Shared by all five gateway targets: matched glibc (bookworm), a CA bundle
 # (identity reaches the OAuth providers over HTTPS), and a non-root service user
 # The image boundary isolates this per-container non-root identity; systemd
 # packages use a distinct Unix identity for each service.
@@ -101,3 +103,9 @@ ENV PROXY_BIND_ADDR=0.0.0.0:7101
 EXPOSE 7003
 EXPOSE 7101
 ENTRYPOINT ["chan-gateway-devserver-control"]
+
+# ---- admin (operator CLI; no listening socket) ----------------------------
+FROM runtime-base AS admin
+COPY --from=builder /src/gateway/target/release/chan-gateway-admin \
+     /usr/local/bin/chan-gateway-admin
+ENTRYPOINT ["chan-gateway-admin"]

@@ -909,7 +909,7 @@ docker-chan-build: ## Build the chan CLI/devserver OCI image.
 	packaging/docker/build.sh --chan-only
 
 .PHONY: docker-gateway-build
-docker-gateway-build: ## Build all four chan-gateway OCI images.
+docker-gateway-build: ## Build all five chan-gateway OCI images.
 	packaging/docker/build.sh --gateway-only
 
 .PHONY: ci-release
