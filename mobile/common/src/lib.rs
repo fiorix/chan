@@ -379,7 +379,7 @@ fn resolve_devserver_id_for_window(state: &AppState, current: &url::Url) -> Opti
         return None;
     }
     let exact_origin = current.origin().ascii_serialization();
-    if let Some((id, _)) = state.devservers.gateway_entry_for_origin(&exact_origin) {
+    if let Some((id, _)) = state.devservers.entry_for_origin(&exact_origin) {
         return Some(id);
     }
     if let Some(lib_id) = current
@@ -405,10 +405,7 @@ fn is_remote_devserver_page(state: &AppState, current: &url::Url) -> bool {
         return false;
     }
     let exact_origin = current.origin().ascii_serialization();
-    state
-        .devservers
-        .gateway_entry_for_origin(&exact_origin)
-        .is_some()
+    state.devservers.entry_for_origin(&exact_origin).is_some()
         || current
             .query_pairs()
             .any(|(k, v)| k == "lib" && v.starts_with("lib-"))
@@ -435,7 +432,7 @@ pub(crate) async fn focus_library_window_impl<R: tauri::Runtime>(
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
-        .gateway_entry_for_origin(&exact_origin)
+        .entry_for_origin(&exact_origin)
         .ok_or_else(|| "window does not belong to a connected devserver".to_string())?;
     let record = match state.devserver_feed.record_for_window_id(&window_id) {
         Some((owner_id, record)) if owner_id == id => record,
@@ -483,7 +480,7 @@ pub(crate) async fn create_library_window_impl<R: tauri::Runtime>(
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
-        .gateway_entry_for_origin(&exact_origin)
+        .entry_for_origin(&exact_origin)
         .ok_or_else(|| "window does not belong to a connected devserver".to_string())?;
     let workspace_path = match kind {
         chan_server::WindowKind::Terminal => None,
@@ -516,7 +513,7 @@ pub(crate) async fn open_new_window_impl<R: tauri::Runtime>(
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
-        .gateway_entry_for_origin(&exact_origin)
+        .entry_for_origin(&exact_origin)
         .ok_or_else(|| "window does not belong to a connected devserver".to_string())?;
     let active_window_id = current
         .query_pairs()
@@ -609,7 +606,7 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
         .map(|(_, v)| v.into_owned())
         .filter(|id| !id.is_empty());
     let exact_origin = current.origin().ascii_serialization();
-    let devserver = state.devservers.gateway_entry_for_origin(&exact_origin);
+    let devserver = state.devservers.entry_for_origin(&exact_origin);
     if let (Some((id, conn)), Some(wid)) = (devserver, window_id.as_deref()) {
         if state
             .devserver_feed
@@ -844,13 +841,7 @@ async fn reconnect_devserver_for_window_unbounded<R: tauri::Runtime>(
     let bumped = teardown_devserver_connection_with_page_stop(app, state, &id, false).await;
     let generation = generation.saturating_add(u64::from(bumped));
     require_connect_generation(state, &id, generation)?;
-    connect_rostered_devserver_at_generation(
-        app.clone(),
-        Arc::clone(state),
-        id.clone(),
-        generation,
-    )
-    .await?;
+    connect_devserver_at_generation(app.clone(), Arc::clone(state), id.clone(), generation).await?;
     require_connect_generation(state, &id, generation)?;
     let reconnected_record = if let Some(wid) = current_window_id.as_deref() {
         match state.devserver_feed.record_for_window_id(wid) {
@@ -1198,6 +1189,7 @@ async fn rostered_conn_at_generation<R: tauri::Runtime>(
         &gateway.proxy_origin,
     );
     Ok(devserver::DevserverConn {
+        https: false,
         host,
         port,
         token: String::new(),
@@ -1303,10 +1295,11 @@ pub(crate) fn rostered_devserver_poll_suspend_generation(state: &AppState) -> (u
     )
 }
 
-/// Periodically refresh a connected rostered devserver's workspace and window
-/// lists in [`DevserverFeed`], stopping cleanly once `id` is disconnected or
-/// replaced by another connection in `state.devservers`.
-fn spawn_rostered_devserver_poll(
+/// Periodically refresh a connected devserver's workspace and window lists in
+/// [`DevserverFeed`], stopping cleanly once `id` is disconnected or replaced by
+/// another connection in `state.devservers`. A direct devserver has no window
+/// feed, so the window list rides this poll.
+fn spawn_devserver_poll(
     state: Arc<AppState>,
     id: String,
     conn: devserver::DevserverConn,
@@ -1330,7 +1323,7 @@ fn spawn_rostered_devserver_poll(
             }
             resync.set(state.devserver_poll_resync.notified());
             resync.as_mut().enable();
-            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_conn(&id, &conn) {
                 return;
             }
             if is_rostered_devserver_poll_suspended(&state) {
@@ -1347,7 +1340,7 @@ fn spawn_rostered_devserver_poll(
             } else {
                 (None, None)
             };
-            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_conn(&id, &conn) {
                 return;
             }
             let mut changed = false;
@@ -1442,31 +1435,26 @@ fn spawn_rostered_devserver_poll(
     tauri::async_runtime::spawn(task);
 }
 
-/// Connect one rostered gateway devserver (a synthesized `gw:` row): enforce
-/// native trust policy across every async seam, mint the exact-origin runtime
-/// capability grant, install the WebView session cookies, authenticate the
-/// proxy by fetching workspaces (plus best-effort windows, colour, and host
-/// OS), populate [`DevserverFeed`], and start the background poll loop.
-pub(crate) async fn connect_rostered_devserver<R: tauri::Runtime>(
+/// Connect one devserver row: a rostered gateway devserver (a synthesized
+/// `gw:` row) through its gateway ([`connect_rostered_devserver_inner`]), any
+/// other row directly at the address saved with it
+/// ([`connect_direct_devserver_inner`]).
+pub(crate) async fn connect_devserver<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: Arc<AppState>,
     id: String,
 ) -> Result<(), String> {
     let generation = state.native_policy_generation(&id);
-    connect_rostered_devserver_at_generation(app, state, id, generation).await
+    connect_devserver_at_generation(app, state, id, generation).await
 }
 
-async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
+async fn connect_devserver_at_generation<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: Arc<AppState>,
     id: String,
     generation: u64,
 ) -> Result<(), String> {
-    let Some((gateway_id, owner, devserver_id)) = gateway::parse_synthesized_id(&id) else {
-        return Err(format!(
-            "connecting a direct devserver is not supported on this build; connect through a gateway (id {id})"
-        ));
-    };
+    let rostered = gateway::parse_synthesized_id(&id);
     let Some(cancel) = state.begin_devserver_connect(&id, generation)? else {
         return Ok(());
     };
@@ -1492,15 +1480,23 @@ async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("devserver connection was canceled".into()),
-        result = connect_rostered_devserver_inner(
-            &app,
-            &state,
-            &id,
-            &gateway_id,
-            &owner,
-            &devserver_id,
-            generation,
-        ) => result,
+        result = async {
+            match &rostered {
+                Some((gateway_id, owner, devserver_id)) => {
+                    connect_rostered_devserver_inner(
+                        &app,
+                        &state,
+                        &id,
+                        gateway_id,
+                        owner,
+                        devserver_id,
+                        generation,
+                    )
+                    .await
+                }
+                None => connect_direct_devserver_inner(&app, &state, &id, generation).await,
+            }
+        } => result,
     };
     if cancel.is_cancelled() {
         return Err("devserver connection was canceled".into());
@@ -1508,6 +1504,11 @@ async fn connect_rostered_devserver_at_generation<R: tauri::Runtime>(
     result
 }
 
+/// Connect one rostered gateway devserver: enforce native trust policy across
+/// every async seam, mint the exact-origin runtime capability grant, install
+/// the WebView session cookies, authenticate the proxy by fetching workspaces
+/// (plus best-effort windows, colour, and host OS), populate
+/// [`DevserverFeed`], and start the window feed and the poll loop.
 async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -1626,49 +1627,17 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
         entered.notify_one();
         release.notified().await;
     }
-    let (snapshot, cancel) = state
-        .at_native_policy_generation(id, policy_generation, || {
-            state.devservers.set(id.to_string(), conn.clone());
-            state.devserver_feed.set_down(id, false);
-            if let Some(lib_id) = windows
-                .first()
-                .map(|w| w.library_id.clone())
-                .filter(|lib_id| !lib_id.is_empty())
-                .or_else(|| {
-                    tmux_connections
-                        .first()
-                        .map(|t| t.library_id.clone())
-                        .filter(|lib_id| !lib_id.is_empty())
-                })
-            {
-                state.devserver_feed.seed_library_id(id.to_string(), lib_id);
-            }
-            let snapshot = Arc::new(std::sync::Mutex::new(state::DevserverWindowSnapshot {
-                windows: windows.clone(),
-                tmux_connections,
-                health: Default::default(),
-                feed_open: false,
-            }));
-            state
-                .devserver_feed
-                .register_windows(id.to_string(), Arc::clone(&snapshot));
-            let library_id = state.devserver_feed.library_id_of(id);
-            let mapped = rows
-                .iter()
-                .cloned()
-                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-                .collect();
-            state.devserver_feed.set_workspaces(id.to_string(), mapped);
-            if let Some(os) = host_os {
-                state.devserver_feed.seed_os(id.to_string(), os, None);
-            }
-            if let Some(color) = color {
-                state.devserver_feed.set_color(id.to_string(), color);
-            }
-            let cancel = state.replace_devserver_cancel(id);
-            (snapshot, cancel)
-        })
-        .ok_or_else(|| "the devserver connection was superseded".to_string())?;
+    let library_id = library_id_from_records(&windows, &tmux_connections);
+    let fetched = FetchedDevserver {
+        rows,
+        windows,
+        tmux_connections,
+        library_id,
+        os: host_os.map(|os| (os, None)),
+        color,
+    };
+    let (snapshot, cancel) =
+        commit_devserver_connection(state, id, policy_generation, &conn, &fetched)?;
     #[cfg(test)]
     let after_commit_gate = state.connect_after_commit.lock().unwrap().clone();
     #[cfg(test)]
@@ -1683,15 +1652,212 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
         Arc::clone(&snapshot),
         cancel.clone(),
     );
-    spawn_rostered_devserver_poll(
+    spawn_devserver_poll(
         Arc::clone(state),
         id.to_string(),
         conn,
         snapshot,
-        rows,
+        fetched.rows,
         cancel,
     );
     Ok(())
+}
+
+/// Connect a devserver saved by address, as the person typed or pasted it:
+/// no connect script runs on a phone, so the devserver must already be
+/// reachable, over a tailnet for instance, and the token must have come with
+/// the address. Probe its health, check its protocol, authenticate by fetching
+/// its workspaces (plus best-effort windows, tmux connections and colour),
+/// grant its pages the app's native commands when the origin earns them
+/// ([`devserver::direct_origin_may_call_native`]), populate [`DevserverFeed`],
+/// and start the poll loop, which carries its window list.
+async fn connect_direct_devserver_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    id: &str,
+    policy_generation: u64,
+) -> Result<(), String> {
+    let policy_lock = state.native_policy_lock(id);
+    let _policy_guard = policy_lock.lock().await;
+    require_connect_generation(state, id, policy_generation)?;
+    if state.devservers.is_connected(id) {
+        return Ok(());
+    }
+    let (url, token) = {
+        let cfg = state
+            .store
+            .lock()
+            .unwrap()
+            .get()
+            .map_err(|e| e.to_string())?;
+        let ds = cfg
+            .devservers
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| format!("no devserver {id}"))?;
+        (ds.url.clone(), ds.token.trim().to_string())
+    };
+    if token.is_empty() {
+        return Err("this devserver has no token: edit it and paste its address with the token, as `chan devserver status --url` prints it".into());
+    }
+    let mut conn = devserver::direct_conn(&url, &token)?;
+    require_webview_reachable(&conn)?;
+    let info = devserver::fetch_devserver_info(&conn).await?;
+    require_connect_generation(state, id, policy_generation)?;
+    if info.protocol != chan_server::devserver_api::DEVSERVER_API_PROTOCOL {
+        return Err(format!(
+            "the devserver speaks management protocol {} and this app speaks {}; update whichever is older",
+            info.protocol,
+            chan_server::devserver_api::DEVSERVER_API_PROTOCOL
+        ));
+    }
+    if !info.host_label.trim().is_empty() {
+        conn.name = info.host_label.clone();
+    }
+    let rows = devserver::fetch_workspaces(&conn)
+        .await
+        .map_err(|e| format!("authenticating with the devserver: {e}"))?;
+    require_connect_generation(state, id, policy_generation)?;
+    let windows = devserver::fetch_library_windows(id, &conn)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::debug!(devserver = %id, error = %e, "eager library windows fetch failed; the poll loop will retry");
+            Vec::new()
+        });
+    let tmux_connections = devserver::fetch_library_tmux(id, &conn)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::debug!(devserver = %id, error = %e, "eager library tmux fetch failed; the poll loop will retry");
+            Vec::new()
+        });
+    let color = devserver::fetch_local_color(&conn)
+        .await
+        .map_err(|e| tracing::debug!(devserver = %id, error = %e, "eager pane-colour seed failed"))
+        .ok();
+    require_connect_generation(state, id, policy_generation)?;
+    if devserver::direct_origin_may_call_native(&conn) {
+        runtime_capability::mint_exact_origin_grant(app, &devserver::conn_base_origin(&conn))
+            .map_err(|e| format!("granting native access for this devserver failed: {e}"))?;
+    }
+    let library_id = Some(info.library_id.clone())
+        .filter(|lib_id| !lib_id.is_empty())
+        .or_else(|| library_id_from_records(&windows, &tmux_connections));
+    let os = Some(info.os.clone())
+        .filter(|os| !os.is_empty())
+        .map(|os| (os, info.pretty_name.clone()));
+    let fetched = FetchedDevserver {
+        rows,
+        windows,
+        tmux_connections,
+        library_id,
+        os,
+        color,
+    };
+    let (snapshot, cancel) =
+        commit_devserver_connection(state, id, policy_generation, &conn, &fetched)?;
+    spawn_devserver_poll(
+        Arc::clone(state),
+        id.to_string(),
+        conn,
+        snapshot,
+        fetched.rows,
+        cancel,
+    );
+    Ok(())
+}
+
+/// Android lets its WebView load plain http only from the phone itself, so a
+/// direct devserver anywhere else has to be served over https; refusing here
+/// names that instead of failing on the first page load.
+fn require_webview_reachable(conn: &devserver::DevserverConn) -> Result<(), String> {
+    if cfg!(target_os = "android") && !conn.https && !devserver::is_loopback_host(&conn.host) {
+        return Err("Android opens plain-http pages only from this phone: serve the devserver over https, for example with `tailscale serve`".into());
+    }
+    Ok(())
+}
+
+/// What a connect fetched from a devserver, before it is committed.
+struct FetchedDevserver {
+    rows: Vec<devserver::DevserverWorkspaceRow>,
+    windows: Vec<chan_server::WindowRecord>,
+    tmux_connections: Vec<chan_server::TmuxConnectionRecord>,
+    library_id: Option<String>,
+    /// The host's OS family and its human name, for the machine icon.
+    os: Option<(String, Option<String>)>,
+    /// The pane colour, when its fetch answered.
+    color: Option<Option<String>>,
+}
+
+/// The devserver library's id as its window or tmux records carry it.
+fn library_id_from_records(
+    windows: &[chan_server::WindowRecord],
+    tmux_connections: &[chan_server::TmuxConnectionRecord],
+) -> Option<String> {
+    windows
+        .first()
+        .map(|w| w.library_id.clone())
+        .filter(|lib_id| !lib_id.is_empty())
+        .or_else(|| {
+            tmux_connections
+                .first()
+                .map(|t| t.library_id.clone())
+                .filter(|lib_id| !lib_id.is_empty())
+        })
+}
+
+/// Make `conn` the live connection for `id` and fill [`DevserverFeed`] with
+/// what the connect fetched, in one step under the native policy generation
+/// the connect began at, so a newer connect or a teardown supersedes it whole.
+/// Answers the window snapshot the loops share and their cancel token.
+fn commit_devserver_connection(
+    state: &Arc<AppState>,
+    id: &str,
+    policy_generation: u64,
+    conn: &devserver::DevserverConn,
+    fetched: &FetchedDevserver,
+) -> Result<
+    (
+        Arc<std::sync::Mutex<state::DevserverWindowSnapshot>>,
+        tokio_util::sync::CancellationToken,
+    ),
+    String,
+> {
+    state
+        .at_native_policy_generation(id, policy_generation, || {
+            state.devservers.set(id.to_string(), conn.clone());
+            state.devserver_feed.set_down(id, false);
+            if let Some(lib_id) = fetched.library_id.clone() {
+                state.devserver_feed.seed_library_id(id.to_string(), lib_id);
+            }
+            let snapshot = Arc::new(std::sync::Mutex::new(state::DevserverWindowSnapshot {
+                windows: fetched.windows.clone(),
+                tmux_connections: fetched.tmux_connections.clone(),
+                health: Default::default(),
+                feed_open: false,
+            }));
+            state
+                .devserver_feed
+                .register_windows(id.to_string(), Arc::clone(&snapshot));
+            let library_id = state.devserver_feed.library_id_of(id);
+            let mapped = fetched
+                .rows
+                .iter()
+                .cloned()
+                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                .collect();
+            state.devserver_feed.set_workspaces(id.to_string(), mapped);
+            if let Some((os, pretty_name)) = fetched.os.clone() {
+                state
+                    .devserver_feed
+                    .seed_os(id.to_string(), os, pretty_name);
+            }
+            if let Some(color) = fetched.color.clone() {
+                state.devserver_feed.set_color(id.to_string(), color);
+            }
+            let cancel = state.replace_devserver_cancel(id);
+            (snapshot, cancel)
+        })
+        .ok_or_else(|| "the devserver connection was superseded".to_string())
 }
 
 /// Persist native trust for a shared gateway devserver and bump its policy
@@ -1989,6 +2155,7 @@ mod tests {
         );
         gateway.seed_fresh_session_for_test("fake-csrf");
         let conn = devserver::DevserverConn {
+            https: false,
             host: "fake-mobile.example".into(),
             port: 443,
             token: String::new(),
@@ -2146,6 +2313,7 @@ mod tests {
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         *state.main_url.lock().unwrap() = Some(home.clone());
         let conn = devserver::DevserverConn {
+            https: false,
             host: "example.com".into(),
             port: 443,
             token: String::new(),
@@ -2823,6 +2991,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -2971,6 +3140,7 @@ mod tests {
         );
         gateway.seed_fresh_session_for_test("csrf-poll");
         let conn = devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -2984,7 +3154,7 @@ mod tests {
             .devserver_feed
             .register_windows(id.clone(), Arc::clone(&snapshot));
         let cancel = state.replace_devserver_cancel(&id);
-        spawn_rostered_devserver_poll(
+        spawn_devserver_poll(
             Arc::clone(&state),
             id,
             conn,
@@ -3074,6 +3244,7 @@ mod tests {
         );
         gw.seed_fresh_session_for_test("csrf-ref");
         let conn = devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -3219,6 +3390,7 @@ mod tests {
         );
         gw.seed_fresh_session_for_test("csrf-tmux");
         let conn = devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -3307,9 +3479,9 @@ mod tests {
         );
         let app = runtime_capability::tests::mock_mobile_app();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
-        connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+        connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
             .await
-            .expect("connect_rostered_devserver populates tmux_connections");
+            .expect("connect_devserver populates tmux_connections");
         assert!(state
             .devserver_feed
             .tmux_connections()
@@ -3413,6 +3585,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -3555,6 +3728,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -3712,6 +3886,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: 9999,
                 token: String::new(),
@@ -3960,8 +4135,7 @@ mod tests {
                     )
                     .await
                 } else {
-                    connect_rostered_devserver(app_for_connect, state_for_connect, id_for_connect)
-                        .await
+                    connect_devserver(app_for_connect, state_for_connect, id_for_connect).await
                 }
             });
             tokio::time::timeout(
@@ -4121,7 +4295,7 @@ mod tests {
         let state_for_connect = Arc::clone(&state);
         let id_for_connect = synth_id.clone();
         let pending = tokio::spawn(async move {
-            connect_rostered_devserver(app_for_connect, state_for_connect, id_for_connect).await
+            connect_devserver(app_for_connect, state_for_connect, id_for_connect).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
@@ -4281,7 +4455,7 @@ mod tests {
                     reconnect_devserver_for_window_impl(&app_for_old, &state_for_old, &main_for_old)
                         .await
                 } else {
-                    connect_rostered_devserver(app_for_old, state_for_old, id_for_old).await
+                    connect_devserver(app_for_old, state_for_old, id_for_old).await
                 }
             });
             tokio::time::timeout(
@@ -4311,7 +4485,7 @@ mod tests {
             let state_for_new = Arc::clone(&state);
             let id_for_new = synth_id.clone();
             let new = tokio::spawn(async move {
-                connect_rostered_devserver(app_for_new, state_for_new, id_for_new).await
+                connect_devserver(app_for_new, state_for_new, id_for_new).await
             });
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -4531,7 +4705,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
 
         devserver::with_test_wireguard_http(fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
             let rec = state
@@ -4759,6 +4933,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -5413,7 +5588,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
 
         devserver::with_test_wireguard_http(fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
             let rec = state
@@ -5632,14 +5807,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert(synth_id.clone());
-        assert!(connect_rostered_devserver(
-            app.handle().clone(),
-            Arc::clone(&state),
-            synth_id.clone()
-        )
-        .await
-        .unwrap_err()
-        .contains("already reconnecting"));
+        assert!(
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .unwrap_err()
+                .contains("already reconnecting")
+        );
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect_err("in-flight reconnect must report why it did nothing");
@@ -5734,6 +5907,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -5853,6 +6027,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -5978,6 +6153,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -6231,7 +6407,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
 
         devserver::with_test_wireguard_http(fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
             let rec = state
@@ -6532,7 +6708,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
 
         devserver::with_test_wireguard_http(fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
             let rec = state
@@ -6864,7 +7040,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         let loopback_fabric = wireguard::tests::fabric().await;
         devserver::with_test_wireguard_http(loopback_fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect rostered devserver");
             tokio::task::yield_now().await;
@@ -7201,7 +7377,7 @@ mod tests {
         let loopback_fabric = wireguard::tests::fabric().await;
 
         devserver::with_test_wireguard_http(loopback_fabric.address(), async {
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect rostered devserver");
 
@@ -7250,7 +7426,7 @@ mod tests {
                 .expect("plain teardown watch socket closed signal");
             assert_eq!(reg.list()[0].connection_health, None);
 
-            connect_rostered_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+            connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("reconnect before invalidation");
             tokio::time::timeout(std::time::Duration::from_secs(2), watch_open_rx.recv())
@@ -7344,6 +7520,7 @@ mod tests {
         );
         gateway.seed_fresh_session_for_test("csrf-close");
         let conn = devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: "tok-close".into(),
@@ -7455,6 +7632,166 @@ mod tests {
         );
         assert!(same_page(&main.url().unwrap(), &home));
 
+        server.abort();
+    }
+
+    /// A devserver on loopback answering the direct connect's requests, the
+    /// health probe unauthenticated and the rest only to `Bearer tok`.
+    async fn fake_direct_devserver(
+        protocol: u32,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::http::{HeaderMap, StatusCode};
+        fn authed(headers: &HeaderMap) -> Result<(), StatusCode> {
+            match headers.get(axum::http::header::AUTHORIZATION) {
+                Some(value) if value == "Bearer tok" => Ok(()),
+                _ => Err(StatusCode::UNAUTHORIZED),
+            }
+        }
+        let router = axum::Router::new()
+            .route(
+                "/api/devserver/info",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    assert!(
+                        headers.get(axum::http::header::AUTHORIZATION).is_none(),
+                        "the health probe goes out before the token"
+                    );
+                    axum::Json(serde_json::json!({
+                        "devserver_version": "0.0.0",
+                        "protocol": protocol,
+                        "host_label": "devbox",
+                        "library_id": "lib-0123456789abcdef",
+                        "os": "linux",
+                        "pretty_name": "Debian GNU/Linux 13",
+                    }))
+                }),
+            )
+            .route(
+                "/api/devserver/workspaces",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    authed(&headers)?;
+                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([{
+                        "prefix": "/notes-1a2b",
+                        "path": "/home/dev/notes",
+                        "label": "notes",
+                        "on": true,
+                        "token": "ws-tok",
+                    }])))
+                }),
+            )
+            .route(
+                "/api/library/windows",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    authed(&headers)?;
+                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                }),
+            )
+            .route(
+                "/api/library/tmux",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    authed(&headers)?;
+                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                }),
+            )
+            .route(
+                "/api/library/local-color",
+                axum::routing::get(|headers: HeaderMap| async move {
+                    authed(&headers)?;
+                    Ok::<_, StatusCode>(axum::Json(serde_json::json!({ "color": "#336699" })))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (addr, task)
+    }
+
+    fn save_direct_devserver(state: &AppState, url: &str, token: &str) -> String {
+        let mut store = state.store.lock().unwrap();
+        let mut cfg = store.get().unwrap();
+        let id = "direct-1".to_string();
+        cfg.devservers.push(config::Devserver {
+            id: id.clone(),
+            url: url.into(),
+            script: String::new(),
+            label: String::new(),
+            token: token.into(),
+            added_at: 0,
+            auto_hide_control: false,
+            gateway_owner: None,
+            gateway_devserver_id: None,
+        });
+        store.save(&cfg).unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn direct_devserver_connects_at_its_saved_address() {
+        use chan_server::DevserverFeedSource;
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .expect("a direct devserver connects");
+
+        let conn = state.devservers.get(&id).expect("connected");
+        assert!(conn.gateway.is_none());
+        assert_eq!(conn.name, "devbox", "the health probe names the devserver");
+        assert_eq!(
+            state.devserver_feed.library_id_of(&id).as_deref(),
+            Some("lib-0123456789abcdef")
+        );
+        let workspaces = state.devserver_feed.workspaces();
+        assert_eq!(workspaces.len(), 1);
+        assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
+        assert_eq!(
+            state
+                .devservers
+                .entry_for_origin(&format!("http://{addr}"))
+                .map(|(id, _)| id),
+            Some(id.clone()),
+            "native commands from its pages find this connection"
+        );
+        assert_eq!(
+            runtime_capability::mint_exact_origin_grant(app.handle(), &format!("http://{addr}")),
+            Ok(false),
+            "a loopback devserver's pages were granted native commands at connect"
+        );
+
+        teardown_devserver_connection(app.handle(), &state, &id).await;
+        assert!(state.devservers.get(&id).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_devserver_refuses_without_a_token_or_a_matching_protocol() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL + 1).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "");
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("has no token"), "{err}");
+        assert!(state.devservers.get(&id).is_none());
+
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.devservers[0].token = "tok".into();
+            store.save(&cfg).unwrap();
+        }
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("management protocol"), "{err}");
+        assert!(state.devservers.get(&id).is_none());
+        assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
         server.abort();
     }
 }

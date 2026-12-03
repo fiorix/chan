@@ -1932,6 +1932,7 @@ mod tests {
         conns.set(
             id.clone(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: 8787,
                 token: "tok".into(),
@@ -1983,6 +1984,7 @@ mod tests {
         conns.set(
             id.clone(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: 8787,
                 token: "tok".into(),
@@ -2415,6 +2417,7 @@ mod tests {
             reg.conns.set(
                 id.clone(),
                 crate::devserver::DevserverConn {
+                    https: false,
                     host: "127.0.0.1".into(),
                     port: 8787,
                     token: "tok".into(),
@@ -2500,6 +2503,7 @@ mod tests {
         conns.set(
             rows[0].id.clone(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "alice--aaaaaaaaaaaa.p1.proxy.chan.app".to_string(),
                 port: 443,
                 token: String::new(),
@@ -3635,6 +3639,7 @@ mod tests {
             reg.conns.set(
                 id.clone(),
                 crate::devserver::DevserverConn {
+                    https: false,
                     host: "127.0.0.1".into(),
                     port: 8787,
                     token: "tok".into(),

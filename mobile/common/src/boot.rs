@@ -165,7 +165,7 @@ pub fn run(
                             return;
                         }
                         if let Err(e) =
-                            crate::connect_rostered_devserver(app, state, id.clone()).await
+                            crate::connect_devserver(app, state, id.clone()).await
                         {
                             tracing::warn!(devserver = %id, error = %e, "reconnect after a proxy node move failed");
                         }

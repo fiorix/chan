@@ -98,20 +98,12 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             close_window(app, state, id, reply).await;
         }
         DesktopWindowOp::ConnectDevserver { id, reply } => {
-            // The launcher's Connect button fires this over the bridge.
-            // A synthesized gateway row connects as a rostered devserver
-            // (policy check, entry exchange, exact-origin capability mint,
-            // WebView cookie install, workspace/window feed population); a
-            // direct devserver has no control-terminal connect flow on this
-            // build and refuses loudly instead of parking.
-            let result = if crate::gateway::parse_synthesized_id(&id).is_some() {
-                crate::connect_rostered_devserver(app, state, id).await
-            } else {
-                Err(format!(
-                    "connecting a direct devserver is not supported on this build; connect through a gateway (id {id})"
-                ))
-            };
-            let _ = reply.send(result);
+            // The launcher's Connect button fires this over the bridge. A
+            // synthesized gateway row connects as a rostered devserver (policy
+            // check, entry exchange, exact-origin capability mint, WebView
+            // cookie install, workspace/window feed population); any other row
+            // connects directly at its saved address, with no connect script.
+            let _ = reply.send(crate::connect_devserver(app, state, id).await);
         }
         // The launcher's connected-devserver row buttons fire these over the
         // desktop bridge. Each reuses the same connection state the connect
@@ -409,7 +401,7 @@ mod tests {
         for required in [
             "take_window_ops_rx()",
             "window_ops::run(",
-            "connect_rostered_devserver(",
+            "connect_devserver(",
         ] {
             assert!(
                 BOOT_RS.contains(required),
@@ -547,6 +539,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),

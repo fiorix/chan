@@ -11,7 +11,13 @@
   // disabled, no Save -- disconnect first to edit. Captured at mount: each host
   // mounts the form fresh, so its fields seed from the edit target and need no
   // manual reset.
+  //
+  // In the phone app nothing runs a connect script, so the devserver must
+  // already be reachable (over a tailnet, say) and the token comes with the
+  // pasted address: the script and auto-hide controls stay greyed out and a
+  // devserver without a token is refused.
   import { SquareTerminal } from "@lucide/svelte";
+  import { isMobileAppShell } from "../state/capabilities";
   import { saveDevserver } from "../state/library.svelte";
   import { parseAddress, validPort } from "../lib/devserverAddress";
   import type { DevserverEntry } from "../api/library";
@@ -58,6 +64,10 @@
     const parsed = parseAddress(address);
     if (!parsed || !parsed.host || !validPort(parsed.port)) {
       error = "Enter an address like 127.0.0.1:8787 or https://host:port?t=…";
+      return;
+    }
+    if (isMobileAppShell && !parsed.token && !target?.has_token) {
+      error = "Paste the address with its token (…?t=…), as “chan devserver status --url” prints it.";
       return;
     }
     submitting = true;
@@ -122,8 +132,11 @@
       onkeydown={onFieldKey} />
     </PrivateField>
   </label>
-  <label class="field">
-    Connect script <span class="muted">(optional; runs in a control terminal)</span>
+  <label class="field" class:off={isMobileAppShell}>
+    Connect script
+    <span class="muted">
+      {isMobileAppShell ? "(not on a phone)" : "(optional; runs in a control terminal)"}
+    </span>
     <PrivateField field={`devserver:${target?.id ?? "new"}:script`} label="connection script">
     <textarea
       rows="3"
@@ -132,18 +145,29 @@
       placeholder="ssh box -L 8787:localhost:8787 chan devserver join"
       autocomplete="off"
       spellcheck="false"
-      disabled={readOnlyEdit}></textarea>
+      disabled={readOnlyEdit || isMobileAppShell}></textarea>
     </PrivateField>
   </label>
-  <label class="check-field">
-    <input type="checkbox" bind:checked={autoHideControl} disabled={readOnlyEdit} />
+  <label class="check-field" class:off={isMobileAppShell}>
+    <input
+      type="checkbox"
+      bind:checked={autoHideControl}
+      disabled={readOnlyEdit || isMobileAppShell} />
     Auto-hide control terminal on success
   </label>
   <div class="tip">
     <SquareTerminal size={16} />
-    <span>
-      Tip: keep connection scripts in the foreground, e.g. <code>ssh -N</code>.
-    </span>
+    {#if isMobileAppShell}
+      <span>
+        Paste the address with its token, as <code>chan devserver status --url</code> prints it.
+        The devserver must already be reachable from this phone, over Tailscale for instance;
+        serve it with <code>tailscale serve</code> for https.
+      </span>
+    {:else}
+      <span>
+        Tip: keep connection scripts in the foreground, e.g. <code>ssh -N</code>.
+      </span>
+    {/if}
   </div>
 
   {#if error}
@@ -193,6 +217,13 @@
     font-size: 0.85rem;
     color: var(--text-secondary);
     cursor: pointer;
+  }
+
+  /* Controls the phone app cannot use, greyed out rather than hidden so the
+     form reads the same on every device. */
+  .off {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .field input,

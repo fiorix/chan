@@ -90,6 +90,10 @@ pub struct DevserverConn {
     pub host: String,
     /// Tunnel endpoint port the desktop dials.
     pub port: u16,
+    /// Whether a direct devserver is dialed over https, as one fronted by
+    /// `tailscale serve` or a TLS reverse proxy is. A gateway connection dials
+    /// the gateway's proxy origin and leaves it false.
+    pub https: bool,
     /// Devserver-level bearer token, distinct from the per-tenant tokens.
     /// Sent as `Authorization: Bearer <token>` on every endpoint except the
     /// unauthenticated info probe.
@@ -109,6 +113,7 @@ impl std::fmt::Debug for DevserverConn {
         f.debug_struct("DevserverConn")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("https", &self.https)
             .field("token", &"[REDACTED]")
             .field("name", &self.name)
             .field("gateway", &self.gateway)
@@ -302,6 +307,20 @@ impl DevserverConns {
             })
     }
 
+    /// Find the live `(devserver_id, conn)` entry whose pages are served from
+    /// `exact_origin`: a gateway connection's proxy origin, or the origin a
+    /// direct connection is dialed at. Whether such a page may call native
+    /// commands at all is the runtime grant's decision, made at connect.
+    pub fn entry_for_origin(&self, exact_origin: &str) -> Option<(String, DevserverConn)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, (conn, _))| {
+                (conn_base_origin(conn) == exact_origin).then(|| (id.clone(), conn.clone()))
+            })
+    }
+
     /// Find the live gateway-backed connection pinned to `exact_origin`.
     pub fn gateway_conn_for_origin(&self, exact_origin: &str) -> Option<DevserverConn> {
         self.gateway_entry_for_origin(exact_origin)
@@ -311,16 +330,24 @@ impl DevserverConns {
     /// Whether `id` is currently registered with the exact gateway connection
     /// instance `conn` (distinguishing an active connection from a disconnect or
     /// replacement connect).
-    pub(crate) fn is_same_gateway_conn(&self, id: &str, conn: &DevserverConn) -> bool {
-        let Some(expected) = conn.gateway.as_ref() else {
+    /// Whether `conn` is still the live connection for `id`, so a loop started
+    /// for it keeps running: a gateway connection by its session, a direct one
+    /// by what it dials with.
+    pub(crate) fn is_same_conn(&self, id: &str, conn: &DevserverConn) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let Some((current, _)) = inner.get(id) else {
             return false;
         };
-        self.inner
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|(current, _)| current.gateway.as_ref())
-            .is_some_and(|current| Arc::ptr_eq(&current.session, &expected.session))
+        match (&current.gateway, &conn.gateway) {
+            (Some(current), Some(expected)) => Arc::ptr_eq(&current.session, &expected.session),
+            (None, None) => {
+                current.host == conn.host
+                    && current.port == conn.port
+                    && current.https == conn.https
+                    && current.token == conn.token
+            }
+            _ => false,
+        }
     }
 
     pub fn set(&self, id: String, conn: DevserverConn) {
@@ -693,17 +720,103 @@ fn http_client_no_redirect() -> Result<reqwest::Client, String> {
         .clone()
 }
 
-/// The raw management-API origin the desktop dials for direct loopback
-/// devservers. Gateway-backed devservers use the discovered proxy origin.
-pub fn base_origin(host: &str, port: u16) -> String {
-    format!("http://{host}:{port}")
-}
-
+/// The origin a connection's management API and tenant pages are served
+/// from: a gateway devserver's discovered proxy origin, or the address a
+/// direct one is dialed at.
 pub fn conn_base_origin(conn: &DevserverConn) -> String {
     conn.gateway
         .as_ref()
         .map(|gw| gw.proxy_origin.clone())
-        .unwrap_or_else(|| base_origin(&conn.host, conn.port))
+        .unwrap_or_else(|| direct_origin(conn))
+}
+
+/// The origin a direct devserver is dialed at, its scheme from the address
+/// the person saved, spelled as a page served from it reports its origin: a
+/// default port is left out.
+fn direct_origin(conn: &DevserverConn) -> String {
+    let (scheme, default_port) = if conn.https {
+        ("https", 443)
+    } else {
+        ("http", 80)
+    };
+    if conn.port == default_port {
+        format!("{scheme}://{}", conn.host)
+    } else {
+        format!("{scheme}://{}:{}", conn.host, conn.port)
+    }
+}
+
+/// A direct connection to the devserver at `url`, the address the person
+/// saved: `http` or `https`, the port defaulting from the scheme. Its name is
+/// the host until the connect learns a better one.
+pub fn direct_conn(url: &str, token: &str) -> Result<DevserverConn, String> {
+    let normalized = normalize_devserver_url(url)?;
+    let parsed =
+        url::Url::parse(&normalized).map_err(|e| format!("invalid devserver URL {url:?}: {e}"))?;
+    let https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => {
+            return Err(format!(
+                "devserver URL {url:?} must use http or https, not {other}"
+            ))
+        }
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("devserver URL {url:?} has no host"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| format!("devserver URL {url:?} has no port"))?;
+    Ok(DevserverConn {
+        name: host.clone(),
+        host,
+        port,
+        https,
+        token: token.to_string(),
+        gateway: None,
+    })
+}
+
+/// Whether pages from a direct devserver may call the app's native commands.
+/// Over https the devserver's certificate vouches for its origin, and loopback
+/// is this device. A plain-http address anywhere else opens without them: the
+/// app cannot tell who answers it, since anyone on a shared network can script
+/// its pages, and a tailnet address belongs to the carrier's network whenever
+/// the VPN is off.
+pub(crate) fn direct_origin_may_call_native(conn: &DevserverConn) -> bool {
+    conn.gateway.is_none() && (conn.https || is_loopback_host(&conn.host))
+}
+
+/// A host that is this device: a loopback IP, or `localhost`.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `GET /api/devserver/info`, the unauthenticated health probe: what a
+/// direct devserver says it is, before its token is sent.
+pub async fn fetch_devserver_info(
+    conn: &DevserverConn,
+) -> Result<chan_server::devserver_api::DevserverInfo, String> {
+    let origin = conn_base_origin(conn);
+    let resp = http_client()?
+        .get(format!("{origin}/api/devserver/info"))
+        .send()
+        .await
+        .map_err(|e| format!("reaching the devserver at {origin}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "the devserver at {origin} answered its health probe with HTTP {status}"
+        ));
+    }
+    resp.json().await.map_err(|e| {
+        format!("the devserver at {origin} sent a health probe this app cannot read: {e}")
+    })
 }
 
 pub fn normalize_devserver_url(url: &str) -> Result<String, String> {
@@ -1950,7 +2063,7 @@ async fn devserver_request<T: Serialize + ?Sized>(
     if let Some(gw) = &conn.gateway {
         gateway_request(gw, method, path, body, None).await
     } else {
-        let url = format!("{}{}", base_origin(&conn.host, conn.port), path);
+        let url = format!("{}{}", conn_base_origin(conn), path);
         raw_devserver_request(conn, method, &url, body, None, raw_transport_label).await
     }
 }
@@ -2048,20 +2161,10 @@ pub async fn window_navigation_url(
     }
 }
 
-/// Assemble the tenant URL the desktop opens for a devserver tenant:
-/// `http://{host}:{port}{prefix}/index.html?t={token}`. `prefix` is an
-/// absolute route path such as `/api/notes-1a2b3c`. Routing through
-/// `url::Url` percent-encodes the token query value.
-pub fn assemble_tenant_url(
-    host: &str,
-    port: u16,
-    prefix: &str,
-    token: &str,
-) -> Result<String, String> {
-    let base = base_origin(host, port);
-    assemble_tenant_url_from_base(&base, prefix, token)
-}
-
+/// Assemble the tenant URL the app opens for a devserver tenant:
+/// `{origin}{prefix}/index.html?t={token}`. `prefix` is an absolute route path
+/// such as `/api/notes-1a2b3c`. Routing through `url::Url` percent-encodes the
+/// token query value.
 pub fn assemble_tenant_url_from_base(
     base: &str,
     prefix: &str,
@@ -2143,10 +2246,7 @@ pub async fn fetch_workspaces(conn: &DevserverConn) -> Result<Vec<DevserverWorks
         }
         return Ok(rows);
     }
-    let url = format!(
-        "{}/api/devserver/workspaces",
-        base_origin(&conn.host, conn.port)
-    );
+    let url = format!("{}/api/devserver/workspaces", conn_base_origin(conn));
     let resp = raw_devserver_request(
         conn,
         reqwest::Method::GET,
@@ -2211,7 +2311,7 @@ fn row_from_entry(
     let url = if e.token.is_empty() {
         String::new()
     } else {
-        assemble_tenant_url(&conn.host, conn.port, &e.prefix, &e.token)?
+        assemble_tenant_url_from_base(&conn_base_origin(conn), &e.prefix, &e.token)?
     };
     Ok(DevserverWorkspaceRow {
         prefix: e.prefix,
@@ -2580,12 +2680,8 @@ pub async fn tmux_request(
 /// mount timeout).
 const REMOTE_SERVE_HTTP_BUDGET: Duration = Duration::from_secs(70);
 
-fn workspace_delete_url(host: &str, port: u16, prefix: &str, force: bool) -> String {
-    let mut url = format!(
-        "{}/api/devserver/workspaces{}",
-        base_origin(host, port),
-        prefix
-    );
+fn workspace_delete_url(origin: &str, prefix: &str, force: bool) -> String {
+    let mut url = format!("{origin}/api/devserver/workspaces{prefix}");
     if force {
         url.push_str("?force=true");
     }
@@ -2627,7 +2723,7 @@ pub async fn forget_workspace(
         }
         return Ok(());
     }
-    let url = workspace_delete_url(&conn.host, conn.port, prefix, force);
+    let url = workspace_delete_url(&conn_base_origin(conn), prefix, force);
     let resp = raw_devserver_request(
         conn,
         reqwest::Method::DELETE,
@@ -2653,12 +2749,8 @@ pub async fn forget_workspace(
     Ok(())
 }
 
-fn workspace_on_url(host: &str, port: u16, prefix: &str) -> String {
-    format!(
-        "{}/api/devserver/workspaces{}/on",
-        base_origin(host, port),
-        prefix
-    )
+fn workspace_on_url(origin: &str, prefix: &str) -> String {
+    format!("{origin}/api/devserver/workspaces{prefix}/on")
 }
 
 /// Build the launcher-route toggle request for the gateway arm: `/on` takes no
@@ -2724,7 +2816,7 @@ pub async fn set_workspace_on(
             .map_err(SetWorkspaceOnError::other)?;
         return Ok(Some(row));
     }
-    let url = workspace_on_url(&conn.host, conn.port, prefix);
+    let url = workspace_on_url(&conn_base_origin(conn), prefix);
     let body = SetWorkspaceOnRequest { on, force };
     let resp = raw_devserver_request(
         conn,
@@ -2996,6 +3088,7 @@ mod tests {
             expires_at: Instant::now() + Duration::from_secs(60),
         });
         let conn = DevserverConn {
+            https: false,
             host: "example.test".into(),
             port: 443,
             token: "sentinel-devserver-token".into(),
@@ -3751,8 +3844,75 @@ mod tests {
     }
 
     #[test]
+    fn direct_conn_takes_its_scheme_and_port_from_the_saved_address() {
+        let conn = direct_conn("https://devbox.tail1234.ts.net", "tok").unwrap();
+        assert!(conn.https);
+        assert_eq!(
+            (conn.host.as_str(), conn.port),
+            ("devbox.tail1234.ts.net", 443)
+        );
+        assert_eq!(conn_base_origin(&conn), "https://devbox.tail1234.ts.net");
+        assert_eq!(conn.name, "devbox.tail1234.ts.net");
+        assert!(conn.gateway.is_none());
+
+        let conn = direct_conn("127.0.0.1:18791", "tok").unwrap();
+        assert!(!conn.https);
+        assert_eq!((conn.host.as_str(), conn.port), ("127.0.0.1", 18791));
+        assert_eq!(conn_base_origin(&conn), "http://127.0.0.1:18791");
+
+        let row = row_from_entry(
+            &direct_conn("https://devbox.tail1234.ts.net:8443", "tok").unwrap(),
+            WorkspaceEntry {
+                prefix: "/notes-1a2b".into(),
+                path: "/repo".into(),
+                label: "repo".into(),
+                on: true,
+                status: Default::default(),
+                error: None,
+                token: "ws".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            row.url,
+            "https://devbox.tail1234.ts.net:8443/notes-1a2b/index.html?t=ws"
+        );
+    }
+
+    #[test]
+    fn direct_native_access_takes_https_or_this_device() {
+        let may = |url: &str| direct_origin_may_call_native(&direct_conn(url, "tok").unwrap());
+        assert!(may("https://devbox.tail1234.ts.net"));
+        assert!(may("https://100.101.102.103:8443"));
+        assert!(may("http://127.0.0.1:8787"));
+        assert!(may("http://localhost:8787"));
+        assert!(may("http://[::1]:8787"));
+        assert!(
+            !may("http://100.101.102.103:8787"),
+            "a tailnet address is the carrier's CGNAT range when the VPN is off"
+        );
+        assert!(!may("http://192.168.1.20:8787"));
+        assert!(!may("http://devbox.local:8787"));
+        assert!(!may("http://127.example.com:8787"));
+
+        let mut gateway = direct_conn("https://devbox.example", "tok").unwrap();
+        gateway.gateway = Some(Box::new(GatewayConn::new(
+            "https://id.example".into(),
+            "https://id.example/mobile/v1/devserver/entry".into(),
+            "https://owner--disc.proxy.example".into(),
+            "chan_pat_x".into(),
+        )));
+        assert!(
+            !direct_origin_may_call_native(&gateway),
+            "a gateway row is granted by its own policy"
+        );
+    }
+
+    #[test]
     fn assemble_tenant_url_uses_host_port_prefix_token() {
-        let url = assemble_tenant_url("127.0.0.1", 8787, "/api/notes-1a2b3c", "tok_abc").unwrap();
+        let url =
+            assemble_tenant_url_from_base("http://127.0.0.1:8787", "/api/notes-1a2b3c", "tok_abc")
+                .unwrap();
         assert_eq!(
             url,
             "http://127.0.0.1:8787/api/notes-1a2b3c/index.html?t=tok_abc"
@@ -3761,13 +3921,15 @@ mod tests {
 
     #[test]
     fn assemble_tenant_url_trims_a_trailing_slash_on_the_prefix() {
-        let url = assemble_tenant_url("10.0.0.5", 9000, "/api/a-0000/", "t").unwrap();
+        let url =
+            assemble_tenant_url_from_base("http://10.0.0.5:9000", "/api/a-0000/", "t").unwrap();
         assert_eq!(url, "http://10.0.0.5:9000/api/a-0000/index.html?t=t");
     }
 
     #[test]
     fn assemble_tenant_url_percent_encodes_the_token() {
-        let url = assemble_tenant_url("127.0.0.1", 8787, "/api/x-1", "a b&c").unwrap();
+        let url =
+            assemble_tenant_url_from_base("http://127.0.0.1:8787", "/api/x-1", "a b&c").unwrap();
         assert!(url.ends_with("/api/x-1/index.html?t=a+b%26c"), "{url}");
     }
 
@@ -3810,6 +3972,7 @@ mod tests {
         gateway.proxy_apex_origin = proxy_apex_origin;
         gateway.proxy_origin = proxy_origin.clone();
         DevserverConn {
+            https: false,
             host: url::Url::parse(&proxy_origin)
                 .unwrap()
                 .host_str()
@@ -3945,6 +4108,7 @@ mod tests {
 
         fn raw_conn(&self) -> DevserverConn {
             DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: self.addr.port(),
                 token: "raw-token".into(),
@@ -4478,6 +4642,7 @@ mod tests {
         // No gateway: the URL is assembled from the row's own tenant token,
         // no network involved.
         let conn = DevserverConn {
+            https: false,
             host: "box.example.net".into(),
             port: 8787,
             token: String::new(),
@@ -4501,6 +4666,7 @@ mod tests {
         conns.set(
             "ds1".into(),
             DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: 8787,
                 token: "tok".into(),
@@ -4524,6 +4690,7 @@ mod tests {
         conns.set(
             "ds1".into(),
             DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: 8787,
                 token: "tok".into(),
@@ -4618,6 +4785,7 @@ mod tests {
         let gw_conn = gateway_test_conn("https://gw.chan.app/mobile/v1/devserver/entry".into());
         let origin = gw_conn.gateway.as_ref().unwrap().proxy_origin.clone();
         let raw_conn = DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: 7000,
             token: "raw-tok".into(),
@@ -4643,6 +4811,29 @@ mod tests {
         assert!(conns.gateway_entry_for_origin(&origin).is_none());
     }
 
+    #[test]
+    fn entry_for_origin_resolves_gateway_and_direct_pages() {
+        let conns = DevserverConns::default();
+        let gw_conn = gateway_test_conn("https://gw.chan.app/mobile/v1/devserver/entry".into());
+        let origin = gw_conn.gateway.as_ref().unwrap().proxy_origin.clone();
+        conns.set("gw:1".into(), gw_conn);
+        conns.set("loop".into(), direct_conn("127.0.0.1:7000", "a").unwrap());
+        conns.set(
+            "tail".into(),
+            direct_conn("https://devbox.tail1234.ts.net", "b").unwrap(),
+        );
+
+        let id_for = |origin: &str| conns.entry_for_origin(origin).map(|(id, _)| id);
+        assert_eq!(id_for(&origin).as_deref(), Some("gw:1"));
+        assert_eq!(id_for("http://127.0.0.1:7000").as_deref(), Some("loop"));
+        assert_eq!(
+            id_for("https://devbox.tail1234.ts.net").as_deref(),
+            Some("tail")
+        );
+        assert_eq!(id_for("http://127.0.0.1:7001"), None);
+        assert_eq!(id_for("http://devbox.tail1234.ts.net"), None);
+    }
+
     async fn start_stub_server(
         router: axum::Router,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -4662,6 +4853,7 @@ mod tests {
         );
         gw.seed_fresh_session_for_test(csrf);
         DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -4683,6 +4875,7 @@ mod tests {
         gw.proxy_apex_origin = proxy_apex;
         gw.seed_fresh_session_for_test(csrf);
         DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -4693,6 +4886,7 @@ mod tests {
 
     fn local_raw_conn(addr: std::net::SocketAddr, token: &str) -> DevserverConn {
         DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: token.into(),

@@ -506,7 +506,7 @@ pub(crate) fn spawn_rostered_devserver_feed(
         let mut resync = std::pin::pin!(state.devserver_poll_resync.notified());
         resync.as_mut().enable();
         loop {
-            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_conn(&id, &conn) {
                 return;
             }
             if crate::is_rostered_devserver_poll_suspended(&state) {
@@ -530,7 +530,7 @@ pub(crate) fn spawn_rostered_devserver_feed(
                 _ = cancel.cancelled() => return,
                 r = stream_window_feed(&id, &conn, &snapshot, &state, &saw_frame) => r,
             };
-            if cancel.is_cancelled() || !state.devservers.is_same_gateway_conn(&id, &conn) {
+            if cancel.is_cancelled() || !state.devservers.is_same_conn(&id, &conn) {
                 return;
             }
             if crate::is_rostered_devserver_poll_suspended(&state)
@@ -621,6 +621,7 @@ mod tests {
         );
         gateway.seed_fresh_session_for_test("csrf-feed");
         let conn = DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port,
             token: String::new(),
@@ -698,6 +699,7 @@ mod tests {
         );
         gateway.seed_fresh_session_for_test("csrf-feed");
         let conn = DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port,
             token: String::new(),

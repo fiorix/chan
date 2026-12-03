@@ -1746,6 +1746,7 @@ pub(crate) mod tests {
         .build()
         .unwrap();
         let conn = crate::devserver::DevserverConn {
+            https: false,
             host: "tenant.private.example".into(),
             port: 443,
             token: String::new(),
@@ -2348,6 +2349,7 @@ pub(crate) mod tests {
         state.devservers.set(
             synth_id.clone(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "tenant.p1.example.test".into(),
                 port: 443,
                 token: String::new(),
@@ -3269,13 +3271,9 @@ pub(crate) mod tests {
                 reqwest::StatusCode::OK
             );
 
-            crate::connect_rostered_devserver(
-                app.handle().clone(),
-                Arc::clone(&state),
-                synth_id.clone(),
-            )
-            .await
-            .expect("initial rostered connect over live wg-peer");
+            crate::connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("initial rostered connect over live wg-peer");
             let rec = state
                 .devserver_feed
                 .record_for_window_id("w-ctrl")

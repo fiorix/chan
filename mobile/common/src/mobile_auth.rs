@@ -328,24 +328,16 @@ pub(crate) fn mobile_app_handle() -> Option<tauri::AppHandle> {
     MOBILE_APP.get().cloned()
 }
 
-/// The connected gateway-backed connection `id` names, for a mobile open.
-/// Anything else refuses with its reason: an unknown id is not connected, and
-/// a direct (non-gateway) devserver has no entry exchange to navigate through
-/// on this build.
-pub(crate) fn mobile_gateway_conn(
+/// The live connection `id` names, for a mobile open: a gateway-backed one
+/// navigates through its entry session, a direct one to the tenant URL its
+/// window record carries the token for.
+pub(crate) fn mobile_devserver_conn(
     conns: &crate::devserver::DevserverConns,
     id: &str,
 ) -> Result<crate::devserver::DevserverConn, String> {
-    let conn = conns
+    conns
         .get(id)
-        .ok_or_else(|| "devserver is not connected".to_string())?;
-    if conn.gateway.is_none() {
-        return Err(
-            "opening a direct devserver is not supported on this build; connect through a gateway"
-                .to_string(),
-        );
-    }
-    Ok(conn)
+        .ok_or_else(|| "devserver is not connected".to_string())
 }
 
 /// Build the navigation URL for a remote window on `"main"`, stamping the
@@ -427,11 +419,11 @@ pub(crate) fn record_last_remote_origin(state: &crate::AppState, origin: &str, i
     *state.last_remote_origin.lock().unwrap() = Some((origin.to_string(), id.to_string()));
 }
 
-/// Open a rostered devserver in the single webview: mint the window record,
-/// refresh the feed, resolve the tenant URL through a validated entry
-/// exchange, reinstall the gateway session cookies (the install returns only
-/// after the cookie store confirms both), stamp the boot query parameters, and
-/// navigate.
+/// Open a connected devserver in the single webview: mint the window record,
+/// refresh the feed, resolve the tenant URL (a gateway devserver's through a
+/// validated entry exchange, a direct one's from the record's token), reinstall
+/// a gateway's session cookies (the install returns only after the cookie store
+/// confirms both), stamp the boot query parameters, and navigate.
 pub(crate) async fn mobile_open_devserver(
     state: &Arc<crate::AppState>,
     id: &str,
@@ -452,7 +444,7 @@ pub(crate) async fn mobile_open_devserver_with_app<R: tauri::Runtime>(
     path: Option<String>,
     start_terminal: bool,
 ) -> Result<(), String> {
-    let conn = mobile_gateway_conn(&state.devservers, id)?;
+    let conn = mobile_devserver_conn(&state.devservers, id)?;
     let epoch = conn
         .gateway
         .as_ref()
@@ -479,8 +471,8 @@ pub(crate) async fn mobile_open_devserver_with_app<R: tauri::Runtime>(
 }
 
 /// Navigate `"main"` to an already-existing remote window record on a connected
-/// gateway devserver, unhiding it if hidden and reinstalling the WebView
-/// session cookies first.
+/// devserver, unhiding it if hidden and, for a gateway devserver, reinstalling
+/// the WebView session cookies first.
 pub(crate) async fn mobile_open_existing_window(
     state: &Arc<crate::AppState>,
     id: &str,
@@ -539,7 +531,7 @@ async fn mobile_open_existing_window_with_app_inner<R: tauri::Runtime>(
         Ok(())
     };
     recheck()?;
-    let conn = mobile_gateway_conn(&state.devservers, id)?;
+    let conn = mobile_devserver_conn(&state.devservers, id)?;
     let epoch = conn
         .gateway
         .as_ref()
@@ -3370,6 +3362,7 @@ mod tests {
 
     fn direct_conn() -> crate::devserver::DevserverConn {
         crate::devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: 7000,
             token: "token".into(),
@@ -3390,18 +3383,17 @@ mod tests {
     }
 
     #[test]
-    fn mobile_open_takes_only_connected_gateway_backed_rows() {
+    fn mobile_open_takes_connected_gateway_and_direct_rows() {
         let conns = crate::devserver::DevserverConns::default();
         assert_eq!(
-            mobile_gateway_conn(&conns, "gw:1").unwrap_err(),
+            mobile_devserver_conn(&conns, "gw:1").unwrap_err(),
             "devserver is not connected",
         );
         conns.set("direct".into(), direct_conn());
-        assert!(mobile_gateway_conn(&conns, "direct")
-            .unwrap_err()
-            .contains("not supported on this build"),);
+        let conn = mobile_devserver_conn(&conns, "direct").expect("a direct row opens");
+        assert!(conn.gateway.is_none());
         conns.set("gw:1".into(), gateway_conn());
-        let conn = mobile_gateway_conn(&conns, "gw:1").expect("gateway-backed row opens");
+        let conn = mobile_devserver_conn(&conns, "gw:1").expect("gateway-backed row opens");
         assert!(conn.gateway.is_some());
     }
 
@@ -3930,6 +3922,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -4036,6 +4029,7 @@ mod tests {
         state.devservers.set(
             "gw:1".into(),
             crate::devserver::DevserverConn {
+                https: false,
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 token: String::new(),
@@ -4133,6 +4127,7 @@ mod tests {
         );
         gw.seed_fresh_session_for_test("csrf-err");
         let conn = crate::devserver::DevserverConn {
+            https: false,
             host: "127.0.0.1".into(),
             port: addr.port(),
             token: String::new(),
@@ -4561,13 +4556,9 @@ mod tests {
 
         let synth_id = crate::gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         crate::devserver::with_test_wireguard_http(fabric.address(), async {
-            crate::connect_rostered_devserver(
-                app.handle().clone(),
-                Arc::clone(&state),
-                synth_id.clone(),
-            )
-            .await
-            .expect("connect_rostered_devserver through WireGuard");
+            crate::connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
+                .await
+                .expect("connect_devserver through WireGuard");
             let notified = notify.notified();
             mobile_open_devserver_with_app(
                 app.handle(),
