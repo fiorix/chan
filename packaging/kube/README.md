@@ -4,8 +4,10 @@ Kubernetes manifests for the gateway stack you run yourself, plus the local sdme
 
 ## Two shapes
 
-- **Cluster manifests** (`config.yaml`, `secret.example.yaml`, `database-roles.yaml`, `database-prepare.yaml`, `migrate.yaml`, `database-reconcile.yaml`, `network-policy.yaml`, `postgres.yaml`, `profile.yaml`, `identity.yaml`, `devserver-proxy.yaml`, `devserver-control.yaml`): separate Deployments and Services plus three ordered database Jobs. Services reach each other by Service DNS name (`chan-gateway-profile:7001`, and so on). Identity deliberately has separate public `chan-gateway-identity:7000` and internal `chan-gateway-identity-internal:7004` Services. This is what you apply to a real cluster. The four service Deployments and the owner-only migration Job pull the published images from Docker Hub as `fiorix/<service>:<version>`; `<version>` must be the immutable release tag being deployed.
-- **sdme validation pod** (`sdme/gateway-pod.yaml`): the whole stack as one Pod. sdme runs a multi-container Pod as a single systemd-nspawn container sharing a network namespace via localhost, so there is no Service DNS; the manifest wires the inter-service URLs to `127.0.0.1`. This is a local functional-validation shape, not a production credential-isolation boundary. Do not treat its per-container Secret projections as protection from a sibling process inside the same nspawn container.
+- **Cluster manifests** (`config.yaml`, `secret.example.yaml`, `database-roles.yaml`, `database-prepare.yaml`, `migrate.yaml`, `database-reconcile.yaml`, `network-policy.yaml`, `postgres.yaml`, `profile.yaml`, `identity.yaml`, `devserver-proxy.yaml`, `devserver-control.yaml`, `caddy.yaml`): separate Deployments and Services plus three ordered database Jobs and the canonical Caddy TLS edge. Services reach each other by Service DNS name (`chan-gateway-profile:7001`, and so on). Identity deliberately has separate public `chan-gateway-identity:7000` and internal `chan-gateway-identity-internal:7004` Services, and devserver-proxy separates its public data-plane Service (`7002`, `7100`) from its internal `chan-gateway-devserver-proxy-tls-ask:7005` Service. This is what you apply to a real cluster. The four service Deployments and the owner-only migration Job pull the published images from Docker Hub as `fiorix/<service>:<version>`; `<version>` must be the immutable release tag being deployed.
+- **sdme validation pod** (`sdme/gateway-pod.yaml`): the whole stack as one Pod, including Caddy (`local_certs`) for local HTTPS over `*.localtest.me`. sdme runs a multi-container Pod as a single systemd-nspawn container sharing a network namespace via localhost, so there is no Service DNS; the manifest wires the inter-service URLs to `127.0.0.1`. This is a local functional-validation shape, not a production credential-isolation boundary. Do not treat its per-container Secret projections as protection from a sibling process inside the same nspawn container.
+
+For a single-host production deployment without Kubernetes, use the all-in-one Docker Compose + Caddy stack in [`packaging/compose/`](../compose/README.md); it shares the exact same `Caddyfile` as `caddy.yaml`.
 
 The service env-var contract is `gateway/crates/*/packaging/*.env` and `gateway/README.md`. The inter-service trust model (which token each service shares) is in `.agents/gateway.md`, "Service-to-service bearers".
 
@@ -40,12 +42,12 @@ The services use HTTP and h2c inside the cluster. The cluster manifests are prod
 
 `network-policy.yaml` applies default-deny ingress and egress plus the required service edges. Before applying it:
 
-- Label the TLS ingress controller namespace and its pods with `networking.chan.app/edge=true`. Only those pods may reach identity's public `:7000` listener and proxy `:7002` and `:7100`. Edge-labeled pods cannot reach identity's internal `:7004` listener.
+- Deploy into a dedicated `chan-gateway` namespace (never `default` or a multi-app namespace) and label the TLS edge namespace (and its edge pods; `caddy.yaml` already sets `networking.chan.app/edge=true`) with `networking.chan.app/edge=true`. For strict namespace isolation between the edge and backend pods, deploy `caddy.yaml` into a separate `chan-gateway-edge` namespace labeled `networking.chan.app/edge=true` and qualify its upstream env vars as `<service>.chan-gateway.svc.cluster.local:<port>`. Only edge-labeled pods may reach identity's public `:7000` listener and proxy `:7002` and `:7100`; only the `caddy` pod (`app.kubernetes.io/name=caddy` + `networking.chan.app/edge=true`) may reach proxy `:7005` (`/tls-ask`). Edge-labeled pods cannot reach identity's internal `:7004` listener, profile `:7001`, devserver-control `:7003`/`:7101`, or Postgres `:5432`.
 - If an in-cluster admin client is used, label its namespace and pod with `networking.chan.app/operator=true`. Only those two-sided labeled clients may reach identity internal `:7004`, profile `:7001`, and control admin `:7003` outside the application edges. Devserver-proxy also reaches identity `:7004` for token validation.
 - Confirm the cluster DNS pods use `k8s-app=kube-dns` in the `kube-system` namespace, or adapt the DNS selectors before apply.
-- Restrict who may set the edge and operator namespace labels through cluster RBAC or admission policy.
+- Restrict who may set the edge and operator namespace/pod labels through cluster RBAC or admission policy.
 
-Identity may reach public IPv4 HTTPS for OAuth. Private, loopback, link-local, multicast, RFC 1918, and all IPv6 destinations remain denied. Use an egress gateway or CNI FQDN policy for provider-specific allowlisting where available; add a reviewed IPv6 egress rule if an OAuth provider cannot be reached over IPv4.
+Identity (OAuth) and Caddy (ACME certificate issuance) may reach public IPv4 HTTPS (`:443`). Private, loopback, link-local, multicast, RFC 1918, and all IPv6 destinations remain denied. Use an egress gateway or CNI FQDN policy for provider-specific allowlisting where available; add a reviewed IPv6 egress rule if an OAuth provider or ACME CA cannot be reached over IPv4.
 
 ## Making the images available to sdme
 
@@ -55,7 +57,7 @@ Identity may reach public IPv4 HTTPS for OAuth. Private, loopback, link-local, m
 # 1. Build + export the images (privileged build host; needs a container engine).
 packaging/docker/build.sh -t dev
 
-# 2. Run a registry sdme can reach, push the five images, point sdme at it:
+# 2. Run a registry sdme can reach, push the images, point sdme at it:
 #    sudo sdme config set default_kube_registry <registry-host>:5000
 #    then docker push <registry-host>:5000/chan-gateway-identity:dev  (etc.)
 ```
@@ -147,8 +149,10 @@ sed -i "s|<version>|$ver|" packaging/kube/profile.yaml \
     packaging/kube/identity.yaml packaging/kube/devserver-proxy.yaml \
     packaging/kube/devserver-control.yaml packaging/kube/migrate.yaml
 
-# 1. Start Postgres. NetworkPolicy already includes the narrowly scoped
-# database-maintenance edge.
+# 1. Create a dedicated namespace (never share default or multi-app namespaces
+# when labeling networking.chan.app/edge=true) and start Postgres.
+kubectl create namespace chan-gateway
+kubectl config set-context --current --namespace=chan-gateway
 kubectl apply -f packaging/kube/config.yaml -f packaging/kube/secret.yaml \
     -f packaging/kube/database-roles.yaml \
     -f packaging/kube/network-policy.yaml -f packaging/kube/postgres.yaml
@@ -172,10 +176,13 @@ kubectl wait --for=condition=complete --timeout=5m job/chan-gateway-database-mig
 kubectl apply -f packaging/kube/database-reconcile.yaml
 kubectl wait --for=condition=complete --timeout=5m job/chan-gateway-database-reconcile
 
-# 4. Only now start app workloads. Their init containers independently require
-# the exact EXPECTED_SQLX_MIGRATION and DATABASE_ROLE_POLICY_VERSION marker.
+# 4. Only now start app workloads and the Caddy TLS edge. The app init containers
+# independently require the exact EXPECTED_SQLX_MIGRATION and
+# DATABASE_ROLE_POLICY_VERSION marker.
+kubectl label namespace chan-gateway networking.chan.app/edge=true --overwrite
 kubectl apply -f packaging/kube/profile.yaml -f packaging/kube/identity.yaml \
-    -f packaging/kube/devserver-control.yaml -f packaging/kube/devserver-proxy.yaml
+    -f packaging/kube/devserver-control.yaml -f packaging/kube/devserver-proxy.yaml \
+    -f packaging/kube/caddy.yaml
 ```
 
-A TLS terminator fronts the public services: route the identity origin (`BASE_URL`) to `chan-gateway-identity:7000`, each proxy node origin (`DEVSERVER_PROXY_BASE_URL`) plus its wildcard to that node's `chan-gateway-devserver-proxy:7002`, and grpc/h2c-pass the tunnel register endpoint to `:7100`. Never route or publish `chan-gateway-identity-internal:7004`; only devserver-proxy and two-sided operator-labeled clients use it. The devserver-control ports (`:7003` admin, `:7101` proxy control) also stay internal. Keep `COOKIE_SECURE=true` and the public origins on `https`. The terminator and pod network requirements above are part of the supported deployment, not optional hardening.
+`caddy.yaml` deploys the canonical Caddy TLS edge (`caddy:2.11.9-alpine`, running non-root UID 10001 on unprivileged ports `8080`/`8443` with zero capabilities and a read-only root filesystem, sharing the exact `Caddyfile` in `packaging/compose/Caddyfile`): TLS 1.3 with post-quantum hybrid key exchange (`x25519mlkem768`) preferred over `x25519` / `secp384r1` / `secp256r1` fallback, ECDSA P-384 leaf certificates (`key_type p384`), deferred HSTS (`>Strict-Transport-Security`), and On-Demand TLS for `*.<CHAN_PROXY_BASE_HOST>` gated by `chan-gateway-devserver-proxy-tls-ask:7005/tls-ask`. For multi-user clusters (where Let's Encrypt's 50 certs/registered-domain/week quota or CT-log visibility matters), swap the `chan-gateway-caddy` ConfigMap to the DNS-01 wildcard layout in `packaging/compose/Caddyfile.dns01.example`. Set `externalTrafficPolicy: Local` on the `chan-gateway-caddy` `LoadBalancer` Service when your cloud LB supports it so client source IPs are preserved in `X-Forwarded-For`. It routes the identity origin (`BASE_URL`) to `chan-gateway-identity:7000`, the tunnel apex (`DEVSERVER_TUNNEL_ORIGIN`) and tenant wildcard to `chan-gateway-devserver-proxy:7002`, and `POST /v1/tunnel` over h2c to `:7100`. Never route or publish `chan-gateway-identity-internal:7004`; only devserver-proxy and two-sided operator-labeled clients use it. The devserver-control ports (`:7003` admin, `:7101` proxy control) also stay internal. Keep `COOKIE_SECURE=true` and the public origins on `https`. The edge, NetworkPolicy, and authenticated pod network requirements above are part of the supported deployment, not optional hardening.

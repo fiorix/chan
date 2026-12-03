@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 KUBE = ROOT / "packaging" / "kube"
+COMPOSE = ROOT / "packaging" / "compose"
 
 
 def load_documents(path: Path) -> list[dict[str, Any]]:
@@ -160,6 +161,61 @@ assert identity_services["chan-gateway-identity"]["spec"]["ports"] == [
 assert identity_services["chan-gateway-identity-internal"]["spec"]["ports"] == [
     {"name": "internal", "port": 7004, "targetPort": 7004}
 ]
+
+proxy_deployment = one(KUBE / "devserver-proxy.yaml", "Deployment")
+proxy_container = proxy_deployment["spec"]["template"]["spec"]["containers"][0]
+proxy_env = container_env(proxy_container)
+assert proxy_env["TLS_ASK_BIND_ADDR"]["value"] == "0.0.0.0:7005"
+assert {
+    port["name"]: port["containerPort"] for port in proxy_container["ports"]
+} == {"http": 7002, "tunnel": 7100, "tls-ask": 7005}
+
+proxy_services = {
+    document["metadata"]["name"]: document
+    for document in load_documents(KUBE / "devserver-proxy.yaml")
+    if document["kind"] == "Service"
+}
+assert set(proxy_services) == {
+    "chan-gateway-devserver-proxy",
+    "chan-gateway-devserver-proxy-tls-ask",
+}
+assert proxy_services["chan-gateway-devserver-proxy"]["spec"]["ports"] == [
+    {"name": "http", "port": 7002, "targetPort": 7002},
+    {"name": "tunnel", "port": 7100, "targetPort": 7100},
+]
+assert proxy_services["chan-gateway-devserver-proxy-tls-ask"]["spec"]["ports"] == [
+    {"name": "tls-ask", "port": 7005, "targetPort": 7005},
+]
+
+caddy_config = one(KUBE / "caddy.yaml", "ConfigMap")
+compose_caddyfile = (COMPOSE / "Caddyfile").read_text(encoding="utf-8")
+assert caddy_config["data"]["Caddyfile"] == compose_caddyfile
+caddy_deployment = one(KUBE / "caddy.yaml", "Deployment")
+caddy_pod_meta = caddy_deployment["spec"]["template"]["metadata"]
+assert caddy_pod_meta["labels"]["networking.chan.app/edge"] == "true"
+caddy_pod_spec = caddy_deployment["spec"]["template"]["spec"]
+assert caddy_pod_spec.get("automountServiceAccountToken") is False
+assert caddy_pod_spec["securityContext"]["runAsNonRoot"] is True
+assert caddy_pod_spec["securityContext"]["runAsUser"] == 10001
+assert caddy_pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+assert projected_secrets(caddy_deployment, require_gateway_config=False) == {}
+caddy_container = caddy_pod_spec["containers"][0]
+assert caddy_container["image"] == "caddy:2.11.9-alpine"
+assert caddy_container["securityContext"]["allowPrivilegeEscalation"] is False
+assert caddy_container["securityContext"]["readOnlyRootFilesystem"] is True
+assert caddy_container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+assert {port["name"]: port["containerPort"] for port in caddy_container["ports"]} == {
+    "http": 8080,
+    "https": 8443,
+}
+caddy_env = container_env(caddy_container)
+assert caddy_env["CHAN_IDENTITY_UPSTREAM"]["value"] == "chan-gateway-identity:7000"
+assert caddy_env["CHAN_PROXY_UPSTREAM"]["value"] == "chan-gateway-devserver-proxy:7002"
+assert caddy_env["CHAN_TUNNEL_UPSTREAM"]["value"] == "chan-gateway-devserver-proxy:7100"
+assert (
+    caddy_env["CHAN_TLS_ASK_UPSTREAM"]["value"]
+    == "chan-gateway-devserver-proxy-tls-ask:7005"
+)
 
 postgres_refs = projected_secrets(
     one(KUBE / "postgres.yaml", "Deployment"), require_gateway_config=False
@@ -340,6 +396,7 @@ assert set(policies) == {
     "chan-gateway-devserver-proxy",
     "chan-gateway-postgres",
     "chan-gateway-database-migrate",
+    "chan-gateway-caddy",
 }
 default_deny = policies["chan-gateway-default-deny"]
 assert default_deny["policyTypes"] == ["Ingress", "Egress"]
@@ -349,9 +406,10 @@ expected_ports = {
     "chan-gateway-identity": ({7000, 7004}, {53, 443, 5432, 7001, 7003}),
     "chan-gateway-profile": ({7001}, {53, 5432, 7003}),
     "chan-gateway-devserver-control": ({7003, 7101}, set()),
-    "chan-gateway-devserver-proxy": ({7002, 7100}, {53, 7004, 7101}),
+    "chan-gateway-devserver-proxy": ({7002, 7100, 7005}, {53, 7004, 7101}),
     "chan-gateway-postgres": ({5432}, set()),
     "chan-gateway-database-migrate": (set(), {53, 5432}),
+    "chan-gateway-caddy": ({8080, 8443}, {53, 443, 7000, 7002, 7100, 7005}),
 }
 for name, (ingress_ports, egress_ports) in expected_ports.items():
     policy = policies[name]
@@ -398,6 +456,13 @@ assert all(
     is None
     for source in internal_rule["from"]
 )
+caddy_egress_targets = {
+    peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"]
+    for rule in policies["chan-gateway-caddy"]["egress"]
+    for peer in rule.get("to", [])
+    if "podSelector" in peer and "app.kubernetes.io/name" in peer["podSelector"]["matchLabels"]
+}
+assert caddy_egress_targets == {"identity", "devserver-proxy"}
 
 sdme = one(KUBE / "sdme" / "gateway-pod.yaml", "Pod")["spec"]
 assert sdme.get("automountServiceAccountToken") is False
@@ -414,18 +479,132 @@ for workload in ("profile", "identity"):
     )
 sdme_identity = sdme_containers["identity"]
 assert container_env(sdme_identity)["INTERNAL_BIND_ADDR"]["value"] == "127.0.0.1:7004"
+assert container_env(sdme_identity)["COOKIE_SECURE"]["value"] == "true"
+for name in ("BASE_URL", "DEVSERVER_PROXY_ORIGIN", "DEVSERVER_TUNNEL_ORIGIN"):
+    assert container_env(sdme_identity)[name]["value"].startswith("https://")
 for name in ("IDENTITY_SESSION_INTERNAL_TOKEN", "IDENTITY_ACCOUNT_ADMIN_TOKEN"):
     assert secret_refs(sdme_identity)[name] == ("gateway-secrets", name)
 assert "CHAN_GATEWAY_MIGRATIONS=only /usr/local/bin/chan-gateway-identity" in "\n".join(
     sdme_identity["args"]
 )
-assert container_env(sdme_containers["devserver-proxy"])["IDENTITY_URL"]["value"] == (
-    "http://127.0.0.1:7004"
-)
+sdme_proxy = sdme_containers["devserver-proxy"]
+assert container_env(sdme_proxy)["IDENTITY_URL"]["value"] == "http://127.0.0.1:7004"
+assert container_env(sdme_proxy)["TLS_ASK_BIND_ADDR"]["value"] == "127.0.0.1:7005"
+assert container_env(sdme_proxy)["FORWARDED_PROTO"]["value"] == "https"
 for workload in ("profile", "identity", "devserver-control", "devserver-proxy"):
     assert container_env(sdme_containers[workload])["BIND_ADDR"]["value"].startswith(
         "127.0.0.1:"
     )
+sdme_caddy = sdme_containers["caddy"]
+assert sdme_caddy["image"] == "caddy:2.11.9-alpine"
+sdme_caddy_args = "\n".join(sdme_caddy["args"])
+for needle in (
+    "umask 077",
+    "admin off",
+    "local_certs",
+    "key_type p384",
+    "protocols tls1.3",
+    "x25519mlkem768",
+    "ask http://127.0.0.1:7005/tls-ask",
+    "read_body_idle 1m",
+    "read_timeout 0",
+    "write_timeout 0",
+    'header >Strict-Transport-Security "max-age=31536000"',
+    "versions h2c",
+    "header_up -Forwarded",
+    "respond 404",
+):
+    assert needle in sdme_caddy_args, f"sdme caddy missing {needle!r}"
+assert "read_body_idle -1s" not in sdme_caddy_args
+
+# Compose stack contracts: loopback-only internal mesh, PQC Caddyfile, three-role DB pipeline.
+for caddyfile_name in ("Caddyfile", "Caddyfile.dns01.example"):
+    text = (COMPOSE / caddyfile_name).read_text(encoding="utf-8")
+    for needle in (
+        "admin off",
+        "http_port 8080",
+        "https_port 8443",
+        "key_type p384",
+        "protocols tls1.3",
+        "curves x25519mlkem768 x25519 secp384r1 secp256r1",
+        "read_body_idle 1m",
+        "read_timeout 0",
+        "write_timeout 0",
+        'header >Strict-Transport-Security "max-age=31536000"',
+        "versions h2c",
+        "header_up -Forwarded",
+        "respond 404",
+    ):
+        assert needle in text, f"compose/{caddyfile_name} missing {needle!r}"
+    assert "read_body_idle -1s" not in text
+    assert "chan.app" not in text
+assert "ask http://{$CHAN_TLS_ASK_UPSTREAM}/tls-ask" in compose_caddyfile
+assert "on_demand" in compose_caddyfile
+assert "on_demand_tls" not in (COMPOSE / "Caddyfile.dns01.example").read_text(encoding="utf-8")
+
+compose_spec = yaml.safe_load((COMPOSE / "compose.yaml").read_text(encoding="utf-8"))
+compose_services = compose_spec["services"]
+assert set(compose_services) == {
+    "caddy-init",
+    "caddy",
+    "postgres",
+    "db-prepare",
+    "db-migrate",
+    "db-reconcile",
+    "devserver-control",
+    "profile",
+    "identity",
+    "devserver-proxy",
+    "admin",
+}
+assert compose_services["caddy"]["image"] == "caddy:2.11.9-alpine"
+assert compose_services["caddy"]["user"] == "10001:10001"
+assert compose_services["caddy"]["read_only"] is True
+assert compose_services["caddy"]["cap_drop"] == ["ALL"]
+assert "cap_add" not in compose_services["caddy"]
+assert compose_services["caddy"]["ports"] == ["80:8080", "443:8443"]
+assert compose_services["caddy-init"]["network_mode"] == "none"
+assert compose_services["postgres"]["cap_drop"] == ["ALL"]
+assert "NET_RAW" not in compose_services["postgres"].get("cap_add", [])
+assert "listen_addresses=127.0.0.1" in compose_services["postgres"]["command"]
+for name, svc in compose_services.items():
+    if name not in {"caddy", "caddy-init"}:
+        assert svc.get("network_mode") == "service:caddy", f"compose {name} must share caddy netns"
+    assert "CHAN_GATEWAY_INTERNAL_TRANSPORT" not in str(svc)
+assert "../gateway/scripts/prepare-database-roles.sh:/scripts/prepare-database-roles.sh:ro" in (
+    compose_services["db-prepare"]["volumes"]
+)
+assert "../gateway/scripts/reconcile-database-roles.sh:/scripts/reconcile-database-roles.sh:ro" in (
+    compose_services["db-reconcile"]["volumes"]
+)
+
+for ignore_name in ("gateway.Dockerfile.dockerignore", "chan.Dockerfile.dockerignore"):
+    ignore_text = (ROOT / "packaging" / "docker" / ignore_name).read_text(encoding="utf-8")
+    for needle in ("**/.env", "**/.secrets", "packaging/kube/secret.yaml", "packaging/docker/_out"):
+        assert needle in ignore_text, f"{ignore_name} missing {needle!r}"
+
+init_sh = (COMPOSE / "init.sh").read_text(encoding="utf-8")
+assert f'EXPECTED_SQLX_MIGRATION="{latest_migration}"' in init_sh
+assert 'DATABASE_ROLE_POLICY_VERSION="2"' in init_sh
+assert "protected-overlay" not in init_sh
+assert "gw.chan.app" not in init_sh
+assert "proxy.chan.app" not in init_sh
+for needle in (
+    "BIND_ADDR=127.0.0.1:7000",
+    "INTERNAL_BIND_ADDR=127.0.0.1:7004",
+    "BIND_ADDR=127.0.0.1:7001",
+    "BIND_ADDR=127.0.0.1:7002",
+    "TUNNEL_BIND_ADDR=127.0.0.1:7100",
+    "TLS_ASK_BIND_ADDR=127.0.0.1:7005",
+    "BIND_ADDR=127.0.0.1:7003",
+    "PROXY_BIND_ADDR=127.0.0.1:7101",
+    "COOKIE_SECURE=true",
+    "FORWARDED_PROTO=https",
+    "chan_gateway_migrate",
+    "chan_gateway_identity",
+    "chan_gateway_profile",
+):
+    assert needle in init_sh, f"compose/init.sh missing {needle!r}"
 
 readme = (KUBE / "README.md").read_text(encoding="utf-8")
 assert "pod network supplies authenticated encryption" in readme
@@ -435,4 +614,4 @@ assert "networking.chan.app/operator=true" in readme
 assert "CHAN_GATEWAY_MIGRATIONS=external" in readme
 assert "kubectl wait --for=condition=complete" in readme
 
-print("PASS: Kubernetes secret, database-role, network, and transport contracts")
+print("PASS: Kubernetes and Compose secret, database-role, network, TLS, and transport contracts")

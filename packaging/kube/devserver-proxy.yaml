@@ -3,8 +3,9 @@
 # tenant content into registered chan devserver peers). Stateless; no Postgres.
 # The aggregate /admin/v1/* tree lives on devserver-control, not here.
 #
-# Two ports: 7002 carries HTTP (apex + wildcard, dispatched on Host); 7100 is the
-# h2c tunnel-registration listener that `chan devserver run --tunnel-url` dials.
+# Three ports: 7002 carries HTTP (apex + wildcard, dispatched on Host); 7100 is
+# the h2c tunnel-registration listener that `chan devserver run --tunnel-url`
+# dials; 7005 is the internal-only `/tls-ask` listener for Caddy on-demand TLS.
 # The pod admits no tunnel until its control session to devserver-control
 # (DEVSERVER_CONTROL_URL, DEVSERVER_PROXY_TOKEN, DEVSERVER_PROXY_ID from the
 # ConfigMap/Secret) is established.
@@ -36,6 +37,7 @@ spec:
           envFrom:
             - configMapRef: { name: chan-gateway-config }
           env:
+            - { name: TLS_ASK_BIND_ADDR, value: "0.0.0.0:7005" }
             - name: IDENTITY_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: chan-gateway-devserver-proxy, key: IDENTITY_INTERNAL_TOKEN } }
             - name: DEVSERVER_ENTRY_VERIFYING_KEYS
@@ -47,6 +49,7 @@ spec:
           ports:
             - { name: http, containerPort: 7002 }
             - { name: tunnel, containerPort: 7100 }
+            - { name: tls-ask, containerPort: 7005 }
           readinessProbe:
             # /readyz reports no admission while the control session is
             # down. The proxy gates health on the apex Host (the
@@ -74,11 +77,24 @@ metadata:
   labels:
     app.kubernetes.io/part-of: chan-gateway
 spec:
-  # Public surface; a TLS terminator routes the node origin
-  # (DEVSERVER_PROXY_BASE_URL) and its wildcard here on :7002, and
-  # grpc/h2c-passes the tunnel register endpoint to :7100.
+  # Public data-plane surface; Caddy (caddy.yaml) routes the node origin
+  # (DEVSERVER_PROXY_BASE_URL) and its wildcard here on :7002, and forwards
+  # POST /v1/tunnel over h2c to :7100. Never expose :7005 on this Service.
   selector:
     app.kubernetes.io/name: devserver-proxy
   ports:
     - { name: http, port: 7002, targetPort: 7002 }
     - { name: tunnel, port: 7100, targetPort: 7100 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chan-gateway-devserver-proxy-tls-ask
+  labels:
+    app.kubernetes.io/part-of: chan-gateway
+spec:
+  # Internal-only on-demand TLS admission Service queried by Caddy.
+  selector:
+    app.kubernetes.io/name: devserver-proxy
+  ports:
+    - { name: tls-ask, port: 7005, targetPort: 7005 }

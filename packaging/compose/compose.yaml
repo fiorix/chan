@@ -1,0 +1,244 @@
+# All-in-one self-hosted chan-gateway stack with Caddy TLS edge.
+#
+# All gateway services and PostgreSQL share Caddy's network namespace
+# (network_mode: "service:caddy") and bind literal 127.0.0.1 so every internal
+# hop stays on kernel loopback and no internal port is exposed even on the
+# Docker bridge. Caddy runs non-root (UID 10001) with zero Linux capabilities
+# on internal ports 8080/8443, published as 80/443.
+#
+# Run `./init.sh` once after creating `.env` from `.env.example`, then
+# `docker compose up -d`.
+services:
+  caddy-init:
+    image: caddy:2.11.9-alpine
+    restart: "no"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec", "chown 10001:10001 /data /config"]
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    user: "10001:10001"
+    depends_on:
+      caddy-init:
+        condition: service_completed_successfully
+    ports:
+      - "80:8080"
+      - "443:8443"
+    env_file:
+      - .secrets/caddy.env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      caddy:
+        condition: service_started
+    command:
+      - postgres
+      - -c
+      - listen_addresses=127.0.0.1
+    env_file:
+      - .secrets/postgres.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp
+      - /run/postgresql
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U chan_gateway_migrate -d chan_gateway"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  db-prepare:
+    image: postgres:16
+    restart: "no"
+    user: postgres
+    network_mode: "service:caddy"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/scripts/prepare-database-roles.sh"]
+    environment:
+      HOME: /tmp
+    env_file:
+      - .secrets/db-prepare.env
+    volumes:
+      - ../gateway/scripts/prepare-database-roles.sh:/scripts/prepare-database-roles.sh:ro
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  db-migrate:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    restart: "no"
+    network_mode: "service:caddy"
+    depends_on:
+      db-prepare:
+        condition: service_completed_successfully
+    env_file:
+      - .secrets/db-migrate.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  db-reconcile:
+    image: postgres:16
+    restart: "no"
+    user: postgres
+    network_mode: "service:caddy"
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/scripts/reconcile-database-roles.sh"]
+    environment:
+      HOME: /tmp
+    env_file:
+      - .secrets/db-reconcile.env
+    volumes:
+      - ../gateway/scripts/reconcile-database-roles.sh:/scripts/reconcile-database-roles.sh:ro
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  devserver-control:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-devserver-control:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      caddy:
+        condition: service_started
+    env_file:
+      - .secrets/devserver-control.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  profile:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-profile:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      db-reconcile:
+        condition: service_completed_successfully
+      devserver-control:
+        condition: service_started
+    env_file:
+      - .secrets/profile.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  identity:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      db-reconcile:
+        condition: service_completed_successfully
+      profile:
+        condition: service_started
+      devserver-control:
+        condition: service_started
+    env_file:
+      - .secrets/identity.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  devserver-proxy:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-devserver-proxy:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      devserver-control:
+        condition: service_started
+      identity:
+        condition: service_started
+    env_file:
+      - .secrets/devserver-proxy.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  admin:
+    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-admin:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    profiles:
+      - tools
+    network_mode: "service:caddy"
+    env_file:
+      - .secrets/admin.env
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pgdata:

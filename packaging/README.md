@@ -4,8 +4,9 @@ Build, package, and deploy infrastructure for chan, one directory per concern. T
 
 | Path | Concern |
 |---|---|
-| `packaging/docker/` | OCI images for chan + the gateway services, plus `test/`. |
-| `packaging/kube/` | Kubernetes manifests for the gateway stack, plus sdme. |
+| `packaging/compose/` | All-in-one single-host Docker Compose + Caddy gateway stack. |
+| `packaging/docker/` | OCI images for chan + the gateway services and admin CLI, plus `test/`. |
+| `packaging/kube/` | Kubernetes manifests (with Caddy edge) for the gateway stack, plus sdme. |
 | `packaging/linux/` | CLI Linux artifacts: musl tarball, deb, rpm, Arch. |
 | `packaging/freebsd/` | Static amd64 and arm64 CLI tarballs cross-built against pinned FreeBSD sysroots. |
 | `packaging/distros/` | Fedora COPR, Ubuntu Launchpad, and Arch AUR source packaging. |

@@ -1,0 +1,92 @@
+# Optional DNS-01 wildcard alternative to Caddyfile.
+#
+# Use this layout for multi-user deployments (avoids Let's Encrypt's 50 certs
+# per registered domain per week quota under On-Demand HTTP-01), when you want
+# to hide tenant hostnames from Certificate Transparency logs, or when port 80
+# is not publicly reachable.
+#
+# Requires a Caddy image built with your DNS provider module (for example
+# github.com/caddy-dns/cloudflare via xcaddy) and the provider's API token in
+# .secrets/caddy.env.
+{
+	admin off
+	http_port 8080
+	https_port 8443
+	email {$ACME_EMAIL}
+	key_type p384
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_body_idle 1m
+			read_header 30s
+			idle 5m
+		}
+	}
+}
+
+(chan_tls) {
+	protocols tls1.3
+	curves x25519mlkem768 x25519 secp384r1 secp256r1
+}
+
+(chan_headers) {
+	header >Strict-Transport-Security "max-age=31536000"
+}
+
+{$CHAN_GW_HOST} {
+	tls {
+		import chan_tls
+	}
+	import chan_headers
+	reverse_proxy {$CHAN_IDENTITY_UPSTREAM} {
+		header_up -Forwarded
+	}
+}
+
+{$CHAN_TUNNEL_HOST} {
+	tls {
+		import chan_tls
+	}
+	import chan_headers
+	@tunnel {
+		method POST
+		path /v1/tunnel
+	}
+	handle @tunnel {
+		timeouts {
+			read_timeout 0
+			write_timeout 0
+		}
+		reverse_proxy {$CHAN_TUNNEL_UPSTREAM} {
+			flush_interval -1
+			header_up -Forwarded
+			transport http {
+				versions h2c
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+	@readyz path /readyz /readyz/*
+	handle @readyz {
+		respond 404
+	}
+	handle {
+		reverse_proxy {$CHAN_PROXY_UPSTREAM} {
+			header_up -Forwarded
+		}
+	}
+}
+
+*.{$CHAN_PROXY_BASE_HOST} {
+	tls {
+		import chan_tls
+		# Replace with your DNS provider module and scoped API token.
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	import chan_headers
+	reverse_proxy {$CHAN_PROXY_UPSTREAM} {
+		flush_interval -1
+		header_up -Forwarded
+	}
+}

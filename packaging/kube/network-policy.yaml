@@ -174,6 +174,15 @@ spec:
       ports:
         - { protocol: TCP, port: 7002 }
         - { protocol: TCP, port: 7100 }
+    - from:
+        - namespaceSelector:
+            matchLabels: { networking.chan.app/edge: "true" }
+          podSelector:
+            matchLabels:
+              networking.chan.app/edge: "true"
+              app.kubernetes.io/name: caddy
+      ports:
+        - { protocol: TCP, port: 7005 }
   egress:
     - to:
         - podSelector:
@@ -243,3 +252,58 @@ spec:
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
+---
+# Caddy TLS edge: accepts public 80/443 and reaches only identity:7000,
+# devserver-proxy:7002/7100/7005, kube-dns, and public ACME HTTPS. Never
+# reaches identity:7004, profile:7001, devserver-control, or Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: chan-gateway-caddy
+  labels:
+    app.kubernetes.io/part-of: chan-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: caddy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+        - { protocol: TCP, port: 8443 }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: identity }
+      ports:
+        - { protocol: TCP, port: 7000 }
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: devserver-proxy }
+      ports:
+        - { protocol: TCP, port: 7002 }
+        - { protocol: TCP, port: 7100 }
+        - { protocol: TCP, port: 7005 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # ACME directory and certificate issuance use public HTTPS. Private and
+    # link-local destinations stay blocked.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 224.0.0.0/4
+      ports:
+        - { protocol: TCP, port: 443 }

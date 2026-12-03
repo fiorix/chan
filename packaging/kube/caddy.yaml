@@ -1,0 +1,236 @@
+# Canonical Caddy TLS edge for the cluster manifests.
+#
+# Uses the exact same Caddyfile as packaging/compose/Caddyfile (the manifest
+# regression test rejects drift). Terminates TLS 1.3 with post-quantum hybrid
+# key exchange (x25519mlkem768) preferred over X25519/ECDH fallback and ECDSA
+# P-384 leaf certificates (no RSA-2048).
+#
+# Runs non-root (UID 10001) on unprivileged ports 8080/8443 with zero Linux
+# capabilities and a read-only root filesystem. Deploy into a dedicated
+# chan-gateway namespace (never `default` or a multi-app namespace) labeled
+# networking.chan.app/edge=true, or split caddy.yaml into its own edge
+# namespace using FQDN upstreams. Caddy receives no gateway Secrets and cannot
+# reach identity:7004, profile:7001, devserver-control, or Postgres.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chan-gateway-caddy
+  labels:
+    app.kubernetes.io/part-of: chan-gateway
+data:
+  Caddyfile: |
+    # Canonical Caddy edge for chan-gateway.
+    #
+    # Uses TLS 1.3 with post-quantum hybrid key exchange (X25519MLKEM768) preferred
+    # over X25519/ECDH fallback (required for chan-tls Rust clients using ring) and
+    # ECDSA P-384 leaf certificates (no RSA-2048).
+    #
+    # Binds unprivileged ports 8080/8443 internally (published as 80/443 by Compose
+    # or a Kubernetes Service) so Caddy runs non-root with zero Linux capabilities.
+    # Global read_body_idle stays bounded at 1m against slow-body attacks; only the
+    # long-lived POST /v1/tunnel route disables per-request body/write idle timers.
+    #
+    # Tenant subdomains (*.{$CHAN_PROXY_BASE_HOST}) use On-Demand TLS gated by
+    # devserver-proxy's internal /tls-ask listener so no DNS-01 API token is needed
+    # and only live {owner}--{disc} devservers can trigger certificate issuance.
+    # For multi-user deployments, Certificate Transparency privacy, or
+    # WireGuard-only setups, switch to Caddyfile.dns01.example instead.
+    {
+    	admin off
+    	http_port 8080
+    	https_port 8443
+    	email {$ACME_EMAIL}
+    	key_type p384
+    	on_demand_tls {
+    		ask http://{$CHAN_TLS_ASK_UPSTREAM}/tls-ask
+    	}
+    	servers {
+    		protocols h1 h2
+    		timeouts {
+    			read_body_idle 1m
+    			read_header 30s
+    			idle 5m
+    		}
+    	}
+    }
+
+    (chan_tls) {
+    	protocols tls1.3
+    	curves x25519mlkem768 x25519 secp384r1 secp256r1
+    }
+
+    (chan_headers) {
+    	header >Strict-Transport-Security "max-age=31536000"
+    }
+
+    {$CHAN_GW_HOST} {
+    	tls {
+    		import chan_tls
+    	}
+    	import chan_headers
+    	reverse_proxy {$CHAN_IDENTITY_UPSTREAM} {
+    		header_up -Forwarded
+    	}
+    }
+
+    {$CHAN_TUNNEL_HOST} {
+    	tls {
+    		import chan_tls
+    	}
+    	import chan_headers
+    	@tunnel {
+    		method POST
+    		path /v1/tunnel
+    	}
+    	handle @tunnel {
+    		timeouts {
+    			read_timeout 0
+    			write_timeout 0
+    		}
+    		reverse_proxy {$CHAN_TUNNEL_UPSTREAM} {
+    			flush_interval -1
+    			header_up -Forwarded
+    			transport http {
+    				versions h2c
+    				read_timeout 0
+    				write_timeout 0
+    			}
+    		}
+    	}
+    	@readyz path /readyz /readyz/*
+    	handle @readyz {
+    		respond 404
+    	}
+    	handle {
+    		reverse_proxy {$CHAN_PROXY_UPSTREAM} {
+    			header_up -Forwarded
+    		}
+    	}
+    }
+
+    *.{$CHAN_PROXY_BASE_HOST} {
+    	tls {
+    		import chan_tls
+    		on_demand
+    	}
+    	import chan_headers
+    	reverse_proxy {$CHAN_PROXY_UPSTREAM} {
+    		flush_interval -1
+    		header_up -Forwarded
+    	}
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chan-gateway-caddy-data
+  labels:
+    app.kubernetes.io/part-of: chan-gateway
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chan-gateway-caddy
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: chan-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: caddy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: caddy
+        app.kubernetes.io/part-of: chan-gateway
+        networking.chan.app/edge: "true"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caddy
+          image: caddy:2.11.9-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: ACME_EMAIL
+              valueFrom: { configMapKeyRef: { name: chan-gateway-config, key: ACME_EMAIL } }
+            - name: CHAN_GW_HOST
+              valueFrom: { configMapKeyRef: { name: chan-gateway-config, key: CHAN_GW_HOST } }
+            - name: CHAN_TUNNEL_HOST
+              valueFrom: { configMapKeyRef: { name: chan-gateway-config, key: CHAN_TUNNEL_HOST } }
+            - name: CHAN_PROXY_BASE_HOST
+              valueFrom: { configMapKeyRef: { name: chan-gateway-config, key: CHAN_PROXY_BASE_HOST } }
+            - { name: CHAN_IDENTITY_UPSTREAM, value: "chan-gateway-identity:7000" }
+            - { name: CHAN_PROXY_UPSTREAM, value: "chan-gateway-devserver-proxy:7002" }
+            - { name: CHAN_TUNNEL_UPSTREAM, value: "chan-gateway-devserver-proxy:7100" }
+            - { name: CHAN_TLS_ASK_UPSTREAM, value: "chan-gateway-devserver-proxy-tls-ask:7005" }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: https, containerPort: 8443 }
+          readinessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - { name: caddyfile, mountPath: /etc/caddy/Caddyfile, subPath: Caddyfile, readOnly: true }
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /config }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: caddyfile
+          configMap:
+            name: chan-gateway-caddy
+        - name: data
+          persistentVolumeClaim:
+            claimName: chan-gateway-caddy-data
+        - name: config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chan-gateway-caddy
+  labels:
+    app.kubernetes.io/part-of: chan-gateway
+spec:
+  type: LoadBalancer
+  # Set externalTrafficPolicy: Local when your cloud LB supports it so client
+  # source IPs are preserved in X-Forwarded-For instead of SNATed by kube-proxy.
+  selector:
+    app.kubernetes.io/name: caddy
+  ports:
+    - { name: http, port: 80, targetPort: 8080 }
+    - { name: https, port: 443, targetPort: 8443 }

@@ -21,8 +21,9 @@ name: Gateway CI
 # which is why the two lists are identical. The rest are the shared
 # inputs: the Makefile recipes, the toolchain pin, the web lock and the
 # profile SPA the identity binary embeds, and the gateway Docker files.
-# The packaging job's inputs come last: the gateway packaging scripts, the
-# Kubernetes manifests, and the sdme provisioner the isolation test drives.
+# The packaging job's inputs come last: the Compose stack, the gateway
+# packaging scripts, the Kubernetes manifests, and the sdme provisioner the
+# isolation test drives.
 # ci.yml ignores gateway/** and nothing else, so a gateway-only change
 # runs this gate alone and a change under crates/chan-tunnel-* runs
 # both, each for its own workspace.
@@ -43,6 +44,7 @@ on:
       - 'web/package-lock.json'
       - 'web/package.json'
       - 'web/packages/profile/**'
+      - 'packaging/compose/**'
       - 'packaging/docker/build.sh'
       - 'packaging/docker/gateway.Dockerfile'
       - 'packaging/docker/gateway.Dockerfile.dockerignore'
@@ -64,6 +66,7 @@ on:
       - 'web/package-lock.json'
       - 'web/package.json'
       - 'web/packages/profile/**'
+      - 'packaging/compose/**'
       - 'packaging/docker/build.sh'
       - 'packaging/docker/gateway.Dockerfile'
       - 'packaging/docker/gateway.Dockerfile.dockerignore'

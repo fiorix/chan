@@ -14,8 +14,8 @@ metadata:
     app.kubernetes.io/part-of: chan-gateway
 data:
   # Explicit public origins. No service derives deployment hostnames; each
-  # origin below is a complete scheme://host value. http for this no-TLS
-  # example stack. Public traffic terminates TLS before reaching the Services.
+  # origin below is a complete scheme://host value. Caddy (caddy.yaml)
+  # terminates public TLS before reaching the Services.
   # identity's canonical public origin.
   BASE_URL: "https://gw.localtest.me"
   # Exact Origin accepted by proxy entry-exchange POSTs.
@@ -33,9 +33,14 @@ data:
   # Where the proxy redirects a browser that opens a devserver root
   # without a gate credential.
   DASHBOARD_URL: "https://gw.localtest.me/workspaces"
-  # Session cookie Secure attribute. false so the cookie survives plain http in
-  # this example; keep true outside the loopback-only sdme validation pod.
+  # Session cookie Secure attribute. Keep true whenever served behind TLS.
   COOKIE_SECURE: "true"
+
+  # Caddy edge settings (caddy.yaml). Hostnames must match the origins above.
+  ACME_EMAIL: "admin@example.com"
+  CHAN_GW_HOST: "gw.localtest.me"
+  CHAN_TUNNEL_HOST: "proxy.localtest.me"
+  CHAN_PROXY_BASE_HOST: "p1.proxy.localtest.me"
 
   # Inter-service URLs (Service DNS + container port).
   PROFILE_SERVICE_URL: "http://chan-gateway-profile:7001"

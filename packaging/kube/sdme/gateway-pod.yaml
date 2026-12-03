@@ -1,10 +1,12 @@
-# sdme validation pod: the whole gateway stack as ONE Pod.
+# sdme validation pod: the whole gateway stack as ONE Pod (including Caddy).
 #
 # sdme runs a multi-container Pod as a single systemd-nspawn container with one
-# service per app, sharing a network namespace via localhost. So the five
+# service per app, sharing a network namespace via localhost. So the six
 # containers reach each other on 127.0.0.1 (no Service DNS needed) and the
 # inter-service URLs are wired to loopback here, unlike the cluster manifests in
-# the parent directory which use Service DNS names.
+# the parent directory which use Service DNS names. Caddy terminates local HTTPS
+# using its built-in local CA (`local_certs`) with the same TLS 1.3 PQC
+# settings and `/tls-ask` on-demand gating used in production.
 #
 # Bring-up (privileged; see ../README.md for the full runbook):
 #   sudo sdme kube secret create gateway-secrets \
@@ -30,9 +32,10 @@
 #       --from-literal=GITHUB_CLIENT_SECRET=dev-placeholder
 #   sudo sdme kube apply -f packaging/kube/sdme/gateway-pod.yaml --base-fs <base>
 #
-# Image resolution: the five chan-gateway-* images must be reachable by the name
-# below. Point default_kube_registry at a registry that holds them, or pre-load
-# them, before apply (see ../README.md "Making the images available to sdme").
+# Image resolution: the four chan-gateway-* service images must be reachable by
+# the name below (plus postgres:16 and caddy:2.11.9-alpine). Point
+# default_kube_registry at a registry that holds them, or pre-load them, before
+# apply (see ../README.md "Making the images available to sdme").
 apiVersion: v1
 kind: Pod
 metadata:
@@ -128,10 +131,10 @@ spec:
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_ID } }
         - name: GITHUB_CLIENT_SECRET
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: GITHUB_CLIENT_SECRET } }
-        - { name: BASE_URL, value: "http://gw.localtest.me" }
-        - { name: DEVSERVER_PROXY_ORIGIN, value: "http://proxy.localtest.me" }
-        - { name: DEVSERVER_TUNNEL_ORIGIN, value: "http://proxy.localtest.me" }
-        - { name: COOKIE_SECURE, value: "false" }
+        - { name: BASE_URL, value: "https://gw.localtest.me" }
+        - { name: DEVSERVER_PROXY_ORIGIN, value: "https://proxy.localtest.me" }
+        - { name: DEVSERVER_TUNNEL_ORIGIN, value: "https://proxy.localtest.me" }
+        - { name: COOKIE_SECURE, value: "true" }
         - { name: PROFILE_SERVICE_URL, value: "http://127.0.0.1:7001" }
         - { name: DEVSERVER_ADMIN_URL, value: "http://127.0.0.1:7003" }
       readinessProbe:
@@ -158,14 +161,14 @@ spec:
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: DEVSERVER_PROXY_CREDENTIALS } }
         - name: DEVSERVER_ADMISSION_VERIFYING_KEYS
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: DEVSERVER_ADMISSION_VERIFYING_KEYS } }
-        - { name: DEVSERVER_PROXY_BASE_URL_TEMPLATE, value: "http://{proxy_id}.proxy.localtest.me" }
+        - { name: DEVSERVER_PROXY_BASE_URL_TEMPLATE, value: "https://{proxy_id}.proxy.localtest.me" }
         - { name: MAX_DEVSERVERS_PER_USER, value: "100" }
       readinessProbe:
         httpGet: { path: /readyz, port: 7003 }
         initialDelaySeconds: 3
         periodSeconds: 5
 
-    # --- devserver-proxy (:7002 HTTP + :7100 h2c tunnel) --------------------
+    # --- devserver-proxy (:7002 HTTP + :7100 h2c tunnel + :7005 tls-ask) ----
     - name: devserver-proxy
       image: chan-gateway-devserver-proxy:dev
       imagePullPolicy: IfNotPresent
@@ -173,6 +176,7 @@ spec:
       env:
         - { name: BIND_ADDR, value: "127.0.0.1:7002" }
         - { name: TUNNEL_BIND_ADDR, value: "127.0.0.1:7100" }
+        - { name: TLS_ASK_BIND_ADDR, value: "127.0.0.1:7005" }
         - name: IDENTITY_INTERNAL_TOKEN
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: IDENTITY_INTERNAL_TOKEN } }
         - name: DEVSERVER_ENTRY_VERIFYING_KEYS
@@ -181,13 +185,14 @@ spec:
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: DEVSERVER_ADMISSION_VERIFYING_KEYS } }
         - name: DEVSERVER_PROXY_TOKEN
           valueFrom: { secretKeyRef: { name: gateway-secrets, key: DEVSERVER_PROXY_TOKEN } }
-        - { name: DEVSERVER_TUNNEL_ORIGIN, value: "http://proxy.localtest.me" }
-        - { name: DEVSERVER_PROXY_BASE_URL, value: "http://p1.proxy.localtest.me" }
-        - { name: DASHBOARD_URL, value: "http://gw.localtest.me/workspaces" }
+        - { name: DEVSERVER_TUNNEL_ORIGIN, value: "https://proxy.localtest.me" }
+        - { name: DEVSERVER_PROXY_BASE_URL, value: "https://p1.proxy.localtest.me" }
+        - { name: DASHBOARD_URL, value: "https://gw.localtest.me/workspaces" }
         - { name: IDENTITY_URL, value: "http://127.0.0.1:7004" }
-        - { name: IDENTITY_PUBLIC_ORIGIN, value: "http://gw.localtest.me" }
+        - { name: IDENTITY_PUBLIC_ORIGIN, value: "https://gw.localtest.me" }
         - { name: DEVSERVER_CONTROL_URL, value: "http://127.0.0.1:7101" }
         - { name: DEVSERVER_PROXY_ID, value: "p1" }
+        - { name: FORWARDED_PROTO, value: "https" }
       readinessProbe:
         # The proxy gates health on the apex Host (the
         # DEVSERVER_TUNNEL_ORIGIN host), so the probe must send it.
@@ -198,7 +203,108 @@ spec:
             - { name: Host, value: "proxy.localtest.me" }
         initialDelaySeconds: 5
         periodSeconds: 5
+
+    # --- caddy (:80 / :443 local TLS edge using Caddy's local CA) -----------
+    - name: caddy
+      image: caddy:2.11.9-alpine
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-ec"]
+      args:
+        - |
+          umask 077
+          cat <<'EOF' > /tmp/Caddyfile
+          {
+          	admin off
+          	local_certs
+          	key_type p384
+          	on_demand_tls {
+          		ask http://127.0.0.1:7005/tls-ask
+          	}
+          	servers {
+          		protocols h1 h2
+          		timeouts {
+          			read_body_idle 1m
+          			read_header 30s
+          			idle 5m
+          		}
+          	}
+          }
+
+          (chan_tls) {
+          	protocols tls1.3
+          	curves x25519mlkem768 x25519 secp384r1 secp256r1
+          }
+
+          (chan_headers) {
+          	header >Strict-Transport-Security "max-age=31536000"
+          }
+
+          gw.localtest.me {
+          	tls {
+          		import chan_tls
+          	}
+          	import chan_headers
+          	reverse_proxy 127.0.0.1:7000 {
+          		header_up -Forwarded
+          	}
+          }
+
+          proxy.localtest.me {
+          	tls {
+          		import chan_tls
+          	}
+          	import chan_headers
+          	@tunnel {
+          		method POST
+          		path /v1/tunnel
+          	}
+          	handle @tunnel {
+          		timeouts {
+          			read_timeout 0
+          			write_timeout 0
+          		}
+          		reverse_proxy 127.0.0.1:7100 {
+          			flush_interval -1
+          			header_up -Forwarded
+          			transport http {
+          				versions h2c
+          				read_timeout 0
+          				write_timeout 0
+          			}
+          		}
+          	}
+          	@readyz path /readyz /readyz/*
+          	handle @readyz {
+          		respond 404
+          	}
+          	handle {
+          		reverse_proxy 127.0.0.1:7002 {
+          			header_up -Forwarded
+          		}
+          	}
+          }
+
+          *.p1.proxy.localtest.me {
+          	tls {
+          		import chan_tls
+          		on_demand
+          	}
+          	import chan_headers
+          	reverse_proxy 127.0.0.1:7002 {
+          		flush_interval -1
+          		header_up -Forwarded
+          	}
+          }
+          EOF
+          exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+      volumeMounts:
+        - { name: caddy-data, mountPath: /data }
+        - { name: caddy-config, mountPath: /config }
   volumes:
-    # Ephemeral DB: this pod is for health validation, not durable state.
+    # Ephemeral DB and local CA state: this pod is for validation, not durable state.
     - name: pgdata
+      emptyDir: {}
+    - name: caddy-data
+      emptyDir: {}
+    - name: caddy-config
       emptyDir: {}
