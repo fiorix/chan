@@ -21,6 +21,11 @@
   // formatting click extends the expanded state (the toolbar keeps
   // capturing the cursor while clicked).
   //
+  // Docked, it is a row of a touch keyboard's bar instead: always shown and
+  // open, sized for a finger, with no Aa pill and no hover states. In source
+  // mode only the mode switch shows, as the formatting acts on the rendered
+  // editor.
+  //
   // The component reads back active-mark state from the Wysiwyg ref
   // (passed through `wysiwyg`) and re-runs every time `selVer` ticks
   // up. Owner re-emits selVer from the editor's selectionChange
@@ -50,6 +55,7 @@
     mode,
     onModeToggle,
     image = true,
+    docked = false,
   }: {
     /// Live Wysiwyg ref. May be undefined during the first render
     /// pass before bind:this resolves; the buttons no-op until it's
@@ -76,6 +82,9 @@
     /// Whether the row offers image insertion. The Rich Prompt's toolbar
     /// leaves it out: a prompt takes images by paste.
     image?: boolean;
+    /// Whether the toolbar is a row of a touch keyboard's bar rather than
+    /// a pill floating over the editor.
+    docked?: boolean;
   } = $props();
 
   // Expanded vs collapsed pill. Hover or focus expand; a debounced
@@ -92,6 +101,8 @@
   const IDLE_HIDE_MS = 3000;
   let expanded = $state(false);
   let visible = $state(false);
+  // Docked, the formatting row is always out, except in source mode.
+  const open = $derived(expanded || (docked && mode !== "source"));
   let clickPinned = $state(false);
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -124,7 +135,7 @@
 
   function scheduleHide(): void {
     cancelHide();
-    if (mode === "source") return;
+    if (mode === "source" || docked) return;
     hideTimer = setTimeout(() => {
       hideTimer = null;
       // Keep the toolbar visible while the user is actively
@@ -224,6 +235,15 @@
   function onBlockKindChange(e: Event): void {
     const v = (e.currentTarget as HTMLSelectElement).value as BlockKind;
     wysiwyg?.setBlockKind(v);
+    // A touch picker takes the keyboard's place; give the text back to it.
+    if (docked) wysiwyg?.focus();
+  }
+
+  // A tap on a docked control must not take focus from the text, or the
+  // keyboard drops under the finger. The block picker is the exception: it
+  // opens by taking focus.
+  function keepTextFocus(e: PointerEvent): void {
+    if (!(e.target instanceof Element && e.target.closest("select"))) e.preventDefault();
   }
 
   // The tooltip of a button whose action the editor binds to a chord: its
@@ -256,8 +276,10 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="style-toolbar floating"
-  class:expanded
+  class="style-toolbar"
+  class:floating={!docked}
+  class:docked
+  class:expanded={open}
   class:hidden={!visible}
   class:disabled
   role="toolbar"
@@ -265,6 +287,7 @@
   aria-label="Style toolbar"
   onmouseleave={onLeave}
   onfocusout={onFocusOut}
+  onpointerdown={docked ? keepTextFocus : undefined}
 >
   <!-- Expand trigger scoped to the Aa pill + the formatting row.
        Hovering the trailing mode button (rendered as a sibling
@@ -280,16 +303,18 @@
     onmouseenter={onEnter}
     onfocusin={onFocusIn}
   >
-  <button
-    type="button"
-    class="pill"
-    aria-expanded={expanded}
-    aria-label="formatting"
-    onmousedown={(e) => e.preventDefault()}
-  >Aa</button>
-  {#if expanded}
+  {#if !docked}
+    <button
+      type="button"
+      class="pill"
+      aria-expanded={expanded}
+      aria-label="formatting"
+      onmousedown={(e) => e.preventDefault()}
+    >Aa</button>
+  {/if}
+  {#if open}
     <div class="fbtn-row">
-    <span class="vsep" aria-hidden="true"></span>
+    {#if !docked}<span class="vsep" aria-hidden="true"></span>{/if}
     <select
       class="block-kind"
       value={blockKind}
@@ -414,7 +439,7 @@
          still needs a way back to wysiwyg without hover-expanding
          a toolbar that's mostly irrelevant. Also bypasses the
          `disabled` dim for the same reason. -->
-    <span class="vsep mode-sep" aria-hidden="true"></span>
+    {#if open || !docked}<span class="vsep mode-sep" aria-hidden="true"></span>{/if}
     <button
       class="fbtn mode"
       title={mode === "wysiwyg" ? "show source" : "show rendered"}
@@ -469,9 +494,36 @@
     left: 8px;
     z-index: 30;
   }
-  .style-toolbar:hover {
+  .style-toolbar.floating:hover {
     transform: scale(1.02);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  }
+  /* Docked: a row of the keyboard bar, which draws the chrome. Controls
+     match the terminal key bar's keys in size; the block picker's text is
+     16px so iOS does not zoom the page when it opens. */
+  .style-toolbar.docked {
+    --toolbar-control-h: 30px;
+    --toolbar-control-min-w: 34px;
+    --toolbar-control-radius: 6px;
+
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    transition: none;
+  }
+  .style-toolbar.docked .expand-zone {
+    flex: 0 1 auto;
+  }
+  .style-toolbar.docked .fbtn {
+    touch-action: manipulation;
+  }
+  .style-toolbar.docked .block-kind {
+    font-size: 16px;
   }
   .style-toolbar.disabled .fbtn:not(.mode),
   .style-toolbar.disabled .block-kind {
@@ -601,7 +653,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .style-toolbar,
-    .style-toolbar:hover {
+    .style-toolbar.floating:hover {
       transition: none;
       transform: none;
     }

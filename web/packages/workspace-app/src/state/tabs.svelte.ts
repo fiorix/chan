@@ -49,6 +49,7 @@ import {
   type SerializedKeyboardProtocolState,
   type TerminalKeyboardProtocolState,
 } from "../terminal/keymap";
+import { isMobileTouchHost } from "../terminal/mobileKeyboard";
 import type { SubmitAgent } from "../terminal/submitMode";
 import { notify, statusShows } from "./notify.svelte";
 import {
@@ -177,6 +178,15 @@ export function tabHasStyleToolbar(
   return tab.mode === "wysiwyg" ||
     (tab.mode === "source" &&
       (tab.fileKind !== "text" || isJson(tab.path) || isCsv(tab.path)));
+}
+
+/// Whether the tab shows its style toolbar: the user's choice when they
+/// made one, else this device's default, which is on for a phone or tablet,
+/// where the toolbar stands in for the keyboard's own bar, and off elsewhere.
+export function styleToolbarShown(
+  tab: Pick<FileTab, "path" | "fileKind" | "mode" | "styleToolbarOpen">,
+): boolean {
+  return tabHasStyleToolbar(tab) && (tab.styleToolbarOpen ?? isMobileTouchHost());
 }
 
 /// Per-tab find-on-page state. Lives only while the bar is open
@@ -447,11 +457,10 @@ export type FileTab = {
   /// Whether the floating style toolbar (top-left of the editor
   /// canvas) is mounted for this tab. The user's explicit show /
   /// hide preference from the tab menu (a layer above the hover-
-  /// to-expand behavior). Defaults false so new tabs open with a
-  /// clean canvas; users opt the toolbar in from the tab menu.
-  /// Per-tab so a "reading" tab can keep the chrome hidden while an
-  /// adjacent editing tab shows it.
-  styleToolbarOpen: boolean;
+  /// to-expand behavior), or null until they make one: the device's
+  /// default then decides (`styleToolbarShown`). Per-tab so a "reading"
+  /// tab can keep the chrome hidden while an adjacent editing tab shows it.
+  styleToolbarOpen: boolean | null;
   /// Per-tab find-on-page state. Undefined until the first
   /// app.find.open command lands on the tab so tabs that never
   /// use Find stay free of the extra object. Persists across the
@@ -3919,7 +3928,7 @@ export async function openInPane(
     slidePreview: { open: false, index: 0, mode: "preview" },
     readMode: false,
     fsWritable: true,
-    styleToolbarOpen: false,
+    styleToolbarOpen: null,
     syntaxHighlight: true,
     highlightTrailingWhitespace: false,
     codeBlocksCollapsed: false,
@@ -7159,11 +7168,10 @@ export type SerTab = {
   sp?: number;
   /// Slides preview mode. Omitted for regular preview.
   spm?: "p";
-  /// Style toolbar visibility. Default is "hidden" for new tabs;
-  /// we only emit `s: 1` when the user explicitly enabled it so
-  /// the common case keeps the hash short. Restores without the
-  /// field land on the default.
-  s?: 1;
+  /// Style toolbar visibility the user chose: `1` shown, `0` hidden.
+  /// Omitted until they choose, so a restore lands on the restoring
+  /// device's default.
+  s?: 0 | 1;
   /// User-toggled read mode. Default is write; we only emit
   /// `r: 1` when the user explicitly flipped a tab into read
   /// mode so the common case keeps the hash short. fsWritable
@@ -7862,7 +7870,7 @@ function serializeTab(
     ...(slidePreview?.open && slidePreview.mode === "play"
       ? { spm: "p" as const }
       : {}),
-    ...(t.styleToolbarOpen ? { s: 1 as const } : {}),
+    ...(t.styleToolbarOpen === null ? {} : { s: t.styleToolbarOpen ? (1 as const) : (0 as const) }),
     ...(t.readMode ? { r: 1 as const } : {}),
     ...(t.syntaxHighlight ? {} : { h: 0 as const }),
     ...(t.inspectorWidth && t.inspectorWidth > 0
@@ -8406,8 +8414,8 @@ function restoreFileTabFromSer(sertab: SerTab): FileTab {
     // false, so we don't need to fake it here).
     readMode: sertab.r === 1,
     fsWritable: true,
-    // Absent means default-off; `s: 1` means the style toolbar is on.
-    styleToolbarOpen: sertab.s === 1,
+    // Absent means the device's default; `s: 1` shown, `s: 0` hidden.
+    styleToolbarOpen: sertab.s === 1 ? true : sertab.s === 0 ? false : null,
     // Default-on. `h: 0` in the hash means user disabled
     // highlight on this tab; any other value (absent / 1)
     // restores to default-on.

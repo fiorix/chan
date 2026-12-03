@@ -3258,3 +3258,89 @@ describe("document save notices", () => {
     expect(target.querySelector(".editor-toolbar .error")).toBeNull();
   });
 });
+
+describe("the keyboard bar on a touch host", () => {
+  const IPHONE_UA =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+
+  function keyboardBar(target: HTMLElement): HTMLElement | null {
+    return target.querySelector<HTMLElement>(".mobile-editor-bar");
+  }
+
+  function hideKey(target: HTMLElement): HTMLButtonElement {
+    return keyboardBar(target)!.querySelector<HTMLButtonElement>('button[aria-label="Hide keyboard"]')!;
+  }
+
+  /// A finger's tap on the text: the touch, the focus it gives, the click.
+  async function tapText(target: HTMLElement): Promise<void> {
+    const content = target.querySelector<HTMLElement>(".cm-content")!;
+    const down = new Event("pointerdown", { bubbles: true, cancelable: true });
+    Object.defineProperty(down, "pointerType", { value: "touch" });
+    content.dispatchEvent(down);
+    editorView(target).focus();
+    content.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    await settle(2);
+  }
+
+  test("docks the style toolbar over the keyboard while the text has focus, by default", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: null }));
+    const { target } = await render(tab);
+    const host = target.querySelector<HTMLElement>(".editor-host")!;
+    expect(target.querySelector(".style-toolbar"), "nothing floats over the text").toBeNull();
+    expect(host.style.getPropertyValue("--editor-top-pad")).toBe("0.5rem");
+    editorView(target).focus();
+    await settle(2);
+    expect(keyboardBar(target), "focus the editor takes raises no keyboard").toBeNull();
+
+    const statusPill = target.querySelector<HTMLElement>(".wiki-statusbar")!;
+    expect(statusPill.parentElement!.classList.contains("aside")).toBe(false);
+
+    await tapText(target);
+    expect(statusPill.isConnected, "the status pill stays mounted").toBe(true);
+    expect(statusPill.parentElement!.classList.contains("aside"), "and steps aside for the bar").toBe(true);
+    const toolbar = keyboardBar(target)!.querySelector<HTMLElement>(".style-toolbar.docked")!;
+    expect(toolbar.querySelector(".pill"), "no Aa pill to open it").toBeNull();
+    const bold = toolbar.querySelector<HTMLButtonElement>('button[aria-label="bold"]')!;
+    const press = new Event("pointerdown", { bubbles: true, cancelable: true });
+    bold.dispatchEvent(press);
+    expect(press.defaultPrevented, "a tap keeps the keyboard").toBe(true);
+    expect(toolbar.querySelector(".fbtn.mode")?.textContent).toBe("</>");
+
+    hideKey(target).click();
+    await settle(2);
+    expect(editorView(target).hasFocus).toBe(false);
+    expect(keyboardBar(target)).toBeNull();
+    expect(statusPill.parentElement!.classList.contains("aside")).toBe(false);
+  });
+
+  test("keeps only the hide key when the style toolbar is turned off", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: false }));
+    const { target } = await render(tab);
+    await tapText(target);
+
+    expect(keyboardBar(target)!.querySelector(".style-toolbar")).toBeNull();
+    expect(hideKey(target)).not.toBeNull();
+  });
+
+  test("docks only the mode switch in source mode", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ mode: "source", styleToolbarOpen: null }));
+    const { target } = await render(tab);
+    await tapText(target);
+
+    const toolbar = keyboardBar(target)!.querySelector<HTMLElement>(".style-toolbar.docked")!;
+    expect(toolbar.querySelector(".fbtn-row")).toBeNull();
+    expect(toolbar.querySelector(".fbtn.mode")?.textContent).toBe("¶");
+  });
+
+  test("is not drawn on a desktop, where a shown toolbar floats", async () => {
+    const tab = seat(fileTab({ styleToolbarOpen: true }));
+    const { target } = await render(tab);
+    await tapText(target);
+
+    expect(keyboardBar(target)).toBeNull();
+    expect(target.querySelector(".style-toolbar.floating")).not.toBeNull();
+  });
+});

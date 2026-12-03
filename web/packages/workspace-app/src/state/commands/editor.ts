@@ -45,6 +45,7 @@ import {
   setTabInspectorOpen,
   setTabOutlineOpen,
   setTabStyleToolbarOpen,
+  styleToolbarShown,
   setTabSyntaxHighlight,
   tabHasOutline,
   tabHasStyleToolbar,
@@ -318,8 +319,8 @@ registerCommands([
       return onSurface(ctx, "file") && tab !== null && tabHasStyleToolbar(tab);
     },
     unavailableReason: () => "Needs a Markdown file",
-    state: fileState((tab) => tab.styleToolbarOpen),
-    run: onFile((tab) => setTabStyleToolbarOpen(tab, !tab.styleToolbarOpen)),
+    state: fileState((tab) => styleToolbarShown(tab)),
+    run: onFile((tab) => setTabStyleToolbarOpen(tab, !styleToolbarShown(tab))),
   },
   {
     id: "app.editor.copyPath",

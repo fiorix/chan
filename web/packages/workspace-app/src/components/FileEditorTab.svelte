@@ -69,6 +69,8 @@
   import InspectorActionPill, { type InspectorAction } from "./InspectorActionPill.svelte";
   import { displayPath, isDraftClientPath } from "../api/fileIdentity";
   import StyleToolbar from "./StyleToolbar.svelte";
+  import MobileEditorBar from "./MobileEditorBar.svelte";
+  import { isMobileTouchHost } from "../terminal/mobileKeyboard";
   import { clampMenu } from "./menuClamp";
   import { menuEscape } from "./menuEscape";
   import { portal } from "./portal";
@@ -104,6 +106,7 @@
     setTabSlidePreviewIndex,
     setTabSlidePreviewMode,
     setTabSlidePreviewOpen,
+    styleToolbarShown,
     tabHasOutline,
     tabHasStyleToolbar,
     type FileTab,
@@ -203,6 +206,46 @@
     focused?: boolean;
   } = $props();
   let editorTabEl: HTMLDivElement | undefined = $state();
+
+  // On a phone or tablet the style toolbar rides the keyboard: it docks in
+  // the bar over it while the text has focus, where the system's own bar is
+  // hidden. Elsewhere it floats over the editor's top corner.
+  const touchHost = isMobileTouchHost();
+  const floatingToolbar = $derived(!touchHost && styleToolbarShown(tab));
+  // The touch keyboard is up for this editor once a tap lands in its focused
+  // text: focus the editor takes on its own, as when a file opens, raises no
+  // keyboard on a phone. It is down once focus leaves the text and the bar
+  // that formats it, whose block picker takes focus to open.
+  let keyboardUp = $state(false);
+  function within(el: EventTarget | null, selector: string): boolean {
+    return el instanceof Element && editorTabEl?.contains(el) === true && el.closest(selector) !== null;
+  }
+  $effect(() => {
+    const el = editorTabEl;
+    if (!touchHost || !el) return;
+    let touch = false;
+    const onPointerDown = (e: PointerEvent): void => {
+      touch = e.pointerType === "touch";
+    };
+    const onClick = (e: MouseEvent): void => {
+      if (touch && within(e.target, ".cm-editor") && within(document.activeElement, ".cm-editor")) keyboardUp = true;
+    };
+    const onFocusOut = (e: FocusEvent): void => {
+      if (!within(e.relatedTarget, ".cm-editor, .mobile-editor-bar")) keyboardUp = false;
+    };
+    el.addEventListener("pointerdown", onPointerDown, true);
+    el.addEventListener("click", onClick, true);
+    el.addEventListener("focusout", onFocusOut);
+    return () => {
+      el.removeEventListener("pointerdown", onPointerDown, true);
+      el.removeEventListener("click", onClick, true);
+      el.removeEventListener("focusout", onFocusOut);
+    };
+  });
+  function hideKeyboard(): void {
+    keyboardUp = false;
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }
 
   // Editor refs so the outline can jump by line in either mode, and so
   // the toolbar can call into the Wysiwyg formatting API.
@@ -1536,7 +1579,7 @@
             role="menuitemcheckbox"
             aria-checked={styleToolbarChecked}
             onclick={() => {
-              setTabStyleToolbarOpen(tab, !tab.styleToolbarOpen);
+              setTabStyleToolbarOpen(tab, !styleToolbarShown(tab));
               closeTabMenu();
               focusActiveEditor();
             }}
@@ -1732,7 +1775,7 @@
            top-right of the same canvas. -->
       <div
         class="editor-host"
-        style:--editor-top-pad={tab.styleToolbarOpen ? "2.5rem" : "0.5rem"}
+        style:--editor-top-pad={floatingToolbar ? "2.5rem" : "0.5rem"}
         oncontextmenu={onEditorContext}
         onkeydowncapture={onSlideShortcutKeydown}
         role="presentation"
@@ -1774,7 +1817,7 @@
             else openGraphForMention(`@@${args.name}`, args.name);
           }}
         />
-        {#if tab.styleToolbarOpen && tabHasStyleToolbar(tab)}
+        {#if floatingToolbar}
           <!-- Parity with the team-work toolbar: separator +
                rendered/source toggle next to the formatting
                buttons. `mode` + `onModeToggle` pass through to the
@@ -1846,7 +1889,7 @@
            Wysiwyg view. -->
       <div
         class="editor-host"
-        style:--editor-top-pad={tab.styleToolbarOpen && tabHasStyleToolbar(tab) ? "2.5rem" : null}
+        style:--editor-top-pad={floatingToolbar ? "2.5rem" : null}
         oncontextmenu={onEditorContext}
         onkeydowncapture={onSlideShortcutKeydown}
         role="presentation"
@@ -1864,7 +1907,7 @@
           initialCaret={tab.caret ?? null}
           onCaretChange={(from, to) => setTabCaret(tab, from, to)}
         />
-        {#if tab.styleToolbarOpen && tabHasStyleToolbar(tab)}
+        {#if floatingToolbar}
           <!-- Also mount the StyleToolbar in source mode so the
                rendered/source toggle stays reachable from inside
                source mode. `disabled` is on (the formatting row
@@ -1928,12 +1971,42 @@
     {/if}
     </div>
     {#if tab.mode === "wysiwyg"}
-      <WikiStatusBar
-        path={tab.path}
-        content={tab.content}
-        fsWritable={tab.fsWritable}
-        bind:readMode={() => tab.readMode, (on) => setTabReadMode(tab, on)}
-      />
+      <!-- The status pill floats over the editor's bottom edge, where the
+           keyboard bar sits while it is up; it steps aside meanwhile, and
+           stays mounted so its backlinks count is not fetched again. -->
+      <div class="status-slot" class:aside={keyboardUp}>
+        <WikiStatusBar
+          path={tab.path}
+          content={tab.content}
+          fsWritable={tab.fsWritable}
+          bind:readMode={() => tab.readMode, (on) => setTabReadMode(tab, on)}
+        />
+      </div>
+    {/if}
+    {#if keyboardUp}
+      <MobileEditorBar onHideKeyboard={hideKeyboard}>
+        {#if styleToolbarShown(tab)}
+          {#if tab.mode === "wysiwyg"}
+            <StyleToolbar
+              docked
+              wysiwyg={wysiwygRef}
+              selVer={selVer}
+              disabled={readOnly}
+              mode="wysiwyg"
+              onModeToggle={hasRenderedMode ? () => doToggleMode() : undefined}
+            />
+          {:else}
+            <StyleToolbar
+              docked
+              wysiwyg={undefined}
+              selVer={selVer}
+              disabled={true}
+              mode="source"
+              onModeToggle={() => doToggleMode()}
+            />
+          {/if}
+        {/if}
+      </MobileEditorBar>
     {/if}
   {/if}
 </div>
@@ -2313,6 +2386,12 @@
      relative establishes the toolbar's containing block; flex:1 +
      min-height:0 lets the editor inside take its full slot in the
      surrounding flex row. */
+  .status-slot {
+    display: contents;
+  }
+  .status-slot.aside {
+    display: none;
+  }
   .editor-host {
     position: relative;
     flex: 1;

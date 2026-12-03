@@ -25,9 +25,11 @@ import { sessionWindowId } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { __testSetBootstrapHydrated, onWatchEvent, refreshTree, refreshWorkspace } from "./store.svelte";
-import { layout, openInActivePane, openInPane, restoreLayout, serializeLayout, setTabStyleToolbarOpen, type FileTab, type LeafNode } from "./tabs.svelte";
+import { layout, openInActivePane, openInPane, restoreLayout, serializeLayout, setTabStyleToolbarOpen, styleToolbarShown, type FileTab, type LeafNode, type SerTab } from "./tabs.svelte";
 
 const PANE = "editor-cards-pane";
+const IPHONE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const README = "# Readme\n\nSome text.\n";
 const DECK = "---\nchan:\n  kind: slides\n---\n\n# One\n";
 const ORIGINAL_WIDTH = window.innerWidth;
@@ -196,5 +198,65 @@ describe("a restored editor tab", () => {
     await restoreLayout({ k: "l", f: 1, t: [{ p: "board.excalidraw", m: "canvas", a: 1, ol: 1 }] });
     await settle();
     expect(cards(fileNamed("board.excalidraw"))).toEqual({ outline: false, details: false });
+  });
+});
+
+describe("the style toolbar", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function onPhone(): void {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+  }
+
+  /// The saved tabs, by path.
+  function savedTabs(): Record<string, SerTab> {
+    const saved = serializeLayout();
+    expect(saved?.k).toBe("l");
+    const tabs = saved && saved.k === "l" ? saved.t : [];
+    return Object.fromEntries(tabs.map((t) => [t.p, t]));
+  }
+
+  test.each([
+    ["off on a desktop", false],
+    ["on on a phone", true],
+  ])("is %s for a new tab", async (_label, phone) => {
+    if (phone) onPhone();
+    await openInActivePane("README.md");
+    await settle();
+    expect(readme().styleToolbarOpen).toBeNull();
+    expect(styleToolbarShown(readme())).toBe(phone);
+  });
+
+  test("keeps a choice through a save on a phone and a restore on a desktop, and saves no choice as none", async () => {
+    onPhone();
+    await openInActivePane("README.md");
+    await openInActivePane("deck.md");
+    await settle();
+    setTabStyleToolbarOpen(readme(), false);
+    const saved = serializeLayout()!;
+    expect(savedTabs()["README.md"]?.s).toBe(0);
+    expect(savedTabs()["deck.md"]).not.toHaveProperty("s");
+
+    vi.restoreAllMocks();
+    await restoreLayout(saved);
+    await settle();
+    expect(styleToolbarShown(readme())).toBe(false);
+    expect(fileNamed("deck.md").styleToolbarOpen).toBeNull();
+    setTabStyleToolbarOpen(fileNamed("deck.md"), true);
+    expect(savedTabs()["deck.md"]?.s).toBe(1);
+  });
+
+  test.each([
+    ["no choice, on a phone", {}, true, true],
+    ["no choice, on a desktop", {}, false, false],
+    ["shown, on a desktop", { s: 1 as const }, false, true],
+    ["hidden, on a phone", { s: 0 as const }, true, false],
+  ])("restores a tab saved with %s", async (_label, bits, phone, shown) => {
+    if (phone) onPhone();
+    await restoreLayout({ k: "l", f: 1, t: [{ p: "README.md", m: "wysiwyg", a: 1, ...bits }] });
+    await settle();
+    expect(styleToolbarShown(readme())).toBe(shown);
   });
 });
