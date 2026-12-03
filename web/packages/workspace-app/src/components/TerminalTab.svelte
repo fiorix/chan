@@ -178,6 +178,7 @@
   import { FindAnnouncer } from "../terminal/findAnnouncer";
   import { GhosttyViewportController } from "../terminal/ghosttyViewport";
   import { GhosttyWheelRows, ghosttyWheelArrow } from "../terminal/ghosttyWheel";
+  import { installTerminalTouchScroll, TouchScrollRows } from "../terminal/touchScroll";
   import { Osc52Bridge } from "../terminal/osc52Bridge";
   import { DEFAULT_SECRET_MASK_SUFFIXES } from "../terminal/secretMasking";
   import { GhosttySecretMasker } from "../terminal/secretMaskingGhostty";
@@ -642,6 +643,8 @@
   let altMode = $state<LatchMode>("off");
   // Rows built up by wheel input the app owns (see handleGhosttyWheel).
   const ghosttyWheelRows = new GhosttyWheelRows();
+  // Rows built up by touch travel the app owns (see scrollByTouch).
+  const touchScrollRows = new TouchScrollRows();
   let hostResumeTimers: ReturnType<typeof setTimeout>[] = [];
   const fitFrame = createFitFrameScheduler(fitToHost);
   const trailingFit = createTrailingFitScheduler(fitToHost);
@@ -1492,6 +1495,11 @@
         onEncoded: dispatchMobileEncodedInput,
       });
       rollback.push(mobileLatchCleanup);
+      const touchScrollCleanup = installTerminalTouchScroll(host, {
+        begin: () => touchScrollRows.reset(),
+        scroll: scrollByTouch,
+      });
+      rollback.push(touchScrollCleanup);
       const ghosttyKeyParity = installGhosttyKeyParity(host, {
         terminal: ghosttyTerm,
         platform: () => ({ isMac: currentOS() === "mac", isWindows: currentOS() === "windows" }),
@@ -1548,6 +1556,7 @@
           stopPixelRatioWatch();
           primarySelectionCleanup();
           mobileLatchCleanup();
+          touchScrollCleanup();
           ghosttyKeyParity();
           removeHostListeners();
           secretMasker.dispose();
@@ -2534,29 +2543,73 @@
       }
       return true;
     }
-    const canvas = e.target as HTMLElement | null;
-    const rect = canvas?.getBoundingClientRect?.();
-    if (!rect) return false;
-    const cellW = rect.width / t.cols;
-    const cellH = rect.height / t.rows;
-    if (!(cellW > 0) || !(cellH > 0)) return false;
-    if (ghosttyWheelRows.consume(e, cellH, t.rows) === 0) return true;
-    const col = Math.min(t.cols, Math.max(1, Math.floor((e.clientX - rect.left) / cellW) + 1));
-    const row = Math.min(t.rows, Math.max(1, Math.floor((e.clientY - rect.top) / cellH) + 1));
+    const cell = canvasCell(e.target as Element | null, e.clientX, e.clientY);
+    if (!cell) return false;
+    if (ghosttyWheelRows.consume(e, cell.height, t.rows) === 0) return true;
     // Modifier bits mirror xterm/ghostty-web: shift 4, alt 8, ctrl 16.
     const mods = (e.shiftKey ? 4 : 0) + (e.altKey ? 8 : 0) + (e.ctrlKey ? 16 : 0);
-    // Wheel reports are press-only, one per event that completes a row;
-    // 64 = up, 65 = down. SGR encoding when mode 1006 is set (and by
-    // default, mirroring ghostty-web's hasSgrMouseMode fallback);
-    // legacy X10 otherwise.
-    const button = (e.deltaY < 0 ? 64 : 65) + mods;
-    if (t.getMode(1006, false)) {
-      sendUserInput(`\x1b[<${button};${col};${row}M`);
+    sendWheelReport(e.deltaY < 0, cell, mods);
+    return true;
+  }
+
+  /// Touch travel over the terminal (touchScroll.ts), positive when the
+  /// finger moves down, routed as the wheel is. Where the shell's history
+  /// scrolls, the view follows the finger through the fractional viewport.
+  /// Where the program owns the wheel, each row of travel sends one wheel
+  /// report under mouse tracking, or one up/down arrow on the alternate
+  /// screen without it, at most a screenful per move.
+  function scrollByTouch(deltaY: number, clientX: number, clientY: number): void {
+    if (!opened) return;
+    const t = opened.term;
+    const tracking = t.hasMouseTracking();
+    if (!tracking && t.buffer.active !== t.buffer.alternate) {
+      const cellHeight = t.getMetrics()?.height ?? 0;
+      if (cellHeight > 0) t.viewport.scrollBy(deltaY / cellHeight);
+      return;
+    }
+    const cell = canvasCell(host?.querySelector("canvas") ?? null, clientX, clientY);
+    if (!cell) return;
+    const rows = Math.max(-t.rows, Math.min(t.rows, touchScrollRows.consume(deltaY / cell.height)));
+    for (let i = 0; i < Math.abs(rows); i += 1) {
+      if (tracking) sendWheelReport(rows > 0, cell, 0);
+      else sendUserInput(ghosttyWheelArrow(rows > 0, t.getMode(1, false)), false, false);
+    }
+  }
+
+  /// The 1-based cell under a point on the terminal canvas, from the
+  /// canvas rect and the live grid, with the cell's height in CSS pixels;
+  /// null when the grid cannot be measured.
+  function canvasCell(
+    canvas: Element | null,
+    clientX: number,
+    clientY: number,
+  ): { col: number; row: number; height: number } | null {
+    if (!opened) return null;
+    const t = opened.term;
+    const rect = canvas?.getBoundingClientRect?.();
+    if (!rect) return null;
+    const cellW = rect.width / t.cols;
+    const cellH = rect.height / t.rows;
+    if (!(cellW > 0) || !(cellH > 0)) return null;
+    return {
+      col: Math.min(t.cols, Math.max(1, Math.floor((clientX - rect.left) / cellW) + 1)),
+      row: Math.min(t.rows, Math.max(1, Math.floor((clientY - rect.top) / cellH) + 1)),
+      height: cellH,
+    };
+  }
+
+  /// One press-only wheel report at `cell`: 64 = up, 65 = down, plus the
+  /// modifier bits. SGR encoding when mode 1006 is set; legacy X10
+  /// otherwise.
+  function sendWheelReport(up: boolean, cell: { col: number; row: number }, mods: number): void {
+    if (!opened) return;
+    const button = (up ? 64 : 65) + mods;
+    if (opened.term.getMode(1006, false)) {
+      sendUserInput(`\x1b[<${button};${cell.col};${cell.row}M`);
     } else {
       const ch = (v: number) => String.fromCharCode(Math.min(v + 32, 255));
-      sendUserInput(`\x1b[M${ch(button)}${ch(col)}${ch(row)}`, true);
+      sendUserInput(`\x1b[M${ch(button)}${ch(cell.col)}${ch(cell.row)}`, true);
     }
-    return true;
   }
 
   function adoptBroadcastGrid(): void {
