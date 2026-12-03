@@ -14,6 +14,7 @@ pub(crate) struct IosPlatform {
 impl IosPlatform {
     pub(crate) fn new(app: tauri::AppHandle) -> Self {
         crate::ios::stash_back_app(&app);
+        crate::ios::hide_keyboard_accessory_bar();
         Self { app }
     }
 }
