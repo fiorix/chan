@@ -1235,6 +1235,7 @@ mod tests {
         Arc::new(Config {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             tunnel_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls_ask_bind_addr: None,
             apex_host: "p1.proxy.chan.app".into(),
             wildcard_suffix: ".p1.proxy.chan.app".into(),
             identity_url: "http://127.0.0.1:7000/".parse().unwrap(),

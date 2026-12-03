@@ -501,6 +501,27 @@ impl Registry {
         out
     }
 
+    /// True when `user` has exactly one live workspace whose name starts with
+    /// `prefix` and carries a non-nil immutable owner id. Scans in place
+    /// without cloning or sorting so hot probes such as `/tls-ask` do not
+    /// allocate per request.
+    pub fn has_unique_workspace_prefix(&self, user: &str, prefix: &str) -> bool {
+        let g = self.inner.lock();
+        let Some(workspaces) = g.users.get(user) else {
+            return false;
+        };
+        let mut matched_owner = None;
+        for (name, entry) in workspaces {
+            if name.starts_with(prefix) {
+                if matched_owner.is_some() {
+                    return false;
+                }
+                matched_owner = Some(entry.handle.owner_user_id);
+            }
+        }
+        matched_owner.is_some_and(|owner| !owner.is_nil())
+    }
+
     /// Snapshot every registered tunnel. Sorted by `(user, workspace)`
     /// so the admin `tunnel ps` view is stable across calls.
     pub fn list_all(&self) -> Vec<TunnelInfo> {
@@ -919,5 +940,69 @@ mod tests {
         let event_debug = format!("{event:?}");
         assert!(event_debug.contains("[REDACTED]"));
         assert!(!event_debug.contains(sentinel.as_ref()));
+    }
+
+    #[tokio::test]
+    async fn has_unique_workspace_prefix_requires_unique_non_nil_owner() {
+        let reg = Registry::new();
+        let owner = Uuid::new_v4();
+        let _unique = reg
+            .register_authorized_with_id_and_cap(
+                Arc::from("alice"),
+                Arc::from("0123456789ab0001"),
+                None,
+                None,
+                Uuid::new_v4(),
+                owner,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+        let _nil_owner = reg
+            .register_authorized_with_id_and_cap(
+                Arc::from("alice"),
+                Arc::from("fedcba9876540001"),
+                None,
+                None,
+                Uuid::new_v4(),
+                Uuid::nil(),
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+        let _amb1 = reg
+            .register_authorized_with_id_and_cap(
+                Arc::from("alice"),
+                Arc::from("aaaaaaaaaaaa0001"),
+                None,
+                None,
+                Uuid::new_v4(),
+                owner,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+        let _amb2 = reg
+            .register_authorized_with_id_and_cap(
+                Arc::from("alice"),
+                Arc::from("aaaaaaaaaaaa0002"),
+                None,
+                None,
+                Uuid::new_v4(),
+                owner,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+
+        assert!(reg.has_unique_workspace_prefix("alice", "0123456789ab"));
+        assert!(!reg.has_unique_workspace_prefix("alice", "fedcba987654"));
+        assert!(!reg.has_unique_workspace_prefix("alice", "aaaaaaaaaaaa"));
+        assert!(!reg.has_unique_workspace_prefix("alice", "ffffffffffff"));
+        assert!(!reg.has_unique_workspace_prefix("bob", "0123456789ab"));
     }
 }

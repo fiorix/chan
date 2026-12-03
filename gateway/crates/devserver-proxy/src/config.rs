@@ -29,13 +29,18 @@ pub const TRANSFER_ROUTE_TIMEOUT: std::time::Duration =
 #[derive(Clone)]
 pub struct Config {
     /// Public listener (tunnel-origin host + node wildcard, e.g.
-    /// `proxy.example.com` + `*.p1.proxy.example.com`). Behind nginx + TLS.
+    /// `proxy.example.com` + `*.p1.proxy.example.com`). Behind a TLS edge.
     pub bind_addr: SocketAddr,
-    /// Tunnel listener (apex `/v1/tunnel`). h2c behind nginx
-    /// `grpc_pass`; `chan devserver` instances dial the tunnel ingress
+    /// Tunnel listener (apex `/v1/tunnel`). h2c behind a TLS edge;
+    /// `chan devserver` instances dial the tunnel ingress
     /// (e.g. `https://proxy.example.com/v1/tunnel`) over h2/TLS, terminated
-    /// at nginx and forwarded here cleartext.
+    /// at the edge and forwarded here cleartext.
     pub tunnel_bind_addr: SocketAddr,
+    /// Optional internal on-demand TLS admission listener (`GET /tls-ask`).
+    /// Disabled when unset; when set, runs on its own listener and answers
+    /// `200 OK` only for exact `{user}--{disc}` hostnames with a live tunnel
+    /// while the proxy is `FleetReady`.
+    pub tls_ask_bind_addr: Option<SocketAddr>,
     /// Hostname of `DEVSERVER_TUNNEL_ORIGIN` (e.g. `proxy.example.com`).
     /// Distinguishes health/readiness from the wildcard reverse-proxy
     /// surface in the Host-keyed router.
@@ -127,6 +132,14 @@ impl Config {
             .context("TUNNEL_BIND_ADDR must be host:port")?;
         gateway_common::internal_transport::require_protected_listener(
             "TUNNEL_BIND_ADDR",
+            tunnel_bind_addr,
+        )?;
+        let transport_mode = std::env::var("CHAN_GATEWAY_INTERNAL_TRANSPORT").ok();
+        let tls_ask_raw = std::env::var("TLS_ASK_BIND_ADDR").ok();
+        let tls_ask_bind_addr = parse_optional_tls_ask_bind_addr(
+            tls_ask_raw.as_deref(),
+            transport_mode.as_deref(),
+            bind_addr,
             tunnel_bind_addr,
         )?;
 
@@ -271,6 +284,7 @@ impl Config {
         Ok(Self {
             bind_addr,
             tunnel_bind_addr,
+            tls_ask_bind_addr,
             apex_host,
             wildcard_suffix,
             identity_url,
@@ -447,6 +461,33 @@ fn parse_byte_cap(name: &str, default: Option<usize>) -> anyhow::Result<Option<u
     }
 }
 
+fn parse_optional_tls_ask_bind_addr(
+    raw: Option<&str>,
+    transport_mode: Option<&str>,
+    bind_addr: SocketAddr,
+    tunnel_bind_addr: SocketAddr,
+) -> anyhow::Result<Option<SocketAddr>> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = raw.parse().context("TLS_ASK_BIND_ADDR must be host:port")?;
+    gateway_common::internal_transport::require_protected_listener_with_mode(
+        "TLS_ASK_BIND_ADDR",
+        addr,
+        transport_mode,
+    )?;
+    if listeners_collide(addr, bind_addr) || listeners_collide(addr, tunnel_bind_addr) {
+        anyhow::bail!("TLS_ASK_BIND_ADDR must not collide with BIND_ADDR or TUNNEL_BIND_ADDR");
+    }
+    Ok(Some(addr))
+}
+
+fn listeners_collide(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() != 0
+        && a.port() == b.port()
+        && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 fn validate_session_lifetime_secs(value: usize) -> anyhow::Result<usize> {
     if value > MAX_SESSION_LIFETIME_SECS {
         anyhow::bail!("SESSION_LIFETIME_SECS must be at most {MAX_SESSION_LIFETIME_SECS}");
@@ -462,6 +503,7 @@ mod tests {
         Config {
             bind_addr: "127.0.0.1:7002".parse().unwrap(),
             tunnel_bind_addr: "127.0.0.1:7100".parse().unwrap(),
+            tls_ask_bind_addr: None,
             apex_host: "p1.proxy.chan.app".into(),
             wildcard_suffix: ".p1.proxy.chan.app".into(),
             identity_url: "http://127.0.0.1:7000/".parse().unwrap(),
@@ -654,5 +696,67 @@ mod tests {
         // Underscores aren't legal DNS hostname chars and are not in
         // the username alphabet either.
         assert_eq!(c.parse_wildcard_host("a_b.p1.proxy.chan.app"), None);
+    }
+
+    #[test]
+    fn tls_ask_bind_addr_is_optional_and_protected() {
+        let public: SocketAddr = "127.0.0.1:7002".parse().unwrap();
+        let tunnel: SocketAddr = "127.0.0.1:7100".parse().unwrap();
+
+        assert_eq!(
+            parse_optional_tls_ask_bind_addr(None, None, public, tunnel).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_tls_ask_bind_addr(Some("   "), None, public, tunnel).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_tls_ask_bind_addr(Some("127.0.0.1:7005"), None, public, tunnel).unwrap(),
+            Some("127.0.0.1:7005".parse().unwrap())
+        );
+        assert!(
+            parse_optional_tls_ask_bind_addr(Some("0.0.0.0:7005"), None, public, tunnel).is_err()
+        );
+        assert_eq!(
+            parse_optional_tls_ask_bind_addr(
+                Some("0.0.0.0:7005"),
+                Some(gateway_common::internal_transport::PROTECTED_OVERLAY),
+                public,
+                tunnel,
+            )
+            .unwrap(),
+            Some("0.0.0.0:7005".parse().unwrap())
+        );
+        assert!(
+            parse_optional_tls_ask_bind_addr(Some("127.0.0.1:7002"), None, public, tunnel).is_err()
+        );
+        assert!(
+            parse_optional_tls_ask_bind_addr(Some("127.0.0.1:7100"), None, public, tunnel).is_err()
+        );
+        assert!(parse_optional_tls_ask_bind_addr(
+            Some("0.0.0.0:7002"),
+            Some(gateway_common::internal_transport::PROTECTED_OVERLAY),
+            public,
+            tunnel,
+        )
+        .is_err());
+        assert!(parse_optional_tls_ask_bind_addr(
+            Some("[::]:7002"),
+            Some(gateway_common::internal_transport::PROTECTED_OVERLAY),
+            public,
+            tunnel,
+        )
+        .is_err());
+        assert!(parse_optional_tls_ask_bind_addr(
+            Some("[::1]:7002"),
+            Some(gateway_common::internal_transport::PROTECTED_OVERLAY),
+            "0.0.0.0:7002".parse().unwrap(),
+            tunnel,
+        )
+        .is_err());
+        assert!(
+            parse_optional_tls_ask_bind_addr(Some("not-a-socket"), None, public, tunnel).is_err()
+        );
     }
 }

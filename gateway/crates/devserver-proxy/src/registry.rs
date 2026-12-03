@@ -79,6 +79,13 @@ impl Registry {
         Some((devserver_id, entry))
     }
 
+    /// True when `username` has a unique live devserver whose id starts
+    /// with `disc` and carries a non-nil immutable owner id. Avoids
+    /// cloning or sorting the user's registrations on `/tls-ask`.
+    pub fn has_unique_user_devserver_by_prefix(&self, username: &str, disc: &str) -> bool {
+        self.tunnels.has_unique_workspace_prefix(username, disc)
+    }
+
     /// Live devserver ids registered for `username`, sorted by id.
     /// The proxy's bare-host path iterates these to find the
     /// registration a request's gate credential (`drv` claim) was

@@ -123,11 +123,12 @@ impl Validator for StubValidator {
 
 struct TestApp {
     router: Router,
+    tls_ask_router: Router,
     registry: Registry,
     tunnel_addr: SocketAddr,
     stub: StubValidator,
     sessions: SessionStore,
-    _readiness: watch::Sender<bool>,
+    readiness: watch::Sender<bool>,
 }
 
 impl TestApp {
@@ -177,6 +178,7 @@ impl TestApp {
         let cfg = Arc::new(Config {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             tunnel_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls_ask_bind_addr: None,
             apex_host: APEX_HOST.into(),
             wildcard_suffix: WILDCARD_SUFFIX.into(),
             identity_url: "http://127.0.0.1:7000/".parse().unwrap(),
@@ -201,7 +203,13 @@ impl TestApp {
 
         let (readiness, readiness_rx) = watch::channel(true);
         let sessions = SessionStore::new(cfg.session_max_active, cfg.session_lifetime);
-        let router = dp_http::router(cfg, registry.clone(), readiness_rx, sessions.clone());
+        let router = dp_http::router(
+            cfg.clone(),
+            registry.clone(),
+            readiness_rx.clone(),
+            sessions.clone(),
+        );
+        let tls_ask_router = dp_http::tls_ask_router(cfg, registry.clone(), readiness_rx);
 
         // Real tunnel listener fed by a stub validator wrapped in
         // CapturingValidator (mirrors production wiring).
@@ -226,11 +234,12 @@ impl TestApp {
 
         Self {
             router,
+            tls_ask_router,
             registry,
             tunnel_addr,
             stub,
             sessions,
-            _readiness: readiness,
+            readiness,
         }
     }
 
@@ -575,6 +584,7 @@ async fn apex_readyz_reflects_control_readiness() {
     let test_cfg = Arc::new(Config {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         tunnel_bind_addr: "127.0.0.1:0".parse().unwrap(),
+        tls_ask_bind_addr: None,
         apex_host: APEX_HOST.into(),
         wildcard_suffix: WILDCARD_SUFFIX.into(),
         identity_url: "http://127.0.0.1:7000/".parse().unwrap(),
@@ -3956,5 +3966,114 @@ async fn a_credential_without_a_known_client_is_exchanged_and_asserted_as_unknow
         assert_eq!(claims.client, expected, "{case}");
         assert!(claims.is_owner(), "{case}");
     }
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn tls_ask_admits_only_live_exact_disc_hosts_while_ready() {
+    let app = TestApp::new().await;
+    let owner = Uuid::new_v4();
+    let devserver_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let disc = &devserver_id[..12];
+    let exact_host = format!("alice--{disc}{WILDCARD_SUFFIX}");
+
+    app.register_tunnel_hello(
+        "alice",
+        devserver_id,
+        "blog",
+        owner,
+        capturing_router(Captured::default()),
+    )
+    .await;
+
+    let (status, headers, body) = send_host(
+        &app.tls_ask_router,
+        Method::GET,
+        "127.0.0.1:7005",
+        &format!("/tls-ask?domain={exact_host}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"ok");
+    assert_eq!(
+        headers.get("cache-control").unwrap().to_str().unwrap(),
+        "no-store"
+    );
+
+    let (status, _, _) = send_host(
+        &app.tls_ask_router,
+        Method::GET,
+        "127.0.0.1:7005",
+        &format!("/tls-ask?domain={}", exact_host.to_ascii_uppercase()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for denied in [
+        format!("/tls-ask?domain={APEX_HOST}"),
+        format!("/tls-ask?domain=alice{WILDCARD_SUFFIX}"),
+        format!("/tls-ask?domain=alice--ffffffffffff{WILDCARD_SUFFIX}"),
+        format!("/tls-ask?domain=bob--{disc}{WILDCARD_SUFFIX}"),
+        format!("/tls-ask?domain={exact_host}:443"),
+        format!("/tls-ask?domain={exact_host}&extra=1"),
+    ] {
+        let (status, _, _) = send_host(
+            &app.tls_ask_router,
+            Method::GET,
+            "127.0.0.1:7005",
+            &denied,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "denied={denied}");
+    }
+
+    // The public listener must never serve /tls-ask.
+    let (status, _, _) = send_host(
+        &app.router,
+        Method::GET,
+        APEX_HOST,
+        &format!("/tls-ask?domain={exact_host}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send_host(
+        &app.router,
+        Method::GET,
+        &exact_host,
+        &format!("/tls-ask?domain={exact_host}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Readiness drop fails closed immediately.
+    let _ = app.readiness.send(false);
+    let (status, _, _) = send_host(
+        &app.tls_ask_router,
+        Method::GET,
+        "127.0.0.1:7005",
+        &format!("/tls-ask?domain={exact_host}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Restoring readiness after control-loss eviction denies the evicted tunnel.
+    app.registry.evict_all_for_control_loss();
+    let _ = app.readiness.send(true);
+    let (status, _, _) = send_host(
+        &app.tls_ask_router,
+        Method::GET,
+        "127.0.0.1:7005",
+        &format!("/tls-ask?domain={exact_host}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     app.cleanup().await;
 }

@@ -10,10 +10,11 @@ Callers: `chan devserver` clients dialing the tunnel listener, browsers and chan
 
 ## Listeners and routing
 
-One process owns two listeners and one in-memory registry.
+One process owns two required listeners, one optional internal listener and one in-memory registry.
 
 - `BIND_ADDR` is the public HTTP listener. The tunnel apex host serves health and readiness; the wildcard hosts serve authenticated devserver content. Readiness is true only after the control session has reached `FleetReady`.
 - `TUNNEL_BIND_ADDR` is raw h2c tunnel ingress for `POST /v1/tunnel`. A TLS edge exposes that path with h2 in production. Cleartext is accepted only on loopback or under the explicit protected-overlay assertion.
+- `TLS_ASK_BIND_ADDR` is an optional internal HTTP listener (disabled when unset) serving only `GET /tls-ask?domain=<host>` for an edge configured with on-demand TLS. It enforces the same protected-listener rule as `BIND_ADDR`, never shares the public router, returns `503` while not `FleetReady`, and answers `200 OK` only for a strict DNS hostname naming an exact `{owner}--{disc}` live tunnel on this proxy. Bare `{owner}` hosts, the apex host, ports and malformed labels are rejected so the edge cannot be used for username enumeration or unbounded certificate issuance.
 
 A single router dispatches on the raw `Host` header, never on the `Host` extractor, which would honour a spoofable forwarded host. The wildcard host is `{owner}--{disc}.<node base>`, where `disc` is a fixed-length prefix of the devserver id. A bare `{owner}` host remains a bounded compatibility path: an ordinary request may resolve one live devserver, but entry exchange is refused unless exactly one candidate exists. The `/{workspace}/...` path is tenant routing owned by chan-server; the proxy never uses the workspace segment as an authorization key.
 
@@ -159,6 +160,7 @@ The replay cache, opaque sessions, extension bindings, registry and controller f
 - Unsafe browser methods require CSRF and cookie-authenticated WebSockets require exact Origin; the cookieless extension bound path is the one exception, and it requires a live binding instead.
 - No request reaches a tunnel without a signed-in principal, and every assertion names that principal's real subject; a capability link is never forwarded, and a bound path forwards only while its principal holds a live session.
 - No extension lane path with a dot segment, raw or percent-encoded, is forwarded or mints a binding.
-- The public wildcard never exposes `/api/devserver/*` or an admin route.
+- The public wildcard never exposes `/api/devserver/*`, `/tls-ask` or an admin route.
+- When `TLS_ASK_BIND_ADDR` is configured, `/tls-ask` lives only on that dedicated internal listener, fails closed when not `FleetReady`, and admits only exact `{owner}--{disc}` live tunnels.
 - Request paths remain segment-preserving; chan-server is the sole workspace tenant router.
 - Control loss cannot retain data-plane authority past its hard deadline, and the controller's disconnected-authority markers outlive proxy retention.

@@ -718,10 +718,16 @@ fn entry_preflight(req: &Request, cfg: &crate::config::Config) -> Option<Respons
     None
 }
 
+const ENTRY_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn read_entry_credential(req: &mut Request) -> std::result::Result<String, Response> {
-    let body = axum::body::to_bytes(std::mem::take(req.body_mut()), MAX_ENTRY_FORM_BYTES)
-        .await
-        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response())?;
+    let body = tokio::time::timeout(
+        ENTRY_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(std::mem::take(req.body_mut()), MAX_ENTRY_FORM_BYTES),
+    )
+    .await
+    .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "request timeout").into_response())?
+    .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response())?;
     let fields: Vec<_> = url::form_urlencoded::parse(&body).collect();
     match fields.as_slice() {
         [(name, value)] if name == "credential" && !value.is_empty() => Ok(value.to_string()),
@@ -2683,6 +2689,7 @@ mod tests {
         crate::config::Config {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             tunnel_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls_ask_bind_addr: None,
             apex_host: String::new(),
             wildcard_suffix: String::new(),
             identity_url: "http://127.0.0.1/".parse().unwrap(),

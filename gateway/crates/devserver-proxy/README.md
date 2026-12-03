@@ -36,7 +36,8 @@ cargo run -p devserver-proxy
 The recorded public origins use `https` because the config refuses a cleartext public origin whose host is not a loopback literal; the listeners themselves stay loopback cleartext in dev. For the full local stack (identity, profile, control, Postgres), prefer `packaging/gateway/scripts/dev/setup.sh` plus `packaging/gateway/scripts/dev/run.sh`. Two listeners come up:
 
 - `BIND_ADDR` (7002): public HTTP. `proxy.{domain}` sits behind a TLS edge in production; loopback in dev.
-- `TUNNEL_BIND_ADDR` (7100): h2c. The edge forwards `proxy.{domain}/v1/tunnel` here as h2c (nginx `grpc_pass`); `chan devserver` instances dial it for the handshake. A tunnel is one long-lived `POST`, so that edge location needs idle timeouts that fit a tunnel; [`gateway/docs/dev-setup.md`](../../docs/dev-setup.md) says which and why.
+- `TUNNEL_BIND_ADDR` (7100): h2c. The edge forwards `proxy.{domain}/v1/tunnel` here as h2c; `chan devserver` instances dial it for the handshake. A tunnel is one long-lived `POST`, so that edge location needs idle timeouts that fit a tunnel; [`gateway/docs/dev-setup.md`](../../docs/dev-setup.md) says which and why.
+- `TLS_ASK_BIND_ADDR` (optional, disabled when unset; e.g. `127.0.0.1:7005`): internal-only `GET /tls-ask?domain=<host>` admission listener for an edge using on-demand TLS. Returns `200 OK` only while `FleetReady` and only for an exact `{owner}--{disc}` host with a live tunnel on this node.
 
 ## Env vars
 
@@ -61,6 +62,7 @@ Optional:
 |-----------------------------------|-------------------------|--------------------------|
 | `BIND_ADDR`                       | `127.0.0.1:7002`        | public listener          |
 | `TUNNEL_BIND_ADDR`                | `127.0.0.1:7100`        | tunnel listener (h2c)    |
+| `TLS_ASK_BIND_ADDR`               | unset (disabled)        | internal `/tls-ask` port |
 | `IDENTITY_URL`                    | `http://127.0.0.1:7000` | identity validate base   |
 | `MAX_RESPONSE_BYTES`              | built in (`0` disables) | response body cap        |
 | `MAX_REQUEST_BYTES`               | built in (`0` disables) | request body cap         |
@@ -77,6 +79,7 @@ The packaged env file and the dev-run example point `IDENTITY_URL` at identity's
 ## Routes
 
 - Tunnel apex (`proxy.{domain}`, the host of `DEVSERVER_TUNNEL_ORIGIN`): `POST /v1/tunnel` (raw h2c, on the tunnel listener), `/healthz` and `/readyz`. Readiness is true only once the controller session reaches `FleetReady`; until then new tunnel admissions are refused with the `control_unavailable` code. Per-user devserver capacity is a fleet-wide decision the controller makes at admission and surfaces as `too_many_workspaces`. The aggregate `/admin/v1/*` tree lives on devserver-control, not on the proxy.
+- On-demand TLS admission (`TLS_ASK_BIND_ADDR`, optional internal listener): `GET /tls-ask?domain=<host>`. Never mounted on `BIND_ADDR`. Returns `503` while not `FleetReady`, `200` only for a strict DNS hostname naming an exact `{owner}--{disc}` live tunnel on this proxy, and `404` for everything else (including bare `{owner}` hosts and the apex).
 - Wildcard (`{owner}--{disc}.{proxy}.proxy.{domain}`, addressing one devserver by a prefix of its id): the per-devserver reverse proxy. `POST /_chan/entry` exchanges a body credential; ordinary paths require the opaque `__Host-devserver_gate` cookie and unsafe methods the `X-Chan-CSRF` mirror. On pass the full `/{workspace}/...` path is forwarded into the tunnel unchanged and the devserver routes the tenant. `/api/devserver/*` (the local-only management API) is not-found here.
 
 Each opaque tenant session has a separate random admin UUID plus creation and expiry; the proxy publishes only that redacted record over the control protocol. Controller revocations support exact subject/owner/devserver, subject, admin UUID, owner and all sessions, and acknowledgement waits for matching HTTP and WebSocket transports to drain.

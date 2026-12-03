@@ -38,6 +38,7 @@ async fn run() -> anyhow::Result<()> {
     tracing::info!(
         public = %cfg.bind_addr,
         tunnel = %cfg.tunnel_bind_addr,
+        tls_ask = ?cfg.tls_ask_bind_addr,
         controller = %cfg.control_url,
         proxy_id = cfg.proxy_id.as_str(),
         apex = %cfg.apex_host,
@@ -66,6 +67,10 @@ async fn run() -> anyhow::Result<()> {
 
     let public_listener = tokio::net::TcpListener::bind(cfg.bind_addr).await?;
     let tunnel_listener = tokio::net::TcpListener::bind(cfg.tunnel_bind_addr).await?;
+    let tls_ask_listener = match cfg.tls_ask_bind_addr {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let ControlRuntime {
@@ -79,7 +84,7 @@ async fn run() -> anyhow::Result<()> {
         shutdown_rx.clone(),
     );
 
-    let app = http::router(cfg.clone(), registry.clone(), readiness, sessions);
+    let app = http::router(cfg.clone(), registry.clone(), readiness.clone(), sessions);
     let mut public_task = tokio::spawn({
         let shutdown = shutdown_rx.clone();
         async move {
@@ -90,6 +95,16 @@ async fn run() -> anyhow::Result<()> {
             .with_graceful_shutdown(wait_for_shutdown(shutdown))
             .await
         }
+    });
+
+    let mut tls_ask_task = tls_ask_listener.map(|listener| {
+        let tls_ask_app = http::tls_ask_router(cfg.clone(), registry.clone(), readiness);
+        let shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, tls_ask_app)
+                .with_graceful_shutdown(wait_for_shutdown(shutdown))
+                .await
+        })
     });
 
     let mut tunnel_task = tokio::spawn({
@@ -117,6 +132,7 @@ async fn run() -> anyhow::Result<()> {
         Public(Result<std::io::Result<()>, tokio::task::JoinError>),
         Tunnel(Result<std::io::Result<()>, tokio::task::JoinError>),
         Control(Result<anyhow::Result<()>, tokio::task::JoinError>),
+        TlsAsk(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
 
     let first = tokio::select! {
@@ -124,6 +140,9 @@ async fn run() -> anyhow::Result<()> {
         result = &mut public_task => FirstExit::Public(result),
         result = &mut tunnel_task => FirstExit::Tunnel(result),
         result = &mut control_task => FirstExit::Control(result),
+        result = wait_optional_task(&mut tls_ask_task), if tls_ask_task.is_some() => {
+            FirstExit::TlsAsk(result)
+        }
     };
     let _ = shutdown_tx.send(true);
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
@@ -131,6 +150,52 @@ async fn run() -> anyhow::Result<()> {
     match first {
         FirstExit::Signal => {
             tracing::info!("devserver-proxy-service received shutdown");
+            let (public, tunnel, control, tls_ask) = tokio::join!(
+                drain_task(&mut public_task, "public listener", deadline),
+                drain_task(&mut tunnel_task, "tunnel listener", deadline),
+                drain_task(&mut control_task, "control supervisor", deadline),
+                drain_optional_task(&mut tls_ask_task, "tls-ask listener", deadline),
+            );
+            public?;
+            tunnel?;
+            control?;
+            tls_ask?;
+            Ok(())
+        }
+        FirstExit::Public(result) => {
+            let (tunnel, control, tls_ask) = tokio::join!(
+                drain_task(&mut tunnel_task, "tunnel listener", deadline),
+                drain_task(&mut control_task, "control supervisor", deadline),
+                drain_optional_task(&mut tls_ask_task, "tls-ask listener", deadline),
+            );
+            tunnel?;
+            control?;
+            tls_ask?;
+            Err(unexpected_exit("public listener", result))
+        }
+        FirstExit::Tunnel(result) => {
+            let (public, control, tls_ask) = tokio::join!(
+                drain_task(&mut public_task, "public listener", deadline),
+                drain_task(&mut control_task, "control supervisor", deadline),
+                drain_optional_task(&mut tls_ask_task, "tls-ask listener", deadline),
+            );
+            public?;
+            control?;
+            tls_ask?;
+            Err(unexpected_exit("tunnel listener", result))
+        }
+        FirstExit::Control(result) => {
+            let (public, tunnel, tls_ask) = tokio::join!(
+                drain_task(&mut public_task, "public listener", deadline),
+                drain_task(&mut tunnel_task, "tunnel listener", deadline),
+                drain_optional_task(&mut tls_ask_task, "tls-ask listener", deadline),
+            );
+            public?;
+            tunnel?;
+            tls_ask?;
+            Err(unexpected_exit("control supervisor", result))
+        }
+        FirstExit::TlsAsk(result) => {
             let (public, tunnel, control) = tokio::join!(
                 drain_task(&mut public_task, "public listener", deadline),
                 drain_task(&mut tunnel_task, "tunnel listener", deadline),
@@ -139,35 +204,28 @@ async fn run() -> anyhow::Result<()> {
             public?;
             tunnel?;
             control?;
-            Ok(())
+            Err(unexpected_exit("tls-ask listener", result))
         }
-        FirstExit::Public(result) => {
-            let (tunnel, control) = tokio::join!(
-                drain_task(&mut tunnel_task, "tunnel listener", deadline),
-                drain_task(&mut control_task, "control supervisor", deadline)
-            );
-            tunnel?;
-            control?;
-            Err(unexpected_exit("public listener", result))
-        }
-        FirstExit::Tunnel(result) => {
-            let (public, control) = tokio::join!(
-                drain_task(&mut public_task, "public listener", deadline),
-                drain_task(&mut control_task, "control supervisor", deadline)
-            );
-            public?;
-            control?;
-            Err(unexpected_exit("tunnel listener", result))
-        }
-        FirstExit::Control(result) => {
-            let (public, tunnel) = tokio::join!(
-                drain_task(&mut public_task, "public listener", deadline),
-                drain_task(&mut tunnel_task, "tunnel listener", deadline)
-            );
-            public?;
-            tunnel?;
-            Err(unexpected_exit("control supervisor", result))
-        }
+    }
+}
+
+async fn wait_optional_task<E>(
+    task: &mut Option<tokio::task::JoinHandle<Result<(), E>>>,
+) -> Result<Result<(), E>, tokio::task::JoinError> {
+    match task.as_mut() {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn drain_optional_task<E: std::fmt::Display>(
+    task: &mut Option<tokio::task::JoinHandle<Result<(), E>>>,
+    name: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    match task.as_mut() {
+        Some(handle) => drain_task(handle, name, deadline).await,
+        None => Ok(()),
     }
 }
 
