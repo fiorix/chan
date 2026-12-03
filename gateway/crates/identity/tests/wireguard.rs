@@ -137,8 +137,11 @@ async fn discovery_lists_every_ingress_and_repeats_the_first_as_the_single_pair(
         discovered(enrollment()).await,
         json!({
             "mobile_enrollment": true,
+            "devserver_enrollment": true,
+            "devserver_enroll_url": "http://localhost:7000/devserver/v1/wireguard/enroll",
             "endpoint": "p1.proxy.example.test:51820",
             "public_key": key(7),
+            "ingress_addresses": ["10.7.0.1"],
             "allowed_ips": ["10.7.0.1/32"],
             "persistent_keepalive": 25,
             "ingresses": [
@@ -168,12 +171,62 @@ async fn discovery_lists_every_ingress_and_repeats_the_first_as_the_single_pair(
     // keepalive is left out when it is off.
     let reversed = enrollment_of(vec![ingress("p2", 8), ingress("p1", 7)], None);
     let wireguard = discovered(reversed).await;
+    assert_eq!(wireguard["devserver_enrollment"], true);
+    assert_eq!(
+        wireguard["devserver_enroll_url"],
+        "http://localhost:7000/devserver/v1/wireguard/enroll"
+    );
+    assert_eq!(wireguard["ingress_addresses"], json!(["10.7.0.1"]));
     assert_eq!(wireguard["endpoint"], "p2.proxy.example.test:51820");
     assert_eq!(wireguard["public_key"], key(8));
     assert_eq!(wireguard["ingresses"][0]["id"], "p2");
     assert_eq!(wireguard["ingresses"][1]["id"], "p1");
     assert!(wireguard.get("persistent_keepalive").is_none());
-    assert_eq!(wireguard.as_object().unwrap().len(), 5);
+    assert_eq!(wireguard.as_object().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn devserver_enroll_requires_bearer_and_rejects_unknown_fields() {
+    let profile = MockServer::start().await;
+    let (public, _) = apps(&profile, Some(enrollment()), "").await;
+
+    async fn post(app: Router, auth: Option<&str>, body: Value) -> (StatusCode, axum::body::Bytes) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/devserver/v1/wireguard/enroll")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
+        }
+        let response = app
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, bytes)
+    }
+
+    // Missing or non-PAT bearer answers 401 without touching Postgres or profile.
+    for token in [None, Some("not-a-pat")] {
+        let (status, _) = post(
+            public.clone(),
+            token,
+            json!({"wireguard_public_key": key(1)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // Unknown body fields fail JSON extraction with 422 before hitting the handler.
+    let (status, _) = post(
+        public,
+        Some("not-a-pat"),
+        json!({"wireguard_public_key": key(1), "extra": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(profile.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

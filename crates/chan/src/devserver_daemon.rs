@@ -393,17 +393,31 @@ fn daemon_command(
             // (no shell in between, so spaces survive). Only the token
             // stays env-only.
             cmd.arg(format!("--tunnel-devserver-name={}", tunnel.name));
-            // The WireGuard file's path is not a secret either, only its
-            // contents are: the daemon reads the file itself.
-            if let Some(wireguard) = &tunnel.wireguard {
-                let mut arg = std::ffi::OsString::from("--tunnel-wireguard=");
-                arg.push(&wireguard.path);
-                cmd.arg(arg);
+            // The WireGuard file path or gateway origin is not a secret either;
+            // only the key contents and PAT are. Clear the opposite env var so
+            // an inherited CHAN_TUNNEL_* never leaks into the daemon child.
+            match &tunnel.wireguard {
+                Some(chan_server::DevserverWireguard::File { path, .. }) => {
+                    let mut arg = std::ffi::OsString::from("--tunnel-wireguard=");
+                    arg.push(path);
+                    cmd.arg(arg);
+                    cmd.env_remove("CHAN_TUNNEL_GATEWAY");
+                }
+                Some(chan_server::DevserverWireguard::Enrolled(enrolled)) => {
+                    cmd.arg(format!("--tunnel-gateway={}", enrolled.gateway_origin));
+                    cmd.env_remove("CHAN_TUNNEL_WIREGUARD");
+                }
+                None => {
+                    cmd.env_remove("CHAN_TUNNEL_WIREGUARD");
+                    cmd.env_remove("CHAN_TUNNEL_GATEWAY");
+                }
             }
             cmd.env("CHAN_TUNNEL_TOKEN", tunnel.token);
         }
         None => {
             cmd.env_remove("CHAN_TUNNEL_TOKEN");
+            cmd.env_remove("CHAN_TUNNEL_WIREGUARD");
+            cmd.env_remove("CHAN_TUNNEL_GATEWAY");
         }
     }
     cmd
@@ -950,9 +964,9 @@ mod command_tests {
                 tunnel_url: "http://10.7.0.1:4443/v1/tunnel".into(),
                 token: "chan_pat_a".into(),
                 name: "box".into(),
-                wireguard: Some(chan_server::DevserverWireguard {
+                wireguard: Some(chan_server::DevserverWireguard::File {
                     path: absolute("wg dir").join("chan.conf"),
-                    config,
+                    config: Box::new(config),
                 }),
             }),
             &home,
@@ -971,6 +985,57 @@ mod command_tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| key == "CHAN_TUNNEL_TOKEN" && value.is_some()));
+    }
+
+    #[test]
+    fn the_daemon_is_handed_the_gateway_origin_for_enrolled_wireguard() {
+        let (secret, _) = chan_wireguard::config::generate_keypair();
+        let (_, peer_pub) = chan_wireguard::config::generate_keypair();
+        let private_b64 = chan_wireguard::config::encode_private_key(&secret);
+        let enrolled = chan_server::EnrolledWireguard {
+            gateway_origin: "https://gw.example.com".into(),
+            key_path: absolute("home").join("devserver/wireguard.key"),
+            state_path: Some(absolute("home").join("devserver/gateway.json")),
+            private_key: secret,
+            addresses: vec![chan_wireguard::config::Cidr::parse("10.7.0.2/32").unwrap()],
+            allowed_ips: vec![chan_wireguard::config::Cidr::parse("10.7.0.0/16").unwrap()],
+            ingress_addresses: vec!["10.7.0.1".parse().unwrap()],
+            persistent_keepalive: Some(25),
+            ingresses: vec![chan_server::EnrolledIngress {
+                id: "proxy-1".into(),
+                endpoint: chan_wireguard::config::Endpoint::parse("192.0.2.1:51820").unwrap(),
+                public_key: peer_pub,
+            }],
+            discovery_client: None,
+        };
+        let home = DaemonHome::from_parts(&absolute("launch"), &absolute("home"), false, true);
+        let cmd = daemon_command(
+            Path::new("chan"),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(chan_server::DevserverTunnel {
+                tunnel_url: "https://proxy.example.com/v1/tunnel".into(),
+                token: "chan_pat_a".into(),
+                name: "box".into(),
+                wireguard: Some(chan_server::DevserverWireguard::Enrolled(Box::new(
+                    enrolled,
+                ))),
+            }),
+            &home,
+            Vec::new(),
+        );
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert!(
+            args.contains(&std::ffi::OsStr::new(
+                "--tunnel-gateway=https://gw.example.com"
+            )),
+            "{args:?}"
+        );
+        for arg in &args {
+            assert!(
+                !arg.to_string_lossy().contains(&private_b64),
+                "argv carries private key: {args:?}"
+            );
+        }
     }
 }
 

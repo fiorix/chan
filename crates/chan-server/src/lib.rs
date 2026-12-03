@@ -31,6 +31,7 @@ mod devserver;
 /// Devserver management-API wire contract (HTTP/JSON), public so a
 /// chan-desktop client and the server build against the exact shapes.
 pub mod devserver_api;
+pub mod devserver_gateway;
 /// CLI-to-devserver workspace-registration RPC over per-instance Unix sockets
 /// or Windows named pipes in a well-known per-user namespace. Public so the
 /// `chan` CLI (client) and the devserver (listener) share it; both depend on
@@ -131,6 +132,7 @@ pub use devserver::{
     DEVSERVER_TOKEN_MARKER, DEVSERVER_TOKEN_MAX_AGE_SECS, ROOT_HEALTH_PROBE_INTERVAL,
     WORKSPACE_MOUNT_TIMEOUT,
 };
+pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};
 pub use extensions::{ExtensionRuntime, EXTENSION_HANDSHAKE_MARKER};
 pub use mcp_bridge::run_stdio_proxy as run_mcp_stdio_proxy;

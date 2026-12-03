@@ -349,6 +349,16 @@ pub(crate) const CHAN_DEVSERVER_AFTER: &str = r"EXAMPLES:
     launch URL before the token marker when its address is known.
     Then `chan serve ~/src/proj` registers that workspace with it.
 
+  chan devserver start --gateway https://gw.example.com
+    Discovers the gateway, enrolls an owner-only WireGuard key under
+    ~/.chan/devserver/wireguard.key with CHAN_TUNNEL_TOKEN, persists
+    gateway.json, and starts the supervised devserver over WireGuard.
+
+  chan devserver enroll --gateway https://gw.example.com [--rotate-key]
+    Enrolls (or rotates) the devserver's WireGuard key with the gateway
+    without starting the service; add --write-config FILE to export a
+    0600 wg-quick file for the first ingress.
+
   chan devserver status --url
     Prints the running service's launch URL even through a pipe.
 
@@ -397,7 +407,9 @@ SIDE EFFECTS:
   Writes ~/.chan/devserver/config.json (0600, bearer token +
   its mint time; rotate-token and the 30-day age check on a
   cold start replace the token in place),
-  workspaces.json (the mount list) and terminals/; --service=chan
+  workspaces.json (the mount list), terminals/, and (when using
+  --tunnel-gateway or `chan devserver enroll`) wireguard.key (0600)
+  plus gateway.json (0600); --service=chan
   and launchd also write devserver.log (systemd logs to the
   journal instead). Under CHAN_HOME all of these move with it.
   start/restart write and enable the systemd unit or the
@@ -438,6 +450,12 @@ CAUTIONS:
   and refused before anything starts, and only its path is
   recorded in a systemd unit or handed to the --service=chan
   daemon.
+  --tunnel-gateway URL (--gateway, CHAN_TUNNEL_GATEWAY) enrolls
+  or reconciles an owner-only WireGuard key against the gateway's
+  discovery and enrollment endpoints using CHAN_TUNNEL_TOKEN,
+  routing the tunnel dial across the enrolled ingresses without
+  a manual wg-quick file; it is mutually exclusive with
+  --tunnel-wireguard.
 
 CAVEATS:
   --service=none only runs under `run`; --service=systemd and
@@ -445,14 +463,15 @@ CAVEATS:
   --service=systemd is Linux-only and --service=launchd is
   macOS-only; --service=chan is the portable fallback. On a Linux
   box with no systemd, `auto` errors and points at --service=chan.
-  Tunnel mode (--tunnel-token) is refused under --service=launchd,
-  because the plist would persist the token at 0644.
+  Tunnel mode (--tunnel-token, --tunnel-wireguard, --tunnel-gateway)
+  is refused under --service=launchd, because the plist would persist
+  the token at 0644.
   A --service=systemd tunnel unit is the ONLY store for its PAT, so
-  start/restart/join reuse the token, endpoint and name it
+  start/restart/join reuse the token, endpoint, gateway and name it
   already carries; supply a token to rotate it, or --no-tunnel to
   convert the service back to a local devserver. The unit also
-  exports CHAN_TUNNEL_URL, so the terminals the devserver spawns
-  can run these verbs without naming an endpoint.
+  exports CHAN_TUNNEL_URL and/or CHAN_TUNNEL_GATEWAY, so the terminals
+  the devserver spawns can run these verbs without naming an endpoint.
   With --tunnel-wireguard the dial to the tunnel URL runs through
   an in-process WireGuard tunnel whose peer is an ordinary
   WireGuard server (kernel `wg`), so the URL may be an http://

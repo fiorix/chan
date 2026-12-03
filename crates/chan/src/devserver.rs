@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::cli::{DevserverAction, DevserverServeArgs};
+use crate::devserver::enroll::{
+    cmd_devserver_enroll, matching_persisted_gateway_origin, resolve_gateway_tunnel,
+};
 use crate::devserver::foreground::{
     build_devserver_tunnel, devserver_listen_override, read_wireguard_config,
     resolve_devserver_listen, resolve_devserver_port, run_devserver_foreground,
@@ -24,8 +27,9 @@ use crate::devserver::supervisor::{
     current_uid, launchd_is_active, unit_is_active, DEVSERVER_LAUNCHD_LABEL, DEVSERVER_SYSTEMD_UNIT,
 };
 use crate::devserver::systemd::{
-    join_devserver_under_systemd, restart_devserver_under_systemd, start_devserver_under_systemd,
-    stop_devserver_under_systemd, supervised_tunnel_spec, SystemdTunnel,
+    has_persisted_tunnel_endpoint, join_devserver_under_systemd, restart_devserver_under_systemd,
+    start_devserver_under_systemd, stop_devserver_under_systemd, supervised_tunnel_spec,
+    SystemdTunnel,
 };
 use crate::remote::{
     cmd_devserver_connect, cmd_devserver_disconnect, cmd_devserver_forget, cmd_devserver_ls,
@@ -33,6 +37,7 @@ use crate::remote::{
 };
 use crate::{devserver_daemon, ServiceKind, DEFAULT_DEVSERVER_BIND};
 
+mod enroll;
 pub(crate) mod foreground;
 mod launchd;
 pub(crate) mod management;
@@ -107,11 +112,12 @@ fn devserver_verb(
         A::Status { args, .. } => (args, DevserverVerb::Manage(DevAction::Status)),
         A::Join { args } => (args, DevserverVerb::Manage(DevAction::Join)),
         A::RotateToken { args } => (args, DevserverVerb::RotateToken),
-        client_side @ (A::Register { .. }
+        standalone @ (A::Enroll { .. }
+        | A::Register { .. }
         | A::Ls { .. }
         | A::Connect { .. }
         | A::Disconnect { .. }
-        | A::Forget { .. }) => return Err(Box::new(client_side)),
+        | A::Forget { .. }) => return Err(Box::new(standalone)),
     })
 }
 
@@ -214,8 +220,18 @@ pub(super) async fn cmd_devserver_action(action: DevserverAction, verbose: bool)
     };
     let (args, verb) = match devserver_verb(action) {
         Ok(server_side) => server_side,
-        Err(client_side) => {
-            return match *client_side {
+        Err(standalone) => {
+            return match *standalone {
+                A::Enroll {
+                    gateway,
+                    tunnel_token,
+                    rotate_key,
+                    write_config,
+                    json,
+                } => {
+                    cmd_devserver_enroll(gateway, tunnel_token, rotate_key, write_config, json)
+                        .await
+                }
                 A::Register { url, name, script } => {
                     cmd_devserver_register(url, name, script).await
                 }
@@ -267,10 +283,12 @@ async fn cmd_devserver(
         tunnel_token,
         tunnel_devserver_name,
         tunnel_wireguard,
+        tunnel_gateway,
         no_tunnel,
     } = args;
-    let (tunnel_token, tunnel_wireguard) =
-        tunnel_inputs_unless_no_tunnel(no_tunnel, tunnel_token, tunnel_wireguard);
+    let tunnel_gateway = tunnel_gateway.filter(|gw| !gw.trim().is_empty());
+    let (tunnel_token, tunnel_wireguard, tunnel_gateway) =
+        tunnel_inputs_unless_no_tunnel(no_tunnel, tunnel_token, tunnel_wireguard, tunnel_gateway);
     // An endpoint is required with a token, but not necessarily HERE: a
     // supervised verb recovers it from the installed unit, which is the whole
     // point of a flagless `restart`. Resolution stays lazy so that path is
@@ -303,7 +321,9 @@ async fn cmd_devserver(
                 tunnel_url,
                 tunnel_devserver_name.as_deref(),
                 tunnel_wireguard.as_deref(),
-            )?;
+                tunnel_gateway,
+            )
+            .await?;
             // Tunnel mode defaults to NOT binding the loopback port (the gateway
             // is the surface, and it 404s the management API anyway), but under
             // systemd notify it does bind so `chan devserver restart` fdstore
@@ -342,7 +362,9 @@ async fn cmd_devserver(
                         tunnel_url,
                         tunnel_devserver_name.as_deref(),
                         tunnel_wireguard.as_deref(),
-                    )?;
+                        tunnel_gateway,
+                    )
+                    .await?;
                     devserver_daemon::restart_devserver_chan(addr, force, verbose, tunnel).await
                 }
                 DevAction::Status => devserver_daemon::status_devserver_chan(verbose, show_url),
@@ -353,7 +375,9 @@ async fn cmd_devserver(
                         tunnel_url,
                         tunnel_devserver_name.as_deref(),
                         tunnel_wireguard.as_deref(),
-                    )?;
+                        tunnel_gateway,
+                    )
+                    .await?;
                     devserver_daemon::run_devserver_as_chan(addr, force, verbose, tunnel).await
                 }
                 DevAction::Join => {
@@ -363,7 +387,9 @@ async fn cmd_devserver(
                         tunnel_url,
                         tunnel_devserver_name.as_deref(),
                         tunnel_wireguard.as_deref(),
-                    )?;
+                        tunnel_gateway,
+                    )
+                    .await?;
                     devserver_daemon::join_devserver_chan(addr, force, verbose, tunnel).await
                 }
             }
@@ -374,41 +400,73 @@ async fn cmd_devserver(
             // file included since it carries nothing without the token.
             // systemd instead writes the unit 0600 (see write_devserver_unit)
             // and carries the token via Environment=, so it is supported.
-            if (tunnel_token.is_some() || tunnel_wireguard.is_some())
+            if (tunnel_token.is_some() || tunnel_wireguard.is_some() || tunnel_gateway.is_some())
                 && kind == ServiceKind::Launchd
             {
                 anyhow::bail!(
-                    "chan devserver: tunnel mode (--tunnel-token, --tunnel-wireguard) is not \
-                     supported under --service=launchd; the launch agent would persist the \
-                     token in the plist (0644). Use --service=chan or --service=systemd, or \
-                     run the devserver in the foreground."
+                    "chan devserver: tunnel mode (--tunnel-token, --tunnel-wireguard, \
+                     --tunnel-gateway) is not supported under --service=launchd; the launch \
+                     agent would persist the token in the plist (0644). Use --service=chan or \
+                     --service=systemd, or run the devserver in the foreground."
                 );
             }
             // Preserve the running service's bound address when --bind/--port are
             // omitted (per field: explicit flag > persisted > default), so a
             // flagless restart/join keeps what the service runs on.
             let addr = service_target_addr(kind, bind, port);
-            let tunnel = supervised_tunnel_spec(
+            let persisted_unit = read_systemd_unit();
+            // Two-step UX: after `chan devserver enroll --gateway URL`, a
+            // `CHAN_TUNNEL_TOKEN=... chan devserver start` with no explicit
+            // endpoint and no persisted unit endpoint picks up the enrolled
+            // gateway from `<CHAN_HOME>/devserver/gateway.json`.
+            let tunnel_gateway = tunnel_gateway.or_else(|| {
+                if kind == ServiceKind::Systemd
+                    && !no_tunnel
+                    && tunnel_url.is_none()
+                    && tunnel_wireguard.is_none()
+                    && !persisted_unit
+                        .as_deref()
+                        .is_some_and(has_persisted_tunnel_endpoint)
+                {
+                    tunnel_token
+                        .as_deref()
+                        .and_then(matching_persisted_gateway_origin)
+                } else {
+                    None
+                }
+            });
+            let mut tunnel = supervised_tunnel_spec(
                 kind,
                 tunnel_token,
                 tunnel_url,
                 tunnel_devserver_name.as_deref(),
                 tunnel_wireguard.as_deref(),
+                tunnel_gateway,
                 force,
                 no_tunnel,
                 bind,
                 port,
-                read_systemd_unit().as_deref(),
+                persisted_unit.as_deref(),
             )?;
-            // The unit records the WireGuard file's path and the service reads
-            // it at every start; read it here too, so a bad file is refused
-            // by the verb that installs it instead of by a restart loop.
+            // Validate manual WireGuard files or complete gateway enrollment
+            // here so auth/config errors fail immediately in the caller's shell
+            // instead of in a systemd restart loop.
             if matches!(
                 action,
                 DevAction::Start | DevAction::Restart | DevAction::Join
             ) {
-                if let Some(path) = tunnel.as_ref().and_then(SystemdTunnel::wireguard_file) {
-                    read_wireguard_config(path)?;
+                if let Some(t) = tunnel.as_mut() {
+                    if let Some(path) = t.wireguard_file() {
+                        read_wireguard_config(path)?;
+                    }
+                    if let Some(gateway) = t.gateway().map(str::to_owned) {
+                        let resolved =
+                            resolve_gateway_tunnel(&gateway, t.token(), t.url().map(str::to_owned))
+                                .await?;
+                        if resolved.wireguard.is_none() {
+                            t.set_url_if_unset(resolved.tunnel_url);
+                        }
+                    }
                 }
             }
             run_supervised_devserver(kind, action, addr, force, verbose, show_url, tunnel).await
@@ -418,21 +476,21 @@ async fn cmd_devserver(
 
 /// The tunnel inputs a verb runs with. `--no-tunnel` drops the token before
 /// anything can read it, so a devserver spawned from a shell that inherited
-/// CHAN_TUNNEL_TOKEN stays local when asked to, and drops the WireGuard file
-/// with it, since the tunnel it describes carries only the gateway dial and
-/// is refused without a token. The supervised path takes the flag itself as
-/// well, to decline the PAT persisted in the unit (see
-/// [`supervised_tunnel_spec`]). The URL needs no dropping: alone, it selects
-/// nothing.
+/// CHAN_TUNNEL_TOKEN stays local when asked to, and drops any WireGuard file
+/// or gateway origin with it, since both carry only the gateway dial and are
+/// refused without a token. The supervised path takes the flag itself as well,
+/// to decline the PAT persisted in the unit (see [`supervised_tunnel_spec`]).
+/// The URL needs no dropping: alone, it selects nothing.
 fn tunnel_inputs_unless_no_tunnel(
     no_tunnel: bool,
     tunnel_token: Option<String>,
     tunnel_wireguard: Option<PathBuf>,
-) -> (Option<String>, Option<PathBuf>) {
+    tunnel_gateway: Option<String>,
+) -> (Option<String>, Option<PathBuf>, Option<String>) {
     if no_tunnel {
-        (None, None)
+        (None, None, None)
     } else {
-        (tunnel_token, tunnel_wireguard)
+        (tunnel_token, tunnel_wireguard, tunnel_gateway)
     }
 }
 
@@ -868,6 +926,8 @@ mod tests {
                 "box",
                 "--tunnel-wireguard",
                 "/etc/wireguard/chan.conf",
+                "--tunnel-gateway",
+                "https://gw.example.com",
                 "--no-tunnel",
             ]);
             let (args, verb) = devserver_verb(action)
@@ -876,6 +936,11 @@ mod tests {
             assert_eq!(
                 args.tunnel_wireguard.as_deref(),
                 Some(Path::new("/etc/wireguard/chan.conf")),
+                "{spelling}"
+            );
+            assert_eq!(
+                args.tunnel_gateway.as_deref(),
+                Some("https://gw.example.com"),
                 "{spelling}"
             );
             assert_eq!(args.bind, "127.0.0.2".parse().ok(), "{spelling}");
@@ -923,6 +988,7 @@ mod tests {
             tunnel_token: None,
             tunnel_devserver_name: None,
             tunnel_wireguard: Some(PathBuf::from("/etc/wireguard/chan.conf")),
+            tunnel_gateway: None,
             no_tunnel: false,
         };
         let error = cmd_devserver(args, DevserverVerb::Manage(DevAction::Start), false, false)
@@ -931,22 +997,47 @@ mod tests {
             .to_string();
         assert!(error.contains("--tunnel-wireguard"), "{error}");
         assert!(error.contains("--service=launchd"), "{error}");
+
+        let gw_args = DevserverServeArgs {
+            bind: None,
+            port: None,
+            service: ServiceKind::Launchd,
+            force: false,
+            tunnel_url: None,
+            tunnel_token: None,
+            tunnel_devserver_name: None,
+            tunnel_wireguard: None,
+            tunnel_gateway: Some("https://gw.example.com".into()),
+            no_tunnel: false,
+        };
+        let error = cmd_devserver(
+            gw_args,
+            DevserverVerb::Manage(DevAction::Start),
+            false,
+            false,
+        )
+        .await
+        .expect_err("launchd must refuse --tunnel-gateway")
+        .to_string();
+        assert!(error.contains("--tunnel-gateway"), "{error}");
+        assert!(error.contains("--service=launchd"), "{error}");
     }
 
-    /// `--no-tunnel` drops the token and the WireGuard file together: a
-    /// file left alone would be refused for want of a token, which is not
-    /// what a shell that merely inherited CHAN_TUNNEL_WIREGUARD asked for.
+    /// `--no-tunnel` drops the token, WireGuard file, and gateway origin
+    /// together: any of them left alone would be refused for want of a token,
+    /// which is not what a shell that merely inherited CHAN_TUNNEL_* asked for.
     #[test]
     fn no_tunnel_drops_the_token_and_the_wireguard_file() {
         let token = Some("chan_pat_a".to_string());
         let file = Some(PathBuf::from("/etc/wireguard/chan.conf"));
+        let gateway = Some("https://gw.example.com".to_string());
         assert_eq!(
-            tunnel_inputs_unless_no_tunnel(true, token.clone(), file.clone()),
-            (None, None)
+            tunnel_inputs_unless_no_tunnel(true, token.clone(), file.clone(), gateway.clone()),
+            (None, None, None)
         );
         assert_eq!(
-            tunnel_inputs_unless_no_tunnel(false, token.clone(), file.clone()),
-            (token, file)
+            tunnel_inputs_unless_no_tunnel(false, token.clone(), file.clone(), gateway.clone()),
+            (token, file, gateway)
         );
     }
 

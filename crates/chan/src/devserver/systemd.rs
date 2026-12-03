@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::devserver::foreground::{
-    normalize_tunnel_devserver_name, MISSING_TUNNEL_URL, WIREGUARD_NEEDS_TOKEN,
+    normalize_tunnel_devserver_name, GATEWAY_CONFLICTS_WITH_WIREGUARD, GATEWAY_NEEDS_TOKEN,
+    MISSING_TUNNEL_URL, WIREGUARD_NEEDS_TOKEN,
 };
 use crate::devserver::management::{
     drain_devserver_terminals, emit_devserver_token_marker, DEVSERVER_TOKEN_WAIT,
@@ -25,10 +26,15 @@ use crate::devserver::watchdog::{run_health_watchdog, DaemonLiveness};
 use crate::ServiceKind;
 
 /// A tunnel registration to bake into a systemd unit: the PAT that flips the
-/// devserver into tunnel mode and the gateway endpoint it dials.
+/// devserver into tunnel mode and the gateway endpoint and/or enrolled gateway
+/// origin it dials.
 pub(super) struct SystemdTunnel {
     token: String,
-    url: String,
+    /// The `--tunnel-url` to pin in the unit (`--tunnel-url=` + `CHAN_TUNNEL_URL`).
+    /// Required when `gateway` is `None`; optional when `gateway` is `Some`
+    /// (allowing discovery / `gateway.json` to supply or update `tunnel_url`
+    /// unless the user explicitly overrides it).
+    url: Option<String>,
     /// The `--bind` to pin in the unit's ExecStart: `Some` when given
     /// explicitly now or already pinned in the persisted tunnel unit. `None`
     /// omits the flag, so the service resolves the loopback default.
@@ -50,13 +56,38 @@ pub(super) struct SystemdTunnel {
     /// tunnel unit carries. The path rides the unit, never the file's
     /// contents; the service reads the file at every start.
     wireguard: Option<PathBuf>,
+    /// The gateway identity origin to pin in the unit (`--tunnel-gateway=` +
+    /// `CHAN_TUNNEL_GATEWAY`) for enrolled WireGuard discovery/reconciliation.
+    /// Mutually exclusive with `wireguard`.
+    gateway: Option<String>,
 }
 
 impl SystemdTunnel {
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
     /// The WireGuard file the unit will record, for the verb to read before
     /// it installs the unit.
     pub(super) fn wireguard_file(&self) -> Option<&Path> {
         self.wireguard.as_deref()
+    }
+
+    pub(super) fn gateway(&self) -> Option<&str> {
+        self.gateway.as_deref()
+    }
+
+    pub(super) fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// Record a discovered `tunnel_url` when no explicit URL was pinned (used
+    /// when a gateway does not advertise WireGuard, so restarts can still dial
+    /// without `gateway.json`).
+    pub(super) fn set_url_if_unset(&mut self, url: String) {
+        if self.url.is_none() {
+            self.url = Some(url);
+        }
     }
 }
 
@@ -93,6 +124,7 @@ pub(super) fn supervised_tunnel_spec(
     tunnel_url: Option<String>,
     tunnel_devserver_name: Option<&str>,
     tunnel_wireguard: Option<&Path>,
+    tunnel_gateway: Option<String>,
     force: bool,
     no_tunnel: bool,
     bind: Option<IpAddr>,
@@ -102,16 +134,44 @@ pub(super) fn supervised_tunnel_spec(
     if kind != ServiceKind::Systemd || no_tunnel {
         return Ok(None);
     }
+    if tunnel_wireguard.is_some() && tunnel_gateway.is_some() {
+        anyhow::bail!(GATEWAY_CONFLICTS_WITH_WIREGUARD);
+    }
     let Some(token) = tunnel_token.or_else(|| persisted_unit.and_then(persisted_tunnel_token))
     else {
         if tunnel_wireguard.is_some() {
             anyhow::bail!(WIREGUARD_NEEDS_TOKEN);
         }
+        if tunnel_gateway.is_some() {
+            anyhow::bail!(GATEWAY_NEEDS_TOKEN);
+        }
         return Ok(None);
     };
-    let wireguard = tunnel_wireguard
-        .map(Path::to_path_buf)
-        .or_else(|| persisted_unit.and_then(persisted_tunnel_wireguard));
+    let persisted_gateway = persisted_unit.and_then(persisted_tunnel_gateway);
+    let (wireguard, gateway) = match (tunnel_wireguard, tunnel_gateway.as_deref()) {
+        (Some(explicit_wg), None) => (Some(explicit_wg.to_path_buf()), None),
+        (None, Some(explicit_gw)) => {
+            let origin = chan_server::devserver_gateway::validate_gateway_origin(explicit_gw)
+                .map_err(|e| anyhow::anyhow!("chan devserver: --tunnel-gateway {e}"))?;
+            (None, Some(origin.origin().ascii_serialization()))
+        }
+        (None, None) => {
+            let persisted_wg = persisted_unit.and_then(persisted_tunnel_wireguard);
+            if persisted_wg.is_some() && persisted_gateway.is_some() {
+                anyhow::bail!(GATEWAY_CONFLICTS_WITH_WIREGUARD);
+            }
+            let validated_gw = persisted_gateway
+                .as_deref()
+                .map(|gw| {
+                    chan_server::devserver_gateway::validate_gateway_origin(gw)
+                        .map(|origin| origin.origin().ascii_serialization())
+                        .map_err(|e| anyhow::anyhow!("chan devserver: --tunnel-gateway {e}"))
+                })
+                .transpose()?;
+            (persisted_wg, validated_gw)
+        }
+        (Some(_), Some(_)) => unreachable!("checked above"),
+    };
     if let Some(path) = &wireguard {
         // ExecStart splits on whitespace, so such a path would reach the
         // service in pieces and the unit would restart into the same refusal.
@@ -123,13 +183,21 @@ pub(super) fn supervised_tunnel_spec(
             );
         }
     }
-    let persisted_url = persisted_unit.and_then(persisted_tunnel_url);
+    let switching_to_gateway =
+        tunnel_gateway.is_some() && gateway.as_deref() != persisted_gateway.as_deref();
+    let persisted_url = if switching_to_gateway {
+        None
+    } else {
+        persisted_unit.and_then(persisted_tunnel_url)
+    };
     let url = if force {
         tunnel_url.or(persisted_url)
     } else {
         persisted_url.or(tunnel_url)
+    };
+    if url.is_none() && gateway.is_none() {
+        anyhow::bail!(MISSING_TUNNEL_URL);
     }
-    .context(MISSING_TUNNEL_URL)?;
     let (persisted_bind, persisted_port) = persisted_unit
         .map(persisted_tunnel_pins)
         .unwrap_or((None, None));
@@ -142,7 +210,14 @@ pub(super) fn supervised_tunnel_spec(
             .and_then(normalize_tunnel_devserver_name)
             .or_else(|| persisted_unit.and_then(persisted_tunnel_name)),
         wireguard,
+        gateway,
     }))
+}
+
+/// Whether `unit` already carries a tunnel endpoint (`--tunnel-url`,
+/// `CHAN_TUNNEL_URL`, `--tunnel-gateway`, or `CHAN_TUNNEL_GATEWAY`).
+pub(super) fn has_persisted_tunnel_endpoint(unit: &str) -> bool {
+    persisted_tunnel_url(unit).is_some() || persisted_tunnel_gateway(unit).is_some()
 }
 
 /// The WireGuard file a persisted TUNNEL unit records in its ExecStart
@@ -150,21 +225,33 @@ pub(super) fn supervised_tunnel_spec(
 /// [`persisted_tunnel_pins`]: the flag is written only when the user chose
 /// the file, and a non-tunnel unit yields nothing.
 fn persisted_tunnel_wireguard(unit: &str) -> Option<PathBuf> {
-    persisted_tunnel_url(unit)?;
+    if !has_persisted_tunnel_endpoint(unit) {
+        return None;
+    }
     persisted_flag_value(unit, "--tunnel-wireguard=")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// The gateway origin a persisted TUNNEL unit records (`--tunnel-gateway=` in
+/// ExecStart, falling back to `Environment="CHAN_TUNNEL_GATEWAY=..."`).
+fn persisted_tunnel_gateway(unit: &str) -> Option<String> {
+    if let Some(flag) = persisted_flag_value(unit, "--tunnel-gateway=").filter(|v| !v.is_empty()) {
+        return Some(flag.to_owned());
+    }
+    let value = persisted_unit_environment(unit, "CHAN_TUNNEL_GATEWAY")?.replace("%%", "%");
+    (!value.is_empty()).then_some(value)
 }
 
 /// The `--bind`/`--port` pins a persisted TUNNEL unit carries in its
 /// ExecStart, each field independently. A tunnel unit persists these flags
 /// only when the user chose them (see `devserver_systemd_unit_spec`), so
 /// presence IS the explicitness record; a defaulted field is simply absent. A
-/// non-tunnel unit (no `--tunnel-url=`) yields no pins: it always persists
-/// its address, so carrying that over into a tunnel unit would fossilize a
-/// default as if the user picked it.
+/// non-tunnel unit yields no pins: it always persists its address, so
+/// carrying that over into a tunnel unit would fossilize a default as if the
+/// user picked it.
 fn persisted_tunnel_pins(unit: &str) -> (Option<IpAddr>, Option<u16>) {
-    if persisted_tunnel_url(unit).is_none() {
+    if !has_persisted_tunnel_endpoint(unit) {
         return (None, None);
     }
     (
@@ -180,7 +267,9 @@ fn persisted_tunnel_pins(unit: &str) -> (Option<IpAddr>, Option<u16>) {
 /// yields nothing. The `%%` specifier escaping the write site applies is
 /// undone here so a `%`-containing name round-trips literally.
 fn persisted_tunnel_name(unit: &str) -> Option<String> {
-    persisted_tunnel_url(unit)?;
+    if !has_persisted_tunnel_endpoint(unit) {
+        return None;
+    }
     let value = persisted_unit_environment(unit, "CHAN_TUNNEL_DEVSERVER_NAME")?.replace("%%", "%");
     (!value.is_empty()).then_some(value)
 }
@@ -824,10 +913,18 @@ fn devserver_systemd_unit_spec(
             // inside the workspace resolves the same gateway the unit already
             // uses instead of refusing for want of an endpoint. Both are
             // written from one resolved value, so they cannot disagree.
-            environment.push(format!(
-                "CHAN_TUNNEL_URL={}",
-                tunnel.url.replace(['"', '\\'], "").replace('%', "%%")
-            ));
+            if let Some(url) = &tunnel.url {
+                environment.push(format!(
+                    "CHAN_TUNNEL_URL={}",
+                    url.replace(['"', '\\'], "").replace('%', "%%")
+                ));
+            }
+            if let Some(gateway) = &tunnel.gateway {
+                environment.push(format!(
+                    "CHAN_TUNNEL_GATEWAY={}",
+                    gateway.replace(['"', '\\'], "").replace('%', "%%")
+                ));
+            }
             // Pinned only when the user chose a name (explicit or
             // preserved-explicit); omitted, the service resolves its
             // hostname default at runtime. Quotes and backslashes are
@@ -849,7 +946,12 @@ fn devserver_systemd_unit_spec(
             if let Some(port) = tunnel.pinned_port {
                 exec.push_str(&format!(" --port={port}"));
             }
-            exec.push_str(&format!(" --tunnel-url={}", tunnel.url));
+            if let Some(url) = &tunnel.url {
+                exec.push_str(&format!(" --tunnel-url={url}"));
+            }
+            if let Some(gateway) = &tunnel.gateway {
+                exec.push_str(&format!(" --tunnel-gateway={gateway}"));
+            }
             // The file's path rides the ExecStart like the endpoint; the
             // service reads the file (and refuses a shared one) at start.
             if let Some(path) = &tunnel.wireguard {
@@ -922,11 +1024,12 @@ mod tests {
     fn appimage_notify_access_is_selected_for_local_and_tunnel_units() {
         let tunnel = SystemdTunnel {
             token: "fixture-token".to_string(),
-            url: "https://example.invalid/v1/tunnel".to_string(),
+            url: Some("https://example.invalid/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         for tunnel in [None, Some(&tunnel)] {
             let render = |appimage| {
@@ -1383,11 +1486,12 @@ mod tests {
         let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let installed = devserver_systemd_unit_spec(
             Path::new("/usr/local/bin/chan"),
@@ -1405,6 +1509,7 @@ mod tests {
             pinned_port: Some(9000),
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let desired = devserver_systemd_unit_spec(
             Path::new("/usr/local/bin/chan"),
@@ -1809,11 +1914,12 @@ mod tests {
     fn devserver_systemd_unit_tunnel_carries_token_and_url() {
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -1847,11 +1953,12 @@ mod tests {
         // ExecStart, so the tunnel service binds exactly there.
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: Some("0.0.0.0".parse().unwrap()),
             pinned_port: Some(9000),
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -1867,11 +1974,12 @@ mod tests {
         // omitted (the service resolves the loopback default).
         let port_only = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: Some(9000),
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -1892,11 +2000,12 @@ mod tests {
         // both before ExecStart so systemd resolves them for the started process.
         let tunnel = SystemdTunnel {
             token: "chan_pat_xyz".to_string(),
-            url: "https://example.test/v1/tunnel".to_string(),
+            url: Some("https://example.test/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -1925,6 +2034,7 @@ mod tests {
             ServiceKind::Systemd,
             token.map(str::to_owned),
             url.map(str::to_owned),
+            None,
             None,
             None,
             force,
@@ -1958,6 +2068,7 @@ mod tests {
             Some("https://cli.test".into()),
             None,
             None,
+            None,
             false,
             false,
             None,
@@ -1978,7 +2089,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(spec.token, "chan_pat_a");
-        assert_eq!(spec.url, "https://cli.test");
+        assert_eq!(spec.url.as_deref(), Some("https://cli.test"));
         assert_eq!(spec.pinned_bind, None);
         assert_eq!(spec.pinned_port, None);
         // A flagless restart reuses the persisted unit's URL and pins.
@@ -1991,7 +2102,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(spec.url, "https://first-run.test/v1/tunnel");
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://first-run.test/v1/tunnel")
+        );
         assert_eq!(spec.pinned_bind, None);
         assert_eq!(spec.pinned_port, Some(9000));
         // --force refreshes the URL from the CLI but keeps the pins: the
@@ -2005,7 +2119,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(spec.url, "https://cli.test");
+        assert_eq!(spec.url.as_deref(), Some("https://cli.test"));
         assert_eq!(spec.pinned_port, Some(9000));
         // --force with no CLI endpoint still falls back to the unit's rather
         // than failing: "refresh" means prefer the CLI, not require it.
@@ -2018,12 +2132,16 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(spec.url, "https://first-run.test/v1/tunnel");
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://first-run.test/v1/tunnel")
+        );
         // An explicit CLI flag pins over anything persisted.
         let spec = supervised_tunnel_spec(
             ServiceKind::Systemd,
             Some("chan_pat_a".into()),
             Some("https://cli.test".into()),
+            None,
             None,
             None,
             false,
@@ -2049,7 +2167,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spec.token, "chan_pat_installed");
-        assert_eq!(spec.url, "https://first-run.test/v1/tunnel");
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://first-run.test/v1/tunnel")
+        );
         assert_eq!(spec.pinned_port, Some(9000));
         // An explicit token still wins: that is how a rotated PAT is installed.
         let spec = tunnel_spec_for(
@@ -2109,7 +2230,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spec.token, "chan_pat_installed");
-        assert_eq!(spec.url, "https://cli.test");
+        assert_eq!(spec.url.as_deref(), Some("https://cli.test"));
         // And --no-tunnel converts that unit rather than erroring on it.
         assert!(tunnel_spec_for(None, None, false, true, Some(no_url))
             .unwrap()
@@ -2125,11 +2246,12 @@ mod tests {
     fn devserver_systemd_unit_tunnel_renders_the_whole_unit() {
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -2168,11 +2290,12 @@ mod tests {
         // back out of a rendered unit.
         let tunnel = SystemdTunnel {
             token: "chan_pat_round_trip".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: Some("0.0.0.0".parse().unwrap()),
             pinned_port: Some(9000),
             pinned_name: Some("office box".to_string()),
             wireguard: Some(PathBuf::from("/etc/wireguard/chan.conf")),
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -2275,7 +2398,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spec.token, "chan_pat_live");
-        assert_eq!(spec.url, "https://live.test/v1/tunnel");
+        assert_eq!(spec.url.as_deref(), Some("https://live.test/v1/tunnel"));
         assert_eq!(spec.pinned_name.as_deref(), Some("live box"));
 
         // A unit whose only registration is commented out is a local unit: a
@@ -2319,11 +2442,12 @@ mod tests {
         // carry them raw.
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "https://proxy.chan.app/v1/tunnel".to_string(),
+            url: Some("https://proxy.chan.app/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: Some("office \"box\"\\".to_string()),
             wireguard: None,
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -2370,11 +2494,12 @@ mod tests {
     fn devserver_systemd_unit_tunnel_pins_the_wireguard_file() {
         let tunnel = SystemdTunnel {
             token: "chan_pat_abc123".to_string(),
-            url: "http://10.7.0.1:4443/v1/tunnel".to_string(),
+            url: Some("http://10.7.0.1:4443/v1/tunnel".to_string()),
             pinned_bind: None,
             pinned_port: None,
             pinned_name: None,
             wireguard: Some(PathBuf::from("/etc/wireguard/chan.conf")),
+            gateway: None,
         };
         let unit = devserver_systemd_unit(
             Path::new("/home/dev/.local/bin/chan"),
@@ -2407,6 +2532,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/dev/wg.conf")),
+            None,
             false,
             false,
             None,
@@ -2423,6 +2549,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/dev/wg.conf")),
+            None,
             false,
             true,
             None,
@@ -2449,6 +2576,7 @@ mod tests {
             Some("http://10.7.0.1:4443/v1/tunnel".into()),
             None,
             Some(Path::new("/etc/wireguard/chan.conf")),
+            None,
             false,
             false,
             None,
@@ -2464,6 +2592,7 @@ mod tests {
             Some("http://10.7.0.1:4443/v1/tunnel".into()),
             None,
             Some(Path::new("/home/dev/wg files/chan.conf")),
+            None,
             false,
             false,
             None,
@@ -2521,6 +2650,7 @@ mod tests {
             Some("https://cli.test".into()),
             Some("  new name  "),
             None,
+            None,
             false,
             false,
             None,
@@ -2542,5 +2672,211 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(spec.pinned_name, None);
+    }
+
+    #[test]
+    fn devserver_systemd_unit_tunnel_persists_gateway_and_round_trips() {
+        let spec = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            Some("chan_pat_gw".into()),
+            None,
+            Some("build box"),
+            None,
+            Some("https://gw.example.com/".into()),
+            false,
+            false,
+            None,
+            Some(9200),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.gateway.as_deref(), Some("https://gw.example.com"));
+        assert_eq!(spec.url, None);
+        assert_eq!(spec.wireguard, None);
+
+        let rendered_spec = devserver_systemd_unit_spec(
+            Path::new("/home/dev/.local/bin/chan"),
+            "127.0.0.1:9200".parse().unwrap(),
+            None,
+            Some(&spec),
+            false,
+        );
+        let unit = rendered_spec.render();
+        assert!(
+            unit.contains("Environment=\"CHAN_TUNNEL_TOKEN=chan_pat_gw\"\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("Environment=\"CHAN_TUNNEL_GATEWAY=https://gw.example.com\"\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains(
+                "ExecStart=/home/dev/.local/bin/chan devserver run --port=9200 \
+                 --tunnel-gateway=https://gw.example.com\n"
+            ),
+            "{unit}"
+        );
+        assert!(!unit.contains("--tunnel-url="), "{unit}");
+        assert!(!unit.contains("CHAN_TUNNEL_URL="), "{unit}");
+        assert_eq!(
+            rendered_spec.classify_installed(&unit),
+            chan_systemd::DevserverUnitClass::Current
+        );
+
+        // Flagless restart recovers token, gateway, pins, and name identically.
+        let recovered = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(&unit),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.token, "chan_pat_gw");
+        assert_eq!(recovered.gateway.as_deref(), Some("https://gw.example.com"));
+        assert_eq!(recovered.url, None);
+        assert_eq!(recovered.pinned_port, Some(9200));
+        assert_eq!(recovered.pinned_name.as_deref(), Some("build box"));
+        assert_eq!(
+            devserver_systemd_unit(
+                Path::new("/home/dev/.local/bin/chan"),
+                "127.0.0.1:9200".parse().unwrap(),
+                None,
+                Some(&recovered),
+            ),
+            unit
+        );
+
+        // Switching a direct-URL unit to `--tunnel-gateway` drops the old URL.
+        let migrated = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            None,
+            None,
+            None,
+            None,
+            Some("https://gw.example.com".into()),
+            false,
+            false,
+            None,
+            None,
+            Some(INSTALLED_TUNNEL_UNIT),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(migrated.gateway.as_deref(), Some("https://gw.example.com"));
+        assert_eq!(migrated.url, None);
+        assert_eq!(migrated.wireguard, None);
+
+        // Switching a gateway unit to manual `--tunnel-wireguard` drops the gateway.
+        let manual = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            None,
+            Some("http://10.7.0.1:7100/v1/tunnel".into()),
+            None,
+            Some(Path::new("/etc/wireguard/chan.conf")),
+            None,
+            false,
+            false,
+            None,
+            None,
+            Some(&unit),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(manual.gateway, None);
+        assert_eq!(
+            manual.wireguard,
+            Some(PathBuf::from("/etc/wireguard/chan.conf"))
+        );
+        assert_eq!(
+            manual.url.as_deref(),
+            Some("http://10.7.0.1:7100/v1/tunnel")
+        );
+
+        // Explicit `--tunnel-gateway` + `--tunnel-url` pins both (dark h2c override).
+        let override_url = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            Some("chan_pat_gw".into()),
+            Some("http://10.7.0.1:7100/v1/tunnel".into()),
+            None,
+            None,
+            Some("https://gw.example.com".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            override_url.gateway.as_deref(),
+            Some("https://gw.example.com")
+        );
+        assert_eq!(
+            override_url.url.as_deref(),
+            Some("http://10.7.0.1:7100/v1/tunnel")
+        );
+
+        // `--no-tunnel` clears a persisted gateway unit.
+        assert!(supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            Some(&unit),
+        )
+        .unwrap()
+        .is_none());
+
+        // Refusals: missing token, and combining with `--tunnel-wireguard`.
+        let Err(error) = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            None,
+            None,
+            None,
+            None,
+            Some("https://gw.example.com".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        ) else {
+            panic!("--tunnel-gateway without token must fail");
+        };
+        assert_eq!(error.to_string(), GATEWAY_NEEDS_TOKEN);
+
+        let Err(error) = supervised_tunnel_spec(
+            ServiceKind::Systemd,
+            Some("chan_pat_gw".into()),
+            None,
+            None,
+            Some(Path::new("/etc/wireguard/chan.conf")),
+            Some("https://gw.example.com".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        ) else {
+            panic!("--tunnel-gateway + --tunnel-wireguard must fail");
+        };
+        assert_eq!(error.to_string(), GATEWAY_CONFLICTS_WITH_WIREGUARD);
     }
 }

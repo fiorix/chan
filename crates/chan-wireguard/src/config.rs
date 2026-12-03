@@ -62,6 +62,12 @@ pub struct Cidr {
 }
 
 impl Cidr {
+    /// Parse a CIDR string such as `10.7.0.2/32` or `fd00:7::2/128`; the error
+    /// names no line (0).
+    pub fn parse(value: &str) -> Result<Cidr, ConfigError> {
+        parse_cidr(value.trim(), 0, "CIDR")
+    }
+
     /// Whether `ip` falls inside this prefix; a v4 prefix never contains a
     /// v6 address and the reverse.
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -387,6 +393,103 @@ fn refuse_replacing_shared(path: &Path, metadata: &std::fs::Metadata) -> io::Res
 #[cfg(not(unix))]
 fn refuse_replacing_shared(_path: &Path, _metadata: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
+}
+
+/// Generate a fresh Curve25519 key pair from the OS random source.
+pub fn generate_keypair() -> (StaticSecret, PublicKey) {
+    let secret = StaticSecret::random_from_rng(rand_core::OsRng);
+    let public = PublicKey::from(&secret);
+    (secret, public)
+}
+
+/// Encode a public key as 44-character padded base64, as `wg` prints it.
+pub fn encode_public_key(key: &PublicKey) -> String {
+    BASE64.encode(key.as_bytes())
+}
+
+/// Encode a private key as 44-character padded base64, as `wg` prints it.
+pub fn encode_private_key(key: &StaticSecret) -> String {
+    BASE64.encode(key.to_bytes())
+}
+
+/// Parse a private key as 44-character base64 or 64 hex digits.
+pub fn parse_private_key(value: &str) -> Result<StaticSecret, ConfigError> {
+    parse_key(value, 0, "private key").map(StaticSecret::from)
+}
+
+/// Read an owner-only private key file (base64 key with an optional trailing
+/// newline). On Unix a file readable by the group or others is refused before
+/// its contents are read. Errors name the path, never key bytes.
+pub fn read_private_key_file(path: &Path) -> Result<StaticSecret, ReadError> {
+    let io_error = |source| ReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::metadata(path).map_err(io_error)?;
+    refuse_shared(path, &metadata)?;
+    let text = std::fs::read_to_string(path).map_err(io_error)?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    parse_private_key(trimmed).map_err(|source| ReadError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Write a Curve25519 private key atomically to `path` as owner-only (mode
+/// 0600 on Unix; parent directories created at 0700 if absent). Refuses to
+/// replace a non-regular file or a file readable by the group or others.
+pub fn write_private_key_file(path: &Path, key: &StaticSecret) -> io::Result<()> {
+    if let Ok(existing) = std::fs::symlink_metadata(path) {
+        if !existing.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        refuse_replacing_shared(path, &existing)?;
+    }
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    create_owner_dir(dir)?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        )
+    })?;
+    let mut staged_name = std::ffi::OsString::from(".");
+    staged_name.push(name);
+    staged_name.push(format!(".{}.tmp", std::process::id()));
+    let staged = dir.join(staged_name);
+    let payload = format!("{}\n", encode_private_key(key));
+    let written =
+        write_staged(&staged, payload.as_bytes()).and_then(|()| std::fs::rename(&staged, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(io::Error::new(
+            e.kind(),
+            format!("writing {}: {e}", path.display()),
+        ));
+    }
+    sync_dir(dir);
+    Ok(())
+}
+
+fn create_owner_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 /// A public key as `wg` prints it (44 characters of base64) or as 64 hex
@@ -1133,5 +1236,53 @@ mod tests {
         // Owner-only, read-only included, is accepted.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert!(read_file(&path).is_ok());
+    }
+
+    #[test]
+    fn keypair_generation_and_private_key_file_round_trip() {
+        let (secret, public) = generate_keypair();
+        let encoded_pub = encode_public_key(&public);
+        let encoded_priv = encode_private_key(&secret);
+        assert_eq!(encoded_pub.len(), 44);
+        assert_eq!(encoded_priv.len(), 44);
+        assert_eq!(
+            parse_public_key(&encoded_pub).unwrap().as_bytes(),
+            public.as_bytes()
+        );
+        assert_eq!(
+            parse_private_key(&encoded_priv).unwrap().to_bytes(),
+            secret.to_bytes()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("wireguard.key");
+        write_private_key_file(&path, &secret).unwrap();
+        let read_back = read_private_key_file(&path).unwrap();
+        assert_eq!(read_back.to_bytes(), secret.to_bytes());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                read_private_key_file(&path),
+                Err(ReadError::Shared { .. })
+            ));
+            let err = write_private_key_file(&path, &secret).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Cidr::parse handles v4, v6, and bare addresses cleanly.
+        assert_eq!(
+            Cidr::parse("10.7.0.2/32").unwrap().to_string(),
+            "10.7.0.2/32"
+        );
+        assert_eq!(
+            Cidr::parse("fd00:7::2/128").unwrap().to_string(),
+            "fd00:7::2/128"
+        );
+        assert!(Cidr::parse("not-a-cidr").is_err());
     }
 }

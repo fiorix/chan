@@ -169,6 +169,12 @@ pub(crate) struct EnrollRequest {
     /// present value is checked as a label and echoed.
     #[serde(default)]
     host: Option<String>,
+    /// When true, replace an existing peer row bound to `token_id` in place
+    /// (keeping its allocated addresses) instead of failing the `token_id`
+    /// unique constraint. Used for explicit devserver key rotation under the
+    /// same tunnel PAT without breaking devserver grants.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(FromRow)]
@@ -249,9 +255,55 @@ pub(crate) async fn enroll(
         if existing.user_id != user_id {
             return Err(Error::Conflict("wireguard key in use"));
         }
+        if existing.token_id != body.token_id && body.replace {
+            let displaced = sqlx::query_scalar::<_, Uuid>(
+                "DELETE FROM wireguard_peers WHERE token_id = $1 AND user_id = $2 AND id <> $3 RETURNING token_id",
+            )
+            .bind(body.token_id)
+            .bind(user_id)
+            .bind(existing.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(displaced_token_id) = displaced {
+                sqlx::query(
+                    "INSERT INTO api_token_audit (token_id, action) VALUES ($1, 'wireguard_released')",
+                )
+                .bind(displaced_token_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         let row = sqlx::query_as::<_, PeerRow>(&format!("UPDATE wireguard_peers SET token_id = $1, updated_at = now() WHERE id = $2 RETURNING {PEER_COLUMNS}"))
             .bind(body.token_id).bind(existing.id).fetch_one(&mut *tx).await?;
         (StatusCode::OK, row)
+    } else if body.replace {
+        let existing_for_token = sqlx::query_as::<_, PeerRow>(&format!(
+            "SELECT {PEER_COLUMNS} FROM wireguard_peers WHERE token_id = $1 AND user_id = $2 FOR UPDATE"
+        ))
+        .bind(body.token_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(existing_for_token) = existing_for_token {
+            let row = sqlx::query_as::<_, PeerRow>(&format!(
+                "UPDATE wireguard_peers SET public_key = $1, updated_at = now() WHERE id = $2 RETURNING {PEER_COLUMNS}"
+            ))
+            .bind(&key)
+            .bind(existing_for_token.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (StatusCode::OK, row)
+        } else {
+            let occupied = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT address_v4, address_v6 FROM wireguard_peers",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let (v4, v6) = pool.allocate(&occupied)?;
+            let row = sqlx::query_as::<_, PeerRow>(&format!("INSERT INTO wireguard_peers (user_id, token_id, public_key, address_v4, address_v6) VALUES ($1, $2, $3, $4, $5) RETURNING {PEER_COLUMNS}"))
+                .bind(user_id).bind(body.token_id).bind(&key).bind(v4).bind(v6).fetch_one(&mut *tx).await?;
+            (StatusCode::CREATED, row)
+        }
     } else {
         let occupied = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT address_v4, address_v6 FROM wireguard_peers",

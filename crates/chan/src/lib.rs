@@ -348,13 +348,16 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             tunnel_url,
             tunnel_devserver_name,
             tunnel_wireguard,
+            tunnel_gateway,
         } => {
             let addr = SocketAddr::new(bind, port);
             let tunnel = build_devserver_tunnel_from_env(
                 tunnel_url,
                 tunnel_devserver_name,
                 tunnel_wireguard.as_deref(),
-            )?;
+                tunnel_gateway,
+            )
+            .await?;
             devserver_daemon::run_devserver_daemon_child(addr, tunnel).await
         }
         Command::Config { action } => cmd_config(action),

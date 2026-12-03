@@ -172,6 +172,7 @@ impl DevserverUnit {
                     "CHAN_HOME"
                         | "CHAN_TUNNEL_TOKEN"
                         | "CHAN_TUNNEL_URL"
+                        | "CHAN_TUNNEL_GATEWAY"
                         | "CHAN_TUNNEL_DEVSERVER_NAME"
                         | "PATH"
                 ) || environment_keys.contains(&key)
@@ -316,6 +317,7 @@ fn is_chan_devserver_exec(exec_start: &str) -> bool {
             || argument.starts_with("--port=")
             || argument.starts_with("--tunnel-url=")
             || argument.starts_with("--tunnel-wireguard=")
+            || argument.starts_with("--tunnel-gateway=")
     })
 }
 
@@ -565,6 +567,23 @@ mod unit_tests {
         assert_eq!(
             desired.classify_installed(&unknown_flag),
             DevserverUnitClass::Foreign
+        );
+
+        let desired_gateway = DevserverUnit::new(
+            "/usr/bin/chan devserver run --tunnel-gateway=https://gw.example.com",
+        )
+        .with_environment("CHAN_TUNNEL_TOKEN=chan_pat_a")
+        .with_environment("CHAN_TUNNEL_GATEWAY=https://gw.example.com");
+        let installed_gateway = DevserverUnit::new(
+            "/usr/local/bin/chan devserver run --tunnel-gateway=https://old-gw.example.com",
+        )
+        .with_environment("CHAN_TUNNEL_TOKEN=chan_pat_old")
+        .with_environment("CHAN_TUNNEL_GATEWAY=https://old-gw.example.com")
+        .render()
+        .replace("TimeoutStartSec=10min\n", "");
+        assert_eq!(
+            desired_gateway.classify_installed(&installed_gateway),
+            DevserverUnitClass::KnownLegacy
         );
     }
 

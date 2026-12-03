@@ -124,16 +124,41 @@ impl std::fmt::Debug for DevserverTunnel {
     }
 }
 
-/// The WireGuard tunnel a devserver dials the gateway through
-/// (`--tunnel-wireguard` / `CHAN_TUNNEL_WIREGUARD`). The CLI reads and
-/// refuses the file before the devserver starts; the path is kept for
-/// messages and for a supervisor's re-exec, and is not a secret. The
-/// configuration's `Debug` never prints key material.
+/// The WireGuard transport a devserver dials the gateway through: either a
+/// hand-written wg-quick file (`--tunnel-wireguard` / `CHAN_TUNNEL_WIREGUARD`)
+/// or a gateway-enrolled peer (`--tunnel-gateway` / `chan devserver enroll`).
+/// `Debug` never prints key material.
 #[derive(Debug)]
-pub struct DevserverWireguard {
-    /// The wg-quick file the configuration was read from.
-    pub path: PathBuf,
-    pub config: chan_wireguard::config::Config,
+pub enum DevserverWireguard {
+    /// A single static peer read from a wg-quick file. The CLI reads and
+    /// refuses the file before the devserver starts; the path is kept for
+    /// messages and for a supervisor's re-exec, and is not a secret.
+    File {
+        /// The wg-quick file the configuration was read from.
+        path: PathBuf,
+        config: Box<chan_wireguard::config::Config>,
+    },
+    /// A gateway-enrolled peer backed by an owner-only private key file and
+    /// an ordered list of proxy ingresses.
+    Enrolled(Box<crate::devserver_gateway::EnrolledWireguard>),
+}
+
+impl DevserverWireguard {
+    /// The manual wg-quick file path when configured from a file.
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path.as_path()),
+            Self::Enrolled(_) => None,
+        }
+    }
+
+    /// The enrolled gateway origin when configured via gateway enrollment.
+    pub fn gateway_origin(&self) -> Option<&str> {
+        match self {
+            Self::File { .. } => None,
+            Self::Enrolled(enrolled) => Some(enrolled.gateway_origin.as_str()),
+        }
+    }
 }
 
 fn tunnel_url_without_userinfo(raw: &str) -> String {
@@ -3772,29 +3797,54 @@ fn spawn_devserver_tunnel(
                 return;
             }
         };
-        let connector: Option<Arc<dyn chan_tunnel_client::Connector>> = match wireguard {
-            Some(wireguard) => {
+        let (connector, enrolled_connector): (
+            Option<Arc<dyn chan_tunnel_client::Connector>>,
+            Option<Arc<crate::wireguard_connector::EnrolledWireguardConnector>>,
+        ) = match wireguard {
+            Some(DevserverWireguard::File { path, config }) => {
                 let started = tokio::select! {
-                    started = start_wireguard_tunnel(wireguard) => started,
+                    started = start_wireguard_tunnel(path, *config) => started,
                     _ = shutdown_rx.changed() => return,
                 };
                 match started {
-                    Ok(tunnel) => Some(Arc::new(
-                        crate::wireguard_connector::WireguardConnector::new(tunnel),
-                    )),
+                    Ok(tunnel) => (
+                        Some(Arc::new(
+                            crate::wireguard_connector::WireguardConnector::new(tunnel),
+                        )),
+                        None,
+                    ),
                     Err(e) => {
                         eprintln!("chan devserver: WireGuard tunnel did not start: {e}");
                         return;
                     }
                 }
             }
-            None => None,
+            Some(DevserverWireguard::Enrolled(enrolled)) => {
+                match crate::wireguard_connector::EnrolledWireguardConnector::new(*enrolled) {
+                    Ok(enrolled_conn) => {
+                        let summary = enrolled_conn.startup_summary().await;
+                        eprintln!("chan devserver: WireGuard tunnel started ({summary})");
+                        let enrolled_conn = Arc::new(enrolled_conn);
+                        let dyn_conn: Arc<dyn chan_tunnel_client::Connector> =
+                            Arc::clone(&enrolled_conn) as Arc<dyn chan_tunnel_client::Connector>;
+                        (Some(dyn_conn), Some(enrolled_conn))
+                    }
+                    Err(e) => {
+                        eprintln!("chan devserver: WireGuard tunnel did not start: {e}");
+                        return;
+                    }
+                }
+            }
+            None => (None, None),
         };
         let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
         let events_task = tokio::spawn(async move {
             while let Some(ev) = events_rx.recv().await {
                 match ev {
                     chan_tunnel_client::TunnelEvent::Connected(reg) => {
+                        if let Some(enrolled) = &enrolled_connector {
+                            enrolled.notify_connected();
+                        }
                         eprintln!(
                             "chan devserver: tunnel connected as user {user}",
                             user = reg.user,
@@ -3806,6 +3856,9 @@ fn spawn_devserver_tunnel(
                         );
                     }
                     chan_tunnel_client::TunnelEvent::DialFailed { error, retry_in } => {
+                        if let Some(enrolled) = &enrolled_connector {
+                            enrolled.notify_dial_failed();
+                        }
                         eprintln!(
                             "chan devserver: tunnel dial failed: {error} (retry in {retry_in:?})"
                         );
@@ -3848,11 +3901,11 @@ fn spawn_devserver_tunnel(
 /// Logs the endpoint and the tunnel's public key, which the
 /// operator pastes into the peer's configuration and is not a secret.
 async fn start_wireguard_tunnel(
-    wireguard: DevserverWireguard,
+    path: PathBuf,
+    config: chan_wireguard::config::Config,
 ) -> std::io::Result<chan_wireguard::Tunnel> {
     use base64::Engine as _;
 
-    let DevserverWireguard { path, config } = wireguard;
     let public_key =
         base64::engine::general_purpose::STANDARD.encode(config.public_key().as_bytes());
     let endpoint = config.peer.endpoint.to_string();
@@ -5068,10 +5121,7 @@ mod tests {
         use std::task::Poll;
 
         let config = chan_wireguard::config::Config::parse("[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.7.0.1/32\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = pending.test:51820\nAllowedIPs = 10.7.0.0/24\n").unwrap();
-        let starting = super::start_wireguard_tunnel(super::DevserverWireguard {
-            path: "gateway.conf".into(),
-            config,
-        });
+        let starting = super::start_wireguard_tunnel("gateway.conf".into(), config);
         tokio::pin!(starting);
         let tunnel = std::future::poll_fn(|cx| match starting.as_mut().poll(cx) {
             Poll::Ready(result) => Poll::Ready(result.unwrap()),
@@ -6948,9 +6998,9 @@ mod tests {
                     .into(),
             token: sentinel.into(),
             name: "workstation".into(),
-            wireguard: Some(DevserverWireguard {
+            wireguard: Some(DevserverWireguard::File {
                 path: PathBuf::from("/etc/wireguard/chan.conf"),
-                config: wireguard,
+                config: Box::new(wireguard),
             }),
         };
         let tunnel_debug = format!("{tunnel:?}");

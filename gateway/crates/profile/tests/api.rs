@@ -276,6 +276,95 @@ async fn wireguard_enroll_allocates_moves_and_refuses() {
 }
 
 #[tokio::test]
+async fn wireguard_enroll_replace_rekeys_same_token_and_keeps_addresses() {
+    let app = wireguard_app("10.7.0.0/24", Some("fd00:7::/64"), None).await;
+    let owner = mk_user(&app, "rekey@example.com").await;
+    let owner_id: Uuid = owner.parse().unwrap();
+    let token_a = insert_api_token(&app.pool, owner_id, "devserver-a").await;
+    let key_a = wireguard_key(1);
+    let key_b = wireguard_key(2);
+
+    let (status, initial) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_a, "public_key": key_a, "host": "p1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{initial}");
+
+    // Same token + same key is idempotent even without replace.
+    let (status, same) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_a, "public_key": key_a, "host": "p1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["id"], initial["id"]);
+    assert_eq!(same["addresses"], initial["addresses"]);
+
+    // With replace=true, a new key for the same token updates in place and keeps its addresses.
+    let (status, rotated) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_a, "public_key": key_b, "host": "p1", "replace": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["id"], initial["id"]);
+    assert_eq!(rotated["addresses"], initial["addresses"]);
+    assert_eq!(rotated["public_key"], key_b);
+    assert_eq!(rotated["token_id"], token_a.to_string());
+
+    // Another user's key is still rejected even when replace=true.
+    let stranger = mk_user(&app, "rekey-stranger@example.com").await;
+    let stranger_token = insert_api_token(&app.pool, stranger.parse().unwrap(), "stranger").await;
+    let (status, error) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{stranger}/wireguard/peers"),
+            Some(json!({"token_id": stranger_token, "public_key": key_b, "replace": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"], "wireguard key in use");
+
+    // Moving a same-user key from token_b onto token_a while replace=true
+    // displaces token_a's prior peer cleanly without a unique violation.
+    let token_b = insert_api_token(&app.pool, owner_id, "devserver-b").await;
+    let key_c = wireguard_key(3);
+    let (status, second) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_b, "public_key": key_c})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, moved) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_a, "public_key": key_c, "replace": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["id"], second["id"]);
+    assert_eq!(moved["addresses"], second["addresses"]);
+    assert_eq!(moved["token_id"], token_a.to_string());
+
+    let peers: i64 = sqlx::query_scalar("SELECT count(*) FROM wireguard_peers")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(peers, 1);
+    app.cleanup().await;
+}
+
+#[tokio::test]
 async fn wireguard_pool_exhaustion_is_409() {
     let app = wireguard_app("10.7.0.0/30", None, None).await;
     let owner = mk_user(&app, "pool@example.com").await;

@@ -108,6 +108,7 @@ const RESERVED_USERNAMES: &[&str] = &[
     "desktop",
     "developer",
     "developers",
+    "devserver",
     "docs",
     "help",
     "id",
@@ -351,6 +352,10 @@ pub fn routers(
             "/mobile/v1/token",
             axum::routing::delete(mobile_token_revoke),
         )
+        .route(
+            "/devserver/v1/wireguard/enroll",
+            post(crate::wireguard::devserver_enroll),
+        )
         .fallback(static_files::handler)
         .with_state(state)
         .layer(session_layer)
@@ -447,7 +452,8 @@ async fn gateway_discovery(State(state): State<AppState>) -> Result<Json<Gateway
             .cfg
             .wireguard
             .as_ref()
-            .map(|config| config.discovery()),
+            .map(|config| config.discovery_for(&state.cfg.base_url))
+            .transpose()?,
     }))
 }
 
@@ -3407,6 +3413,7 @@ mod tests {
             );
         }
         assert!(RESERVED_USERNAMES.binary_search(&"desktop").is_ok());
+        assert!(RESERVED_USERNAMES.binary_search(&"devserver").is_ok());
         assert!(RESERVED_USERNAMES.binary_search(&"mobile").is_ok());
     }
 

@@ -143,7 +143,7 @@ Every ingress interface answers on the same `WIREGUARD_INGRESS_ADDRESSES`, at mo
 
 A startup refusal names the variable at fault and never a value, since what is wrong may be a key, an endpoint or a secret pasted in the wrong place. A refusal about one entry of `WIREGUARD_INGRESSES` names the entry by its position in the list, counted from 1 (`WIREGUARD_INGRESSES entry 3 public key must be padded base64 for 32 bytes`), and a duplicate id names both positions. A `DEVSERVER_PROXY_ORIGIN` host that no node name can be built under is refused once, as that variable's fault.
 
-With enrollment configured, discovery's `wireguard` object carries `mobile_enrollment: true`, `endpoint` and `public_key` (the first ingress's), `allowed_ips`, `persistent_keepalive` (left out when it is 0) and `ingresses`: one `{id, endpoint, public_key, hosts}` per ingress in the configured order, where `hosts` is that ingress's derived map as `[{name, addresses}]`. That is everything a desktop or mobile app needs to start a tunnel to any ingress except its own key and address. A missing `mobile_enrollment` means mobile key enrollment is unavailable. A desktop that reads only `endpoint` and `public_key` sees one ingress, the first.
+With enrollment configured, discovery's `wireguard` object carries `mobile_enrollment: true`, `devserver_enrollment: true`, `devserver_enroll_url` (`{BASE_URL}/devserver/v1/wireguard/enroll`), `endpoint` and `public_key` (the first ingress's), `ingress_addresses`, `allowed_ips`, `persistent_keepalive` (left out when it is 0) and `ingresses`: one `{id, endpoint, public_key, hosts}` per ingress in the configured order, where `hosts` is that ingress's derived map as `[{name, addresses}]`. That is everything a desktop, mobile app or devserver needs to start a tunnel to any ingress except its own key and address. A missing `mobile_enrollment` or `devserver_enrollment` means that client's enrollment flow is unavailable. A desktop that reads only `endpoint` and `public_key` sees one ingress, the first.
 
 Profile separately needs `WIREGUARD_POOL_V4` and may set `WIREGUARD_POOL_V6`, reservations and release grace. `configure.sh` generates the agent bearer and asks for the ingress list and one IPv4 address pool. With a list it writes `WIREGUARD_INGRESSES`, `WIREGUARD_INGRESS_ADDRESSES` and `WIREGUARD_ALLOWED_IPS` in `identity.env` and `WIREGUARD_POOL_V4` in `profile.env`, the tunnel address being the pool's first host address; with an empty answer it leaves all four as commented examples. It never writes `WIREGUARD_PERSISTENT_KEEPALIVE`, which stays a commented example at its default. A rerun over an `identity.env` that sets the keepalive, or a tunnel address or allowed networks other than the default pool's first host address and its /32, names them before the WireGuard questions as settings it does not carry over, and the replaced file's backup keeps them.
 
@@ -228,6 +228,14 @@ Mobile API (Bearer PAT with `mobile.account` only):
 | DELETE | `/mobile/v1/token`           | the bearer PAT revokes itself     |
 
 Discovery (`/.well-known/chan-gateway`, `api_version: 1`) advertises `mobile_authorize_url`, `mobile_entry_url` and `mobile_roster_url` alongside the desktop URLs. Each `/mobile/v1/*` route requires `mobile.account` and rejects `desktop.*` and `tunnel` tokens with 401; `/mobile/v1/devserver/entry` signs `ClientType::Mobile`, and `/mobile/v1/token` writes `revoked_via_mobile`.
+
+Devserver API (Bearer PAT with `tunnel` scope only):
+
+| Method | Path                             | Purpose                                |
+|--------|----------------------------------|----------------------------------------|
+| POST   | `/devserver/v1/wireguard/enroll` | enroll or rotate devserver WG key      |
+
+`POST /devserver/v1/wireguard/enroll` requires a live `tunnel`-scoped PAT (`desktop.*` and `mobile.account` tokens get 401) and a JSON body `{wireguard_public_key, replace?}` with unknown fields rejected. `wireguard_public_key` must be canonical padded base64 for 32 bytes; `replace` defaults to `false`. Identity validates the PAT without writing a `used` audit row, enrolls the key in profile against that token, and returns `{tunnel_url, ingress_addresses, wireguard}` (the same `wireguard` parameter shape as desktop/mobile redeem) with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Enrolling a second distinct key on the same token returns 409 unless `replace: true` is set, in which case profile replaces the key in place while keeping the peer's assigned addresses. When WireGuard enrollment is not configured, the route answers 503. `"devserver"` is reserved against usernames alongside `"desktop"` and `"mobile"`.
 
 Internal listener (route-scoped bearers):
 

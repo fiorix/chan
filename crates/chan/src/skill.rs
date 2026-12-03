@@ -417,6 +417,7 @@ static UNDOCUMENTED: &[(Root, &[&str])] = &[
     (Root::Chan, &["devserver", "status"]),
     (Root::Chan, &["devserver", "join"]),
     (Root::Chan, &["devserver", "rotate-token"]),
+    (Root::Chan, &["devserver", "enroll"]),
     (Root::Chan, &["devserver", "ls"]),
     (Root::Chan, &["devserver", "connect"]),
     (Root::Chan, &["devserver", "disconnect"]),

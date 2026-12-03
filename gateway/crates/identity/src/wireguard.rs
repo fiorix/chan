@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use gateway_common::wireguard::{valid_host, Ingress, PeerListResponse};
+use axum::Json;
+use gateway_common::wireguard::{canonical_public_key, valid_host, Ingress, PeerListResponse};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use crate::http::{bearer_token, AppState};
+use crate::http::{bearer_token, AppState, TUNNEL_SCOPE};
 use crate::{Error, Result};
 
 /// The WireGuard ingresses and the routing policy offered to enrolling
@@ -25,6 +26,8 @@ pub struct WireguardEnrollment {
     /// the operator listed them. Never empty: [`Self::new`] refuses an
     /// empty list.
     ingresses: Vec<IngressRoutes>,
+    /// Tunnel addresses every ingress interface answers on (`WIREGUARD_INGRESS_ADDRESSES`).
+    ingress_addresses: Vec<IpAddr>,
     allowed_ips: Vec<String>,
     persistent_keepalive: Option<u16>,
 }
@@ -45,16 +48,20 @@ pub struct HostRoute {
     pub addresses: Vec<IpAddr>,
 }
 
-/// The `wireguard` object of the discovery document: everything a desktop
-/// or mobile app needs to start a tunnel to any ingress except its own key
-/// and address.
+/// The `wireguard` object of the discovery document: everything a desktop,
+/// mobile app or devserver needs to start a tunnel to any ingress except its
+/// own key and address.
 #[derive(Debug, Serialize)]
 pub(crate) struct Discovery {
     mobile_enrollment: bool,
+    devserver_enrollment: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devserver_enroll_url: Option<String>,
     /// The first ingress's endpoint and key. A desktop that reads no list
     /// reads these two and sees one ingress.
     endpoint: String,
     public_key: String,
+    ingress_addresses: Vec<IpAddr>,
     allowed_ips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     persistent_keepalive: Option<u16>,
@@ -127,6 +134,7 @@ impl WireguardEnrollment {
             .collect();
         Some(Self {
             ingresses,
+            ingress_addresses: addresses.to_vec(),
             allowed_ips,
             persistent_keepalive,
         })
@@ -135,6 +143,11 @@ impl WireguardEnrollment {
     /// Every ingress, in the operator's order.
     pub fn ingresses(&self) -> &[IngressRoutes] {
         &self.ingresses
+    }
+
+    /// The shared tunnel addresses every ingress interface answers on.
+    pub fn ingress_addresses(&self) -> &[IpAddr] {
+        &self.ingress_addresses
     }
 
     /// Whether `id` names a configured ingress.
@@ -148,12 +161,28 @@ impl WireguardEnrollment {
         &self.ingresses[0]
     }
 
+    #[cfg(test)]
     pub(crate) fn discovery(&self) -> Discovery {
+        self.discovery_with_enroll_url(None)
+    }
+
+    pub(crate) fn discovery_for(&self, base_url: &url::Url) -> Result<Discovery> {
+        let enroll_url = base_url
+            .join("/devserver/v1/wireguard/enroll")
+            .map_err(|e| Error::Anyhow(anyhow::anyhow!("discovery devserver enroll url: {e}")))?
+            .to_string();
+        Ok(self.discovery_with_enroll_url(Some(enroll_url)))
+    }
+
+    fn discovery_with_enroll_url(&self, devserver_enroll_url: Option<String>) -> Discovery {
         let first = &self.first().ingress;
         Discovery {
             mobile_enrollment: true,
+            devserver_enrollment: true,
+            devserver_enroll_url,
             endpoint: first.endpoint.clone(),
             public_key: first.public_key.clone(),
+            ingress_addresses: self.ingress_addresses.clone(),
             allowed_ips: self.allowed_ips.clone(),
             persistent_keepalive: self.persistent_keepalive,
             ingresses: self.ingresses.clone(),
@@ -326,6 +355,85 @@ pub(crate) async fn peers(
         )
             .into_response(),
     })
+}
+
+/// Request body for `POST /devserver/v1/wireguard/enroll`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevserverEnrollRequest {
+    wireguard_public_key: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Response body for `POST /devserver/v1/wireguard/enroll`.
+/// Carries the gateway's canonical tunnel ingress URL, the shared ingress
+/// tunnel addresses the devserver maps that host to inside WireGuard, and the
+/// peer enrollment parameters matching desktop and mobile redemptions.
+#[derive(Debug, Serialize)]
+struct DevserverEnrollResponse {
+    tunnel_url: String,
+    ingress_addresses: Vec<IpAddr>,
+    wireguard: Parameters,
+}
+
+/// `POST /devserver/v1/wireguard/enroll` -- PAT-authenticated WireGuard peer
+/// enrollment for headless devservers.
+///
+/// Requires a live, unblocked `tunnel`-scoped PAT passing admission policy.
+/// Enrolls `wireguard_public_key` against that PAT in profile so every proxy
+/// node's `wireguard-agent` adds the peer and drops it when the PAT is
+/// revoked, expires, or the owner is blocked.
+pub(crate) async fn devserver_enroll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<DevserverEnrollRequest>,
+) -> Result<Response> {
+    let token = bearer_token(&headers).ok_or(Error::Unauthorized)?;
+    let validated = state.api_tokens.validate_no_audit(token).await?;
+    if !validated.scopes.iter().any(|scope| scope == TUNNEL_SCOPE) {
+        tracing::warn!(
+            user = %validated.username,
+            "devserver WireGuard enroll denied: missing tunnel scope",
+        );
+        return Err(Error::Unauthorized);
+    }
+    let Some(config) = state.cfg.wireguard.as_ref() else {
+        return Err(Error::BadRequest("wireguard enrollment not offered".into()));
+    };
+    let key = canonical_public_key(&body.wireguard_public_key)
+        .ok_or_else(|| Error::BadRequest("invalid wireguard_public_key".into()))?;
+    let peer = state
+        .cfg
+        .profile_client
+        .enroll_wireguard_peer_with_replace(
+            validated.user_id,
+            validated.token_id,
+            &key,
+            &config.first().ingress.id,
+            body.replace,
+        )
+        .await?;
+    let tunnel_origin = state
+        .cfg
+        .devserver_tunnel_origin
+        .origin()
+        .ascii_serialization();
+    let tunnel_url = format!("{tunnel_origin}{}", chan_tunnel_proto::TUNNEL_PATH);
+    let mut response = Json(DevserverEnrollResponse {
+        tunnel_url,
+        ingress_addresses: config.ingress_addresses().to_vec(),
+        wireguard: config.parameters(peer.addresses),
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Ok(response)
 }
 
 #[cfg(test)]

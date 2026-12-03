@@ -50,20 +50,28 @@ pub(super) fn warn_non_loopback_bind(addr: SocketAddr) {
 /// `CHAN_TUNNEL_TOKEN`. Only the foreground / `chan` paths reach this; the
 /// systemd/launchd refusal lives at the call site. These backends persist no
 /// unit to reuse an endpoint from, so a token with no `--tunnel-url` /
-/// `CHAN_TUNNEL_URL` is an error here -- the same refusal the supervised path
-/// only reaches once the installed unit has come up empty too. A WireGuard
-/// file is read and parsed here, so a bad one is refused before anything
-/// starts, and refused without a token, since the tunnel it describes
+/// `CHAN_TUNNEL_URL` and no `--tunnel-gateway` / `CHAN_TUNNEL_GATEWAY` (or
+/// matching `gateway.json`) is an error here -- the same refusal the
+/// supervised path only reaches once the installed unit has come up empty too.
+/// A WireGuard file is read and parsed here, so a bad one is refused before
+/// anything starts, and refused without a token, since the tunnel it describes
 /// carries nothing but the gateway dial.
-pub(super) fn build_devserver_tunnel(
+pub(super) async fn build_devserver_tunnel(
     tunnel_token: Option<String>,
     tunnel_url: Option<String>,
     tunnel_devserver_name: Option<&str>,
     tunnel_wireguard: Option<&Path>,
+    tunnel_gateway: Option<String>,
 ) -> Result<Option<chan_server::DevserverTunnel>> {
+    if tunnel_wireguard.is_some() && tunnel_gateway.is_some() {
+        anyhow::bail!(GATEWAY_CONFLICTS_WITH_WIREGUARD);
+    }
     let Some(token) = tunnel_token else {
         if tunnel_wireguard.is_some() {
             anyhow::bail!(WIREGUARD_NEEDS_TOKEN);
+        }
+        if tunnel_gateway.is_some() {
+            anyhow::bail!(GATEWAY_NEEDS_TOKEN);
         }
         return Ok(None);
     };
@@ -73,6 +81,23 @@ pub(super) fn build_devserver_tunnel(
             "WARNING: --tunnel-token is visible in `ps` output. \
              Prefer CHAN_TUNNEL_TOKEN env var instead."
         );
+    }
+    let effective_gateway = tunnel_gateway.or_else(|| {
+        if tunnel_url.is_none() && tunnel_wireguard.is_none() {
+            crate::devserver::enroll::matching_persisted_gateway_origin(&token)
+        } else {
+            None
+        }
+    });
+    if let Some(gateway) = effective_gateway {
+        let resolved =
+            crate::devserver::enroll::resolve_gateway_tunnel(&gateway, &token, tunnel_url).await?;
+        return Ok(Some(chan_server::DevserverTunnel {
+            tunnel_url: resolved.tunnel_url,
+            token,
+            name: resolve_tunnel_devserver_name(tunnel_devserver_name),
+            wireguard: resolved.wireguard,
+        }));
     }
     let tunnel_url = tunnel_url.context(MISSING_TUNNEL_URL)?;
     let wireguard = tunnel_wireguard.map(read_wireguard_config).transpose()?;
@@ -88,11 +113,19 @@ pub(super) fn build_devserver_tunnel(
 /// so the unsupervised backends and the supervised one (which reaches it only
 /// after the installed unit yields no endpoint either) read identically.
 pub(super) const MISSING_TUNNEL_URL: &str =
-    "chan devserver: tunnel mode requires --tunnel-url or CHAN_TUNNEL_URL";
+    "chan devserver: tunnel mode requires --tunnel-url (CHAN_TUNNEL_URL) or --tunnel-gateway (CHAN_TUNNEL_GATEWAY)";
 
 /// The refusal when a WireGuard file is given with no token to dial with.
 pub(super) const WIREGUARD_NEEDS_TOKEN: &str = "chan devserver: --tunnel-wireguard carries the \
     gateway dial and needs a tunnel token (--tunnel-token or CHAN_TUNNEL_TOKEN)";
+
+/// The refusal when `--tunnel-gateway` is given with no token to dial with.
+pub(super) const GATEWAY_NEEDS_TOKEN: &str = "chan devserver: --tunnel-gateway needs a tunnel \
+    token (--tunnel-token or CHAN_TUNNEL_TOKEN)";
+
+/// The refusal when both `--tunnel-gateway` and `--tunnel-wireguard` are given.
+pub(super) const GATEWAY_CONFLICTS_WITH_WIREGUARD: &str =
+    "chan devserver: --tunnel-gateway cannot be combined with --tunnel-wireguard";
 
 /// Read the wg-quick file behind `--tunnel-wireguard` through the crate's
 /// reader, which refuses a file the group or others can read before reading
@@ -101,21 +134,21 @@ pub(super) const WIREGUARD_NEEDS_TOKEN: &str = "chan devserver: --tunnel-wiregua
 pub(crate) fn read_wireguard_config(path: &Path) -> Result<chan_server::DevserverWireguard> {
     let config = chan_wireguard::config::read_file(path)
         .map_err(|e| anyhow::anyhow!("chan devserver: --tunnel-wireguard {e}"))?;
-    Ok(chan_server::DevserverWireguard {
+    Ok(chan_server::DevserverWireguard::File {
         path: path.to_path_buf(),
-        config,
+        config: Box::new(config),
     })
 }
 
 /// Hidden daemon child tunnel config. The token is never accepted as an argv
-/// field here; the parent passes it through CHAN_TUNNEL_TOKEN only. The name
-/// and the WireGuard file's path are not secrets and ride argv
-/// (`--tunnel-devserver-name`, `--tunnel-wireguard`); the file is read here,
-/// as the parent read it before spawning.
-pub(crate) fn build_devserver_tunnel_from_env(
+/// field here; the parent passes it through CHAN_TUNNEL_TOKEN only. The name,
+/// WireGuard file path, and gateway origin are not secrets and ride argv
+/// (`--tunnel-devserver-name`, `--tunnel-wireguard`, `--tunnel-gateway`).
+pub(crate) async fn build_devserver_tunnel_from_env(
     tunnel_url: Option<String>,
     tunnel_devserver_name: Option<String>,
     tunnel_wireguard: Option<&Path>,
+    tunnel_gateway: Option<String>,
 ) -> Result<Option<chan_server::DevserverTunnel>> {
     let Some(token) = std::env::var("CHAN_TUNNEL_TOKEN")
         .ok()
@@ -123,9 +156,24 @@ pub(crate) fn build_devserver_tunnel_from_env(
     else {
         return Ok(None);
     };
-    let tunnel_url = tunnel_url
-        .filter(|url| !url.trim().is_empty())
-        .context("CHAN_TUNNEL_URL or --tunnel-url is required with CHAN_TUNNEL_TOKEN")?;
+    let tunnel_url = tunnel_url.filter(|url| !url.trim().is_empty());
+    let tunnel_gateway = tunnel_gateway.filter(|gw| !gw.trim().is_empty());
+    if tunnel_wireguard.is_some() && tunnel_gateway.is_some() {
+        anyhow::bail!(GATEWAY_CONFLICTS_WITH_WIREGUARD);
+    }
+    if let Some(gateway) = tunnel_gateway {
+        let resolved =
+            crate::devserver::enroll::load_or_resolve_gateway_tunnel(&gateway, &token, tunnel_url)
+                .await?;
+        return Ok(Some(chan_server::DevserverTunnel {
+            tunnel_url: resolved.tunnel_url,
+            token,
+            name: resolve_tunnel_devserver_name(tunnel_devserver_name.as_deref()),
+            wireguard: resolved.wireguard,
+        }));
+    }
+    let tunnel_url =
+        tunnel_url.context("CHAN_TUNNEL_URL or --tunnel-url is required with CHAN_TUNNEL_TOKEN")?;
     let wireguard = tunnel_wireguard.map(read_wireguard_config).transpose()?;
     Ok(Some(chan_server::DevserverTunnel {
         tunnel_url,
@@ -382,21 +430,26 @@ mod tests {
         assert_eq!(resolve_devserver_port(None, false, true), DEFAULT_PORT);
     }
 
-    #[test]
-    fn unsupervised_tunnel_still_demands_an_endpoint_up_front() {
+    #[tokio::test]
+    async fn unsupervised_tunnel_still_demands_an_endpoint_up_front() {
+        let _env = crate::test_env::ChanTestEnv::new();
         // Making the endpoint requirement lazy must not make it optional. The
         // foreground and `chan` backends persist no unit to recover one from,
         // so for them the refusal fires exactly where it always did.
-        let Err(error) = build_devserver_tunnel(Some("chan_pat_a".into()), None, None, None) else {
+        let Err(error) =
+            build_devserver_tunnel(Some("chan_pat_a".into()), None, None, None, None).await
+        else {
             panic!("a token with no endpoint must fail on the unsupervised path");
         };
         assert_eq!(error.to_string(), MISSING_TUNNEL_URL);
         // No token is not tunnel mode, endpoint or not.
-        assert!(build_devserver_tunnel(None, None, None, None)
+        assert!(build_devserver_tunnel(None, None, None, None, None)
+            .await
             .unwrap()
             .is_none());
         assert!(
-            build_devserver_tunnel(None, Some("https://cli.test".into()), None, None)
+            build_devserver_tunnel(None, Some("https://cli.test".into()), None, None, None,)
+                .await
                 .unwrap()
                 .is_none()
         );
@@ -406,7 +459,9 @@ mod tests {
             Some("https://cli.test".into()),
             Some("office box"),
             None,
+            None,
         )
+        .await
         .unwrap()
         .unwrap();
         assert_eq!(tunnel.tunnel_url, "https://cli.test");
@@ -442,23 +497,27 @@ mod tests {
         (dir, path)
     }
 
-    #[test]
-    fn wireguard_file_is_read_with_a_token_and_an_endpoint() {
+    #[tokio::test]
+    async fn wireguard_file_is_read_with_a_token_and_an_endpoint() {
         let (_dir, path) = wireguard_file(&wireguard_text());
         let tunnel = build_devserver_tunnel(
             Some("chan_pat_a".into()),
             Some("http://10.7.0.1:4443/v1/tunnel".into()),
             None,
             Some(&path),
+            None,
         )
+        .await
         .unwrap()
         .unwrap();
         let wireguard = tunnel.wireguard.expect("the file was read");
-        assert_eq!(wireguard.path, path);
-        assert_eq!(
-            wireguard.config.peer.endpoint.to_string(),
-            "192.0.2.1:51820"
-        );
+        assert_eq!(wireguard.file_path(), Some(path.as_path()));
+        match &wireguard {
+            chan_server::DevserverWireguard::File { config, .. } => {
+                assert_eq!(config.peer.endpoint.to_string(), "192.0.2.1:51820");
+            }
+            other => panic!("expected file WireGuard config, got {other:?}"),
+        }
         // The daemon child reads the same file from the path the parent
         // handed it. The guard serializes the CHAN_* writes with the other
         // tests that read them and clears the token on drop.
@@ -468,16 +527,18 @@ mod tests {
             Some("http://10.7.0.1:4443/v1/tunnel".into()),
             None,
             Some(&path),
+            None,
         )
+        .await
         .unwrap()
         .unwrap();
         assert!(child.wireguard.is_some());
     }
 
-    #[test]
-    fn wireguard_file_without_a_token_is_refused() {
+    #[tokio::test]
+    async fn wireguard_file_without_a_token_is_refused() {
         let (_dir, path) = wireguard_file(&wireguard_text());
-        let Err(error) = build_devserver_tunnel(None, None, None, Some(&path)) else {
+        let Err(error) = build_devserver_tunnel(None, None, None, Some(&path), None).await else {
             panic!("a WireGuard file with no token must be refused");
         };
         assert_eq!(error.to_string(), WIREGUARD_NEEDS_TOKEN);
@@ -487,10 +548,43 @@ mod tests {
             Some("http://10.7.0.1:4443/v1/tunnel".into()),
             None,
             Some(&path),
-        ) else {
+            None,
+        )
+        .await
+        else {
             panic!("an endpoint is not a token");
         };
         assert_eq!(error.to_string(), WIREGUARD_NEEDS_TOKEN);
+    }
+
+    #[tokio::test]
+    async fn gateway_flag_requires_token_and_conflicts_with_wireguard_file() {
+        let (_dir, path) = wireguard_file(&wireguard_text());
+        let Err(error) = build_devserver_tunnel(
+            None,
+            None,
+            None,
+            None,
+            Some("https://gw.example.com".into()),
+        )
+        .await
+        else {
+            panic!("--tunnel-gateway without token must fail");
+        };
+        assert_eq!(error.to_string(), GATEWAY_NEEDS_TOKEN);
+
+        let Err(error) = build_devserver_tunnel(
+            Some("chan_pat_a".into()),
+            None,
+            None,
+            Some(&path),
+            Some("https://gw.example.com".into()),
+        )
+        .await
+        else {
+            panic!("--tunnel-gateway + --tunnel-wireguard must fail");
+        };
+        assert_eq!(error.to_string(), GATEWAY_CONFLICTS_WITH_WIREGUARD);
     }
 
     #[test]

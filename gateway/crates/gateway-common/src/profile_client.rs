@@ -799,14 +799,37 @@ impl ProfileClient {
         public_key: &str,
         host: &str,
     ) -> ProfileResult<EnrolledPeer> {
+        self.enroll_wireguard_peer_with_replace(user_id, token_id, public_key, host, false)
+            .await
+    }
+
+    /// Enroll a public key with an optional `replace` switch. When `replace`
+    /// is true, profile replaces an existing peer row bound to `token_id` in
+    /// place while keeping its allocated addresses; when false, the wire body
+    /// omits `replace` so older profile builds and mocks see the unchanged
+    /// request shape.
+    pub async fn enroll_wireguard_peer_with_replace(
+        &self,
+        user_id: Uuid,
+        token_id: Uuid,
+        public_key: &str,
+        host: &str,
+        replace: bool,
+    ) -> ProfileResult<EnrolledPeer> {
+        let mut body = serde_json::json!({
+            "token_id": token_id,
+            "public_key": public_key,
+            "host": host,
+        });
+        if replace {
+            body["replace"] = serde_json::json!(true);
+        }
         let res = self
             .req(
                 reqwest::Method::POST,
                 &format!("/v1/users/{user_id}/wireguard/peers"),
             )
-            .json(
-                &serde_json::json!({"token_id": token_id, "public_key": public_key, "host": host}),
-            )
+            .json(&body)
             .send()
             .await?;
         match res.status() {

@@ -283,6 +283,15 @@ pub(super) enum Command {
             verbatim_doc_comment
         )]
         tunnel_wireguard: Option<PathBuf>,
+        /// Gateway identity origin for an enrolled WireGuard tunnel. The
+        /// parent already enrolled or reconciled it before spawning.
+        #[arg(
+            long,
+            env = "CHAN_TUNNEL_GATEWAY",
+            value_name = "URL",
+            verbatim_doc_comment
+        )]
+        tunnel_gateway: Option<String>,
     },
     /// Internal: run the chan-llm MCP server on stdio against a
     /// workspace. Spawned by MCP clients so file edits route through
@@ -426,6 +435,47 @@ pub(super) enum DevserverAction {
         #[command(flatten)]
         args: DevserverServeArgs,
     },
+    /// Enroll this devserver's WireGuard key with a gateway
+    ///
+    /// Fetches `/.well-known/chan-gateway`, generates an owner-only X25519
+    /// key under `<CHAN_HOME>/devserver/wireguard.key` (reusing an existing
+    /// key unless `--rotate-key` is passed), enrolls its public key with
+    /// the gateway using your tunnel PAT, and persists the enrollment
+    /// metadata to `<CHAN_HOME>/devserver/gateway.json`.
+    #[command(verbatim_doc_comment)]
+    Enroll {
+        /// Gateway identity origin (e.g. https://gw.example.com).
+        #[arg(
+            long,
+            visible_alias = "tunnel-gateway",
+            env = "CHAN_TUNNEL_GATEWAY",
+            value_name = "URL",
+            verbatim_doc_comment
+        )]
+        gateway: String,
+        /// Personal access token (chan_pat_*) with `tunnel` scope from the
+        /// gateway. Prefer the CHAN_TUNNEL_TOKEN env var so the secret does
+        /// not appear in `ps`.
+        #[arg(
+            long,
+            env = "CHAN_TUNNEL_TOKEN",
+            hide_env_values = true,
+            verbatim_doc_comment
+        )]
+        tunnel_token: Option<String>,
+        /// Generate a fresh WireGuard keypair and replace the key currently
+        /// enrolled for this PAT, keeping the assigned tunnel addresses.
+        #[arg(long, verbatim_doc_comment)]
+        rotate_key: bool,
+        /// Also write a wg-quick configuration file (mode 0600) for the
+        /// first enrolled ingress, usable with `--tunnel-wireguard` or
+        /// kernel `wg`.
+        #[arg(long, value_name = "FILE", verbatim_doc_comment)]
+        write_config: Option<PathBuf>,
+        /// Emit machine-readable JSON (never includes the private key or PAT).
+        #[arg(long)]
+        json: bool,
+    },
     /// Register a remote devserver on the Computers screen
     ///
     /// Adds the URL to chan-desktop's devserver registry and returns,
@@ -537,8 +587,10 @@ pub(super) struct DevserverServeArgs {
     /// PTYs. Applies to `--service=chan` and `restart`.
     #[arg(long, verbatim_doc_comment)]
     pub(super) force: bool,
-    /// Tunnel endpoint URL. Required with --tunnel-token. Prefer the
-    /// CHAN_TUNNEL_URL env var for supervised or scripted deployments.
+    /// Tunnel endpoint URL. Required with --tunnel-token unless
+    /// --tunnel-gateway (or a prior `chan devserver enroll`) supplies it.
+    /// Prefer the CHAN_TUNNEL_URL env var for supervised or scripted
+    /// deployments.
     #[arg(long, env = "CHAN_TUNNEL_URL", verbatim_doc_comment)]
     pub(super) tunnel_url: Option<String>,
     /// Personal access token (chan_pat_*) from the gateway identity
@@ -580,14 +632,30 @@ pub(super) struct DevserverServeArgs {
         verbatim_doc_comment
     )]
     pub(super) tunnel_wireguard: Option<PathBuf>,
+    /// Gateway identity origin (e.g. https://gw.example.com) for
+    /// automatic WireGuard discovery and enrollment. Discovers the
+    /// tunnel URL and proxy ingresses, enrolls an owner-only key under
+    /// `<CHAN_HOME>/devserver/wireguard.key` on first run, persists
+    /// metadata to `gateway.json`, and fails over across proxy
+    /// ingresses automatically. Mutually exclusive with
+    /// `--tunnel-wireguard`; needs a tunnel token.
+    #[arg(
+        long,
+        visible_alias = "gateway",
+        env = "CHAN_TUNNEL_GATEWAY",
+        value_name = "URL",
+        verbatim_doc_comment
+    )]
+    pub(super) tunnel_gateway: Option<String>,
     /// Run WITHOUT tunnel mode, ignoring any token in scope: the
     /// --tunnel-token flag, CHAN_TUNNEL_TOKEN in the environment, and
     /// (under --service=systemd) the PAT persisted in the installed
-    /// unit, along with any --tunnel-wireguard file. This is how a
-    /// supervised tunnel devserver is converted back to a purely local
-    /// one, and how a shell that inherited a token still starts a local
-    /// devserver. Omit it and a supervised start / restart / join keeps
-    /// the tunnel registration the unit already carries.
+    /// unit, along with any --tunnel-wireguard file or --tunnel-gateway
+    /// origin. This is how a supervised tunnel devserver is converted
+    /// back to a purely local one, and how a shell that inherited a
+    /// token still starts a local devserver. Omit it and a supervised
+    /// start / restart / join keeps the tunnel registration the unit
+    /// already carries.
     #[arg(long, verbatim_doc_comment)]
     pub(super) no_tunnel: bool,
 }
@@ -2281,6 +2349,72 @@ mod tests {
                 );
             }
             other => panic!("expected Command::Devserver, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn devserver_enroll_and_gateway_flags_parse() {
+        let _env = test_env::ChanTestEnv::new();
+        let cli = Cli::parse_from([
+            "chan",
+            "devserver",
+            "enroll",
+            "--gateway",
+            "https://gw.example.com",
+            "--rotate-key",
+            "--write-config",
+            "/tmp/wg0.conf",
+            "--json",
+        ]);
+        match cli.command {
+            Command::Devserver {
+                action:
+                    DevserverAction::Enroll {
+                        gateway,
+                        tunnel_token,
+                        rotate_key,
+                        write_config,
+                        json,
+                    },
+            } => {
+                assert_eq!(gateway, "https://gw.example.com");
+                assert_eq!(tunnel_token, None);
+                assert!(rotate_key);
+                assert_eq!(write_config, Some(PathBuf::from("/tmp/wg0.conf")));
+                assert!(json);
+            }
+            other => panic!("expected Command::Devserver enroll, got {other:?}"),
+        }
+
+        // Unambiguous iproute2-style prefix: `chan de e` resolves to `enroll`.
+        let cli = Cli::try_parse_from([
+            "chan",
+            "de",
+            "e",
+            "--tunnel-gateway",
+            "https://gw.example.com",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Devserver {
+                action: DevserverAction::Enroll { .. }
+            }
+        ));
+
+        // `--gateway` visible alias and `--tunnel-gateway` both populate `tunnel_gateway`.
+        for flag in ["--gateway", "--tunnel-gateway"] {
+            let cli =
+                Cli::parse_from(["chan", "devserver", "start", flag, "https://gw.example.com"]);
+            match cli.command {
+                Command::Devserver {
+                    action: DevserverAction::Start { args },
+                } => assert_eq!(
+                    args.tunnel_gateway.as_deref(),
+                    Some("https://gw.example.com")
+                ),
+                other => panic!("expected Command::Devserver start, got {other:?}"),
+            }
         }
     }
 
