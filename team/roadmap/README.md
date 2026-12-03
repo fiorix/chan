@@ -70,6 +70,8 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [degradedsave]: v0.138.0/an-ordinary-save-while-live-saving-is-degraded-can-double-an-edit.md
 [renameversions]: v0.138.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md
 [crosswinrecovery]: v0.138.0/a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy.md
+[windirtyid]: v0.138.0/the-windows-desktops-build-id-says-dirty-in-every-release.md
+[winwherewindows]: v0.138.0/starting-the-windows-desktop-opens-console-windows-for-where.md
 [sleepdiscard]: v0.138.0/a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded.md
 [nativeclose]: v0.138.0/native-closes-of-the-last-visible-window-do-not-ask-the-last-window-question.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
@@ -111,6 +113,8 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [cross-window recovery copies][crosswinrecovery] | not started | design |
 | [a sleeping page's discard][sleepdiscard] | not started | build |
 | [native last-window closes][nativeclose] | not started | design |
+| [the desktop's -dirty build id][windirtyid] | not started | build |
+| [where.exe console windows][winwherewindows] | not started | build |
 
 
 ## Completed
