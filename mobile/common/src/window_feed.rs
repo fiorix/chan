@@ -530,6 +530,12 @@ pub(crate) fn spawn_rostered_devserver_feed(
                 _ = cancel.cancelled() => return,
                 r = stream_window_feed(&id, &conn, &snapshot, &state, &saw_frame) => r,
             };
+            #[cfg(test)]
+            state
+                .feed_connect_ends
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
             if cancel.is_cancelled() || !state.devservers.is_same_conn(&id, &conn) {
                 return;
             }
@@ -602,6 +608,16 @@ mod tests {
     use super::*;
     use crate::connection_health::ProbePacer;
 
+    /// The first `n` reconnect delays: from the end of each attempt to the
+    /// start of the next. An attempt's own length stays out of it, since the
+    /// paused clock moves on to the test's polling timer whenever the
+    /// runtime waits on real I/O, and a loaded machine makes that wait longer.
+    fn reconnect_gaps(state: &AppState, n: usize) -> Vec<Duration> {
+        let starts = state.feed_connect_starts.lock().unwrap();
+        let ends = state.feed_connect_ends.lock().unwrap();
+        (0..n).map(|i| starts[i + 1] - ends[i]).collect()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disconnected_feed_loop_uses_growing_reconnect_delays() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -646,11 +662,7 @@ mod tests {
         .await
         .expect("three failed feed attempts");
         cancel.cancel();
-        let starts = state.feed_connect_starts.lock().unwrap();
-        let gaps = starts[..4]
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect::<Vec<_>>();
+        let gaps = reconnect_gaps(&state, 3);
         for (actual, expected) in gaps.into_iter().zip([
             Duration::from_secs(2),
             Duration::from_secs(4),
@@ -723,11 +735,7 @@ mod tests {
         .expect("two failures, a frame, and two more attempts");
         cancel.cancel();
         server.await.unwrap();
-        let starts = state.feed_connect_starts.lock().unwrap();
-        let gaps = starts[..5]
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect::<Vec<_>>();
+        let gaps = reconnect_gaps(&state, 4);
         for (actual, expected) in gaps.into_iter().zip([
             Duration::from_secs(2),
             Duration::from_secs(4),

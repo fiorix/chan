@@ -146,6 +146,10 @@ pub struct AppState {
     pub(crate) devserver_poll_processed: tokio::sync::Notify,
     #[cfg(test)]
     pub(crate) feed_connect_starts: Mutex<Vec<tokio::time::Instant>>,
+    /// When each window-feed attempt ended, so a test can time the reconnect
+    /// delay on its own, apart from how long an attempt's real I/O took.
+    #[cfg(test)]
+    pub(crate) feed_connect_ends: Mutex<Vec<tokio::time::Instant>>,
     #[cfg(test)]
     pub(crate) resume_error: Mutex<Option<String>>,
     /// One retry worker per gateway and foreground generation.
@@ -225,6 +229,8 @@ impl AppState {
             devserver_poll_processed: tokio::sync::Notify::new(),
             #[cfg(test)]
             feed_connect_starts: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            feed_connect_ends: Mutex::new(Vec::new()),
             #[cfg(test)]
             resume_error: Mutex::new(None),
             recovery_jobs: Mutex::new(HashMap::new()),
