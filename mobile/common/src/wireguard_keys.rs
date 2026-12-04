@@ -230,11 +230,22 @@ pub(crate) fn remove_owned(dir: &Path, id: &str, owned: &GeneratedKey) -> Result
 pub(crate) fn read_key_file(
     path: &std::path::Path,
 ) -> Result<chan_wireguard::x25519::StaticSecret, String> {
+    // A backup leaves the key directory out, so a restored phone has the
+    // config and no key.
+    let read_error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!(
+                "WireGuard: no key at {} (a backup leaves the key out, so a restored phone has none); generate one again and sign in",
+                path.display()
+            )
+        } else {
+            format!("WireGuard: reading {}: {e}", path.display())
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)
-            .map_err(|e| format!("WireGuard: reading {}: {e}", path.display()))?;
+        let metadata = std::fs::metadata(path).map_err(read_error)?;
         if metadata.permissions().mode() & 0o077 != 0 {
             return Err(format!("WireGuard: {} must be owner-only", path.display()));
         }
@@ -245,8 +256,7 @@ pub(crate) fn read_key_file(
             path.display()
         )
     };
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("WireGuard: reading {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(read_error)?;
     let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(text.trim_end_matches('\n'))
         .ok()
@@ -538,6 +548,18 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backup leaves the key out, so a phone restored from one has the
+    /// config without it: the row names the fix, not a missing file.
+    #[test]
+    fn a_missing_key_file_names_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_key_file(&dir.path().join("gw-1.key"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.contains("generate one again and sign in"), "{error}");
+        assert!(error.contains("backup"), "{error}");
+    }
 
     fn offered() -> WireguardDiscovery {
         WireguardDiscovery {
