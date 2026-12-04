@@ -9,12 +9,14 @@ On the owner's Meta Portal, Android's system WebView is Chromium 102. Workspace 
 ## Read (static, on the built bundles)
 
 - A workspace page composes each request's signal with `AbortSignal.any` (`web/packages/workspace-app/src/api/transport.ts`), which arrived in Chromium 116 and iOS 17.4. Without it every API call with a timeout or a caller's signal throws before `fetch`, so a page cannot load its data. That alone explains the Portal.
-- Also above Chromium 102: `URL.canParse` (Chromium 120) through mermaid's URL sanitizer, so a diagram with a link fails to render; and styling that is dropped rather than broken (`color-mix()`, `:has()`, container queries and others).
+- Also above Chromium 102: `URL.canParse` (Chromium 120) through mermaid's URL sanitizer, so a diagram with a link fails to render, on Chromium 116 to 119 too, above the floor; and styling that is dropped rather than broken (`color-mix()`, `:has()`, container queries and others).
 
 ## Decided and built
 
 - Chan states a minimum and says so on older engines (the owner, decision 11): the launcher probes `AbortSignal.any` before anything mounts and, without it, shows only one screen with what Chan needs, the engine's version where the user agent states one, and what to update: Android System WebView from Google Play (some devices cannot update it, and Chan does not run on them), iOS through Software Update, or the browser. No Chromium 102 support work; the Portal is unsupported.
-- The iOS app's minimum is iOS 17.4, the first with `AbortSignal.any` (the owner, decision 21), in the Tauri config and the Xcode project, and a test keeps them and the launcher's screen in step.
+- The iOS app's minimum is iOS 17.4, the first with `AbortSignal.any` (the owner, decision 21), in the Tauri config and the Xcode project, and a test keeps them and the launcher's screen in step; the iOS e2e contract checks follow.
+- The desktop app's macOS minimum is 14.4, whose WebKit is Safari 17.4's (the owner, decision 22, after row 7's review found the same gap there), and in the desktop app the screen names macOS, WebKitGTK or WebView2 instead of the browser; a test keeps the launcher's macOS floor and the desktop config in step.
+- Known limits: the screen guards the launcher only, so a workspace page opened directly (a bookmark, a `chan serve` URL) still fails without it; and mermaid diagrams with links need Chromium 120.
 - Built on `v0138/phone-webview-floor`.
 
 Next: read the screen on the Portal; the next iPhone install shows the app still installs on the owner's iOS.

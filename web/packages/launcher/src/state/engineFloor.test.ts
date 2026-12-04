@@ -3,8 +3,9 @@
 // the feature itself, and names the engine and what to update from the user
 // agent.
 
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { currentEngine, readEngine, type EngineReading } from "./engineFloor";
+import { currentEngine, MACOS_FLOOR, readEngine, type EngineReading } from "./engineFloor";
 
 const OLD_ANDROID_WEBVIEW =
   "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/102.0.5005.125 Mobile Safari/537.36";
@@ -77,4 +78,10 @@ describe("currentEngine", () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     expect(currentEngine().update).toBe("macos");
   });
+});
+
+test("the macOS floor is the desktop app's declared minimum", () => {
+  // Read from disk relative to the vitest cwd (packages/launcher).
+  const conf = JSON.parse(readFileSync("../../../desktop/src-tauri/tauri.conf.json", "utf8"));
+  expect(conf.bundle.macOS.minimumSystemVersion).toBe(MACOS_FLOOR);
 });
