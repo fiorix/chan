@@ -2890,7 +2890,8 @@ async fn handle_add_devserver(
 
 /// `PUT /api/library/devservers/{id}` `{url, label?, script?, token?, clear_token?}`:
 /// edit a devserver in place; a blank/absent `token` keeps the stored one unless
-/// `clear_token` is true. Loopback-only. 404 when no devserver has the id (or no
+/// `clear_token` is true (the phone's registry also clears it when the edit
+/// moves the address to another origin). Loopback-only. 404 when no devserver has the id (or no
 /// registry is installed); 400 on a registry rejection.
 async fn handle_update_devserver(
     Host(host): Host,

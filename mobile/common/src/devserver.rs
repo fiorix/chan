@@ -776,22 +776,73 @@ pub fn direct_conn(url: &str, token: &str) -> Result<DevserverConn, String> {
     })
 }
 
-/// Whether pages from a direct devserver may call the app's native commands.
-/// Over https the devserver's certificate vouches for its origin, and loopback
-/// is this device. A plain-http address anywhere else opens without them: the
-/// app cannot tell who answers it, since anyone on a shared network can script
-/// its pages, and a tailnet address belongs to the carrier's network whenever
-/// the VPN is off.
-pub(crate) fn direct_origin_may_call_native(conn: &DevserverConn) -> bool {
-    conn.gateway.is_none() && (conn.https || is_loopback_host(&conn.host))
+/// What the phone asks for in place of a direct address it will not use:
+/// Tailscale's https front for the devserver's loopback port, and the token
+/// `chan devserver status --url` prints. A plain-http address carries the
+/// devserver's own port, as its status URL prints it; an https one names a
+/// front's port, so the hint falls back to the devserver's default.
+fn tailscale_serve_hint(conn: &DevserverConn) -> String {
+    let port = if conn.https { 8787 } else { conn.port };
+    format!(
+        "on the machine with the devserver run `tailscale serve --bg {port}`, then paste `https://<machine>.<tailnet>.ts.net/?t=<token>` with the token `chan devserver status --url` prints"
+    )
 }
 
-/// A host that is this device: a loopback IP, or `localhost`.
-pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_matches(|c| c == '[' || c == ']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+/// Why the phone will not connect to a direct devserver at this address, or
+/// None when it will: the address must name another machine, over https. A
+/// host that is this phone was copied from the machine running the devserver,
+/// where `chan devserver status --url` prints a loopback address. Plain http
+/// anywhere else opens pages the app cannot vouch for, since anyone on a
+/// shared network can answer them and a tailnet address is the carrier's
+/// whenever the VPN is off, and Android's WebView will not load it at all.
+pub(crate) fn direct_address_refusal(conn: &DevserverConn) -> Option<String> {
+    if conn.gateway.is_some() {
+        return None;
+    }
+    if is_this_device_host(&conn.host) {
+        return Some(format!(
+            "{} is this phone, not the machine with the devserver: {}",
+            conn.host,
+            tailscale_serve_hint(conn)
+        ));
+    }
+    if !conn.https {
+        return Some(format!(
+            "a phone reaches a devserver over https only: {}",
+            tailscale_serve_hint(conn)
+        ));
+    }
+    None
+}
+
+/// Whether pages from a direct devserver may call the app's native commands:
+/// only at an address a connect accepts, another machine over https, whose
+/// certificate vouches for its origin.
+pub(crate) fn direct_origin_may_call_native(conn: &DevserverConn) -> bool {
+    conn.gateway.is_none() && direct_address_refusal(conn).is_none()
+}
+
+/// A host that names this device: `localhost` or a name under it, a loopback
+/// address, or the unspecified address, which a dial reaches as loopback. An
+/// IPv4-mapped IPv6 address counts as its IPv4 address.
+pub(crate) fn is_this_device_host(host: &str) -> bool {
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    let v4_is_this_device = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => v4_is_this_device(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(v4_is_this_device)
+        }
+        Err(_) => false,
+    }
 }
 
 /// `GET /api/devserver/info`, the unauthenticated health probe: what a
@@ -3877,20 +3928,64 @@ mod tests {
     }
 
     #[test]
-    fn direct_native_access_takes_https_or_this_device() {
+    fn a_direct_address_must_name_another_machine_over_https() {
+        let refusal = |url: &str| direct_address_refusal(&direct_conn(url, "tok").unwrap());
+        assert_eq!(refusal("https://devbox.tail1234.ts.net"), None);
+        assert_eq!(refusal("https://100.101.102.103:8443"), None);
+        for url in [
+            "http://100.101.102.103:8787",
+            "http://192.168.1.20:8787",
+            "http://devbox.local:8787",
+            "devbox.tail1234.ts.net:8787",
+            "http://127.example.com:8787",
+        ] {
+            let refused = refusal(url).unwrap_or_else(|| panic!("{url} was admitted"));
+            assert!(
+                refused.contains("over https only")
+                    && refused.contains("tailscale serve --bg 8787"),
+                "{url}: {refused}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:8787",
+            "https://127.0.0.1:8787",
+            "http://127.1.2.3:8787",
+            "http://localhost:8787",
+            "https://LOCALHOST:8443",
+            "http://app.localhost:8787",
+            "http://localhost.:8787",
+            "http://[::1]:8787",
+            "http://0.0.0.0:8787",
+            "http://[::]:8787",
+            "http://[::ffff:127.0.0.1]:8787",
+        ] {
+            let refused = refusal(url).unwrap_or_else(|| panic!("{url} was admitted"));
+            assert!(
+                refused.contains("is this phone")
+                    && refused.contains("chan devserver status --url"),
+                "{url}: {refused}"
+            );
+        }
+        // The hint fronts the port a plain-http address names, as the
+        // devserver's status URL prints it, and the default behind https.
+        let hint = |url: &str| refusal(url).unwrap();
+        assert!(hint("http://127.0.0.1:9123/?t=tok").contains("tailscale serve --bg 9123`"));
+        assert!(hint("http://100.101.102.103:9123").contains("tailscale serve --bg 9123`"));
+        assert!(hint("https://localhost:8443").contains("tailscale serve --bg 8787`"));
+    }
+
+    #[test]
+    fn direct_native_access_takes_another_machine_over_https() {
         let may = |url: &str| direct_origin_may_call_native(&direct_conn(url, "tok").unwrap());
         assert!(may("https://devbox.tail1234.ts.net"));
         assert!(may("https://100.101.102.103:8443"));
-        assert!(may("http://127.0.0.1:8787"));
-        assert!(may("http://localhost:8787"));
-        assert!(may("http://[::1]:8787"));
+        assert!(!may("http://127.0.0.1:8787"));
+        assert!(!may("https://localhost:8443"));
         assert!(
             !may("http://100.101.102.103:8787"),
             "a tailnet address is the carrier's CGNAT range when the VPN is off"
         );
         assert!(!may("http://192.168.1.20:8787"));
-        assert!(!may("http://devbox.local:8787"));
-        assert!(!may("http://127.example.com:8787"));
 
         let mut gateway = direct_conn("https://devbox.example", "tok").unwrap();
         gateway.gateway = Some(Box::new(GatewayConn::new(

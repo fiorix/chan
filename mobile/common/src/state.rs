@@ -183,6 +183,10 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) connect_before_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Lets a direct connect reach a plain-http devserver on this machine, the
+    /// only devserver a host test can serve; every other refusal still holds.
+    #[cfg(test)]
+    pub(crate) admit_loopback_direct_for_test: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) connect_after_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -262,6 +266,8 @@ impl AppState {
             reconnect_timeout_for_test: Mutex::new(None),
             #[cfg(test)]
             connect_before_commit: Mutex::new(None),
+            #[cfg(test)]
+            admit_loopback_direct_for_test: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             connect_after_commit: Mutex::new(None),
             #[cfg(test)]

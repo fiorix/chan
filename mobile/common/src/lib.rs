@@ -1687,14 +1687,30 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Grant a direct devserver's pages the app's native commands when its
+/// address earns them ([`devserver::direct_origin_may_call_native`]): an https
+/// address on another machine, the only kind a connect accepts.
+fn grant_direct_origin<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    conn: &devserver::DevserverConn,
+) -> Result<(), String> {
+    if devserver::direct_origin_may_call_native(conn) {
+        runtime_capability::mint_exact_origin_grant(app, &devserver::conn_base_origin(conn))
+            .map_err(|e| format!("granting native access for this devserver failed: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Connect a devserver saved by address, as the person typed or pasted it:
 /// no connect script runs on a phone, so the devserver must already be
-/// reachable, over a tailnet for instance, and the token must have come with
-/// the address. Probe its health, check its protocol, authenticate by fetching
-/// its workspaces (plus best-effort windows, tmux connections and colour),
-/// grant its pages the app's native commands when the origin earns them
-/// ([`devserver::direct_origin_may_call_native`]), populate [`DevserverFeed`],
-/// and start the poll loop, which carries its window list.
+/// reachable, at an https address on another machine such as the one
+/// `tailscale serve` gives it, and the token must have come with the address.
+/// Refuse any other address before sending anything
+/// ([`devserver::direct_address_refusal`]). Probe its health, check its
+/// protocol, authenticate by fetching its workspaces (plus best-effort
+/// windows, tmux connections and colour), grant its pages the app's native
+/// commands ([`grant_direct_origin`]), populate [`DevserverFeed`], and start
+/// the poll loop, which carries its window list.
 async fn connect_direct_devserver_inner<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -1721,11 +1737,22 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
             .ok_or_else(|| format!("no devserver {id}"))?;
         (ds.url.clone(), ds.token.trim().to_string())
     };
-    if token.is_empty() {
-        return Err("this devserver has no token: edit it and paste its address with the token, as `chan devserver status --url` prints it".into());
-    }
     let mut conn = devserver::direct_conn(&url, &token)?;
-    require_webview_reachable(&conn)?;
+    if let Some(refusal) = devserver::direct_address_refusal(&conn) {
+        #[cfg(test)]
+        let admitted = state
+            .admit_loopback_direct_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && devserver::is_this_device_host(&conn.host);
+        #[cfg(not(test))]
+        let admitted = false;
+        if !admitted {
+            return Err(refusal);
+        }
+    }
+    if token.is_empty() {
+        return Err("this devserver has no token: edit it and paste its https address with `?t=<token>`, the token `chan devserver status --url` prints".into());
+    }
     let info = devserver::fetch_devserver_info(&conn).await?;
     require_connect_generation(state, id, policy_generation)?;
     if info.protocol != chan_server::devserver_api::DEVSERVER_API_PROTOCOL {
@@ -1759,10 +1786,7 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         .map_err(|e| tracing::debug!(devserver = %id, error = %e, "eager pane-colour seed failed"))
         .ok();
     require_connect_generation(state, id, policy_generation)?;
-    if devserver::direct_origin_may_call_native(&conn) {
-        runtime_capability::mint_exact_origin_grant(app, &devserver::conn_base_origin(&conn))
-            .map_err(|e| format!("granting native access for this devserver failed: {e}"))?;
-    }
+    grant_direct_origin(app, &conn)?;
     let library_id = Some(info.library_id.clone())
         .filter(|lib_id| !lib_id.is_empty())
         .or_else(|| library_id_from_records(&windows, &tmux_connections));
@@ -1794,16 +1818,6 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         fetched.rows,
         cancel,
     );
-    Ok(())
-}
-
-/// Android lets its WebView load plain http only from the phone itself, so a
-/// direct devserver anywhere else has to be served over https; refusing here
-/// names that instead of failing on the first page load.
-fn require_webview_reachable(conn: &devserver::DevserverConn) -> Result<(), String> {
-    if cfg!(target_os = "android") && !conn.https && !devserver::is_loopback_host(&conn.host) {
-        return Err("Android opens plain-http pages only from this phone: serve the devserver over https, for example with `tailscale serve`".into());
-    }
     Ok(())
 }
 
@@ -7766,6 +7780,14 @@ mod tests {
         (addr, task)
     }
 
+    /// Let the connects of `state` reach the fake devserver, which a host
+    /// test can serve only over plain http on this machine.
+    fn admit_loopback_direct(state: &AppState) {
+        state
+            .admit_loopback_direct_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn save_direct_devserver(state: &AppState, url: &str, token: &str) -> String {
         let mut store = state.store.lock().unwrap();
         let mut cfg = store.get().unwrap();
@@ -7792,6 +7814,7 @@ mod tests {
         let (addr, server) =
             fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
         let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
         let app = runtime_capability::tests::mock_mobile_app();
 
         connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
@@ -7818,8 +7841,8 @@ mod tests {
         );
         assert_eq!(
             runtime_capability::mint_exact_origin_grant(app.handle(), &format!("http://{addr}")),
-            Ok(false),
-            "a loopback devserver's pages were granted native commands at connect"
+            Ok(true),
+            "a plain-http devserver's pages were granted native commands at connect"
         );
 
         teardown_devserver_connection(app.handle(), &state, &id).await;
@@ -7833,6 +7856,7 @@ mod tests {
         let (addr, server) =
             fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
         let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
         let app = runtime_capability::tests::mock_mobile_app();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -7869,6 +7893,7 @@ mod tests {
         let (_dir, state) = test_state();
         let (addr, server) =
             fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL + 1).await;
+        admit_loopback_direct(&state);
         let app = runtime_capability::tests::mock_mobile_app();
 
         let id = save_direct_devserver(&state, &format!("http://{addr}"), "");
@@ -7891,5 +7916,77 @@ mod tests {
         assert!(state.devservers.get(&id).is_none());
         assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
         server.abort();
+    }
+
+    /// A connect refuses a direct address that is this phone or plain http
+    /// before it sends anything.
+    #[tokio::test]
+    async fn a_direct_devserver_on_this_phone_or_plain_http_is_refused_at_connect() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        for (url, expected) in [
+            (format!("http://{addr}"), "is this phone"),
+            (
+                format!("https://localhost:{}", addr.port()),
+                "is this phone",
+            ),
+            ("http://100.101.102.103:8787".to_string(), "over https only"),
+        ] {
+            let id = save_direct_devserver(&state, &url, "tok");
+            let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(expected) && err.contains("tailscale serve --bg "),
+                "{url}: {err}"
+            );
+            assert!(state.devservers.get(&id).is_none(), "{url}");
+            assert!(
+                !state.devserver_connecting.lock().unwrap().contains(&id),
+                "{url}"
+            );
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.devservers.clear();
+            store.save(&cfg).unwrap();
+        }
+        server.abort();
+    }
+
+    /// An https address on another machine earns its pages the native
+    /// commands; any other direct address earns nothing.
+    #[test]
+    fn a_direct_devserver_over_https_on_another_machine_is_granted_native_commands() {
+        let app = runtime_capability::tests::mock_mobile_app();
+        let accepted =
+            devserver::direct_conn("https://grant-test.tail1234.ts.net:8443", "tok").unwrap();
+        grant_direct_origin(app.handle(), &accepted).unwrap();
+        assert_eq!(
+            runtime_capability::mint_exact_origin_grant(
+                app.handle(),
+                "https://grant-test.tail1234.ts.net:8443"
+            ),
+            Ok(false),
+            "an accepted address was not granted its native commands"
+        );
+        for url in [
+            "http://100.101.102.103:8787",
+            "https://localhost:8443",
+            "http://127.0.0.1:8787",
+        ] {
+            let refused = devserver::direct_conn(url, "tok").unwrap();
+            grant_direct_origin(app.handle(), &refused).unwrap();
+            assert_eq!(
+                runtime_capability::mint_exact_origin_grant(
+                    app.handle(),
+                    &devserver::conn_base_origin(&refused)
+                ),
+                Ok(true),
+                "{url} was granted native commands"
+            );
+        }
     }
 }
