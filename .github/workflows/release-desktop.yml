@@ -425,6 +425,18 @@ jobs:
               throw "Silent NSIS install did not create $uninstaller"
             }
 
+            $expectedVersion = (Get-Content -LiteralPath "desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+            $gitBash = Join-Path $env:ProgramFiles "Git\bin\bash.exe"
+            if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) {
+              throw "Git Bash not found at $gitBash"
+            }
+            foreach ($name in @("chan", "chan-desktop")) {
+              & $gitBash scripts/check-release-build-id.sh $expectedVersion $name (Join-Path $installDir "$name.exe")
+              if ($LASTEXITCODE -ne 0) {
+                throw "Installed $name does not identify the clean release commit"
+              }
+            }
+
             $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
             $signature | Format-List Path,Status,StatusMessage,SignerCertificate,TimeStamperCertificate
             if ($signature.Status -ne "Valid") {

@@ -419,6 +419,66 @@ def check_appimage_workflow_root(root: Path) -> int:
     return 0
 
 
+def check_release_build_id_tree(root: Path) -> None:
+    """Keep installed Windows identity checks wired to both packaging workflows."""
+    require_unconditional_step(
+        (root / "Makefile").read_text(encoding="utf-8"),
+        "build-matrix-check",
+        "bash scripts/test-check-release-build-id.sh",
+    )
+    for relative, job_name, version, conditions in (
+        (".github/workflows/release.yml", "windows-artifacts", "$env:VERSION", []),
+        (
+            ".github/workflows/release-desktop.yml", "build",
+            '(Get-Content -LiteralPath "desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version',
+            ["matrix.os == 'windows-latest'"],
+        ),
+    ):
+        job = workflow_job((root / relative).read_text(encoding="utf-8"), job_name, relative)
+        step = workflow_step(job, "Verify Windows Authenticode signatures", relative)
+        actual = re.findall(r"^(?:      - |        )if:\s*(.+)$", step, re.MULTILINE)
+        if actual != conditions or re.search(r"^(?:      - |        )continue-on-error:", step, re.MULTILINE):
+            raise ContractError(f"{relative}: installed build identity must be checked on every Windows package")
+        expected = r'''            $expectedVersion = VERSION
+            $gitBash = Join-Path $env:ProgramFiles "Git\bin\bash.exe"
+            if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) {
+              throw "Git Bash not found at $gitBash"
+            }
+            foreach ($name in @("chan", "chan-desktop")) {
+              & $gitBash scripts/check-release-build-id.sh $expectedVersion $name (Join-Path $installDir "$name.exe")
+              if ($LASTEXITCODE -ne 0) {
+                throw "Installed $name does not identify the clean release commit"
+              }
+            }'''.replace("VERSION", version)
+        require(step, expected, f"{relative}: installed build identity check")
+        positions = [step.find(needle) for needle in (
+            "$install = Start-Process", expected, "} finally {", "$uninstall = Start-Process",
+        )]
+        if -1 in positions or positions != sorted(positions):
+            raise ContractError(f"{relative}: build identity must be checked after install and before uninstall")
+        if job_name == "windows-artifacts":
+            require(job, "mkdir -p target/release-artifacts target/staging", relative)
+            for line in job.splitlines():
+                if not line.lstrip().startswith("#") and re.search(
+                    r'''(?<![\w/.-])(?:staging|release-artifacts)(?=$|[/\s"'])''', line,
+                ):
+                    raise ContractError(f"{relative}: generated release files must stay under ignored target/")
+
+
+def check_release_build_id_contract() -> None:
+    check_release_build_id_tree(ROOT)
+
+
+def check_release_build_id_root(root: Path) -> int:
+    try:
+        check_release_build_id_tree(root)
+    except (ContractError, OSError) as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
+
+
 def check_appimage_tools_contract() -> None:
     relative = "packaging/desktop/linuxdeploy-tools.json"
     manifest = json.loads(read(relative))
@@ -2460,6 +2520,8 @@ def main(argv: list[str]) -> int:
         return check_tauri_cli_pin_root(Path(argv[2]))
     if argv[1:2] == ["appimage-workflow"] and len(argv) == 3:
         return check_appimage_workflow_root(Path(argv[2]))
+    if argv[1:2] == ["release-build-id"] and len(argv) == 3:
+        return check_release_build_id_root(Path(argv[2]))
     if argv[1:2] == ["aur-downstream"] and len(argv) == 3:
         return check_aur_downstream_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
@@ -2470,6 +2532,7 @@ def main(argv: list[str]) -> int:
         check_make_contract,
         check_desktop_contract,
         check_appimage_workflow_contract,
+        check_release_build_id_contract,
         check_appimage_tools_contract,
         check_name_contract,
         check_workflow_contract,

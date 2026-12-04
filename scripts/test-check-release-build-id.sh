@@ -38,7 +38,16 @@ for program in chan chan-desktop; do
     check 1 "$program additional output" "$program" "$clean"$'\nunexpected'
     check 1 "$program failed executable" "$program" "$clean" 7
 done
-check 1 'wrong executable identity' chan 'chan-desktop 1.2.3 (build unknown)'
+check 1 'chan-desktop identity for chan' chan "chan-desktop 1.2.3 (build git-$revision)"
+check 1 'chan identity for chan-desktop' chan-desktop "chan 1.2.3 (build git-$revision)"
+check 2 'unknown program' unknown "chan 1.2.3 (build git-$revision)"
+result=0
+bash "$checker" 1.2.3 chan >"$scratch/result" 2>&1 || result=$?
+if [ "$result" -ne 2 ]; then
+    echo 'FAIL missing executable argument was not rejected with usage status' >&2
+    exit 1
+fi
+echo 'PASS missing executable argument'
 mkdir "$scratch/not-a-repository"
 cd "$scratch/not-a-repository"
 # A separate Git ceiling makes the parent fixture unavailable to the verifier.

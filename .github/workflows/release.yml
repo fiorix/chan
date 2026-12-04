@@ -1234,8 +1234,13 @@ jobs:
               throw "Silent NSIS install did not create $uninstaller"
             }
 
+            $expectedVersion = $env:VERSION
+            $gitBash = Join-Path $env:ProgramFiles "Git\bin\bash.exe"
+            if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) {
+              throw "Git Bash not found at $gitBash"
+            }
             foreach ($name in @("chan", "chan-desktop")) {
-              bash scripts/check-release-build-id.sh $env:VERSION $name (Join-Path $installDir "$name.exe")
+              & $gitBash scripts/check-release-build-id.sh $expectedVersion $name (Join-Path $installDir "$name.exe")
               if ($LASTEXITCODE -ne 0) {
                 throw "Installed $name does not identify the clean release commit"
               }
