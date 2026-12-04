@@ -6,8 +6,12 @@
 #
 # Binds unprivileged ports 8080/8443 internally (published as 80/443 by Compose
 # or a Kubernetes Service) so Caddy runs non-root with zero Linux capabilities.
-# Global read_body_idle stays bounded at 1m against slow-body attacks; only the
-# long-lived POST /v1/tunnel route disables per-request body/write idle timers.
+# Global read_body_idle is disabled (-1s) so idle POST /v1/tunnel streams are
+# never dropped (Caddy's per-route `timeouts { read_timeout 0 }` is a no-op in
+# 2.11); non-tunnel routes re-apply `timeouts { read_timeout 1m }`. grace_period
+# bounds shutdown so open tunnels do not hold SIGTERM until SIGKILL, and
+# `keepalive off` on the h2c tunnel upstream gives each devserver its own TCP
+# connection (chan-tunnel-server allows one stream per h2c connection).
 #
 # Tenant subdomains (*.{$CHAN_PROXY_BASE_HOST}) use On-Demand TLS gated by
 # devserver-proxy's internal /tls-ask listener so no DNS-01 API token is needed
@@ -20,14 +24,17 @@
 	https_port 8443
 	email {$ACME_EMAIL}
 	key_type p384
+	grace_period 5s
 	on_demand_tls {
 		ask http://{$CHAN_TLS_ASK_UPSTREAM}/tls-ask
 	}
 	servers {
 		protocols h1 h2
 		timeouts {
-			read_body_idle 1m
+			read_body 0
+			read_body_idle -1s
 			read_header 30s
+			write 0
 			idle 5m
 		}
 	}
@@ -47,6 +54,9 @@
 		import chan_tls
 	}
 	import chan_headers
+	timeouts {
+		read_timeout 1m
+	}
 	reverse_proxy {$CHAN_IDENTITY_UPSTREAM} {
 		header_up -Forwarded
 	}
@@ -62,15 +72,12 @@
 		path /v1/tunnel
 	}
 	handle @tunnel {
-		timeouts {
-			read_timeout 0
-			write_timeout 0
-		}
 		reverse_proxy {$CHAN_TUNNEL_UPSTREAM} {
 			flush_interval -1
 			header_up -Forwarded
 			transport http {
 				versions h2c
+				keepalive off
 				read_timeout 0
 				write_timeout 0
 			}
@@ -81,6 +88,9 @@
 		respond 404
 	}
 	handle {
+		timeouts {
+			read_timeout 1m
+		}
 		reverse_proxy {$CHAN_PROXY_UPSTREAM} {
 			header_up -Forwarded
 		}
@@ -93,6 +103,9 @@
 		on_demand
 	}
 	import chan_headers
+	timeouts {
+		read_timeout 1m
+	}
 	reverse_proxy {$CHAN_PROXY_UPSTREAM} {
 		flush_interval -1
 		header_up -Forwarded

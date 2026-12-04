@@ -217,14 +217,17 @@ spec:
           	admin off
           	local_certs
           	key_type p384
+          	grace_period 5s
           	on_demand_tls {
           		ask http://127.0.0.1:7005/tls-ask
           	}
           	servers {
           		protocols h1 h2
           		timeouts {
-          			read_body_idle 1m
+          			read_body 0
+          			read_body_idle -1s
           			read_header 30s
+          			write 0
           			idle 5m
           		}
           	}
@@ -244,6 +247,9 @@ spec:
           		import chan_tls
           	}
           	import chan_headers
+          	timeouts {
+          		read_timeout 1m
+          	}
           	reverse_proxy 127.0.0.1:7000 {
           		header_up -Forwarded
           	}
@@ -259,15 +265,12 @@ spec:
           		path /v1/tunnel
           	}
           	handle @tunnel {
-          		timeouts {
-          			read_timeout 0
-          			write_timeout 0
-          		}
           		reverse_proxy 127.0.0.1:7100 {
           			flush_interval -1
           			header_up -Forwarded
           			transport http {
           				versions h2c
+          				keepalive off
           				read_timeout 0
           				write_timeout 0
           			}
@@ -278,6 +281,9 @@ spec:
           		respond 404
           	}
           	handle {
+          		timeouts {
+          			read_timeout 1m
+          		}
           		reverse_proxy 127.0.0.1:7002 {
           			header_up -Forwarded
           		}
@@ -290,6 +296,9 @@ spec:
           		on_demand
           	}
           	import chan_headers
+          	timeouts {
+          		read_timeout 1m
+          	}
           	reverse_proxy 127.0.0.1:7002 {
           		flush_interval -1
           		header_up -Forwarded

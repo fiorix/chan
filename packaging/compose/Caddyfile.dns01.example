@@ -14,11 +14,14 @@
 	https_port 8443
 	email {$ACME_EMAIL}
 	key_type p384
+	grace_period 5s
 	servers {
 		protocols h1 h2
 		timeouts {
-			read_body_idle 1m
+			read_body 0
+			read_body_idle -1s
 			read_header 30s
+			write 0
 			idle 5m
 		}
 	}
@@ -38,6 +41,9 @@
 		import chan_tls
 	}
 	import chan_headers
+	timeouts {
+		read_timeout 1m
+	}
 	reverse_proxy {$CHAN_IDENTITY_UPSTREAM} {
 		header_up -Forwarded
 	}
@@ -53,15 +59,12 @@
 		path /v1/tunnel
 	}
 	handle @tunnel {
-		timeouts {
-			read_timeout 0
-			write_timeout 0
-		}
 		reverse_proxy {$CHAN_TUNNEL_UPSTREAM} {
 			flush_interval -1
 			header_up -Forwarded
 			transport http {
 				versions h2c
+				keepalive off
 				read_timeout 0
 				write_timeout 0
 			}
@@ -72,6 +75,9 @@
 		respond 404
 	}
 	handle {
+		timeouts {
+			read_timeout 1m
+		}
 		reverse_proxy {$CHAN_PROXY_UPSTREAM} {
 			header_up -Forwarded
 		}
@@ -85,6 +91,9 @@
 		dns cloudflare {env.CF_API_TOKEN}
 	}
 	import chan_headers
+	timeouts {
+		read_timeout 1m
+	}
 	reverse_proxy {$CHAN_PROXY_UPSTREAM} {
 		flush_interval -1
 		header_up -Forwarded

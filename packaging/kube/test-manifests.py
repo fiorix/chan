@@ -503,19 +503,22 @@ for needle in (
     "admin off",
     "local_certs",
     "key_type p384",
+    "grace_period 5s",
     "protocols tls1.3",
     "x25519mlkem768",
     "ask http://127.0.0.1:7005/tls-ask",
-    "read_body_idle 1m",
+    "read_body_idle -1s",
+    "read_timeout 1m",
     "read_timeout 0",
     "write_timeout 0",
     'header >Strict-Transport-Security "max-age=31536000"',
     "versions h2c",
+    "keepalive off",
     "header_up -Forwarded",
     "respond 404",
 ):
     assert needle in sdme_caddy_args, f"sdme caddy missing {needle!r}"
-assert "read_body_idle -1s" not in sdme_caddy_args
+assert "read_body_idle 1m" not in sdme_caddy_args
 
 # Compose stack contracts: loopback-only internal mesh, PQC Caddyfile, three-role DB pipeline.
 for caddyfile_name in ("Caddyfile", "Caddyfile.dns01.example"):
@@ -525,18 +528,21 @@ for caddyfile_name in ("Caddyfile", "Caddyfile.dns01.example"):
         "http_port 8080",
         "https_port 8443",
         "key_type p384",
+        "grace_period 5s",
         "protocols tls1.3",
         "curves x25519mlkem768 x25519 secp384r1 secp256r1",
-        "read_body_idle 1m",
+        "read_body_idle -1s",
+        "read_timeout 1m",
         "read_timeout 0",
         "write_timeout 0",
         'header >Strict-Transport-Security "max-age=31536000"',
         "versions h2c",
+        "keepalive off",
         "header_up -Forwarded",
         "respond 404",
     ):
         assert needle in text, f"compose/{caddyfile_name} missing {needle!r}"
-    assert "read_body_idle -1s" not in text
+    assert "read_body_idle 1m" not in text
     assert "chan.app" not in text
 assert "ask http://{$CHAN_TLS_ASK_UPSTREAM}/tls-ask" in compose_caddyfile
 assert "on_demand" in compose_caddyfile

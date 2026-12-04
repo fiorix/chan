@@ -44,13 +44,19 @@ struct LocalAdmission {
     max_registrations_per_user: usize,
 }
 
-/// The h2 server builder with the shared tunnel flow-control windows.
+/// The h2 server builder with the shared tunnel flow-control windows and
+/// single-stream limit.
 /// h2's default 64 KiB stream window throttles bulk transfer over any
 /// nontrivial RTT regardless of the yamux windows above it; both tunnel
 /// peers advertise the same windows so both directions are covered.
+/// Advertising `SETTINGS_MAX_CONCURRENT_STREAMS = 1` matches this
+/// listener's one-tunnel-per-h2-connection invariant so compliant HTTP/2
+/// reverse proxies do not multiplex a second tunnel onto an occupied
+/// connection.
 fn tunnel_h2_server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
+        .max_concurrent_streams(1)
         .initial_window_size(chan_tunnel_proto::TUNNEL_H2_STREAM_WINDOW)
         .initial_connection_window_size(chan_tunnel_proto::TUNNEL_H2_CONNECTION_WINDOW);
     builder
@@ -725,6 +731,7 @@ mod tests {
             .await
             .unwrap();
 
+        let mut max_concurrent_streams = None;
         let mut initial_window = None;
         let mut connection_increment = None;
         for _ in 0..6 {
@@ -740,8 +747,10 @@ mod tests {
                     for pair in payload.chunks_exact(6) {
                         let id = u16::from_be_bytes([pair[0], pair[1]]);
                         let value = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
-                        if id == 0x4 {
-                            initial_window = Some(value);
+                        match id {
+                            0x3 => max_concurrent_streams = Some(value),
+                            0x4 => initial_window = Some(value),
+                            _ => {}
                         }
                     }
                 }
@@ -752,10 +761,14 @@ mod tests {
                 }
                 _ => {}
             }
-            if initial_window.is_some() && connection_increment.is_some() {
+            if max_concurrent_streams.is_some()
+                && initial_window.is_some()
+                && connection_increment.is_some()
+            {
                 break;
             }
         }
+        assert_eq!(max_concurrent_streams, Some(1));
         assert_eq!(
             initial_window,
             Some(chan_tunnel_proto::TUNNEL_H2_STREAM_WINDOW)
