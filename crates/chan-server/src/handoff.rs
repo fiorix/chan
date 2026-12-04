@@ -1583,7 +1583,7 @@ async fn connect_endpoint(socket_path: &Path, timeout: Duration) -> Option<tokio
 
 /// Shared gate for request clients and the connect-only liveness probe:
 /// open the endpoint's pipe, retrying a busy pipe until `timeout`, and refuse
-/// a pipe whose server runs as another account before anything is written to
+/// a pipe owned by another account before anything is written to
 /// it. A pipe of this account's name is not this account's by its name alone:
 /// any local user can create one first.
 #[cfg(windows)]
@@ -1598,7 +1598,7 @@ async fn connect_endpoint(
 }
 
 /// [`connect_endpoint`] for a client of `account`, so a test can stand in
-/// for a server of another account.
+/// for a pipe owned by another account.
 #[cfg(windows)]
 async fn connect_endpoint_as(
     socket_path: &Path,
@@ -1621,18 +1621,18 @@ async fn connect_endpoint_as(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => return Err(EndpointProbe::Busy),
-            // An inaccessible endpoint, including an unreadable server
-            // account below, is no authenticated desktop.
+            // An inaccessible endpoint, including an unreadable owner
+            // below, is no authenticated desktop.
             Err(_) => return Err(EndpointProbe::AbsentOrForeign),
         }
     };
-    match chan_winpipe::server_account_sid(&client) {
-        Ok(server) if server == account => Ok(client),
-        served => {
+    match chan_winpipe::pipe_owner_sid(&client) {
+        Ok(owner) if owner == account => Ok(client),
+        owner => {
             tracing::debug!(
                 endpoint = %socket_path.display(),
-                ?served,
-                "the handoff endpoint is not served by this account; nothing is sent to it"
+                ?owner,
+                "the handoff endpoint is not owned by this account; nothing is sent to it"
             );
             Err(EndpointProbe::AbsentOrForeign)
         }
@@ -1640,12 +1640,12 @@ async fn connect_endpoint_as(
 }
 
 /// A Windows endpoint's connect-only reading for the startup guard. A busy
-/// pipe has no readable server account until a client instance opens.
+/// pipe has no readable owner until a client instance opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointProbe {
-    /// A connection authenticated the server as this process's account.
+    /// A connection authenticated the pipe owner as this process's account.
     SameAccount,
-    /// No connection, or its server account was foreign or unreadable.
+    /// No connection, or its owner was foreign or unreadable.
     AbsentOrForeign,
     /// Every instance remained occupied through the probe budget.
     Busy,
@@ -3700,7 +3700,7 @@ mod tests {
 
     /// Every Windows client, the probe and each request, opens the endpoint
     /// through `connect_endpoint_as`, so none writes before the check of the
-    /// server's account: the module opens a pipe as a client in that one
+    /// pipe's owner: the module opens a pipe as a client in that one
     /// place.
     #[test]
     fn every_windows_client_opens_the_endpoint_through_the_account_check() {
@@ -3714,7 +3714,7 @@ mod tests {
             .expect("the account check");
         let (check, _) = check.split_once("\n}\n").expect("its end");
         assert!(check.contains("ClientOptions::new()"));
-        assert!(check.contains("chan_winpipe::server_account_sid(&client)"));
+        assert!(check.contains("chan_winpipe::pipe_owner_sid(&client)"));
     }
 
     /// Two accounts, whose user names may filter to one name, have two
@@ -5320,13 +5320,13 @@ mod tests {
         assert!(claim_endpoint_in(&pipe, &dir).is_ok());
     }
 
-    /// A client writes nothing to an endpoint whose server runs as another
+    /// A client writes nothing to an endpoint owned by another
     /// account, which the test stands in for by expecting another SID than
-    /// the listener's; the same listener, expected as this account's, is
+    /// the pipe's; the same listener, expected as this account's, is
     /// written to and answers.
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_pipe_served_by_another_account_is_never_written_to() {
+    async fn a_pipe_owned_by_another_account_is_never_written_to() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("run");
         use std::sync::{Arc, Mutex};
@@ -5348,7 +5348,7 @@ mod tests {
             connect_endpoint_as(&pipe, CONNECT_TIMEOUT, "S-1-5-21-0-0-0-1")
                 .await
                 .is_err(),
-            "a server of another account is refused"
+            "a pipe owned by another account is refused"
         );
         // A request written to the refused client would be served by now.
         tokio::time::sleep(Duration::from_millis(300)).await;

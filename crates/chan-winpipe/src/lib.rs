@@ -1,13 +1,13 @@
 //! The Win32 boundary of chan's named pipes and claim directories: the
-//! account this process runs as, owner-only objects, and the account the
-//! server of a pipe runs as.
+//! account this process runs as, owner-only objects, and the account that
+//! owns a connected pipe.
 //!
 //! Every named pipe on a machine shares one namespace, and a pipe created
 //! with the default security descriptor grants LocalSystem and the
 //! Administrators group besides its creator. A pipe meant for one account is
 //! then reachable from an elevated process of another, and any local user can
 //! create a pipe of its name first. A pipe created here grants its account
-//! alone, and a client reads the account of the server it reached before it
+//! alone, and a client reads the owner of the pipe it reached before it
 //! writes anything. The calls behind both are made here and nowhere else, so
 //! the crates that serve and dial chan's pipes keep `unsafe` out.
 
@@ -17,7 +17,7 @@
 pub use sys::{
     allow_server_foreground, create_owner_only, create_owner_only_dir, create_with_sddl,
     current_account_sid, file_security_sddl, grants_account_alone, open_dir, open_owner_only_file,
-    sddl_sid, security_sddl, server_account_sid,
+    pipe_owner_sid, sddl_sid, security_sddl,
 };
 
 #[cfg(any(windows, test))]
@@ -278,7 +278,7 @@ mod sys {
     /// A refused grant is not a failed handoff: Windows may deny foreground
     /// permission to a launch that was not itself started by user input.
     pub fn allow_server_foreground(pipe: &impl AsRawHandle) -> io::Result<u32> {
-        allow_server_foreground_with(pipe, |pid| {
+        allow_server_foreground_with(pipe, current_account_sid()?, |pid| {
             // SAFETY: the checked server's process handle is held through this call.
             if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) }
                 == 0
@@ -292,14 +292,19 @@ mod sys {
 
     pub(super) fn allow_server_foreground_with(
         pipe: &impl AsRawHandle,
+        account: &str,
         grant: impl FnOnce(u32) -> io::Result<()>,
     ) -> io::Result<u32> {
-        super::grant_to_pipe_server(|| server_pid(pipe), same_account_process, grant)
+        super::grant_to_pipe_server(
+            || server_pid(pipe),
+            |pid| same_account_process(pid, account),
+            grant,
+        )
     }
 
-    fn same_account_process(pid: u32) -> io::Result<OwnedHandle> {
+    fn same_account_process(pid: u32, account: &str) -> io::Result<OwnedHandle> {
         let process = open_process(pid)?;
-        if process_account_sid(process.as_raw_handle())? != current_account_sid()? {
+        if process_account_sid(process.as_raw_handle())? != account {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "pipe server belongs to another account",
@@ -318,12 +323,38 @@ mod sys {
         Ok(unsafe { OwnedHandle::from_raw_handle(process) })
     }
 
-    /// The SID of the account the server of `pipe`, a client's end, runs as:
-    /// the account of the process serving it, read from that process's token.
-    /// A process or token this account may not open is an error.
-    pub fn server_account_sid(pipe: &impl AsRawHandle) -> io::Result<String> {
-        let process = open_process(server_pid(pipe)?)?;
-        process_account_sid(process.as_raw_handle())
+    /// The owner SID of the connected pipe, read from the pipe object's
+    /// security descriptor. The handle must grant READ_CONTROL. This
+    /// identity belongs to the open pipe, independently of the server PID.
+    pub fn pipe_owner_sid(pipe: &impl AsRawHandle) -> io::Result<String> {
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the pipe is open for this borrow. `owner` receives a SID
+        // inside the returned descriptor, which `Local` keeps alive through
+        // its conversion and frees once below.
+        let status = unsafe {
+            GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _descriptor = Local(descriptor);
+        if owner.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pipe security descriptor has no owner",
+            ));
+        }
+        sid_string(owner)
     }
 
     /// The owner and the DACL of the object behind `handle`, as SDDL: what a
@@ -865,20 +896,94 @@ mod tests {
             let server =
                 create_owner_only(ServerOptions::new().first_pipe_instance(true), &name).unwrap();
             assert_owner_only(&security_sddl(&server).unwrap(), sid);
+            assert_eq!(pipe_owner_sid(&server).unwrap(), sid);
             let client = ClientOptions::new().open(&name).unwrap();
             assert_owner_only(&security_sddl(&client).unwrap(), sid);
+            assert_eq!(pipe_owner_sid(&client).unwrap(), sid);
+        }
+
+        /// The open pipe retains its owner after the process that served it
+        /// exits; authentication does not need that PID to remain alive.
+        #[tokio::test]
+        async fn a_pipe_owner_is_read_from_the_pipe_after_its_server_exits() {
+            use std::{process::Stdio, time::Duration};
+
+            let name = test_pipe("exited-owner");
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::on_windows::owner_pipe_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CHAN_WINPIPE_TEST_PIPE", &name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let client = loop {
+                match ClientOptions::new().open(&name) {
+                    Ok(client) => break client,
+                    Err(error) if error.raw_os_error() == Some(2) => {
+                        assert!(child.try_wait().unwrap().is_none(), "pipe child exited");
+                        assert!(std::time::Instant::now() < deadline, "pipe child timed out");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("open child's pipe: {error}"),
+                }
+            };
+            let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("pipe child exit timed out")
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            assert_eq!(
+                pipe_owner_sid(&client).unwrap(),
+                current_account_sid().unwrap()
+            );
         }
 
         #[tokio::test]
-        async fn the_server_of_a_pipe_this_process_serves_is_this_account() {
-            let name = test_pipe("server-account");
+        #[ignore = "subprocess helper for the pipe-owner lifetime test"]
+        async fn owner_pipe_child() {
+            let name = std::env::var_os("CHAN_WINPIPE_TEST_PIPE").expect("pipe name from parent");
+            let server =
+                create_owner_only(ServerOptions::new().first_pipe_instance(true), name).unwrap();
+            server.connect().await.unwrap();
+        }
+
+        /// Exercise the real server token comparison, changing only which
+        /// account the caller expects. A rejected process gets no grant.
+        #[tokio::test]
+        async fn foreground_grant_rejects_a_live_server_of_another_account() {
+            use std::{cell::Cell, io};
+
+            let name = test_pipe("foreground-account");
             let _server =
                 create_owner_only(ServerOptions::new().first_pipe_instance(true), &name).unwrap();
             let client = ClientOptions::new().open(&name).unwrap();
+            let account = current_account_sid().unwrap();
+            let other = "S-1-5-21-0-0-0-1";
+            assert_ne!(account, other);
+            let grants = Cell::new(0);
+            let grant = |pid| {
+                assert_eq!(pid, std::process::id());
+                grants.set(grants.get() + 1);
+                Ok(())
+            };
+            let error =
+                super::super::sys::allow_server_foreground_with(&client, other, grant).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(grants.get(), 0);
             assert_eq!(
-                server_account_sid(&client).unwrap(),
-                current_account_sid().unwrap()
+                super::super::sys::allow_server_foreground_with(&client, account, grant).unwrap(),
+                std::process::id()
             );
+            assert_eq!(grants.get(), 1);
         }
 
         #[tokio::test]
@@ -889,10 +994,14 @@ mod tests {
             let client = ClientOptions::new().open(&name).unwrap();
             let pid = std::process::id();
             assert_eq!(super::super::sys::server_pid(&client).unwrap(), pid);
-            let error = super::super::sys::allow_server_foreground_with(&client, |server_pid| {
-                assert_eq!(server_pid, pid);
-                Err(std::io::Error::from_raw_os_error(5))
-            })
+            let error = super::super::sys::allow_server_foreground_with(
+                &client,
+                current_account_sid().unwrap(),
+                |server_pid| {
+                    assert_eq!(server_pid, pid);
+                    Err(std::io::Error::from_raw_os_error(5))
+                },
+            )
             .unwrap_err();
             assert_eq!(error.raw_os_error(), Some(5));
             // A CI runner need not have foreground permission to pass on.
