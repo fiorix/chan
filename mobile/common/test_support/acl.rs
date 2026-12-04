@@ -9,7 +9,8 @@ use tauri::utils::acl::capability::CapabilityFile;
 use tauri::{App, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use chan_mobile::runtime_capability::{
-    exact_origin_capability_json, mint_exact_origin_grant, GATEWAY_WINDOW_COMMANDS,
+    exact_origin_capability_json, mint_exact_origin_grant, mint_launcher_origin_grant,
+    GATEWAY_WINDOW_COMMANDS, LAUNCHER_PERMISSIONS,
 };
 
 const EXACT_ORIGIN: &str = "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app";
@@ -17,6 +18,8 @@ const GATEWAY_PAGE: &str =
     "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app/api/notes-1a2b3c/index.html";
 const SIBLING_PAGE: &str = "https://bob--1a2b3c4d5e6f.p1.proxy.chan.app/";
 const LOOPBACK_PAGE: &str = "http://127.0.0.1:8471/";
+const LAUNCHER_ADDR: &str = "127.0.0.1:8471";
+const OTHER_LOOPBACK_PAGES: &[&str] = &["http://127.0.0.1:8472/", "http://localhost:8471/"];
 const IPV6_ORIGIN: &str = "http://[::1]:7011";
 const IPV6_PAGE: &str = "http://[::1]:7011/notes/index.html?w=1";
 
@@ -135,6 +138,23 @@ pub fn assert_spa_vocabulary(capability_json: &str, handler_source: &str) {
 
     let static_grants: serde_json::Value =
         serde_json::from_str(capability_json).expect("platform capability parses");
+    assert!(
+        static_grants.get("remote").is_none(),
+        "the static capability names no remote origin: the launcher's is granted at run time"
+    );
+    let mut listed: Vec<&str> = static_grants["permissions"]
+        .as_array()
+        .expect("platform capability permissions")
+        .iter()
+        .map(|entry| entry.as_str().expect("static permission name"))
+        .collect();
+    let mut launcher = LAUNCHER_PERMISSIONS.to_vec();
+    listed.sort_unstable();
+    launcher.sort_unstable();
+    assert_eq!(
+        listed, launcher,
+        "the static capability lists the launcher's permissions"
+    );
     let static_grants: HashSet<&str> = static_grants["permissions"]
         .as_array()
         .expect("platform capability permissions")
@@ -271,7 +291,7 @@ pub fn assert_generated_context_acl(
     )
     .build()
     .unwrap();
-    for allowed in [
+    let launcher_commands = [
         "mobile_back_to_computers",
         "terminal_background_opacity",
         "set_terminal_background_opacity",
@@ -279,11 +299,30 @@ pub fn assert_generated_context_acl(
         "native_vocabulary",
         "open_external_url",
         "mobile_deliver_pending_show_card",
-    ] {
+    ];
+    // No loopback page holds the launcher's commands until its exact origin
+    // is granted, and then no other loopback port or localhost does.
+    for command in launcher_commands {
+        assert!(
+            !invoke_allowed(&main, LOOPBACK_PAGE, command),
+            "an ungranted loopback page must be denied {command}"
+        );
+    }
+    assert_eq!(
+        mint_launcher_origin_grant(app, LAUNCHER_ADDR.parse().unwrap()),
+        Ok(true)
+    );
+    for allowed in launcher_commands {
         assert!(
             invoke_allowed(&main, LOOPBACK_PAGE, allowed),
             "launcher must allow {allowed}"
         );
+        for other_page in OTHER_LOOPBACK_PAGES {
+            assert!(
+                !invoke_allowed(&main, other_page, allowed),
+                "{other_page} must be denied {allowed}"
+            );
+        }
         assert!(
             !invoke_allowed(&other, LOOPBACK_PAGE, allowed),
             "non-main loopback window must deny {allowed}"

@@ -117,6 +117,16 @@ pub fn run(
             if state_for_setup.embedded.set(server).is_err() {
                 tracing::warn!("embedded local server initialized more than once");
             }
+            // The launcher's commands go to its exact origin alone; no static
+            // capability names a loopback port.
+            if let Some(embedded) = state_for_setup.embedded() {
+                if let Err(error) = crate::runtime_capability::mint_launcher_origin_grant(
+                    app.handle(),
+                    embedded.addr(),
+                ) {
+                    tracing::error!(%error, "the launcher's origin was not granted its commands");
+                }
+            }
             // Install the connected-devserver feed source so the launcher
             // merges remote windows + workspaces, mirroring desktop setup.
             if let Some(embedded) = state_for_setup.embedded() {
@@ -308,6 +318,29 @@ mod tests {
             ),
             "the hook ends by running the page hooks for every event: {hook}"
         );
+    }
+
+    /// Boot grants the launcher's commands to the embedded server's origin
+    /// once it is bound and before the listeners are proved and the main
+    /// webview is built. The mock runtime cannot run boot, so the order is
+    /// pinned on the source.
+    #[test]
+    fn boot_grants_the_launchers_origin_before_any_page() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let start = setup
+            .find("EmbeddedServer::start(")
+            .expect("boot starts the server");
+        let grant = setup
+            .find("runtime_capability::mint_launcher_origin_grant(")
+            .expect("boot grants the launcher's origin");
+        let prove = setup
+            .find("restart_listeners(")
+            .expect("boot proves the listeners");
+        let main = setup
+            .find("WebviewWindowBuilder::new(")
+            .expect("boot builds main");
+        assert!(start < grant && grant < prove && prove < main);
     }
 
     #[tokio::test]

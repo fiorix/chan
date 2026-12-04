@@ -1273,7 +1273,12 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
                 #[cfg(feature = "diagnostic-log")]
                 let _timing = crate::timing::Span::new("listeners.embedded_restart");
                 server.restart_listener_on_fresh_port().await
-            };
+            }
+            // The launcher's grant follows it to the new origin.
+            .and_then(|()| {
+                crate::runtime_capability::mint_launcher_origin_grant(app, server.addr())
+                    .map(|_| ())
+            });
             match restart {
                 Ok(()) => {
                     let reprobe = {
@@ -3138,6 +3143,14 @@ mod tests {
         let new_home = mobile_launcher_url(&state).unwrap();
         assert_eq!(main.url().unwrap(), new_home);
         assert_ne!(new_home, home);
+        assert_eq!(
+            crate::runtime_capability::mint_launcher_origin_grant(
+                app.handle(),
+                state.embedded().unwrap().addr()
+            ),
+            Ok(false),
+            "the fresh port's origin was not granted the launcher's commands"
+        );
         assert!(state.embedded().unwrap().probe_listener().await.unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client

@@ -482,8 +482,8 @@ function main(argv) {
             return "0.133.0 mismatch detected";
         });
         check("tier2", "f1-neg-capabilities-no-wildcard-remote", () => {
-            assert.ok(!iosCapJson.remote.urls.includes("https://*"));
-            return "no wildcard https://* in loopback capability";
+            assert.equal(iosCapJson.remote, undefined);
+            return "no remote origin in the static capability";
         });
 
         // F2 negative (5)

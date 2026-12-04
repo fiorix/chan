@@ -1,4 +1,5 @@
-//! Runtime-minted IPC grants for authenticated devserver origins on mobile.
+//! Runtime-minted IPC grants for authenticated devserver origins on mobile,
+//! and for the launcher's own loopback origin ([`mint_launcher_origin_grant`]).
 //!
 //! A grant is minted for one exact origin: a gateway devserver's, after the
 //! gateway entry endpoint authorizes one explicit roster target, or a direct
@@ -154,6 +155,47 @@ pub fn exact_origin_capability_json(exact_origin: &str) -> Result<String, String
     .to_string())
 }
 
+/// The launcher's grant on `"main"`, minted for the embedded server's exact
+/// loopback origin at boot and again whenever the listener moves to a fresh
+/// port ([`mint_launcher_origin_grant`]), so no other loopback port and no
+/// `localhost` page holds it. Each platform's static capability lists the
+/// same permissions and names no remote origin (pinned by the platform
+/// tests).
+pub const LAUNCHER_PERMISSIONS: &[&str] = &[
+    "allow-mobile-back-to-computers",
+    "allow-mobile-recover-connection",
+    "allow-reload-window",
+    "allow-terminal-background-opacity",
+    "allow-set-terminal-background-opacity",
+    "allow-toggle-launcher-panel",
+    "allow-native-vocabulary",
+    "allow-open-external-url",
+    "allow-mobile-deliver-pending-show-card",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "opener:default",
+    "opener:allow-open-url",
+];
+
+/// The capability JSON minted for the launcher's exact loopback origin on
+/// `"main"`.
+pub fn launcher_capability_json(addr: std::net::SocketAddr) -> Result<String, String> {
+    if addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        return Err(format!(
+            "the launcher's origin must be on 127.0.0.1, not {addr}"
+        ));
+    }
+    let remote_urls = exact_origin_remote_urls(&format!("http://{addr}"))?;
+    Ok(serde_json::json!({
+        "identifier": "launcher-origin",
+        "description": "the launcher's grant for the main webview on the embedded server's exact loopback origin",
+        "remote": { "urls": remote_urls },
+        "windows": ["main"],
+        "permissions": LAUNCHER_PERMISSIONS,
+    })
+    .to_string())
+}
+
 fn minted_origins() -> &'static Mutex<HashSet<String>> {
     static MINTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     MINTED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -195,6 +237,30 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     Ok(true)
 }
 
+/// Grant `"main"` the launcher's commands on the embedded server's exact
+/// loopback origin, once per origin and process. A port the listener has
+/// left keeps its grant until the app restarts (Tauri has no
+/// `remove_capability`); the embedded server answers only its own origin.
+pub fn mint_launcher_origin_grant<R: tauri::Runtime>(
+    manager: &impl Manager<R>,
+    addr: std::net::SocketAddr,
+) -> Result<bool, String> {
+    let json = launcher_capability_json(addr)?;
+    let key = format!("launcher http://{addr}");
+    let mut minted = minted_origins().lock().unwrap_or_else(|e| e.into_inner());
+    if minted.contains(&key) {
+        return Ok(false);
+    }
+    json.parse::<CapabilityFile>()
+        .map_err(|e| format!("minted launcher capability does not parse: {e}"))?;
+    manager
+        .add_capability(json)
+        .map_err(|e| format!("adding the launcher's capability: {e}"))?;
+    tracing::info!(%addr, "minted the launcher capability for main on its origin");
+    minted.insert(key);
+    Ok(true)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
@@ -209,7 +275,15 @@ pub(crate) mod tests {
         // entry. Platform tests use their generated contexts to check the
         // actual permissions and command dispatch.
         let mut app_manifest = Manifest::default();
-        for command in super::GATEWAY_WINDOW_COMMANDS {
+        let launcher_commands = super::LAUNCHER_PERMISSIONS
+            .iter()
+            .filter_map(|permission| permission.strip_prefix("allow-"))
+            .map(|command| command.replace('-', "_"));
+        for command in super::GATEWAY_WINDOW_COMMANDS
+            .iter()
+            .map(|command| command.to_string())
+            .chain(launcher_commands)
+        {
             let identifier = format!("allow-{}", command.replace('_', "-"));
             app_manifest.permissions.insert(
                 identifier.clone(),
@@ -275,6 +349,48 @@ pub(crate) mod tests {
 
     fn matches(pattern: &tauri::utils::acl::RemoteUrlPattern, page: &str) -> bool {
         pattern.test(&page.parse().unwrap())
+    }
+
+    /// The launcher's grant names its exact loopback origin on main, with
+    /// the launcher's permissions, once per origin.
+    #[test]
+    fn the_launcher_grant_is_for_its_exact_loopback_origin_once() {
+        let addr: std::net::SocketAddr = "127.0.0.1:47011".parse().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&super::launcher_capability_json(addr).unwrap()).unwrap();
+        assert_eq!(
+            json["remote"]["urls"],
+            serde_json::json!(["http://127.0.0.1:47011"])
+        );
+        assert_eq!(json["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            json["permissions"],
+            serde_json::json!(super::LAUNCHER_PERMISSIONS)
+        );
+        let launcher = pattern_of("http://127.0.0.1:47011");
+        assert!(matches(&launcher, "http://127.0.0.1:47011/?t=tok"));
+        assert!(!matches(&launcher, "http://127.0.0.1:47012/"));
+        assert!(!matches(&launcher, "http://localhost:47011/"));
+        for elsewhere in ["0.0.0.0:47011", "[::1]:47011", "192.168.1.2:47011"] {
+            assert!(
+                super::launcher_capability_json(elsewhere.parse().unwrap()).is_err(),
+                "{elsewhere} is not the launcher's loopback origin"
+            );
+        }
+        let app = mock_mobile_app();
+        assert_eq!(
+            super::mint_launcher_origin_grant(app.handle(), addr),
+            Ok(true)
+        );
+        assert_eq!(
+            super::mint_launcher_origin_grant(app.handle(), addr),
+            Ok(false)
+        );
+        let moved: std::net::SocketAddr = "127.0.0.1:47012".parse().unwrap();
+        assert_eq!(
+            super::mint_launcher_origin_grant(app.handle(), moved),
+            Ok(true)
+        );
     }
 
     #[test]

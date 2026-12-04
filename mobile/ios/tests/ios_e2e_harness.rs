@@ -757,11 +757,10 @@ fn f1_permissions_and_ios_capability_schemas_are_valid() {
         std::fs::read_to_string(dir.join("capabilities/ios.json")).expect("read ios.json");
     let cap_json: Value = serde_json::from_str(&cap_raw).expect("valid capability JSON");
     assert_eq!(cap_json["windows"], json!(["main"]));
-    let urls = cap_json["remote"]["urls"]
-        .as_array()
-        .expect("remote.urls array");
-    assert!(urls.contains(&json!("http://127.0.0.1:*")));
-    assert!(urls.contains(&json!("http://localhost:*")));
+    assert!(
+        cap_json.get("remote").is_none(),
+        "ios.json names no remote origin: the launcher's exact origin is granted at run time"
+    );
 }
 
 // ---------------------------------------------------------------------------
