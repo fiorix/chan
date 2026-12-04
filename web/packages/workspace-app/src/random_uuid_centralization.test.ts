@@ -27,7 +27,6 @@ const OWN_MINT = [
   "./api/client.ts",
   "./api/desktop.ts",
   "./state/docSync.svelte.ts",
-  "./state/editorBuffer.ts",
   "./state/extensions.svelte.ts",
 ];
 

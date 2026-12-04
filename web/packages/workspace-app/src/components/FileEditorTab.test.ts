@@ -23,6 +23,8 @@ import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { bufferKey, flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
 import * as editorBuffer from "../state/editorBuffer";
+import { loadLockName } from "../state/editorLiveness";
+import { settleLocks } from "../__tests__/fakeLocks";
 import { assignOverride, clearOverride } from "../state/keymapOverrides.svelte";
 import { chordFor, SHORTCUTS } from "../state/shortcuts";
 import {
@@ -71,6 +73,16 @@ import {
   type FileTab,
   type LeafNode,
 } from "../state/tabs.svelte";
+
+/// One fake lock manager for the windows of this origin; the page under test
+/// is "this-window". Installed before editorBuffer loads, which takes its
+/// page's lock manager at load.
+const lockManager = await vi.hoisted(async () => {
+  const { FakeLockManager } = await import("../__tests__/fakeLocks");
+  const manager = new FakeLockManager();
+  Object.defineProperty(globalThis.navigator, "locks", { value: manager.client("this-window"), configurable: true });
+  return manager;
+});
 
 const h = vi.hoisted(() => ({
   urlUnderCursor: null as string | null,
@@ -1463,11 +1475,12 @@ describe("Escape over a menu", () => {
 });
 
 describe("recovering unsaved work from an earlier page load", () => {
-  /// A buffer another page load left behind for the tab's path.
+  /// A buffer another page load left behind for the tab's path: that load
+  /// held its lock when it wrote, and nothing holds the lock now.
   function strandBuffer(path: string, content: string): void {
     localStorage.setItem(
       bufferKey(path),
-      JSON.stringify({ content, updatedAt: Date.now(), path, sessionId: "an-earlier-load" }),
+      JSON.stringify({ content, updatedAt: Date.now(), path, sessionId: "an-earlier-load", liveness: "lock" }),
     );
   }
 
@@ -1585,7 +1598,7 @@ describe("recovering unsaved work from an earlier page load", () => {
   function strandBufferBeforeTheWrite(tab: FileTab, content: string): FileTab {
     localStorage.setItem(
       bufferKey(tab.path),
-      JSON.stringify({ content, updatedAt: STAMPED_MS, path: tab.path, sessionId: "an-earlier-load" }),
+      JSON.stringify({ content, updatedAt: STAMPED_MS, path: tab.path, sessionId: "an-earlier-load", liveness: "lock" }),
     );
     return { ...tab, savedMtimeNs: WRITTEN_AFTER_NS, savedMtime: Number(WRITTEN_AFTER_NS) / 1e9 };
   }
@@ -1644,6 +1657,251 @@ describe("recovering unsaved work from an earlier page load", () => {
     const { target } = await render(tab);
 
     expect(offered(target, tab)).toEqual({ banner: false, stored: null });
+  });
+});
+
+describe("a recovery copy another window wrote", () => {
+  const UNKNOWN_TEXT = "this page cannot tell whether the window that wrote it is still open";
+  const UNKNOWN_DRAWING = "the window that left them may still be open";
+  const EARLIER_LOAD = "A recovery copy from an earlier page load";
+  const live: string[] = [];
+  let writers = 0;
+
+  afterEach(() => {
+    for (const id of live.splice(0)) lockManager.kill(id);
+  });
+
+  function banner(target: HTMLElement): HTMLElement | null {
+    return target.querySelector<HTMLElement>(".recovery-banner");
+  }
+
+  function button(target: HTMLElement, label: string): HTMLButtonElement | undefined {
+    return [...(banner(target)?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === label);
+  }
+
+  /// Another window, open and holding its load lock, whose entry for `path`
+  /// holds `content`.
+  async function liveWriter(content: string, path = "notes/plan.md"): Promise<{ kill: () => Promise<void> }> {
+    writers += 1;
+    const id = `writer-${writers}`;
+    const sessionId = `${id}-load`;
+    live.push(id);
+    void lockManager.client(id).request(loadLockName(sessionId), () => new Promise(() => {}));
+    await settleLocks();
+    localStorage.setItem(
+      bufferKey(path),
+      JSON.stringify({ content, updatedAt: Date.now(), path, sessionId, liveness: "lock" }),
+    );
+    return {
+      kill: async () => {
+        lockManager.kill(id);
+        await settle();
+      },
+    };
+  }
+
+  /// An entry with no liveness stamp: a load without Web Locks wrote it, or
+  /// a release from before entries carried one.
+  function unstampedEntry(content: string, path = "notes/plan.md"): void {
+    localStorage.setItem(bufferKey(path), JSON.stringify({ content, updatedAt: Date.now(), path, sessionId: "unstamped-load" }));
+  }
+
+  test.each(["mounts", "types and undoes", "saves", "receives a peer update", "closes", "swaps to another path"] as const)(
+    "a clean tab that %s while another window holds unsaved text for its file offers nothing and leaves the entry",
+    async (action) => {
+      // Written before this tab's offer check, or after it, so an empty check
+      // is no licence to clear.
+      if (action === "mounts") await liveWriter("# Plan\n\nUnsaved in the other window.\n");
+      const tab = seat(fileTab());
+      const { target, component } = await render(tab);
+      if (action !== "mounts") await liveWriter("# Plan\n\nUnsaved in the other window.\n");
+      if (action === "types and undoes") {
+        flushSync(() => { tab.content = "# Plan\n\nTyped.\n"; });
+        flushSync(() => { tab.content = DOC; });
+      } else if (action === "saves") {
+        // Typed and saved inside the write debounce, so this tab never stores
+        // an entry of its own. The clock is the test's: the save is given at
+        // most 400 ms of it, so the 500 ms recovery write cannot fire first.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          flushSync(() => { tab.content = "# Plan\n\nSaved here.\n"; });
+          let done = false;
+          const saving = saveTab(tab).finally(() => { done = true; });
+          for (let ms = 0; ms < 400 && !done; ms += 10) await vi.advanceTimersByTimeAsync(10);
+          expect(done, "the save answered inside the debounce").toBe(true);
+          await saving;
+          expect(tab.saved).toBe("# Plan\n\nSaved here.\n");
+        } finally {
+          vi.useRealTimers();
+        }
+      } else if (action === "receives a peer update") {
+        flushSync(() => { tab.content = tab.saved = "# Plan\n\nA peer's text.\n"; });
+      } else if (action === "closes") {
+        mounted.splice(mounted.indexOf(component), 1);
+        unmount(component);
+      } else if (action === "swaps to another path") {
+        flushSync(() => { tab.path = "notes/another.md"; });
+      }
+      await settle(2);
+      flushPendingBufferWrites();
+
+      expect({ banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content }).toEqual({
+        banner: false,
+        entry: "# Plan\n\nUnsaved in the other window.\n",
+      });
+    },
+  );
+
+  test("a live window's text is not offered, so Restore cannot replay it; once that window goes, the offer appears in place and Restore yields its text", async () => {
+    const writer = await liveWriter("# Plan\n\nUnsaved in the other window.\n");
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const whileAlive = { banner: banner(target) !== null, restore: button(target, "Restore copy (may overwrite others' edits)") !== undefined };
+
+    await writer.kill();
+    const afterKill = banner(target)?.textContent ?? "";
+    button(target, "Restore copy (may overwrite others' edits)")?.click();
+    await settle(2);
+
+    expect(whileAlive).toEqual({ banner: false, restore: false });
+    expect(afterKill).toContain(EARLIER_LOAD);
+    expect(tab.content).toBe("# Plan\n\nUnsaved in the other window.\n");
+  });
+
+  test("once the saved text holds the live window's entry, the clean tab clears it", async () => {
+    await liveWriter("# Plan\n\nSaved by the other window.\n");
+    const tab = seat(fileTab());
+    await render(tab);
+    const before = readEditorBuffer("notes/plan.md")?.content;
+    flushSync(() => { tab.content = tab.saved = "# Plan\n\nSaved by the other window.\n"; });
+    await settle(2);
+
+    expect({ before, after: readEditorBuffer("notes/plan.md") }).toEqual({ before: "# Plan\n\nSaved by the other window.\n", after: null });
+  });
+
+  test("an entry whose writer's liveness cannot be read is offered in words that say so, not as an earlier page load, and Restore takes it", async () => {
+    unstampedEntry("# Plan\n\nWritten by a window this page cannot see.\n");
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const text = banner(target)?.textContent ?? "";
+    const labels = [...(banner(target)?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim());
+    button(target, "Restore copy (may overwrite others' edits)")?.click();
+    await settle(2);
+
+    expect({ unknown: text.includes(UNKNOWN_TEXT), earlier: text.includes(EARLIER_LOAD), warns: text.includes("may overwrite other people's edits") }).toEqual({
+      unknown: true,
+      earlier: false,
+      warns: true,
+    });
+    expect(labels).toEqual(["Restore copy (may overwrite others' edits)", "Discard recovery copy"]);
+    expect(tab.content).toBe("# Plan\n\nWritten by a window this page cannot see.\n");
+  });
+
+  test("Discard of an entry of unknown liveness removes it, and the clean tab never clears it on its own", async () => {
+    unstampedEntry("# Plan\n\nWritten by a window this page cannot see.\n");
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    flushSync(() => { tab.content = tab.saved = "# Plan\n\nA peer's text.\n"; });
+    await settle(2);
+    const keptThroughPeerUpdate = readEditorBuffer("notes/plan.md")?.content;
+    button(target, "Discard recovery copy")?.click();
+    await settle(2);
+
+    expect({ keptThroughPeerUpdate, banner: banner(target) !== null, after: readEditorBuffer("notes/plan.md") }).toEqual({
+      keptThroughPeerUpdate: "# Plan\n\nWritten by a window this page cannot see.\n",
+      banner: false,
+      after: null,
+    });
+  });
+
+  test("a drawing's entry of unknown liveness is offered in the drawing's shorter words", async () => {
+    const scene = JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [], appState: {}, files: {} });
+    unstampedEntry(scene.replace("[]", '[{"id":"x"}]'), "boards/b.excalidraw");
+    const tab = seat(fileTab({ path: "boards/b.excalidraw", fileKind: "text", mode: "canvas", content: scene, saved: scene }));
+    const { target } = await render(tab);
+    const text = banner(target)?.textContent ?? "";
+
+    expect({ unknown: text.includes(UNKNOWN_DRAWING), previous: text.includes("from a previous session") }).toEqual({ unknown: true, previous: false });
+    expect([...(banner(target)?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim())).toEqual(["Restore", "Discard"]);
+  });
+
+  /// The storage event another window's write fires in this page.
+  function announce(path = "notes/plan.md"): void {
+    window.dispatchEvent(new StorageEvent("storage", { key: bufferKey(path) }));
+  }
+
+  test("a tab that looked before another window wrote offers that window's text once it goes, with no reload, and Restore yields it", async () => {
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const writer = await liveWriter("# Plan\n\nWritten after this tab looked.\n");
+    announce();
+    await settle(2);
+    const whileAlive = banner(target) !== null;
+    await writer.kill();
+    const offer = banner(target)?.textContent ?? "";
+    button(target, "Restore copy (may overwrite others' edits)")?.click();
+    await settle(2);
+
+    expect({ whileAlive, earlier: offer.includes(EARLIER_LOAD) }).toEqual({ whileAlive: false, earlier: true });
+    expect(tab.content).toBe("# Plan\n\nWritten after this tab looked.\n");
+  });
+
+  test.each(["discards", "restores"] as const)("the banner goes when another window %s the offered entry", async (how) => {
+    localStorage.setItem(
+      bufferKey("notes/plan.md"),
+      JSON.stringify({ content: "# Plan\n\nLeft by a closed window.\n", updatedAt: Date.now(), path: "notes/plan.md", sessionId: "closed-load", liveness: "lock" }),
+    );
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const offered = banner(target) !== null;
+    if (how === "discards") {
+      localStorage.removeItem(bufferKey("notes/plan.md"));
+      announce();
+    } else {
+      // Restore there stores the text under that window's own live load.
+      await liveWriter("# Plan\n\nLeft by a closed window.\n");
+      announce();
+    }
+    await settle(2);
+
+    expect({ offered, now: banner(target) !== null }).toEqual({ offered: true, now: false });
+  });
+
+  test("a tab whose path changed withdraws the decision it was waiting on", async () => {
+    const writer = await liveWriter("# Plan\n\nUnsaved in the other window.\n");
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    flushSync(() => { tab.path = "notes/another.md"; });
+    await settle(2);
+    await writer.kill();
+    button(target, "Restore copy (may overwrite others' edits)")?.click();
+    await settle(2);
+
+    expect({ banner: banner(target) !== null, content: tab.content }).toEqual({ banner: false, content: DOC });
+  });
+
+  test("Discard while storage holds another entry than the one offered leaves that entry, drops the banner and decides again", async () => {
+    localStorage.setItem(
+      bufferKey("notes/plan.md"),
+      JSON.stringify({ content: "# Plan\n\nLeft by a closed window.\n", updatedAt: Date.now(), path: "notes/plan.md", sessionId: "closed-load", liveness: "lock" }),
+    );
+    const tab = seat(fileTab());
+    const { target } = await render(tab);
+    const offered = banner(target) !== null;
+    const writer = await liveWriter("# Plan\n\nUnsaved in an open window.\n");
+
+    button(target, "Discard recovery copy")?.click();
+    await settle(2);
+    const afterDiscard = { banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content };
+    await writer.kill();
+    button(target, "Restore copy (may overwrite others' edits)")?.click();
+    await settle(2);
+
+    expect({ offered, afterDiscard }).toEqual({
+      offered: true,
+      afterDiscard: { banner: false, entry: "# Plan\n\nUnsaved in an open window.\n" },
+    });
+    expect(tab.content, "the new decision offered the open window's text once it went").toBe("# Plan\n\nUnsaved in an open window.\n");
   });
 });
 

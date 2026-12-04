@@ -10,13 +10,14 @@
   import Source from "../editor/Source.svelte";
   import {
     cancelPendingBufferWrite,
-    clearEditorBuffer,
-    divergentBufferOrNull,
+    clearCleanEditorBuffer,
+    discardRecoveryOffer,
     hasDirtyBufferOwner,
     queueBufferWrite,
     setBufferOwnerContent,
+    watchRecoveryOffer,
     writeEditorBuffer,
-    type EditorBuffer,
+    type RecoveryOffer,
   } from "../state/editorBuffer";
   import JsonPretty from "../editor/JsonPretty.svelte";
   import CsvTable from "../editor/CsvTable.svelte";
@@ -372,12 +373,16 @@
   // Hang-recovery via localStorage (editorBuffer.ts). A force-reload
   // skips Svelte component cleanups, so the debounce + flush machinery
   // lives in that module where App.svelte's `beforeunload` / `pagehide`
-  // listeners can drain it. Here we decide, once per disk load, whether
-  // a stored buffer is recoverable work, and keep the persisted buffer
+  // listeners can drain it. Here we render the decision of whether a
+  // stored buffer is recoverable work (made at each disk load, and again
+  // when the stored entry changes, its writer goes or a Discard finds a
+  // different entry), and keep the persisted buffer
   // in step with the editor's clean/dirty state. The buffer is keyed on
   // `tab.path` because tab ids regenerate on every page load; the path
   // is what survives the reload the recovery exists for.
-  let recoveredBuffer: EditorBuffer | null = $state(null);
+  let recoveryOffer: RecoveryOffer | null = $state(null);
+  /// Bumped to decide again from storage as it then is.
+  let recoveryRecheck = $state(0);
   /// Why the last Restore took nothing of the offered entry, shown in the
   /// banner in place of its offer while the entry stays.
   let restoreTookNothing: string | null = $state(null);
@@ -403,20 +408,22 @@
     // Recovery decision. Deliberately depends on the on-disk content
     // (`tab.saved`), NOT `tab.content`: it re-runs on load / save /
     // reload but never on keystrokes, so it cannot mistake the user's
-    // own in-progress edits for a prior session. divergentBufferOrNull
-    // offers a buffer only when it came from a different page load and
-    // diverges from disk, whenever the file was written; a save that
-    // puts the buffer's content on disk resolves to null, which
-    // dismisses the banner with no extra bookkeeping. Declared before
-    // the persistence effect so it captures the buffer before that
-    // effect can touch storage.
+    // own in-progress edits for a prior session. watchRecoveryOffer
+    // hands over an entry of another page load that diverges from disk
+    // once that load is known gone, or one whose writer it cannot see;
+    // while the writer lives it hands over nothing and decides again when
+    // the writer goes. A save that puts the entry's content on disk
+    // resolves to null, which dismisses the banner. The cleanup
+    // withdraws a decision a new path, saved text or teardown supersedes.
+    void recoveryRecheck;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
-    const offered = divergentBufferOrNull(tab.path, tab.path, saved);
-    recoveredBuffer = offered;
-    // A reason given for an entry stays while that entry is offered: a
-    // peer's edit moves the saved text and runs this again with it.
-    if (offered === null) restoreTookNothing = null;
+    return watchRecoveryOffer(tab.path, tab.path, saved, (offer) => {
+      recoveryOffer = offer;
+      // A reason given for an entry stays while that entry is offered: a
+      // peer's edit moves the saved text and runs this again with it.
+      if (offer === null) restoreTookNothing = null;
+    });
   });
 
   $effect(() => {
@@ -435,13 +442,10 @@
     // disk content to load (`saved` defined) so the placeholder empty
     // content can't queue a write that races the fetch. While the
     // editor is dirty or held, persist a debounced copy; once every
-    // mounted sibling is clean, drop the buffer so a stale entry can't
-    // outlive the edit. A pending recovery buffer is left alone: it belongs
-    // to a previous load and its banner is still being offered, so clearing
-    // it here would lose unsaved work if the user switches tabs before
-    // acting. The recovery effect above drops that banner at a save
-    // once the file holds the buffer or the stored entry is this
-    // load's own, after which this branch clears normally.
+    // mounted sibling is clean, drop this load's own entry, or any entry
+    // the saved text already holds, so a stale entry can't outlive the
+    // edit. Another load's entry that differs from the saved text stays:
+    // it is that window's live work or a recovery copy still on offer.
     const content = tab.content;
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
@@ -451,7 +455,7 @@
       cancelPendingBufferWrite(tab.path, bufferOwner);
       if (!hasDirtyBufferOwner(tab.path)) {
         cancelPendingBufferWrite(tab.path);
-        if (recoveredBuffer === null) clearEditorBuffer(tab.path);
+        clearCleanEditorBuffer(tab.path, saved);
       }
       return;
     }
@@ -459,7 +463,8 @@
   });
 
   function restoreFromBuffer(): void {
-    if (!recoveredBuffer) return;
+    if (!recoveryOffer) return;
+    const offered = recoveryOffer.buffer;
     // A live session's board takes the entry as a local change over the
     // authority's scene and writes the result into the buffer itself, before
     // it answers. That result is the board's serialization and never the
@@ -476,7 +481,7 @@
     // the entry replaced the board, as a reload does, so a grid or
     // background picked on that board before Restore is no claim over the
     // scene the authority sends after it.
-    const taken = canvasRef?.restoreOverScene(recoveredBuffer.content) ?? "not-live";
+    const taken = canvasRef?.restoreOverScene(offered.content) ?? "not-live";
     if (taken === "unreadable" || taken === "nothing-newer") {
       restoreTookNothing =
         taken === "unreadable"
@@ -487,19 +492,35 @@
     if (taken === "applied") {
       writeEditorBuffer(tab.path, tab.content, tab.path);
     } else {
-      setTabContent(tab, recoveredBuffer.content);
+      setTabContent(tab, offered.content);
       sceneSession?.endAppStateClaim();
     }
-    recoveredBuffer = null;
+    recoveryOffer = null;
     restoreTookNothing = null;
     // Restored content that diverges from disk is persisted again under the
     // current session by the persistence effect on the next tick.
   }
 
+  /// Discard removes only the entry that was offered. When storage holds
+  /// another one by now, the banner goes and the tab decides again.
   function discardBuffer(): void {
-    clearEditorBuffer(tab.path);
-    recoveredBuffer = null;
+    if (!recoveryOffer) return;
+    const dropped = discardRecoveryOffer(tab.path, recoveryOffer.buffer);
+    recoveryOffer = null;
     restoreTookNothing = null;
+    if (!dropped) recoveryRecheck += 1;
+  }
+
+  /// The banner's offer, by whether the writer is known gone.
+  function recoveryOfferText(offer: RecoveryOffer, drawing: boolean): string {
+    if (offer.writer === "unknown") {
+      return drawing
+        ? "Unsaved changes for this drawing were found, and the window that left them may still be open."
+        : "A recovery copy of unsaved changes exists for this file, and this page cannot tell whether the window that wrote it is still open. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
+    }
+    return drawing
+      ? "Unsaved changes from a previous session were found."
+      : "A recovery copy from an earlier page load differs from this file. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
   }
 
   /// Read-only mode for this tab. The status bar's lamp toggles
@@ -1245,9 +1266,10 @@
   aria-hidden={!active}
   data-theme={surfaceThemeOverride("editor")}
 >
-  {#if recoveredBuffer}
-    <!-- Hang-recovery banner. Surfaces when a previous page load left
-         unsaved content for this file that diverges from disk. The user
+  {#if recoveryOffer}
+    <!-- Hang-recovery banner. Surfaces when another page load left
+         unsaved content for this file that diverges from disk, and that
+         load is gone or this page cannot tell whether it is. The user
          picks Restore (replace the editor content with the buffer, or on
          a live drawing lay the buffer over the board) or Discard (keep the
          disk content). Either choice dismisses it, but for a Restore that
@@ -1255,7 +1277,7 @@
          why, and stays. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        {restoreTookNothing ?? (isExcalidraw(tab.path) ? "Unsaved changes from a previous session were found." : "A recovery copy from an earlier page load differs from this file. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.")}
+        {restoreTookNothing ?? recoveryOfferText(recoveryOffer, isExcalidraw(tab.path))}
       </span>
       <button
         type="button"

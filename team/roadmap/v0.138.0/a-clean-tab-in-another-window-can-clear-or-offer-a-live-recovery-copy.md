@@ -1,6 +1,6 @@
 # A clean tab in another window can clear or offer a live recovery copy
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; not started.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-recovery`.
 
 ## What is there now
 
