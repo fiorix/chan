@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "vitest";
 
 import { installTerminalTouchScroll, TouchScrollRows, type TouchScrollClock } from "./touchScroll";
 
-type Point = { x: number; y: number; id?: number };
+type Point = { x: number; y: number; id?: number; touchType?: string };
 
 /// A clock the test moves by hand, with the coasting frames it queued.
 function manualClock() {
@@ -42,7 +42,8 @@ function manualClock() {
 /// about; an end or cancel leaves no touch down.
 function touch(target: EventTarget, type: string, points: Point[], changed: Point[] = points): Event {
   const event = new Event(type, { bubbles: true, cancelable: true });
-  const list = (ps: Point[]) => ps.map((p) => ({ identifier: p.id ?? 0, clientX: p.x, clientY: p.y }));
+  const list = (ps: Point[]) =>
+    ps.map((p) => ({ identifier: p.id ?? 0, clientX: p.x, clientY: p.y, touchType: p.touchType ?? "direct" }));
   const ending = type === "touchend" || type === "touchcancel";
   Object.defineProperty(event, "touches", { value: list(ending ? [] : points) });
   Object.defineProperty(event, "changedTouches", { value: list(changed) });
@@ -59,7 +60,7 @@ afterEach(() => {
 /// A host with a canvas inside it that records the touch ends reaching it,
 /// as the widget's focus-on-touchend listens. `moves` answers whether a
 /// scroll moved anything; by default every one does.
-function setup(moves: () => boolean = () => true) {
+function setup(moves: () => boolean = () => true, coastLimitMs?: () => number | undefined) {
   const host = document.createElement("div");
   const canvas = document.createElement("canvas");
   host.append(canvas);
@@ -78,6 +79,7 @@ function setup(moves: () => boolean = () => true) {
         scrolls.push([deltaY, x, y]);
         return moves();
       },
+      coastLimitMs,
       clock: time.clock,
     }),
   );
@@ -168,6 +170,96 @@ describe("installTerminalTouchScroll", () => {
     const coast = scrolls.slice(dragged).map(([d]) => d);
     expect(coast.every((d, i) => i === 0 || (d > 0 && d < coast[i - 1]))).toBe(true);
     expect(frames).toBeGreaterThan(10);
+  });
+
+  test("a coast stops at its limit, counted from the release", () => {
+    const { canvas, ends, scrolls, time } = setup(
+      () => true,
+      () => 100,
+    );
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [120, 140, 160, 180]) {
+      time.advance(10);
+      touch(canvas, "touchmove", [{ x: 100, y }]);
+    }
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    const dragged = scrolls.length;
+
+    let frames = 0;
+    while (time.frame()) frames += 1;
+    // Frames at 16 to 96 ms travel; the one at 112 ms is past the limit.
+    expect(scrolls.length - dragged).toBe(6);
+    expect(frames).toBe(7);
+
+    // The coast is over, so the next tap reaches the canvas.
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    touch(canvas, "touchend", [], [{ x: 100, y: 100 }]);
+    expect(ends).toEqual(["touchend"]);
+  });
+
+  test("a coast takes a limit that appears mid-coast, as when a program takes the screen", () => {
+    let limit: number | undefined;
+    const { canvas, scrolls, time } = setup(
+      () => true,
+      () => limit,
+    );
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [120, 140, 160, 180]) {
+      time.advance(10);
+      touch(canvas, "touchmove", [{ x: 100, y }]);
+    }
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    const dragged = scrolls.length;
+    expect(time.frame()).toBe(true);
+    expect(time.frame()).toBe(true);
+    expect(time.frame()).toBe(true);
+    // 48 ms after the release the route changes to one limited to 40 ms.
+    limit = 40;
+    expect(time.frame()).toBe(true);
+    expect(time.frame(), "no frame queued past the limit").toBe(false);
+    expect(scrolls.length - dragged).toBe(3);
+  });
+
+  test("a stylus is left to the widget's pen selection", () => {
+    const { canvas, ends, scrolls, begins } = setup();
+    touch(canvas, "touchstart", [{ x: 100, y: 100, touchType: "stylus" }]);
+    const moves = [140, 180].map((y) => touch(canvas, "touchmove", [{ x: 100, y, touchType: "stylus" }]));
+    touch(canvas, "touchend", [], [{ x: 100, y: 180, touchType: "stylus" }]);
+    expect(scrolls).toEqual([]);
+    expect(begins).toEqual([]);
+    expect(moves.some((e) => e.defaultPrevented)).toBe(false);
+    expect(ends).toEqual(["touchend"]);
+  });
+
+  test("a pen that Chrome names by its pointerdown is left to the widget, and a finger after it scrolls", () => {
+    const { canvas, scrolls, begins } = setup();
+    const pointer = (type: string, pointerType: string): void => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "pointerType", { value: pointerType });
+      canvas.dispatchEvent(event);
+    };
+    pointer("pointerdown", "pen");
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    const moves = [140, 180].map((y) => touch(canvas, "touchmove", [{ x: 100, y }]));
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    pointer("pointerup", "pen");
+    expect(scrolls).toEqual([]);
+    expect(begins).toEqual([]);
+    expect(moves.some((e) => e.defaultPrevented)).toBe(false);
+
+    pointer("pointerdown", "touch");
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [140, 180]) touch(canvas, "touchmove", [{ x: 100, y }]);
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    expect(scrolls.length, "the pen's lift leaves a finger's drag to scroll").toBeGreaterThan(0);
+
+    // A pen whose lift never reaches the host does not hold off the next finger.
+    const before = scrolls.length;
+    pointer("pointerdown", "pen");
+    pointer("pointerdown", "touch");
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [140, 180]) touch(canvas, "touchmove", [{ x: 100, y }]);
+    expect(scrolls.length, "a finger after a lost pen lift scrolls").toBeGreaterThan(before);
   });
 
   test("a coast ends where the view stops moving, so the next tap reaches the canvas", () => {

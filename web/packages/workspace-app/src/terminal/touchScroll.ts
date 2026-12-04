@@ -4,7 +4,11 @@
 /// shell's history nor a full-screen program that scrolls on the wheel.
 ///
 /// A drag is claimed once it travels SLOP_PX mostly vertically; a
-/// horizontal or multi-finger touch stays with the page. A claimed drag
+/// horizontal or multi-finger touch is left to other handlers (the host's
+/// `touch-action: none` keeps the browser itself from panning), and so is a
+/// stylus, which the widget's pen selection owns: WebKit marks an Apple
+/// Pencil's touch as one, and Chrome sends a pen's pointerdown before its
+/// touchstart. A claimed drag
 /// reports its travel as it moves, then coasts on the release velocity like
 /// a native scroll view, until the view stops moving or the page misses its
 /// frames. Its release is kept from the widget, whose touchend would
@@ -41,6 +45,12 @@ export type TouchScrollOptions = {
   /// happens, the finger or, while coasting, where it left the screen.
   /// Returns false when nothing moved, which ends a coast.
   scroll(deltaY: number, clientX: number, clientY: number): boolean;
+  /// The longest a coast may run from the release, in milliseconds, asked
+  /// on every frame, so a coast whose travel starts going elsewhere takes
+  /// that route's limit; undefined for no limit. For travel that goes to a
+  /// program, which cannot say when it stops moving, so the view never ends
+  /// the coast.
+  coastLimitMs?(): number | undefined;
   clock?: TouchScrollClock;
 };
 
@@ -70,7 +80,12 @@ const browserClock: TouchScrollClock = {
 export function installTerminalTouchScroll(host: HTMLElement, options: TouchScrollOptions): () => void {
   const clock = options.clock ?? browserClock;
   let gesture: Gesture | undefined;
-  let coast: { handle: number; velocity: number; time: number; x: number; y: number } | undefined;
+  // A pen touches the host: set by its pointerdown, cleared when it lifts or
+  // when the next pointer down is not a pen, in case its lift went elsewhere.
+  let penDown = false;
+  let coast:
+    | { handle: number; velocity: number; time: number; released: number; x: number; y: number }
+    | undefined;
 
   const stopCoast = (): boolean => {
     if (!coast) return false;
@@ -82,7 +97,8 @@ export function installTerminalTouchScroll(host: HTMLElement, options: TouchScro
   const coastFrame = (time: number): void => {
     if (!coast) return;
     const elapsed = Math.max(0, time - coast.time);
-    if (elapsed > MAX_FRAME_GAP_MS) {
+    const limit = options.coastLimitMs?.();
+    if (elapsed > MAX_FRAME_GAP_MS || (limit !== undefined && time - coast.released > limit)) {
       coast = undefined;
       return;
     }
@@ -122,6 +138,10 @@ export function installTerminalTouchScroll(host: HTMLElement, options: TouchScro
       return;
     }
     const touch = event.touches[0];
+    if (penDown || (touch as Touch & { touchType?: string }).touchType === "stylus") {
+      gesture = undefined;
+      return;
+    }
     gesture = {
       id: touch.identifier,
       startX: touch.clientX,
@@ -176,10 +196,19 @@ export function installTerminalTouchScroll(host: HTMLElement, options: TouchScro
     const now = clock.now();
     const velocity = releaseVelocity(ended.samples, now);
     if (Math.abs(velocity) < MIN_FLING) return;
-    coast = { handle: 0, velocity, time: now, x: touch.clientX, y: touch.clientY };
+    coast = { handle: 0, velocity, time: now, released: now, x: touch.clientX, y: touch.clientY };
     coast.handle = clock.frame(coastFrame);
   };
 
+  const onPointerDown = (event: PointerEvent): void => {
+    penDown = event.pointerType === "pen";
+  };
+  const onPointerUp = (event: PointerEvent): void => {
+    if (event.pointerType === "pen") penDown = false;
+  };
+  host.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
+  host.addEventListener("pointerup", onPointerUp, { capture: true, passive: true });
+  host.addEventListener("pointercancel", onPointerUp, { capture: true, passive: true });
   host.addEventListener("touchstart", onTouchStart, { capture: true, passive: true });
   host.addEventListener("touchmove", onTouchMove, { capture: true, passive: false });
   host.addEventListener("touchend", onTouchEnd, { capture: true, passive: false });
@@ -187,6 +216,9 @@ export function installTerminalTouchScroll(host: HTMLElement, options: TouchScro
   return () => {
     stopCoast();
     gesture = undefined;
+    host.removeEventListener("pointerdown", onPointerDown, { capture: true });
+    host.removeEventListener("pointerup", onPointerUp, { capture: true });
+    host.removeEventListener("pointercancel", onPointerUp, { capture: true });
     host.removeEventListener("touchstart", onTouchStart, { capture: true });
     host.removeEventListener("touchmove", onTouchMove, { capture: true });
     host.removeEventListener("touchend", onTouchEnd, { capture: true });
