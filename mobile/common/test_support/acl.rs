@@ -17,6 +17,8 @@ const GATEWAY_PAGE: &str =
     "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app/api/notes-1a2b3c/index.html";
 const SIBLING_PAGE: &str = "https://bob--1a2b3c4d5e6f.p1.proxy.chan.app/";
 const LOOPBACK_PAGE: &str = "http://127.0.0.1:8471/";
+const IPV6_ORIGIN: &str = "http://[::1]:7011";
+const IPV6_PAGE: &str = "http://[::1]:7011/notes/index.html?w=1";
 
 const WORKSPACE_APP_DESKTOP_TS: &str =
     include_str!("../../../web/packages/workspace-app/src/api/desktop.ts");
@@ -333,4 +335,30 @@ pub fn assert_generated_context_acl(
         !invoke_allowed(&main, GATEWAY_PAGE, "mobile_deliver_pending_show_card"),
         "remote origin must not receive loopback-only card delivery",
     );
+
+    // A direct devserver on this device at an IPv6 literal earns a grant too.
+    for command in GATEWAY_WINDOW_COMMANDS {
+        assert!(
+            !invoke_allowed(&main, IPV6_PAGE, command),
+            "unminted IPv6 origin must deny {command}"
+        );
+    }
+    assert_eq!(mint_exact_origin_grant(app, IPV6_ORIGIN), Ok(true));
+    assert_eq!(
+        mint_exact_origin_grant(app, "http://[0:0::1]:7011"),
+        Ok(false),
+        "the canonical origin is the once-per-process key"
+    );
+    for command in GATEWAY_WINDOW_COMMANDS {
+        assert!(
+            invoke_allowed(&main, IPV6_PAGE, command),
+            "minted IPv6 origin must allow {command}"
+        );
+        for other_page in ["http://[::1]:7012/", "http://[::2]:7011/"] {
+            assert!(
+                !invoke_allowed(&main, other_page, command),
+                "{other_page} must deny {command}"
+            );
+        }
+    }
 }

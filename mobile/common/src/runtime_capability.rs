@@ -26,13 +26,13 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use tauri::utils::acl::capability::CapabilityFile;
+use tauri::utils::acl::RemoteUrlPattern;
 use tauri::Manager;
 
 /// Canonicalize and validate the one exact origin a runtime capability may
-/// carry. The entry validator already enforces the gateway namespace; this
-/// guard keeps accidental wildcard, path, query, or userinfo inputs away from
-/// `add_capability`.
-pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, String> {
+/// carry: scheme, host and port only, and a host of letters, digits, `.`,
+/// `-` and `_`, or an IP literal, so it holds no URL pattern syntax.
+fn canonical_exact_origin(exact_origin: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(exact_origin).map_err(|e| format!("invalid exact origin: {e}"))?;
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https") {
@@ -52,7 +52,43 @@ pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, Strin
             "exact origin {exact_origin:?} must contain only scheme, host, and port"
         ));
     }
-    Ok(vec![parsed.origin().ascii_serialization()])
+    let plain_host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+        None => false,
+    };
+    if !plain_host {
+        return Err(format!(
+            "exact origin {exact_origin:?} has a host with characters other than letters, digits, '.', '-' and '_'"
+        ));
+    }
+    url::Url::parse(&parsed.origin().ascii_serialization())
+        .map_err(|e| format!("invalid exact origin: {e}"))
+}
+
+/// The remote URL Tauri matches pages against for one exact origin. An IPv6
+/// literal's colons are escaped: a bare colon starts a named group in Tauri's
+/// URL pattern syntax, which fails to parse or matches more than the origin.
+pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, String> {
+    let origin = canonical_exact_origin(exact_origin)?;
+    let host = origin.host_str().expect("canonical origin has a host");
+    let host = match origin.host() {
+        Some(url::Host::Ipv6(_)) => host.replace(':', "\\:"),
+        _ => host.to_owned(),
+    };
+    let port = origin.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let remote_url = format!("{}://{host}{port}", origin.scheme());
+    let pattern: RemoteUrlPattern = remote_url
+        .parse()
+        .map_err(|e| format!("exact origin {remote_url:?} is not a URL pattern: {e:?}"))?;
+    if !pattern.test(&origin) {
+        return Err(format!(
+            "URL pattern {remote_url:?} does not match its own origin"
+        ));
+    }
+    Ok(vec![remote_url])
 }
 
 /// Every app command the minted gateway grant carries on `"main"`.
@@ -125,19 +161,21 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     manager: &impl Manager<R>,
     exact_origin: &str,
 ) -> Result<bool, String> {
-    let urls = exact_origin_remote_urls(exact_origin)?;
+    let origin = canonical_exact_origin(exact_origin)?
+        .origin()
+        .ascii_serialization();
     // Poison-tolerant: an unwind inside add_capability must not wedge every
     // later mint into a panic on this lock; recovering a possibly-stale set
     // risks at most one duplicate re-mint, which resolution tolerates.
     let mut minted = minted_origins().lock().unwrap_or_else(|e| e.into_inner());
-    if minted.contains(&urls[0]) {
+    if minted.contains(&origin) {
         tracing::debug!(
-            exact_origin = %urls[0],
+            exact_origin = %origin,
             "gateway-window capability already minted for this origin"
         );
         return Ok(false);
     }
-    let json = exact_origin_capability_json(&urls[0])?;
+    let json = exact_origin_capability_json(&origin)?;
     // Parse first: the string form of add_capability panics on malformed JSON,
     // so guard with the fallible parse before handing the string over.
     json.parse::<CapabilityFile>()
@@ -145,7 +183,6 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     manager
         .add_capability(json)
         .map_err(|e| format!("adding gateway capability: {e}"))?;
-    let origin = urls.into_iter().next().expect("urls is non-empty");
     tracing::info!(
         exact_origin = %origin,
         "minted the gateway-window capability for main on this origin"
@@ -222,5 +259,68 @@ pub(crate) mod tests {
         WebviewWindowBuilder::new(app, label, WebviewUrl::External(url.parse().unwrap()))
             .build()
             .expect("shared mobile mock webview")
+    }
+
+    fn pattern_of(origin: &str) -> tauri::utils::acl::RemoteUrlPattern {
+        let urls = super::exact_origin_remote_urls(origin).expect("origin admitted");
+        assert_eq!(urls.len(), 1);
+        urls[0]
+            .parse()
+            .expect("Tauri parses the remote URL pattern")
+    }
+
+    fn matches(pattern: &tauri::utils::acl::RemoteUrlPattern, page: &str) -> bool {
+        pattern.test(&page.parse().unwrap())
+    }
+
+    #[test]
+    fn an_ipv6_literal_origin_is_a_pattern_for_that_origin_only() {
+        let loopback = pattern_of("http://[::1]:7011");
+        assert!(matches(&loopback, "http://[::1]:7011/notes/index.html?w=1"));
+        assert!(!matches(&loopback, "http://[::1]:7012/"));
+        assert!(!matches(&loopback, "http://[::2]:7011/"));
+        assert!(!matches(&loopback, "http://127.0.0.1:7011/"));
+        let global = pattern_of("https://[2001:db8:abcd:ef::1]");
+        assert!(matches(&global, "https://[2001:db8:abcd:ef::1]/"));
+        assert!(!matches(&global, "https://[2001:db8:ffff:ef::1]/"));
+        assert!(!matches(&global, "https://[2001:db8:abcd:ef::2]/"));
+        // A zone id never parses; a mapped IPv4 address and a host in
+        // capitals are canonical before they become a pattern.
+        assert!(super::exact_origin_remote_urls("http://[fe80::1%25en0]:7011").is_err());
+        assert_eq!(
+            super::exact_origin_remote_urls("HTTPS://[::FFFF:127.0.0.1]:443").unwrap(),
+            vec![r"https://[\:\:ffff\:7f00\:1]".to_string()]
+        );
+        assert_eq!(
+            super::exact_origin_remote_urls("https://Example.COM.:443").unwrap(),
+            vec!["https://example.com.".to_string()]
+        );
+    }
+
+    #[test]
+    fn hosts_carrying_url_pattern_syntax_are_refused() {
+        // The URL parser keeps these characters in a host. Tauri's URL
+        // pattern reads the first three as syntax; the rest are refused too.
+        for host in [
+            "a(b)", "a{b}", "a+b", "a!b", "a$b", "a,b", "a;b", "a=b", "a~b",
+        ] {
+            let origin = format!("https://{host}.example");
+            assert!(
+                url::Url::parse(&origin).is_ok(),
+                "{origin} must reach the host check"
+            );
+            assert!(
+                super::exact_origin_remote_urls(&origin).is_err(),
+                "{origin} must be refused"
+            );
+        }
+        assert_eq!(
+            super::exact_origin_remote_urls("https://xn--bcher-kva.example:8443").unwrap(),
+            vec!["https://xn--bcher-kva.example:8443".to_string()]
+        );
+        assert_eq!(
+            super::exact_origin_remote_urls("http://dev_box.local:8787").unwrap(),
+            vec!["http://dev_box.local:8787".to_string()]
+        );
     }
 }
