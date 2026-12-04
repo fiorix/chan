@@ -1,6 +1,6 @@
 # A clean tab in another window can clear or offer a live recovery copy
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-recovery`.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; landed on `main` from branch `v0138/docs-recovery`, reviewed, with its browser check `scripts/e2e/browser-smoke/checks/360-recovery-copy-liveness.mjs`. On an origin without Web Locks (plain http at a LAN or tailnet address) the copy of a window that may still be open is offered under wording that says so; the item's second acceptance line holds there only for the clearing half.
 
 ## What is there now
 

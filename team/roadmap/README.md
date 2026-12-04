@@ -110,7 +110,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the document epoch][docepoch] | not started | design |
 | [a degraded save can double][degradedsave] | not started | build |
 | [rename compares two versions][renameversions] | not started | build |
-| [cross-window recovery copies][crosswinrecovery] | built, in review (`v0138/docs-recovery`) | review |
+| [cross-window recovery copies][crosswinrecovery] | landed | closed |
 | [a sleeping page's discard][sleepdiscard] | not started | build |
 | [native last-window closes][nativeclose] | not started | design |
 | [the desktop's -dirty build id][windirtyid] | not started | build |
