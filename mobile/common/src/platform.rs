@@ -1,6 +1,7 @@
 //! Native operations required by the shared mobile runtime.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::watch;
@@ -110,6 +111,13 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn install_lifecycle_observer(&self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Keep the directory `dir` and everything in it out of device backups.
+    /// A no-op where the app's files are not backed up: Android's backup
+    /// and device-transfer rules already exclude them.
+    fn exclude_from_backup(&self, _dir: &Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +187,13 @@ impl MobilePlatform for FakePlatform {
     fn clear_pat(&self, account: &str) -> Result<(), String> {
         self.calls.lock().unwrap().push(format!("clear:{account}"));
         self.pat.lock().unwrap().take();
+        Ok(())
+    }
+    fn exclude_from_backup(&self, dir: &Path) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("exclude-from-backup:{}", dir.display()));
         Ok(())
     }
 }

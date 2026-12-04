@@ -5,8 +5,9 @@
 //! `wireguard` directory (base64 and a newline), the public half on
 //! the gateway row, where the launcher shows it and a sign-in sends
 //! it. The directory is owner-only (0700) and so is each file (0600)
-//! on Unix. The private key never reaches the config, a log, the
-//! projection, or a request.
+//! on Unix, and is kept out of device backups ([`exclude_from_backup`]).
+//! The private key never reaches the config, a log, the projection, or a
+//! request.
 //!
 //! This module owns key-file storage and ingress validation. The mobile
 //! fabric builds runtime tunnels from the separately persisted parameters.
@@ -33,6 +34,28 @@ pub fn key_path(dir: &Path, gateway_id: &str) -> PathBuf {
 #[cfg(test)]
 pub fn conf_path(dir: &Path, gateway_id: &str) -> PathBuf {
     dir.join(format!("{gateway_id}.conf"))
+}
+
+/// Keep the key directory, and every key in it, out of device backups:
+/// after each generated key and once at each start, which also covers keys
+/// an older build wrote. A failure is logged and changes nothing else: the
+/// keys stay owner-only files either way.
+pub(crate) fn exclude_from_backup(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let excluded = platform_exclude_from_backup(dir);
+    if let Err(error) = excluded {
+        tracing::warn!(%error, "the WireGuard key directory is not excluded from backups");
+    }
+}
+
+fn platform_exclude_from_backup(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.exclude_from_backup(dir);
+    }
+    crate::platform::global()?.exclude_from_backup(dir)
 }
 
 pub(crate) const FRESH_KEY_REQUIRED: &str =

@@ -65,6 +65,8 @@ pub fn run(
                 .platform
                 .set(platform)
                 .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
+            let key_dir = state_for_setup.store.lock().unwrap().wireguard_dir();
+            crate::wireguard_keys::exclude_from_backup(&key_dir);
             let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind_for_mobile())
                 .map_err(std::io::Error::other)?;
             let prepared = {
@@ -341,6 +343,23 @@ mod tests {
             .find("WebviewWindowBuilder::new(")
             .expect("boot builds main");
         assert!(start < grant && grant < prove && prove < main);
+    }
+
+    /// Boot keeps the WireGuard key directory out of device backups at each
+    /// start, once the platform is installed, which also covers keys an
+    /// older build wrote. The mock runtime cannot run boot, so the call is
+    /// pinned on the source.
+    #[test]
+    fn boot_excludes_the_key_directory_from_backups_at_each_start() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let install = setup
+            .find("crate::platform::install_global(")
+            .expect("boot installs the platform");
+        let exclude = setup
+            .find("crate::wireguard_keys::exclude_from_backup(")
+            .expect("boot excludes the key directory from backups");
+        assert!(install < exclude);
     }
 
     #[tokio::test]
