@@ -124,7 +124,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [rename compares two versions][renameversions] | not started | build |
 | [cross-window recovery copies][crosswinrecovery] | landed | closed |
 | [a sleeping page's discard][sleepdiscard] | reviewed | verify |
-| [native last-window closes][nativeclose] | built | review final corrections, full desktop/web guest checks and native readings |
+| [native last-window closes][nativeclose] | reviewed | verify |
 | [the desktop's -dirty build id][windirtyid] | reviewed | gate |
 | [where.exe console windows][winwherewindows] | built | native proof |
 | [page-scoped tunnel ready][pageready] | not started | design |

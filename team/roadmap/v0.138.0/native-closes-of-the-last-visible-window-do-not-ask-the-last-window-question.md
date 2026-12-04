@@ -1,6 +1,6 @@
 # Native closes of the last visible window do not ask the last-window question
 
-Status: implemented with both independent reviews' corrections; scoped Rust compilation, clippy, concurrency barriers and frontend regressions pass. Review of the final corrections, the full desktop and web guest checks, integrated gate and native macOS/Linux/Windows readings remain required before acceptance.
+Status: built and independently reviewed, including the final native-close corrections; scoped Rust compilation, clippy, concurrency barriers and frontend regressions pass. Acceptance remains open until the full desktop and web guest checks, integrated gate and CI on the final SHA, and native Linux/Windows readings are recorded. The native macOS reading is pending with the owner; Linux tests and source checks do not replace it.
 
 ## What is there now
 
