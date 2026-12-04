@@ -455,7 +455,7 @@ fn extension_command(
     config_path: &Path,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Command {
-    let mut command = Command::new(program);
+    let mut command = Command::from(chan_library::background_command(program));
     command
         .args(args)
         .current_dir(config_path.parent().unwrap_or_else(|| Path::new(".")))
@@ -943,6 +943,15 @@ mod tests {
         assert!(
             body.contains("extension_command(&command, &args, &config_path, std::env::vars_os())")
         );
+        let constructor = source
+            .split_once("fn extension_command(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        assert!(constructor.contains("chan_library::background_command(program)"));
+        assert!(!constructor.contains("Command::new("));
     }
 
     #[tokio::test(start_paused = true)]

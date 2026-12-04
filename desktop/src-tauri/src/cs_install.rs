@@ -585,10 +585,9 @@ mod windows_shim {
     /// `None` when neither hive answers (a dev build, or an install that
     /// predates the value).
     fn nsis_install_location() -> Option<PathBuf> {
-        use std::process::Command;
         for hive in ["HKCU", "HKLM"] {
             let key = format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Chan");
-            let Ok(out) = Command::new("reg")
+            let Ok(out) = chan_library::background_command("reg")
                 .args(["query", &key, "/v", "InstallLocation"])
                 .output()
             else {
@@ -768,13 +767,12 @@ mod windows_shim {
     /// `Path` and nothing was written. The store is the caller's so this
     /// function's registry proof leaves an installed desktop's record alone.
     pub(super) fn ensure_on_user_path(dir: &Path) -> std::io::Result<Option<[RegWrite; 3]>> {
-        use std::process::Command;
         let dir = dir.to_string_lossy().into_owned();
         let read = read_user_path()?;
         let Some(new_value) = path_with_dir_appended(&read.value, &dir) else {
             return Ok(None); // already on PATH
         };
-        let status = Command::new("reg")
+        let status = chan_library::background_command("reg")
             .args([
                 "add",
                 "HKCU\\Environment",
@@ -803,9 +801,10 @@ mod windows_shim {
     /// the same mechanism as the `Path` write. The first failed value stops
     /// the store and is returned for the caller to log.
     pub(super) fn write_path_record(record: &[RegWrite]) -> std::io::Result<()> {
-        use std::process::Command;
         for write in record {
-            let status = Command::new("reg").args(write.reg_add_args()).status()?;
+            let status = chan_library::background_command("reg")
+                .args(write.reg_add_args())
+                .status()?;
             if !status.success() {
                 return Err(std::io::Error::other(format!(
                     "reg add {} {} exited with {status}",
@@ -860,8 +859,7 @@ mod windows_shim {
     /// `REG_SZ`). A fresh user with no `Path` value yields an empty string typed
     /// `REG_EXPAND_SZ` (the default for an env var that may contain `%VAR%`).
     fn read_user_path() -> std::io::Result<UserPathValue> {
-        use std::process::Command;
-        let out = Command::new("reg")
+        let out = chan_library::background_command("reg")
             .args(["query", "HKCU\\Environment", "/v", "Path"])
             .output()?;
         let existed = out.status.success();
@@ -1594,6 +1592,23 @@ mod user_path {
 #[cfg(test)]
 mod installer_hook_tests {
     use std::path::Path;
+
+    #[test]
+    fn registry_helpers_use_background_commands() {
+        let shim = include_str!("cs_install.rs")
+            .split_once("mod windows_shim {")
+            .unwrap()
+            .1
+            .split_once("    #[cfg(test)]\n    mod tests {")
+            .unwrap()
+            .0;
+        assert_eq!(
+            shim.matches("chan_library::background_command(\"reg\")")
+                .count(),
+            4
+        );
+        assert!(!shim.contains("Command::new("));
+    }
 
     fn manifest_file(relative: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);

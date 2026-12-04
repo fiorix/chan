@@ -114,7 +114,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [a sleeping page's discard][sleepdiscard] | not started | build |
 | [native last-window closes][nativeclose] | not started | design |
 | [the desktop's -dirty build id][windirtyid] | not started | build |
-| [where.exe console windows][winwherewindows] | not started | build |
+| [where.exe console windows][winwherewindows] | built | verify |
 
 
 ## Completed

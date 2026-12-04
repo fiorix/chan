@@ -3,7 +3,7 @@
 //!
 //! With no profile named, `platform::command_builder` spawns the default
 //! shell: on Windows the one `platform::windows_shell` resolves once and caches
-//! in a `OnceLock` (resolution shells out, so it must not run on the
+//! in a `OnceLock` (resolution probes the filesystem, so it must not run on the
 //! interactive path); on unix the user's shell, which portable-pty resolves
 //! from `$SHELL` and the passwd entry. This module is the other half -- an
 //! enumeration of every shell present on the machine, so a caller can spawn a
@@ -13,7 +13,7 @@
 //! generator per source, each contributing zero or more [`ShellProfile`]s, all
 //! resolved once and cached.
 //!
-//! Discovery shells out (`where`, `reg`, `git`), so it carries the same
+//! Discovery shells out (`reg`, `git`), so it carries the same
 //! constraint as `platform::prime_windows_shell`: prime it off the async
 //! request path or a tokio worker blocks and the SPA freezes. See
 //! [`prime_shell_profiles`].
@@ -156,7 +156,7 @@ pub struct ShellProfile {
     /// Display name, e.g. "Git Bash", "Ubuntu (WSL)".
     pub name: String,
     /// Absolute path to the executable. Absolute deliberately: a bare name
-    /// would need a `where` lookup, and that must not happen on the spawn path
+    /// would need a PATH lookup, and that must not happen on the spawn path
     /// (see the module docs).
     pub program: PathBuf,
     /// Interactive arguments. A one-shot command's arguments are derived
@@ -203,7 +203,7 @@ pub fn shell_profiles() -> &'static [ShellProfile] {
 
 /// Force the [`shell_profiles`] cache to resolve eagerly, off the async request
 /// path. Same rule and same reason as `platform::prime_windows_shell`:
-/// discovery uses blocking `std::process::Command` (`where`, `reg`, `git`), and
+/// discovery uses blocking `std::process::Command` (`reg`, `git`), and
 /// a lazy resolve on a tokio worker would freeze the SPA.
 pub fn prime_shell_profiles() {
     let _ = shell_profiles();
@@ -373,7 +373,7 @@ fn discover() -> Vec<ShellProfile> {
 }
 
 /// Drop later duplicates by id, preserving first-wins order. Generators can
-/// legitimately collide -- `where pwsh` and the well-known Program Files probe
+/// legitimately collide -- PATH and the well-known Program Files probe
 /// find the same `pwsh.exe` -- and a picker showing it twice is a bug.
 fn dedupe_by_id(profiles: Vec<ShellProfile>) -> Vec<ShellProfile> {
     let mut seen = std::collections::HashSet::new();
@@ -398,7 +398,7 @@ fn discover_windows() -> Vec<ShellProfile> {
     profiles
 }
 
-/// PowerShell 7 (`pwsh.exe`): the well-known install roots first, then `where`.
+/// PowerShell 7 (`pwsh.exe`): the well-known install roots first, then PATH.
 #[cfg(windows)]
 fn discover_powershell_core() -> Option<ShellProfile> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -410,7 +410,7 @@ fn discover_powershell_core() -> Option<ShellProfile> {
     if let Some(local) = std::env::var_os("LocalAppData") {
         candidates.push(PathBuf::from(local).join(r"Microsoft\WindowsApps\pwsh.exe"));
     }
-    candidates.extend(where_lines("pwsh"));
+    candidates.extend(windows_shell_paths("pwsh"));
     let program = candidates.into_iter().find(|p| p.is_file())?;
     Some(ShellProfile {
         id: "pwsh".into(),
@@ -465,7 +465,7 @@ fn discover_cmd() -> Option<ShellProfile> {
 /// Git for Windows BASH.
 ///
 /// Resolves four ways. Order matters: `git --exec-path` comes first because it
-/// cannot be fooled by the WSL `bash.exe`, and the `where` fallback comes last
+/// cannot be fooled by the WSL `bash.exe`, and the PATH fallback comes last
 /// precisely because it can -- hence [`is_wsl_bash_launcher`].
 #[cfg(windows)]
 fn discover_git_bash() -> Option<ShellProfile> {
@@ -510,12 +510,12 @@ fn discover_git_bash() -> Option<ShellProfile> {
         }
     }
 
-    // 4. `where bash`, skipping the WSL launcher.
-    for line in where_lines("bash") {
+    // 4. PATH, skipping the WSL launcher.
+    for line in windows_shell_paths("bash") {
         if is_wsl_bash_launcher(&line) {
             continue;
         }
-        // `where bash` points at `<root>\bin\bash.exe`, so the root is two up.
+        // `<root>\bin\bash.exe` puts the root two levels up.
         if let Some(root) = line.parent().and_then(Path::parent) {
             if let Some(profile) = git_bash_from_root(root) {
                 return Some(profile);
@@ -579,7 +579,7 @@ fn is_wsl_bash_launcher(path: &Path) -> bool {
 ///
 /// `wsl.exe --list --quiet` emits **UTF-16LE**; decoded as UTF-8 it yields
 /// `U b u n t u` with interleaved NULs. The registry is plain `REG_SZ`, needs
-/// no subprocess, and also names the default distribution.
+/// no WSL process, and also names the default distribution.
 #[cfg(windows)]
 fn discover_wsl() -> Vec<ShellProfile> {
     const LXSS: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss";
@@ -668,7 +668,7 @@ fn parse_reg_sz_value(output: &str) -> Option<String> {
 /// exits non-zero.
 #[cfg(windows)]
 fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
+    let output = crate::background_command(program)
         .args(args)
         .output()
         .ok()?;
@@ -678,23 +678,172 @@ fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Non-empty lines of `where <name>`, as paths.
+/// Match a shell without starting a console program. Keep the current directory
+/// before PATH and use PATHEXT in its declared order, as `where` does.
 #[cfg(windows)]
-fn where_lines(name: &str) -> Vec<PathBuf> {
-    command_stdout("where", &[name])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(super) fn windows_shell_paths(name: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = std::env::current_dir().into_iter().collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter_map(|dir| {
+            // The chosen shell runs in a terminal's directory, which can be
+            // different from the directory where discovery ran.
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir.as_path()
+            };
+            std::path::absolute(dir).ok()
+        }));
+    }
+    let extensions = std::env::var_os("PATHEXT").unwrap_or_default();
+    shell_paths_in(name, dirs, &extensions.to_string_lossy())
+}
+
+#[cfg(any(windows, test))]
+fn shell_paths_in(
+    name: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    extensions: &str,
+) -> Vec<PathBuf> {
+    let mut names = vec![name.to_string()];
+    if Path::new(name).extension().is_none() {
+        names.extend(
+            extensions
+                .split(';')
+                .filter(|extension| !extension.is_empty())
+                .map(|extension| format!("{name}{extension}")),
+        );
+    }
+    let mut found = Vec::new();
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() && !found.contains(&candidate) {
+                found.push(candidate);
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_paths_keep_directory_and_extension_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("current");
+        let first = root.path().join("Power Shell \u{e9}");
+        let second = root.path().join("other");
+        for dir in [&cwd, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for (dir, name) in [
+            (&cwd, "pwsh.EXE"),
+            (&first, "pwsh.CMD"),
+            (&first, "pwsh.EXE"),
+            (&second, "pwsh.EXE"),
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        // A directory with a matching name is never a shell.
+        std::fs::create_dir(cwd.join("pwsh.CMD")).unwrap();
+        assert_eq!(
+            shell_paths_in(
+                "pwsh",
+                [cwd.clone(), first.clone(), second.clone(), first.clone()],
+                ".CMD;.EXE"
+            ),
+            [
+                cwd.join("pwsh.EXE"),
+                first.join("pwsh.CMD"),
+                first.join("pwsh.EXE"),
+                second.join("pwsh.EXE"),
+            ]
+        );
+        assert_eq!(
+            shell_paths_in("pwsh.EXE", [first.clone()], ".CMD"),
+            [first.join("pwsh.EXE")]
+        );
+        assert!(shell_paths_in("missing", [first.clone()], ".EXE").is_empty());
+        assert!(shell_paths_in("pwsh", [first.clone()], "").is_empty());
+        std::fs::write(first.join("pwsh"), b"").unwrap();
+        assert_eq!(
+            shell_paths_in("pwsh", [first.clone()], ""),
+            [first.join("pwsh")]
+        );
+    }
+
+    #[test]
+    fn shell_discovery_starts_only_background_helpers() {
+        let production = include_str!("shell_profiles.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .unwrap()
+            .0;
+        assert!(!production.contains("Command::new("));
+        assert!(production.contains("crate::background_command(program)"));
+        assert!(!production.contains("command_stdout(\"where\""));
+        assert!(!include_str!("platform.rs").contains("Command::new(\"where\")"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_paths_match_where_with_quoted_path_and_pathext() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("current");
+        let first = root.path().join("Power Shell");
+        let second = root.path().join("other");
+        for dir in [&cwd, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for (dir, name) in [
+            (&cwd, "pwsh.EXE"),
+            (&first, "pwsh"),
+            (&first, "pwsh.CMD"),
+            (&first, "pwsh.EXE"),
+            (&second, "pwsh.EXE"),
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let path = format!("\"{}\";{}", first.display(), second.display());
+        let where_exe = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("where.exe");
+        for (name, extensions) in [("pwsh", ".CMD;.EXE"), ("pwsh.EXE", ".CMD")] {
+            let output = crate::background_command(&where_exe)
+                .arg(name)
+                .current_dir(&cwd)
+                .env("PATH", &path)
+                .env("PATHEXT", extensions)
+                .output()
+                .expect("run reference lookup");
+            assert!(output.status.success(), "{output:?}");
+            let expected = [cwd.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&path));
+            let found = shell_paths_in(name, expected, extensions);
+            let listed: Vec<_> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            // `where` uses the console codepage. The fixture's final two
+            // components are ASCII even if the user's temporary root is not.
+            let tail = |path: &PathBuf| {
+                path.components()
+                    .rev()
+                    .take(2)
+                    .map(|part| part.as_os_str().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                found.iter().map(tail).collect::<Vec<_>>(),
+                listed.iter().map(tail).collect::<Vec<_>>()
+            );
+        }
+    }
 
     fn profile(kind: ShellKind, args: &[&str]) -> ShellProfile {
         ShellProfile {

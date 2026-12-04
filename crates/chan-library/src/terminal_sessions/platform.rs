@@ -287,8 +287,7 @@ pub(super) fn command_builder(
 }
 
 /// Resolve the user's default Windows shell once and cache it for the process
-/// lifetime -- resolution shells out (`where pwsh`), and a terminal spawn is on
-/// the interactive path.
+/// lifetime, keeping filesystem lookups off the interactive path.
 ///
 /// This caches the single *default*; [`shell_profiles::shell_profiles`] caches
 /// the enumeration of every shell on the machine. Both exist: a request that
@@ -300,8 +299,8 @@ pub(super) fn windows_shell() -> &'static ShellProfile {
 }
 
 /// Force the [`windows_shell`] cache to resolve eagerly, off the async request
-/// path. Resolution may shell out (`where pwsh`) with blocking
-/// `std::process::Command`; resolving it lazily on the first terminal create  --
+/// path. Resolution probes the filesystem; resolving it lazily on the first
+/// terminal create --
 /// which runs on a tokio worker (the embedded server hosts the SPA, API, and WS
 /// on one runtime) -- would block that worker and freeze the SPA. The server
 /// primes this once on a blocking thread at startup, so [`windows_shell`] only
@@ -343,7 +342,7 @@ fn default_profile(id: &str, name: &str, program: PathBuf, kind: ShellKind) -> S
 
 /// Resolve the Windows shell, first match wins:
 ///   1. `CHAN_SHELL` (verbatim path/name; arg convention inferred from the stem).
-///   2. `pwsh.exe` (PowerShell 7) if on PATH.
+///   2. `pwsh.exe` (PowerShell 7) in the current directory or on PATH.
 ///   3. `powershell.exe` (Windows PowerShell 5, in-box on every supported Windows).
 ///   4. `%ComSpec%` / `cmd.exe`.
 #[cfg(windows)]
@@ -361,21 +360,11 @@ fn resolve_windows_shell() -> ShellProfile {
     }
 
     // 2. PowerShell 7 (pwsh) if installed.
-    if let Ok(output) = Command::new("where").arg("pwsh").output() {
-        if output.status.success() {
-            if let Some(path) = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-            {
-                return default_profile(
-                    "pwsh",
-                    "PowerShell",
-                    PathBuf::from(path),
-                    ShellKind::PowerShell,
-                );
-            }
-        }
+    if let Some(path) = super::shell_profiles::windows_shell_paths("pwsh")
+        .into_iter()
+        .next()
+    {
+        return default_profile("pwsh", "PowerShell", path, ShellKind::PowerShell);
     }
 
     // 3. Windows PowerShell 5, the in-box default. Prefer the full System32
