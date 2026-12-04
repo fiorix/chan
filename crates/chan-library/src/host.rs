@@ -3037,15 +3037,28 @@ impl WorkspaceHost {
             if let Some(window_registry) = self.window_registry().cloned() {
                 let notify = Arc::clone(&self.library_change_notify);
                 let reaper_registry = Arc::clone(&window_registry);
+                let active_registry = Arc::clone(&window_registry);
                 artifacts.terminal_sessions.install_window_reaper(
-                    crate::terminal_sessions::WindowReaper::new(move |window_id: &str| {
-                        if reaper_registry.remove_terminal(window_id) {
-                            // Fire the feed change directly too, so the push does
-                            // not hinge on the registry-bridge task's scheduling
-                            // (mirrors `mint_window`).
-                            notify.notify_waiters();
-                        }
-                    }),
+                    crate::terminal_sessions::WindowReaper::with_lifecycle(
+                        move |window_id, session, generation| {
+                            if reaper_registry.defer_terminal_exit(
+                                window_id,
+                                crate::windows::NativeTerminalExit {
+                                    session: session.to_owned(),
+                                    generation,
+                                },
+                            ) || reaper_registry.remove_terminal(window_id)
+                            {
+                                // Fire the feed change directly too, so the push does
+                                // not hinge on the registry-bridge task's scheduling
+                                // (mirrors `mint_window`).
+                                notify.notify_waiters();
+                            }
+                        },
+                        move |window_id, active| {
+                            active_registry.set_native_terminal_session(window_id, active)
+                        },
+                    ),
                 );
                 // A tmux run in a standalone terminal window opens terminal
                 // windows: their tabs attach to this tenant, where the pane
@@ -3178,7 +3191,7 @@ impl WorkspaceHost {
         };
         workspaces
             .get(&prefix)
-            .map(|runtime| runtime.artifacts.terminal_sessions.roster().len())
+            .map(|runtime| runtime.artifacts.terminal_sessions.live_count())
             .unwrap_or(0)
     }
 
@@ -3492,6 +3505,7 @@ impl WorkspaceHost {
             if !seen.insert(window_id.to_string()) {
                 continue;
             }
+            registry.defer_missing_native_terminal(window_id, Some(&skipped.session_id));
             if registry.remove_terminal(window_id) {
                 let reaped = self.reap_discarded_window_state(window_id);
                 self.notify_window_change();
@@ -3520,6 +3534,7 @@ impl WorkspaceHost {
             .collect();
         let mut removed = Vec::new();
         for window_id in window_ids {
+            registry.defer_missing_native_terminal(&window_id, None);
             if registry.remove_terminal(&window_id) {
                 let reaped = self.reap_discarded_window_state(&window_id);
                 self.notify_window_change();
@@ -4405,6 +4420,100 @@ impl WorkspaceHost {
             })
     }
 
+    /// Preserve the moved session before an admitted native close discards
+    /// its source row. The terminal registry verifies its current binding.
+    pub fn prepare_window_move_close(
+        &self,
+        window_id: &str,
+        session: Option<&str>,
+    ) -> Result<(), Error> {
+        let registries: Vec<_> = self
+            .workspaces
+            .read()
+            .map_err(|_| Error::Config("workspace host lock poisoned".into()))?
+            .values()
+            .map(|runtime| runtime.artifacts.terminal_sessions.clone())
+            .collect();
+        for registry in registries {
+            registry.unpersist_window(window_id, session);
+        }
+        Ok(())
+    }
+
+    /// Establish a native terminal's exit owner before its page starts a shell.
+    pub fn claim_native_terminal(
+        &self,
+        window_id: &str,
+        native_window: &str,
+    ) -> Result<crate::windows::NativeTerminalClaim, Error> {
+        let tenants = self
+            .workspaces
+            .read()
+            .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
+        let windows = self
+            .window_registry()
+            .ok_or_else(|| Error::Config("window registry unavailable".into()))?;
+        match self
+            .terminal_tenant_prefix
+            .get()
+            .and_then(|prefix| tenants.get(prefix))
+        {
+            Some(tenant) => tenant.artifacts.terminal_sessions.claim_native_terminal(
+                windows,
+                window_id,
+                native_window,
+            ),
+            None => windows.claim_native_terminal(window_id, native_window),
+        }
+        .map_err(Error::Config)
+    }
+
+    /// Apply an answer only while the same row, native incarnation and exited
+    /// session still match and no new live work occupies this host's window.
+    pub fn answer_native_terminal_exit(
+        &self,
+        window_id: &str,
+        expected: &crate::windows::NativeTerminalClaim,
+        keep: bool,
+    ) -> Result<bool, Error> {
+        // An ordinary standalone terminal is served only by the shared
+        // terminal tenant. Hold its host entry against unmount/replacement,
+        // then its admission lock through the exact row decision. This avoids
+        // locking unrelated workspace registries or depending on map order.
+        let tenants = self
+            .workspaces
+            .read()
+            .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
+        let prefix = self
+            .terminal_tenant_prefix
+            .get()
+            .ok_or_else(|| Error::Config("terminal tenant unavailable".into()))?;
+        let sessions = &tenants
+            .get(prefix)
+            .ok_or_else(|| Error::Config("terminal tenant unavailable".into()))?
+            .artifacts
+            .terminal_sessions;
+        let Some(mut idle) = sessions.native_window_idle(window_id) else {
+            return Ok(false);
+        };
+        let registry = self
+            .window_registry()
+            .ok_or_else(|| Error::Config("window registry unavailable".into()))?;
+        if !registry.answer_terminal_exit(window_id, expected, keep) {
+            return Ok(false);
+        }
+        if !keep {
+            idle.mark_closed();
+        }
+        drop(idle);
+        drop(tenants);
+        if !keep {
+            self.reap_discarded_window_state(window_id);
+        }
+        self.notify_window_change();
+        Ok(true)
+    }
+
     /// Check one managed window against this host's local registry and its
     /// serving tenant. Remote feed rows and a control row's display-library
     /// grouping do not establish ownership here.
@@ -4626,7 +4735,7 @@ impl WorkspaceHost {
         // A control row's session is its OWN command tenant, not the shared
         // terminal tenant -- resolve it through the control-tenant map. (`kind` is
         // still Terminal, so this must precede the kind match.)
-        if row.control {
+        if row.control && row.tmux.is_none() {
             return self.control_window_live(&row.window_id);
         }
         match row.kind {
@@ -7415,6 +7524,7 @@ mod last_tmux_window_hidden_tests {
             hidden,
             origin: WindowOrigin::default(),
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

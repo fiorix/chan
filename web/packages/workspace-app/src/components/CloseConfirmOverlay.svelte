@@ -1,27 +1,18 @@
 <script lang="ts">
-  // The desktop red-dot close prompt. When the OS close button is pressed on a
-  // live workspace/terminal window, the host prevents the close and evals an
-  // `app.window.confirmClose` into the webview; App.svelte opens this overlay
-  // (unless the window is empty or covered with no open watcher, which closes straight away).
-  //
-  // Modelled on DisconnectOverlay's card, but this is a DECISION, not a live
-  // wait: no spinner, three actions, and it stacks above both the reconnect
-  // overlay (30000) and the session-ended overlay (30001) at 30002. A red-dot is
-  // a destructive request, so Close carries the --danger accent, Escape and the
-  // default focus land on Cancel, and there is NO Enter-to-Close default button.
-  //
-  // The native host sends confirmClose only to its windows, so a plain browser
-  // never opens this overlay.
+  // The last shown native window asks before quitting, including an empty
+  // window. Cancel or Keep Window is the safe default and Escape action.
+  // Other shown windows and older hosts retain Hide / Close / Cancel.
 
   import {
     cancelCloseConfirmForConnectionChange,
+    answerCloseConfirm,
     closeConfirmState,
     flushAndCloseWindow,
     flushAndHideWindow,
     resolveCloseConfirm,
   } from "../state/closeConfirm.svelte";
   import { appInputBlocked, discardWindowSession, setTransientStatus, ui } from "../state/store.svelte";
-  import { tmuxPaneTabs } from "../state/tabs.svelte";
+  import { flushEditsToRecovery, tmuxPaneTabs } from "../state/tabs.svelte";
   import { api } from "../api/client";
   import { errorText } from "../api/errors";
   import { connectionHealth } from "../state/connectionHealth.svelte";
@@ -57,6 +48,8 @@
   });
 
   const refusal = $derived(closeConfirmState.refusal);
+  const lastShown = $derived(closeConfirmState.native?.last_shown ?? false);
+  const terminalExit = $derived(closeConfirmState.native?.terminal_exit ?? false);
 
   // Hide: bury the window (sessions stay warm, reopenable from the Window menu).
   // The desktop refuses chan's last shown window while terminals would end with
@@ -78,6 +71,8 @@
   // a refusal keeps the prompt up with its reason; a prompt cancelled while
   // the desktop answered closes nothing.
   async function close(): Promise<void> {
+    flushEditsToRecovery();
+    if (await answerCloseConfirm(true)) return;
     const prompt = closeConfirmState.resolve;
     const wanted = (): boolean => closeConfirmState.resolve === prompt;
     const refused = await flushAndCloseWindow({
@@ -94,7 +89,8 @@
 
   // Cancel: the window is already prevent_closed and stays visible; just drop
   // the overlay. Escape maps here too.
-  function cancel(): void {
+  async function cancel(): Promise<void> {
+    if (await answerCloseConfirm(false)) return;
     resolveCloseConfirm("cancel");
   }
 
@@ -113,7 +109,7 @@
 
   // Steal focus onto Cancel when the overlay appears: the backdrop stops clicks
   // but keystrokes still flow to whatever was focused (a terminal / editor), so
-  // park focus on the safe default and trap Tab over the three buttons below.
+  // park focus on the safe default and trap Tab over the visible buttons below.
   // It takes the keyboard once per showing, where the keyboard's owner lets
   // it (not under the Computers launcher, a cover or an owner painted above
   // it); asking reads the owners' state, so this runs again when one lets go,
@@ -150,7 +146,7 @@
     });
   });
 
-  // Escape cancels; Tab/Shift+Tab cycle the three buttons and never leak focus
+  // Escape cancels; Tab/Shift+Tab cycle the visible buttons and never leak focus
   // to the blocked UI behind the backdrop.
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === "Escape") {
@@ -158,7 +154,7 @@
       // key stops here: past the prompt, the window would read it as its own.
       e.preventDefault();
       e.stopPropagation();
-      cancel();
+      void cancel();
       return;
     }
     if (e.key !== "Tab") return;
@@ -190,9 +186,12 @@
     onkeydown={onKeydown}
   >
     <div class="card">
-      <div class="title">close this window?</div>
+      <div class="title">{lastShown ? "Close this window and quit chan?" : "close this window?"}</div>
       <div class="subline">
-        {#if tmuxWindow}
+        {#if lastShown}
+          This is chan's last shown window. Closing it quits chan and ends
+          {closeConfirmState.native?.other_sessions ?? 0} other live terminal sessions owned by this app.
+        {:else if tmuxWindow}
           Hide keeps the tmux window running, Close kills it, Detach drops the whole tmux connection and leaves tmux running
         {:else}
           Hide it to keep its tabs and terminals warm, or close to discard
@@ -202,12 +201,14 @@
         <div class="refusal" role="alert">{refusal}</div>
       {/if}
       <div class="actions">
-        <button class="hide" bind:this={hideBtn} onclick={() => void hide()}> Hide </button>
-        <button class="close" bind:this={closeBtn} onclick={() => void close()}> Close </button>
-        {#if tmuxWindow}
+        {#if !lastShown}
+          <button class="hide" bind:this={hideBtn} onclick={() => void hide()}> Hide </button>
+        {/if}
+        <button class="close" bind:this={closeBtn} onclick={() => void close()}> {lastShown ? "Close and Quit" : "Close"} </button>
+        {#if tmuxWindow && !lastShown}
           <button class="detach" bind:this={detachBtn} onclick={detach}> Detach </button>
         {/if}
-        <button class="cancel" bind:this={cancelBtn} onclick={cancel}> Cancel </button>
+        <button class="cancel" bind:this={cancelBtn} onclick={() => void cancel()}> {terminalExit ? "Keep Window" : "Cancel"} </button>
       </div>
     </div>
   </div>

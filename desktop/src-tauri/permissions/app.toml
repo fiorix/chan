@@ -10,6 +10,9 @@ permissions = [
   "allow-request-close-window",
   "allow-hide-window-from-close-confirm",
   "allow-close-window-refusal",
+  "allow-prepare-window-close",
+  "allow-answer-window-close",
+  "allow-native-terminal-state",
   "allow-abandon-devserver-for-window",
   "allow-reconnect-devserver-for-window",
   "allow-show-computers-for-window",
@@ -60,6 +63,9 @@ permissions = [
   "allow-request-close-window",
   "allow-hide-window-from-close-confirm",
   "allow-close-window-refusal",
+  "allow-prepare-window-close",
+  "allow-answer-window-close",
+  "allow-native-terminal-state",
   "allow-abandon-devserver-for-window",
   "allow-reconnect-devserver-for-window",
   "allow-show-computers-for-window",
@@ -387,3 +393,18 @@ commands.allow = ["read_primary_selection"]
 identifier = "allow-write-primary-selection"
 description = "Writes the native PRIMARY selection on Linux and FreeBSD."
 commands.allow = ["write_primary_selection"]
+
+[[permission]]
+identifier = "allow-prepare-window-close"
+description = "Prepares a close decision for the invoking native window."
+commands.allow = ["prepare_window_close"]
+
+[[permission]]
+identifier = "allow-answer-window-close"
+description = "Answers the invoking native window's current close decision."
+commands.allow = ["answer_window_close"]
+
+[[permission]]
+identifier = "allow-native-terminal-state"
+description = "Reads the invoking native terminal's retained exit state."
+commands.allow = ["native_terminal_state"]

@@ -16,12 +16,13 @@
     flushAndCloseWindow,
     flushAndHideWindow,
     uiCloseConfirm,
+    requestNativeWindowClose,
   } from "./state/closeConfirm.svelte";
   import DraftCloseModal from "./components/DraftCloseModal.svelte";
   import WorkspaceWarningsModal from "./components/WorkspaceWarningsModal.svelte";
   import TeamDialog from "./components/TeamDialog.svelte";
   import { teamDialogState, openTeamDialog } from "./state/teamDialog.svelte";
-  import { currentPreferences } from "./state/store.svelte";
+  import { currentPreferences, usesNativeWindowClose } from "./state/store.svelte";
   import {
     effectiveBackgroundOpacity,
     markTerminalOpacityRoot,
@@ -118,6 +119,7 @@
     closeTabsInPane,
     commitPaneMode,
     consumeLastMovedOutSession,
+    peekLastMovedOutSession,
     createTeamWorkLeadTerminal,
     defaultBrowserInspectorOpen,
     enterPaneMode,
@@ -176,7 +178,7 @@
   import { applyEditorTheme, DEFAULT_EDITOR_THEME } from "./state/editorTheme";
   import { pruneEditorBuffers } from "./state/editorBuffer";
   import { sweepTerminalSnapshots } from "./terminal/snapshotCache";
-  import { closeWindowRefusal, isTauriDesktop, reloadWindow, toggleLauncherPanel } from "./api/desktop";
+  import { closeWindowRefusal, isManagedNativeCloseSurface, isTauriDesktop, reloadWindow, supportsNativeWindowClose, toggleLauncherPanel } from "./api/desktop";
   import { isMenubarWindowChord } from "./state/menubarChords";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
@@ -545,6 +547,7 @@
     // restores, so the first terminal fits once, to the size it keeps.
     if (windowTabBarStart.pending) await windowTabBarSettled(windowTabBarStart.pending);
     await bootstrap();
+    void requestNativeWindowClose({ terminalExit: true });
     if (windowCaps.workspace) await loadExtensions();
     // The docked FB default lives in chan-server's
     // `BrowserSidePanes::default()`: a new preferences.toml ships with
@@ -1438,10 +1441,11 @@
   }
   let lastPaneCloseInFlight = 0;
   let lastPaneCloseStartedWindow = false;
+  let nativeWindowWasOccupied = $state(false);
   function shouldCloseEmptiedStandaloneDesktopWindow(): boolean {
     return (
-      !windowCaps.workspace &&
-      ui.terminalArmed &&
+      (!windowCaps.workspace || usesNativeWindowClose()) &&
+      (usesNativeWindowClose() ? nativeWindowWasOccupied : ui.terminalArmed) &&
       !hasAnyTab() &&
       !wasWindowEmptiedByRemoteApply() &&
       isTauriDesktop()
@@ -1454,6 +1458,10 @@
     if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
+        if (isManagedNativeCloseSurface() && await requestNativeWindowClose()) {
+          refused = true;
+          return;
+        }
         const refusal = await closeWindowRefusal();
         if (refusal) {
           refused = true;
@@ -1484,7 +1492,7 @@
           // the window emptied under a cancelled prompt without starting a
           // close. A native refusal must leave the window open.
           if (!started && !refused && shouldCloseEmptiedStandaloneDesktopWindow()) {
-            void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() });
+            void closeEmptiedWindow({ movedOut: peekLastMovedOutSession() });
           }
         }
       }
@@ -1497,6 +1505,8 @@
     // The empty-window effect must not discard while that answer is pending.
     lastPaneCloseInFlight += 1;
     try {
+      const moved = peekLastMovedOutSession();
+      if (isManagedNativeCloseSurface() && await requestNativeWindowClose({ moved: moved ? { session: moved.session ?? null } : null })) return;
       const refusal = await closeWindowRefusal();
       if (refusal) {
         setTransientStatus(refusal);
@@ -1539,26 +1549,16 @@
     killActivePane({ force: true });
     return true;
   }
-  // A standalone window its user empties closes: when the last tab is closed
-  // (tab close, Cmd+W, pane close), close the window. An apply that removes
-  // the last tab leaves it open so native close cannot discard the peer's
-  // record. The user's close rule is "empty", not "no terminals left": a
-  // standalone window whose tenant serves files may hold a browser or an
-  // editor after its shells are gone, and that window is still showing the
-  // user something. Where the tenant serves no files the two are the same
-  // thing, since terminals are the only tab kind such a window can hold.
-  // `terminalArmed` is set by bootstrap only AFTER the first tab exists,
-  // so the transient empty layout during boot can't trip this. No-op in
-  // workspace mode and on the web (the empty-window predicate gates on desktop).
-  //
-  // Arming is the FIRST TAB of any kind -- terminal, file browser or editor --
-  // rather than a line at the end of bootstrap. A `seed=0` window (minted by a
-  // routed `cs open`) deliberately boots with no tab at all and waits for the
-  // frame parked for it, so arming at boot would let it close itself, reaping
-  // its own session blob, before its content ever arrived.
+  // Only a previously occupied window can auto-close. New routed windows
+  // wait for their first content, and a peer apply cannot discard its row.
+  // Modern native workspace and standalone windows ask before cleanup;
+  // older standalone hosts keep their terminalArmed close behavior.
   $effect(() => {
     const occupied = hasAnyTab();
-    if (occupied) clearRemoteApplyEmptyWindow();
+    if (occupied) {
+      clearRemoteApplyEmptyWindow();
+      nativeWindowWasOccupied = true;
+    }
     if (windowCaps.workspace || ui.terminalArmed) return;
     if (occupied) ui.terminalArmed = true;
   });
@@ -1574,7 +1574,12 @@
     // terminal MOVED to another window, suppress the reap: the moved PTY lives
     // on (re-bound to the target), and the source's synchronous DELETE could
     // otherwise beat the target's re-attach and kill it.
-    untrack(() => { void closeEmptiedWindow({ movedOut: consumeLastMovedOutSession() }); });
+    untrack(() => { void closeEmptiedWindow({ movedOut: peekLastMovedOutSession() }); });
+  });
+  onMount(() => {
+    const exited = (): void => { void requestNativeWindowClose({ terminalExit: true }); };
+    window.addEventListener("chan:terminal-exit", exited);
+    return () => window.removeEventListener("chan:terminal-exit", exited);
   });
   onMount(() => document.addEventListener("keydown", onWindowKey));
   // SPA-global file-drop guard: an OS file dropped outside an
@@ -1802,25 +1807,25 @@
         if (closeActiveEmptyPane()) return;
         void flushAndCloseWindow({ discard: () => discardWindowSession() });
         return;
-      // The desktop OS red-dot on a LIVE window. The host prevented the close
-      // and asked us. Two fast paths close straight away (no prompt): while the
-      // reconnect overlay is up with no open watcher there is nothing to keep
-      // interacting with, and an empty window (no tabs) must never be recorded --
-      // the discard cascade removes its row and DELETEs its session blob. Any
-      // other window prompts Hide / Close / Cancel; the overlay owns the outcome.
       // The desktop's New Window on a tmux window: a new tmux window in a chan
       // window of its own, the request Cmd+T makes too. The desktop asks here
       // because the page knows which of its sessions is a pane.
       case "app.tmux.newWindow":
         if (!requestTmuxWindow()) setTransientStatus("not a tmux window");
         return;
+      // Native admission includes empty and covered windows. Older hosts
+      // retain their immediate empty/disconnected close.
       case "app.window.confirmClose":
-        if (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen)) {
-          discardWindowSession({ reap: true });
-          flushAndCloseWindow();
-          return;
-        }
-        void uiCloseConfirm();
+        flushEditsToRecovery();
+        void (async () => {
+          if (!(await supportsNativeWindowClose()) &&
+              (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen))) {
+            discardWindowSession({ reap: true });
+            await flushAndCloseWindow();
+            return;
+          }
+          await uiCloseConfirm();
+        })();
         return;
       // The "Hide window" command (launcher row / Mod+Shift+H / host bridge):
       // the close-confirm overlay's Hide answer without the prompt -- invoking

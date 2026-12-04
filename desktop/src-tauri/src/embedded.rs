@@ -957,6 +957,49 @@ impl EmbeddedServer {
         self.host.workspace_overlay()
     }
 
+    pub fn prepare_window_move_close(
+        &self,
+        window_id: &str,
+        session: Option<&str>,
+    ) -> Result<(), String> {
+        self.host
+            .prepare_window_move_close(window_id, session)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn claim_native_terminal(
+        &self,
+        window_id: &str,
+        native_window: &str,
+    ) -> Result<chan_server::NativeTerminalClaim, String> {
+        self.host
+            .claim_native_terminal(window_id, native_window)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn answer_native_terminal_exit(
+        &self,
+        window_id: &str,
+        claim: &chan_server::NativeTerminalClaim,
+        keep: bool,
+    ) -> Result<bool, String> {
+        self.host
+            .answer_native_terminal_exit(window_id, claim, keep)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn native_terminal_claim(
+        &self,
+        window_id: &str,
+    ) -> Option<chan_server::NativeTerminalClaim> {
+        self.host
+            .window_registry()?
+            .snapshot()
+            .into_iter()
+            .find(|row| row.window_id == window_id)?
+            .native_terminal
+    }
+
     /// Discard a window: remove its registry row and reap its terminal
     /// sessions, then fire the aggregate change signal so the watcher reconciles
     /// the native window closed (`^W`/`^D`/empty-pane). The
@@ -1661,6 +1704,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

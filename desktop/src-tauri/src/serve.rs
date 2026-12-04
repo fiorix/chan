@@ -1061,6 +1061,9 @@ fn build_workspace_window_with_completion(
         kind,
         start_terminal,
     } = spec;
+    app.state::<Arc<AppState>>()
+        .native_closes
+        .identity(window_label);
     if !library_id.is_empty() {
         let pane = app
             .state::<Arc<AppState>>()
@@ -1379,78 +1382,17 @@ fn on_close_requested(
         bury_window_now(app, &state, label);
         return;
     }
-    // A devserver window still on the connecting page has no
-    // SPA command handler to answer a prompt. Close it as the
-    // page's chords and Disconnect button close it through
-    // `request_close_window`, which hides it and keeps its
-    // record. The close is handed the page read here and does
-    // not read it again, so a navigation to the live page
-    // before the close runs does not discard the record.
     let page = read_page(app, label);
-    let on_connecting = page == PageReading::Connecting;
-    if on_connecting && label.starts_with("lib-") {
-        api.prevent_close();
-        if let Some(window) = app.get_webview_window(label) {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = crate::close_window_with_page(app, window, Some(page)).await {
-                    tracing::warn!(error = %e, "closing connecting devserver window failed");
-                }
-            });
-        }
-        return;
-    }
-    // Decide whether there is a live workspace SPA to ASK. A
-    // `local::` or connected `lib-` watcher window has one. A
-    // `control-terminal-` still connecting and any other window
-    // still on the pre-SPA connecting screen have nothing to
-    // keep or no SPA to ask, so they real-close (return without
-    // prevent_close; the Destroyed branch cleans up).
-    let ask = if label.starts_with("local::") || label.starts_with("lib-") {
-        true
-    } else if let Some(id) = label.strip_prefix("control-terminal-") {
-        // A control terminal KEPT at "process exited" (its
-        // devserver's reconnect is blocked on it): the red
-        // button IS the explicit close that unblocks
-        // reconnect. Run the same cleanup as Cmd+W / the SPA
-        // Close (reaps the row + tenant, clears the block),
-        // then let the real close proceed. Without this the
-        // destroy leaves the block set with no terminal left
-        // to close, and connect stays walled off.
-        let control_terminal_dead = state.control_terminal_dead.lock().unwrap().contains(id);
-        if control_terminal_dead {
-            let app_for_terminal_close = app.clone();
-            let state_for_terminal_close = Arc::clone(&state);
-            let id_for_terminal_close = id.to_string();
-            tauri::async_runtime::spawn(async move {
-                crate::close_devserver_control_terminal(
-                    &app_for_terminal_close,
-                    &state_for_terminal_close,
-                    &id_for_terminal_close,
-                )
-                .await;
-            });
-            false
-        } else {
-            // Closed (red button) WHILE STILL CONNECTING: must
-            // NOT prompt or bury. A hidden control window
-            // leaves the connect script running and strands
-            // the launcher on "Connecting..." (the connect
-            // flow's scrape loop keeps polling a window it can
-            // still see). Destroy instead so the scrape loop
-            // sees it gone, aborts, and surveys
-            // (abandon/edit/retry). Once connected, the
-            // overlay is fine: the PTY is the live connection
-            // endpoint and stays warm, hidden, reopenable;
-            // only an actual Close (^W / script exit) takes
-            // the connection down via request_close_window.
+    let has_spa = page != PageReading::Connecting
+        && if let Some(id) = label.strip_prefix("control-terminal-") {
             state.devservers.is_connected(id)
-        }
-    } else {
-        !on_connecting
-    };
-    if !ask {
-        // Real close; the Destroyed branch cleans up.
+                && !state.control_terminal_dead.lock().unwrap().contains(id)
+        } else {
+            label.starts_with("local::") || label.starts_with("lib-")
+        };
+    if !has_spa {
+        api.prevent_close();
+        crate::native_close::request_without_page(app, label, page);
         return;
     }
     // A live workspace SPA: hold the OS close and hand the
@@ -1481,6 +1423,7 @@ fn on_destroyed(app: &AppHandle, label: &str) {
     crate::dropped_files::forget(label);
     let state = app.state::<Arc<AppState>>();
     state.retarget_tickets.cancel(label);
+    state.native_closes.forget(label);
     crate::clear_gateway_404_counts_for_window(&state.gateway_404_counts, label);
     crate::privacy::forget_window_title(&state, label);
     // Drop the registered OS title so `GET /api/windows`
@@ -1801,10 +1744,9 @@ pub(crate) fn bury_window_now(app: &AppHandle<impl Runtime>, state: &Arc<AppStat
 /// The result callback runs on the main thread (where the view/menu/destroy
 /// mutations are safe); on macOS `native_dialog::confirm` defers the modal to a
 /// later main-loop turn so this close handler stays non-blocking.
-fn prompt_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
+fn prompt_transfer_close(app: &AppHandle, _state: &Arc<AppState>, label: &str) {
     let title = window_title_or_label(app, label);
     let app_cb = app.clone();
-    let state_cb = Arc::clone(state);
     let label_cb = label.to_string();
     crate::native_dialog::confirm(
         app,
@@ -1820,18 +1762,11 @@ fn prompt_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
                 // Keep open: `prevent_close` already kept it open + visible.
                 return;
             }
-            // Cancel: bury the view so the watcher reconcile won't reopen it,
-            // keep it in the reopen menu, then destroy the webview now to
-            // cancel its transfers (the PTYs survive server-side for a later
-            // reopen).
-            if let Some(view) = state_cb.local_watcher_view() {
-                view.bury(&label_cb);
-            }
-            state_cb.bury_window(&label_cb, &title);
-            crate::rebuild_window_menu(&app_cb);
-            if let Some(w) = app_cb.get_webview_window(&label_cb) {
-                let _ = w.destroy();
-            }
+            crate::native_close::request_without_page(
+                &app_cb,
+                &label_cb,
+                read_page(&app_cb, &label_cb),
+            );
         },
     );
 }
@@ -2783,6 +2718,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Browser,
             start_terminal: false,
+            native_terminal: None,
         };
         let browser_url = browser_window_url(
             app.handle(),
@@ -2871,6 +2807,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let workspace = WindowRecord {
             window_id: "w-2".into(),
@@ -4169,6 +4106,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

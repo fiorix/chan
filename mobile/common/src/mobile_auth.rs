@@ -3725,6 +3725,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let refused_existing = mobile_open_existing_window(&state, "gw:1", &record)
             .await
@@ -3759,6 +3760,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
 
         let app = tauri::test::mock_app();
@@ -3996,6 +3998,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

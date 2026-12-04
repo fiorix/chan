@@ -179,6 +179,37 @@ pub struct WindowRecord {
     /// A workspace window asks its first page to open a terminal when no layout is saved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_terminal: bool,
+    /// A native surface owns this ordinary terminal's exit decision.
+    /// Present while active, awaiting an answer, or kept after exit; absent
+    /// for older peers and windows without a native exit owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_terminal: Option<NativeTerminalClaim>,
+}
+
+/// The exact exited session and native surface awaiting a close decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTerminalExit {
+    pub session: String,
+    pub generation: u64,
+}
+
+/// The native incarnation that will answer a standalone terminal exit.
+/// Persisted because a remote native surface can outlive its library host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTerminalClaim {
+    pub native_window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<NativeTerminalExit>,
+    /// Last known active incarnation, retained across host restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<NativeTerminalExit>,
+    /// Keep was answered; the exit still prevents an automatic fresh shell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+fn native_terminal_row(row: &PersistedWindow) -> bool {
+    row.kind == WindowKind::Terminal && row.origin.is_native() && !row.control && row.tmux.is_none()
 }
 
 impl std::fmt::Debug for WindowRecord {
@@ -392,6 +423,11 @@ pub struct PersistedWindow {
     /// A workspace window asks its first page to open a terminal when no layout is saved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_terminal: bool,
+    /// Installed before a native page starts a shell. Absent keeps legacy
+    /// exit cleanup; a prior desktop ignores this and can explicitly close
+    /// a retained row. Metadata edits do not change the native incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_terminal: Option<NativeTerminalClaim>,
 }
 
 impl PersistedWindow {
@@ -433,6 +469,7 @@ impl PersistedWindow {
             hidden: self.hidden,
             origin: self.origin,
             start_terminal: self.start_terminal,
+            native_terminal: self.native_terminal.clone(),
         }
     }
 }
@@ -669,6 +706,7 @@ impl WindowRegistry {
                 hidden: false,
                 origin,
                 start_terminal,
+                native_terminal: None,
             };
             windows.push(row.clone());
             if !focus {
@@ -734,6 +772,7 @@ impl WindowRegistry {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         self.throwaway_ids().insert(row.window_id.clone());
         windows.push(row.clone());
@@ -774,6 +813,7 @@ impl WindowRegistry {
             // A control terminal is a desktop-native window.
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         {
             let mut windows = self.lock();
@@ -863,6 +903,7 @@ impl WindowRegistry {
                 hidden,
                 origin: WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             };
             windows.push(row.clone());
             row
@@ -882,6 +923,7 @@ impl WindowRegistry {
             let matched = match windows.iter_mut().find(|w| w.window_id == window_id) {
                 Some(w) => {
                     w.control = true;
+                    w.native_terminal = None;
                     w.tmux = Some(TmuxWindowMark {
                         connection: connection.to_owned(),
                         control: true,
@@ -995,7 +1037,10 @@ impl WindowRegistry {
             let mut windows = self.lock();
             let before = windows.len();
             windows.retain(|w| {
-                !(w.window_id == window_id && matches!(w.kind, WindowKind::Terminal) && !w.control)
+                !(w.window_id == window_id
+                    && matches!(w.kind, WindowKind::Terminal)
+                    && !w.control
+                    && w.native_terminal.is_none())
             });
             (windows.len() != before, self.save_snapshot(&windows))
         };
@@ -1010,14 +1055,147 @@ impl WindowRegistry {
         removed
     }
 
+    /// Claim a shown, ordinary native terminal before its page can start a
+    /// shell. Replacing the native incarnation keeps an unanswered exit, so
+    /// rebuilding a surface cannot silently respawn its shell.
+    pub fn claim_native_terminal(
+        &self,
+        window_id: &str,
+        native_window: &str,
+    ) -> Result<NativeTerminalClaim, String> {
+        if native_window.is_empty() || native_window.len() > 128 {
+            return Err("invalid native window identity".into());
+        }
+        let mut result = Err("native terminal window is no longer shown".into());
+        self.update_row(window_id, |row| {
+            if !native_terminal_row(row) || row.hidden {
+                return false;
+            }
+            let claim = NativeTerminalClaim {
+                native_window: native_window.to_owned(),
+                pending: row
+                    .native_terminal
+                    .as_ref()
+                    .and_then(|claim| claim.pending.clone()),
+                active: row
+                    .native_terminal
+                    .as_ref()
+                    .and_then(|claim| claim.active.clone()),
+                kept: row.native_terminal.as_ref().is_some_and(|claim| claim.kept),
+            };
+            let changed = row.native_terminal.as_ref() != Some(&claim);
+            result = Ok(claim.clone());
+            row.native_terminal = Some(claim);
+            changed
+        });
+        result
+    }
+
+    /// Retain a claimed native row on exit. The host has already checked that
+    /// the exited session did not move and no other live session occupies it.
+    /// An unclaimed row returns false and follows the legacy reap path.
+    pub fn defer_terminal_exit(&self, window_id: &str, exit: NativeTerminalExit) -> bool {
+        let mut retained = false;
+        self.update_row(window_id, |row| {
+            if !native_terminal_row(row) || row.hidden {
+                return false;
+            }
+            let Some(claim) = row.native_terminal.as_mut() else {
+                return false;
+            };
+            retained = true;
+            if claim.pending.as_ref() == Some(&exit) || claim.active.as_ref() != Some(&exit) {
+                return false;
+            }
+            claim.pending = Some(exit);
+            claim.active = None;
+            claim.kept = false;
+            true
+        });
+        retained
+    }
+
+    /// New work or a rebind invalidates the old exit. The current native
+    /// incarnation keeps ownership of later exits; unrelated metadata does not.
+    pub fn set_native_terminal_session(&self, window_id: &str, active: Option<NativeTerminalExit>) {
+        self.update_row(window_id, |row| {
+            let Some(claim) = row.native_terminal.as_mut() else {
+                return false;
+            };
+            let changed = claim.active != active || claim.pending.is_some() || claim.kept;
+            claim.active = active;
+            claim.pending = None;
+            claim.kept = false;
+            changed
+        });
+    }
+
+    /// A claimed session could not be restored. Its saved incarnation is the
+    /// only identity used for this handoff, never a guessed session generation.
+    pub fn defer_missing_native_terminal(&self, window_id: &str, session: Option<&str>) {
+        self.update_row(window_id, |row| {
+            if !native_terminal_row(row) || row.hidden {
+                return false;
+            }
+            let Some(claim) = row.native_terminal.as_mut() else {
+                return false;
+            };
+            let Some(active) = claim.active.as_ref() else {
+                return false;
+            };
+            if session.is_some_and(|id| id != active.session) {
+                return false;
+            }
+            claim.pending = claim.active.take();
+            claim.kept = false;
+            true
+        });
+    }
+
+    /// Consume only this native incarnation's exact exit. The host checks
+    /// current sessions before calling. A close removes the row under the
+    /// same lock as the identity check; Keep retains its layout and claim.
+    pub fn answer_terminal_exit(
+        &self,
+        window_id: &str,
+        expected: &NativeTerminalClaim,
+        keep: bool,
+    ) -> bool {
+        let snapshot = {
+            let mut windows = self.lock();
+            let Some(index) = windows.iter().position(|row| {
+                row.window_id == window_id
+                    && native_terminal_row(row)
+                    && !row.hidden
+                    && expected.pending.is_some()
+                    && !expected.kept
+                    && row.native_terminal.as_ref() == Some(expected)
+            }) else {
+                return false;
+            };
+            if keep {
+                windows[index].native_terminal.as_mut().unwrap().kept = true;
+            } else {
+                windows.remove(index);
+            }
+            self.save_snapshot(&windows)
+        };
+        self.save_best_effort(&snapshot);
+        self.notify.notify_waiters();
+        true
+    }
+
     /// Set window `window_id`'s persisted visibility. Returns `None` for a missing row or whether a matched row changed. An idempotent setting still matches, but only a change persists a durable row and fires the feed notification. Showing a matched row also clears pending background focus suppression, even when its visibility was already set. A control row remains in memory.
     pub fn set_hidden(&self, window_id: &str, hidden: bool) -> Option<bool> {
         let (matched, changed) = self.update_row(window_id, |w| {
             if !hidden {
                 self.clear_initial_focus_suppression(window_id);
             }
-            let changed = w.hidden != hidden;
+            let changed = w.hidden != hidden || (hidden && w.native_terminal.is_some());
             w.hidden = hidden;
+            if hidden {
+                w.native_terminal = None;
+            }
             changed
         });
         matched.then_some(changed)
@@ -1779,6 +1957,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let v = serde_json::to_value(&rec).unwrap();
         assert_eq!(
@@ -1825,6 +2004,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         assert_eq!(
             serde_json::to_value(&rec).unwrap(),
@@ -1939,6 +2119,7 @@ mod tests {
                 hidden: false,
                 origin: WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             }],
             leaders: BTreeMap::new(),
             tmux_connections: Vec::new(),
@@ -2000,6 +2181,7 @@ mod tests {
             hidden: true,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let rec = row.to_record(
             "lib-0f1e2d3c4b5a6978".into(),
@@ -2194,6 +2376,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Browser,
             start_terminal: false,
+            native_terminal: None,
         }
         .to_record(
             "local".into(),
@@ -2229,6 +2412,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -2262,6 +2446,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         assert_eq!(
             serde_json::to_value(&t).unwrap(),
@@ -2282,6 +2467,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let cv = serde_json::to_value(&c).unwrap();
         assert_eq!(
@@ -2311,6 +2497,7 @@ mod tests {
             hidden: true,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let hv = serde_json::to_value(&h).unwrap();
         assert_eq!(hv["hidden"], true);
@@ -3458,6 +3645,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let rec = p.to_record(
             "local".into(),
@@ -3501,6 +3689,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let crec = c.to_record(
             "lib-remote".into(),
@@ -3570,5 +3759,114 @@ mod tests {
             .await
             .expect("change_notify woke the waiter")
             .expect("waiter task ok");
+    }
+}
+
+#[cfg(test)]
+mod native_terminal_tests {
+    use super::*;
+
+    fn exit(generation: u64) -> NativeTerminalExit {
+        NativeTerminalExit {
+            session: "term-exited".into(),
+            generation,
+        }
+    }
+
+    #[test]
+    fn native_terminal_claim_excludes_other_owners_and_legacy_rows_still_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WindowRegistry::open(dir.path().join("windows.json"));
+        let terminal = registry.create(WindowKind::Terminal, None);
+        assert!(registry.remove_terminal(&terminal.window_id));
+        for (kind, origin) in [
+            (WindowKind::Workspace, WindowOrigin::Native),
+            (WindowKind::Terminal, WindowOrigin::Browser),
+        ] {
+            let row = registry.create_with_origin(kind, None, origin);
+            assert!(registry
+                .claim_native_terminal(&row.window_id, "native-1")
+                .is_err());
+        }
+        let control =
+            registry.create_tmux_control_window(WindowKind::Terminal, None, "tmux", "tmux");
+        assert!(registry
+            .claim_native_terminal(&control.window_id, "native-1")
+            .is_err());
+        let terminal = registry.create(WindowKind::Terminal, None);
+        registry.set_hidden(&terminal.window_id, true);
+        assert!(registry
+            .claim_native_terminal(&terminal.window_id, "native-1")
+            .is_err());
+    }
+
+    #[test]
+    fn native_terminal_exit_survives_restart_keep_and_new_native_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windows.json");
+        let registry = WindowRegistry::open(path.clone());
+        let row = registry.create(WindowKind::Terminal, None);
+        registry
+            .claim_native_terminal(&row.window_id, "native-1")
+            .unwrap();
+        registry.set_native_terminal_session(&row.window_id, Some(exit(7)));
+        // Restart restore can identify the lost shell from the row even when
+        // the host's PTY manifest could not be read.
+        let registry = WindowRegistry::open(path.clone());
+        registry.defer_missing_native_terminal(&row.window_id, None);
+        assert!(!registry.remove_terminal(&row.window_id));
+        let old = registry.snapshot()[0].native_terminal.clone().unwrap();
+        assert_eq!(old.pending, Some(exit(7)));
+        let current = registry
+            .claim_native_terminal(&row.window_id, "native-2")
+            .unwrap();
+        assert!(!registry.answer_terminal_exit(&row.window_id, &old, false));
+        assert!(registry.answer_terminal_exit(&row.window_id, &current, true));
+        assert!(!registry.answer_terminal_exit(&row.window_id, &current, false));
+        let kept = WindowRegistry::open(path).snapshot()[0]
+            .native_terminal
+            .clone()
+            .unwrap();
+        assert!(kept.kept);
+        assert_eq!(
+            kept.pending,
+            Some(exit(7)),
+            "Keep must suppress automatic replacement shells"
+        );
+        assert!(
+            !registry.remove_terminal(&row.window_id),
+            "an older desktop retains a claimed row until explicit close"
+        );
+    }
+
+    #[test]
+    fn native_terminal_exit_answers_reject_new_work_hide_and_duplicate_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WindowRegistry::open(dir.path().join("windows.json"));
+        let row = registry.create(WindowKind::Terminal, None);
+        registry
+            .claim_native_terminal(&row.window_id, "native")
+            .unwrap();
+        registry.set_native_terminal_session(&row.window_id, Some(exit(1)));
+        assert!(registry.defer_terminal_exit(&row.window_id, exit(1)));
+        let old = registry.snapshot()[0].native_terminal.clone().unwrap();
+        registry.set_native_terminal_session(&row.window_id, Some(exit(2)));
+        assert!(!registry.answer_terminal_exit(&row.window_id, &old, false));
+        assert!(registry.defer_terminal_exit(&row.window_id, exit(2)));
+        let current = registry.snapshot()[0].native_terminal.clone().unwrap();
+        assert!(!registry.answer_terminal_exit(&row.window_id, &old, true));
+        assert!(registry.answer_terminal_exit(&row.window_id, &current, false));
+        assert!(!registry.answer_terminal_exit(&row.window_id, &current, false));
+        assert!(registry.snapshot().is_empty());
+        let row = registry.create(WindowKind::Terminal, None);
+        registry
+            .claim_native_terminal(&row.window_id, "native")
+            .unwrap();
+        registry.set_native_terminal_session(&row.window_id, Some(exit(3)));
+        registry.defer_terminal_exit(&row.window_id, exit(3));
+        let current = registry.snapshot()[0].native_terminal.clone().unwrap();
+        registry.set_hidden(&row.window_id, true);
+        assert!(!registry.answer_terminal_exit(&row.window_id, &current, true));
+        assert!(registry.snapshot()[0].native_terminal.is_none());
     }
 }

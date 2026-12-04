@@ -1067,6 +1067,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

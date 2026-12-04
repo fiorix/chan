@@ -705,7 +705,7 @@ impl TauriNativeSurface {
         let retarget = reason.is_some();
         let app = self.app.clone();
         let conn = conn.clone();
-        let record = record.clone();
+        let mut record = record.clone();
         let gateway = self.opener.is_gateway();
         let builds = self.builds.clone();
         let remote_launches = Arc::clone(&self.remote_launches);
@@ -731,6 +731,18 @@ impl TauriNativeSurface {
                     );
                 }
             };
+            if crate::native_close::eligible_terminal(&record) {
+                match crate::devserver::claim_native_terminal(
+                    &conn,
+                    &record,
+                    &state.native_closes.identity(&label),
+                )
+                .await
+                {
+                    Ok(claim) => record.native_terminal = claim,
+                    Err(error) => return fail(error),
+                }
+            }
             let navigation = prepare_remote_navigation(
                 crate::devserver::window_navigation_url(&conn, &record),
                 || {
@@ -879,13 +891,31 @@ impl NativeSurface for TauriNativeSurface {
         if !self.builds.begin(record, self.opener.is_gateway()) {
             return;
         }
+        let state = self.app.state::<Arc<AppState>>();
+        let identity = state.native_closes.identity(&label);
+        let mut record = record.clone();
+        if matches!(self.opener, WindowOpener::Local { .. })
+            && crate::native_close::eligible_terminal(&record)
+        {
+            let claim = state
+                .embedded()
+                .ok_or_else(|| "local library unavailable".to_string())
+                .and_then(|embedded| embedded.claim_native_terminal(&record.window_id, &identity));
+            match claim {
+                Ok(claim) => record.native_terminal = Some(claim),
+                Err(error) => {
+                    self.builds.complete(&label, Err(error));
+                    return;
+                }
+            }
+        }
         match &self.opener {
             // The local builder dispatches to the Tauri main thread
             // internally, so this returns promptly.
             WindowOpener::Local { addr } => {
                 let completion = self.builds.completion(label.clone());
                 if let Err(error) =
-                    serve::open_watched_local_window(&self.app, *addr, record, completion)
+                    serve::open_watched_local_window(&self.app, *addr, &record, completion)
                 {
                     self.builds.complete(&label, Err(error));
                 }
@@ -893,7 +923,7 @@ impl NativeSurface for TauriNativeSurface {
             // Remote builds resolve their navigation URL asynchronously
             // first (a gateway mint is an HTTP round trip); the in-flight
             // marker covers the whole gap.
-            WindowOpener::Remote { .. } => self.navigate_remote(record, None),
+            WindowOpener::Remote { .. } => self.navigate_remote(&record, None),
         }
     }
 
@@ -902,6 +932,19 @@ impl NativeSurface for TauriNativeSurface {
         // reconciles the OS title too -- for local windows as well, which are
         // otherwise refreshed only for a Reload.
         self.sync_title(record);
+        if record
+            .native_terminal
+            .as_ref()
+            .is_some_and(|claim| claim.pending.is_some() && !claim.kept)
+        {
+            let label = native_label(record);
+            let app = self.app.clone();
+            let _ = self.app.run_on_main_thread(move || {
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = window.eval("window.dispatchEvent(new Event('chan:terminal-exit'))");
+                }
+            });
+        }
         if let WindowOpener::Local { addr } = &self.opener {
             refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log);
             return;
@@ -2221,6 +2264,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

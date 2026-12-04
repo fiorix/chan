@@ -18,6 +18,7 @@ mod launcher_panel;
 #[cfg(target_os = "linux")]
 mod linux_cli_env;
 mod linux_gui_stack;
+mod native_close;
 mod native_dialog;
 mod native_transfer;
 mod open_events;
@@ -125,6 +126,7 @@ pub struct AppState {
     /// its registry row stores.
     serves: Mutex<std::collections::HashSet<String>>,
     retarget_tickets: serve::RetargetTickets,
+    native_closes: native_close::NativeCloses,
     gateway_404_counts: Mutex<HashMap<(String, String), u8>>,
     /// In-process chan-server host for normal local workspaces.
     /// Initialized during Tauri setup, after the async runtime is
@@ -320,6 +322,7 @@ impl AppState {
             store,
             serves: Mutex::new(std::collections::HashSet::new()),
             retarget_tickets: serve::RetargetTickets::default(),
+            native_closes: native_close::NativeCloses::default(),
             gateway_404_counts: Mutex::new(HashMap::new()),
             embedded: OnceLock::new(),
             local_watcher_view: OnceLock::new(),
@@ -4741,6 +4744,53 @@ fn request_app_quit(app: tauri::AppHandle) {
     request_quit(&app);
 }
 
+#[tauri::command]
+fn prepare_window_close(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    occupancy: String,
+    terminal_exit: bool,
+) -> Result<Option<native_close::Decision>, String> {
+    native_close::prepare(&app, window.label(), occupancy, terminal_exit)
+}
+
+#[tauri::command]
+async fn answer_window_close(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    decision: String,
+    occupancy: String,
+    close: bool,
+    moved: Option<native_close::MovedTerminal>,
+) -> Result<native_close::Answer, String> {
+    native_close::answer(app, window, &decision, &occupancy, close, moved).await
+}
+
+#[tauri::command]
+async fn native_terminal_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<chan_server::NativeTerminalClaim>, String> {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let label = window.label();
+    if let Some(id) = label.strip_prefix("local::") {
+        return Ok(state
+            .embedded()
+            .and_then(|embedded| embedded.native_terminal_claim(id)));
+    }
+    let Some((devserver, record)) = state.devserver_feed.record_for_native_label(label) else {
+        return Ok(None);
+    };
+    if !native_close::eligible_terminal(&record) {
+        return Ok(None);
+    }
+    let conn = state
+        .devservers
+        .get(&devserver)
+        .ok_or("window owner disconnected")?;
+    devserver::claim_native_terminal(&conn, &record, &state.native_closes.identity(label)).await
+}
+
 /// Close-cascade tail. The SPA
 /// invokes this when the last tab and then the last empty pane of a
 /// workspace window are closed: close the window, and -- only if this
@@ -4761,18 +4811,27 @@ async fn request_close_window(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
 ) -> Result<(), String> {
-    if window.label().starts_with("lib-") {
+    if window.label().starts_with("lib-") || window.label().starts_with("control-terminal-") {
         let label = window.label().to_string();
         let reading_app = app.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let _ = send.send(serve::read_page(&reading_app, &label));
+            let page = serve::read_page(&reading_app, &label);
+            if label.starts_with("control-terminal-") || page == serve::PageReading::Connecting {
+                crate::native_close::request_without_page(&reading_app, &label, page);
+                let _ = send.send(None);
+            } else {
+                let _ = send.send(Some(page));
+            }
         })
         .map_err(err)?;
-        let page = receive
+        match receive
             .await
-            .map_err(|_| "the main-thread page reading was dropped".to_string())?;
-        close_window_with_page(app, window, Some(page)).await
+            .map_err(|_| "the main-thread page reading was dropped".to_string())?
+        {
+            Some(page) => close_window_with_page(app, window, Some(page)).await,
+            None => Ok(()),
+        }
     } else {
         close_window_with_page(app, window, None).await
     }
@@ -5664,6 +5723,9 @@ fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         request_close_window,
         hide_window_from_close_confirm,
         close_window_refusal,
+        prepare_window_close,
+        answer_window_close,
+        native_terminal_state,
         abandon_devserver_for_window,
         reconnect_devserver_for_window,
         show_computers_for_window,
@@ -6460,6 +6522,10 @@ fn main() {
                 use std::sync::atomic::Ordering;
                 if state_for_exit.quit_confirmed.load(Ordering::SeqCst) {
                     return; // user already confirmed; let the exit run
+                }
+                if state_for_exit.native_closes.closing() {
+                    api.prevent_exit();
+                    return;
                 }
                 let open = _app
                     .webview_windows()
@@ -8165,10 +8231,7 @@ fn close_spa_or_native_window(app: &tauri::AppHandle, window: tauri::WebviewWind
         // page before the close runs does not discard the record.
         let page = serve::read_page(app, window.label());
         if page == serve::PageReading::Connecting {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = close_window_with_page(app, window, Some(page)).await;
-            });
+            crate::native_close::request_without_page(app, window.label(), page);
             return;
         }
         // macOS Cmd+W is tab-close; off-mac Ctrl+Alt+W is window-close (its
@@ -8618,6 +8681,7 @@ mod tests {
             hidden,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         // A is minimized, B closed, C shown, D buried with its webview alive
         // (a devserver window hidden mid-transfer), E hidden in an earlier
@@ -8697,6 +8761,7 @@ mod tests {
             hidden: true,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let workspace = chan_server::WindowKind::Workspace;
         let local = record("local", workspace, Some("/home/u/chan"));
@@ -10338,6 +10403,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         state.devserver_feed.register_windows(
             "ds-1".to_string(),
@@ -10440,6 +10506,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         state.devserver_feed.register_windows(
             "ds-1".to_string(),
@@ -10944,6 +11011,7 @@ mod tests {
                 hidden: false,
                 origin: chan_server::WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             }]
             .into(),
         ));
@@ -10985,6 +11053,7 @@ mod tests {
                 hidden: false,
                 origin: chan_server::WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             }]
             .into(),
         ));
@@ -11029,6 +11098,7 @@ mod tests {
                 hidden: false,
                 origin: chan_server::WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             }]
             .into(),
         ));
@@ -11152,6 +11222,7 @@ mod tests {
                 hidden: false,
                 origin: chan_server::WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             };
             state.devserver_feed.register_windows(
                 "ds-close".to_string(),
@@ -11841,6 +11912,7 @@ mod tests {
                 hidden: false,
                 origin: chan_server::WindowOrigin::Native,
                 start_terminal: false,
+                native_terminal: None,
             }]
             .into(),
         ));
@@ -11903,6 +11975,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let other = chan_server::WindowRecord {
             window_id: "other".into(),
@@ -15147,6 +15220,7 @@ mod tests {
                 connected: true,
                 holders: None,
                 active_transfer: false,
+                native_terminal: None,
                 control: tmux == Some(true),
                 tmux: tmux.map(|control| TmuxWindowMark {
                     connection: "conn-1".into(),

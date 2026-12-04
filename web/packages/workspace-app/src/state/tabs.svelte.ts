@@ -3097,6 +3097,11 @@ export function consumeLastMovedOutSession(): MovedOutTerminal | null {
   return v;
 }
 
+/// A close question must keep the moved session protected if it is cancelled.
+export function peekLastMovedOutSession(): MovedOutTerminal | null {
+  return lastMovedOut;
+}
+
 export function registerTerminalInputSink(tabId: string, sink: TerminalInputSink): () => void {
   terminalInputSinks.set(tabId, sink);
   return () => {

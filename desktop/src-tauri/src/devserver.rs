@@ -2334,6 +2334,121 @@ pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Re
     Ok(())
 }
 
+/// The existing move-out DELETE runs only after native close admission. Raw
+/// tenants use their own bearer; a gateway keeps its established authority.
+pub async fn prepare_window_move_close(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+    session: Option<&str>,
+) -> Result<(), String> {
+    let mut tenant = conn.clone();
+    if tenant.gateway.is_none() {
+        tenant.token.clone_from(&record.token);
+    }
+    let path = {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair("w", &record.window_id)
+            .append_pair("moved", "1");
+        if let Some(session) = session {
+            query.append_pair("session", session);
+        }
+        format!("{}/api/session?{}", record.prefix, query.finish())
+    };
+    let response = devserver_request(
+        &tenant,
+        reqwest::Method::DELETE,
+        &path,
+        None::<&()>,
+        "preserving moved terminal",
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(devserver_status_error(
+            conn,
+            response,
+            PerArmLabel {
+                gateway: "gateway terminal move",
+                raw: "terminal move",
+            },
+        )
+        .await);
+    }
+    Ok(())
+}
+
+/// Older hosts do not know this optional native exit protocol. Only an
+/// absent route (404/405) permits legacy opening; a new host's missing row is 410.
+pub async fn claim_native_terminal(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+    native_window: &str,
+) -> Result<Option<chan_server::NativeTerminalClaim>, String> {
+    let path = format!("/api/library/windows/{}/native-terminal", record.window_id);
+    let body =
+        serde_json::json!({ "library_id": record.library_id, "native_window": native_window });
+    let response = devserver_request(
+        conn,
+        reqwest::Method::POST,
+        &path,
+        Some(&body),
+        "claiming native terminal",
+    )
+    .await?;
+    if matches!(response.status().as_u16(), 404 | 405) {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(devserver_status_error(
+            conn,
+            response,
+            PerArmLabel {
+                gateway: "gateway native terminal claim",
+                raw: "native terminal claim",
+            },
+        )
+        .await);
+    }
+    response
+        .json()
+        .await
+        .map(Some)
+        .map_err(|error| format!("reading native terminal claim: {error}"))
+}
+
+pub async fn answer_native_terminal_exit(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+    claim: &chan_server::NativeTerminalClaim,
+    keep: bool,
+) -> Result<bool, String> {
+    let path = format!("/api/library/windows/{}/terminal-exit", record.window_id);
+    let body = serde_json::json!({ "library_id": record.library_id, "claim": claim, "keep": keep });
+    let response = devserver_request(
+        conn,
+        reqwest::Method::POST,
+        &path,
+        Some(&body),
+        "answering native terminal exit",
+    )
+    .await?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Ok(false);
+    }
+    if !response.status().is_success() {
+        return Err(devserver_status_error(
+            conn,
+            response,
+            PerArmLabel {
+                gateway: "gateway native terminal exit",
+                raw: "native terminal exit",
+            },
+        )
+        .await);
+    }
+    Ok(true)
+}
+
 /// The `DELETE` URL for unmounting a workspace tenant. The server route is
 /// an axum wildcard, so `prefix` (an absolute route path like
 /// `/api/notes-1a2b3c`) is appended verbatim after the collection path.
@@ -3926,6 +4041,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::default(),
             start_terminal: false,
+            native_terminal: None,
         }
     }
 
@@ -4144,6 +4260,109 @@ mod tests {
         body: impl Into<String>,
     ) -> (axum::http::StatusCode, String) {
         (status, body.into())
+    }
+
+    #[tokio::test]
+    async fn native_terminal_exit_requests_use_raw_and_gateway_authority() {
+        use axum::http::{Method, StatusCode};
+        let record: chan_server::WindowRecord = serde_json::from_value(serde_json::json!({
+            "window_id": "w-native", "library_id": "lib-remote", "kind": "terminal",
+            "title": "Terminal Window 1", "ordinal": 1, "prefix": "/terminal",
+            "token": "tenant-token", "persisted": true, "connected": true,
+        }))
+        .unwrap();
+        let claim = chan_server::NativeTerminalClaim {
+            native_window: "surface".into(),
+            active: None,
+            kept: false,
+            pending: Some(chan_server::NativeTerminalExit {
+                session: "old-shell".into(),
+                generation: 9,
+            }),
+        };
+        for gateway in [false, true] {
+            let server = MockManagementServer::start(vec![
+                mock_response(StatusCode::OK, serde_json::to_string(&claim).unwrap()),
+                mock_response(StatusCode::NO_CONTENT, ""),
+                mock_response(StatusCode::CONFLICT, "stale"),
+                mock_response(StatusCode::NO_CONTENT, ""),
+                mock_response(StatusCode::NOT_FOUND, "old owner"),
+                mock_response(StatusCode::SERVICE_UNAVAILABLE, "owner unavailable"),
+            ])
+            .await;
+            let conn = if gateway {
+                server.gateway_conn()
+            } else {
+                server.raw_conn()
+            };
+            assert_eq!(
+                claim_native_terminal(&conn, &record, "surface")
+                    .await
+                    .unwrap(),
+                Some(claim.clone())
+            );
+            assert!(answer_native_terminal_exit(&conn, &record, &claim, true)
+                .await
+                .unwrap());
+            assert!(!answer_native_terminal_exit(&conn, &record, &claim, false)
+                .await
+                .unwrap());
+            prepare_window_move_close(&conn, &record, Some("moved shell"))
+                .await
+                .unwrap();
+            assert!(claim_native_terminal(&conn, &record, "surface")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(claim_native_terminal(&conn, &record, "surface")
+                .await
+                .is_err());
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 6);
+            for (i, request) in requests.iter().enumerate() {
+                let (method, path, body) = match i {
+                    1 | 2 => (
+                        Method::POST,
+                        "/api/library/windows/w-native/terminal-exit",
+                        Some(
+                            serde_json::json!({ "library_id": "lib-remote", "claim": claim, "keep": i == 1 }),
+                        ),
+                    ),
+                    3 => (
+                        Method::DELETE,
+                        "/terminal/api/session?w=w-native&moved=1&session=moved+shell",
+                        None,
+                    ),
+                    _ => (
+                        Method::POST,
+                        "/api/library/windows/w-native/native-terminal",
+                        Some(
+                            serde_json::json!({ "library_id": "lib-remote", "native_window": "surface" }),
+                        ),
+                    ),
+                };
+                if gateway {
+                    assert_gateway_request(
+                        request,
+                        method,
+                        path,
+                        body,
+                        "__Host-devserver_gate=opaque; __Host-devserver_csrf=csrf-1",
+                        Some("csrf-1"),
+                    );
+                } else if i == 3 {
+                    assert_request_shape(request, method, path, body);
+                    assert_eq!(
+                        request.headers[axum::http::header::AUTHORIZATION],
+                        "Bearer tenant-token"
+                    );
+                    assert!(request.headers.get(axum::http::header::COOKIE).is_none());
+                } else {
+                    assert_raw_request(request, method, path, body);
+                }
+            }
+            server.assert_responses_drained();
+        }
     }
 
     #[tokio::test]

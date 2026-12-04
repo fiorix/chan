@@ -147,6 +147,9 @@ import {
 } from "./transfers.svelte";
 import {
   isTauriDesktop,
+  nativeTerminalState,
+  isManagedNativeCloseSurface,
+  supportsNativeWindowClose,
   openReverseTunnel,
   requestCloseWindow,
   returnMobileToComputersIfSupported,
@@ -154,6 +157,7 @@ import {
   runDesktopUpload,
   writeClipboardText,
 } from "../api/desktop";
+import { retainedTerminalLayout } from "./nativeTerminalLayout";
 import { closeCurrentLibraryWindow } from "../api/libraryCommand";
 import { hostRunsTransfer } from "../api/nativeVocabulary";
 import {
@@ -2966,14 +2970,20 @@ async function restoreBootLayout(
   fresh: boolean,
   fromHash: SerNode | null,
   cliReloadBits: number[] | null,
+  retainedExit = false,
 ): Promise<{ source: "hash" | "blob" | "snapshot" | null; remote: SessionPayload | null }> {
   sessionLoadFoundBlob = false;
   const ownReload = !fresh && readAndConsumeOwnReload();
   const rosterRead = fresh ? Promise.resolve([]) : readWindowRoster();
-  const remote = fresh ? null : ((await api.getSession()) as SessionPayload | null);
+  let remote = fresh ? null : ((await api.getSession()) as SessionPayload | null);
   const roster = await rosterRead;
   sessionLoadFoundBlob = remote !== null;
-  const reloadLayout = fresh ? null : readLayoutReloadSnapshot();
+  let reloadLayout = fresh ? null : readLayoutReloadSnapshot();
+  if (retainedExit) {
+    if (fromHash) fromHash = retainedTerminalLayout(fromHash, true);
+    if (remote?.layout) remote = { ...remote, layout: retainedTerminalLayout(remote.layout, true) };
+    if (reloadLayout) reloadLayout = retainedTerminalLayout(reloadLayout, true);
+  }
   if (fromHash && (ownReload || !remote)) {
     const restoring = restoreLayout(fromHash, { layouts: [reloadLayout, remote?.layout ?? null], roster }, cliReloadBits);
     if (cliReloadBits) persistRestoredCliReloadBits();
@@ -3030,7 +3040,23 @@ function mintedWithoutSeed(): boolean {
   }
 }
 
+let nativeCloseManaged = false;
+export function usesNativeWindowClose(): boolean { return nativeCloseManaged; }
+let nativeExitRetained = false;
+export function retainNativeTerminalExit(): void { nativeExitRetained = true; }
+
 async function bootstrapStandalone(): Promise<void> {
+  // Until the owner answers, an empty boot must not replace its saved layout.
+  bootstrapHydrated = false;
+  try {
+    nativeExitRetained = !!(await nativeTerminalState())?.pending;
+  } catch (error) {
+    ui.status = `terminal state unavailable: ${String(error)}`;
+    ui.statusKind = "persistent";
+    // Keep the page and saved layout intact. Reload/reconnect may retry once
+    // the owner can say whether its previous shell still exists.
+    return;
+  }
   // `terminalOnly` means terminals and nothing else -- the narrow command
   // set, the Control chrome, the close-when-empty rule. A window whose
   // tenant serves files is not that: it also browses and edits.
@@ -3073,7 +3099,7 @@ async function bootstrapStandalone(): Promise<void> {
       ui.statusKind = "persistent";
     }
   }
-  bootstrapHydrated = false;
+  let restoredLayout = false;
   try {
     // The fresh-window marker and the layout hash both apply here: a
     // standalone window may be opened fresh (empty pane) or restored from
@@ -3082,7 +3108,8 @@ async function bootstrapStandalone(): Promise<void> {
     const fromHash = fresh ? null : readLayoutHash();
     const cliReloadBits = readAndConsumeCliReloadBits(fresh);
     try {
-      const { source } = await restoreBootLayout(fresh, fromHash, cliReloadBits);
+      const { source } = await restoreBootLayout(fresh, fromHash, cliReloadBits, nativeExitRetained);
+      restoredLayout = source !== null;
       if (windowCaps.files && !fresh) {
         applyTreeExpandedReloadSnapshot();
         restoreTransfers(fileOps.downloadRetry);
@@ -3125,7 +3152,7 @@ async function bootstrapStandalone(): Promise<void> {
   // its content is the frame parked for its first `/ws` attach, so seeding a
   // terminal here would put one beside a tab the user never asked to sit next
   // to it. The frame has already been requested by the time the socket is up.
-  if (!hasAnyTab() && !mintedWithoutSeed()) {
+  if (!hasAnyTab() && !mintedWithoutSeed() && !nativeExitRetained && !restoredLayout) {
     openTerminalInActivePane({});
   }
   // Self-heal. Delivery is take-once and unacknowledged: `ws.rs` removes every
@@ -3135,7 +3162,7 @@ async function bootstrapStandalone(): Promise<void> {
   // waits for a first tab. If nothing has arrived shortly after the socket is
   // up, fall back to the terminal, which is exactly what this window would
   // have done before. Never fires on the happy path: by then a tab exists.
-  if (mintedWithoutSeed()) {
+  if (mintedWithoutSeed() && !nativeExitRetained && !restoredLayout) {
     window.setTimeout(() => {
       if (!hasAnyTab()) openTerminalInActivePane({});
     }, ROUTED_SEED_FALLBACK_MS);
@@ -3197,6 +3224,7 @@ async function openRoutedWindowTab(frame: {
 }
 
 export async function bootstrap(): Promise<void> {
+  nativeCloseManaged = await supportsNativeWindowClose();
   if (!windowCaps.workspace) {
     await bootstrapStandalone();
     return;
@@ -4279,7 +4307,7 @@ function serializeSession(): SessionPayload | null {
   // deleted and the window leaves nothing in `cs window list`.
   if (isSessionDiscarded()) return null;
   const layout = serializeLayout({ terminalSessions: true });
-  if (!layout) return null;
+  if (!layout) return nativeCloseManaged ? { layout: { k: "l", t: [] } } : null;
   // Durable (file / graph / browser) content OR a terminal carrying a live
   // server session to RE-ATTACH (a `tsid`): persist WITH the session ids, so a
   // close->reopen, or a chan-desktop disconnect->reconnect that re-creates the
@@ -4646,6 +4674,13 @@ async function applyRemoteSessionBlob(): Promise<void> {
   const framesAsked = sessionPeerFrames;
   const askedLayout = JSON.stringify(serializeSession());
   const fetched = await api.getSession();
+  if (nativeExitRetained) {
+    nativeExitRetained = !!(await nativeTerminalState())?.pending;
+    if (nativeExitRetained && (fetched as SessionPayload | null)?.layout) {
+      const payload = fetched as SessionPayload;
+      payload.layout = retainedTerminalLayout(payload.layout!, false);
+    }
+  }
   // A write or a local change made while the GET is out is newer than the
   // blob it answers with, so the blob is dropped and the read taken again.
   if (sessionWrite || sessionSaveSeq !== asked || JSON.stringify(serializeSession()) !== askedLayout) {
@@ -4782,20 +4817,24 @@ export function discardWindowSession(opts?: {
 /// is hung, and an empty window must not stay open on it.
 const MOVE_OUT_DELETE_WAIT_MS = 3_000;
 
-/// Discard and close this desktop window now that it holds no tab.
+/// Ask native admission before discarding an emptied desktop window.
 ///
 /// The host's close discards the window and reaps every terminal session still
 /// bound to it. After a cross-window move the moved session is bound here
 /// until the target window's attach rebinds it, so the close must not reach
 /// the host before the move-out DELETE has told the server which session
 /// moved out; racing it killed the shell the user had just dropped elsewhere.
-/// A DELETE that fails, or is still out after `MOVE_OUT_DELETE_WAIT_MS`, still
-/// lets the window close, because a window never sits empty. A plain discard
-/// has nothing to protect and closes at once.
+/// Older hosts wait at most `MOVE_OUT_DELETE_WAIT_MS` for that DELETE; modern
+/// native admission keeps its pending question and performs owner cleanup
+/// only after acceptance. A Cancel retains the empty pane and move marker.
 export async function closeEmptiedWindow(opts: {
   movedOut: MovedOutTerminal | null;
   discard?: typeof discardWindowSession;
 }): Promise<void> {
+  if (isManagedNativeCloseSurface()) {
+    const { requestNativeWindowClose } = await import("./closeConfirm.svelte");
+    if (await requestNativeWindowClose({ moved: opts.movedOut ? { session: opts.movedOut.session ?? null } : null })) return;
+  }
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({
     reap: opts.movedOut === null,

@@ -490,6 +490,14 @@ fn build_launcher_router(
         )
         .route("/api/library/windows/{window_id}/close", window_close)
         .route(
+            "/api/library/windows/{window_id}/native-terminal",
+            post(handle_claim_native_terminal),
+        )
+        .route(
+            "/api/library/windows/{window_id}/terminal-exit",
+            post(handle_answer_native_terminal_exit),
+        )
+        .route(
             "/api/library/windows/{window_id}/label",
             put(handle_set_library_window_label),
         )
@@ -1868,6 +1876,64 @@ async fn handle_discard_library_window(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimNativeTerminal {
+    library_id: String,
+    native_window: String,
+}
+
+/// A native surface claims its own host's ordinary terminal row before its
+/// page can spawn. Missing rows are 410, distinct from an older server's 404.
+async fn handle_claim_native_terminal(
+    Host(host): Host,
+    AxumPath(window_id): AxumPath<String>,
+    Json(req): Json<ClaimNativeTerminal>,
+) -> Response {
+    let Some(registry) = host.window_registry() else {
+        return crate::error::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "window registry unavailable".into(),
+        );
+    };
+    if req.library_id != host.library_id()
+        || !registry
+            .snapshot()
+            .iter()
+            .any(|row| row.window_id == window_id)
+    {
+        return crate::error::err(
+            StatusCode::GONE,
+            "native terminal window no longer exists".into(),
+        );
+    }
+    match host.claim_native_terminal(&window_id, &req.native_window) {
+        Ok(claim) => Json(claim).into_response(),
+        Err(error) => crate::error::err(StatusCode::CONFLICT, error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnswerNativeTerminalExit {
+    library_id: String,
+    claim: chan_library::windows::NativeTerminalClaim,
+    keep: bool,
+}
+
+async fn handle_answer_native_terminal_exit(
+    Host(host): Host,
+    AxumPath(window_id): AxumPath<String>,
+    Json(req): Json<AnswerNativeTerminalExit>,
+) -> Response {
+    if req.library_id != host.library_id() {
+        return crate::error::err(StatusCode::CONFLICT, "native terminal owner changed".into());
+    }
+    match host.answer_native_terminal_exit(&window_id, &req.claim, req.keep) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => crate::error::err(StatusCode::CONFLICT, "native terminal exit changed".into()),
+        Err(error) => crate::error::err(StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
     }
 }
 
@@ -7479,6 +7545,7 @@ mod window_op_route_tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         })));
         let router = launcher_router(host, None, None);
 
@@ -7545,6 +7612,7 @@ mod window_op_route_tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         })));
         let received = tokio::spawn(async move {
             let Some(DesktopWindowOp::SetWindowLabel { id, label, reply }) = rx.recv().await else {
@@ -9161,6 +9229,211 @@ mod refusal_envelopes {
     }
 
     #[tokio::test]
+    async fn native_terminal_claim_route_checks_owner_kind_and_registry_availability() {
+        use chan_library::windows::{WindowKind, WindowOrigin};
+        let (_dir, host) = window_host(true);
+        let registry = host.window_registry().unwrap();
+        let terminal = registry.create(WindowKind::Terminal, None);
+        let workspace = registry.create(WindowKind::Workspace, Some("/notes".into()));
+        let browser =
+            registry.create_with_origin(WindowKind::Terminal, None, WindowOrigin::Browser);
+        let hidden = registry.create(WindowKind::Terminal, None);
+        registry.set_hidden(&hidden.window_id, true);
+        let app = launcher_router(host.clone(), None, None);
+        let path = |window: &str| format!("/api/library/windows/{window}/native-terminal");
+        let body = serde_json::json!({"library_id":"local","native_window":"native-1"});
+        let response = send(&app, "POST", &path(&terminal.window_id), Some(body.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let claim: chan_library::windows::NativeTerminalClaim =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(claim.native_window, "native-1");
+        assert!(claim.pending.is_none());
+        for window in [&workspace.window_id, &browser.window_id, &hidden.window_id] {
+            assert_refusal(
+                send(&app, "POST", &path(window), Some(body.clone())).await,
+                StatusCode::CONFLICT,
+                "config: native terminal window is no longer shown",
+            )
+            .await;
+        }
+        for (window, library) in [
+            (&terminal.window_id, "another-host"),
+            (&"missing".to_string(), "local"),
+        ] {
+            assert_refusal(
+                send(
+                    &app,
+                    "POST",
+                    &path(window),
+                    Some(serde_json::json!({"library_id":library,"native_window":"native-2"})),
+                )
+                .await,
+                StatusCode::GONE,
+                "native terminal window no longer exists",
+            )
+            .await;
+        }
+        assert_eq!(
+            registry
+                .snapshot()
+                .iter()
+                .find(|row| row.window_id == terminal.window_id)
+                .unwrap()
+                .native_terminal
+                .as_ref(),
+            Some(&claim)
+        );
+        let (_dir, unavailable) = window_host(false);
+        let unavailable = launcher_router(unavailable, None, None);
+        assert_refusal(
+            send(&unavailable, "POST", &path(&terminal.window_id), Some(body)).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "window registry unavailable",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn native_terminal_exit_route_keeps_pending_across_owner_failure_and_rejects_stale_answers(
+    ) {
+        use chan_library::windows::{NativeTerminalExit, WindowKind};
+        let (_dir, host) = window_host(true);
+        let registry = host.window_registry().unwrap();
+        let row = registry.create(WindowKind::Terminal, None);
+        registry
+            .claim_native_terminal(&row.window_id, "native-1")
+            .unwrap();
+        registry.set_native_terminal_session(
+            &row.window_id,
+            Some(NativeTerminalExit {
+                session: "ended".into(),
+                generation: 7,
+            }),
+        );
+        registry.defer_terminal_exit(
+            &row.window_id,
+            NativeTerminalExit {
+                session: "ended".into(),
+                generation: 7,
+            },
+        );
+        let claim = registry.snapshot()[0].native_terminal.clone().unwrap();
+        let app = launcher_router(host.clone(), None, None);
+        let path = format!("/api/library/windows/{}/terminal-exit", row.window_id);
+        assert_refusal(
+            send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({"library_id":"local","claim":claim,"keep":false})),
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config: terminal tenant unavailable",
+        )
+        .await;
+        assert_eq!(
+            registry.snapshot()[0].native_terminal.as_ref(),
+            Some(&claim)
+        );
+        assert_refusal(
+            send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({"library_id":"another-host","claim":claim,"keep":false})),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            "native terminal owner changed",
+        )
+        .await;
+        // Mounting starts the real tenant runtime; run this route case only in
+        // the isolated guest, alongside the terminal lifecycle tests.
+        let mut config = tenant_config("127.0.0.1:0".parse().unwrap(), "/terminal");
+        config.no_token = true;
+        host.open_terminal_session(config, None, None)
+            .await
+            .unwrap();
+        registry
+            .claim_native_terminal(&row.window_id, "native-2")
+            .unwrap();
+        for keep in [false, true] {
+            assert_refusal(
+                send(
+                    &app,
+                    "POST",
+                    &path,
+                    Some(serde_json::json!({"library_id":"local","claim":claim,"keep":keep})),
+                )
+                .await,
+                StatusCode::CONFLICT,
+                "native terminal exit changed",
+            )
+            .await;
+        }
+        let current = registry.snapshot()[0].native_terminal.clone().unwrap();
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({"library_id":"local","claim":current,"keep":true}))
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            registry.snapshot()[0]
+                .native_terminal
+                .as_ref()
+                .unwrap()
+                .kept
+        );
+        assert_refusal(
+            send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({"library_id":"local","claim":current,"keep":false})),
+            )
+            .await,
+            StatusCode::CONFLICT,
+            "native terminal exit changed",
+        )
+        .await;
+        registry.set_native_terminal_session(
+            &row.window_id,
+            Some(NativeTerminalExit {
+                session: "new-work".into(),
+                generation: 8,
+            }),
+        );
+        registry.defer_terminal_exit(
+            &row.window_id,
+            NativeTerminalExit {
+                session: "new-work".into(),
+                generation: 8,
+            },
+        );
+        let current = registry.snapshot()[0].native_terminal.clone().unwrap();
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({"library_id":"local","claim":current,"keep":false}))
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[tokio::test]
     async fn window_discard_missing() {
         let (_dir, host) = window_host(true);
         let app = launcher_router(host, None, None);
@@ -10434,6 +10707,7 @@ mod phone_launcher_policy_tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         })));
         let cell = Arc::new(OnceLock::new());
         cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap())

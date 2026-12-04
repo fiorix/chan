@@ -9494,6 +9494,7 @@ mod tests {
             hidden: false,
             origin: crate::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

@@ -471,6 +471,7 @@ async fn handle_create_window(
         hidden: false,
         origin: req.origin,
         start_terminal: req.start_terminal,
+        native_terminal: None,
     };
     windows.push(record.clone());
     Json(record)
@@ -581,6 +582,7 @@ async fn spawn_mock_gateway(
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         },
         WindowRecord {
             window_id: "w-hidden".into(),
@@ -601,6 +603,7 @@ async fn spawn_mock_gateway(
             hidden: true,
             origin: WindowOrigin::Native,
             start_terminal: true,
+            native_terminal: None,
         },
     ];
     let state = MockGatewayState {

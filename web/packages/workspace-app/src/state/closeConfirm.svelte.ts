@@ -1,30 +1,28 @@
-// The desktop red-dot close-confirm state. When the OS close button is pressed
-// on a live workspace/terminal window, the host prevents the close and evals an
-// `app.window.confirmClose` into the webview; the SPA opens a 3-way Hide / Close
-// / Cancel overlay off this state. A promise-returning module mirroring
-// `draftCloseState` / `resolveDraftClose`: the overlay's buttons resolve the
-// choice, and a second open resolves the prior prompt as a cancel (the window
-// stayed open, so the earlier ask is moot). The asks the prompt's Hide and
-// Close make of the desktop live here too: every other way the page hides or
-// closes its window makes the same ask, and each first writes the tabs'
-// unsaved input to the recovery buffer. The desktop refuses to hide or close
-// chan's last shown window while terminals would end with it; the prompt then
-// stays up and shows why.
+// Managed desktop closes prepare a native decision before any discard. The
+// page supplies occupancy; native code supplies actual visibility, identity
+// and process-owned sessions. Older hosts keep the Hide / Close / Cancel flow.
 
 import {
   closeWindowRefusal,
+  prepareNativeWindowClose,
+  isManagedNativeCloseSurface,
+  answerNativeWindowClose,
+  type NativeCloseDecision,
+  type MovedNativeTerminal,
   hideWindowFromCloseConfirm,
   isTauriDesktop,
   requestCloseWindow,
 } from "../api/desktop";
-import { recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
+import { discardWindowSessionLocal, retainNativeTerminalExit, recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
-import { flushEditsToRecovery } from "./tabs.svelte";
+import { allPaneTabs, consumeLastMovedOutSession, flushEditsToRecovery, layout, peekLastMovedOutSession } from "./tabs.svelte";
 
 export type CloseConfirmChoice = "hide" | "close" | "cancel";
 
 export const closeConfirmState = $state<{
   open: boolean;
+  native: NativeCloseDecision | null;
+  moved: MovedNativeTerminal | null;
   resolve: ((choice: CloseConfirmChoice) => void) | null;
   /// Why the desktop refused the choice just made, shown on the prompt
   /// until it closes; `null` while nothing was refused.
@@ -34,6 +32,8 @@ export const closeConfirmState = $state<{
   coveredAtOpen: boolean;
 }>({
   open: false,
+  native: null,
+  moved: null,
   resolve: null,
   refusal: null,
   outageEpochAtOpen: 0,
@@ -44,15 +44,104 @@ export const closeConfirmState = $state<{
 /// Cancel. A pending prompt from an earlier red-dot resolves as "cancel" first
 /// so it never leaks its resolver (the window is still open, so cancel is the
 /// truthful outcome for the superseded ask).
-export function uiCloseConfirm(): Promise<CloseConfirmChoice> {
+function openConfirm(native: NativeCloseDecision | null, moved: MovedNativeTerminal | null): Promise<CloseConfirmChoice> {
   return new Promise((resolve) => {
     closeConfirmState.resolve?.("cancel");
     closeConfirmState.resolve = resolve;
+    closeConfirmState.native = native;
+    closeConfirmState.moved = moved;
     closeConfirmState.refusal = null;
     closeConfirmState.outageEpochAtOpen = connectionHealth.outageEpoch;
     closeConfirmState.coveredAtOpen = ui.disconnectBlocking;
     closeConfirmState.open = true;
   });
+}
+
+/// Focus and titles do not change the answer's occupancy. A replacement tab,
+/// shell generation, pane, outage or cover does, on both Keep and Close.
+export function nativeCloseOccupancy(): string {
+  return JSON.stringify({
+    root: layout.rootId,
+    panes: Object.values(layout.nodes).map((node) => node.kind === "leaf"
+      ? [node.id, allPaneTabs(node).map((tab) => tab.kind === "terminal"
+        ? [tab.id, tab.kind, tab.terminalSessionId, tab.keyboardProtocolGeneration]
+        : [tab.id, tab.kind])]
+      : [node.id, node.kind]),
+    outage: connectionHealth.outageEpoch,
+    covered: ui.disconnectBlocking,
+  });
+}
+
+export async function uiCloseConfirm(): Promise<CloseConfirmChoice> {
+  if (!isManagedNativeCloseSurface()) return openConfirm(null, null);
+  try {
+    const native = await prepareNativeWindowClose(nativeCloseOccupancy());
+    const moved = peekLastMovedOutSession();
+    return await openConfirm(native, native && moved ? { session: moved.session } : null);
+  } catch (error) {
+    setTransientStatus(`close unavailable: ${String(error)}`);
+    return "cancel";
+  }
+}
+
+/// Handle an explicit/empty close or the owning host's terminal exit. True
+/// means the native protocol handled the request, including a safe refusal.
+/// An older host returns false and keeps its existing close flow.
+export async function requestNativeWindowClose(options: {
+  terminalExit?: boolean;
+  moved?: MovedNativeTerminal | null;
+} = {}): Promise<boolean> {
+  if (!isManagedNativeCloseSurface()) return false;
+  if (closeConfirmState.open && closeConfirmState.native) return true;
+  try {
+    const movedOut = peekLastMovedOutSession();
+    const moved = options.moved ?? (movedOut ? { session: movedOut.session ?? null } : null);
+    const native = await prepareNativeWindowClose(nativeCloseOccupancy(), options.terminalExit);
+    if (!native) return false;
+    if (options.terminalExit) retainNativeTerminalExit();
+    const hasOtherContent = Object.values(layout.nodes).some((node) =>
+      node.kind === "leaf" && allPaneTabs(node).some((tab) => tab.kind !== "terminal"));
+    if (options.terminalExit && hasOtherContent) {
+      await answerNativeWindowClose(native.id, nativeCloseOccupancy(), false);
+    } else if (native.last_shown) {
+      await openConfirm(native, moved);
+    } else {
+      flushEditsToRecovery();
+      const answer = await answerNativeWindowClose(native.id, nativeCloseOccupancy(), true, moved);
+      if (answer === "closed") {
+        consumeLastMovedOutSession();
+        discardWindowSessionLocal();
+      }
+      else if (answer === "stale") setTransientStatus("Window changed; close it again to confirm.");
+    }
+    return true;
+  } catch (error) {
+    recoverFailedWindowClose(String(error));
+    return true;
+  }
+}
+
+/// The modal consumes its prepared decision once. A stale answer closes the
+/// question without discarding; another gesture or exit feed asks afresh.
+export async function answerCloseConfirm(close: boolean): Promise<boolean> {
+  const native = closeConfirmState.native;
+  if (!native) return false;
+  const prompt = closeConfirmState.resolve;
+  if (close) flushEditsToRecovery();
+  try {
+    const answer = await answerNativeWindowClose(native.id, nativeCloseOccupancy(), close, closeConfirmState.moved);
+    if (answer === "closed") {
+      consumeLastMovedOutSession();
+      discardWindowSessionLocal();
+    }
+    if (closeConfirmState.resolve !== prompt) return true;
+    resolveCloseConfirm(answer === "closed" ? "close" : "cancel");
+    if (answer === "stale") setTransientStatus("Window changed; close it again to confirm.");
+  } catch (error) {
+    if (closeConfirmState.resolve === prompt) resolveCloseConfirm("cancel");
+    recoverFailedWindowClose(String(error));
+  }
+  return true;
 }
 
 /// Close the overlay and resolve the pending prompt with the chosen action.
@@ -61,6 +150,8 @@ export function resolveCloseConfirm(choice: CloseConfirmChoice): void {
   const r = closeConfirmState.resolve;
   closeConfirmState.resolve = null;
   closeConfirmState.open = false;
+  closeConfirmState.native = null;
+  closeConfirmState.moved = null;
   closeConfirmState.refusal = null;
   r?.(choice);
 }
@@ -86,22 +177,10 @@ export async function flushAndHideWindow(): Promise<string | null> {
   return refusal;
 }
 
-/// Write every tab's unsaved input to its recovery buffer, then ask the
-/// desktop to close this window. The close-window command, the red dot's
-/// ways to close and the command deck's row all close through here. With
-/// `discard` the close also discards the window's session, which reaps its
-/// terminals, and the desktop is asked first whether it refuses the close:
-/// it does for chan's last shown window while terminals would end with
-/// chan. A refusal discards and closes nothing, goes to the status bar and
-/// is what this resolves with; `stillWanted` answering false once the
-/// desktop has answered (a prompt cancelled meanwhile) also leaves the
-/// window as it is. The discard waits for the answer because it cannot be
-/// taken back. Without `discard` the caller has discarded already and the
-/// close is not asked about: the red dot on a window with no tab or under a
-/// reconnecting cover with no open watcher. A window whose last tab has closed closes through
-/// `closeEmptiedWindow` instead, each tab's own close having committed its
-/// input or, under force, dropped it. This helper waits for the native close's
-/// answer and recovers a failure; terminals that ended stay ended.
+/// Save unsaved input and ask native admission before discarding. Older hosts
+/// keep the existing refusal check and caller-owned discard. A cancelled or
+/// superseded legacy prompt leaves the window alone; native answers recheck
+/// the page's occupancy and the host's current consequence themselves.
 export async function flushAndCloseWindow(options?: {
   /// The caller's discard of the window's session (`discardWindowSession`
   /// with its options), run only once the desktop has not refused.
@@ -109,6 +188,7 @@ export async function flushAndCloseWindow(options?: {
   stillWanted?: () => boolean;
 }): Promise<string | null> {
   flushEditsToRecovery();
+  if (isManagedNativeCloseSurface() && await requestNativeWindowClose()) return null;
   if (options) {
     const refusal = await closeWindowRefusal();
     if (options.stillWanted && !options.stillWanted()) return null;

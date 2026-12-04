@@ -1,14 +1,8 @@
-//! The last shown window guard.
+//! Actual native visibility and live process-owned terminal counts.
 //!
-//! Tauri requests an exit when chan's last native window is destroyed, and
-//! the exit handler then runs the clean shutdown, which ends every terminal
-//! session the process holds: the hidden windows' shells die with it. So a
-//! gesture that would take away chan's last shown window is refused while a
-//! terminal session that would end with the process is alive. The hide
-//! gestures (`cs window hide`, the launcher's Hide, the close prompt's Hide)
-//! and the close gestures (`cs window rm`, the launcher's Close, the close
-//! prompt's Close) all ask [`check`], which reads the running desktop, and
-//! [`refusal`] is the one rule they answer by.
+//! Hide and older callers use the refusal rule; managed native closes use
+//! the same reading to prepare and recheck a Close and Quit decision before
+//! any discard. Hidden, buried and About surfaces do not keep a shown window.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -76,8 +70,13 @@ pub(crate) fn refusal(gesture: Gesture, reading: &Reading) -> Option<String> {
 pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Vec<String> {
     let gone = put_away(state);
     app.webview_windows()
-        .into_keys()
-        .filter(|label| keeps_chan_running(label) && !gone.contains(label))
+        .into_iter()
+        .filter(|(label, window)| {
+            keeps_chan_running(label)
+                && !gone.contains(label)
+                && window.is_visible().unwrap_or(false)
+        })
+        .map(|(label, _)| label)
         .collect()
 }
 
@@ -97,6 +96,33 @@ pub(crate) fn put_away(state: &AppState) -> HashSet<String> {
 
 fn keeps_chan_running(label: &str) -> bool {
     crate::serve::is_workspace_webview_label(label) || label.starts_with("control-terminal-")
+}
+
+/// Current close consequence from actual native visibility. A minimized
+/// window still counts as shown; a buried or natively hidden window does not.
+pub(crate) fn read_close<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    label: &str,
+) -> Option<Reading> {
+    let shown = shown_windows(app, state);
+    if !shown.iter().any(|shown| shown == label) {
+        return None;
+    }
+    let (live, own) = state
+        .embedded()
+        .map(|embedded| {
+            (
+                embedded.live_terminal_sessions(),
+                own_sessions(state, embedded, label),
+            )
+        })
+        .unwrap_or((0, 0));
+    Some(Reading {
+        others_shown: shown.len() - 1,
+        live,
+        own,
+    })
 }
 
 /// Ask the rule about `gesture` on the native window `label`, reading the

@@ -314,6 +314,16 @@ pub(crate) static LAUNCHER: RouteTable = &[
         NonOwner,
     ),
     (Post, "/api/library/windows/{window_id}/close", NonOwner),
+    (
+        Post,
+        "/api/library/windows/{window_id}/native-terminal",
+        NonOwner,
+    ),
+    (
+        Post,
+        "/api/library/windows/{window_id}/terminal-exit",
+        NonOwner,
+    ),
     (Put, "/api/library/windows/{window_id}/label", NonOwner),
     (
         Post,

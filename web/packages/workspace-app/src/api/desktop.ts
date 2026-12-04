@@ -586,6 +586,53 @@ export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; 
   }
 }
 
+export type NativeCloseDecision = {
+  id: string;
+  last_shown: boolean;
+  other_sessions: number;
+  terminal_exit: boolean;
+};
+export type NativeTerminalClaim = {
+  native_window: string;
+  pending?: { session: string; generation: number };
+  kept?: boolean;
+};
+export type MovedNativeTerminal = { session: string | null };
+
+/// Only managed multi-window desktop surfaces use the decision protocol.
+/// Vocabulary absence preserves older desktop and single-webview mobile behavior.
+export function isManagedNativeCloseSurface(): boolean {
+  if (!isTauriDesktop()) return false;
+  const label = tauriLabels().windowLabel;
+  return !!label && (label.startsWith("local::") || label.startsWith("lib-") || label.startsWith("control-terminal-"));
+}
+
+export async function supportsNativeWindowClose(): Promise<boolean> {
+  if (!isManagedNativeCloseSurface()) return false;
+  return (await hostVocabulary())?.has("prepare_window_close") ?? false;
+}
+
+export async function prepareNativeWindowClose(occupancy: string, terminalExit = false): Promise<NativeCloseDecision | null> {
+  if (!(await supportsNativeWindowClose())) return null;
+  return tauriInvoke<NativeCloseDecision | null>("prepare_window_close", { occupancy, terminalExit });
+}
+
+export async function answerNativeWindowClose(
+  decision: string,
+  occupancy: string,
+  close: boolean,
+  moved: MovedNativeTerminal | null = null,
+): Promise<"closed" | "kept" | "stale"> {
+  return tauriInvoke("answer_window_close", { decision, occupancy, close, moved });
+}
+
+/// Read the owning host before restoring terminal tabs. An unavailable owner
+/// is an error, not permission to seed a replacement shell.
+export async function nativeTerminalState(): Promise<NativeTerminalClaim | null> {
+  if (!(await supportsNativeWindowClose())) return null;
+  return tauriInvoke<NativeTerminalClaim | null>("native_terminal_state");
+}
+
 /// Bury (hide, don't destroy) THIS workspace window: the Hide answer to the
 /// desktop close-confirm overlay. The OS red-dot already fired and the host
 /// prevented the close and asked the SPA; picking Hide invokes the

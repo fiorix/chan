@@ -1,6 +1,6 @@
 # Native closes of the last visible window do not ask the last-window question
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; not started.
+Status: implemented; scoped Rust compilation, clippy and 237 frontend regression checks passed. Independent review, isolated runtime checks and native macOS reading remain required before acceptance.
 
 ## What is there now
 
@@ -33,3 +33,11 @@ Defer the host's row removal for a shown standalone terminal window until a two-
 The shell-exit section is estimated at 6 to 10 engineering hours plus review and a native reading; it requires a deferrable host removal rather than a page-only empty-window effect.
 
 Acceptance for this section: natural shell exit, EOF and signal death, including host cleanup before the page can react; Keep preserves the row and output, Close and Quit removes them after the current consequence is shown, and a stale decision cannot close new work. A native desktop reading is required.
+
+## Implementation and verification
+
+The desktop prepares a per-incarnation decision before title-bar, explicit last-pane and automatic empty-window cleanup. It rechecks actual shown windows, process-owned live-session counts and the page's occupancy on both answers. Another shown managed window allows ordinary close; the last shown one asks Close and Quit even at zero. Connecting/control surfaces use a safe native dialog. Remote final-close awaits owner removal before normal shutdown.
+
+The library persists an optional ordinary-native-terminal claim before navigation, with exact active/pending session generation and Keep state. Host-first exit, missed feed, disconnect and restart retain a pending row. Session admission and registry comparison share one narrow lock order; late publication into an accepted closed row is rejected. New work/rebinding invalidates old answers. No new wire field is required from older clients; absent claim means legacy, while an older viewer of a previously claimed row may retain exited output until explicit close.
+
+Regression coverage includes claim eligibility and persistence, both admission orderings, old exit versus concurrent rebinding, stale identity/generation, exact once-only native answers, changed visibility/count/occupancy, safe modal defaults, outage cancellation, and retained-exit boot without respawn or overwrite. Releasing admission before the old-exit callback makes the deterministic concurrency test fail; restoring the lock makes it pass. HTTP and PTY runtime tests are present for guest execution. Linux compile/unit results do not substitute for a macOS reading of title-bar/native dialogs, hidden/minimized windows, raw/gateway owners, shell exit/EOF/signal, host-first cleanup and session/row/blob receipts.

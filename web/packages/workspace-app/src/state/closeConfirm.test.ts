@@ -29,7 +29,7 @@ describe("closeConfirm", () => {
   it("opens and resolves the chosen action", async () => {
     for (const choice of ["hide", "close", "cancel"] as const) {
       const p = uiCloseConfirm();
-      expect(closeConfirmState.open).toBe(true);
+      await vi.waitFor(() => expect(closeConfirmState.open).toBe(true));
       resolveCloseConfirm(choice);
       expect(closeConfirmState.open).toBe(false);
       expect(closeConfirmState.resolve).toBeNull();

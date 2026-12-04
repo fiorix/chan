@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use portable_pty::{native_pty_system, Child, PtySize};
@@ -860,6 +860,11 @@ pub struct Registry {
     /// PTY exits, so it does not linger. A workspace tenant
     /// leaves this unset -- a pane's death must never close its workspace window.
     window_reaper: Mutex<Option<WindowReaper>>,
+    /// Native exit answers that removed a row in this registry's lifetime.
+    /// Checked under the sessions lock at publish/rebind, so a PTY spawned
+    /// concurrently with an accepted close cannot enter its subsequent reap.
+    /// Only an answered native exit adds an id; legacy window ids stay valid.
+    native_closed_windows: Mutex<HashSet<String>>,
     /// Optional hook fired on an EXPLICIT window discard (via
     /// [`reap_window_layout`](Self::reap_window_layout)) to delete the standalone
     /// terminal window's durable layout blob from the chan-server `terminal_blob`
@@ -887,21 +892,54 @@ pub struct Registry {
     spawn_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
+/// Holds terminal admission until a native exit answer has checked its row.
+/// Acquired only for the shared terminal tenant, after the host tenant lock.
+/// The callback order is sessions -> window registry; no callback reenters sessions.
+pub(crate) struct NativeWindowIdle<'a> {
+    _sessions: MutexGuard<'a, HashMap<String, Arc<Session>>>,
+    closed: MutexGuard<'a, HashSet<String>>,
+    window: String,
+}
+
+impl NativeWindowIdle<'_> {
+    pub(crate) fn mark_closed(&mut self) {
+        self.closed.insert(self.window.clone());
+    }
+}
+
 /// Host-installed hook to reap a terminal WINDOW row when its session is reaped.
 /// Takes the reaped session's `window_id`. See
 /// [`Registry::install_window_reaper`]. A newtype so [`Registry`] keeps deriving
 /// `Debug` (a bare `dyn Fn` does not implement it).
 #[derive(Clone)]
-pub struct WindowReaper(Arc<dyn Fn(&str) + Send + Sync>);
+pub struct WindowReaper {
+    exited: Arc<WindowExited>,
+    active: Arc<WindowActive>,
+}
+
+type WindowExited = dyn Fn(&str, &str, u64) + Send + Sync;
+type WindowActive = dyn Fn(&str, Option<crate::windows::NativeTerminalExit>) + Send + Sync;
 
 impl WindowReaper {
     /// Wrap a closure taking the reaped session's `window_id`.
     pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+        Self::with_lifecycle(move |window, _, _| f(window), |_, _| {})
     }
 
-    fn call(&self, window_id: &str) {
-        (self.0)(window_id)
+    /// Observe the exact exited incarnation and invalidate a pending exit
+    /// when a shell starts or is rebound to a window.
+    pub fn with_lifecycle(
+        exited: impl Fn(&str, &str, u64) + Send + Sync + 'static,
+        active: impl Fn(&str, Option<crate::windows::NativeTerminalExit>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            exited: Arc::new(exited),
+            active: Arc::new(active),
+        }
+    }
+
+    fn call(&self, window_id: &str, session: &str, generation: u64) {
+        (self.exited)(window_id, session, generation)
     }
 }
 
@@ -2328,6 +2366,7 @@ impl Registry {
             persisted_windows: Mutex::new(HashSet::new()),
             moved_out: Mutex::new(HashMap::new()),
             window_reaper: Mutex::new(None),
+            native_closed_windows: Mutex::new(HashSet::new()),
             blob_reaper: Mutex::new(None),
             #[cfg(target_os = "linux")]
             fd_parker: Mutex::new(None),
@@ -2818,6 +2857,150 @@ impl Registry {
             .expect("terminal registry poisoned") = Some(reaper);
     }
 
+    fn window_became_active(&self, session: &Session) {
+        let Some(window_id) = session.window_id() else {
+            return;
+        };
+        let reaper = self
+            .window_reaper
+            .lock()
+            .expect("terminal registry poisoned")
+            .clone();
+        if let Some(reaper) = reaper {
+            (reaper.active)(
+                &window_id,
+                Some(crate::windows::NativeTerminalExit {
+                    session: session.id.clone(),
+                    generation: session.generation,
+                }),
+            );
+        }
+    }
+
+    /// A first native claim may adopt a shell started by an older surface.
+    /// Seed its identity under the same admission lock as publication/exit;
+    /// an existing pending or kept claim must survive a repeat state query.
+    pub(crate) fn claim_native_terminal(
+        &self,
+        windows: &crate::windows::WindowRegistry,
+        window_id: &str,
+        native_window: &str,
+    ) -> Result<crate::windows::NativeTerminalClaim, String> {
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        let mut claim = windows.claim_native_terminal(window_id, native_window)?;
+        if claim.active.is_none() && claim.pending.is_none() {
+            if let Some(session) = sessions
+                .values()
+                .filter(|session| {
+                    session.window_id().as_deref() == Some(window_id)
+                        && !session.closed.load(Ordering::Relaxed)
+                })
+                .max_by_key(|session| session.generation)
+            {
+                claim.active = Some(crate::windows::NativeTerminalExit {
+                    session: session.id.clone(),
+                    generation: session.generation,
+                });
+                windows.set_native_terminal_session(window_id, claim.active.clone());
+            }
+        }
+        Ok(claim)
+    }
+
+    fn window_session_exited(&self, session: &Session) {
+        let Some(window_id) = session.window_id() else {
+            return;
+        };
+        // Read exit state outside the map lock: the PTY reader can hold its
+        // exit lock while draining. Revalidate each identity under the map
+        // lock, which also serializes publication/rebinding and the row hook.
+        let ended = self.exited_window_sessions(&window_id);
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        if session.window_id().as_deref() != Some(&window_id)
+            || self
+                .moved_out
+                .lock()
+                .expect("terminal registry poisoned")
+                .contains_key(&session.id)
+        {
+            return;
+        }
+        let reaper = self
+            .window_reaper
+            .lock()
+            .expect("terminal registry poisoned")
+            .clone();
+        let Some(reaper) = reaper else {
+            return;
+        };
+        if let Some(active) = sessions.values().find(|current| {
+            current.window_id().as_deref() == Some(&window_id)
+                && !ended.iter().any(|old| Arc::ptr_eq(old, current))
+        }) {
+            // If the most recently published shell exited first, keep the
+            // surviving incarnation as the one whose eventual exit can defer.
+            (reaper.active)(
+                &window_id,
+                Some(crate::windows::NativeTerminalExit {
+                    session: active.id.clone(),
+                    generation: active.generation,
+                }),
+            );
+            return;
+        }
+        reaper.call(&window_id, &session.id, session.generation);
+    }
+
+    fn exited_window_sessions(&self, window_id: &str) -> Vec<Arc<Session>> {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .expect("terminal registry poisoned")
+            .values()
+            .filter(|session| session.window_id().as_deref() == Some(window_id))
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .filter(|session| {
+                session.closed.load(Ordering::Relaxed) || session.recorded_exit().is_some()
+            })
+            .collect()
+    }
+
+    /// Keep the ordinary terminal tenant's session map locked while its
+    /// native row is checked. A newly published/rebound incarnation is not in
+    /// the exited snapshot and refuses the answer. Exit state is monotonic
+    /// within one Arc, so no reader lock is needed while holding the map.
+    pub(crate) fn native_window_idle(&self, window_id: &str) -> Option<NativeWindowIdle<'_>> {
+        let ended = self.exited_window_sessions(window_id);
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        if sessions.values().any(|current| {
+            current.window_id().as_deref() == Some(window_id)
+                && !ended.iter().any(|old| Arc::ptr_eq(old, current))
+        }) {
+            return None;
+        }
+        Some(NativeWindowIdle {
+            _sessions: sessions,
+            closed: self
+                .native_closed_windows
+                .lock()
+                .expect("terminal registry poisoned"),
+            window: window_id.to_owned(),
+        })
+    }
+
+    // Call only with the sessions map locked, beside its publish/rebind.
+    fn native_window_closed(&self, window_id: Option<&str>) -> bool {
+        window_id.is_some_and(|window| {
+            self.native_closed_windows
+                .lock()
+                .expect("terminal registry poisoned")
+                .contains(window)
+        })
+    }
+
     /// Install the hook that deletes a discarded window's durable terminal layout
     /// blob ([`reap_window_layout`](Self::reap_window_layout)). The host wires
     /// this on the persisted terminal tenant only (the one whose `DELETE
@@ -3244,12 +3427,20 @@ impl Registry {
         // Re-check under the re-acquired lock: a concurrent create may have
         // filled the cap (or -- astronomically -- taken the random id) while we
         // spawned. If so, reap the orphan PTY before dropping it (no Drop).
-        if sessions.len() >= self.config.terminal.session_cap || sessions.contains_key(&id) {
+        let native_closed = self.native_window_closed(session.window_id().as_deref());
+        if native_closed
+            || sessions.len() >= self.config.terminal.session_cap
+            || sessions.contains_key(&id)
+        {
             reservation.release_locked(&mut reservations);
             drop(reservations);
             drop(sessions);
             session.close(CloseReason::Shutdown);
-            return Err(CreateError::Capped);
+            return Err(if native_closed {
+                CreateError::Closed
+            } else {
+                CreateError::Capped
+            });
         }
         sessions.insert(id.clone(), session.clone());
         self.apply_program_status(&session);
@@ -3257,6 +3448,7 @@ impl Registry {
         // are locked, so another settlement never sees an unowned gap.
         reservation.release_locked(&mut reservations);
         drop(reservations);
+        self.window_became_active(&session);
         drop(sessions);
         // Park after the insert so the park commit's host snapshot sees the
         // session; a windowed create only reports success once its fd name
@@ -3426,11 +3618,15 @@ impl Registry {
             .lock()
             .expect("terminal name reservations poisoned");
         match sessions.get(id) {
-            Some(current) if Arc::ptr_eq(current, &old) => {
+            Some(current)
+                if Arc::ptr_eq(current, &old)
+                    && !self.native_window_closed(session.window_id().as_deref()) =>
+            {
                 sessions.insert(id.to_string(), session.clone());
                 self.apply_program_status(&session);
                 reservation.release_locked(&mut reservations);
                 drop(reservations);
+                self.window_became_active(&session);
                 drop(sessions);
                 // Restart transaction order: park the NEW incarnation (store +
                 // durable manifest commit) BEFORE the old entry is removed and
@@ -3615,7 +3811,9 @@ impl Registry {
                 // A cross-window terminal move re-binds it here, so a later
                 // `close_for_window(source)` reaps only sessions still bound to
                 // the source -- not the one that just moved away.
-                self.rebind_session_window(id, opts.window_id.clone());
+                if !self.rebind_session_window(id, opts.window_id.clone()) {
+                    return Err(CreateError::Closed);
+                }
                 self.bind_session_layout(id, pane_id, side, tab_id);
                 return Ok(handle);
             }
@@ -3633,21 +3831,16 @@ impl Registry {
     /// Re-home a live session to `window_id` (the attaching window). No-op for a
     /// windowless (`None`) reattach or a vanished session. See
     /// [`Session::set_window_id`].
-    fn rebind_session_window(&self, id: &str, window_id: Option<String>) {
+    fn rebind_session_window(&self, id: &str, window_id: Option<String>) -> bool {
         if window_id.is_none() {
-            return;
+            return true;
         }
-        // Clone the Arc out and release the map lock before touching parking:
-        // the park commit snapshots every registry and would deadlock under
-        // this sessions mutex.
-        let session = self
-            .sessions
-            .lock()
-            .expect("terminal registry poisoned")
-            .get(id)
-            .cloned();
-        let Some(session) = session else {
-            return;
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        if self.native_window_closed(window_id.as_deref()) {
+            return false;
+        }
+        let Some(session) = sessions.get(id).cloned() else {
+            return false;
         };
         // The window it moved to now holds it; the source's discard no longer
         // needs to spare it.
@@ -3655,9 +3848,30 @@ impl Registry {
             .lock()
             .expect("terminal registry poisoned")
             .remove(id);
-        #[cfg(target_os = "linux")]
         let previous = session.window_id();
         session.set_window_id(window_id.clone());
+        if previous != window_id {
+            let reaper = self
+                .window_reaper
+                .lock()
+                .expect("terminal registry poisoned")
+                .clone();
+            if let (Some(previous), Some(reaper)) = (previous.as_deref(), reaper) {
+                let survivor = sessions
+                    .values()
+                    .find(|current| {
+                        current.window_id().as_deref() == Some(previous)
+                            && !current.closed.load(Ordering::Relaxed)
+                    })
+                    .map(|current| crate::windows::NativeTerminalExit {
+                        session: current.id.clone(),
+                        generation: current.generation,
+                    });
+                (reaper.active)(previous, survivor);
+            }
+            self.window_became_active(&session);
+        }
+        drop(sessions);
         #[cfg(target_os = "linux")]
         if session.is_fdstore_parked() {
             // A cross-window move must republish the manifest: restore skips
@@ -3669,6 +3883,7 @@ impl Registry {
             // A windowless session gaining its first window becomes parkable.
             self.park_if_windowed(&session);
         }
+        true
     }
 
     /// Record the browser-reported pane + tab placement on a live session, for
@@ -3817,6 +4032,9 @@ impl Registry {
             // its connection's last work queued (the pane ends, the window
             // removals); the drainer no longer sees it, so perform it here.
             self.perform_tmux_work(&session);
+            if session.recorded_exit().is_some() {
+                self.window_session_exited(&session);
+            }
             self.notify_roster_change();
             true
         } else {
@@ -3850,32 +4068,60 @@ impl Registry {
     /// of [`Registry::close`]; the discard primitive behind
     /// [`Registry::forget_window`].
     pub fn close_for_window(&self, window_id: &str, reason: CloseReason) -> usize {
-        let ids: Vec<String> = {
+        let selected: Vec<Arc<Session>> = {
             let sessions = self.sessions.lock().expect("terminal registry poisoned");
             sessions
                 .iter()
                 .filter(|(_, session)| session.window_id().as_deref() == Some(window_id))
-                .map(|(id, _)| id.clone())
+                .map(|(_, session)| session.clone())
                 .collect()
         };
-        let mut closed = 0;
-        for id in ids {
-            if self.close(&id, reason) {
-                closed += 1;
-            }
-        }
-        closed
+        self.close_selected_window_sessions(window_id, selected, reason)
     }
 
-    /// How many LIVE sessions window `window_id` owns -- the read-only twin of
-    /// [`close_for_window`](Self::close_for_window), for the `cs window rm`
-    /// `--force` guard. Counts only sessions not yet marked closed.
+    fn close_selected_window_sessions(
+        &self,
+        window_id: &str,
+        selected: Vec<Arc<Session>>,
+        reason: CloseReason,
+    ) -> usize {
+        selected
+            .into_iter()
+            .filter(|old| {
+                self.close_if(&old.id, reason, |current| {
+                    Arc::ptr_eq(current, old) && current.window_id().as_deref() == Some(window_id)
+                })
+            })
+            .count()
+    }
+
+    /// Running processes, excluding retained exited-output sessions. Exit
+    /// reads happen outside the registry lock, as they do for the reaper.
+    pub fn live_count(&self) -> usize {
+        self.count_live(None)
+    }
+
+    /// Running processes currently bound to this window.
     pub fn count_for_window(&self, window_id: &str) -> usize {
-        let sessions = self.sessions.lock().expect("terminal registry poisoned");
-        sessions
+        self.count_live(Some(window_id))
+    }
+
+    fn count_live(&self, window_id: Option<&str>) -> usize {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .expect("terminal registry poisoned")
             .values()
-            .filter(|session| !session.closed.load(Ordering::Relaxed))
-            .filter(|session| session.window_id().as_deref() == Some(window_id))
+            .filter(|session| {
+                window_id.is_none_or(|window| session.window_id().as_deref() == Some(window))
+            })
+            .cloned()
+            .collect();
+        sessions
+            .iter()
+            .filter(|session| {
+                !session.closed.load(Ordering::Relaxed) && session.recorded_exit().is_none()
+            })
             .count()
     }
 
@@ -3905,19 +4151,17 @@ impl Registry {
             moved_out.retain(|_, from| from.as_str() != window_id);
             spared
         };
-        let ids: Vec<String> = {
+        let selected: Vec<Arc<Session>> = {
             let sessions = self.sessions.lock().expect("terminal registry poisoned");
             sessions
                 .iter()
                 .filter(|(id, session)| {
                     session.window_id().as_deref() == Some(window_id) && !spared.contains(*id)
                 })
-                .map(|(id, _)| id.clone())
+                .map(|(_, session)| session.clone())
                 .collect()
         };
-        ids.into_iter()
-            .filter(|id| self.close(id, CloseReason::Explicit))
-            .count()
+        self.close_selected_window_sessions(window_id, selected, CloseReason::Explicit)
     }
 
     /// Drop `window_id` from the persisted set WITHOUT reaping its sessions.
@@ -4452,19 +4696,11 @@ impl Registry {
                 .map(|(id, session)| (id.clone(), session.clone()))
                 .collect()
         };
-        let reaper = self
-            .window_reaper
-            .lock()
-            .expect("terminal registry poisoned")
-            .clone();
         let mut reaped = 0;
         for (id, session) in &detached {
             if session.recorded_exit().is_none() {
                 continue;
             }
-            // A standalone terminal window IS its session, so reaping the
-            // session must also drop the window-feed row.
-            let window_id = session.window_id();
             // The registry was unlocked since this session was chosen: a
             // client may have attached, or a restart may have put a live
             // session under the same id.
@@ -4476,9 +4712,7 @@ impl Registry {
                 // The shared terminal tenant's hook drops the window-feed row +
                 // refreshes the feed. No-op on a workspace / control window
                 // (the host scopes it; the row guard double-checks the kind).
-                if let (Some(window_id), Some(reaper)) = (window_id.as_deref(), reaper.as_ref()) {
-                    reaper.call(window_id);
-                }
+                self.window_session_exited(session);
             }
         }
         reaped
@@ -4776,7 +5010,10 @@ impl Registry {
                 .name_reservations
                 .lock()
                 .expect("terminal name reservations poisoned");
-            if sessions.len() >= self.config.terminal.session_cap || sessions.contains_key(&id) {
+            if self.native_window_closed(session.window_id().as_deref())
+                || sessions.len() >= self.config.terminal.session_cap
+                || sessions.contains_key(&id)
+            {
                 report.skip_session(&meta, "raced with another restore");
                 if let Some(reservation) = name_reservation.as_mut() {
                     reservation.release_locked(&mut reservations);
@@ -4792,6 +5029,7 @@ impl Registry {
                 reservation.release_locked(&mut reservations);
             }
             drop(reservations);
+            self.window_became_active(&session);
             drop(sessions);
             // ADOPT, not park: the store retained this fd across the restart,
             // so a second FDSTORE would duplicate the entry. Adoption only
@@ -12787,6 +13025,348 @@ mod tests {
         drop(handle); // detached, but exit stays None (still running)
         assert_eq!(registry.reap_exited(), 0);
         assert_eq!(registry.len(), 1);
+        registry.close_all(CloseReason::Shutdown);
+    }
+
+    #[test]
+    fn native_terminal_first_claim_adopts_existing_session_before_same_window_attach() {
+        use crate::windows::{WindowKind, WindowRegistry};
+        let dir = tempfile::tempdir().unwrap();
+        let windows = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        let row = windows.create(WindowKind::Terminal, None);
+        let registry = Registry::new(test_config(64, 16, 600));
+        let session = dummy_session("already-running", Some(&row.window_id), None, false);
+        insert_session(&registry, session.clone());
+        let exited = windows.clone();
+        let active = windows.clone();
+        registry.install_window_reaper(WindowReaper::with_lifecycle(
+            move |window, session, generation| {
+                exited.defer_terminal_exit(
+                    window,
+                    crate::windows::NativeTerminalExit {
+                        session: session.into(),
+                        generation,
+                    },
+                );
+            },
+            move |window, session| active.set_native_terminal_session(window, session),
+        ));
+        let first = registry
+            .claim_native_terminal(&windows, &row.window_id, "new-desktop")
+            .unwrap();
+        assert_eq!(first.active.as_ref().unwrap().session, session.id);
+        assert!(registry.rebind_session_window(&session.id, Some(row.window_id.clone())));
+        *session.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        registry.window_session_exited(&session);
+        let pending = windows.snapshot()[0].native_terminal.clone().unwrap();
+        assert_eq!(pending.pending, first.active);
+        assert!(windows.answer_terminal_exit(&row.window_id, &pending, true));
+        let kept = registry
+            .claim_native_terminal(&windows, &row.window_id, "new-desktop")
+            .unwrap();
+        assert!(kept.kept);
+        assert_eq!(kept.pending, pending.pending);
+    }
+
+    #[test]
+    fn native_terminal_cleanup_selection_spares_rebound_and_replaced_sessions() {
+        for replacement in [false, true] {
+            let registry = Arc::new(Registry::new(test_config(64, 16, 600)));
+            let old = dummy_session("shell", Some("closing"), None, false);
+            insert_session(&registry, old.clone());
+            let selected = vec![old.clone()];
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let cleanup_registry = registry.clone();
+            let cleanup_barrier = barrier.clone();
+            let cleanup = std::thread::spawn(move || {
+                cleanup_barrier.wait();
+                cleanup_registry.close_selected_window_sessions(
+                    "closing",
+                    selected,
+                    CloseReason::Explicit,
+                )
+            });
+            let current = if replacement {
+                let next = dummy_session("shell", Some("surviving"), None, false);
+                insert_session(&registry, next.clone());
+                next
+            } else {
+                assert!(registry.rebind_session_window("shell", Some("surviving".into())));
+                old
+            };
+            barrier.wait();
+            assert_eq!(cleanup.join().unwrap(), 0);
+            assert!(!current.closed.load(Ordering::Relaxed));
+            assert!(Arc::ptr_eq(
+                registry.sessions.lock().unwrap().get("shell").unwrap(),
+                &current
+            ));
+            assert_eq!(registry.count_for_window("surviving"), 1);
+        }
+    }
+
+    #[test]
+    fn native_terminal_live_counts_exclude_retained_output_and_closed_sessions() {
+        let registry = Registry::new(test_config(64, 16, 600));
+        let live = dummy_session("live", Some("shown"), None, false);
+        let exited = dummy_session("exited", Some("shown"), None, false);
+        *exited.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        let closed = dummy_session("closed", Some("shown"), None, false);
+        closed.closed.store(true, Ordering::Relaxed);
+        let hidden = dummy_session("hidden", Some("hidden"), None, false);
+        for session in [live, exited, closed, hidden] {
+            insert_session(&registry, session);
+        }
+        assert_eq!(registry.live_count(), 2);
+        assert_eq!(registry.count_for_window("shown"), 1);
+        assert_eq!(registry.count_for_window("hidden"), 1);
+        assert_eq!(registry.count_for_window("absent"), 0);
+    }
+
+    #[test]
+    fn native_terminal_exit_handoff_precedes_page_for_attached_and_detached_sessions() {
+        use crate::windows::{NativeTerminalExit, WindowKind, WindowRegistry};
+        for attached in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let windows = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+            let row = windows.create(WindowKind::Terminal, None);
+            windows
+                .claim_native_terminal(&row.window_id, "native-before-page")
+                .unwrap();
+            let registry = Registry::new(test_config(1024, 4, 10));
+            let exited = windows.clone();
+            let active = windows.clone();
+            registry.install_window_reaper(WindowReaper::with_lifecycle(
+                move |window, session, generation| {
+                    assert!(exited.defer_terminal_exit(
+                        window,
+                        NativeTerminalExit {
+                            session: session.into(),
+                            generation
+                        }
+                    ));
+                    assert!(!exited.remove_terminal(window));
+                },
+                move |window, session| active.set_native_terminal_session(window, session),
+            ));
+            let handle = registry.create(opts_with_window(&row.window_id)).unwrap();
+            let id = handle.id().to_owned();
+            let session = registry.sessions.lock().unwrap().get(&id).unwrap().clone();
+            let generation = session.generation;
+            *session.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+            if attached {
+                assert!(registry.remove_incarnation(&handle));
+                session.close(CloseReason::Shutdown);
+                drop(handle);
+            } else {
+                drop(handle);
+                assert_eq!(registry.reap_exited(), 1);
+            }
+            let claim = windows.snapshot()[0].native_terminal.clone().unwrap();
+            assert_eq!(
+                claim.pending,
+                Some(NativeTerminalExit {
+                    session: id,
+                    generation
+                })
+            );
+            assert!(windows.answer_terminal_exit(&row.window_id, &claim, true));
+            assert!(windows.snapshot()[0].native_terminal.as_ref().unwrap().kept);
+        }
+    }
+
+    fn native_claim_fixture() -> (
+        tempfile::TempDir,
+        Arc<crate::windows::WindowRegistry>,
+        String,
+        crate::windows::NativeTerminalClaim,
+    ) {
+        use crate::windows::{NativeTerminalExit, WindowKind, WindowRegistry};
+        let dir = tempfile::tempdir().unwrap();
+        let windows = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        let row = windows.create(WindowKind::Terminal, None);
+        windows
+            .claim_native_terminal(&row.window_id, "native")
+            .unwrap();
+        windows.set_native_terminal_session(
+            &row.window_id,
+            Some(NativeTerminalExit {
+                session: "exited".into(),
+                generation: 1,
+            }),
+        );
+        assert!(windows.defer_terminal_exit(
+            &row.window_id,
+            NativeTerminalExit {
+                session: "exited".into(),
+                generation: 1
+            }
+        ));
+        let claim = windows.snapshot()[0].native_terminal.clone().unwrap();
+        (dir, windows, row.window_id, claim)
+    }
+
+    #[test]
+    fn native_terminal_rebind_holds_admission_through_claim_invalidation() {
+        use std::sync::Barrier;
+        for keep in [false, true] {
+            let (_dir, windows, window, old) = native_claim_fixture();
+            let registry = Arc::new(Registry::new(test_config(1024, 4, 10)));
+            insert_session(
+                &registry,
+                dummy_session("new-work", Some("source"), None, false),
+            );
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let active_windows = windows.clone();
+            let (entered_hook, release_hook) = (entered.clone(), release.clone());
+            let target = window.clone();
+            registry.install_window_reaper(WindowReaper::with_lifecycle(
+                |_, _, _| {},
+                move |window, active| {
+                    if window == target {
+                        entered_hook.wait();
+                        release_hook.wait();
+                    }
+                    active_windows.set_native_terminal_session(window, active);
+                },
+            ));
+            let worker = registry.clone();
+            let target = window.clone();
+            let rebind =
+                std::thread::spawn(move || worker.rebind_session_window("new-work", Some(target)));
+            entered.wait();
+            // The old claim still matches here. It cannot be answered while
+            // the admitted rebind is between its map update and row update.
+            let locked = registry.sessions.try_lock().is_err();
+            assert_eq!(windows.snapshot()[0].native_terminal.as_ref(), Some(&old));
+            release.wait();
+            assert!(rebind.join().unwrap());
+            assert!(locked, "native answer could enter the rebind/claim gap");
+            assert!(registry.native_window_idle(&window).is_none());
+            assert!(!windows.answer_terminal_exit(&window, &old, keep));
+            assert_eq!(
+                registry.sessions.lock().unwrap()["new-work"]
+                    .window_id()
+                    .as_deref(),
+                Some(window.as_str())
+            );
+            registry.close_all(CloseReason::Shutdown);
+        }
+    }
+
+    #[test]
+    fn native_terminal_answer_before_rebind_keeps_new_work_at_its_source() {
+        use std::sync::Barrier;
+        for keep in [false, true] {
+            let (_dir, windows, window, old) = native_claim_fixture();
+            let registry = Arc::new(Registry::new(test_config(1024, 4, 10)));
+            insert_session(
+                &registry,
+                dummy_session("new-work", Some("source"), None, false),
+            );
+            let active = windows.clone();
+            registry.install_window_reaper(WindowReaper::with_lifecycle(
+                |_, _, _| {},
+                move |window, session| active.set_native_terminal_session(window, session),
+            ));
+            let mut idle = registry.native_window_idle(&window).unwrap();
+            let ready = Arc::new(Barrier::new(2));
+            let worker_ready = ready.clone();
+            let worker = registry.clone();
+            let target = window.clone();
+            let rebind = std::thread::spawn(move || {
+                worker_ready.wait();
+                worker.rebind_session_window("new-work", Some(target))
+            });
+            ready.wait();
+            assert!(windows.answer_terminal_exit(&window, &old, keep));
+            if !keep {
+                idle.mark_closed();
+            }
+            drop(idle);
+            assert_eq!(rebind.join().unwrap(), keep);
+            let session = registry.sessions.lock().unwrap()["new-work"].clone();
+            assert!(!session.closed.load(Ordering::Relaxed));
+            if keep {
+                let claim = windows.snapshot()[0].native_terminal.clone().unwrap();
+                assert!(claim.pending.is_none());
+                assert!(!claim.kept);
+                assert_eq!(claim.active.unwrap().session, "new-work");
+            } else {
+                assert_eq!(session.window_id().as_deref(), Some("source"));
+                assert_eq!(registry.forget_window(&window), 0);
+            }
+            registry.close_all(CloseReason::Shutdown);
+        }
+    }
+
+    #[test]
+    fn native_terminal_old_exit_cannot_overwrite_concurrent_new_work() {
+        use crate::windows::NativeTerminalExit;
+        use std::sync::Barrier;
+        let (_dir, windows, window, _) = native_claim_fixture();
+        let registry = Arc::new(Registry::new(test_config(1024, 4, 10)));
+        let old = dummy_session("exited", Some(&window), None, false);
+        *old.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        windows.set_native_terminal_session(
+            &window,
+            Some(NativeTerminalExit {
+                session: old.id.clone(),
+                generation: old.generation,
+            }),
+        );
+        insert_session(
+            &registry,
+            dummy_session("new-work", Some("source"), None, false),
+        );
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (entered_hook, release_hook) = (entered.clone(), release.clone());
+        let exited_windows = windows.clone();
+        let active_windows = windows.clone();
+        registry.install_window_reaper(WindowReaper::with_lifecycle(
+            move |window, session, generation| {
+                entered_hook.wait();
+                release_hook.wait();
+                exited_windows.defer_terminal_exit(
+                    window,
+                    NativeTerminalExit {
+                        session: session.into(),
+                        generation,
+                    },
+                );
+            },
+            move |window, session| active_windows.set_native_terminal_session(window, session),
+        ));
+        let worker = registry.clone();
+        let exiting = std::thread::spawn(move || worker.window_session_exited(&old));
+        entered.wait();
+        let locked = registry.sessions.try_lock().is_err();
+        let worker = registry.clone();
+        let target = window.clone();
+        let rebind =
+            std::thread::spawn(move || worker.rebind_session_window("new-work", Some(target)));
+        release.wait();
+        exiting.join().unwrap();
+        assert!(rebind.join().unwrap());
+        assert!(
+            locked,
+            "new work could publish between exit eligibility and its row update"
+        );
+        let claim = windows.snapshot()[0].native_terminal.clone().unwrap();
+        assert!(claim.pending.is_none());
+        assert_eq!(claim.active.as_ref().unwrap().session, "new-work");
+        // Even a delayed old-generation callback cannot replace that active
+        // identity after the admission lock is released.
+        assert!(windows.defer_terminal_exit(
+            &window,
+            NativeTerminalExit {
+                session: "exited".into(),
+                generation: 1
+            }
+        ));
+        assert_eq!(windows.snapshot()[0].native_terminal.as_ref(), Some(&claim));
         registry.close_all(CloseReason::Shutdown);
     }
 

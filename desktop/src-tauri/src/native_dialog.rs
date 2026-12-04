@@ -79,6 +79,60 @@ pub(crate) fn confirm(
     }
 }
 
+/// Last-window question for a surface with no SPA. Keep is the Return
+/// default; Escape and dismiss also keep. The separate Cancel button gives
+/// both platform dialog APIs an explicit safe Escape result.
+pub(crate) fn close_window(
+    app: &AppHandle,
+    message: &str,
+    on_result: impl FnOnce(bool) + Send + 'static,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let message = message.to_owned();
+        let scheduled = app.run_on_main_thread(move || {
+            use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSApplication};
+            use objc2_foundation::NSString;
+            let mtm = MainThreadMarker::new().expect("native close runs on the main thread");
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("Close this window and quit chan?"));
+            alert.setInformativeText(&NSString::from_str(&message));
+            alert
+                .addButtonWithTitle(&NSString::from_str("Keep Window"))
+                .setKeyEquivalent(&NSString::from_str("\r"));
+            alert
+                .addButtonWithTitle(&NSString::from_str("Close and Quit"))
+                .setKeyEquivalent(&NSString::from_str(""));
+            alert
+                .addButtonWithTitle(&NSString::from_str("Cancel"))
+                .setKeyEquivalent(&NSString::from_str("\u{1b}"));
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            on_result(alert.runModal() == NSAlertSecondButtonReturn);
+        });
+        if let Err(error) = scheduled {
+            tracing::warn!(%error, "scheduling native close question failed");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
+        app.dialog()
+            .message(message)
+            .title("Close this window and quit chan?")
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                "Keep Window".into(),
+                "Close and Quit".into(),
+                "Cancel".into(),
+            ))
+            .show_with_result(move |answer| {
+                on_result(matches!(
+                    answer, MessageDialogResult::Custom(ref label) if label == "Close and Quit"
+                ))
+            });
+    }
+}
+
 /// Build and run a native `NSAlert` modally on the main thread. Returns true
 /// when the user chose the default (first) button. `secondary_label` is
 /// `None` for a single-OK notice.

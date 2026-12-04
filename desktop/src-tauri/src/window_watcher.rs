@@ -703,6 +703,7 @@ mod tests {
             hidden: false,
             origin: WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         }
     }
 

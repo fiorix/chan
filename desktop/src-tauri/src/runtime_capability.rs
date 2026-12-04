@@ -85,6 +85,7 @@ pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, Strin
 /// ask may trust absence from this list as a version statement.
 pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "abandon_devserver_for_window",
+    "answer_window_close",
     "append_generated_download",
     "begin_generated_download",
     "cancel_generated_download",
@@ -97,6 +98,7 @@ pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "focus_library_window",
     "gateway_csrf_token",
     "hide_window_from_close_confirm",
+    "native_terminal_state",
     "native_transfer_status",
     "native_vocabulary",
     "open_devtools",
@@ -104,6 +106,7 @@ pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "open_new_window",
     "open_reverse_tunnel",
     "platform_os",
+    "prepare_window_close",
     "privacy_settings",
     "read_clipboard_html",
     "read_clipboard_image",

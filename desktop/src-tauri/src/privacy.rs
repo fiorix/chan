@@ -267,6 +267,7 @@ mod tests {
             hidden: false,
             origin: chan_server::WindowOrigin::Native,
             start_terminal: false,
+            native_terminal: None,
         };
         let local = crate::serve::watched_window_title(&record, None);
         let remote = crate::serve::watched_window_title(&record, Some("geekom"));
