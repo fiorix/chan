@@ -31,7 +31,8 @@ vi.mock("../api/libraryCommand", () => ({ loadScopedLibrarySnapshot: vi.fn() }))
 
 import Pane from "./Pane.svelte";
 import WindowTabBar from "./WindowTabBar.svelte";
-import { expectWords } from "../__tests__/menuWords";
+import { expectWords, wordsOf } from "../__tests__/menuWords";
+import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
 import { preferences } from "../__tests__/standalone";
 import { demoWorkspaceInfo } from "../demo/data";
 import { LAUNCHER_SHOWN_ATTR } from "../state/keyboardOwner.svelte";
@@ -1160,6 +1161,134 @@ describe("a tmux window", () => {
     const bar = await renderBar();
     expect(bar.querySelector(".tmux-badge")).toBeNull();
     expect(parts(bar)).toEqual(["inset", "tree-button", "slot", "title-end", "inset"]);
+  });
+});
+
+describe("a tmux window in the phone apps", () => {
+  const IPHONE_UA =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const IPAD_DESKTOP_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+  const ANDROID_WEBVIEW_UA =
+    "Mozilla/5.0 (Linux; Android 15; Pixel 8 Build/AP3A.241005.015; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36";
+  const LAUNCHER = { shortcut: "app.launcher.toggle" } as const;
+  const RELOAD = { command: "app.window.reload" } as const;
+
+  afterEach(() => {
+    resetHostVocabularyForTests();
+    ui.disconnectBlocking = false;
+    ui.status = null;
+    ui.statusKind = null;
+  });
+
+  /// Run as the phone app on this user agent; the invoke records the
+  /// commands sent to the host.
+  function onPhoneApp(
+    ua: string,
+    platform: string,
+    invoke: (command: string) => Promise<unknown> = async () => null,
+  ): ReturnType<typeof vi.fn> {
+    const recorded = vi.fn(invoke);
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
+    Object.defineProperty(navigator, "platform", { configurable: true, value: platform });
+    Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 5 });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: { invoke: recorded } });
+    return recorded;
+  }
+
+  function tmuxPane(): void {
+    resetLayout([terminalTab({ id: "t0", title: "top", terminalSessionId: "s0", tmuxPane: { connection: 1, pane: "%0" } })]);
+  }
+
+  function menuLabels(): string[] {
+    return [...document.querySelectorAll(".hamburger-menu .menu-row-label")].map((label) => label.textContent!.trim());
+  }
+
+  function menuRow(label: string): HTMLButtonElement {
+    const found = [...document.querySelectorAll<HTMLButtonElement>(".hamburger-menu button")].find(
+      (button) => button.querySelector(".menu-row-label")?.textContent?.trim() === label,
+    );
+    if (!found) throw new Error(`no row ${label}`);
+    return found;
+  }
+
+  async function openBadge(bar: HTMLElement): Promise<HTMLButtonElement> {
+    const badge = bar.querySelector<HTMLButtonElement>("button.tmux-badge");
+    if (!badge) throw new Error("the badge is not a button");
+    badge.click();
+    await tick();
+    return badge;
+  }
+
+  test.each([
+    ["iPhone", IPHONE_UA, "iPhone"],
+    ["Android", ANDROID_WEBVIEW_UA, "Linux armv81"],
+    ["iPad", IPAD_DESKTOP_UA, "MacIntel"],
+  ])("on the %s app the badge opens Command launcher and Reload window, and closes again", async (_name, ua, platform) => {
+    onPhoneApp(ua, platform);
+    tmuxPane();
+    const bar = await renderBar();
+    const badge = await openBadge(bar);
+    expectWords(menuLabels(), [LAUNCHER, RELOAD]);
+    expect(badge.getAttribute("aria-expanded")).toBe("true");
+    expect(badge.textContent).toBe("tmux");
+    badge.click();
+    await tick();
+    expect(document.querySelector(".hamburger-menu")).toBeNull();
+  });
+
+  test("Command launcher asks the window's command bus for the launcher", async () => {
+    onPhoneApp(IPHONE_UA, "iPhone");
+    tmuxPane();
+    const bar = await renderBar();
+    const names: string[] = [];
+    const listen = (event: Event) => names.push((event as CustomEvent<{ name: string }>).detail.name);
+    window.addEventListener("chan:command", listen);
+    try {
+      await openBadge(bar);
+      menuRow(wordsOf(LAUNCHER)).click();
+      await tick();
+      expect(names).toEqual(["app.launcher.toggle"]);
+      expect(document.querySelector(".hamburger-menu")).toBeNull();
+    } finally {
+      window.removeEventListener("chan:command", listen);
+    }
+  });
+
+  test("Reload window runs the phone's recovery, then the native reload", async () => {
+    const invoke = onPhoneApp(IPHONE_UA, "iPhone", async (command) =>
+      command === "native_vocabulary"
+        ? { version: "test", build: "test", commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"] }
+        : undefined,
+    );
+    tmuxPane();
+    const bar = await renderBar();
+    await openBadge(bar);
+    menuRow(wordsOf(RELOAD)).click();
+    const sent = () => invoke.mock.calls.map(([command]) => command as string);
+    await vi.waitFor(() => expect(sent()).toContain("reload_window"));
+    expect(sent().indexOf("mobile_recover_connection")).toBeGreaterThan(-1);
+    expect(sent().indexOf("mobile_recover_connection")).toBeLessThan(sent().indexOf("reload_window"));
+    expect(document.querySelector(".hamburger-menu")).toBeNull();
+  });
+
+  test("the reconnecting cover closes an open menu", async () => {
+    onPhoneApp(IPHONE_UA, "iPhone");
+    tmuxPane();
+    const bar = await renderBar();
+    await openBadge(bar);
+    expect(document.querySelector(".hamburger-menu")).not.toBeNull();
+    ui.disconnectBlocking = true;
+    await tick();
+    expect(document.querySelector(".hamburger-menu")).toBeNull();
+  });
+
+  test("in a phone's browser the badge stays display only", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    tmuxPane();
+    const bar = await renderBar();
+    expect(bar.querySelector("button.tmux-badge")).toBeNull();
+    expect(bar.querySelector("div.tmux-badge")?.textContent).toBe("tmux");
   });
 });
 

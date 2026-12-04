@@ -116,9 +116,10 @@
   import "../state/windowReload";
   import {
     isTauriDesktop,
+    isTauriMobileApp,
     openWebInspector,
-    reloadWindow,
   } from "../api/desktop";
+  import { reloadWindowFromMenu } from "../state/menuReload";
   import { notify } from "../state/notify.svelte";
   import {
     tabLabel,
@@ -538,11 +539,7 @@
 
   async function doReloadPane(): Promise<void> {
     closePaneMenus();
-    try {
-      await reloadWindow();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err));
-    }
+    await reloadWindowFromMenu();
   }
 
   /// Offered on the desktop only: a plain browser opens its own inspector.
@@ -607,8 +604,16 @@
   const MENU_ROW_HEIGHT = 30;
   function paneMenuHeight(): number {
     const rows = shellProfiles().length;
-    return PANE_MENU_BASE_HEIGHT + (rows > 1 ? rows * MENU_ROW_HEIGHT : 0);
+    return (
+      PANE_MENU_BASE_HEIGHT +
+      (rows > 1 ? rows * MENU_ROW_HEIGHT : 0) +
+      (phoneApp ? MENU_ROW_HEIGHT : 0)
+    );
   }
+
+  /// The phone apps have no address bar, and on iOS no right-click to reach
+  /// the pane's own menu, so the hamburger carries the window's Reload there.
+  const phoneApp = isTauriMobileApp();
 
   type IconComponent = typeof LayoutGrid;
   type AppRow = { id: string; title: string; icon: IconComponent };
@@ -1890,10 +1895,11 @@
       >
         {visibleSide.toUpperCase()}
       </button>
-      <!-- Pane chrome menu: command launcher, Hybrid Nav and workspace
-           search (where the window can search), the Apps
-           spawn rows, the window's focus border colour, then Close pane
-           last (launcher parity). Every row takes its words from the
+      <!-- Pane chrome menu: command launcher, Hybrid Nav, workspace
+           search (where the window can search) and, in the phone apps only,
+           Reload window, away from Close pane; then the Apps spawn rows, the
+           window's focus border colour, and Close pane last (launcher parity).
+           Every row takes its words from the
            command it runs; the launcher row, which has no command, from the
            shortcut table. -->
       <HamburgerMenu
@@ -1923,6 +1929,15 @@
               <SearchIcon size={16} strokeWidth={1.75} aria-hidden="true" />
               <span class="menu-row-label">{commandTitle("app.search.toggle")}</span>
               <span class="menu-row-chord">{chordLabel("app.search.toggle")}</span>
+            </button>
+          </li>
+        {/if}
+        {#if phoneApp}
+          <li>
+            <button role="menuitem" onclick={doReloadPane}>
+              <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />
+              <span class="menu-row-label">{commandTitle("app.window.reload")}</span>
+              <span class="menu-row-chord">{chordLabel("app.window.reload")}</span>
             </button>
           </li>
         {/if}
@@ -1985,7 +2000,9 @@
         <li>
           <!-- Window-level reload, like a browser Cmd+R. The
                SPA-level chord in App.svelte and this menu entry both
-               route through `reloadWindow()` so the affordance reads
+               route through `reloadWindow()` (this one by way of
+               `reloadWindowFromMenu()`, which says so on the status bar
+               while it runs) so the affordance reads
                as "one action, two entry points". chan-desktop's
                Tauri-side binding stays as a defense-in-depth
                fallback. -->

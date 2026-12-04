@@ -9,7 +9,9 @@
 // that shell. Every row takes its words from the catalog: a spawner, Hybrid
 // Nav, Search workspace and Close pane from their commands, a focus colour
 // and a shell from the options of the choices that list them in the
-// launcher, and the launcher's own row from the shortcut table.
+// launcher, and the launcher's own row from the shortcut table. The phone
+// apps' Reload window row is tested with the host stubs it needs in
+// Pane.contextMenu.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
