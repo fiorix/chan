@@ -126,7 +126,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [a sleeping page's discard][sleepdiscard] | not started | build |
 | [native last-window closes][nativeclose] | not started | design |
 | [the desktop's -dirty build id][windirtyid] | not started | build |
-| [where.exe console windows][winwherewindows] | built | verify |
+| [where.exe console windows][winwherewindows] | built | native proof |
 | [page-scoped tunnel ready][pageready] | not started | design |
 | [desktop token on a move][desktoptokenmove] | not started | build |
 | [phone navigation filter][phonenavfilter] | not started | design |

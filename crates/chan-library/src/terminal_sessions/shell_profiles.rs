@@ -682,19 +682,30 @@ fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
 /// before PATH and use PATHEXT in its declared order, as `where` does.
 #[cfg(windows)]
 pub(super) fn windows_shell_paths(name: &str) -> Vec<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // `where` refuses an absent or empty PATH, including current-directory hits.
+    let Some(path) = std::env::var_os("PATH").filter(|path| !path.is_empty()) else {
+        return Vec::new();
+    };
+    let path: Vec<_> = path.encode_wide().collect();
     let mut dirs: Vec<_> = std::env::current_dir().into_iter().collect();
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path).filter_map(|dir| {
-            // The chosen shell runs in a terminal's directory, which can be
-            // different from the directory where discovery ran.
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir.as_path()
-            };
-            std::path::absolute(dir).ok()
-        }));
-    }
+    // Unlike split_paths, `where` does not unquote PATH entries. Keep their
+    // literal spelling and preserve non-Unicode Windows directory names.
+    dirs.extend(
+        path.split(|unit| *unit == u16::from(b';'))
+            .filter_map(|entry| {
+                let dir = PathBuf::from(std::ffi::OsString::from_wide(entry));
+                // The chosen shell runs in a terminal's directory, which can be
+                // different from the directory where discovery ran.
+                let dir = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir.as_path()
+                };
+                std::path::absolute(dir).ok()
+            }),
+    );
     let extensions = std::env::var_os("PATHEXT").unwrap_or_default();
     shell_paths_in(name, dirs, &extensions.to_string_lossy())
 }
@@ -811,23 +822,26 @@ mod tests {
             (&first, "pwsh"),
             (&first, "pwsh.CMD"),
             (&first, "pwsh.EXE"),
+            (&first, "literal.cmd"),
             (&second, "pwsh.EXE"),
         ] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
         let quoted = format!("\"{}\";{}", first.display(), second.display());
+        let quoted_then_literal = format!("{quoted};{}", first.display());
         let with_empty = format!(";{};;{};", first.display(), second.display());
-        for (path, extensions) in [
-            (Some(quoted.as_str()), Some(".CMD;.EXE")),
-            (Some(with_empty.as_str()), Some(".CMD;.EXE")),
-            (Some(r"..\Power Shell;..\other"), Some(".CMD;.EXE")),
-            (Some(quoted.as_str()), None),
-            (Some(quoted.as_str()), Some("")),
-            (None, Some(".CMD;.EXE")),
+        for path in [
+            Some(quoted.as_str()),
+            Some(quoted_then_literal.as_str()),
+            Some(with_empty.as_str()),
+            Some(r"..\Power Shell;..\other"),
+            Some(""),
+            None,
         ] {
-            for name in ["pwsh", "pwsh.EXE"] {
-                let mut child = crate::background_command(std::env::current_exe().unwrap());
-                child
+            for extensions in [Some(".CMD;.EXE;.COM;.BAT"), Some(""), None] {
+                for name in ["pwsh", "pwsh.EXE", "literal.cmd"] {
+                    let mut child = crate::background_command(std::env::current_exe().unwrap());
+                    child
                     .args([
                         "--exact",
                         "terminal_sessions::shell_profiles::tests::shell_lookup_reference_child",
@@ -837,24 +851,25 @@ mod tests {
                     .current_dir(&cwd)
                     .env("CHAN_TEST_SHELL_NAME", name)
                     .env("CHAN_TEST_SHELL_ROOT", root.path());
-                if let Some(path) = path {
-                    child.env("PATH", path);
-                } else {
-                    child.env_remove("PATH");
+                    if let Some(path) = path {
+                        child.env("PATH", path);
+                    } else {
+                        child.env_remove("PATH");
+                    }
+                    if let Some(extensions) = extensions {
+                        child.env("PATHEXT", extensions);
+                    } else {
+                        child.env_remove("PATHEXT");
+                    }
+                    let output = child.output().expect("run shell lookup reference child");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success(),
+                        "path={path:?}, extensions={extensions:?}, name={name}: {output:?}"
+                    );
+                    assert!(stdout.contains("1 passed"), "child did not run: {stdout}");
+                    assert!(stdout.contains("direct shell lookup matches where"));
                 }
-                if let Some(extensions) = extensions {
-                    child.env("PATHEXT", extensions);
-                } else {
-                    child.env_remove("PATHEXT");
-                }
-                let output = child.output().expect("run shell lookup reference child");
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success(),
-                    "path={path:?}, extensions={extensions:?}, name={name}: {output:?}"
-                );
-                assert!(stdout.contains("1 passed"), "child did not run: {stdout}");
-                assert!(stdout.contains("direct shell lookup matches where"));
             }
         }
     }
