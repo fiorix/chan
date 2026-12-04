@@ -125,7 +125,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [cross-window recovery copies][crosswinrecovery] | landed | closed |
 | [a sleeping page's discard][sleepdiscard] | not started | build |
 | [native last-window closes][nativeclose] | not started | design |
-| [the desktop's -dirty build id][windirtyid] | built | review |
+| [the desktop's -dirty build id][windirtyid] | reviewed | gate |
 | [where.exe console windows][winwherewindows] | built | native proof |
 | [page-scoped tunnel ready][pageready] | not started | design |
 | [desktop token on a move][desktoptokenmove] | not started | build |
