@@ -477,10 +477,12 @@ beforeEach(() => {
   scopedLibrary.run.mockResolvedValue(undefined);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // A pending command must observe the close before its deck is destroyed.
+  launcherPanel.open = false;
+  await tick();
   for (const component of mounted.splice(0)) unmount(component);
   document.body.innerHTML = "";
-  launcherPanel.open = false;
   searchPanel.open = false;
   overlayStack.ids = [];
   vi.clearAllMocks();
@@ -1284,17 +1286,24 @@ describe("contextual command deck", () => {
     const target = openLauncher();
     await flush();
     await openWindowPage(target);
-    row(target, "Hide window").click();
-    await flush();
-    expect(scopedLibrary.run).toHaveBeenCalledWith({
-      action: "set_window_visibility",
-      window_id: "w-captioned",
-      hidden: true,
-    });
-    expect(operation(target), "the success card").toContain("Done");
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await flush();
-    expect(launcherPanel.open).toBe(false);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      row(target, "Hide window").click();
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      expect(scopedLibrary.run).toHaveBeenCalledWith({
+        action: "set_window_visibility",
+        window_id: "w-captioned",
+        hidden: true,
+      });
+      expect(operation(target), "the success card").toContain("Done");
+      expect(launcherPanel.open).toBe(true);
+      await vi.advanceTimersByTimeAsync(300);
+      await tick();
+      expect(launcherPanel.open).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test.each<[string, (target: HTMLElement) => Promise<void>]>([
