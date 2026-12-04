@@ -542,6 +542,7 @@ mod tests {
         assert_eq!(body.matches("server_pid(pipe)").count(), 1);
         assert!(body.contains("same_account_process"));
         assert!(body.contains("grant_to_pipe_server"));
+        assert!(production.contains("allow_server_foreground_with(pipe, current_account_sid()?"));
         assert_eq!(
             production.matches("AllowSetForegroundWindow(pid)").count(),
             1
@@ -902,6 +903,32 @@ mod tests {
             assert_eq!(pipe_owner_sid(&client).unwrap(), sid);
         }
 
+        /// Identity must come from the supplied handle's descriptor. A pipe
+        /// handle without READ_CONTROL can expose its server PID, but not
+        /// its owner, even when this process owns and serves the pipe.
+        #[tokio::test]
+        async fn a_pipe_owner_read_requires_read_control_on_the_handle() {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+
+            let name = test_pipe("owner-read-control");
+            let _server =
+                create_owner_only(ServerOptions::new().first_pipe_instance(true), &name).unwrap();
+            let write_only = OpenOptions::new()
+                .access_mode(FILE_WRITE_DATA)
+                .open(&name)
+                .unwrap();
+            assert_eq!(
+                super::super::sys::server_pid(&write_only).unwrap(),
+                std::process::id()
+            );
+            assert_eq!(
+                pipe_owner_sid(&write_only).unwrap_err().raw_os_error(),
+                Some(ERROR_ACCESS_DENIED)
+            );
+        }
+
         /// The open pipe retains its owner after the process that served it
         /// exits; authentication does not need that PID to remain alive.
         #[tokio::test]
@@ -923,6 +950,7 @@ mod tests {
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
+            let child_pid = child.id().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let client = loop {
                 match ClientOptions::new().open(&name) {
@@ -935,6 +963,7 @@ mod tests {
                     Err(error) => panic!("open child's pipe: {error}"),
                 }
             };
+            assert_eq!(super::super::sys::server_pid(&client).unwrap(), child_pid);
             let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
                 .await
                 .expect("pipe child exit timed out")

@@ -15,8 +15,8 @@
 //! account has an endpoint of its own, and the endpoint's pipe and its claim
 //! pipe grant that account alone, where the default named-pipe ACL would also
 //! grant LocalSystem and Administrators. Any local user can still create a
-//! pipe of the name first, so a client reads the account the pipe's server
-//! runs as before it writes, and writes nothing to another account's.
+//! pipe of the name first, so a client reads the connected pipe's owner SID
+//! before it writes, and writes nothing to another account's pipe.
 //!
 //! INVARIANT: exactly one process owns a workspace's writes (the
 //! chan-workspace per-workspace flock). In a successful handoff the DESKTOP
@@ -965,7 +965,7 @@ enum PipeListing {
     Booting,
     /// The endpoint's pipe has an instance: a listener serves it, or a
     /// process created a pipe of its name, which a client tells apart by the
-    /// account the pipe's server runs as.
+    /// connected pipe's owner SID.
     Served,
     /// The listing could not be read. It is no reading of a boot: the
     /// guard's ask goes on as for a desktop that is up, and the CLI falls
@@ -1747,12 +1747,12 @@ fn requests_foreground(req: &Request) -> bool {
         Request::Activate { .. }
         | Request::OpenPath { .. }
         | Request::OpenTerminal { .. }
-        | Request::OpenWorkspace { .. } => true,
+        | Request::OpenWorkspace { .. }
+        | Request::ConnectDevserver { .. } => true,
         Request::Upgrade { .. }
         | Request::OpenDevserver { .. }
         | Request::CloseWorkspace { .. }
         | Request::ListDevservers { .. }
-        | Request::ConnectDevserver { .. }
         | Request::DisconnectDevserver { .. }
         | Request::ForgetDevserver { .. }
         | Request::ServeRemoteWorkspace { .. }
@@ -1787,7 +1787,7 @@ where
 /// The probe is connect-only: it sends no request, cannot dispatch a desktop
 /// action, and drops the connection immediately. Missing, stale, busy, or
 /// headless endpoints resolve to `false` within a short bound, and so does a
-/// Windows pipe that another account serves.
+/// Windows pipe that another account owns.
 #[cfg(any(unix, windows))]
 pub async fn desktop_is_live() -> bool {
     if handoff_opt_out() || !gui_session_present() {
@@ -2609,6 +2609,8 @@ mod tests {
 
         struct Observed<'a> {
             granted: &'a Cell<bool>,
+            expects_grant: bool,
+            payload: &'a [u8],
             written: bool,
             reply: &'static [u8],
         }
@@ -2630,8 +2632,12 @@ mod tests {
             ) -> Poll<std::io::Result<usize>> {
                 // Observe the write itself: a buffered write can finish before
                 // the receiving task runs and would hide an out-of-order grant.
-                assert!(self.granted.get(), "write preceded foreground grant");
-                assert_eq!(bytes, b"activate\n");
+                assert_eq!(
+                    self.granted.get(),
+                    self.expects_grant,
+                    "grant at first write"
+                );
+                assert_eq!(bytes, self.payload);
                 self.written = true;
                 Poll::Ready(Ok(bytes.len()))
             }
@@ -2645,23 +2651,40 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
-        for permitted in [true, false] {
-            let granted = Cell::new(false);
-            let client = Observed {
-                granted: &granted,
-                written: false,
-                reply: b"reply\n",
-            };
-            let reply = exchange_connected(client, b"activate\n", |_| {
-                assert!(!granted.replace(true));
-                Some(if permitted {
-                    Ok(712)
-                } else {
-                    Err(std::io::Error::from_raw_os_error(5))
+        for (kind, expects_grant) in [
+            ("activate", true),
+            ("connect_devserver", true),
+            ("list_devservers", false),
+        ] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "type": kind, "protocol": PROTOCOL_VERSION, "cli_version": CHAN_VERSION,
+                "target": "registered", "startup_id": null
+            }))
+            .unwrap();
+            let mut payload = serde_json::to_vec(&request).unwrap();
+            payload.push(b'\n');
+            for permitted in [true, false] {
+                let granted = Cell::new(false);
+                let client = Observed {
+                    granted: &granted,
+                    expects_grant,
+                    payload: &payload,
+                    written: false,
+                    reply: b"reply\n",
+                };
+                let reply = exchange_connected(client, &payload, |_| {
+                    requests_foreground(&request).then(|| {
+                        assert!(!granted.replace(true));
+                        if permitted {
+                            Ok(712)
+                        } else {
+                            Err(std::io::Error::from_raw_os_error(5))
+                        }
+                    })
                 })
-            })
-            .await;
-            assert_eq!(reply.unwrap(), "reply\n");
+                .await;
+                assert_eq!(reply.unwrap(), "reply\n");
+            }
         }
     }
 
@@ -2676,7 +2699,7 @@ mod tests {
             ("open_devserver", false),
             ("close_workspace", false),
             ("list_devservers", false),
-            ("connect_devserver", false),
+            ("connect_devserver", true),
             ("disconnect_devserver", false),
             ("forget_devserver", false),
             ("serve_remote_workspace", false),
@@ -2722,6 +2745,16 @@ mod tests {
                 .count(),
             1
         );
+        let probe = production
+            .split_once("async fn desktop_is_live_at(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        assert!(probe.contains("connect_endpoint("));
+        assert!(!probe.contains("request_endpoint("));
+        assert!(!probe.contains("exchange_connected("));
     }
 
     async fn request_deadline_case(drip: bool) {

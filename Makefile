@@ -60,7 +60,7 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	handoff::tests::a_probe_during_the_boot_turns_no_client_away \
 	handoff::tests::a_listener_whose_rearm_fails_keeps_the_claim \
 	handoff::tests::a_claim_without_its_listener_reads_as_booting \
-	handoff::tests::a_pipe_served_by_another_account_is_never_written_to \
+	handoff::tests::a_pipe_owned_by_another_account_is_never_written_to \
 	handoff::tests::the_claim_and_the_endpoint_grant_this_account_alone \
 	handoff::tests::an_endpoint_pipe_without_a_claim_pipe_holds_no_claim \
 	handoff::tests::a_claim_pipe_this_account_cannot_open_is_no_holder \

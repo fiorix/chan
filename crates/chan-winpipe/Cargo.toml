@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Owner-only Windows named pipes and the account serving a pipe, for chan."
+description = "Owner-only Windows named pipes and connected-pipe ownership, for chan."
 publish = false
 
 [lib]
