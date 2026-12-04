@@ -407,6 +407,7 @@ describe("a staged terminal's name", () => {
     await twoPanes();
     await enterHybridNav();
     await keys("t");
+    await seatedGhostty();
     let staged: TerminalTab | undefined;
     await vi.waitFor(() => {
       staged = terminalIn(draft());
