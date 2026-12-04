@@ -11,6 +11,7 @@ if ! revision=$(git rev-parse --short=12 HEAD); then
     echo 'release build id: cannot read the source revision' >&2
     exit 1
 fi
+revision=${revision%$'\r'}
 if ! output=$("$executable" --version); then
     echo "release build id: $program --version failed" >&2
     exit 1

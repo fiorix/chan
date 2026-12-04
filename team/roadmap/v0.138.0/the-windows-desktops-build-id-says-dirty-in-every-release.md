@@ -1,6 +1,6 @@
 # The Windows desktop's build id says dirty in every release
 
-Status: built; release staging uses ignored target directories, and Windows installer verification checks both installed executables against the clean release commit. Build-matrix, shell and workflow checks and verifier failure controls pass. Independent review, the full gate and CI remain pending; the installed release reading waits for the next authorized release dry run or cut.
+Status: built; release staging uses ignored target directories, and both Windows packaging workflows verify the installed executables against the clean release commit. Build-matrix, shell and workflow checks and verifier failure controls pass. Initial review corrections are built; follow-up review, the full gate and CI remain pending; the installed release reading waits for the next authorized release dry run or cut.
 
 ## What exists
 

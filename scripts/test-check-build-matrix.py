@@ -729,6 +729,60 @@ def check_appimage_workflow_cases() -> tuple[int, int]:
     return failures, len(cases)
 
 
+def check_release_build_id_cases() -> tuple[int, int]:
+    release = ".github/workflows/release.yml"
+    desktop = ".github/workflows/release-desktop.yml"
+    command = '              & $gitBash scripts/check-release-build-id.sh $expectedVersion $name (Join-Path $installDir "$name.exe")\n'
+    cases = [
+        ("both installed packages are checked", None, None, None),
+        ("gate runs verifier tests", "Makefile", "\tbash scripts/test-check-release-build-id.sh\n", ""),
+        ("commented verifier tests fail", "Makefile", "\tbash scripts/test-check-release-build-id.sh\n", "\t# bash scripts/test-check-release-build-id.sh\n"),
+        (
+            "checkout-root staging fails", release,
+            "          mkdir -p target/release-artifacts target/staging\n          cp target/release/chan.exe",
+            "          mkdir -p release-artifacts staging\n          cp target/release/chan.exe",
+        ),
+        (
+            "extra checkout-root artifact write fails", release,
+            "          mkdir -p target/release-artifacts target/staging\n          cp target/release/chan.exe",
+            "          mkdir -p target/release-artifacts target/staging\n          mkdir -p release-artifacts\n          cp target/release/chan.exe",
+        ),
+    ]
+    for relative in (release, desktop):
+        cases.extend((
+            ("missing installed check", relative, command, ""),
+            ("commented installed check", relative, command, command.replace("& $gitBash", "# & $gitBash")),
+            ("PATH bash resolution", relative, command, command.replace("& $gitBash", "bash")),
+            ("only CLI identity checked", relative, 'foreach ($name in @("chan", "chan-desktop"))', 'foreach ($name in @("chan"))'),
+            ("failed identity is fatal", relative, 'throw "Installed $name does not identify the clean release commit"', 'Write-Output "Installed $name does not identify the clean release commit"'),
+        ))
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="chan-release-build-id-contract.") as scratch:
+        tree = Path(scratch)
+        (tree / ".github/workflows").mkdir(parents=True)
+        for label, target, before, after in cases:
+            for relative in (release, desktop, "Makefile"):
+                text = (ROOT / relative).read_text(encoding="utf-8")
+                if relative == target:
+                    assert before is not None and after is not None and text.count(before) == 1, (label, relative)
+                    text = text.replace(before, after, 1)
+                (tree / relative).write_text(text, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "release-build-id", str(tree)],
+                capture_output=True, text=True, check=False,
+            )
+            output = result.stdout + result.stderr
+            ok = (result.returncode == 0 and "build-matrix contract: PASS" in output) if target is None else (
+                result.returncode == 1 and target in output
+            )
+            if ok:
+                print(f"ok - release-build-id: {label}")
+            else:
+                failures += 1
+                print(f"not ok - release-build-id: {label}: {output.rstrip()}", file=sys.stderr)
+    return failures, len(cases)
+
+
 def check_aur_downstream_cases() -> tuple[int, int]:
     relative = ".github/workflows/publish-downstream.yml"
     original = (ROOT / relative).read_text(encoding="utf-8")
@@ -914,11 +968,13 @@ def main() -> int:
     failures += pin_failures
     appimage_failures, appimage_total = check_appimage_workflow_cases()
     failures += appimage_failures
+    build_id_failures, build_id_total = check_release_build_id_cases()
+    failures += build_id_failures
     aur_downstream_failures, aur_downstream_total = check_aur_downstream_cases()
     failures += aur_downstream_failures
     aur_dispatch_failures, aur_dispatch_total = check_aur_dispatch_input_cases()
     failures += aur_dispatch_failures
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + aur_downstream_total + aur_dispatch_total
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + build_id_total + aur_downstream_total + aur_dispatch_total
     if failures:
         print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1
