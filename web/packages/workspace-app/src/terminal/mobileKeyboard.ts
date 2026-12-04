@@ -11,12 +11,14 @@ export type NavigatorTouchHint = {
 export type VisualViewportLike = {
   readonly height: number;
   readonly offsetTop: number;
+  readonly scale?: number;
   addEventListener(type: string, listener: () => void): void;
   removeEventListener(type: string, listener: () => void): void;
 };
 
 export type VisualViewportWindow = {
   readonly innerHeight: number;
+  readonly innerWidth?: number;
   readonly visualViewport?: VisualViewportLike | null;
   readonly navigator?: NavigatorTouchHint;
   scrollTo(x: number, y: number): void;
@@ -113,6 +115,129 @@ export function installVisualViewportInset(
     vv.removeEventListener("scroll", sync);
     win.removeEventListener("resize", sync);
     doc.documentElement.style.removeProperty("--vv-keyboard-inset");
+  };
+}
+
+/// The least the visible height must drop to count as a soft keyboard: more
+/// than the bar iPadOS shows over a hardware keyboard, well under any phone's
+/// soft keyboard.
+export const SOFT_KEYBOARD_MIN_PX = 120;
+
+export type SoftKeyboardOptions = {
+  /// The IME shrinks the layout viewport too, as in the Android app, which
+  /// pads its content above the IME. Defaults to an Android user agent.
+  imeResizesLayout?: boolean;
+};
+
+/// Report whether a soft keyboard is up, calling `onChange` with the answer
+/// at once and whenever it changes. iOS shrinks only the visual viewport over
+/// the keyboard, so the drop is the window's inner height less the visual
+/// viewport's; WebKit measures both in the zoomed page's pixels under a pinch
+/// zoom, so the drop is scaled back by the zoom. A window resize, as in Stage
+/// Manager, moves both and reads as no keyboard. Where the IME shrinks the
+/// layout viewport too, as in the Android app, Blink keeps the window's inner
+/// height at the layout's under a zoom, so the drop is the inner height less
+/// the visual height scaled back, and also the fall from the tallest visual
+/// height seen at the current width, each width keeping its own, so a
+/// rotation and back keeps both orientations' heights. A width first seen
+/// with a keyboard up, as after a rotation with the IME up, has no full
+/// height yet: it keeps the keyboard up until its height rises by
+/// [`SOFT_KEYBOARD_MIN_PX`], which then becomes its full height. A width
+/// met again with no keyboard up drops what it carried.
+export function watchSoftKeyboard(
+  onChange: (up: boolean) => void,
+  win: VisualViewportWindow | undefined = typeof window === "undefined" ? undefined : window,
+  options: SoftKeyboardOptions = {},
+): () => void {
+  const vv = win?.visualViewport;
+  if (!win || !vv) {
+    onChange(false);
+    return () => {};
+  }
+  const resizes = options.imeResizesLayout ?? /Android/i.test(win.navigator?.userAgent ?? "");
+  const tallest = new Map<number, number>();
+  // Widths first seen with a keyboard up, each with the lowest height seen.
+  const lowestUp = new Map<number, number>();
+  let up: boolean | null = null;
+  const sync = (): void => {
+    const scale = vv.scale ?? 1;
+    const visible = vv.height * scale;
+    let drop = resizes ? win.innerHeight - visible : (win.innerHeight - vv.height) * scale;
+    if (resizes) {
+      const width = win.innerWidth ?? 0;
+      if (up !== true) lowestUp.delete(width);
+      const lowest = lowestUp.get(width);
+      if (lowest !== undefined) {
+        if (visible - lowest < SOFT_KEYBOARD_MIN_PX) {
+          lowestUp.set(width, Math.min(lowest, visible));
+          return;
+        }
+        lowestUp.delete(width);
+      } else if (!tallest.has(width) && up === true) {
+        lowestUp.set(width, visible);
+        return;
+      }
+      const top = Math.max(tallest.get(width) ?? 0, visible);
+      tallest.set(width, top);
+      drop = Math.max(drop, top - visible);
+    }
+    const next = drop >= SOFT_KEYBOARD_MIN_PX;
+    if (next !== up) {
+      up = next;
+      onChange(next);
+    }
+  };
+  sync();
+  vv.addEventListener("resize", sync);
+  win.addEventListener("resize", sync);
+  return () => {
+    vv.removeEventListener("resize", sync);
+    win.removeEventListener("resize", sync);
+  };
+}
+
+const softKeyboardListeners = new Set<(up: boolean) => void>();
+let softKeyboardUp = false;
+let stopSharedWatch: (() => void) | undefined;
+
+/// Start the app's one soft-keyboard watcher, at boot, so the heights it
+/// measures from predate any keyboard: a watcher started with an IME already
+/// up in the Android app would take the shrunk height for the full one.
+/// Starting again replaces the watcher. Returns the stop, which tells the
+/// followers of a keyboard that was up that it no longer is.
+export function startSoftKeyboardWatch(
+  win: VisualViewportWindow | undefined = typeof window === "undefined" ? undefined : window,
+  options: SoftKeyboardOptions = {},
+): () => void {
+  stopSharedWatch?.();
+  const stop = watchSoftKeyboard(
+    (up) => {
+      softKeyboardUp = up;
+      for (const listener of softKeyboardListeners) listener(up);
+    },
+    win,
+    options,
+  );
+  const stopThis = (): void => {
+    stop();
+    if (stopSharedWatch !== stopThis) return;
+    stopSharedWatch = undefined;
+    if (!softKeyboardUp) return;
+    softKeyboardUp = false;
+    for (const listener of softKeyboardListeners) listener(false);
+  };
+  stopSharedWatch = stopThis;
+  return stopThis;
+}
+
+/// Follow the app's soft-keyboard watcher: `onChange` hears the answer at
+/// once and on every change. Starts the watcher if boot did not.
+export function onSoftKeyboard(onChange: (up: boolean) => void): () => void {
+  if (!stopSharedWatch) startSoftKeyboardWatch();
+  softKeyboardListeners.add(onChange);
+  onChange(softKeyboardUp);
+  return () => {
+    softKeyboardListeners.delete(onChange);
   };
 }
 

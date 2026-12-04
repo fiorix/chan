@@ -13,6 +13,10 @@ import {
   installVisualViewportInset,
   isMobileTouchHost,
   resetMobileComposition,
+  onSoftKeyboard,
+  SOFT_KEYBOARD_MIN_PX,
+  startSoftKeyboardWatch,
+  watchSoftKeyboard,
   type LatchMode,
   type VisualViewportDocument,
   type VisualViewportLike,
@@ -130,7 +134,14 @@ describe("isMobileTouchHost", () => {
 });
 
 describe("installVisualViewportInset", () => {
-  function makeViewportHarness(opts?: { mobile?: boolean; innerHeight?: number; height?: number; offsetTop?: number }) {
+  function makeViewportHarness(opts?: {
+    mobile?: boolean;
+    innerHeight?: number;
+    innerWidth?: number;
+    height?: number;
+    offsetTop?: number;
+    android?: boolean;
+  }) {
     const vvListeners = new Map<string, Set<() => void>>();
     const winListeners = new Map<string, Set<() => void>>();
     const vars = new Map<string, string>();
@@ -138,8 +149,10 @@ describe("installVisualViewportInset", () => {
 
     const state = {
       innerHeight: opts?.innerHeight ?? 844,
+      innerWidth: opts?.innerWidth ?? 390,
       height: opts?.height ?? 844,
       offsetTop: opts?.offsetTop ?? 0,
+      scale: 1,
     };
 
     const vv: VisualViewportLike = {
@@ -148,6 +161,9 @@ describe("installVisualViewportInset", () => {
       },
       get offsetTop() {
         return state.offsetTop;
+      },
+      get scale() {
+        return state.scale;
       },
       addEventListener(type, listener) {
         if (!vvListeners.has(type)) vvListeners.set(type, new Set());
@@ -162,8 +178,13 @@ describe("installVisualViewportInset", () => {
       get innerHeight() {
         return state.innerHeight;
       },
+      get innerWidth() {
+        return state.innerWidth;
+      },
       visualViewport: vv,
-      navigator: opts?.mobile
+      navigator: opts?.android
+        ? { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0 Mobile", platform: "Linux aarch64", maxTouchPoints: 5 }
+        : opts?.mobile
         ? { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", platform: "iPhone", maxTouchPoints: 5 }
         : { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform: "MacIntel", maxTouchPoints: 0 },
       scrollTo,
@@ -270,6 +291,252 @@ describe("installVisualViewportInset", () => {
     expect(h.vars.get("--vv-keyboard-inset")).toBe("250px");
     expect(h.scrollTo).not.toHaveBeenCalled();
     stop();
+  });
+
+  describe("watchSoftKeyboard", () => {
+    test("follows a soft keyboard over the visual viewport, as on iOS, wherever the page scrolls", () => {
+      const h = makeViewportHarness({ mobile: true, innerHeight: 844, height: 844 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      expect(seen).toEqual([false]);
+
+      h.state.height = 508;
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+
+      // The layout viewport scrolled to reveal the caret: still up.
+      h.state.offsetTop = 336;
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+
+      h.state.offsetTop = 0;
+      h.state.height = 844;
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true, false]);
+      stop();
+    });
+
+    test("sees an iOS keyboard already up when it starts", () => {
+      const h = makeViewportHarness({ mobile: true, innerHeight: 844, height: 508 });
+      const seen: boolean[] = [];
+      watchSoftKeyboard((up) => seen.push(up), h.win)();
+      expect(seen).toEqual([true]);
+    });
+
+    test("reads no keyboard on iOS when the window itself shrinks or the page is zoomed", () => {
+      const h = makeViewportHarness({ mobile: true, innerHeight: 1180, height: 1180 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      // Stage Manager: the window, and with it both viewports, gets shorter.
+      h.state.innerHeight = 700;
+      h.state.height = 700;
+      h.emitWinResize();
+      h.emitVv("resize");
+      // A pinch zoom: the window's inner height and the visual viewport's
+      // both count the zoomed page's pixels, half as many as at scale 1.
+      h.state.scale = 2;
+      h.state.innerHeight = 350;
+      h.state.height = 350;
+      h.state.offsetTop = 200;
+      h.emitWinResize();
+      h.emitVv("resize");
+      expect(seen).toEqual([false]);
+      // A keyboard while zoomed: 200 px of the screen, 100 zoomed pixels.
+      h.state.height = 250;
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+      stop();
+    });
+
+    test("follows an IME that shrinks the whole page, as the Android app's padding does", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, height: 800 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      h.state.innerHeight = 470;
+      h.state.height = 470;
+      h.emitWinResize();
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+      h.state.innerHeight = 800;
+      h.state.height = 800;
+      h.emitWinResize();
+      expect(seen).toEqual([false, true, false]);
+      stop();
+    });
+
+    test("reads a pinch zoom on Android as no keyboard, where the window keeps its height", () => {
+      // Blink keeps the window's inner height at the layout's under a zoom.
+      const h = makeViewportHarness({ android: true, innerHeight: 800, height: 800 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      h.state.scale = 1.25;
+      h.state.height = 640;
+      h.emitVv("resize");
+      expect(seen).toEqual([false]);
+      // The IME shrinks the page while zoomed.
+      h.state.innerHeight = 470;
+      h.state.height = 376;
+      h.emitWinResize();
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+      stop();
+    });
+
+    test("does not count the bar iPadOS shows over a hardware keyboard", () => {
+      const h = makeViewportHarness({ mobile: true, innerHeight: 1180, height: 1180 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      h.state.height = 1180 - (SOFT_KEYBOARD_MIN_PX - 1);
+      h.emitVv("resize");
+      expect(seen).toEqual([false]);
+      h.state.height = 1180 - SOFT_KEYBOARD_MIN_PX;
+      h.emitVv("resize");
+      expect(seen).toEqual([false, true]);
+      stop();
+    });
+
+    test("keeps each width's full height on Android, so a rotation with the IME up still reads it", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, innerWidth: 400, height: 800 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      const turn = (width: number, height: number): void => {
+        h.state.innerWidth = width;
+        h.state.innerHeight = height;
+        h.state.height = height;
+        h.emitWinResize();
+      };
+
+      // Landscape and back with no keyboard: both full heights are known.
+      turn(800, 400);
+      turn(400, 800);
+      expect(seen).toEqual([false]);
+
+      // Up in portrait, then turned with it up: the landscape height is no
+      // baseline for itself.
+      turn(400, 470);
+      expect(seen).toEqual([false, true]);
+      turn(800, 180);
+      expect(seen).toEqual([false, true]);
+      turn(800, 400);
+      expect(seen).toEqual([false, true, false]);
+      stop();
+    });
+
+    test("keeps the keyboard up through a rotation into a width not seen yet, until the IME goes", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, innerWidth: 400, height: 800 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      // A device turning fires both the window's resize and the viewport's.
+      const turn = (width: number, height: number): void => {
+        h.state.innerWidth = width;
+        h.state.innerHeight = height;
+        h.state.height = height;
+        h.emitWinResize();
+        h.emitVv("resize");
+      };
+      turn(400, 470);
+      expect(seen).toEqual([false, true]);
+      // Turned with the IME up into a width never seen without it, through
+      // a height partway into the turn.
+      turn(800, 300);
+      turn(800, 160);
+      expect(seen).toEqual([false, true]);
+      // The IME goes: its height rises, and becomes the width's full height.
+      turn(800, 400);
+      expect(seen).toEqual([false, true, false]);
+      turn(800, 180);
+      expect(seen).toEqual([false, true, false, true]);
+      stop();
+    });
+
+    test("sees the next keyboard at a width whose carry outlived the turn back", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, innerWidth: 400, height: 800 });
+      const seen: boolean[] = [];
+      const stop = watchSoftKeyboard((up) => seen.push(up), h.win);
+      const turn = (width: number, height: number): void => {
+        h.state.innerWidth = width;
+        h.state.innerHeight = height;
+        h.state.height = height;
+        h.emitWinResize();
+        h.emitVv("resize");
+      };
+      turn(400, 470);
+      // Turned with the IME up into a width never seen, the IME going during
+      // the turn, then back with no keyboard.
+      turn(800, 400);
+      turn(400, 800);
+      expect(seen.at(-1)).toBe(false);
+      const before = seen.length;
+      // Turned again with no keyboard, then the IME comes up there.
+      turn(800, 400);
+      turn(800, 180);
+      expect(seen.slice(before)).toEqual([true]);
+      stop();
+    });
+
+    test("answers no keyboard without a visual viewport, and removes its listeners", () => {
+      const seen: boolean[] = [];
+      const none = watchSoftKeyboard((up) => seen.push(up), {
+        innerHeight: 800,
+        visualViewport: null,
+        scrollTo: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+      expect(seen).toEqual([false]);
+      none();
+
+      const h = makeViewportHarness({ mobile: true });
+      const stop = watchSoftKeyboard(() => {}, h.win);
+      stop();
+      expect(h.vvListeners.get("resize")?.size ?? 0).toBe(0);
+      expect(h.winListeners.get("resize")?.size ?? 0).toBe(0);
+    });
+
+    test("a stop tells the followers that a keyboard that was up is down", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, height: 800 });
+      const stopShared = startSoftKeyboardWatch(h.win);
+      const heard: boolean[] = [];
+      const unfollow = onSoftKeyboard((up) => heard.push(up));
+      h.state.innerHeight = 470;
+      h.state.height = 470;
+      h.emitWinResize();
+      expect(heard).toEqual([false, true]);
+      stopShared();
+      expect(heard).toEqual([false, true, false]);
+      unfollow();
+    });
+
+    test("the app starts the shared watcher at boot on a touch host", () => {
+      const app = readFileSync("src/App.svelte", "utf8");
+      expect(app).toContain("if (isMobileTouchHost()) stopTrackers.push(startSoftKeyboardWatch());");
+    });
+
+    test("one shared watcher, started at boot, answers every follower from the heights it saw first", () => {
+      const h = makeViewportHarness({ android: true, innerHeight: 800, height: 800 });
+      const stopShared = startSoftKeyboardWatch(h.win);
+      try {
+        h.state.innerHeight = 470;
+        h.state.height = 470;
+        h.emitWinResize();
+        // A follower that arrives with the IME already up hears it at once.
+        const late: boolean[] = [];
+        const stopLate = onSoftKeyboard((up) => late.push(up));
+        expect(late).toEqual([true]);
+        h.state.innerHeight = 800;
+        h.state.height = 800;
+        h.emitWinResize();
+        expect(late).toEqual([true, false]);
+        stopLate();
+        h.state.innerHeight = 470;
+        h.state.height = 470;
+        h.emitWinResize();
+        expect(late, "an unfollowed listener hears nothing").toEqual([true, false]);
+      } finally {
+        stopShared();
+      }
+      expect(h.winListeners.get("resize")?.size ?? 0).toBe(0);
+    });
   });
 });
 

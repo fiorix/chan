@@ -155,6 +155,7 @@ import { openLinkPreview } from "../editor/link_preview";
 import { exportPathToPdf } from "../state/fileActionExecutors";
 import { saveDraftTabToWorkspace } from "../state/tabs.svelte";
 import { draftPath } from "../__tests__/drafts";
+import { startSoftKeyboardWatch } from "../terminal/mobileKeyboard";
 
 const caps = vi.hoisted(() => ({ workspace: true }));
 
@@ -3271,8 +3272,29 @@ describe("the keyboard bar on a touch host", () => {
     return keyboardBar(target)!.querySelector<HTMLButtonElement>('button[aria-label="Hide keyboard"]')!;
   }
 
+  // jsdom has no visual viewport; a fake one plays the soft keyboard, and
+  // the app's shared watcher, which boot starts, watches it.
+  let viewport: EventTarget & { height: number; offsetTop: number };
+  let stopWatch: () => void;
+  beforeEach(() => {
+    viewport = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: viewport });
+    stopWatch = startSoftKeyboardWatch(window);
+  });
+  afterEach(() => {
+    stopWatch();
+    Reflect.deleteProperty(window, "visualViewport");
+  });
+
+  /// The soft keyboard covers `px` of the visual viewport (0: down).
+  async function keyboardCovers(px: number): Promise<void> {
+    viewport.height = window.innerHeight - px;
+    viewport.dispatchEvent(new Event("resize"));
+    await settle(2);
+  }
+
   /// A finger's tap on the text: the touch, the focus it gives, the click.
-  async function tapText(target: HTMLElement): Promise<void> {
+  async function touchText(target: HTMLElement): Promise<void> {
     const content = target.querySelector<HTMLElement>(".cm-content")!;
     const down = new Event("pointerdown", { bubbles: true, cancelable: true });
     Object.defineProperty(down, "pointerType", { value: "touch" });
@@ -3280,6 +3302,12 @@ describe("the keyboard bar on a touch host", () => {
     editorView(target).focus();
     content.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     await settle(2);
+  }
+
+  /// A tap on the text on a phone: the tap, and the keyboard it raises.
+  async function tapText(target: HTMLElement): Promise<void> {
+    await touchText(target);
+    await keyboardCovers(336);
   }
 
   test("docks the style toolbar over the keyboard while the text has focus, by default", async () => {
@@ -3312,6 +3340,107 @@ describe("the keyboard bar on a touch host", () => {
     expect(editorView(target).hasFocus).toBe(false);
     expect(keyboardBar(target)).toBeNull();
     expect(statusPill.parentElement!.classList.contains("aside")).toBe(false);
+  });
+
+  test("follows the keyboard, not the gesture that raised it", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: null }));
+    const { target } = await render(tab);
+
+    // A long-press selection: focus and a keyboard, no click.
+    editorView(target).focus();
+    await keyboardCovers(336);
+    expect(keyboardBar(target), "bar with the keyboard").not.toBeNull();
+
+    // The keyboard goes down without a blur, as Android's Back does.
+    await keyboardCovers(0);
+    expect(editorView(target).hasFocus).toBe(true);
+    expect(keyboardBar(target), "no bar without a keyboard").toBeNull();
+
+    // A hardware keyboard on an iPad: only the shortcut bar covers the page.
+    await keyboardCovers(55);
+    expect(keyboardBar(target), "no bar for a hardware keyboard").toBeNull();
+    await keyboardCovers(0);
+
+    // A tap raises the keyboard; Back drops it, and the tap with it.
+    await tapText(target);
+    expect(keyboardBar(target), "bar after a tap").not.toBeNull();
+    await keyboardCovers(0);
+    expect(editorView(target).hasFocus).toBe(true);
+    expect(keyboardBar(target), "no bar once Back drops the keyboard").toBeNull();
+  });
+
+  test("a tap raises the bar where no soft keyboard shows, until focus leaves the text", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: null }));
+    const { target } = await render(tab);
+
+    // An iPad with a hardware keyboard: a tap and only the shortcut bar.
+    await touchText(target);
+    await keyboardCovers(55);
+    expect(keyboardBar(target), "the tap shows the bar and its toolbar").not.toBeNull();
+    expect(keyboardBar(target)!.querySelector(".style-toolbar.docked")).not.toBeNull();
+
+    const prompt = document.body.appendChild(document.createElement("input"));
+    try {
+      prompt.focus();
+      await settle(2);
+      expect(keyboardBar(target), "gone with the text's focus").toBeNull();
+      editorView(target).focus();
+      await settle(2);
+      expect(keyboardBar(target), "focus back without a tap raises nothing").toBeNull();
+    } finally {
+      prompt.remove();
+    }
+  });
+
+  test("looks at focus again when the keyboard changes, for a focused node removed unannounced", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: null }));
+    const { target } = await render(tab);
+    editorView(target).focus();
+    await settle(2);
+
+    // Focus leaves the text with no focusout reaching the tab, as when the
+    // focused node is removed; a keyboard then comes up for something else.
+    const swallow = (e: Event): void => e.stopPropagation();
+    window.addEventListener("focusout", swallow, true);
+    const prompt = document.body.appendChild(document.createElement("input"));
+    try {
+      prompt.focus();
+      window.removeEventListener("focusout", swallow, true);
+      await keyboardCovers(336);
+      expect(keyboardBar(target), "no bar for another element's keyboard").toBeNull();
+    } finally {
+      window.removeEventListener("focusout", swallow, true);
+      prompt.remove();
+    }
+  });
+
+  test("comes back when focus returns to the text from a prompt, and stays while the bar has focus", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
+    const tab = seat(fileTab({ styleToolbarOpen: null }));
+    const { target } = await render(tab);
+    await tapText(target);
+    expect(keyboardBar(target)).not.toBeNull();
+
+    // Focus in the bar keeps it, even while a picker replaces the keyboard.
+    hideKey(target).focus();
+    await keyboardCovers(0);
+    expect(keyboardBar(target), "the bar keeps itself while it has focus").not.toBeNull();
+
+    // A prompt outside the editor takes focus, then gives it back.
+    const prompt = document.body.appendChild(document.createElement("input"));
+    try {
+      prompt.focus();
+      await settle(2);
+      expect(keyboardBar(target), "no bar while the prompt has focus").toBeNull();
+      editorView(target).focus();
+      await keyboardCovers(336);
+      expect(keyboardBar(target), "the bar is back with the text's focus").not.toBeNull();
+    } finally {
+      prompt.remove();
+    }
   });
 
   test("keeps only the hide key when the style toolbar is turned off", async () => {
