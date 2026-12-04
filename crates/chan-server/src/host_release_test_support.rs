@@ -62,6 +62,11 @@ pub(crate) fn isolated(suffix: &str) -> bool {
 
     const CHILD: &str = "CHAN_TEST_HOST_RELEASE_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(suffix) {
+        assert_eq!(
+            Some(crate::mcp_bridge::unix_socket_dir()),
+            std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
+            "the isolated case's servers would bind outside its own runtime dir"
+        );
         return false;
     }
     // The selector can name a sibling; libtest names the caller independently.
@@ -70,7 +75,7 @@ pub(crate) fn isolated(suffix: &str) -> bool {
         .expect("libtest caller name")
         .to_owned();
     let home = tempfile::tempdir().expect("isolated home");
-    let runtime_dir = tempfile::tempdir().expect("isolated sockets");
+    let runtime_dir = isolated_runtime_dir();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -133,4 +138,17 @@ pub(crate) fn isolated(suffix: &str) -> bool {
         );
     });
     true
+}
+
+/// The child's XDG_RUNTIME_DIR, where its servers bind their sockets. It must
+/// be private: a server rejects any other runtime dir and binds in the shared
+/// per-user fallback, `/tmp/chan-control-<uid>`, beside the person's own
+/// running Chan.
+fn isolated_runtime_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("isolated sockets");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("private isolated sockets");
+    dir
 }

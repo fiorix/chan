@@ -5037,6 +5037,16 @@ mod tests {
             for dir in ["home", "chan", "run", "tmp"] {
                 std::fs::create_dir(root.path().join(dir)).unwrap();
             }
+            // A runtime dir that is not 0700 is rejected, and the child would
+            // bind in the shared per-user fallback instead.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    root.path().join("run"),
+                    std::fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
+            }
             let socket_path = root.path().join("notify.sock");
             let socket = UnixDatagram::bind(&socket_path).expect("private notify socket");
             let mut command = tokio::process::Command::new(&exe);
