@@ -33,7 +33,6 @@ import {
   sessionWindowId,
   UploadAbortError,
   usesStandaloneFiles,
-  windowLibraryId,
   type SurveySpec,
   type TransferRoot,
   type WatchSubscription,
