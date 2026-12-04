@@ -55,14 +55,64 @@ async function save(): Promise<void> {
   await vi.advanceTimersByTimeAsync(750);
 }
 
-test.each(["debounce", "exit"])("a never-occupied native window makes no session mutation on %s", async (trigger) => {
+test.each(["debounce", "exit"].flatMap((trigger) =>
+  (["blue", "green"] as const).map((color) => ({ trigger, color }))))("a never-occupied $color native window makes no session mutation on $trigger", async ({ trigger, color }) => {
   await store.bootstrap();
   expect(tabs.hasAnyTab()).toBe(false);
+  tabs.layout.focusColor = color;
   if (trigger === "debounce") {
     await save();
     await save();
     store.flushSessionSaveOnExit();
   }
+  else store.flushSessionSaveOnExit();
+  expect(client.api.putSession).not.toHaveBeenCalled();
+  expect(client.api.deleteSession).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test.each(["debounce", "exit"].flatMap((trigger) =>
+  (["blue", "green"] as const).flatMap((color) =>
+    [true, false].map((native) => ({ trigger, color, native })))))(
+  "retained empty $color layout uses $trigger persistence (native: $native)", async ({ trigger, color, native }) => {
+    host.managed = native;
+    await store.bootstrap();
+    fixtures.resetLayout([fixtures.terminalTab({ terminalSessionId: "live" })]);
+    tabs.layout.focusColor = color;
+    await save();
+    expect(client.api.putSession).toHaveBeenCalledOnce();
+    vi.mocked(client.api.putSession).mockClear();
+    fixtures.resetLayout([]);
+    tabs.layout.focusColor = color;
+    const expected = { layout: { k: "l", t: [], ...(color === "green" ? { f: 1, wc: "g" } : {}) } };
+    if (trigger === "debounce") {
+      await save();
+      if (native) {
+        expect(client.api.putSession).toHaveBeenCalledWith(expected);
+        expect(client.api.deleteSession).not.toHaveBeenCalled();
+      } else {
+        expect(client.api.putSession).not.toHaveBeenCalled();
+        expect(client.api.deleteSession).toHaveBeenCalledOnce();
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    } else {
+      store.flushSessionSaveOnExit();
+      expect(fetch).toHaveBeenCalledOnce();
+      const init = vi.mocked(fetch).mock.calls[0]![1]!;
+      expect(init.method).toBe(native ? "PUT" : "DELETE");
+      if (native) expect(JSON.parse(init.body as string)).toEqual(expected);
+      expect(client.api.putSession).not.toHaveBeenCalled();
+      expect(client.api.deleteSession).not.toHaveBeenCalled();
+    }
+  },
+);
+
+test.each(["debounce", "exit"])("a loaded green empty native layout survives %s without spawning or deleting", async (trigger) => {
+  vi.mocked(client.api.getSession).mockResolvedValue({ layout: { k: "l", t: [], wc: "g" } });
+  await store.bootstrap();
+  expect(tabs.hasAnyTab()).toBe(false);
+  expect(tabs.layout.focusColor).toBe("green");
+  if (trigger === "debounce") await save();
   else store.flushSessionSaveOnExit();
   expect(client.api.putSession).not.toHaveBeenCalled();
   expect(client.api.deleteSession).not.toHaveBeenCalled();

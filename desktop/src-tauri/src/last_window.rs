@@ -62,13 +62,15 @@ pub(crate) fn refusal(gesture: Gesture, reading: &Reading) -> Option<String> {
     }
 }
 
-/// The labels of visible or minimized windows that keep chan running:
+/// The labels of visible or minimized windows that keep chan running, also
+/// while macOS hides the application as a whole:
 /// watcher-opened local and devserver windows and control terminals, less the
 /// ones the desktop put away ([`put_away`]). The About window is not one:
 /// closing it as the last window ends chan with no guard, so it cannot stand
 /// in for a shown window.
 pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Vec<String> {
     let gone = put_away(state);
+    let app_hidden = crate::single_instance::app_is_hidden(app);
     app.webview_windows()
         .into_iter()
         .filter(|(label, window)| {
@@ -77,14 +79,21 @@ pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) ->
                 gone.contains(label),
                 window.is_visible().unwrap_or(false),
                 window.is_minimized().unwrap_or(false),
+                app_hidden,
             )
         })
         .map(|(label, _)| label)
         .collect()
 }
 
-fn counts_as_shown(label: &str, put_away: bool, visible: bool, minimized: bool) -> bool {
-    keeps_chan_running(label) && !put_away && (visible || minimized)
+fn counts_as_shown(
+    label: &str,
+    put_away: bool,
+    visible: bool,
+    minimized: bool,
+    app_hidden: bool,
+) -> bool {
+    keeps_chan_running(label) && !put_away && (app_hidden || visible || minimized)
 }
 
 /// The labels of the windows the desktop put away itself: the buried ones (a
@@ -106,7 +115,8 @@ fn keeps_chan_running(label: &str) -> bool {
 }
 
 /// Current close consequence from actual native visibility. A minimized
-/// window still counts as shown; a buried or natively hidden window does not.
+/// window or macOS-hidden application still counts as shown; an individually
+/// buried or natively hidden window does not.
 pub(crate) fn read_close<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -219,13 +229,23 @@ pub(crate) mod tests {
     #[test]
     fn minimized_native_windows_count_but_buried_hidden_and_auxiliary_windows_do_not() {
         for label in ["local::w", "lib-owner::w", "control-terminal-owner"] {
-            assert!(counts_as_shown(label, false, true, false));
-            assert!(counts_as_shown(label, false, false, true));
-            assert!(!counts_as_shown(label, false, false, false));
-            assert!(!counts_as_shown(label, true, true, false));
-            assert!(!counts_as_shown(label, true, false, true));
+            assert!(counts_as_shown(label, false, true, false, false));
+            assert!(counts_as_shown(label, false, false, true, false));
+            assert!(!counts_as_shown(label, false, false, false, false));
+            assert!(!counts_as_shown(label, true, true, false, false));
+            assert!(!counts_as_shown(label, true, false, true, false));
         }
-        assert!(!counts_as_shown("about", false, true, true));
+        assert!(!counts_as_shown("about", false, true, true, false));
+    }
+
+    #[test]
+    fn app_hidden_windows_keep_the_last_window_guard_and_exit_decision() {
+        for label in ["local::w", "lib-owner::w", "control-terminal-owner"] {
+            assert!(counts_as_shown(label, false, false, false, true));
+            assert!(counts_as_shown(label, false, false, true, true));
+            assert!(!counts_as_shown(label, true, false, false, true));
+        }
+        assert!(!counts_as_shown("about", false, false, false, true));
     }
 
     #[test]

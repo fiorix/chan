@@ -77,12 +77,17 @@ export function nativeCloseOccupancy(): string {
   });
 }
 
+function movedTerminalForClose(moved: MovedNativeTerminal | null): MovedNativeTerminal | null {
+  // An unnamed move protects an emptied source, never other tabs' live PTYs.
+  return moved && (moved.session !== null || !hasAnyTab()) ? moved : null;
+}
+
 export async function uiCloseConfirm(): Promise<CloseConfirmChoice> {
   if (!isManagedNativeCloseSurface()) return openConfirm(null, null);
   try {
     const native = await prepareNativeWindowClose(nativeCloseOccupancy());
-    const moved = peekLastMovedOutSession();
-    return await openConfirm(native, native && moved ? { session: moved.session } : null);
+    const moved = movedTerminalForClose(peekLastMovedOutSession());
+    return await openConfirm(native, native ? moved : null);
   } catch (error) {
     setTransientStatus(`close unavailable: ${String(error)}`);
     return "cancel";
@@ -99,10 +104,9 @@ export async function requestNativeWindowClose(options: {
   if (!isManagedNativeCloseSurface()) return false;
   if (closeConfirmState.open && closeConfirmState.native) return true;
   try {
-    const movedOut = peekLastMovedOutSession();
-    const moved = options.moved ?? (movedOut ? { session: movedOut.session ?? null } : null);
     const native = await prepareNativeWindowClose(nativeCloseOccupancy(), options.terminalExit);
     if (!native) return false;
+    const moved = movedTerminalForClose(options.moved ?? peekLastMovedOutSession());
     if (options.terminalExit) retainNativeTerminalExit();
     const hasOtherContent = Object.values(layout.nodes).some((node) =>
       node.kind === "leaf" && allPaneTabs(node).some((tab) => tab.kind !== "terminal"));

@@ -907,6 +907,63 @@ impl DevserverFeed {
         })
     }
 
+    /// The connection snapshot this native claim request is allowed to update.
+    /// Retaining its Arc makes a response from a retired connection harmless.
+    fn native_terminal_snapshot(
+        &self,
+        record: &chan_server::WindowRecord,
+    ) -> Result<Arc<Mutex<window_watcher_wiring::DevserverWindowSnapshot>>, String> {
+        let label = window_watcher::native_label(record);
+        self.windows
+            .lock()
+            .unwrap()
+            .values()
+            .find(|snapshot| {
+                snapshot
+                    .lock()
+                    .unwrap()
+                    .windows
+                    .iter()
+                    .any(|row| window_watcher::native_label(row) == label)
+            })
+            .cloned()
+            .ok_or_else(|| "window owner changed".to_string())
+    }
+
+    /// Apply an HTTP claim/Keep response without waiting for a watch frame.
+    /// A newer claim from the feed wins; a replaced connection or tenant does
+    /// not receive the old response. Unrelated row metadata stays untouched.
+    fn set_native_terminal(
+        &self,
+        snapshot: &Arc<Mutex<window_watcher_wiring::DevserverWindowSnapshot>>,
+        observed: &chan_server::WindowRecord,
+        claim: Option<chan_server::NativeTerminalClaim>,
+    ) -> Result<Option<chan_server::NativeTerminalClaim>, String> {
+        let connections = self.windows.lock().unwrap();
+        if !connections
+            .values()
+            .any(|current| Arc::ptr_eq(current, snapshot))
+        {
+            return Err("window owner changed".into());
+        }
+        let label = window_watcher::native_label(observed);
+        let mut snapshot = snapshot.lock().unwrap();
+        let current = snapshot
+            .windows
+            .iter_mut()
+            .find(|row| window_watcher::native_label(row) == label)
+            .filter(|row| {
+                row.prefix == observed.prefix
+                    && row.token == observed.token
+                    && native_close::eligible_terminal(row)
+            })
+            .ok_or("native terminal window changed")?;
+        if current.native_terminal == observed.native_terminal {
+            current.native_terminal = claim;
+        }
+        Ok(current.native_terminal.clone())
+    }
+
     /// Current devserver window record for a BARE `window_id`, plus the owning
     /// devserver id -- the `cs window rm` resolution, where only the id (no
     /// composite label) crosses the bridge. Window ids are random hex minted
@@ -4797,7 +4854,13 @@ async fn native_terminal_state(
         .devservers
         .get(&devserver)
         .ok_or("window owner disconnected")?;
-    devserver::claim_native_terminal(&conn, &record, &state.native_closes.identity(label)).await
+    let snapshot = state.devserver_feed.native_terminal_snapshot(&record)?;
+    let claim =
+        devserver::claim_native_terminal(&conn, &record, &state.native_closes.identity(label))
+            .await?;
+    state
+        .devserver_feed
+        .set_native_terminal(&snapshot, &record, claim)
 }
 
 /// Close-cascade tail. The SPA
@@ -11082,6 +11145,122 @@ mod tests {
         assert_eq!(id, "ds-1");
         assert_eq!(record.token, "fresh-token");
         assert!(feed.record_for_native_label("lib-fed::w-9").is_none());
+    }
+
+    fn native_terminal_feed_fixture() -> (
+        DevserverFeed,
+        Arc<Mutex<window_watcher_wiring::DevserverWindowSnapshot>>,
+        chan_server::WindowRecord,
+        chan_server::NativeTerminalClaim,
+    ) {
+        let record = chan_server::WindowRecord {
+            window_id: "w-1".into(),
+            library_id: "lib-fed".into(),
+            kind: chan_server::WindowKind::Terminal,
+            title: "Terminal".into(),
+            ordinal: 1,
+            label: String::new(),
+            workspace_path: None,
+            prefix: "/terminal".into(),
+            token: "token".into(),
+            persisted: true,
+            connected: true,
+            holders: None,
+            active_transfer: false,
+            control: false,
+            tmux: None,
+            hidden: false,
+            origin: chan_server::WindowOrigin::Native,
+            start_terminal: false,
+            native_terminal: None,
+        };
+        let claim = chan_server::NativeTerminalClaim {
+            native_window: "native-1".into(),
+            pending: Some(chan_server::NativeTerminalExit {
+                session: "ended".into(),
+                generation: 7,
+            }),
+            active: None,
+            kept: false,
+        };
+        let snapshot = Arc::new(Mutex::new(vec![record.clone()].into()));
+        let feed = DevserverFeed::default();
+        feed.register_windows("ds-1".into(), Arc::clone(&snapshot));
+        (feed, snapshot, record, claim)
+    }
+
+    #[test]
+    fn devserver_feed_native_terminal_claim_and_keep_do_not_need_a_watch_frame() {
+        let (feed, snapshot, record, claim) = native_terminal_feed_fixture();
+        // A title update is unrelated to the in-flight claim and must survive it.
+        snapshot.lock().unwrap().windows[0].title = "Renamed".into();
+        let applied = feed
+            .set_native_terminal(&snapshot, &record, Some(claim.clone()))
+            .unwrap();
+        assert_eq!(applied, Some(claim.clone()));
+        let (_, observed) = feed.record_for_native_label("lib-fed::w-1").unwrap();
+        assert_eq!(observed.title, "Renamed");
+        assert_eq!(observed.native_terminal, Some(claim.clone()));
+        let mut kept = claim;
+        kept.kept = true;
+        feed.set_native_terminal(&snapshot, &observed, Some(kept.clone()))
+            .unwrap();
+        assert_eq!(
+            feed.record_for_native_label("lib-fed::w-1")
+                .unwrap()
+                .1
+                .native_terminal,
+            Some(kept)
+        );
+    }
+
+    #[test]
+    fn devserver_feed_native_terminal_late_http_cannot_replace_new_work_or_a_connection() {
+        let (feed, snapshot, record, claim) = native_terminal_feed_fixture();
+        let mut new_work = claim.clone();
+        new_work.active = Some(chan_server::NativeTerminalExit {
+            session: "new".into(),
+            generation: 8,
+        });
+        new_work.pending = None;
+        snapshot.lock().unwrap().windows[0].native_terminal = Some(new_work.clone());
+        assert_eq!(
+            feed.set_native_terminal(&snapshot, &record, Some(claim.clone()))
+                .unwrap(),
+            Some(new_work.clone())
+        );
+        let (_, observed) = feed.record_for_native_label("lib-fed::w-1").unwrap();
+        assert_eq!(observed.native_terminal, Some(new_work.clone()));
+        // Keep was requested against the pending exit, then new work arrived
+        // before its HTTP acknowledgment. Keep cannot reinstate that old exit.
+        let mut pending = record.clone();
+        pending.native_terminal = Some(claim.clone());
+        let mut kept = claim.clone();
+        kept.kept = true;
+        assert_eq!(
+            feed.set_native_terminal(&snapshot, &pending, Some(kept))
+                .unwrap(),
+            Some(new_work)
+        );
+
+        let replacement = Arc::new(Mutex::new(vec![record.clone()].into()));
+        feed.register_windows("ds-1".into(), Arc::clone(&replacement));
+        assert!(feed
+            .set_native_terminal(&snapshot, &record, Some(claim.clone()))
+            .is_err());
+        assert!(replacement.lock().unwrap().windows[0]
+            .native_terminal
+            .is_none());
+        // A remounted tenant under the same row id cannot take the old response.
+        replacement.lock().unwrap().windows[0].token = "replacement-token".into();
+        assert!(feed
+            .set_native_terminal(&replacement, &record, Some(claim.clone()))
+            .is_err());
+        feed.forget("ds-1");
+        assert!(feed
+            .set_native_terminal(&replacement, &record, Some(claim))
+            .is_err());
+        assert!(feed.record_for_native_label("lib-fed::w-1").is_none());
     }
 
     #[test]

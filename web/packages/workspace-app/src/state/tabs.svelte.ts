@@ -2038,6 +2038,7 @@ export function openTerminalInPane(
     profile: opts.profile?.trim() || undefined,
     group: group && group !== DEFAULT_TERMINAL_GROUP ? group : undefined,
   };
+  if (lastMovedOut?.session === null) lastMovedOut = null;
   tabs.push(tab);
   placeCreatedTab(p, side, tab.id, opts.focus);
   // Mark an unnamed creation label as provisional. The server registry

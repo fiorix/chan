@@ -247,7 +247,20 @@ pub(crate) async fn answer(
                 .devservers
                 .get(&devserver_id)
                 .ok_or("window owner disconnected")?;
-            crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, !close).await?
+            let snapshot = state.devserver_feed.native_terminal_snapshot(&record)?;
+            let applied =
+                crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, !close)
+                    .await?;
+            if applied && !close {
+                let mut kept = exit.clone();
+                kept.kept = true;
+                // The server accepted Keep for this exact exit. A new feed
+                // incarnation still wins if it arrived while HTTP answered.
+                state
+                    .devserver_feed
+                    .set_native_terminal(&snapshot, &record, Some(kept))?;
+            }
+            applied
         };
         if !applied {
             return Ok(Answer::Stale);

@@ -71,6 +71,7 @@ import {
   closePane,
   closeTab,
   conflictDialog,
+  consumeLastMovedOutSession,
   draftCloseState,
   equalizePane,
   flushTabEdits,
@@ -4308,8 +4309,8 @@ function serializeSession(): SessionPayload | null {
   // deleted and the window leaves nothing in `cs window list`.
   if (isSessionDiscarded()) return null;
   const layout = serializeLayout({ terminalSessions: true });
+  const retained = sessionLoadFoundBlob || !!lastSessionSnapshot || nativeExitRetained || nativeEmptyRetained;
   if (!layout) {
-    const retained = sessionLoadFoundBlob || !!lastSessionSnapshot || nativeExitRetained || nativeEmptyRetained;
     return nativeCloseManaged && retained ? { layout: { k: "l", t: [] } } : null;
   }
   // Durable (file / graph / browser) content OR a terminal carrying a live
@@ -4343,11 +4344,13 @@ function serializeSession(): SessionPayload | null {
   // (e.g. after a restart, or a workspace off->on that killed its PTYs).
   // Persist the pane STRUCTURE so the layout survives, and recreate it with
   // FRESH shells: serialize WITHOUT session ids so restore spawns fresh PTYs
-  // rather than chasing dead tsids. A truly empty single pane persists nothing.
+  // rather than chasing dead tsids. A single empty pane persists only when
+  // native close retains it.
   if (layoutHasPersistableStructure(layout)) {
     const structure = serializeLayout({ terminalSessions: false });
     if (structure) return { layout: structure };
   }
+  if (nativeCloseManaged && retained) return { layout: serializeLayout({ terminalSessions: false }) ?? { k: "l", t: [] } };
   return null;
 }
 
@@ -4840,6 +4843,7 @@ export async function closeEmptiedWindow(opts: {
     const { requestNativeWindowClose } = await import("./closeConfirm.svelte");
     if (await requestNativeWindowClose({ moved: opts.movedOut ? { session: opts.movedOut.session ?? null } : null })) return;
   }
+  consumeLastMovedOutSession();
   const runDiscard = opts.discard ?? discardWindowSession;
   const discarded = runDiscard({
     reap: opts.movedOut === null,

@@ -18,7 +18,7 @@ vi.mock("../state/store.svelte", async (original) => ({
 import { answerNativeWindowClose, hideWindowFromCloseConfirm, prepareNativeWindowClose, type NativeCloseDecision } from "../api/desktop";
 import { api } from "../api/client";
 import { resetLayout, terminalTab } from "../__tests__/tabs";
-import { activePane, clearTerminalSession, closeTab, consumeLastMovedOutSession, ensureTerminalKeyboardProtocol, isTerminalMoving, markTerminalMovingOut, peekLastMovedOutSession, setTerminalKeyboardProtocolGeneration, setTerminalSession, type TerminalTab } from "../state/tabs.svelte";
+import { activePane, clearTerminalSession, closeTab, consumeLastMovedOutSession, ensureTerminalKeyboardProtocol, isTerminalMoving, markTerminalMovingOut, openTerminalInActivePane, peekLastMovedOutSession, setTerminalKeyboardProtocolGeneration, setTerminalSession, type TerminalTab } from "../state/tabs.svelte";
 import { closeConfirmState, requestNativeWindowClose, resolveCloseConfirm, uiCloseConfirm } from "../state/closeConfirm.svelte";
 import { discardWindowSession, discardWindowSessionLocal, ui } from "../state/store.svelte";
 import { resetConnectionHealthForTests, setConnectionWatchStatus } from "../state/connectionHealth.svelte";
@@ -271,4 +271,60 @@ test("Cancel preserves a moved terminal's identity for a later title-bar Close",
   await expect(second).resolves.toBe("close");
   expect(answerNativeWindowClose).toHaveBeenLastCalledWith("decision-1", expect.any(String), true, { session: "moved-shell" });
   expect(peekLastMovedOutSession()).toBeNull();
+});
+
+test.each(["title-bar", "explicit", "explicit-move"].flatMap((entry) =>
+  ["surviving", "new"].flatMap((content) =>
+    [undefined, "moved-shell"].map((session) => ({ entry, content, session })))))(
+  "$entry close with $content content protects only a named move ($session)", async ({ entry, content, session }) => {
+    const pane = resetLayout([
+      terminalTab({ id: "moving", terminalSessionId: session }),
+      ...(content === "surviving" ? [terminalTab({ id: "live", terminalSessionId: "live-shell" })] : []),
+    ]);
+    markTerminalMovingOut("moving");
+    await closeTab(pane.id, "moving", { force: true });
+    isTerminalMoving("moving");
+    const moved = peekLastMovedOutSession();
+    expect(moved).toEqual({ session: session ?? null });
+    vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, terminal_exit: false });
+    if (content === "new") {
+      const empty = requestNativeWindowClose();
+      await shown();
+      button("Cancel").click();
+      await empty;
+      expect(openTerminalInActivePane({ sessionId: "new-live-shell" })).not.toBeNull();
+    }
+    const pending = entry === "title-bar" ? uiCloseConfirm()
+      : requestNativeWindowClose(entry === "explicit-move" ? { moved } : {});
+    await shown();
+    vi.mocked(answerNativeWindowClose).mockResolvedValue("closed");
+    button("Close and Quit").click();
+    await pending;
+    expect(answerNativeWindowClose).toHaveBeenLastCalledWith(
+      "decision-1", expect.any(String), true, session ? { session } : null,
+    );
+  },
+);
+
+test.each([undefined, "moved-shell"])("new terminal invalidates only an unnamed move marker (%s)", async (session) => {
+  const pane = resetLayout([terminalTab({ id: "moving", terminalSessionId: session })]);
+  markTerminalMovingOut("moving");
+  await closeTab(pane.id, "moving", { force: true });
+  isTerminalMoving("moving");
+  expect(openTerminalInActivePane({ sessionId: "new-live-shell" })).not.toBeNull();
+  expect(peekLastMovedOutSession()).toEqual(session ? { session } : null);
+});
+
+test.each(["title-bar", "explicit"])("an empty %s close retains unnamed move protection", async (entry) => {
+  const pane = resetLayout([terminalTab({ id: "moving" })]);
+  markTerminalMovingOut("moving");
+  await closeTab(pane.id, "moving", { force: true });
+  isTerminalMoving("moving");
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, terminal_exit: false });
+  const pending = entry === "title-bar" ? uiCloseConfirm() : requestNativeWindowClose();
+  await shown();
+  vi.mocked(answerNativeWindowClose).mockResolvedValue("closed");
+  button("Close and Quit").click();
+  await pending;
+  expect(answerNativeWindowClose).toHaveBeenLastCalledWith("decision-1", expect.any(String), true, { session: null });
 });

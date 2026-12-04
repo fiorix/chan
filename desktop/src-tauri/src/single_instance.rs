@@ -861,12 +861,15 @@ enum Forward {
 }
 
 /// Whether the app is hidden as a whole (Cmd+H, or Hide in the app menu), as
-/// AppKit reports it on the main thread. The caller is a runtime worker and
-/// waits for the answer as it waits for a window's visibility
-/// ([`forward_for`]); a main thread it cannot reach reads as not hidden,
+/// AppKit reports it on the main thread. A runtime worker waits for the
+/// answer as it waits for a window's visibility ([`forward_for`]); callers
+/// already on the main thread read directly. An unreachable thread reads as not hidden,
 /// which leaves the choice to the windows' reads.
 #[cfg(target_os = "macos")]
-fn app_is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
+pub(crate) fn app_is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        return objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden();
+    }
     let (answer, answered) = std::sync::mpsc::channel();
     let scheduled = app.run_on_main_thread(move || {
         let hidden = objc2::MainThreadMarker::new()
@@ -883,7 +886,7 @@ fn app_is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// Only macOS hides an app as a whole; elsewhere a hidden window is one the
 /// desktop put away itself, which reads hidden.
 #[cfg(not(target_os = "macos"))]
-fn app_is_hidden<R: Runtime>(_: &AppHandle<R>) -> bool {
+pub(crate) fn app_is_hidden<R: Runtime>(_: &AppHandle<R>) -> bool {
     false
 }
 
@@ -2159,17 +2162,19 @@ mod tests {
     }
 
     /// A source pin of the macOS read, which only a macOS build compiles: it
-    /// asks AppKit on the main thread and waits for the answer.
+    /// reads AppKit directly on the main thread, otherwise dispatches and waits.
     #[test]
     fn the_macos_read_asks_appkit_on_the_main_thread_whether_the_app_is_hidden() {
         in_order(
             production_body(
-                "\n#[cfg(target_os = \"macos\")]\nfn app_is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {",
+                "\n#[cfg(target_os = \"macos\")]\npub(crate) fn app_is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {",
             ),
             &[
+                "if let Some(mtm) = objc2::MainThreadMarker::new()",
+                "return objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden();",
                 "app.run_on_main_thread(move || {",
-                "objc2::MainThreadMarker::new()",
-                "NSApplication::sharedApplication(mtm).isHidden()",
+                "let hidden = objc2::MainThreadMarker::new()",
+                ".map(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden());",
                 "answered.recv()",
             ],
         );

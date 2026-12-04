@@ -732,6 +732,10 @@ impl TauriNativeSurface {
                 }
             };
             if crate::native_close::eligible_terminal(&record) {
+                let snapshot = match state.devserver_feed.native_terminal_snapshot(&record) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return fail(error),
+                };
                 match crate::devserver::claim_native_terminal(
                     &conn,
                     &record,
@@ -739,7 +743,15 @@ impl TauriNativeSurface {
                 )
                 .await
                 {
-                    Ok(claim) => record.native_terminal = claim,
+                    Ok(claim) => {
+                        match state
+                            .devserver_feed
+                            .set_native_terminal(&snapshot, &record, claim)
+                        {
+                            Ok(claim) => record.native_terminal = claim,
+                            Err(error) => return fail(error),
+                        }
+                    }
                     Err(error) => return fail(error),
                 }
             }

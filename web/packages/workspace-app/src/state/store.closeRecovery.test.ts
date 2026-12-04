@@ -2,10 +2,10 @@
 
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
-import { fileTab, resetLayout } from "../__tests__/tabs";
+import { fileTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import { sessionWindowId } from "../api/client";
 import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, __testSetSessionLoad, closeEmptiedWindow, discardWindowSession, discardWindowSessionLocal, installSessionFlushHook, onWatchEvent, scheduleSessionSave, stopSessionSyncRefetch, ui } from "./store.svelte";
-import { layout, serializeLayout } from "./tabs.svelte";
+import { closeTab, consumeLastMovedOutSession, isTerminalMoving, layout, markTerminalMovingOut, peekLastMovedOutSession, serializeLayout } from "./tabs.svelte";
 
 let stored: unknown;
 let requests: ReturnType<typeof recordRequests>;
@@ -53,6 +53,7 @@ afterEach(async () => {
   __testResetSessionWrites();
   __testResetSessionDiscarded();
   delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  consumeLastMovedOutSession();
   stopRecordingRequests();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -66,6 +67,21 @@ async function save(): Promise<void> {
   scheduleSessionSave();
   await vi.advanceTimersByTimeAsync(750);
 }
+
+test.each([undefined, "moved-shell"])("legacy failed close consumes the move marker (%s) after protecting its discard", async (session) => {
+  const pane = resetLayout([terminalTab({ id: "moving", terminalSessionId: session })]);
+  markTerminalMovingOut("moving");
+  await closeTab(pane.id, "moving", { force: true });
+  isTerminalMoving("moving");
+  const movedOut = peekLastMovedOutSession();
+  expect(movedOut).toEqual({ session: session ?? null });
+  await closeEmptiedWindow({ movedOut });
+  expect(ui.status).toContain("saving continues");
+  const deletion = requests.find((request) => request.path === "/api/session" && request.method === "DELETE");
+  expect(deletion?.query.get("moved")).toBe("1");
+  expect(deletion?.query.get("session")).toBe(session ?? null);
+  expect(peekLastMovedOutSession()).toBeNull();
+});
 
 test("a failed close schedules a real save even without another layout edit", async () => {
   await save();

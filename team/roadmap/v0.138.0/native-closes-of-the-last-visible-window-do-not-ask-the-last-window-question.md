@@ -1,6 +1,6 @@
 # Native closes of the last visible window do not ask the last-window question
 
-Status: implemented with independent review corrections; scoped Rust compilation, clippy, concurrency barriers and frontend regressions pass. Independent re-review, the full desktop and web guest checks, integrated gate and native macOS/Linux/Windows readings remain required before acceptance.
+Status: implemented with both independent reviews' corrections; scoped Rust compilation, clippy, concurrency barriers and frontend regressions pass. Review of the final corrections, the full desktop and web guest checks, integrated gate and native macOS/Linux/Windows readings remain required before acceptance.
 
 ## What is there now
 
@@ -41,3 +41,5 @@ The desktop prepares a per-incarnation decision before title-bar, explicit last-
 The library persists an optional ordinary-native-terminal claim before navigation, with exact active/pending session generation and Keep state. Host-first exit, missed feed, disconnect and restart retain a pending row. Session admission and registry comparison share one narrow lock order; late publication into an accepted closed row is rejected. New work/rebinding invalidates old answers. No new wire field is required from older clients; absent claim means legacy, while an older viewer of a previously claimed row may retain exited output until explicit close.
 
 Regression coverage includes claim eligibility and persistence, both admission orderings, old exit versus concurrent rebinding, stale identity/generation, exact once-only native answers, changed visibility/count/occupancy, safe modal defaults, outage cancellation, and retained-exit boot without respawn or overwrite. Releasing admission before the old-exit callback makes the deterministic concurrency test fail; restoring the lock makes it pass. HTTP and PTY runtime tests are present for guest execution. Linux compile/unit results do not substitute for a macOS reading of title-bar/native dialogs, hidden/minimized windows, raw/gateway owners, shell exit/EOF/signal, host-first cleanup and session/row/blob receipts.
+
+Further regression coverage includes macOS whole-app hiding, remote claim/Keep recovery without a watch frame and late HTTP responses beside newer work or a replaced connection, unnamed move markers beside remaining/new content, older-shell marker consumption, and retained empty layouts with a non-default focus color. Whole-app hiding keeps managed windows in the last-window guard; individually buried surfaces remain excluded.
