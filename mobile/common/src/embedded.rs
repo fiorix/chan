@@ -330,7 +330,10 @@ impl EmbeddedServer {
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| format!("adopting embedded listener: {e}"))?;
         let (shutdown_tx, _) = watch::channel(false);
-        let router = chan_server::metrics::with_metrics(Arc::clone(&host).router());
+        let router = chan_server::metrics::with_metrics(own_origin_only(
+            Arc::clone(&host).router(),
+            Arc::clone(&proof_addr),
+        ));
         let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
         Ok(Self::assemble(
             host,
@@ -468,7 +471,10 @@ impl EmbeddedServer {
         let _ = addr_cell.set(addr);
         *proof_addr.write().unwrap() = Some(addr);
         let (shutdown_tx, _) = watch::channel(false);
-        let router = chan_server::metrics::with_metrics(Arc::clone(&host).router());
+        let router = chan_server::metrics::with_metrics(own_origin_only(
+            Arc::clone(&host).router(),
+            Arc::clone(&proof_addr),
+        ));
         let serve_task = spawn_server(listener, router.clone(), shutdown_tx.subscribe());
         Self::assemble(
             host,
@@ -1243,6 +1249,55 @@ fn tenant_prefix_for_window(records: &[WindowRecord], window_id: &str) -> Option
         .iter()
         .find(|r| r.window_id == window_id)
         .map(|r| r.prefix.clone())
+}
+
+/// Answer only requests addressed to this server as itself. `Host` must be
+/// the listener's own `127.0.0.1:<port>`, and a request that carries
+/// `Origin`, as a page's WebSocket and every cross-origin request does, must
+/// carry the launcher's own origin. A DNS-rebinding page names its own host,
+/// and a page anywhere else, another loopback port included, names its own
+/// origin: both are refused before routing, sockets included, whatever
+/// bearer they hold. Native callers send no `Origin`. The address is read
+/// per request, so a rebind to a fresh port moves the check with it, and
+/// nothing is admitted before there is one.
+fn own_origin_only(router: Router, own: Arc<std::sync::RwLock<Option<SocketAddr>>>) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let own = *own.read().unwrap();
+            async move {
+                if own.is_some_and(|own| addressed_to_own(request.headers(), own)) {
+                    next.run(request).await
+                } else {
+                    use axum::response::IntoResponse;
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        "this server answers its own pages only",
+                    )
+                        .into_response()
+                }
+            }
+        },
+    ))
+}
+
+/// Whether `headers` carry exactly one `Host`, the listener's own, and at
+/// most one `Origin`, the launcher's own.
+fn addressed_to_own(headers: &axum::http::HeaderMap, own: SocketAddr) -> bool {
+    use axum::http::header::{HOST, ORIGIN};
+    let own_host = own.to_string();
+    let own_origin = format!("http://{own_host}");
+    let mut hosts = headers.get_all(HOST).iter();
+    let host = matches!(
+        (hosts.next(), hosts.next()),
+        (Some(host), None) if host.as_bytes() == own_host.as_bytes()
+    );
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin = match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(origin), None) => origin.as_bytes() == own_origin.as_bytes(),
+        (Some(_), Some(_)) => false,
+    };
+    host && origin
 }
 
 async fn serve_router(
@@ -2141,6 +2196,19 @@ mod tests {
                 expected
             );
         }
+        // The production server answers its own pages only: the same call
+        // from another page's origin is refused before the bearer is read.
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/library/devservers"))
+                .bearer_auth(&new_bearer)
+                .header(reqwest::header::ORIGIN, "http://127.0.0.1:1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
         server.shutdown_all().await.unwrap();
     }
 
@@ -2913,6 +2981,153 @@ mod tests {
                 close_root_error(root, error),
                 expected,
                 "another close error lost its embedded context"
+            );
+        }
+    }
+
+    /// The embedded server answers only requests addressed to it as itself.
+    mod own_origin {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        type Headers<'a> = &'a [(&'a str, &'a str)];
+
+        fn gated(own: Arc<std::sync::RwLock<Option<SocketAddr>>>) -> Router {
+            own_origin_only(Router::new().fallback(|| async { "routed" }), own)
+        }
+
+        async fn status(router: &Router, headers: Headers<'_>) -> StatusCode {
+            let mut request = Request::get("/api/library/devservers");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            router.clone().oneshot(request).await.unwrap().status()
+        }
+
+        #[tokio::test]
+        async fn only_its_own_host_and_origin_reach_the_routes() {
+            let own: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+            let router = gated(Arc::new(std::sync::RwLock::new(Some(own))));
+            let own_host = ("host", "127.0.0.1:41000");
+            let admitted: &[Headers] = &[
+                &[own_host],
+                &[own_host, ("origin", "http://127.0.0.1:41000")],
+            ];
+            for headers in admitted {
+                assert_eq!(
+                    status(&router, headers).await,
+                    StatusCode::OK,
+                    "{headers:?}"
+                );
+            }
+            let refused: &[Headers] = &[
+                // A page on another loopback port, another host or none.
+                &[own_host, ("origin", "http://127.0.0.1:41001")],
+                &[own_host, ("origin", "http://localhost:41000")],
+                &[own_host, ("origin", "https://127.0.0.1:41000")],
+                &[own_host, ("origin", "https://evil.example")],
+                &[own_host, ("origin", "null")],
+                &[
+                    own_host,
+                    ("origin", "http://127.0.0.1:41000"),
+                    ("origin", "https://evil.example"),
+                ],
+                // A rebinding page names its own host, with or without Origin.
+                &[("host", "evil.example:41000")],
+                &[
+                    ("host", "evil.example:41000"),
+                    ("origin", "http://evil.example:41000"),
+                ],
+                &[("host", "localhost:41000")],
+                &[("host", "127.0.0.1:41001")],
+                &[("host", "127.0.0.1")],
+                &[own_host, ("host", "evil.example:41000")],
+                &[],
+            ];
+            for headers in refused {
+                assert_eq!(
+                    status(&router, headers).await,
+                    StatusCode::FORBIDDEN,
+                    "{headers:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn the_check_follows_a_rebind_and_admits_nothing_before_an_address() {
+            let cell = Arc::new(std::sync::RwLock::new(None));
+            let router = gated(Arc::clone(&cell));
+            let first: Headers = &[("host", "127.0.0.1:41000")];
+            assert_eq!(status(&router, first).await, StatusCode::FORBIDDEN);
+            *cell.write().unwrap() = Some("127.0.0.1:41000".parse().unwrap());
+            assert_eq!(status(&router, first).await, StatusCode::OK);
+            *cell.write().unwrap() = Some("127.0.0.1:42000".parse().unwrap());
+            assert_eq!(status(&router, first).await, StatusCode::FORBIDDEN);
+            let second: Headers = &[
+                ("host", "127.0.0.1:42000"),
+                ("origin", "http://127.0.0.1:42000"),
+            ];
+            assert_eq!(status(&router, second).await, StatusCode::OK);
+        }
+
+        /// The first line of the server's answer to `request`, sent raw so
+        /// the test writes `Host` itself.
+        async fn status_line(addr: SocketAddr, request: String) -> String {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            line.trim_end().to_string()
+        }
+
+        #[tokio::test]
+        async fn the_running_server_refuses_a_foreign_page_on_its_api_and_its_sockets() {
+            let dir = tempfile::tempdir().unwrap();
+            let server = EmbeddedServer::for_tests_listening_serial(
+                chan_workspace::Library::open_at(dir.path().join("config.toml")).unwrap(),
+            )
+            .await;
+            let addr = server.addr();
+            let token = server.launcher_token();
+            let own_host = addr.to_string();
+            let own_origin = format!("http://{addr}");
+            let api = |host: &str, origin: Option<&str>| {
+                let origin = origin
+                    .map(|o| format!("Origin: {o}\r\n"))
+                    .unwrap_or_default();
+                format!(
+                    "GET /api/library/windows HTTP/1.1\r\nHost: {host}\r\n\
+                     Authorization: Bearer {token}\r\n{origin}Connection: close\r\n\r\n"
+                )
+            };
+            let socket = |origin: &str| {
+                format!(
+                    "GET /api/library/windows/watch?t={token} HTTP/1.1\r\nHost: {addr}\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Origin: {origin}\r\n\r\n"
+                )
+            };
+            let ok = "HTTP/1.1 200 OK";
+            let forbidden = "HTTP/1.1 403 Forbidden";
+            assert_eq!(status_line(addr, api(&own_host, None)).await, ok);
+            assert_eq!(
+                status_line(addr, api(&own_host, Some(&own_origin))).await,
+                ok
+            );
+            let foreign = api(&own_host, Some("http://127.0.0.1:1"));
+            assert_eq!(status_line(addr, foreign).await, forbidden);
+            let rebound = api(&format!("rebound.example:{}", addr.port()), None);
+            assert_eq!(status_line(addr, rebound).await, forbidden);
+            let upgraded = "HTTP/1.1 101 Switching Protocols";
+            assert_eq!(status_line(addr, socket(&own_origin)).await, upgraded);
+            assert_eq!(
+                status_line(addr, socket("http://127.0.0.1:1")).await,
+                forbidden
             );
         }
     }
