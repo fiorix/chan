@@ -17440,7 +17440,7 @@ mod tests {
         let cfg = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
-        lib.register_workspace(root.path()).unwrap();
+        let registered_root = lib.register_workspace(root.path()).unwrap().root_path;
         let host = WorkspaceHost::new(lib, fake_builder());
         assert!(host.managed_window_exists("local", "/term", "w").is_err());
         assert!(host
@@ -17450,7 +17450,7 @@ mod tests {
         let term = registry.create(WindowKind::Terminal, None);
         let workspace = registry.create(
             WindowKind::Workspace,
-            Some(root.path().to_string_lossy().into_owned()),
+            Some(registered_root.to_string_lossy().into_owned()),
         );
         host.install_window_registry(registry.clone(), "lib-test".into());
         assert!(host
@@ -17482,7 +17482,7 @@ mod tests {
             (WindowKind::Terminal, None, "/term", "/ws"),
             (
                 WindowKind::Workspace,
-                Some(root.path().to_string_lossy().into_owned()),
+                Some(registered_root.to_string_lossy().into_owned()),
                 "/ws",
                 "/term",
             ),

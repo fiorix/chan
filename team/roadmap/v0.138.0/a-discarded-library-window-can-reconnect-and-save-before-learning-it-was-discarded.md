@@ -1,6 +1,6 @@
 # A discarded library window can reconnect and save before learning it was discarded
 
-Status: implementation in progress for v0.138.0; scoped verification, guest browser proof, independent review and native phone receipt remain separate closure requirements.
+Status: built and independently reviewed for v0.138.0. The bounded attach and PUT behavior has scoped guest and browser proof; actual phone suspension remains a separate device acceptance requirement.
 
 ## What is there now
 
