@@ -262,10 +262,94 @@ pub(crate) fn navigate_main<R: tauri::Runtime>(
     state: &AppState,
     url: url::Url,
 ) -> tauri::Result<()> {
-    state
+    let leaving = state
         .main_page_generation
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    window.navigate(url)
+        .load(std::sync::atomic::Ordering::Acquire);
+    let left_launcher = *state.launcher_listening.lock().unwrap() == Some(leaving);
+    let generation = state
+        .main_page_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    window.navigate(url)?;
+    // Only WebKit leaves a failed navigation unreported, and it reports the
+    // URL being loaded while the navigation is pending.
+    if left_launcher && cfg!(any(target_os = "ios", test)) {
+        watch_uncommitted_navigation(window, state, generation);
+    }
+    Ok(())
+}
+
+/// How often, and how many times, a native navigation that left a listening
+/// launcher is checked for a failure before it committed: every 2 s for
+/// 90 s, past WebKit's 60 s load timeout. Tests check every few
+/// milliseconds, so they check more times.
+#[cfg_attr(test, allow(dead_code))]
+const UNCOMMITTED_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const UNCOMMITTED_CHECKS: u32 = if cfg!(test) { 2_000 } else { 45 };
+
+/// Watch a native navigation that left a listening launcher. On iOS a load
+/// that fails before it commits reports nothing to wry: the launcher stays
+/// on screen but counts as replaced, so it would hear none of its events
+/// until it reloads. [`reprove_uncommitted`] proves it again.
+fn watch_uncommitted_navigation<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+    generation: u64,
+) {
+    #[cfg(test)]
+    let Some(every) = *state.uncommitted_check_every_for_test.lock().unwrap() else {
+        return;
+    };
+    #[cfg(not(test))]
+    let every = {
+        let _ = state;
+        UNCOMMITTED_CHECK_EVERY
+    };
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..UNCOMMITTED_CHECKS {
+            tokio::time::sleep(every).await;
+            let Some(state) = window.try_state::<Arc<AppState>>() else {
+                return;
+            };
+            if !reprove_uncommitted(&window, &state, generation) {
+                return;
+            }
+        }
+    });
+}
+
+/// Prove again the launcher a native navigation left, once that navigation
+/// has failed before it committed: no load has started since its dispatch
+/// (the page generation is still `generation`), and the WebView reports the
+/// launcher's URL again, as WebKit does once a provisional load fails
+/// (while it is pending, WebKit reports the URL being loaded). The document
+/// is then still the launcher the navigation left, so its delivery script
+/// runs there and proves it at `generation`. Returns whether to check again.
+fn reprove_uncommitted<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+    generation: u64,
+) -> bool {
+    if state
+        .main_page_generation
+        .load(std::sync::atomic::Ordering::Acquire)
+        != generation
+    {
+        return false;
+    }
+    let (Ok(home), Ok(current)) = (mobile_auth::mobile_launcher_url(state), window.url()) else {
+        return true;
+    };
+    if !same_page(&current, &home) {
+        return true;
+    }
+    #[cfg(test)]
+    state.delivery_evals.lock().unwrap().push(generation);
+    if let Err(error) = window.eval(launcher_delivery_script(generation)) {
+        tracing::warn!(%error, "proving the launcher again failed");
+    }
+    false
 }
 
 /// The launcher's delivery script for page generation `generation`. It waits
@@ -4246,6 +4330,82 @@ mod tests {
     /// The launcher's own events go out only while "main" shows a launcher
     /// that proved its listener on the current load: a devserver's page, a
     /// launcher still loading and a launcher being replaced hear none.
+    /// A native navigation away from a listening launcher that fails before
+    /// it commits (WebKit tells wry nothing) leaves the launcher showing.
+    /// Once the WebView reports the launcher's URL again and no load has
+    /// started, the launcher is proved again and hears its events. Nothing
+    /// is proved while the navigation is pending, after a load starts, or
+    /// when the page left was no listening launcher.
+    #[tokio::test]
+    async fn a_launcher_a_failed_navigation_left_is_proved_again() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        *state.uncommitted_check_every_for_test.lock().unwrap() = Some(Duration::from_millis(5));
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let devserver: url::Url = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1"
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let heard = Arc::new(std::sync::Mutex::new(0usize));
+        let count = Arc::clone(&heard);
+        app.listen(serve::SERVES_CHANGED, move |_| *count.lock().unwrap() += 1);
+        let prove = |generation| {
+            mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, generation).unwrap()
+        };
+        let evals = || state.delivery_evals.lock().unwrap().clone();
+        let settle = || tokio::time::sleep(Duration::from_millis(60));
+        prove(current_page(&state));
+        refresh_launcher(app.handle(), &state);
+        assert_eq!(*heard.lock().unwrap(), 1, "the listening launcher");
+
+        // Pending: WebKit reports the URL being loaded.
+        navigate_main(&main, &state, devserver.clone()).unwrap();
+        let left = current_page(&state);
+        settle().await;
+        assert_eq!(evals(), Vec::<u64>::new(), "no proof while it is pending");
+        refresh_launcher(app.handle(), &state);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            1,
+            "a launcher being left hears nothing"
+        );
+
+        // Failed: WebKit reports the launcher's URL again, no load started.
+        main.navigate(home.clone()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while evals().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launcher was not proved again"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(evals(), vec![left]);
+        prove(left);
+        refresh_launcher(app.handle(), &state);
+        assert_eq!(*heard.lock().unwrap(), 2, "the launcher proved again");
+
+        // Committed: a load started, so nothing is proved.
+        state.delivery_evals.lock().unwrap().clear();
+        navigate_main(&main, &state, devserver.clone()).unwrap();
+        state.main_page_generation.fetch_add(1, Ordering::AcqRel);
+        main.navigate(home.clone()).unwrap();
+        settle().await;
+        assert_eq!(evals(), Vec::<u64>::new(), "a load started");
+
+        // Left a page that was no listening launcher: nothing is proved.
+        main.navigate(devserver).unwrap();
+        state.main_page_generation.fetch_add(1, Ordering::AcqRel);
+        navigate_main(&main, &state, home).unwrap();
+        settle().await;
+        assert_eq!(evals(), Vec::<u64>::new(), "the page left was no launcher");
+    }
+
     #[tokio::test]
     async fn launcher_events_reach_only_the_listening_launcher() {
         use std::sync::atomic::Ordering;

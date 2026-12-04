@@ -160,13 +160,19 @@ pub struct AppState {
     /// page being replaced.
     pub(crate) main_started_generation: AtomicU64,
     /// The page generation whose launcher proved its notice listener by
-    /// running the delivery script, if any. Read and written only under
-    /// [`Self::pending_notices`]'s lock.
+    /// running the delivery script, if any. Written under
+    /// [`Self::pending_notices`]'s lock, so a delivery and a queued notice
+    /// cannot cross; [`crate::emit_to_launcher`] and [`crate::navigate_main`]
+    /// read it without that lock, as neither queues anything.
     pub(crate) launcher_listening: Mutex<Option<u64>>,
     /// The generations the launcher's delivery script was evaluated with, in
     /// order, for tests to drive the delivery the page would make.
     #[cfg(test)]
     pub(crate) delivery_evals: Mutex<Vec<u64>>,
+    /// How often a test checks a navigation that left the launcher for a
+    /// failure before it committed; none keeps the watch off.
+    #[cfg(test)]
+    pub(crate) uncommitted_check_every_for_test: Mutex<Option<std::time::Duration>>,
     /// Receives every recovery state, emitted or held back, for tests that
     /// read the workers' progress whatever page `"main"` shows.
     #[cfg(test)]
@@ -277,6 +283,8 @@ impl AppState {
             launcher_listening: Mutex::new(None),
             #[cfg(test)]
             delivery_evals: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            uncommitted_check_every_for_test: Mutex::new(None),
             #[cfg(test)]
             recovery_event_tap: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
