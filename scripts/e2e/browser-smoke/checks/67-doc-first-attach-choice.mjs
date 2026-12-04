@@ -1,6 +1,10 @@
 // A classic tab can carry a base and local buffer into its first live
 // document attach after another window has advanced the authority. Keep
 // that buffer until the user chooses what joins the live document.
+// Before the attach, a classic save of that buffer meets the classic
+// refusal prompt; at the attach, the held choice shows its banner and
+// the "Choose which text to keep" prompt, whose two answers either take
+// the server text (no push, no write) or push the tab's text over it.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,6 +16,32 @@ const EDITOR = ".editor-tab.active .cm-content";
 const LAUNCHER = '[role="dialog"][aria-label="Command launcher"]';
 const LAUNCHER_INPUT = `${LAUNCHER} input[role="combobox"]`;
 const SELECTED_TITLE = `${LAUNCHER} [role="option"][aria-selected="true"] .deck-result-title`;
+const CONFLICT = '[role="dialog"][aria-labelledby="conflict-title"]';
+
+// Copy from components/ConflictModal.svelte and, for the held choice,
+// DOC_CHOICE_COPY.first_attach and DOC_RECOVERY_UNAVAILABLE in
+// state/tabs.svelte.ts; components/ConflictModal.test.ts pins the same
+// strings. Each prompt's paragraphs are the path, then these.
+const CLASSIC_REFUSAL = {
+  title: "The file changed before your save",
+  body: ["The server refused this save because the file changed. Reload replaces this tab with the file text the server returns. Overwrite retries this tab's text and replaces other people's changes if the file has not changed again. Decide later closes this dialog without changing either text."],
+  buttons: ["Decide later", "Overwrite file (revert others' edits)", "Reload file (discard this tab's edits)"],
+};
+const FIRST_ATTACH = {
+  title: "Choose which text to keep",
+  body: [
+    "This tab and the server contain different edits.",
+    "Use server text replaces this tab with the last server text received. Overwrite server text sends this tab's text and reverts other people's edits that are missing from it. Decide later changes neither text and leaves saving paused.",
+  ],
+  buttons: ["Decide later", "Overwrite server text (revert others' edits)", "Use server text (discard this tab's edits)"],
+};
+const FIRST_ATTACH_BANNER = "Your text differs from the server text. Automatic saving is paused.";
+// Shown under the held body and banner while this tab's text has no
+// recovery copy in the page's storage; either state is the product's.
+const RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
+const DECIDE_LATER = "Decide later";
+const USE_SERVER = "Use server text (discard this tab's edits)";
+const OVERWRITE_SERVER = "Overwrite server text (revert others' edits)";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -79,7 +109,9 @@ async function openFile(ctx, page, file, marker) {
   await page.bringToFront();
   const id = windowId(page);
   await ctx.waitWindowLive(id);
-  await ctx.exec(ctx.chanBin, ["shell", "open", file], {
+  // A foreground leg: every arm reads the opened file in the active editor,
+  // and a command-opened tab stays in the background unless asked to focus.
+  await ctx.exec(ctx.chanBin, ["shell", "open", "--focus", file], {
     cwd: ctx.workspaceDir,
     env: {
       ...process.env,
@@ -126,35 +158,66 @@ async function moveTabToOtherSide(page) {
   await flip.assertSettled("first attach tab move");
 }
 
-async function hasModal(page, fragment) {
-  return page.evaluate((copy) => [...document.querySelectorAll('[role="dialog"]')].some(
-    (dialog) => (dialog.textContent ?? "").includes(copy),
-  ), fragment);
+async function readConflict(page) {
+  return page.evaluate((selector) => {
+    const dialogs = [...document.querySelectorAll(selector)];
+    if (dialogs.length !== 1) return dialogs.length === 0 ? null : { count: dialogs.length };
+    const [dialog] = dialogs;
+    return {
+      title: dialog.querySelector("#conflict-title")?.textContent?.trim() ?? null,
+      path: dialog.querySelector(".body p code")?.textContent ?? null,
+      paragraphs: [...dialog.querySelectorAll(".body p")].map((p) => p.textContent?.trim() ?? ""),
+      buttons: [...dialog.querySelectorAll(".actions button")].map((b) => b.textContent?.trim() ?? ""),
+    };
+  }, CONFLICT);
 }
 
-async function waitModal(page, fragment) {
-  await until(`modal ${fragment}`, () => hasModal(page, fragment));
+function promptMatches(seen, prompt, file) {
+  if (!seen || seen.title !== prompt.title || seen.path !== file) return false;
+  const body = [file, ...prompt.body];
+  const optional = prompt === FIRST_ATTACH ? [body, [...body, RECOVERY_UNAVAILABLE]] : [body];
+  return optional.some((want) => JSON.stringify(seen.paragraphs) === JSON.stringify(want)) &&
+    JSON.stringify(seen.buttons) === JSON.stringify(prompt.buttons);
 }
 
-async function clickModal(page, label) {
-  const clicked = await page.evaluate((text) => {
-    const dialog = document.querySelector('[role="dialog"]');
-    const button = [...(dialog?.querySelectorAll("button") ?? [])].find(
+async function waitPrompt(page, prompt, file) {
+  let seen = null;
+  try {
+    await until(`prompt "${prompt.title}"`, async () => {
+      seen = await readConflict(page);
+      return promptMatches(seen, prompt, file);
+    });
+  } catch (error) {
+    error.message += `; seen=${JSON.stringify(seen)}`;
+    throw error;
+  }
+  return seen;
+}
+
+async function clickPrompt(page, label) {
+  const clicked = await page.evaluate((selector, text) => {
+    const dialog = document.querySelector(selector);
+    const button = [...(dialog?.querySelectorAll(".actions button") ?? [])].find(
       (candidate) => candidate.textContent?.trim() === text,
     );
     button?.click();
     return Boolean(button);
-  }, label);
-  if (!clicked) throw new Error(`modal button ${label} is missing`);
+  }, CONFLICT, label);
+  if (!clicked) throw new Error(`prompt button ${label} is missing`);
 }
 
-async function waitHeld(page) {
-  await until("held first-attach banner", () => page.evaluate(() =>
-    [...document.querySelectorAll(".recovery-banner")].some((banner) =>
-      (banner.textContent ?? "").includes("changed before live editing started"),
-    ),
+async function waitHeld(page, file) {
+  // The banner's own text is the reason's banner; a recovery notice, when
+  // shown, is its own child element.
+  await until("held first-attach banner", () => page.evaluate((want, unavailable) =>
+    [...document.querySelectorAll('.recovery-banner[role="alert"] .recovery-banner-text')].some((text) => {
+      const own = [...text.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE)
+        .map((n) => n.textContent).join("").trim();
+      const extra = [...text.children].map((c) => c.textContent?.trim());
+      return own === want && (extra.length === 0 || (extra.length === 1 && extra[0] === unavailable));
+    }), FIRST_ATTACH_BANNER, RECOVERY_UNAVAILABLE,
   ));
-  await waitModal(page, "changed in the live document before your edits joined it");
+  return waitPrompt(page, FIRST_ATTACH, file);
 }
 
 async function observeSocket(page) {
@@ -259,11 +322,12 @@ async function makeDirty(ctx, arm) {
   const state = await prepare(ctx, arm);
   try {
     await replaceFirstLine(state.page, state.mine);
-    await waitModal(state.page, "changed on disk since you opened it");
+    await waitPrompt(state.page, CLASSIC_REFUSAL, state.file);
     if (!diskText(ctx, state.file).includes(state.theirs)) {
       throw new Error("classic save replaced the peer version before first attach");
     }
-    await clickModal(state.page, "Cancel");
+    await clickPrompt(state.page, DECIDE_LATER);
+    await until("classic refusal prompt closed", async () => (await readConflict(state.page)) === null);
     return state;
   } catch (error) {
     error.smokeDetails = { arm, stage: "classic-conflict", file: state.file,
@@ -282,7 +346,7 @@ async function attach(ctx, state) {
 }
 
 async function assertHeldSafe(ctx, state, socket) {
-  await waitHeld(state.page);
+  const prompt = await waitHeld(state.page, state.file);
   const shown = await editorText(state.page);
   const peer = await editorText(ctx.page);
   const disk = diskText(ctx, state.file);
@@ -290,7 +354,7 @@ async function assertHeldSafe(ctx, state, socket) {
       !disk.includes(state.theirs) || socket.pushes.length !== 0 || socket.writes.length !== 0) {
     throw new Error(`held choice changed text: ${JSON.stringify({ shown, peer, disk, pushes: socket.pushes, writes: socket.writes })}`);
   }
-  return { editor: shown, peer, disk, modalOpen: true,
+  return { editor: shown, peer, disk, prompt,
     sockets: [...socket.sockets].map(([id, observed]) => ({ id, ...observed })),
     pushes: [...socket.pushes], writes: [...socket.writes] };
 }
@@ -315,7 +379,7 @@ export default {
           const peer = await editorText(ctx.page);
           if (!disk.includes(state.theirs) || !peer?.includes(state.theirs) ||
               socket.pushes.length !== 0 || socket.writes.length !== 0 ||
-              await hasModal(state.page, "changed in the live document")) {
+              (await readConflict(state.page)) !== null) {
             throw new Error(`clean adoption changed authority: ${JSON.stringify({ disk, peer, pushes: socket.pushes, writes: socket.writes })}`);
           }
         } else {
@@ -348,7 +412,7 @@ export default {
             held.push(await assertHeldSafe(ctx, state, socket));
           }
           stage = "choice-resolution";
-          await clickModal(state.page, arm === "reload" ? "Reload" : "Overwrite");
+          await clickPrompt(state.page, arm === "reload" ? USE_SERVER : OVERWRITE_SERVER);
           await waitEditor(state.page, arm === "reload" ? state.theirs : state.mine);
           await waitDisk(ctx, state.file, arm === "reload" ? state.theirs : state.mine);
           await waitEditor(ctx.page, arm === "reload" ? state.theirs : state.mine);
@@ -367,10 +431,10 @@ export default {
         await ctx.shot(`${arm}-resolved`, state.page);
         const resolved = { editor: await editorText(state.page), peer: await editorText(ctx.page),
           disk: diskText(ctx, state.file),
-          modalOpen: await hasModal(state.page, "changed in the live document"),
+          prompt: await readConflict(state.page),
           sockets: [...socket.sockets].map(([id, observed]) => ({ id, ...observed })),
           pushes: [...socket.pushes], writes: [...socket.writes] };
-        if (resolved.modalOpen) throw new Error(`choice modal stayed open after ${arm}`);
+        if (resolved.prompt !== null) throw new Error(`a prompt stayed open after ${arm}: ${JSON.stringify(resolved.prompt)}`);
         results.push({ arm, stage, file: state.file, held, resolved });
       } catch (error) {
         error.smokeDetails = { arm, stage, file: state.file, editor: await editorText(state.page).catch(() => null),
