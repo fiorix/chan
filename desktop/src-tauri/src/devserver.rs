@@ -4281,15 +4281,23 @@ mod tests {
             }),
         };
         for gateway in [false, true] {
-            let server = MockManagementServer::start(vec![
+            let mut responses = vec![
                 mock_response(StatusCode::OK, serde_json::to_string(&claim).unwrap()),
                 mock_response(StatusCode::NO_CONTENT, ""),
                 mock_response(StatusCode::CONFLICT, "stale"),
                 mock_response(StatusCode::NO_CONTENT, ""),
                 mock_response(StatusCode::NOT_FOUND, "old owner"),
-                mock_response(StatusCode::SERVICE_UNAVAILABLE, "owner unavailable"),
-            ])
-            .await;
+            ];
+            if gateway {
+                // A gateway 404 refreshes its session before returning the
+                // retried response to the optional-route compatibility check.
+                responses.push(mock_response(StatusCode::NOT_FOUND, "old owner"));
+            }
+            responses.push(mock_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "owner unavailable",
+            ));
+            let server = MockManagementServer::start(responses).await;
             let conn = if gateway {
                 server.gateway_conn()
             } else {
@@ -4318,7 +4326,7 @@ mod tests {
                 .await
                 .is_err());
             let requests = server.requests.lock().unwrap();
-            assert_eq!(requests.len(), 6);
+            assert_eq!(requests.len(), if gateway { 7 } else { 6 });
             for (i, request) in requests.iter().enumerate() {
                 let (method, path, body) = match i {
                     1 | 2 => (
@@ -4342,13 +4350,22 @@ mod tests {
                     ),
                 };
                 if gateway {
+                    let refreshed = i >= 5;
                     assert_gateway_request(
                         request,
                         method,
                         path,
                         body,
-                        "__Host-devserver_gate=opaque; __Host-devserver_csrf=csrf-1",
-                        Some("csrf-1"),
+                        if refreshed {
+                            "__Host-devserver_gate=refreshed-gate; __Host-devserver_csrf=refreshed-csrf"
+                        } else {
+                            "__Host-devserver_gate=opaque; __Host-devserver_csrf=csrf-1"
+                        },
+                        Some(if refreshed {
+                            "refreshed-csrf"
+                        } else {
+                            "csrf-1"
+                        }),
                     );
                 } else if i == 3 {
                     assert_request_shape(request, method, path, body);

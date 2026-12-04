@@ -2909,17 +2909,17 @@ mod tests {
 
     // The native surface holds a Wry `AppHandle`, which no test builds, so what
     // a local window's refresh runs on the surface is read from its source, from
-    // the function's first line to the remote arm: the title sync, then the
-    // pass's Reload flag handed unchanged to `refresh_local_window`, where the
-    // mock runtime drives what a local refresh does, and nothing after. Line
-    // comments are dropped before the code is compared.
+    // the function's first line to the remote arm: title sync, pending-exit
+    // notification and the Reload flag handed to `refresh_local_window`, where
+    // the mock runtime drives the refresh. Line comments are dropped before
+    // the code is compared.
     #[test]
     fn the_local_surface_hands_its_reload_flag_to_the_local_refresh() {
         let wiring = include_str!("window_watcher_wiring.rs");
         let local = source_section(
             wiring,
             "fn refresh(&self, record: &WindowRecord, reload: bool) {",
-            "let label = native_label(record);",
+            "let present = self.app.get_webview_window(&label).is_some();",
         );
         let code = local
             .lines()
@@ -2931,9 +2931,16 @@ mod tests {
             code,
             concat!(
                 "self.sync_title(record); ",
+                "if record .native_terminal .as_ref() ",
+                ".is_some_and(|claim| claim.pending.is_some() && !claim.kept) { ",
+                "let label = native_label(record); let app = self.app.clone(); ",
+                "let _ = self.app.run_on_main_thread(move || { ",
+                "if let Some(window) = app.get_webview_window(&label) { ",
+                "let _ = window.eval(\"window.dispatchEvent(new Event('chan:terminal-exit'))\"); ",
+                "} }); } ",
                 "if let WindowOpener::Local { addr } = &self.opener { ",
                 "refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log); ",
-                "return; }",
+                "return; } let label = native_label(record);",
             ),
             "a local refresh syncs the title, hands its Reload flag on and never reaches the remote admission"
         );
@@ -4791,8 +4798,31 @@ mod tests {
             );
             assert_eq!(retained.hidden, another_shown);
             assert_eq!(result.is_ok(), another_shown);
-            assert_eq!(desk.app.get_webview_window(&label).is_none(), another_shown);
         }
+    }
+
+    #[test]
+    fn transfer_close_dispatches_native_destruction_after_hide_admission() {
+        // MockRuntime removes its native window without emitting Destroyed,
+        // so Tauri's manager retains the handle. Pin this dispatch separately
+        // from the live-shell and registry behavior exercised above.
+        let close = source_section(
+            include_str!("serve.rs"),
+            "fn close_transfer_window(",
+            "\n}\n",
+        );
+        let body = close.split_once(") -> Result<(), String> {").unwrap().1;
+        let code = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            code,
+            concat!(
+                "crate::last_window::check(app, state, label, crate::last_window::Gesture::Hide)?; ",
+                "bury_window_now(app, state, label); ",
+                "if let Some(window) = app.get_webview_window(label) { ",
+                "window.destroy().map_err(|error| error.to_string())?; } Ok(())",
+            ),
+            "transfer close must admit hiding before burying and destroying the native window"
+        );
     }
 
     #[test]
