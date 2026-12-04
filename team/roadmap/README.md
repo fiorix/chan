@@ -74,6 +74,13 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [winwherewindows]: v0.138.0/starting-the-windows-desktop-opens-console-windows-for-where.md
 [sleepdiscard]: v0.138.0/a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded.md
 [nativeclose]: v0.138.0/native-closes-of-the-last-visible-window-do-not-ask-the-last-window-question.md
+[pageready]: v0.138.0/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md
+[desktoptokenmove]: v0.138.0/the-desktop-keeps-a-devservers-token-when-its-address-moves-to-another-origin.md
+[phonenavfilter]: v0.138.0/a-remote-page-can-navigate-the-phone-webview-to-any-address.md
+[directtoken]: v0.138.0/the-phones-direct-devserver-token-sits-in-the-config-file-in-clear.md
+[tsoverlap]: v0.138.0/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md
+[desktopfollow]: v0.138.0/the-desktop-lacks-the-phones-capability-string-check-and-its-forwarded-events-can-be-parked.md
+[mobiletimeouts]: v0.138.0/mobile-tests-that-wait-on-a-tauri-listener-with-a-timeout-can-flake-under-load.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -84,7 +91,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 
 ### v0.138.0
 
-Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]). At the close of v0.137.0 the lead moved the Windows claim's remaining readings here under the owner's plan B ([winclaimread]) and added the rows that round found ([phonerefreshcall], [phonehardening], [portalwebview], [tauriinit], [winhandoffsid]), and team B added its six for documents and windows ([docepoch], [degradedsave], [renameversions], [crosswinrecovery], [sleepdiscard], [nativeclose]), each not started. The same day the owner added two phone rows ("we can add new roadmap item for mobile: support the page refresh and support `cs tunnel` in case it does not yet"), each not started ([phonerefresh], [phonetunnel]).
+Opened on 2026-12-02, when the owner moved program resume through OSC 7577 out of v0.137.0 before it started ("we are not starting OSC 7577 at all; move it to next version already"), its state unchanged ([resume7577]). At the close of v0.137.0 the lead moved the Windows claim's remaining readings here under the owner's plan B ([winclaimread]) and added the rows that round found ([phonerefreshcall], [phonehardening], [portalwebview], [tauriinit], [winhandoffsid]), and team B added its six for documents and windows ([docepoch], [degradedsave], [renameversions], [crosswinrecovery], [sleepdiscard], [nativeclose]), each not started. The same day the owner added two phone rows ("we can add new roadmap item for mobile: support the page refresh and support `cs tunnel` in case it does not yet"), each not started ([phonerefresh], [phonetunnel]). On 2026-12-04 the owner accepted seven follow-up rows found by the phone lane's reviews ("Add the seven rows; accept the two residuals"), each not started and none built by that lane: readiness scoped to a page's own ingress ([pageready]), the desktop's token on an address move ([desktoptokenmove]), a navigation filter for the phone WebView ([phonenavfilter]), the direct devserver token's storage ([directtoken]), a gateway routing inside Tailscale's range ([tsoverlap]), the desktop's capability check and parked events ([desktopfollow]), and the listener-and-timeout mobile tests ([mobiletimeouts]).
 
 In v0.137.0, which opened on 2026-11-27, these rows came in as follows: the owner set v0.136.0 to its eleven small and medium rows and moved the four large rows there ("let's do 1-11 for v0.136, and then 12-15 to v0.137"), each with its state unchanged and in the order he took: a terminal across a restart, whose first step is its reading of a real fd-store restore ([restartmodes]); a script of `cs` commands keeping its terminal's focus unless a command passes `--focus` ([csfocus]); the app terminal's scaffolding, a cleanup with no change of behaviour that follows the restart row so that it inherits its tests ([termwrites]); and program resume through OSC 7577, which the owner had added to v0.136.0 the same day ([resume7577]). At the v0.136.0 GA on 2026-11-29 three rows moved there from v0.136.0, each with its state unchanged, as the Lifecycle above moves a deferred item: the AppImage's FUSE reading, read in part, whose item 6 defect was built and shipped in v0.136.0 on the owner's answer ("Build it in v0.136 (recommended)") and whose items 4, 5 and 8 wait for a kit change and a guest package ([fusemode]); the Windows claim's readings, read in part, whose build stage waits for a fix to the kit's VM clone script ([winclaimread]); and the WireGuard test that times out on the macOS runner at a tagged release, not started ([wgmacwait]). Of the two readings the owner answered the lead's list of what might hold the GA with "1-4 arent real blockers" on 2026-11-28, so their rest goes to a later round; he has not set which. On 2026-11-29, after the v0.136.0 release, the owner accepted the six rows that release had found ("create them too, all of them"), each not started: the desktop Makefile's tauri-cli target, which runs any installed CLI without checking its version ([clipin]); the `ios-*` targets and the Xcode build phase, which run a bare `cargo tauri` ([iostauri]); a build-matrix contract over the tauri-cli pin's ten copies and the locked tauri runtime ([pincopies]); the desktop entries check on the AppImages that ship, arm64 among them ([appimgcheck]); the `linuxdeploy-plugin-appimage` download from a floating release ([plugpin]); and the AUR desktop recipe's build, killed on GitHub's runners, which kept v0.136.0 off the AUR ([aurkill]). At the v0.137.0 GA ten shipped, the FUSE reading closed apart from its updater arms, and [winclaimread] and [resume7577] moved to v0.138.0.
 
@@ -115,6 +122,13 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [native last-window closes][nativeclose] | not started | design |
 | [the desktop's -dirty build id][windirtyid] | not started | build |
 | [where.exe console windows][winwherewindows] | not started | build |
+| [page-scoped tunnel ready][pageready] | not started | design |
+| [desktop token on a move][desktoptokenmove] | not started | build |
+| [phone navigation filter][phonenavfilter] | not started | design |
+| [direct token storage][directtoken] | not started | design |
+| [Tailscale range overlap][tsoverlap] | not started | read |
+| [desktop follow-ups][desktopfollow] | not started | build |
+| [mobile listener timeouts][mobiletimeouts] | not started | build |
 
 
 ## Completed
