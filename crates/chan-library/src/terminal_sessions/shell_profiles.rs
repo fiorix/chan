@@ -835,7 +835,8 @@ mod tests {
                         "--nocapture",
                     ])
                     .current_dir(&cwd)
-                    .env("CHAN_TEST_SHELL_NAME", name);
+                    .env("CHAN_TEST_SHELL_NAME", name)
+                    .env("CHAN_TEST_SHELL_ROOT", root.path());
                 if let Some(path) = path {
                     child.env("PATH", path);
                 } else {
@@ -871,26 +872,44 @@ mod tests {
             .output()
             .expect("run reference lookup");
         assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+        let root = PathBuf::from(
+            std::env::var_os("CHAN_TEST_SHELL_ROOT").expect("parent armed fixture root"),
+        );
         let found = windows_shell_paths(&name);
-        assert!(found.iter().all(|path| path.is_absolute()), "{found:?}");
+        for path in &found {
+            assert!(path.is_absolute(), "{path:?}");
+            assert!(
+                !path.components().any(|part| matches!(
+                    part,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )),
+                "unnormalized shell path: {path:?}"
+            );
+        }
+        // The unique fixture directory and everything below it are ASCII.
+        // Compare the complete path below that root without decoding a
+        // non-ASCII temporary parent from where's console-codepage output.
+        let marker = root.file_name().unwrap();
         let listed: Vec<_> = String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
+            .map(|line| {
+                let path = Path::new(line);
+                let mut parts = path.components();
+                assert!(
+                    parts.any(|part| part.as_os_str() == marker),
+                    "reference path escaped the fixture: {path:?}"
+                );
+                parts.collect::<PathBuf>()
+            })
             .collect();
-        // `where` uses the console codepage. The fixture's final two
-        // components are ASCII even if the user's temporary root is not.
-        let tail = |path: &PathBuf| {
-            path.components()
-                .rev()
-                .take(2)
-                .map(|part| part.as_os_str().to_owned())
-                .collect::<Vec<_>>()
-        };
         assert_eq!(
-            found.iter().map(tail).collect::<Vec<_>>(),
-            listed.iter().map(tail).collect::<Vec<_>>()
+            found
+                .iter()
+                .map(|path| path.strip_prefix(&root).expect("shell escaped fixture"))
+                .collect::<Vec<_>>(),
+            listed
         );
         println!("direct shell lookup matches where");
     }
