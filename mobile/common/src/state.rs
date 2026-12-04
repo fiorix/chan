@@ -167,6 +167,11 @@ pub struct AppState {
     /// order, for tests to drive the delivery the page would make.
     #[cfg(test)]
     pub(crate) delivery_evals: Mutex<Vec<u64>>,
+    /// Receives every recovery state, emitted or held back, for tests that
+    /// read the workers' progress whatever page `"main"` shows.
+    #[cfg(test)]
+    pub(crate) recovery_event_tap:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
     /// Last authenticated remote `(exact_origin, devserver_id)` navigated on
     /// `"main"`, cleared when returning to the loopback launcher. Keeps
     /// recovery commands working if the feed forgets the row before the user
@@ -272,6 +277,8 @@ impl AppState {
             launcher_listening: Mutex::new(None),
             #[cfg(test)]
             delivery_evals: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            recovery_event_tap: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
             #[cfg(test)]
