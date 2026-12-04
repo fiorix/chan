@@ -31,6 +31,7 @@ mod health;
 mod index;
 mod inspector;
 mod library;
+mod managed_window;
 mod mentions;
 mod metadata;
 pub(crate) mod metrics;

@@ -248,11 +248,25 @@ export function filesMutationSuffix(
 }
 
 export function sessionPath(): string {
-  const base = `/api/session?w=${encodeURIComponent(sessionWindowId())}&client=${encodeURIComponent(clientNonceValue)}`;
+  let base = `/api/session?w=${encodeURIComponent(sessionWindowId())}&client=${encodeURIComponent(clientNonceValue)}`;
+  const managed = managedWindowLibraryId();
+  if (managed !== null) base += `&managed=${encodeURIComponent(managed)}`;
   // A window holding browser/editor tabs keeps its layout in its own blob
   // namespace, so the same window booted against a host that serves no
   // filesystem can never restore tabs whose routes are not there.
   return usesStandaloneFiles() ? `${base}&app=files` : base;
+}
+
+/// Explicit library ownership from a managed page's URL. A browser's generated
+/// session id and the default local library do not establish a registry row.
+/// Control pages include those identities but boot before their optional row;
+/// the separate terminal application is also a control page and has no row.
+function managedWindowLibraryId(): string | null {
+  if (typeof window === "undefined") return null;
+  const params = new URL(window.location.href).searchParams;
+  if (params.get("kind") === "control") return null;
+  const library = params.get("lib")?.trim();
+  return library && params.get("w")?.trim() ? library : null;
 }
 
 /// The chan-library this window belongs to. The library backend appends
@@ -1990,7 +2004,10 @@ export function openWatchSocket(
   // The transport presents the client holder on every socket dial, including
   // a retained or minted holder for a directly navigated page.
   const holder = holderTagOf(window.location.href) ?? undefined;
-  const socket: WatchSocket = openWatch(onEvent, onStatus, onReady, sessionWindowId(), holder, connectionProbe, options);
+  const socket: WatchSocket = openWatch(onEvent, onStatus, onReady, sessionWindowId(), holder, connectionProbe, {
+    ...options,
+    managedLibrary: managedWindowLibraryId() ?? undefined,
+  });
   const sub = (() => socket.close()) as WatchSubscription;
   sub.subscribeDir = (dir: WatchScopeDir) => socket.send({ type: "sub", dir });
   sub.unsubscribeDir = (dir: WatchScopeDir) => socket.send({ type: "unsub", dir });

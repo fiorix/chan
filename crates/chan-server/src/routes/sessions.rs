@@ -49,6 +49,8 @@ pub async fn api_resume_client(
 #[derive(Deserialize)]
 pub struct SessionQuery {
     w: String,
+    /// Explicit page library identity; absent for browser and legacy pages.
+    managed: Option<String>,
     #[serde(default)]
     moved: Option<String>,
     #[serde(default)]
@@ -158,6 +160,11 @@ pub async fn api_put_session(
     Query(q): Query<SessionQuery>,
     crate::extract::Bytes(body): crate::extract::Bytes,
 ) -> Response {
+    match super::managed_window::discarded(&state, q.managed.as_deref(), Some(&q.w)) {
+        Ok(true) => return super::managed_window::refusal(),
+        Ok(false) => {}
+        Err(response) => return *response,
+    }
     let key = q.w;
     let app = q.app;
     let client = q.client;
@@ -308,6 +315,7 @@ mod tests {
     fn query(w: &str, client: Option<&str>) -> Query<SessionQuery> {
         Query(SessionQuery {
             w: w.to_string(),
+            managed: None,
             moved: None,
             session: None,
             client: client.map(str::to_string),
@@ -318,11 +326,145 @@ mod tests {
     fn files_query(w: &str) -> Query<SessionQuery> {
         Query(SessionQuery {
             w: w.to_string(),
+            managed: None,
             moved: None,
             session: None,
             client: None,
             app: Some(crate::app_query::AppQuery::Files),
         })
+    }
+
+    #[tokio::test]
+    async fn managed_window_put_checks_before_every_backend_and_persisted_mark() {
+        for backend in ["workspace", "durable", "ephemeral"] {
+            for files in [false, true] {
+                let (_cfg, _root, workspace) = workspace_state();
+                let dir = TempDir::new().unwrap();
+                let mut state = if backend == "workspace" {
+                    workspace
+                } else {
+                    make_test_state(false)
+                };
+                Arc::get_mut(&mut state).unwrap().prefix = "/owner".into();
+                if backend == "durable" {
+                    Arc::get_mut(&mut state).unwrap().terminal_session_dir =
+                        Some(dir.path().to_path_buf());
+                }
+                let _host = super::super::managed_window::test_support::install(
+                    &mut state,
+                    |library, prefix, id| {
+                        assert_eq!(prefix, "/owner", "server supplies the tenant identity");
+                        if id == "unavailable" {
+                            return Err(chan_library::Error::Config("registry unavailable".into()));
+                        }
+                        Ok(library == "local" && id == "live")
+                    },
+                );
+                for (id, marker, expected) in [
+                    ("live", Some("local"), StatusCode::NO_CONTENT),
+                    ("missing", Some("local"), StatusCode::GONE),
+                    ("foreign", Some("other"), StatusCode::GONE),
+                    (
+                        "unavailable",
+                        Some("local"),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    ),
+                    ("legacy", None, StatusCode::NO_CONTENT),
+                ] {
+                    let mut q = if files {
+                        files_query(id)
+                    } else {
+                        query(id, None)
+                    };
+                    q.0.managed = marker.map(str::to_owned);
+                    let response = api_put_session(
+                        State(state.clone()),
+                        q,
+                        crate::extract::Bytes(Bytes::from_static(b"{\"saved\":true}")),
+                    )
+                    .await;
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "{backend} files={files} id={id}"
+                    );
+                    if expected == StatusCode::GONE {
+                        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                            "window_discarded"
+                        );
+                    }
+                    let saved = expected == StatusCode::NO_CONTENT;
+                    assert_eq!(state.terminal_sessions.is_window_persisted(id), saved);
+                    let q = if files {
+                        files_query(id)
+                    } else {
+                        query(id, None)
+                    };
+                    let read = api_get_session(State(state.clone()), q).await;
+                    assert_eq!(
+                        read.status(),
+                        if saved {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::NO_CONTENT
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_window_put_read_does_not_serialize_a_later_discard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut state = make_test_state(false);
+        let present = AtomicBool::new(true);
+        let _host =
+            super::super::managed_window::test_support::install(&mut state, move |_, _, _| {
+                // Membership was read while present; discard happens before the
+                // route receives that answer and starts its write. This accepted
+                // boundary is not an atomic check-and-write transaction.
+                Ok(present.swap(false, Ordering::SeqCst))
+            });
+        for expected in [StatusCode::NO_CONTENT, StatusCode::GONE] {
+            let mut q = query("w", None);
+            q.0.managed = Some("local".into());
+            let response = api_put_session(
+                State(state.clone()),
+                q,
+                crate::extract::Bytes(Bytes::from_static(b"{}")),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(
+            api_get_session(State(state), query("w", None))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_window_put_checks_the_exact_blob_key() {
+        let mut state = make_test_state(false);
+        let _host = super::super::managed_window::test_support::install(&mut state, |_, _, id| {
+            Ok(id == "live")
+        });
+        let mut q = query(" live ", None);
+        q.0.managed = Some("local".into());
+        let response = api_put_session(
+            State(state.clone()),
+            q,
+            crate::extract::Bytes(Bytes::from_static(b"{}")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert!(state.ephemeral_sessions.lock().unwrap().is_empty());
+        assert!(!state.terminal_sessions.is_window_persisted(" live "));
     }
 
     #[tokio::test]

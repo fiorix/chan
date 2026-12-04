@@ -232,6 +232,42 @@ describe("the watch socket's window id and holder tag", () => {
     return url.searchParams;
   }
 
+  test.each([
+    ["local window", "/?lib=local&w=w-local", "local", "w-local"],
+    ["devserver window", "/?lib=lib-abc123&w=w-remote", "lib-abc123", "w-remote"],
+    ["trimmed identities", "/?lib=%20local%20&w=%20w-local%20", "local", "w-local"],
+    ["browser window", "/", null, null],
+    ["legacy window", "/?w=w-legacy", null, "w-legacy"],
+    ["no explicit window", "/?lib=local", null, null],
+    ["blank library", "/?lib=%20&w=w-legacy", null, "w-legacy"],
+    ["blank window", "/?lib=local&w=%20", null, null],
+    ["connecting control", "/?lib=local&w=control-terminal-ds&kind=control", null, "control-terminal-ds"],
+    ["separate terminal process", "/?lib=local&w=terminal-exec&kind=control", null, "terminal-exec"],
+  ])("%s carries explicit managed identity on PUT and every watch dial", async (_name, url, library, id) => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", url);
+    const dialed = recordDials();
+    const requests = recordRequests(() => new Response(null, { status: 204 }));
+    const watch = openWatchSocket(() => {});
+    try {
+      await api.putSession({ layout: {} });
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.method).toBe("PUT");
+      expect(requests[0]!.query.get("managed")).toBe(library);
+      expect(requests[0]!.query.get("w")).toBe(id ?? sessionWindowId());
+      expect(query(dialed[0]).get("managed")).toBe(library);
+      expect(query(dialed[0]).get("w")).toBe(id ?? sessionWindowId());
+
+      dialed[0].close();
+      await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+      expect(dialed).toHaveLength(2);
+      expect(query(dialed[1]).get("managed")).toBe(library);
+    } finally {
+      watch.close();
+      stopRecordingRequests();
+    }
+  });
+
   test("dials with the id and the tag of the page's URL, and redials with both", () => {
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?t=token&w=w-1&h=tag_1");

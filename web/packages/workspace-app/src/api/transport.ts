@@ -591,7 +591,11 @@ export const WS_RECONNECT_BACKOFF_MAX_MS = 8_000;
 export type WatchDrop = { reason: "deadline" | "closed"; lastFrameAt: number | null };
 /// Whether this watcher reaches a remote server. Only a remote watcher uses
 /// the shorter focused read deadline; all focused answered watchers ping fast.
-export type WatchOptions = { remote?: boolean };
+export type WatchOptions = {
+  remote?: boolean;
+  /// Present only when the page URL explicitly names its library and window.
+  managedLibrary?: string;
+};
 
 /// The heartbeat `pong` is liveness-only: the transport counts it against the
 /// read-deadline but does not forward it to the event sink (the store dispatcher
@@ -802,7 +806,7 @@ export function openWatch(
     // server counts a socket, not a page, and a redial is a new one.
     let path = withTokenQuery("/ws");
     const clientName = new URLSearchParams(window.location.search).get("client_name");
-    for (const [key, value] of [["w", windowId], ["h", holder], ["client_name", clientName]] as const) {
+    for (const [key, value] of [["w", windowId], ["h", holder], ["client_name", clientName], ["managed", options.managedLibrary]] as const) {
       if (!value) continue;
       const sep = path.includes("?") ? "&" : "?";
       path = `${path}${sep}${key}=${encodeURIComponent(value)}`;

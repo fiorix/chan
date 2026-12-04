@@ -1,6 +1,6 @@
 # A discarded library window can reconnect and save before learning it was discarded
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; not started.
+Status: implementation in progress for v0.138.0; scoped verification, guest browser proof, independent review and native phone receipt remain separate closure requirements.
 
 ## What is there now
 
@@ -25,3 +25,13 @@ An explicitly library-managed page whose window row is absent learns that it was
 2. A managed page whose row is missing receives a stable refusal on session PUT, writes no blob, stops retry and redial, and cannot schedule a later save; an unmanaged browser tab works on both library and registry-less hosts.
 3. A row minted before its page URL and a parked routed-open command still work. Tests interleave discard with subscribe and membership read, and a failed native close can save back while its row remains.
 4. Tests distinguish the bounded attach/PUT fix from the stronger atomic PUT/discard race guarantee and verify whichever guarantee is implemented.
+
+## Implementation and verification
+
+The optional `managed` query carries the page URL's explicit library identity only when it also names a window. Browser-generated window ids, a default library value and control pages do not assert registry membership. The host reader checks its local registry and the serving tenant, including the desktop's `local` identity and a devserver's `lib-*` identity; a control row's foreign display grouping is not ownership. Unavailable host, registry or tenant state returns recoverable 503 rather than discarding a valid page. Confirmed absence or wrong ownership yields a direct discard notice on attach or HTTP 410 with code `window_discarded` on PUT. The event route subscribes before its read; the PUT route reads before marking persisted or writing any blob backend.
+
+Direct and broadcast notices, ordinary PUT refusal and the keepalive PUT reply for a retained page enter the same library-discard latch. Retry and queued saves stop, reload snapshots clear, window-owned event watches cannot redial after wake or failed native close, and document and scene content channels retain their separate lifecycle. Status and machine code must both match; unrelated 410 and service failures keep their existing behavior.
+
+The bound is deliberate: `managed_window_put_read_does_not_serialize_a_later_discard` places discard after a successful membership read and proves that accepted write may land, while the next PUT is refused. Atomic serialization or post-write reconciliation remains a separate 4 to 8 hour proposal plus review and deterministic race proof; this implementation claims neither.
+
+Scoped regressions cover registry read certainty, host library and tenant ownership, every session store and Files namespace, exact blob keys, attach ordering and parked first-open commands, classifier mismatch controls, queued and exit saves, and wake after failed close. Browser check `358-managed-window-discard` uses its own real devserver, minted workspace rows and saved session files for missed-attach and held-PUT arms. It is not a native sleep receipt. Existing routed-open and preference fixtures use their actual devserver library identities; the synthetic desktop connection-cover fixture retains an unmanaged generated browser identity. The Windows-lane journal records commands, source revisions, red controls and outstanding results; this item remains open until those receipts and review complete.

@@ -44,6 +44,7 @@ use crate::window_transfers::TransferGuard;
 #[derive(Deserialize)]
 pub struct WsQuery {
     w: Option<String>,
+    managed: Option<String>,
     client_name: Option<String>,
 }
 
@@ -218,12 +219,32 @@ pub async fn ws_upgrade(
     let survey_bus = state.survey_bus.clone();
     let window_bus = state.window_bus.clone();
     let window_id = q.w.map(|w| w.trim().to_string()).filter(|w| !w.is_empty());
+    // Subscribe above BEFORE this read: a discard after membership was read
+    // must reach this socket through the same receiver used by its pump.
+    let discarded = match super::managed_window::discarded(
+        &state,
+        q.managed.as_deref(),
+        window_id.as_deref(),
+    ) {
+        Ok(discarded) => discarded,
+        Err(response) => return *response,
+    };
     let holder = holder_tag(raw_query.as_deref());
     let clients = state.client_sessions.clone();
     let client_registry = clients.registry.clone();
     let client_holder = holder.clone();
     let client_window = window_id.clone().unwrap_or_default();
-    ws.on_upgrade(move |socket| {
+    ws.on_upgrade(move |mut socket| async move {
+        if discarded {
+            let frame = serde_json::json!({
+                "type": "window_command",
+                "window_id": window_id,
+                "command": "window_discarded",
+            });
+            let _ = socket.send(Message::text(frame.to_string())).await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
         crate::client_connections::serve(
             socket,
             clients,
@@ -327,6 +348,7 @@ pub async fn ws_upgrade(
                 .await;
             },
         )
+        .await
     })
 }
 
@@ -743,6 +765,13 @@ mod tests {
 
     async fn naming_server() -> (Arc<AppState>, std::net::SocketAddr, NamingServer) {
         let state = crate::state::test_support::make_test_state(false);
+        let (address, server) = naming_server_with_state(state.clone()).await;
+        (state, address, server)
+    }
+
+    async fn naming_server_with_state(
+        state: Arc<AppState>,
+    ) -> (std::net::SocketAddr, NamingServer) {
         let app = axum::Router::new()
             .route("/ws", axum::routing::get(ws_upgrade))
             .with_state(state.clone());
@@ -751,7 +780,7 @@ mod tests {
         let server = NamingServer(tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         }));
-        (state, address, server)
+        (address, server)
     }
 
     async fn naming_frame(socket: &mut NamingSocket) -> serde_json::Value {
@@ -803,6 +832,119 @@ mod tests {
             }
         }
         panic!("event socket did not answer ping");
+    }
+
+    #[tokio::test]
+    async fn managed_window_attach_refuses_before_presence_or_parked_commands() {
+        let mut state = crate::state::test_support::make_test_state(false);
+        let _host =
+            super::super::managed_window::test_support::install(&mut state, |_, _, _| Ok(false));
+        state
+            .pending_window_commands
+            .park("missing", "parked".into())
+            .unwrap();
+        let (address, _server) = naming_server_with_state(state.clone()).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/ws?w=missing&managed=local&h=desktop"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            naming_frame(&mut socket).await,
+            serde_json::json!({
+                "type": "window_command", "window_id": "missing", "command": "window_discarded",
+            })
+        );
+        assert!(!state
+            .window_presence
+            .connected_ids()
+            .contains(&"missing".to_owned()));
+        assert!(state
+            .session_registry
+            .whoami("missing", std::time::Instant::now())
+            .is_none());
+        assert_eq!(
+            state.pending_window_commands.take("missing"),
+            vec!["parked"]
+        );
+        use futures::StreamExt;
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            tokio_tungstenite::tungstenite::Message::Close(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn managed_window_attach_subscribes_before_membership_read() {
+        let mut state = crate::state::test_support::make_test_state(false);
+        let events = state.events_tx.clone();
+        let _host = super::super::managed_window::test_support::install(
+            &mut state,
+            move |_, _, id| {
+                assert_eq!(id, "live");
+                // Discard immediately after the successful read. Its receiver
+                // must already exist even though the upgraded pump has not run.
+                events.send(r#"{"type":"window_command","window_id":"live","command":"window_discarded"}"#.into()).unwrap();
+                Ok(true)
+            },
+        );
+        let (address, _server) = naming_server_with_state(state.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/ws?w=live&managed=local"))
+                .await
+                .unwrap();
+        for _ in 0..8 {
+            let frame = naming_frame(&mut socket).await;
+            if frame["command"] == "window_discarded" {
+                socket.close(None).await.unwrap();
+                return;
+            }
+        }
+        panic!("discard between membership read and pump was lost");
+    }
+
+    #[tokio::test]
+    async fn managed_window_attach_preserves_first_open_and_recovers_unavailable() {
+        let mut state = crate::state::test_support::make_test_state(false);
+        let _host = super::super::managed_window::test_support::install(&mut state, |_, _, id| {
+            if id == "unavailable" {
+                Err(chan_library::Error::Config("registry unavailable".into()))
+            } else {
+                Ok(true)
+            }
+        });
+        state.pending_window_commands.park("live", r#"{"type":"window_command","window_id":"live","command":"open_file","path":"hello.txt"}"#.into()).unwrap();
+        let (address, _server) = naming_server_with_state(state.clone()).await;
+        let error = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/ws?w=unavailable&managed=local"
+        ))
+        .await
+        .unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("expected HTTP refusal")
+        };
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/ws?w=live&managed=local"))
+                .await
+                .unwrap();
+        for _ in 0..8 {
+            let frame = naming_frame(&mut socket).await;
+            if frame["command"] == "open_file" {
+                assert_eq!(frame["path"], "hello.txt");
+                assert!(state
+                    .window_presence
+                    .connected_ids()
+                    .contains(&"live".to_owned()));
+                assert!(state.pending_window_commands.take("live").is_empty());
+                socket.close(None).await.unwrap();
+                return;
+            }
+        }
+        panic!("minted window lost its first parked command");
     }
 
     #[tokio::test]

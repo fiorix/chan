@@ -479,6 +479,8 @@ pub struct WindowRegistry {
     /// registry's life: nothing edits or lists them, and every save writes
     /// them back after the durable rows.
     unreadable: Vec<UnreadableRow>,
+    /// A failed whole-store read cannot prove that an absent id was discarded.
+    store_readable: bool,
     // Allocated while holding the data lock; saves may acquire their lock in
     // a different order, but only newer snapshots may reach disk.
     next_save: AtomicU64,
@@ -526,11 +528,17 @@ impl WindowRegistry {
     /// that does not parse, starts from the empty set or the default state,
     /// logged.
     pub fn open(store_path: PathBuf) -> Self {
-        let (windows, unreadable) = read_store(&store_path)
-            .map(|bytes| read_window_rows(&store_path, &bytes))
-            .unwrap_or_default();
+        let loaded = match read_store(&store_path) {
+            Ok(Some(bytes)) => read_window_rows(&store_path, &bytes),
+            Ok(None) => Some((Vec::new(), Vec::new())),
+            Err(_) => None,
+        };
+        let store_readable = loaded.is_some();
+        let (windows, unreadable) = loaded.unwrap_or_default();
         let state_path = state_path_for(&store_path);
         let state = read_store(&state_path)
+            .ok()
+            .flatten()
             .and_then(|bytes| match serde_json::from_slice(&bytes) {
                 Ok(state) => Some(state),
                 Err(error) => {
@@ -548,6 +556,7 @@ impl WindowRegistry {
             state_path,
             windows: Mutex::new(windows),
             unreadable,
+            store_readable,
             next_save: AtomicU64::new(0),
             latest_save: Mutex::new(0),
             #[cfg(test)]
@@ -1158,6 +1167,34 @@ impl WindowRegistry {
         windows
     }
 
+    /// Read one managed row without confusing unreadable registry state with
+    /// confirmed absence. Unlike the display snapshot, this drives an
+    /// irreversible client discard, so a poisoned lock or an unreadable row
+    /// that might own this id must remain a recoverable service failure.
+    pub(crate) fn managed_window(
+        &self,
+        window_id: &str,
+    ) -> Result<Option<PersistedWindow>, crate::Error> {
+        let windows = self
+            .windows
+            .lock()
+            .map_err(|_| crate::Error::Config("window registry lock unavailable".into()))?;
+        if let Some(row) = windows.iter().find(|row| row.window_id == window_id) {
+            return Ok(Some(row.clone()));
+        }
+        if !self.store_readable
+            || self
+                .unreadable
+                .iter()
+                .any(|row| row.window_id.as_deref().is_none_or(|id| id == window_id))
+        {
+            return Err(crate::Error::Config(
+                "window registry membership unavailable".into(),
+            ));
+        }
+        Ok(None)
+    }
+
     /// The change-notification handle for the watch endpoint. Register
     /// `notify.notified()` *before* taking a snapshot to avoid missing a change
     /// that lands between the snapshot and the next await.
@@ -1395,17 +1432,17 @@ fn workspace_name(kind: WindowKind, workspace_path: Option<&str>) -> Option<&str
 /// Read a store file. An absent file is every library's first run and stays
 /// silent; any other failure is logged, since the registry starts without the
 /// file and its next save replaces whatever is there.
-fn read_store(path: &Path) -> Option<Vec<u8>> {
+fn read_store(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
             tracing::warn!(
                 store = %path.display(),
                 %error,
                 "unreadable store; starting without it"
             );
-            None
+            Err(error)
         }
     }
 }
@@ -1422,7 +1459,10 @@ fn read_store(path: &Path) -> Option<Vec<u8>> {
 /// reaches the window set. A control or tmux-marked row keeps the title it
 /// carries, since its title is not composed from those fields; no save writes
 /// such a row, so only a store this build did not write holds one.
-fn read_window_rows(store_path: &Path, bytes: &[u8]) -> (Vec<PersistedWindow>, Vec<UnreadableRow>) {
+fn read_window_rows(
+    store_path: &Path,
+    bytes: &[u8],
+) -> Option<(Vec<PersistedWindow>, Vec<UnreadableRow>)> {
     let rows: Vec<serde_json::Value> = match serde_json::from_slice(bytes) {
         Ok(rows) => rows,
         Err(error) => {
@@ -1431,7 +1471,7 @@ fn read_window_rows(store_path: &Path, bytes: &[u8]) -> (Vec<PersistedWindow>, V
                 %error,
                 "unreadable window store; starting with no windows"
             );
-            return (Vec::new(), Vec::new());
+            return None;
         }
     };
     let mut windows = Vec::with_capacity(rows.len());
@@ -1466,7 +1506,7 @@ fn read_window_rows(store_path: &Path, bytes: &[u8]) -> (Vec<PersistedWindow>, V
             }
         }
     }
-    (windows, unreadable)
+    Some((windows, unreadable))
 }
 
 /// The sibling state-store path for a window store: `<dir>/<stem>-state.json`
@@ -3129,6 +3169,45 @@ mod tests {
             "names the row: {line}"
         );
         assert!(line.contains("panel"), "carries the parse error: {line}");
+    }
+
+    #[test]
+    fn managed_window_requires_confirmed_absence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, readable, _) = store_with_an_unknown_kind(dir.path());
+        let reg = WindowRegistry::open(path.clone());
+        assert!(reg.managed_window("w-readable").unwrap().is_some());
+        assert!(reg.managed_window("w-unknown").is_err());
+        assert!(reg.managed_window("w-missing").unwrap().is_none());
+
+        std::fs::write(&path, serde_json::to_vec(&json!([readable, 7])).unwrap()).unwrap();
+        let reg = WindowRegistry::open(path.clone());
+        assert!(reg.managed_window("w-readable").unwrap().is_some());
+        assert!(reg.managed_window("w-missing").is_err());
+
+        std::fs::write(&path, b"not JSON").unwrap();
+        assert!(WindowRegistry::open(path)
+            .managed_window("w-missing")
+            .is_err());
+        assert!(WindowRegistry::open(dir.path().to_path_buf())
+            .managed_window("w-missing")
+            .is_err());
+        assert!(WindowRegistry::open(dir.path().join("absent.json"))
+            .managed_window("w-missing")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn managed_window_refuses_a_poisoned_registry_lock() {
+        let (reg, _dir) = registry();
+        let row = reg.create(WindowKind::Terminal, None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = reg.windows.lock().unwrap();
+            panic!("poison registry");
+        }));
+        assert!(reg.managed_window(&row.window_id).is_err());
+        assert!(reg.managed_window("w-missing").is_err());
     }
 
     /// The other closed tag, `origin`, and a row that is not even an object

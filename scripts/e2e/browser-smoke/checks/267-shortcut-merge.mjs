@@ -215,7 +215,7 @@ async function openWindow(ctx, origin, token, workspace, kind, label, record) {
     await page.setViewport({ width: 1440, height: 1000 });
     traffic = await observe(page, new URL(`${record.prefix}/ws`, origin).pathname);
     const url = new URL(`${record.prefix}/`, origin);
-    for (const [key, value] of Object.entries({ w: record.window_id, t: record.token, lib: "local", h: `shortcut267-${label}` })) url.searchParams.set(key, value);
+    for (const [key, value] of Object.entries({ w: record.window_id, t: record.token, lib: record.library_id, h: `shortcut267-${label}` })) url.searchParams.set(key, value);
     if (kind === "terminal") url.searchParams.set("kind", "terminal");
     stage = "navigation";
     await page.bringToFront();

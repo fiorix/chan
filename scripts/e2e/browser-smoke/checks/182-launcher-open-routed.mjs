@@ -75,7 +75,7 @@ export default {
       const sourceUrl = new URL(`${record.prefix}/`, origin);
       sourceUrl.searchParams.set("w", record.window_id);
       sourceUrl.searchParams.set("t", record.token);
-      sourceUrl.searchParams.set("lib", "local");
+      sourceUrl.searchParams.set("lib", record.library_id);
       sourceUrl.searchParams.set("h", "routed-open-source");
       source = await ctx.browser.newPage();
       source.on("popup", (page) => popups.push(page));

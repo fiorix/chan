@@ -33,7 +33,7 @@ let fixtures: typeof import("../__tests__/tabs");
 const W = "window-session-saves";
 
 let stored: unknown = null;
-let writes: { payload: unknown; answer: () => void; fail: (reason?: string) => void }[] = [];
+let writes: { payload: unknown; answer: () => void; fail: (reason?: string | Error) => void }[] = [];
 let reads = 0;
 
 function holdWrites(): void {
@@ -45,7 +45,7 @@ function holdWrites(): void {
           stored = structuredClone(payload);
           resolve();
         },
-        fail: (reason = "disk full") => reject(new Error(reason)),
+        fail: (reason = "disk full") => reject(reason instanceof Error ? reason : new Error(reason)),
       });
     }),
   );
@@ -596,4 +596,61 @@ test("a discard with no write in flight sends one DELETE", async () => {
   await store.discardWindowSession();
 
   expect(discards()).toHaveLength(1);
+});
+
+test("a discarded-window PUT refusal stops queued saves, retry and failed-close recovery", async () => {
+  holdWrites();
+  const discards = spyDiscards();
+  await save();
+  tabs.layout.focusColor = "green";
+  await save();
+  writes[0]!.fail(new client.ApiError(410, "the window no longer exists", { code: "window_discarded" }));
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(store.isWindowDiscardedByLibrary()).toBe(true);
+  store.recoverFailedWindowClose("native close refused");
+  tabs.layout.focusColor = "blue";
+  await save();
+  await vi.advanceTimersByTimeAsync(60_000);
+
+  expect(writes, "neither the queued save, a retry nor later changes may resurrect the blob").toHaveLength(1);
+  expect(discards(), "the refused PUT wrote nothing and needs no compensating DELETE").toHaveLength(0);
+  expect(store.__testReadLayoutReloadSnapshot(), "reload must not recover the discarded layout").toBeNull();
+  expect(store.ui.status).not.toContain("saving continues");
+});
+
+test.each([
+  [410, undefined],
+  [410, "another_refusal"],
+  [503, "window_discarded"],
+  [503, "managed_window_unavailable"],
+] as const)("a PUT failure with status %s and code %s does not discard a live window", async (status, code) => {
+  holdWrites();
+  await save();
+  writes[0]!.fail(new client.ApiError(status, "window discarded", code ? { code } : undefined));
+  await vi.advanceTimersByTimeAsync(1_000);
+
+  expect(store.isWindowDiscardedByLibrary()).toBe(false);
+  expect(writes, "an infrastructure failure retains the ordinary retry path").toHaveLength(2);
+});
+
+test.each([
+  [410, "window_discarded", true],
+  [410, "another_refusal", false],
+  [410, undefined, false],
+  [503, "window_discarded", false],
+] as const)("exit PUT status %s and code %s retires a retained page only for confirmed discard", async (status, code, discarded) => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ code }), { status }));
+  store.flushSessionSaveOnExit();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fetchSpy).toHaveBeenCalledOnce();
+  expect(fetchSpy.mock.calls[0]![1]).toMatchObject({ method: "PUT", keepalive: true });
+  expect(store.isWindowDiscardedByLibrary()).toBe(discarded);
+
+  holdWrites();
+  store.recoverFailedWindowClose("native close refused");
+  tabs.layout.focusColor = "green";
+  await save();
+  expect(writes).toHaveLength(discarded ? 0 : 1);
+  if (discarded) expect(store.__testReadLayoutReloadSnapshot()).toBeNull();
 });

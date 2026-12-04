@@ -130,6 +130,7 @@ function instrument({ bar, desktop, terminalName }) {
       super(url, protocols);
       this.__c295 = kindOf(url);
       if (this.__c295 === "watch") {
+        record.windowId = new URL(url, location.href).searchParams.get("w");
         record.watchDials.push(Date.now());
         this.addEventListener("close", () => record.watchCloses.push(Date.now()));
         this.addEventListener("message", (event) => {
@@ -419,7 +420,7 @@ async function requireReconnectedNote(ctx, page, name, relay, readyAt, screenBef
 }
 
 async function openPass(ctx, relay, { name, bar, desktop, terminalName }) {
-  const windowId = `smoke-cover-295-${name}`;
+  let windowId = `smoke-cover-295-${name}`;
   const page = await ctx.browser.newPage();
   // The watcher pings every 3 s only while its page is visible and holds the
   // focus, which a headless page reports only once something focuses it.
@@ -428,11 +429,18 @@ async function openPass(ctx, relay, { name, bar, desktop, terminalName }) {
   await page.evaluateOnNewDocument(instrument, { bar, desktop, terminalName: terminalName ?? null });
   const url = new URL(ctx.serverUrl);
   url.port = String(relay.port);
-  url.searchParams.set("w", windowId);
+  // A synthetic remote cover has no library registry in this standalone
+  // fixture. Let its page generate an unmanaged browser identity, then read
+  // that real identity from its socket for the later shell commands.
   if (desktop) url.searchParams.set("lib", "lib-cover-295");
+  else url.searchParams.set("w", windowId);
   await page.goto(url.href, { waitUntil: "domcontentloaded", timeout: NAVIGATION_GUARD_MS });
   await page.bringToFront();
   await waitFor(page, `${name} workspace pane`, (seen) => seen.panePresent, Date.now() + PAGE_GUARD_MS, relay);
+  if (desktop) {
+    await page.waitForFunction(() => window.__c295.windowId, { timeout: PAGE_GUARD_MS });
+    windowId = await page.evaluate(() => window.__c295.windowId);
+  }
   await ctx.waitWindowLive(windowId);
   await waitFor(page, `${name} watcher answered its opening ping`, (seen) => seen.record.watchPongs.length > 0,
     Date.now() + STEP_GUARD_MS, relay);

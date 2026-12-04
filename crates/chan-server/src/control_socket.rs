@@ -9877,6 +9877,14 @@ mod tests {
         fn assemble_window_records(&self) -> Vec<WindowRecord> {
             self.rows.clone()
         }
+        fn managed_window_exists(
+            &self,
+            _library_id: &str,
+            _tenant_prefix: &str,
+            _window_id: &str,
+        ) -> Result<bool, chan_library::Error> {
+            unreachable!("control-socket fixture does not serve managed pages")
+        }
         fn discard_window(&self, _window_id: &str) -> Result<bool, chan_library::Error> {
             self.discarded
                 .store(true, std::sync::atomic::Ordering::SeqCst);

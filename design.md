@@ -216,6 +216,8 @@ The outer server router owns a metrics runtime shared by its launcher and all te
 
 ## State and ownership
 
+Library-managed pages name their library and window explicitly on event attach and layout writes. The serving tenant checks that identity against its host's local window registry and its own tenant prefix. A sleeping page that missed discard receives the existing discard notice on attach, and a later layout PUT is refused before persistence; both retire the page's layout-saving and event-watching lifecycle. Ordinary browser and older unmarked pages retain their behavior. Unreadable ownership state remains retryable. This membership read is bounded: it does not serialize a discard with a PUT already accepted for writing.
+
 | State | Owner |
 |---|---|
 | Workspace registry, index, graph, reports, trash, drafts, window layouts | chan-workspace, under the chan home |

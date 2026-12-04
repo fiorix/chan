@@ -4405,6 +4405,68 @@ impl WorkspaceHost {
             })
     }
 
+    /// Check one managed window against this host's local registry and its
+    /// serving tenant. Remote feed rows and a control row's display-library
+    /// grouping do not establish ownership here.
+    pub fn managed_window_exists(
+        &self,
+        library_id: &str,
+        tenant_prefix: &str,
+        window_id: &str,
+    ) -> Result<bool, Error> {
+        let registry = self
+            .window_registry()
+            .ok_or_else(|| Error::Config("window registry not installed".into()))?;
+        let owner_library = self
+            .library_id
+            .get()
+            .ok_or_else(|| Error::Config("window library identity not installed".into()))?;
+        if library_id != owner_library {
+            return Ok(false);
+        }
+        let Some(row) = registry.managed_window(window_id)? else {
+            return Ok(false);
+        };
+        let unavailable = || Error::Config("window serving tenant unavailable".into());
+        let control_prefix = if row.control {
+            Some(
+                self.control_tenants
+                    .read()
+                    .map_err(|_| unavailable())?
+                    .get(window_id)
+                    .cloned()
+                    .ok_or_else(unavailable)?,
+            )
+        } else {
+            None
+        };
+        let workspaces = self.workspaces.read().map_err(|_| unavailable())?;
+        let owner = if let Some(prefix) = control_prefix.as_deref() {
+            workspaces
+                .get_key_value(prefix)
+                .map(|(prefix, _)| prefix.as_str())
+        } else {
+            match row.kind {
+                WindowKind::Terminal => self
+                    .terminal_tenant_prefix
+                    .get()
+                    .and_then(|prefix| workspaces.get_key_value(prefix))
+                    .map(|(prefix, _)| prefix.as_str()),
+                WindowKind::Workspace => {
+                    let path = row.workspace_path.as_deref().ok_or_else(unavailable)?;
+                    let mut owners = window_path_runtimes(&workspaces, Path::new(path));
+                    let owner = owners.next().map(|(prefix, _)| prefix.as_str());
+                    if owners.next().is_some() {
+                        return Err(unavailable());
+                    }
+                    owner
+                }
+            }
+        }
+        .ok_or_else(unavailable)?;
+        Ok(owner == tenant_prefix)
+    }
+
     /// Discard a window: drop its registry row, reap its terminal sessions, and
     /// fire the watch. Returns whether a row existed (a `DELETE` handler maps
     /// `false` to 404). Reaping on discard frees the fds a busy detached session
@@ -6694,6 +6756,15 @@ impl HostControl for WorkspaceHost {
 
     fn assemble_window_records(&self) -> Vec<WindowRecord> {
         self.assemble_window_records()
+    }
+
+    fn managed_window_exists(
+        &self,
+        library_id: &str,
+        tenant_prefix: &str,
+        window_id: &str,
+    ) -> Result<bool, Error> {
+        self.managed_window_exists(library_id, tenant_prefix, window_id)
     }
 
     fn discard_window(&self, window_id: &str) -> Result<bool, Error> {
@@ -17365,6 +17436,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_window_membership_checks_library_and_serving_tenant() {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let host = WorkspaceHost::new(lib, fake_builder());
+        assert!(host.managed_window_exists("local", "/term", "w").is_err());
+        assert!(host
+            .managed_window_exists("lib-test", "/term", "w")
+            .is_err());
+        let registry = Arc::new(WindowRegistry::open(cfg.path().join("windows.json")));
+        let term = registry.create(WindowKind::Terminal, None);
+        let workspace = registry.create(
+            WindowKind::Workspace,
+            Some(root.path().to_string_lossy().into_owned()),
+        );
+        host.install_window_registry(registry, "lib-test".into());
+        assert!(host
+            .managed_window_exists("lib-test", "/term", &term.window_id)
+            .is_err());
+        assert!(host
+            .managed_window_exists("lib-test", "/ws", &workspace.window_id)
+            .is_err());
+        host.open_terminal_session(serve_config("/term"), None, None)
+            .await
+            .unwrap();
+        host.open_registered_workspace(root.path(), serve_config("/ws"))
+            .await
+            .unwrap();
+        for (row, owner, wrong) in [(&term, "/term", "/ws"), (&workspace, "/ws", "/term")] {
+            assert!(host
+                .managed_window_exists("lib-test", owner, &row.window_id)
+                .unwrap());
+            assert!(!host
+                .managed_window_exists("lib-other", owner, &row.window_id)
+                .unwrap());
+            assert!(!host
+                .managed_window_exists("lib-test", wrong, &row.window_id)
+                .unwrap());
+        }
+        assert!(!host
+            .managed_window_exists("lib-test", "/term", "w-absent")
+            .unwrap());
+        assert!(host.discard_window(&term.window_id).unwrap());
+        assert!(!host
+            .managed_window_exists("lib-test", "/term", &term.window_id)
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn control_window_mints_under_foreign_id_resolves_local_tenant_and_reaps() {
         let cfg = tempfile::tempdir().expect("config dir");
         let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
@@ -17415,6 +17536,15 @@ mod tests {
             .find(|r| r.window_id == "control-terminal-ds1")
             .expect("control row in the feed");
         assert!(c.control && c.library_id == "lib-remote" && !c.persisted);
+        assert!(host
+            .managed_window_exists("local", "/control-0", &rec.window_id)
+            .unwrap());
+        assert!(!host
+            .managed_window_exists("lib-remote", "/control-0", &rec.window_id)
+            .unwrap());
+        assert!(!host
+            .managed_window_exists("local", "/other", &rec.window_id)
+            .unwrap());
 
         // Reap (server-side, on PTY exit): the row leaves the feed AND the control
         // tenant is unmounted (a second close is the idempotent no-op).

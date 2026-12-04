@@ -45,6 +45,7 @@ import {
   isTransientApiError,
   isUncertainOutcome,
   isWorkspaceRootMissingError,
+  readApiError,
 } from "../api/errors";
 import { clientPathOf, isDraftClientPath, type FileIdentity } from "../api/fileIdentity";
 import { openedForPath } from "../graph/selectionView";
@@ -2217,30 +2218,35 @@ function locateTerminalBySession(sessionId: string): { paneId: string; tab: Term
   return null;
 }
 
+/// A direct attach notice, broadcast or terminal PUT refusal all retire the
+/// same window. A failed native close cannot make this identity writable again.
+function handleLibraryWindowDiscard(): void {
+  windowDiscardedByLibrary = true;
+  // A late notice must not leave a failed-close message promising more saves.
+  if (failedWindowCloseReason !== null && ui.status === windowCloseFailureMessage(failedWindowCloseReason, false)) {
+    setTransientStatus(windowCloseFailureMessage(failedWindowCloseReason, true));
+  }
+  // A PUT already in flight can land after the leader's DELETE. If no
+  // follow-up DELETE is armed for that write, clean it up without reaping.
+  if (sessionWrite && discardAfterWrite !== sessionWrite) {
+    void discardWindowSession({ reap: false });
+  } else {
+    discardWindowSessionLocal();
+  }
+  // The native desktop follows its window watcher; the phone returns to
+  // Computers and a plain browser raises the leader-close cover.
+  if (isTauriDesktop()) {
+    void returnMobileToComputersIfSupported();
+    return;
+  }
+  markWindowDiscarded();
+}
+
 async function handleWindowCommand(raw: unknown): Promise<void> {
   const frame = raw as Partial<WindowCommandFrame> | null;
   if (!frame || frame.window_id !== sessionWindowId()) return;
   if (frame.command === "window_discarded") {
-    windowDiscardedByLibrary = true;
-    // A late frame must not leave a failed-close notice promising more saves.
-    if (failedWindowCloseReason !== null && ui.status === windowCloseFailureMessage(failedWindowCloseReason, false)) {
-      setTransientStatus(windowCloseFailureMessage(failedWindowCloseReason, true));
-    }
-    // A PUT already in flight can land after the leader's DELETE. If no
-    // follow-up DELETE is armed for that write, clean it up without reaping.
-    if (sessionWrite && discardAfterWrite !== sessionWrite) {
-      void discardWindowSession({ reap: false });
-    } else {
-      discardWindowSessionLocal();
-    }
-    // The leader discarded this window's record (gone server-side). A native
-    // desktop window is torn down by the watcher; chan-ios's single webview
-    // returns to Computers; a plain browser raises the leader-close cover.
-    if (isTauriDesktop()) {
-      void returnMobileToComputersIfSupported();
-      return;
-    }
-    markWindowDiscarded();
+    handleLibraryWindowDiscard();
     return;
   }
   if (frame.command === "window_hidden") {
@@ -4422,11 +4428,22 @@ function sessionWriteSucceeded(): void {
   }
 }
 
+/// Ordinary and keepalive layout PUTs share the exact terminal refusal.
+function discardForSessionPutError(e: unknown): boolean {
+  if (e instanceof ApiError && e.status === 410 && apiErrorCode(e) === "window_discarded") {
+    handleLibraryWindowDiscard();
+    return true;
+  }
+  return false;
+}
+
 /// A write failed: the retry carries the layout as it is when it fires, so a
 /// save that waited for the write waits for the retry; the second failure in
 /// a row is reported until a write lands, and a later failure updates the
 /// report only while it shows, so a newer message stays.
 function sessionWriteFailed(e: unknown): void {
+  if (discardForSessionPutError(e)) return;
+  if (isSessionDiscarded()) return;
   sessionSaveQueued = false;
   sessionWriteFailures += 1;
   if (sessionWriteFailures >= 2) {
@@ -4852,6 +4869,12 @@ export function discardWindowSessionLocal(): void {
     clearTimeout(sessionTimer);
     sessionTimer = null;
   }
+  if (sessionRetryTimer) {
+    clearTimeout(sessionRetryTimer);
+    sessionRetryTimer = null;
+  }
+  sessionSaveQueued = false;
+  endSessionWriteSeries();
   // No Cmd+R resurrection from the sessionStorage reload snapshot either.
   writeLayoutReloadSnapshot(null);
   writeCliReloadBits("", []);
@@ -4957,6 +4980,10 @@ export function flushSessionSaveOnExit(): void {
         headers: { "content-type": "application/json" },
         body: next,
         keepalive: true,
+      }).then(async (response) => {
+        // pagehide may retain this page in the back-forward cache. Its final
+        // PUT can therefore retire the same still-live page as an ordinary save.
+        if (response.status === 410) discardForSessionPutError(await readApiError(response));
       }).catch(() => {});
     }
   } catch {

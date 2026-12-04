@@ -14,7 +14,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "./desktop";
-import { sessionWindowId } from "./client";
+import { api, ApiError, sessionWindowId } from "./client";
 import {
   openLocalColorWatch,
   openLocalThemeWatch,
@@ -42,6 +42,7 @@ import {
   onWatchEvent,
   recoverFailedWindowClose,
   resumeWatcher,
+  scheduleSessionSave,
   teardown,
 } from "../state/store.svelte";
 import type { FileTab } from "../state/tabs.svelte";
@@ -145,12 +146,20 @@ function setVisibility(next: DocumentVisibilityState): void {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
-function discardByLibraryAndFailClose(): void {
-  onWatchEvent({
-    type: "window_command",
-    window_id: sessionWindowId(),
-    command: "window_discarded",
-  });
+async function discardByLibraryAndFailClose(source: "frame" | "PUT"): Promise<void> {
+  if (source === "frame") {
+    onWatchEvent({
+      type: "window_command",
+      window_id: sessionWindowId(),
+      command: "window_discarded",
+    });
+  } else {
+    resetLayout([harnessFileTab()]);
+    vi.spyOn(api, "putSession").mockRejectedValue(new ApiError(410, "window was discarded", { code: "window_discarded" }));
+    scheduleSessionSave();
+    await vi.advanceTimersByTimeAsync(750);
+    expect(api.putSession).toHaveBeenCalledOnce();
+  }
   // Simulate a racing failed close clearing local sessionDiscarded while
   // windowDiscardedByLibrary stays permanently latched.
   recoverFailedWindowClose("navigation failed");
@@ -215,7 +224,7 @@ afterEach(() => {
 });
 
 describe("library-discarded window socket guards vs file-content sync", () => {
-  test("openWatch and resumeWatcher never ping, probe, or redial /ws after window_discarded", async () => {
+  test.each(["frame", "PUT"] as const)("openWatch and resumeWatcher never ping, probe, or redial /ws after a discarded-window %s", async (source) => {
     const statuses: string[] = [];
     const watch = openWatch(
       () => {},
@@ -229,7 +238,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
     first.sent.length = 0;
     statuses.length = 0;
 
-    discardByLibraryAndFailClose();
+    await discardByLibraryAndFailClose(source);
 
     // Probe, persisted pageshow, online, and wall-clock wake gap must neither
     // ping nor force-reconnect the socket.
@@ -257,7 +266,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
     expect(sockets).toHaveLength(1);
   });
 
-  test("root push watches never redial on mobile transport replacement, wake, or close after window_discarded", async () => {
+  test.each(["frame", "PUT"] as const)("root push watches never redial on mobile transport replacement, wake, or close after a discarded-window %s", async (source) => {
     const disposeColor = openLocalColorWatch(() => {});
     const disposeTheme = openLocalThemeWatch(() => {});
     await Promise.resolve();
@@ -268,7 +277,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
     themeWs!.open();
     themeWs!.frame({ theme: "dark" });
 
-    discardByLibraryAndFailClose();
+    await discardByLibraryAndFailClose(source);
 
     emitMobileTransportReplaced();
     expect(sockets).toHaveLength(2);
@@ -318,7 +327,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
       ed.view.dispatch({ changes: { from: 5, insert: "!" } });
       expect(ed.view.state.doc.toString()).toBe("hello!");
 
-      discardByLibraryAndFailClose();
+      await discardByLibraryAndFailClose("frame");
 
       // Wake / backoff brings the doc socket back; the edit must push once.
       setVisibility("hidden");
@@ -415,7 +424,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
       first.drop();
       pending.push({ id: "rect-1", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false });
 
-      discardByLibraryAndFailClose();
+      await discardByLibraryAndFailClose("frame");
 
       // Backoff / wake brings the scene socket back and flushes the pending element once.
       setVisibility("hidden");

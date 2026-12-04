@@ -147,6 +147,17 @@ pub trait HostControl: Send + Sync {
     /// from the window registry + live tenant + presence state.
     fn assemble_window_records(&self) -> Vec<WindowRecord>;
 
+    /// Whether this host's registry still owns `window_id` in the named
+    /// library and serving tenant. `Ok(false)` is confirmed absence or wrong
+    /// ownership; unavailable registry or tenant state is an error. This is
+    /// a bounded membership read, not a transaction with a later layout write.
+    fn managed_window_exists(
+        &self,
+        library_id: &str,
+        tenant_prefix: &str,
+        window_id: &str,
+    ) -> Result<bool, Error>;
+
     /// Authoritatively discard window `window_id`: drop its persisted registry
     /// row, reap its terminal sessions + layout blob, and fire the window watch
     /// so any live native window closes. `Ok(false)` when this host owns no such
