@@ -4428,7 +4428,7 @@ impl WorkspaceHost {
             return Ok(false);
         };
         let unavailable = || Error::Config("window serving tenant unavailable".into());
-        let control_prefix = if row.control {
+        let control_prefix = if row.control && row.tmux.is_none() {
             Some(
                 self.control_tenants
                     .read()
@@ -17452,7 +17452,7 @@ mod tests {
             WindowKind::Workspace,
             Some(root.path().to_string_lossy().into_owned()),
         );
-        host.install_window_registry(registry, "lib-test".into());
+        host.install_window_registry(registry.clone(), "lib-test".into());
         assert!(host
             .managed_window_exists("lib-test", "/term", &term.window_id)
             .is_err());
@@ -17475,6 +17475,38 @@ mod tests {
             assert!(!host
                 .managed_window_exists("lib-test", wrong, &row.window_id)
                 .unwrap());
+        }
+        // tmux -CC control windows keep their ordinary serving tenant.
+        // Unlike devserver connect controls, they have no control_tenants row.
+        for (kind, path, owner, wrong) in [
+            (WindowKind::Terminal, None, "/term", "/ws"),
+            (
+                WindowKind::Workspace,
+                Some(root.path().to_string_lossy().into_owned()),
+                "/ws",
+                "/term",
+            ),
+        ] {
+            let control = registry.create_tmux_control_window(kind, path, "term-cc", "tmux -CC");
+            for remark in [false, true] {
+                if remark {
+                    registry.release_tmux_control(&control.window_id).unwrap();
+                    assert!(registry.mark_tmux_control(
+                        &control.window_id,
+                        "term-cc-2",
+                        "tmux -CC again"
+                    ));
+                }
+                assert!(host
+                    .managed_window_exists("lib-test", owner, &control.window_id)
+                    .unwrap());
+                assert!(!host
+                    .managed_window_exists("lib-test", wrong, &control.window_id)
+                    .unwrap());
+                assert!(!host
+                    .managed_window_exists("lib-other", owner, &control.window_id)
+                    .unwrap());
+            }
         }
         assert!(!host
             .managed_window_exists("lib-test", "/term", "w-absent")

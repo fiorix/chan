@@ -104,6 +104,7 @@ export default {
         await page.waitForSelector(".pane", { timeout: 30_000 });
         await poll("managed row connected", async () => (await fetchWindows(origin, token)).find((row) => row.window_id === record.window_id && row.connected));
         await wait(1_750); // Two save debounces plus margin; establish the no-pending-save arm.
+        await poll("startup saves settled", () => puts.every((put) => put.status !== null));
         assert.ok(puts.every((put) => put.status === 204), "startup saves have all settled");
         assert.equal(await page.evaluate(() => window.__discard358.sockets[0].managed), record.library_id);
         const before = puts.length;

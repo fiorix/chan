@@ -17,6 +17,15 @@ import { trackTimers, type TimerTrack } from "../demo/timers";
 import { __testHealthInstanceWithRetry } from "./store.svelte";
 
 const socket = vi.hoisted(() => ({ ready: null as (() => void) | null }));
+const native = vi.hoisted(() => ({
+  isDesktop: vi.fn<() => boolean>(),
+  returnToComputers: vi.fn<() => Promise<boolean>>(),
+}));
+
+vi.mock("../api/desktop", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/desktop")>();
+  return { ...actual, isTauriDesktop: native.isDesktop, returnMobileToComputersIfSupported: native.returnToComputers };
+});
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
@@ -57,6 +66,8 @@ describe("a watch-socket (re)connect", () => {
   beforeEach(async () => {
     timers = trackTimers();
     vi.resetModules();
+    native.isDesktop.mockReset().mockReturnValue(false);
+    native.returnToComputers.mockReset().mockResolvedValue(false);
     client = await import("../api/client");
     lifecycle = await import("./windowLifecycle.svelte");
     vi.spyOn(client.api, "terminalRoster").mockResolvedValue({ sessions: [] } as never);
@@ -112,6 +123,28 @@ describe("a watch-socket (re)connect", () => {
     await reconnect();
 
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  test.each(["pending", "failed"] as const)("does not reload a discarded native page while return to Computers is %s", async (navigation) => {
+    native.isDesktop.mockReturnValue(true);
+    if (navigation === "pending") native.returnToComputers.mockReturnValue(new Promise(() => {}));
+    const health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
+    await connect();
+    let late: (value: { instance: string }) => void = () => {};
+    health.mockReturnValueOnce(new Promise((resolve) => (late = resolve)) as never);
+    socket.ready?.();
+    await vi.waitFor(() => expect(health).toHaveBeenCalledTimes(2));
+
+    const store = await import("./store.svelte");
+    await store.onWatchEvent({ type: "window_command", window_id: client.sessionWindowId(), command: "window_discarded" });
+    expect(native.returnToComputers).toHaveBeenCalledTimes(1);
+    expect(lifecycle.isWindowEnded()).toBe(false); // The native branch has no browser cover.
+    expect(store.isWindowDiscardedByLibrary()).toBe(true);
+    late({ instance: "b" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(store.isWindowDiscardedByLibrary()).toBe(true);
   });
 
   test("reloads a hidden window when shown after a server restart", async () => {

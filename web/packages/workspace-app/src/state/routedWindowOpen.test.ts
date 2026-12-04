@@ -71,6 +71,21 @@ describe("a routed open that had to create a window", () => {
     expect(uiConfirm).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ["/?w=w-caller", null],
+    ["/?w=w-caller&lib=%20", null],
+    ["/?w=w-caller&lib=lib-remote", "lib-remote"],
+  ] as const)("forwards only the explicit library identity from %s", async (caller, library) => {
+    window.history.replaceState({}, "", caller);
+    await store.onWatchEvent(FRAME as unknown as Parameters<typeof store.onWatchEvent>[0]);
+
+    expect(opened).toHaveLength(1);
+    const url = new URL(opened[0]!.url);
+    expect(url.searchParams.get("w")).toBe("w-minted");
+    expect(url.searchParams.get("lib")).toBe(library);
+    expect(url.searchParams.get("seed")).toBe("0");
+  });
+
   test("a blocked tab asks, and the answer is the gesture the browser wanted", async () => {
     openResult = null;
     uiConfirm.mockResolvedValue(true);

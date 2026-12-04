@@ -11,6 +11,8 @@
 //! even when buffered before a sync. End and close frames keep their
 //! broadcast order. A lagged socket also gets `watch_resync` so the page
 //! rechecks the workspace root after filesystem frames may have been lost.
+//! Managed sockets first recheck membership: a lost discard still retires the
+//! page, while unavailable membership closes with retryable code 1013.
 //!
 //! Client -> server: `sub` / `unsub` frames that add/drop this socket's
 //! per-directory scope subscriptions. The socket
@@ -229,6 +231,7 @@ pub async fn ws_upgrade(
         Ok(discarded) => discarded,
         Err(response) => return *response,
     };
+    let membership = q.managed.map(|library| (state.clone(), library));
     let holder = holder_tag(raw_query.as_deref());
     let clients = state.client_sessions.clone();
     let client_registry = clients.registry.clone();
@@ -236,13 +239,7 @@ pub async fn ws_upgrade(
     let client_window = window_id.clone().unwrap_or_default();
     ws.on_upgrade(move |mut socket| async move {
         if discarded {
-            let frame = serde_json::json!({
-                "type": "window_command",
-                "window_id": window_id,
-                "command": "window_discarded",
-            });
-            let _ = socket.send(Message::text(frame.to_string())).await;
-            let _ = socket.send(Message::Close(None)).await;
+            close_discarded_window(&mut socket, window_id.as_deref()).await;
             return;
         }
         crate::client_connections::serve(
@@ -341,6 +338,7 @@ pub async fn ws_upgrade(
                     watch_manager,
                     transfer_guard,
                     window_id,
+                    membership,
                     survey_bus,
                     window_bus,
                     client,
@@ -350,6 +348,16 @@ pub async fn ws_upgrade(
         )
         .await
     })
+}
+
+async fn close_discarded_window(socket: &mut WebSocket, window_id: Option<&str>) {
+    let frame = serde_json::json!({
+        "type": "window_command",
+        "window_id": window_id,
+        "command": "window_discarded",
+    });
+    let _ = socket.send(Message::text(frame.to_string())).await;
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 /// Send `window_id`'s `survey_sync` to this socket alone. Returns `false`
@@ -516,6 +524,7 @@ async fn ws_pump(
     watch_manager: Option<Arc<crate::standalone_watch::ScopedWatchManager>>,
     transfer_guard: Option<TransferGuard>,
     window_id: Option<String>,
+    membership: Option<(Arc<AppState>, String)>,
     survey_bus: Arc<crate::survey::SurveyBus>,
     window_bus: Arc<crate::window_bus::WindowBus>,
     client: chan_library::client_sessions::ClientConnection,
@@ -537,6 +546,9 @@ async fn ws_pump(
         scope_rx,
         transfer_guard.as_ref(),
         window_id.as_deref(),
+        membership
+            .as_ref()
+            .map(|(state, library)| (state.as_ref(), library.as_str())),
         &survey_bus,
         &window_bus,
         &client,
@@ -556,6 +568,7 @@ async fn pump_loop(
     mut scope_rx: mpsc::UnboundedReceiver<String>,
     transfer_guard: Option<&TransferGuard>,
     window_id: Option<&str>,
+    membership: Option<(&AppState, &str)>,
     survey_bus: &crate::survey::SurveyBus,
     window_bus: &crate::window_bus::WindowBus,
     client: &chan_library::client_sessions::ClientConnection,
@@ -586,6 +599,26 @@ async fn pump_loop(
                     last: Some(Instant::now()),
                     owed: false,
                 };
+                // A one-shot discard can be among the skipped frames, even
+                // between the attach check and this pump's first receive.
+                if let Some((state, library)) = membership {
+                    match super::managed_window::discarded(state, Some(library), window_id) {
+                        Ok(true) => {
+                            close_discarded_window(socket, window_id).await;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Unknown membership must not retire a valid page.
+                            // Redial retries the admission check before attach.
+                            let _ = socket.send(Message::Close(Some(CloseFrame {
+                                code: 1013,
+                                reason: "window membership unavailable; retry".into(),
+                            }))).await;
+                            break;
+                        }
+                    }
+                }
                 if let Some(id) = window_id {
                     if !send_survey_sync(socket, id, survey_bus).await {
                         break;
@@ -877,6 +910,9 @@ mod tests {
     #[tokio::test]
     async fn managed_window_attach_subscribes_before_membership_read() {
         let mut state = crate::state::test_support::make_test_state(false);
+        // This test isolates subscribe ordering. The separate one-slot test
+        // below deliberately evicts the notice and requires a fresh read.
+        Arc::get_mut(&mut state).unwrap().events_tx = broadcast::channel(8).0;
         let events = state.events_tx.clone();
         let _host = super::super::managed_window::test_support::install(
             &mut state,
@@ -901,6 +937,120 @@ mod tests {
             }
         }
         panic!("discard between membership read and pump was lost");
+    }
+
+    #[tokio::test]
+    async fn managed_window_lag_rechecks_membership_before_resync() {
+        use futures::StreamExt;
+        use std::sync::atomic::AtomicUsize;
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        // The one-slot broadcast loses the discard when joining presence
+        // publishes its roster. Membership, not a larger ring, recovers it.
+        for outcome in [Ok(false), Ok(true), Err(())] {
+            let mut state = crate::state::test_support::make_test_state(false);
+            let events = state.events_tx.clone();
+            let checks = Arc::new(AtomicUsize::new(0));
+            let observed = checks.clone();
+            let _host = super::super::managed_window::test_support::install(
+                &mut state,
+                move |library, prefix, id| {
+                    assert_eq!((library, prefix, id), ("local", "", "live"));
+                    if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                        events.send(r#"{"type":"window_command","window_id":"live","command":"window_discarded"}"#.into()).unwrap();
+                        Ok(true)
+                    } else {
+                        outcome.map_err(|()| {
+                            chan_library::Error::Config("registry unavailable".into())
+                        })
+                    }
+                },
+            );
+            let (address, _server) = naming_server_with_state(state.clone()).await;
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{address}/ws?w=live&managed=local"))
+                    .await
+                    .unwrap();
+            let mut discarded = false;
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                match message {
+                    ClientMessage::Text(text) => {
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if frame["command"] == "window_discarded" {
+                            assert_eq!(outcome, Ok(false));
+                            discarded = true;
+                        }
+                        if frame["type"] == "watch_resync" {
+                            assert_eq!(outcome, Ok(true));
+                            assert!(!discarded);
+                            naming_ping(&mut socket, false).await;
+                            socket.close(None).await.unwrap();
+                            break;
+                        }
+                    }
+                    ClientMessage::Close(close) => {
+                        if outcome.is_err() {
+                            assert_eq!(u16::from(close.unwrap().code), 1013);
+                            assert!(!discarded, "uncertainty must not discard a valid page");
+                        } else {
+                            assert_eq!(outcome, Ok(false));
+                            assert!(discarded);
+                        }
+                        break;
+                    }
+                    message => panic!("unexpected message: {message:?}"),
+                }
+            }
+            assert_eq!(checks.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_window_lag_after_attach_recovers_lost_discard() {
+        let mut state = crate::state::test_support::make_test_state(false);
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let current = live.clone();
+        let _host =
+            super::super::managed_window::test_support::install(&mut state, move |_, _, _| {
+                Ok(current.load(Ordering::SeqCst))
+            });
+        let (address, _server) = naming_server_with_state(state.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/ws?w=live&managed=local"))
+                .await
+                .unwrap();
+        naming_ping(&mut socket, false).await;
+        live.store(false, Ordering::SeqCst);
+        // No await: the one-slot receiver cannot consume either event before
+        // the unrelated frame evicts the discard on this current-thread task.
+        state
+            .events_tx
+            .send(
+                r#"{"type":"window_command","window_id":"live","command":"window_discarded"}"#
+                    .into(),
+            )
+            .unwrap();
+        state
+            .events_tx
+            .send(r#"{"type":"progress"}"#.into())
+            .unwrap();
+        for _ in 0..8 {
+            let frame = naming_frame(&mut socket).await;
+            if frame["command"] == "window_discarded" {
+                use futures::StreamExt;
+                assert!(matches!(
+                    socket.next().await.unwrap().unwrap(),
+                    tokio_tungstenite::tungstenite::Message::Close(_)
+                ));
+                return;
+            }
+        }
+        panic!("discard lost during steady-state broadcast lag");
     }
 
     #[tokio::test]

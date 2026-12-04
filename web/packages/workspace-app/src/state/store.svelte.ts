@@ -2895,7 +2895,7 @@ async function checkServerInstance(): Promise<void> {
       // A discard's cover is terminal, while a hidden page checks again when
       // shown. A reload boots the page without its cover: an empty layout for
       // a discard, the saved layout for a record that is still hidden.
-      if (isWindowEnded()) return;
+      if (isWindowEnded() || windowDiscardedByLibrary) return;
       window.location.reload();
     }
   } catch {
@@ -3168,7 +3168,10 @@ async function openRoutedWindowTab(frame: {
   url.searchParams.set("w", windowId);
   if (token) url.searchParams.set("t", token);
   url.searchParams.set("kind", "terminal");
-  url.searchParams.set("lib", windowLibraryId());
+  // An older or bookmarked browser page may have no library identity. Do
+  // not turn its default "local" value into an asserted registry owner.
+  const library = new URLSearchParams(window.location.search).get("lib")?.trim();
+  if (library) url.searchParams.set("lib", library);
   // Same contract as the desktop watcher: a newly minted or reused unheld
   // window must not seed a default terminal; the handed tab is its content.
   url.searchParams.set("seed", "0");
