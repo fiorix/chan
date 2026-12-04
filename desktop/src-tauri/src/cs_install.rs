@@ -587,7 +587,7 @@ mod windows_shim {
     fn nsis_install_location() -> Option<PathBuf> {
         for hive in ["HKCU", "HKLM"] {
             let key = format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Chan");
-            let Ok(out) = chan_library::background_command("reg")
+            let Ok(out) = chan_server::background_command("reg")
                 .args(["query", &key, "/v", "InstallLocation"])
                 .output()
             else {
@@ -772,7 +772,7 @@ mod windows_shim {
         let Some(new_value) = path_with_dir_appended(&read.value, &dir) else {
             return Ok(None); // already on PATH
         };
-        let status = chan_library::background_command("reg")
+        let status = chan_server::background_command("reg")
             .args([
                 "add",
                 "HKCU\\Environment",
@@ -802,7 +802,7 @@ mod windows_shim {
     /// the store and is returned for the caller to log.
     pub(super) fn write_path_record(record: &[RegWrite]) -> std::io::Result<()> {
         for write in record {
-            let status = chan_library::background_command("reg")
+            let status = chan_server::background_command("reg")
                 .args(write.reg_add_args())
                 .status()?;
             if !status.success() {
@@ -859,7 +859,7 @@ mod windows_shim {
     /// `REG_SZ`). A fresh user with no `Path` value yields an empty string typed
     /// `REG_EXPAND_SZ` (the default for an env var that may contain `%VAR%`).
     fn read_user_path() -> std::io::Result<UserPathValue> {
-        let out = chan_library::background_command("reg")
+        let out = chan_server::background_command("reg")
             .args(["query", "HKCU\\Environment", "/v", "Path"])
             .output()?;
         let existed = out.status.success();
@@ -1603,11 +1603,12 @@ mod installer_hook_tests {
             .unwrap()
             .0;
         assert_eq!(
-            shim.matches("chan_library::background_command(\"reg\")")
+            shim.matches("chan_server::background_command(\"reg\")")
                 .count(),
             4
         );
         assert!(!shim.contains("Command::new("));
+        assert!(!shim.contains(".creation_flags("));
     }
 
     fn manifest_file(relative: &str) -> String {
