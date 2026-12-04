@@ -955,6 +955,18 @@ pub(crate) fn refresh_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sta
     let _ = tauri::Emitter::emit(app, serve::SERVES_CHANGED, ());
 }
 
+/// Disconnect a devserver at the person's request, or because its row was
+/// removed, moved or lost trust: stop any connect still in flight, then tear
+/// the connection down.
+pub(crate) async fn disconnect_devserver<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    id: &str,
+) {
+    state.invalidate_devserver_connect(id);
+    teardown_devserver_connection(app, state, id).await;
+}
+
 /// Fully tear down a devserver connection: drop the connection, forget
 /// its feed rows, and reap its control terminal, then refresh the
 /// launcher. Idempotent; safe to call when the devserver is already
@@ -1765,6 +1777,13 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         os,
         color,
     };
+    #[cfg(test)]
+    let commit_gate = state.connect_before_commit.lock().unwrap().clone();
+    #[cfg(test)]
+    if let Some((entered, release)) = commit_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
     let (snapshot, cancel) =
         commit_devserver_connection(state, id, policy_generation, &conn, &fetched)?;
     spawn_devserver_poll(
@@ -4512,6 +4531,37 @@ mod tests {
                 .expect("new Connect succeeded");
             assert!(state.devservers.is_connected(&synth_id));
         }
+
+        // Disconnect during a first connect, before it commits: the teardown
+        // finds no connection and no selected page, so only the disconnect's
+        // own invalidation stops the commit.
+        disconnect_devserver(app.handle(), &state, &synth_id).await;
+        assert!(state.selected_wireguard.lock().unwrap().is_none());
+        hold_workspaces.store(false, Ordering::Release);
+        let commit_entered = Arc::new(tokio::sync::Notify::new());
+        let commit_release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_before_commit.lock().unwrap() =
+            Some((Arc::clone(&commit_entered), Arc::clone(&commit_release)));
+        let connecting = tokio::spawn(connect_devserver(
+            app.handle().clone(),
+            Arc::clone(&state),
+            synth_id.clone(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), commit_entered.notified())
+            .await
+            .expect("the first connect reached its commit");
+        disconnect_devserver(app.handle(), &state, &synth_id).await;
+        commit_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), connecting)
+                .await
+                .expect("the overtaken connect settled")
+                .expect("the overtaken connect did not panic")
+                .is_err(),
+            "a gateway connect overtaken by a disconnect must not commit"
+        );
+        assert!(!state.devservers.is_connected(&synth_id));
+        *state.connect_before_commit.lock().unwrap() = None;
 
         auth::test_gateway_pats()
             .lock()
@@ -7774,6 +7824,43 @@ mod tests {
 
         teardown_devserver_connection(app.handle(), &state, &id).await;
         assert!(state.devservers.get(&id).is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_direct_devserver_disconnected_mid_connect_stays_disconnected() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        let app = runtime_capability::tests::mock_mobile_app();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_before_commit.lock().unwrap() =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+        let connecting = tokio::spawn(connect_devserver(
+            app.handle().clone(),
+            Arc::clone(&state),
+            id.clone(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+            .await
+            .expect("the connect reached its commit");
+
+        disconnect_devserver(app.handle(), &state, &id).await;
+        release.notify_one();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), connecting)
+            .await
+            .expect("the connect settled")
+            .expect("the connect did not panic");
+        assert!(
+            outcome.is_err(),
+            "a connect overtaken by a disconnect must not commit"
+        );
+        assert!(!state.devservers.is_connected(&id));
+        assert!(state.devservers.get(&id).is_none());
+        assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
         server.abort();
     }
 

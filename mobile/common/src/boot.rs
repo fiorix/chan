@@ -145,7 +145,7 @@ pub fn run(
                     let id = id.to_string();
                     tauri::async_runtime::spawn(async move {
                         let state = Arc::clone(&app.state::<Arc<AppState>>());
-                        crate::teardown_devserver_connection(&app, &state, &id).await;
+                        crate::disconnect_devserver(&app, &state, &id).await;
                     })
                 },
             ));

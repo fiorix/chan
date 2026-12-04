@@ -109,7 +109,7 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
         // desktop bridge. Each reuses the same connection state the connect
         // flow set up; the reply unblocks the route's `dispatch_window_op`.
         DesktopWindowOp::DisconnectDevserver { id, reply } => {
-            crate::teardown_devserver_connection(&app, &state, &id).await;
+            crate::disconnect_devserver(&app, &state, &id).await;
             let _ = reply.send(Ok(()));
         }
         DesktopWindowOp::GrantDevserverNativeTrust { id, reply } => {
@@ -401,11 +401,42 @@ mod tests {
         for required in [
             "take_window_ops_rx()",
             "window_ops::run(",
-            "connect_devserver(",
+            "crate::connect_devserver(",
         ] {
             assert!(
                 BOOT_RS.contains(required),
                 "mobile boot must contain {required}"
+            );
+        }
+    }
+
+    /// The Disconnect op and a removed row stop a connect still in flight
+    /// before the teardown; both run on the production app, which the mock
+    /// runtime cannot stand in for, so their calls are pinned here.
+    #[test]
+    fn disconnects_stop_a_connect_in_flight() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        const WINDOW_OPS_RS: &str = include_str!("window_ops.rs");
+        let hook = BOOT_RS
+            .split_once(".devserver_remove_hook.set(")
+            .expect("the remove hook")
+            .1;
+        let hook = &hook[..hook
+            .find("devserver_reconnect_hook")
+            .expect("the remove hook ends")];
+        let op = WINDOW_OPS_RS
+            .split_once("DesktopWindowOp::DisconnectDevserver { id, reply } => {")
+            .expect("the Disconnect op")
+            .1;
+        let op = &op[..op.find("\n        }\n").expect("the Disconnect op ends")];
+        for (path, body) in [("the remove hook", hook), ("the Disconnect op", op)] {
+            assert!(
+                body.contains("crate::disconnect_devserver("),
+                "{path} must stop a connect in flight"
+            );
+            assert!(
+                !body.contains("teardown_devserver_connection"),
+                "{path} must not tear down without stopping a connect"
             );
         }
     }

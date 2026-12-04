@@ -91,10 +91,12 @@ pub struct AppState {
     /// Orders short final writes against policy invalidation without holding
     /// the generation map while callbacks inspect WireGuard access.
     native_policy_commit: Mutex<()>,
-    /// Teardown hook the launcher's `DevserverConfigRegistry` fires
-    /// after an HTTP `DELETE /api/library/devservers/{id}` drops a
-    /// row, so that path reaps a live connection through
-    /// `teardown_devserver_connection`. The registry (chan-server
+    /// Disconnect hook fired when a row goes away: by the launcher's
+    /// `DevserverConfigRegistry` after an HTTP
+    /// `DELETE /api/library/devservers/{id}`, and by the roster poll for a
+    /// row that is removed, moves proxy nodes or loses trust. It runs
+    /// `disconnect_devserver`, which stops a connect in flight and reaps a
+    /// live connection. The registry (chan-server
     /// side) cannot see the `AppHandle`, so it is installed with this
     /// shared cell and the boot fills it (with a closure over the
     /// `AppHandle`) once Tauri setup runs.
