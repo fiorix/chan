@@ -13,13 +13,16 @@
   // manual reset.
   //
   // In the phone app nothing runs a connect script, so the devserver must
-  // already be reachable (over a tailnet, say) and the token comes with the
-  // pasted address: the script and auto-hide controls stay greyed out and a
-  // devserver without a token is refused.
+  // already be reachable from the phone, over https on another machine (as
+  // `tailscale serve` fronts it), and the token comes with the pasted address:
+  // the script and auto-hide controls stay greyed out, an address that is the
+  // phone itself or plain http is refused with that hint, and so is a
+  // devserver without a token. An edit that moves the address to another
+  // origin needs the new devserver's token: the stored one is cleared.
   import { SquareTerminal } from "@lucide/svelte";
   import { isMobileAppShell } from "../state/capabilities";
   import { saveDevserver } from "../state/library.svelte";
-  import { parseAddress, validPort } from "../lib/devserverAddress";
+  import { addressOrigin, parseAddress, phoneAddressRefusal, validPort } from "../lib/devserverAddress";
   import type { DevserverEntry } from "../api/library";
 
   interface Props {
@@ -63,12 +66,25 @@
   async function submit(): Promise<void> {
     const parsed = parseAddress(address);
     if (!parsed || !parsed.host || !validPort(parsed.port)) {
-      error = "Enter an address like 127.0.0.1:8787 or https://host:port?t=…";
+      error = isMobileAppShell
+        ? "Enter an address like https://machine.tailnet.ts.net/?t=…"
+        : "Enter an address like 127.0.0.1:8787 or https://host:port?t=…";
       return;
     }
-    if (isMobileAppShell && !parsed.token && !target?.has_token) {
-      error = "Paste the address with its token (…?t=…), as “chan devserver status --url” prints it.";
-      return;
+    if (isMobileAppShell) {
+      const refusal = phoneAddressRefusal(parsed);
+      if (refusal) {
+        error = refusal;
+        return;
+      }
+      const stored = target ? target.url || `http://${target.host}:${target.port}` : "";
+      const moved = target != null && addressOrigin(parsed.url) !== addressOrigin(stored);
+      if (!parsed.token && (moved || !target?.has_token)) {
+        error = moved
+          ? "A new address needs its token: paste it with …/?t=<token>, the token “chan devserver status --url” prints."
+          : "Paste the address with its token (…/?t=<token>), the token “chan devserver status --url” prints.";
+        return;
+      }
     }
     submitting = true;
     try {
@@ -125,7 +141,7 @@
       type="text"
       class="mono"
       bind:value={address}
-      placeholder="127.0.0.1:8787 or https://host:port?t=…"
+      placeholder={isMobileAppShell ? "https://machine.tailnet.ts.net/?t=…" : "127.0.0.1:8787 or https://host:port?t=…"}
       autocomplete="off"
       spellcheck="false"
       disabled={readOnlyEdit}
@@ -159,9 +175,9 @@
     <SquareTerminal size={16} />
     {#if isMobileAppShell}
       <span>
-        Paste the address with its token, as <code>chan devserver status --url</code> prints it.
-        The devserver must already be reachable from this phone, over Tailscale for instance;
-        serve it with <code>tailscale serve</code> for https.
+        On the machine with the devserver run <code>tailscale serve --bg 8787</code>, then paste
+        <code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net/?t=&lt;token&gt;</code> with the token
+        <code>chan devserver status --url</code> prints. This phone must be on the same tailnet.
       </span>
     {:else}
       <span>

@@ -62,3 +62,55 @@ export function parseAddress(raw: string): ParsedAddress | null {
 export function validPort(p: number | null): p is number {
   return p !== null && Number.isInteger(p) && p >= 1 && p <= 65535;
 }
+
+/** What the phone app asks for in place of a direct address it will not use.
+ * A plain-http address carries the devserver's own port, as its status URL
+ * prints it; an https one names a front's port, so the hint falls back to the
+ * devserver's default. */
+function tailscaleServeHint(parsed: ParsedAddress): string {
+  const port = /^https:/i.test(parsed.url) ? 8787 : parsed.port;
+  return `on the machine with the devserver run “tailscale serve --bg ${port}”, then paste https://<machine>.<tailnet>.ts.net/?t=<token> with the token “chan devserver status --url” prints`;
+}
+
+/** Whether a URL host names the device it is dialed from: `localhost` or a
+ * name under it, a loopback or unspecified address, an IPv4-mapped one
+ * included. Takes the host as `URL.hostname` spells it. */
+export function isThisDeviceHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const octets = v4.slice(1).map(Number);
+    return octets[0] === 127 || octets.every((o) => o === 0);
+  }
+  if (h === "::1" || h === "::") return true;
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+  if (mapped) {
+    const high = parseInt(mapped[1], 16);
+    const low = parseInt(mapped[2], 16);
+    return high >> 8 === 127 || (high === 0 && low === 0);
+  }
+  return false;
+}
+
+/** Why the phone app will not connect to a direct devserver at this address,
+ * or null: it must name another machine, over https. Mirrors the phone's
+ * connect, which is the check that holds; this one answers at save. */
+export function phoneAddressRefusal(parsed: ParsedAddress): string | null {
+  if (isThisDeviceHost(parsed.host)) {
+    return `${parsed.host} is this phone, not the machine with the devserver: ${tailscaleServeHint(parsed)}.`;
+  }
+  if (!/^https:/i.test(parsed.url)) {
+    return `A phone reaches a devserver over https only: ${tailscaleServeHint(parsed)}.`;
+  }
+  return null;
+}
+
+/** The origin an address is dialed at, or null when it does not parse. */
+export function addressOrigin(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
