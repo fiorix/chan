@@ -1,6 +1,6 @@
 # The Windows desktop's build id says dirty in every release
 
-Status: not started; found by the v0.137.0 release smoke on the Windows VM (PlatformA 340, 2026-12-03).
+Status: built; release staging uses ignored target directories, and Windows installer verification checks both installed executables against the clean release commit. Build-matrix, shell and workflow checks and verifier failure controls pass. Independent review, the full gate and CI remain pending; the installed release reading waits for the next authorized release dry run or cut.
 
 ## What exists
 
@@ -11,4 +11,4 @@ Status: not started; found by the v0.137.0 release smoke on the Windows VM (Plat
 - Stage the CLI zip and the installer outside the checkout (or ignore the two folders), so the desktop's build id is clean.
 - Read the published desktop's `--version` at the next release, on Windows or by extraction.
 
-Next: build.
+Next: review and gate the change; retain the installed executable reading from the next authorized release dry run or cut.
