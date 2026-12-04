@@ -106,7 +106,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [phone release-build hardening][phonehardening] | not started | design |
 | [the Portal's old WebView][portalwebview] | not started | read |
 | [Tauri init runs twice on Android][tauriinit] | not started | read |
-| [the handoff's account check][winhandoffsid] | built | verify |
+| [the handoff's account check][winhandoffsid] | reviewed | verify |
 | [the document epoch][docepoch] | not started | design |
 | [a degraded save can double][degradedsave] | not started | build |
 | [rename compares two versions][renameversions] | not started | build |
