@@ -210,6 +210,12 @@ pub fn run(
                     .title("Chan");
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
+            // iOS stacks a previous/next/Done bar on the software keyboard.
+            // The terminal's key bar and the editor's keyboard bar carry
+            // their own hide-keyboard key, so the system bar only costs
+            // height: build the webview with no accessory view at all.
+            #[cfg(target_os = "ios")]
+            let builder = builder.with_input_accessory_view_builder(|_| None);
             builder.build()?;
             let unavailable = url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
