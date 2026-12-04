@@ -837,14 +837,14 @@ pub(crate) fn mobile_deliver_pending_show_card_impl<R: tauri::Runtime>(
         std::mem::take(&mut *pending)
     };
     for notice in &notices {
-        gateway::emit_launcher_notice(app, notice);
+        gateway::emit_launcher_notice(app, Some(state), notice);
     }
     let Some(card) = state.pending_show_card.lock().unwrap().take() else {
         return Ok(());
     };
-    tauri::Emitter::emit_to(
+    emit_to_launcher(
         app,
-        "main",
+        Some(state),
         "launcher-show-devserver-card",
         serde_json::json!({ "devserverId": card }),
     )
@@ -872,13 +872,58 @@ pub(crate) fn notify_launcher<R: tauri::Runtime>(
         .load(std::sync::atomic::Ordering::Acquire);
     if *state.launcher_listening.lock().unwrap() == Some(current) {
         drop(pending);
-        gateway::emit_launcher_notice(app, &notice);
+        gateway::emit_launcher_notice(app, Some(state), &notice);
         return;
     }
     pending.retain(|queued| queued.source_id() != notice.source_id());
     pending.push(notice);
     let excess = pending.len().saturating_sub(PENDING_NOTICES_MAX);
     pending.drain(..excess);
+}
+
+/// Emit an event only the launcher listens for: its notices, the sign-in
+/// result, the serve-set signal, Abandon's and the show-computers card.
+/// It goes out only while the page `"main"` shows is a launcher that proved
+/// its listener on the current load (by `state`, the app's state; none
+/// proves nothing), or while there is no webview at all,
+/// so a devserver's page in `"main"` never hears what these payloads name
+/// (other rows, the sign-in's label and expiry, error texts). Tauri cannot
+/// hold an event back from a page's own listener (a listener on any target
+/// hears every emit), so the check is made here, before emitting. An event
+/// held back is dropped: the launcher reads current rows and sign-in state
+/// when it loads, and a notice that must wait goes through
+/// [`notify_launcher`].
+pub(crate) fn emit_to_launcher<R: tauri::Runtime, S: serde::Serialize + Clone>(
+    app: &tauri::AppHandle<R>,
+    state: Option<&AppState>,
+    event: &str,
+    payload: S,
+) -> tauri::Result<()> {
+    if !launcher_is_listening(app, state) {
+        tracing::debug!(
+            event,
+            "held back a launcher event from a page that is no launcher"
+        );
+        return Ok(());
+    }
+    tauri::Emitter::emit(app, event, payload)
+}
+
+fn launcher_is_listening<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: Option<&AppState>,
+) -> bool {
+    if app.webview_windows().is_empty() {
+        return true;
+    }
+    let Some(state) = state else {
+        return false;
+    };
+    let current = state
+        .main_page_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    let listening = *state.launcher_listening.lock().unwrap();
+    listening == Some(current)
 }
 
 #[tauri::command]
@@ -1002,9 +1047,10 @@ async fn reconnect_devserver_for_window(
 /// Tell the app that Abandon tore `id`'s connection down.
 fn emit_devserver_abandon<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
+    state: &AppState,
     id: &str,
 ) -> tauri::Result<()> {
-    tauri::Emitter::emit(app, "devserver-abandon", id)
+    emit_to_launcher(app, Some(state), "devserver-abandon", id)
 }
 
 pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
@@ -1034,7 +1080,7 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
         let task_state = Arc::clone(state);
         let teardown = tauri::async_runtime::spawn(async move {
             teardown_devserver_connection(&task_app, &task_state, &id).await;
-            emit_devserver_abandon(&task_app, &id).map(|()| id)
+            emit_devserver_abandon(&task_app, &task_state, &id).map(|()| id)
         });
         #[cfg(test)]
         state.abandon_teardown.lock().unwrap().replace(teardown);
@@ -1059,7 +1105,7 @@ pub(crate) fn refresh_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sta
     if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
-    let _ = tauri::Emitter::emit(app, serve::SERVES_CHANGED, ());
+    let _ = emit_to_launcher(app, Some(state), serve::SERVES_CHANGED, ());
 }
 
 /// Disconnect a devserver at the person's request, or because its row was
@@ -4197,14 +4243,143 @@ mod tests {
             .expect("Abandon's devserver-abandon emit failed")
     }
 
+    /// The launcher's own events go out only while "main" shows a launcher
+    /// that proved its listener on the current load: a devserver's page, a
+    /// launcher still loading and a launcher being replaced hear none.
+    #[tokio::test]
+    async fn launcher_events_reach_only_the_listening_launcher() {
+        use std::sync::atomic::Ordering;
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let main = runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://alice--aaaa.proxy.example/notes/index.html?w=w-1",
+        );
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        for event in [
+            gateway::LAUNCHER_NOTICE,
+            serve::SERVES_CHANGED,
+            "devserver-abandon",
+        ] {
+            let heard = Arc::clone(&heard);
+            app.listen(event, move |_| heard.lock().unwrap().push(event));
+        }
+        let emit_each = || {
+            gateway::emit_notice(
+                app.handle(),
+                "error",
+                "gateway",
+                "gw:1",
+                "Work",
+                "Gateway",
+                "unreachable",
+            );
+            refresh_launcher(app.handle(), &state);
+            emit_devserver_abandon(app.handle(), &state, "gw:1").unwrap();
+        };
+        emit_each();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            Vec::<&str>::new(),
+            "a devserver's page"
+        );
+        main.navigate(home).unwrap();
+        state.main_page_generation.fetch_add(1, Ordering::AcqRel);
+        emit_each();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            Vec::<&str>::new(),
+            "a loading launcher"
+        );
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
+        emit_each();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![
+                gateway::LAUNCHER_NOTICE,
+                serve::SERVES_CHANGED,
+                "devserver-abandon"
+            ],
+            "the listening launcher"
+        );
+        heard.lock().unwrap().clear();
+        state.main_page_generation.fetch_add(1, Ordering::AcqRel);
+        emit_each();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            Vec::<&str>::new(),
+            "a replaced launcher"
+        );
+    }
+
+    /// Every emit of the phone apps goes through `emit_to_launcher`, save
+    /// the two a devserver's page listens for: the recovery state and the
+    /// terminal opacity. A new direct emit fails here until it is placed.
+    #[test]
+    fn only_the_recovery_state_and_opacity_skip_the_launcher_check() {
+        let common = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut direct = Vec::new();
+        for dir in [
+            common.to_string(),
+            format!("{common}/../../ios/src"),
+            format!("{common}/../../android/src"),
+        ] {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let production = ["mod tests {", "pub(crate) mod tests {", "pub mod tests {"]
+                    .iter()
+                    .fold(text.as_str(), |rest, module| {
+                        rest.split(&format!("\n#[cfg(test)]\n{module}"))
+                            .next()
+                            .unwrap()
+                    });
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                for line in production.lines().map(str::trim) {
+                    if line.starts_with("//") {
+                        continue;
+                    }
+                    if ["emit(", "emit_to(", "emit_filter(", "emit_str("]
+                        .iter()
+                        .any(|call| {
+                            line.contains(&format!(".{call}"))
+                                || line.contains(&format!("::{call}"))
+                        })
+                    {
+                        direct.push(format!("{name}: {line}"));
+                    }
+                }
+            }
+        }
+        direct.sort();
+        assert_eq!(
+            direct,
+            vec![
+                "lib.rs: tauri::Emitter::emit(app, event, payload)",
+                "mobile_auth.rs: let _ = tauri::Emitter::emit(app, \"mobile-recovery-state\", payload);",
+                "terminal_opacity.rs: if let Err(e) = app.emit(EVENT, Payload { percent }) {",
+            ]
+        );
+    }
+
     #[test]
     fn the_abandon_event_names_the_devserver() {
+        let (_dir, state) = test_state();
         let app = runtime_capability::tests::mock_mobile_app();
         let (tx, rx) = std::sync::mpsc::channel();
         app.listen("devserver-abandon", move |event| {
             let _ = tx.send(event.payload().to_string());
         });
-        emit_devserver_abandon(app.handle(), "gw:1").unwrap();
+        emit_devserver_abandon(app.handle(), &state, "gw:1").unwrap();
         assert_eq!(rx.try_recv().as_deref(), Ok("\"gw:1\""));
     }
 
