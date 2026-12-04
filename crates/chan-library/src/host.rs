@@ -14205,22 +14205,59 @@ mod tests {
         /// the cell's clear, so the teardown runs on with no caller and no
         /// lifecycle call of the root is in flight.
         async fn close_and_leave(fx: &Fixture) {
-            let host = Arc::clone(&fx.host);
-            let root = fx.row.root_path.clone();
-            let close =
-                tokio::spawn(async move { host.close_workspace_for_root(&root, false).await });
+            let key = canonical_key(&fx.row.root_path);
+            assert!(!fx.host.teardown_running(std::slice::from_ref(&key)));
+            let mut close = Box::pin(fx.host.close_workspace_for_root(&fx.row.root_path, false));
+            // Both fixtures use fake_artifacts with no tenant tasks, so a
+            // pending close that holds its teardown has dispatched the clear.
+            // Stop polling before waiting for entry, so this caller cannot
+            // finish its close deadline while the observer is delayed.
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                std::future::poll_fn(|cx| match std::future::Future::poll(close.as_mut(), cx) {
+                    std::task::Poll::Ready(answer) => {
+                        panic!("fixture: the close answered before its caller left: {answer:?}")
+                    }
+                    std::task::Poll::Pending => {
+                        if fx.host.teardown_running(std::slice::from_ref(&key)) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    }
+                }),
+            )
+            .await
+            .expect("fixture: the close never dispatched its held teardown");
             tokio::time::timeout(Duration::from_secs(10), async {
-                while fx.entered.try_recv().is_err() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                loop {
+                    match fx.entered.try_recv() {
+                        Ok(()) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            panic!("fixture: the clear's entered channel disconnected")
+                        }
+                    }
                 }
             })
             .await
             .expect("fixture: the close never reached its cell's clear");
-            close.abort();
-            assert!(
-                close.await.unwrap_err().is_cancelled(),
-                "fixture: the close answered before its caller left"
+            assert!(fx.host.teardown_running(std::slice::from_ref(&key)));
+            assert!(fx.host.mounted_prefixes().expect("prefixes").is_empty());
+            assert_eq!(fx.cell.clears.load(SeqCst), 0);
+            assert_eq!(
+                fx.host.canonical_root_status(&key),
+                (WorkspaceStatus::Closing, None)
             );
+            drop(close);
+            assert_eq!(
+                fx.host.canonical_root_status(&key),
+                (WorkspaceStatus::Stopped, None)
+            );
+            assert!(fx.host.teardown_running(std::slice::from_ref(&key)));
+            assert_eq!(fx.cell.clears.load(SeqCst), 0);
         }
 
         /// Wait until the feed is notified while `row` reads `want`. Each
