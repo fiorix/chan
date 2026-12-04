@@ -8541,6 +8541,42 @@ mod tests {
         assert_eq!(PENDING_NOTICES_MAX, ring);
     }
 
+    /// A release build of either phone app offers no WebView inspection.
+    /// tauri-runtime-wry enables inspection in a release build only through
+    /// tauri's `devtools` feature, so no manifest a phone build reads asks
+    /// for it outside test dependencies: the workspace's, the shared crate's
+    /// and each app's. Debug builds stay inspectable without it.
+    #[test]
+    fn no_phone_build_asks_tauri_for_devtools() {
+        for (name, manifest) in [
+            ("Cargo.toml", include_str!("../../../Cargo.toml")),
+            ("mobile/common/Cargo.toml", include_str!("../Cargo.toml")),
+            (
+                "mobile/ios/Cargo.toml",
+                include_str!("../../ios/Cargo.toml"),
+            ),
+            (
+                "mobile/android/Cargo.toml",
+                include_str!("../../android/Cargo.toml"),
+            ),
+        ] {
+            let mut section = "";
+            for line in manifest.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    section = line;
+                    continue;
+                }
+                if line.starts_with('#') || section.ends_with("dev-dependencies]") {
+                    continue;
+                }
+                assert!(
+                    !line.contains("devtools"),
+                    "{name} asks for devtools under {section}: {line}"
+                );
+            }
+        }
+    }
+
     /// The launcher keeps the newest notices that wait for it.
     #[tokio::test]
     async fn waiting_launcher_notices_keep_the_newest() {

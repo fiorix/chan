@@ -116,6 +116,7 @@
   import "../state/windowReload";
   import {
     isTauriDesktop,
+    isTauriMobileApp,
     openWebInspector,
     reloadWindow,
   } from "../api/desktop";
@@ -1995,7 +1996,8 @@
             <span class="menu-row-chord">{chordLabel("app.window.reload")}</span>
           </button>
         </li>
-        {#if isTauriDesktop()}
+        <!-- The phone apps' release builds have no inspector to open. -->
+        {#if isTauriDesktop() && !isTauriMobileApp()}
           <li>
             <button role="menuitem" onclick={doOpenInspector}>
               <Bug size={16} strokeWidth={1.75} aria-hidden="true" />
