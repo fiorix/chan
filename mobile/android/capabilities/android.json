@@ -1,7 +1,8 @@
 {
   "$schema": "../gen/schemas/android-schema.json",
   "identifier": "android",
-  "description": "The launcher's permissions on the single Android webview (label main): back-to-Computers navigation, terminal background opacity commands, event subscriptions, and external URL opening. It names no remote origin; chan-mobile grants the same list at run time to the embedded launcher's exact loopback origin, so no other loopback port or localhost page holds it.",
+  "description": "The launcher's permissions on the single Android webview (label main): back-to-Computers navigation, terminal background opacity commands, event subscriptions, and external URL opening. It names no remote origin and, with local false, not the app's own origin either; chan-mobile grants the same list at run time to the embedded launcher's exact loopback origin, so no other loopback port or localhost page holds it.",
+  "local": false,
   "windows": [
     "main"
   ],

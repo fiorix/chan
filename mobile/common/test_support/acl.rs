@@ -9,8 +9,8 @@ use tauri::utils::acl::capability::CapabilityFile;
 use tauri::{App, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use chan_mobile::runtime_capability::{
-    exact_origin_capability_json, mint_exact_origin_grant, mint_launcher_origin_grant,
-    GATEWAY_WINDOW_COMMANDS, LAUNCHER_PERMISSIONS,
+    exact_origin_capability_json, launcher_capability_json, mint_exact_origin_grant,
+    mint_launcher_origin_grant, GATEWAY_WINDOW_COMMANDS, LAUNCHER_PERMISSIONS,
 };
 
 const EXACT_ORIGIN: &str = "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app";
@@ -20,6 +20,9 @@ const SIBLING_PAGE: &str = "https://bob--1a2b3c4d5e6f.p1.proxy.chan.app/";
 const LOOPBACK_PAGE: &str = "http://127.0.0.1:8471/";
 const LAUNCHER_ADDR: &str = "127.0.0.1:8471";
 const OTHER_LOOPBACK_PAGES: &[&str] = &["http://127.0.0.1:8472/", "http://localhost:8471/"];
+/// The app's own local origin on a host's MockRuntime (`tauri://localhost`;
+/// on a phone `http://tauri.localhost` for Android).
+const LOCAL_PAGE: &str = "tauri://localhost/";
 const IPV6_ORIGIN: &str = "http://[::1]:7011";
 const IPV6_PAGE: &str = "http://[::1]:7011/notes/index.html?w=1";
 
@@ -142,6 +145,11 @@ pub fn assert_spa_vocabulary(capability_json: &str, handler_source: &str) {
         static_grants.get("remote").is_none(),
         "the static capability names no remote origin: the launcher's is granted at run time"
     );
+    assert_eq!(
+        static_grants.get("local"),
+        Some(&serde_json::Value::Bool(false)),
+        "the static capability grants nothing to the app's own origin"
+    );
     let mut listed: Vec<&str> = static_grants["permissions"]
         .as_array()
         .expect("platform capability permissions")
@@ -163,6 +171,16 @@ pub fn assert_spa_vocabulary(capability_json: &str, handler_source: &str) {
         .collect();
     let minted = exact_origin_capability_json(EXACT_ORIGIN).unwrap();
     let minted: serde_json::Value = serde_json::from_str(&minted).unwrap();
+    let launcher: serde_json::Value =
+        serde_json::from_str(&launcher_capability_json(LAUNCHER_ADDR.parse().unwrap()).unwrap())
+            .unwrap();
+    for (name, capability) in [("exact-origin", &minted), ("launcher", &launcher)] {
+        assert_eq!(
+            capability["local"],
+            serde_json::Value::Bool(false),
+            "the {name} capability grants nothing to the app's own origin"
+        );
+    }
     let remote_grants: HashSet<&str> = minted["permissions"]
         .as_array()
         .expect("remote capability permissions")
@@ -307,6 +325,10 @@ pub fn assert_generated_context_acl(
             !invoke_allowed(&main, LOOPBACK_PAGE, command),
             "an ungranted loopback page must be denied {command}"
         );
+        assert!(
+            !invoke_allowed(&main, LOCAL_PAGE, command),
+            "the app's own origin must be denied {command}"
+        );
     }
     assert_eq!(
         mint_launcher_origin_grant(app, LAUNCHER_ADDR.parse().unwrap()),
@@ -399,5 +421,12 @@ pub fn assert_generated_context_acl(
                 "{other_page} must deny {command}"
             );
         }
+    }
+    // With every grant minted, the app's own origin still holds none.
+    for command in launcher_commands.iter().chain(GATEWAY_WINDOW_COMMANDS) {
+        assert!(
+            !invoke_allowed(&main, LOCAL_PAGE, command),
+            "the app's own origin must be denied {command}"
+        );
     }
 }
