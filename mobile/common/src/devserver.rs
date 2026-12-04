@@ -327,9 +327,6 @@ impl DevserverConns {
             .map(|(_, conn)| conn)
     }
 
-    /// Whether `id` is currently registered with the exact gateway connection
-    /// instance `conn` (distinguishing an active connection from a disconnect or
-    /// replacement connect).
     /// Whether `conn` is still the live connection for `id`, so a loop started
     /// for it keeps running: a gateway connection by its session, a direct one
     /// by what it dials with.

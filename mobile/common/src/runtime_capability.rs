@@ -1,9 +1,11 @@
-//! Runtime-minted IPC grants for authenticated gateway devserver origins on mobile.
+//! Runtime-minted IPC grants for authenticated devserver origins on mobile.
 //!
-//! A grant is minted only after the gateway entry endpoint authorizes one
-//! explicit roster target. Its `remote.urls` contains that response's validated
-//! canonical exact origin, never a discovery-apex wildcard. Official and
-//! self-hosted gateways use the same path.
+//! A grant is minted for one exact origin: a gateway devserver's, after the
+//! gateway entry endpoint authorizes one explicit roster target, or a direct
+//! devserver's, after it accepted its token, when its address earns native
+//! commands (https, or this device). Its `remote.urls` holds a pattern that
+//! matches that canonical exact origin and nothing else, never a wildcard.
+//! Official and self-hosted gateways use the same path.
 //!
 //! Rules the mint must never break, pinned by shared and platform tests:
 //!
@@ -14,8 +16,9 @@
 //! - Once per exact origin and process: re-adding a capability accumulates
 //!   duplicate resolved-command entries; duplicates are harmless to resolution
 //!   but grow the authority without bound. There is no `remove_capability`, so
-//!   a removed gateway's runtime ACL entry persists until the app restarts while
-//!   `gateway_csrf_token` independently checks live connection state.
+//!   an origin's runtime ACL entry persists until the app restarts after its
+//!   devserver is removed; `gateway_csrf_token` independently checks a
+//!   gateway's live connection state.
 //! - The minted JSON must parse and every permission must resolve:
 //!   `add_capability`'s string form panics on malformed JSON and on permissions
 //!   missing from the build-time ACL manifests. [`mint_exact_origin_grant`]
@@ -31,7 +34,8 @@ use tauri::Manager;
 
 /// Canonicalize and validate the one exact origin a runtime capability may
 /// carry: scheme, host and port only, and a host of letters, digits, `.`,
-/// `-` and `_`, or an IP literal, so it holds no URL pattern syntax.
+/// `-` and `_`, or an IP literal, so it holds no URL pattern syntax but an
+/// IPv6 literal's colons, which [`exact_origin_remote_urls`] escapes.
 fn canonical_exact_origin(exact_origin: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(exact_origin).map_err(|e| format!("invalid exact origin: {e}"))?;
     let scheme = parsed.scheme();
@@ -91,7 +95,7 @@ pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, Strin
     Ok(vec![remote_url])
 }
 
-/// Every app command the minted gateway grant carries on `"main"`.
+/// Every app command the minted grant carries on `"main"`.
 /// `native_vocabulary` returns this list so a remotely served page knows what
 /// this build provides before invoking a command.
 pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
@@ -120,7 +124,7 @@ pub fn exact_origin_capability_json(exact_origin: &str) -> Result<String, String
     let remote_urls = exact_origin_remote_urls(exact_origin)?;
     Ok(serde_json::json!({
         "identifier": "gateway-window",
-        "description": "authenticated exact-origin grant for the main webview on a gateway tenant",
+        "description": "authenticated exact-origin grant for the main webview on a devserver origin",
         "remote": { "urls": remote_urls },
         "windows": ["main"],
         "permissions": [
@@ -182,7 +186,7 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
         .map_err(|e| format!("minted capability does not parse: {e}"))?;
     manager
         .add_capability(json)
-        .map_err(|e| format!("adding gateway capability: {e}"))?;
+        .map_err(|e| format!("adding devserver capability: {e}"))?;
     tracing::info!(
         exact_origin = %origin,
         "minted the gateway-window capability for main on this origin"
