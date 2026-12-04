@@ -6,9 +6,10 @@
 /// A drag is claimed once it travels SLOP_PX mostly vertically; a
 /// horizontal or multi-finger touch stays with the page. A claimed drag
 /// reports its travel as it moves, then coasts on the release velocity like
-/// a native scroll view. Its release is kept from the widget, whose touchend
-/// would otherwise focus the input and raise the soft keyboard. A tap that
-/// stops a coasting scroll is kept the same way, as on iOS.
+/// a native scroll view, until the view stops moving or the page misses its
+/// frames. Its release is kept from the widget, whose touchend would
+/// otherwise focus the input and raise the soft keyboard. A tap that stops a
+/// coasting scroll is kept the same way, as on iOS.
 
 /// Travel, in CSS pixels, before a touch counts as a scroll.
 const SLOP_PX = 8;
@@ -22,6 +23,9 @@ const MIN_FLING = 0.25;
 const DECELERATION = 0.998;
 /// Coasting speed, in px/ms, at which the scroll stops.
 const MIN_COAST = 0.02;
+/// A coasting frame later than this after the last one means the page was
+/// hidden or stalled; the coast stops there rather than jumping.
+const MAX_FRAME_GAP_MS = 100;
 
 export type TouchScrollClock = {
   now(): number;
@@ -35,7 +39,8 @@ export type TouchScrollOptions = {
   /// Scroll by `deltaY` CSS pixels of travel: positive when the finger moves
   /// down, which shows older output. `clientX`/`clientY` is where the travel
   /// happens, the finger or, while coasting, where it left the screen.
-  scroll(deltaY: number, clientX: number, clientY: number): void;
+  /// Returns false when nothing moved, which ends a coast.
+  scroll(deltaY: number, clientX: number, clientY: number): boolean;
   clock?: TouchScrollClock;
 };
 
@@ -77,12 +82,16 @@ export function installTerminalTouchScroll(host: HTMLElement, options: TouchScro
   const coastFrame = (time: number): void => {
     if (!coast) return;
     const elapsed = Math.max(0, time - coast.time);
+    if (elapsed > MAX_FRAME_GAP_MS) {
+      coast = undefined;
+      return;
+    }
     coast.time = time;
     const travel = coast.velocity * elapsed;
     coast.velocity *= Math.pow(DECELERATION, elapsed);
-    if (travel !== 0) options.scroll(travel, coast.x, coast.y);
+    const moved = travel === 0 || options.scroll(travel, coast.x, coast.y);
     if (!coast) return;
-    if (Math.abs(coast.velocity) < MIN_COAST) {
+    if (!moved || Math.abs(coast.velocity) < MIN_COAST) {
       coast = undefined;
       return;
     }

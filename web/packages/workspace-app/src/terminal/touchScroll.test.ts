@@ -57,8 +57,9 @@ afterEach(() => {
 });
 
 /// A host with a canvas inside it that records the touch ends reaching it,
-/// as the widget's focus-on-touchend listens.
-function setup() {
+/// as the widget's focus-on-touchend listens. `moves` answers whether a
+/// scroll moved anything; by default every one does.
+function setup(moves: () => boolean = () => true) {
   const host = document.createElement("div");
   const canvas = document.createElement("canvas");
   host.append(canvas);
@@ -73,7 +74,10 @@ function setup() {
   cleanups.push(
     installTerminalTouchScroll(host, {
       begin: () => begins.push(scrolls.length),
-      scroll: (deltaY, x, y) => scrolls.push([deltaY, x, y]),
+      scroll: (deltaY, x, y) => {
+        scrolls.push([deltaY, x, y]);
+        return moves();
+      },
       clock: time.clock,
     }),
   );
@@ -166,6 +170,68 @@ describe("installTerminalTouchScroll", () => {
     expect(frames).toBeGreaterThan(10);
   });
 
+  test("a coast ends where the view stops moving, so the next tap reaches the canvas", () => {
+    let moving = true;
+    const { canvas, ends, scrolls, time } = setup(() => moving);
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [120, 140, 160, 180]) {
+      time.advance(10);
+      touch(canvas, "touchmove", [{ x: 100, y }]);
+    }
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    expect(time.frame()).toBe(true);
+    moving = false;
+    expect(time.frame()).toBe(true);
+    const clamped = scrolls.length;
+
+    expect(time.frame()).toBe(false);
+    touch(canvas, "touchstart", [{ x: 100, y: 300 }]);
+    touch(canvas, "touchend", [], [{ x: 100, y: 300 }]);
+
+    expect(scrolls).toHaveLength(clamped);
+    expect(ends).toEqual(["touchend"]);
+  });
+
+  test("a coast whose frames stop for a while ends instead of jumping", () => {
+    const { canvas, scrolls, time } = setup();
+    touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+    for (const y of [120, 140, 160, 180]) {
+      time.advance(10);
+      touch(canvas, "touchmove", [{ x: 100, y }]);
+    }
+    touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+    expect(time.frame()).toBe(true);
+    const coasted = scrolls.length;
+
+    // The page was hidden for 10 s: no frame ran in between.
+    expect(time.frame(10_000)).toBe(true);
+
+    expect(scrolls).toHaveLength(coasted);
+    expect(time.frame()).toBe(false);
+  });
+
+  test("a frame 100 ms late still coasts, one 101 ms late ends the coast", () => {
+    for (const [gap, coasts] of [
+      [100, true],
+      [101, false],
+    ] as const) {
+      const { canvas, scrolls, time } = setup();
+      touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
+      for (const y of [120, 140, 160, 180]) {
+        time.advance(10);
+        touch(canvas, "touchmove", [{ x: 100, y }]);
+      }
+      touch(canvas, "touchend", [], [{ x: 100, y: 180 }]);
+      expect(time.frame()).toBe(true);
+      const coasted = scrolls.length;
+
+      expect(time.frame(gap)).toBe(true);
+
+      expect(scrolls).toHaveLength(coasts ? coasted + 1 : coasted);
+      expect(time.frame()).toBe(coasts);
+    }
+  });
+
   test("a tap stops a coast and is kept from the canvas", () => {
     const { canvas, ends, scrolls, time } = setup();
     touch(canvas, "touchstart", [{ x: 100, y: 100 }]);
@@ -190,7 +256,11 @@ describe("installTerminalTouchScroll", () => {
     document.body.append(host);
     const scrolls: number[] = [];
     const time = manualClock();
-    const cleanup = installTerminalTouchScroll(host, { begin: () => {}, scroll: (d) => scrolls.push(d), clock: time.clock });
+    const cleanup = installTerminalTouchScroll(host, {
+      begin: () => {},
+      scroll: (d) => scrolls.push(d) > 0,
+      clock: time.clock,
+    });
     touch(host, "touchstart", [{ x: 0, y: 0 }]);
     for (const y of [20, 40, 60]) {
       time.advance(10);

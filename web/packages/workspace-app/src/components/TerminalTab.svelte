@@ -2557,23 +2557,28 @@
   /// scrolls, the view follows the finger through the fractional viewport.
   /// Where the program owns the wheel, each row of travel sends one wheel
   /// report under mouse tracking, or one up/down arrow on the alternate
-  /// screen without it, at most a screenful per move.
-  function scrollByTouch(deltaY: number, clientX: number, clientY: number): void {
-    if (!opened) return;
+  /// screen without it, at most a screenful per move. Returns false when the
+  /// history is already at its end; a program's own scrolling cannot be seen
+  /// from here, so its routes return true.
+  function scrollByTouch(deltaY: number, clientX: number, clientY: number): boolean {
+    if (!opened) return false;
     const t = opened.term;
     const tracking = t.hasMouseTracking();
     if (!tracking && t.buffer.active !== t.buffer.alternate) {
       const cellHeight = t.getMetrics()?.height ?? 0;
-      if (cellHeight > 0) t.viewport.scrollBy(deltaY / cellHeight);
-      return;
+      if (!(cellHeight > 0)) return false;
+      const before = t.viewport.offset;
+      t.viewport.scrollBy(deltaY / cellHeight);
+      return t.viewport.offset !== before;
     }
     const cell = canvasCell(host?.querySelector("canvas") ?? null, clientX, clientY);
-    if (!cell) return;
+    if (!cell) return false;
     const rows = Math.max(-t.rows, Math.min(t.rows, touchScrollRows.consume(deltaY / cell.height)));
     for (let i = 0; i < Math.abs(rows); i += 1) {
       if (tracking) sendWheelReport(rows > 0, cell, 0);
       else sendUserInput(ghosttyWheelArrow(rows > 0, t.getMode(1, false)), false, false);
     }
+    return true;
   }
 
   /// The 1-based cell under a point on the terminal canvas, from the
