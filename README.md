@@ -77,7 +77,7 @@ Core, the root Cargo workspace from the bottom up:
 - [crates/chan-report](crates/chan-report/design.md) - repository reports: the walker, the JSONL schema, the COCOMO model.
 - [crates/chan-metrics](crates/chan-metrics/design.md) - the process-wide counters and the metered I/O wrapper the serving and transport code feed.
 - [crates/chan-systemd](crates/chan-systemd/design.md) - the systemd boundary: notify, watchdog, fdstore, unit render and classification.
-- [crates/chan-winpipe](crates/chan-winpipe/design.md) - the Win32 boundary of chan's named pipes: the account SID, owner-only pipes, the account serving a pipe.
+- [crates/chan-winpipe](crates/chan-winpipe/design.md) - the Win32 boundary of chan's named pipes: the account SID, owner-only pipes, the owner of a connected pipe.
 - [crates/fetch-models](crates/fetch-models/design.md) - build-only helper that produces the embedded-model tarball.
 
 Desktop and web, the surfaces a user sees:
