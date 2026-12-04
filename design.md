@@ -204,6 +204,8 @@ The `chan-android` adapter in `mobile/android` installs Android `filesDir` as th
 
 The terminal platform module in chan-library owns AppImage environment reconstruction for terminals, host commands and new AppImage launches. CLI personalities re-execute with a clean loader value before dispatch; extensions and host systemd tools use the terminal scrub. chan-server supplies that scrub to chan-systemd's command preparation hook, keeping package environment policy out of the low-level systemd crate.
 
+On Windows, chan-library resolves discovered shells through the filesystem and owns the background-command constructor shared by shell discovery, server extensions and desktop registry helpers. Those helpers start without console windows; interactive shells start through ConPTY.
+
 External links cross the desktop boundary through a limited URL command on the same window and origin grants as the page's other native actions. The editor, dashboard and About page, native menus, launcher and sign-in share the desktop's host opener; an AppImage starts the host handler with the same environment scrub as a terminal. Pages have no direct opener-plugin grant. The command and capability contract is in [desktop/design.md](desktop/design.md#exact-origin-trust-and-native-ipc).
 
 ## Process metrics

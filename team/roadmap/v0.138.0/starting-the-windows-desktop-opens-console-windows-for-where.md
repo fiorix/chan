@@ -1,6 +1,6 @@
 # Starting the Windows desktop opens console windows for where.exe
 
-Status: not started; seen in the v0.137.0 release smoke's screenshot on the Windows VM (PlatformA 342, 2026-12-03).
+Status: built on `v0138/win-where`; direct shell lookup and shared background-command suppression have Linux library tests and mutation proofs. Native Windows, server, desktop, full-gate, CI and independent review checks remain pending. The original symptom was seen in the v0.137.0 release smoke's screenshot on the Windows VM (PlatformA 342, 2026-12-03).
 
 ## What exists
 
@@ -12,4 +12,4 @@ About a second after the installed 0.137.0 desktop starts, the screen shows Wind
 - Find the other console children the desktop starts (the `git.exe` one) and treat them the same.
 - Read a launch on the VM with a screenshot before and after.
 
-Next: build.
+Next: verify the Windows shell-lookup and console-allocation regressions, read the before/after desktop launch on the VM, complete the server, desktop and full gates, and review before landing.

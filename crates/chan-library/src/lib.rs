@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod background_process;
 pub mod client_sessions;
 pub mod config;
 pub mod desktop_window_ops;
@@ -35,6 +36,7 @@ pub mod window_transfers;
 pub mod windows;
 pub mod workspace_persist;
 
+pub use background_process::background_command;
 pub use config::{
     TerminalConfig, TerminalFontChoice, TerminalProfile, TerminalTmuxConfig,
     TERMINAL_BACKGROUND_OPACITY_MAX, TERMINAL_BACKGROUND_OPACITY_MIN, TERMINAL_FONT_SIZE_MAX,
