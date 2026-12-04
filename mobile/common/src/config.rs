@@ -840,6 +840,17 @@ impl chan_server::LocalThemeStore for LocalThemeConfig {
     }
 }
 
+/// The name the launcher shows for a devserver row: its label, or
+/// `host:port` from its address (`devserverName` in the launcher's
+/// `Library.svelte`).
+pub(crate) fn devserver_name(d: &Devserver) -> String {
+    if !d.label.trim().is_empty() {
+        return d.label.clone();
+    }
+    let (host, port) = parse_devserver_url(&d.url).unwrap_or_else(|_| (d.url.clone(), 0));
+    format!("{host}:{port}")
+}
+
 /// Split a stored devserver URL into (host, port): the port defaults
 /// from the scheme when the URL omits it (`https` 443, `http` 80), so
 /// `https://p1.proxy.chan.app` resolves without an explicit port. Bare

@@ -54,18 +54,7 @@ pub fn run(
                     }
                 }
             }
-            if webview.label() == "main"
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
-            {
-                #[cfg(feature = "diagnostic-log")]
-                let _timing = crate::timing::Span::new("webview.page_load.callback");
-                if let Some(state) = webview.app_handle().try_state::<Arc<AppState>>() {
-                    if let Ok(platform) = state.platform() {
-                        platform.on_main_webview_ready();
-                    }
-                }
-                crate::on_main_page_load(webview, payload.event(), payload.url());
-            }
+            crate::on_main_page_load(webview, payload.event(), payload.url());
         })
         .setup(move |app| {
             let platform = platform_factory(app.handle().clone());
@@ -171,6 +160,21 @@ pub fn run(
                         }
                     });
                 }));
+            // A direct devserver's poll fires this when the devserver rejects
+            // the phone's token: a notice names the cause and the row
+            // disconnects, so the connect after the edit uses the new token.
+            let app_for_rejection = app.handle().clone();
+            let _ = state_for_setup.devserver_token_rejected_hook.set(Arc::new(
+                move |id: &str, message: &str| {
+                    let app = app_for_rejection.clone();
+                    let id = id.to_string();
+                    let message = message.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        let state = Arc::clone(&app.state::<Arc<AppState>>());
+                        crate::reject_direct_devserver_token(&app, &state, &id, &message).await;
+                    });
+                },
+            ));
             // The gateway analogue: the launcher's HTTP DELETE runs the
             // full cascade (poll stop, rostered-connection teardown, roster
             // drop). The registry's remove already dropped the config row,
@@ -278,6 +282,27 @@ fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Boot hands every page-load event of the WebView to the page hooks, the
+    /// starts included: a start retires the page it replaces, so a launcher
+    /// that a page script navigates away stops taking notices. The mock
+    /// runtime cannot run boot, so the call is pinned as the hook's last
+    /// statement, outside any filter.
+    #[test]
+    fn boot_hands_every_page_load_event_to_the_page_hooks() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let hook = BOOT_RS
+            .split_once(".on_page_load(|webview, payload| {")
+            .expect("boot installs a page-load hook")
+            .1;
+        let hook = &hook[..hook.find(".setup(").expect("setup follows")];
+        assert!(
+            hook.ends_with(
+                "\n            crate::on_main_page_load(webview, payload.event(), payload.url());\n        })\n        "
+            ),
+            "the hook ends by running the page hooks for every event: {hook}"
+        );
+    }
 
     #[tokio::test]
     async fn boot_stays_on_native_page_until_listener_proof_is_set() {

@@ -24,6 +24,12 @@ use crate::gateway::GatewayManager;
 /// fills this cell once Tauri setup runs.
 pub type DevserverReconnectHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Rejected-token hook for a direct devserver: its workspace poll fires it
+/// with the row id and the message when the devserver refuses the phone's
+/// token. The poll cannot see the concrete `AppHandle`, so mobile boot fills
+/// this cell once Tauri setup runs.
+pub type DevserverTokenRejectedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Process-wide state. Shared via `Arc` because Tauri commands and
 /// background runtime owners need the same state handle.
 pub struct AppState {
@@ -107,6 +113,11 @@ pub struct AppState {
     /// needs, so it fires this cell after tearing the old connection
     /// down. Filled once Tauri setup runs.
     pub devserver_reconnect_hook: Arc<OnceLock<DevserverReconnectHook>>,
+    /// Fired by a direct devserver's workspace poll when the devserver
+    /// rejects the phone's token, as it does once the token rotates: the
+    /// boot's closure tells the person and disconnects the row. Filled once
+    /// Tauri setup runs.
+    pub devserver_token_rejected_hook: Arc<OnceLock<DevserverTokenRejectedHook>>,
     /// The gateway analogue of `devserver_remove_hook`: HTTP
     /// `DELETE /api/library/gateways/{id}` drops a row, so that path
     /// runs the same cascade teardown the Tauri command does. Filled
@@ -135,6 +146,27 @@ pub struct AppState {
     /// Pending `show_computers_for_window` card id to emit once `"main"`
     /// finishes loading the loopback launcher.
     pub(crate) pending_show_card: Mutex<Option<Option<String>>>,
+    /// Launcher notices raised while no launcher page listened for them:
+    /// emitted once the next launcher page on `"main"` proves its listener,
+    /// at most one per source and the newest [`crate::PENDING_NOTICES_MAX`].
+    pub(crate) pending_notices: Mutex<Vec<crate::gateway::LauncherNotice>>,
+    /// Counts the pages `"main"` has started: bumped by every native
+    /// navigation as it is dispatched ([`crate::navigate_main`]) and at every
+    /// page-load start, so a page that is being replaced stops counting as
+    /// current before its successor loads.
+    pub(crate) main_page_generation: AtomicU64,
+    /// The generation the last page-load start of `"main"` set. A load that
+    /// finishes while a native navigation has bumped past it belongs to the
+    /// page being replaced.
+    pub(crate) main_started_generation: AtomicU64,
+    /// The page generation whose launcher proved its notice listener by
+    /// running the delivery script, if any. Read and written only under
+    /// [`Self::pending_notices`]'s lock.
+    pub(crate) launcher_listening: Mutex<Option<u64>>,
+    /// The generations the launcher's delivery script was evaluated with, in
+    /// order, for tests to drive the delivery the page would make.
+    #[cfg(test)]
+    pub(crate) delivery_evals: Mutex<Vec<u64>>,
     /// Last authenticated remote `(exact_origin, devserver_id)` navigated on
     /// `"main"`, cleared when returning to the loopback launcher. Keeps
     /// recovery commands working if the feed forgets the row before the user
@@ -227,12 +259,19 @@ impl AppState {
             native_policy_commit: Mutex::new(()),
             devserver_remove_hook: Arc::new(OnceLock::new()),
             devserver_reconnect_hook: Arc::new(OnceLock::new()),
+            devserver_token_rejected_hook: Arc::new(OnceLock::new()),
             gateway_remove_hook: Arc::new(OnceLock::new()),
             gateway_manager: Arc::new(GatewayManager::default()),
             buried_windows: Mutex::new(Vec::new()),
             silent_hides: Mutex::new(HashSet::new()),
             terminal_background_opacity: Mutex::new(None),
             pending_show_card: Mutex::new(None),
+            pending_notices: Mutex::new(Vec::new()),
+            main_page_generation: AtomicU64::new(0),
+            main_started_generation: AtomicU64::new(0),
+            launcher_listening: Mutex::new(None),
+            #[cfg(test)]
+            delivery_evals: Mutex::new(Vec::new()),
             last_remote_origin: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
             #[cfg(test)]

@@ -776,6 +776,24 @@ pub fn direct_conn(url: &str, token: &str) -> Result<DevserverConn, String> {
     })
 }
 
+/// How a direct devserver's refusal of the phone's token starts: a connect
+/// shows the whole message, and the workspace poll recognizes it.
+pub(crate) const DIRECT_TOKEN_REJECTED: &str = "the devserver rejected this phone's token";
+
+/// The message for a direct devserver's 401. The devserver replaces its
+/// token at a cold start once the token is 30 days old, and on `chan
+/// devserver rotate-token`, so the person needs the token it prints now.
+fn direct_token_rejected() -> String {
+    format!(
+        "{DIRECT_TOKEN_REJECTED}, as it does once the devserver rotates its token (at a start after 30 days, or on `chan devserver rotate-token`): edit this devserver and paste its address with the token `chan devserver status --url` prints now, then connect it again"
+    )
+}
+
+/// Whether `error` is a direct devserver's refusal of the phone's token.
+pub(crate) fn is_direct_token_rejection(error: &str) -> bool {
+    error.starts_with(DIRECT_TOKEN_REJECTED)
+}
+
 /// What the phone asks for in place of a direct address it will not use:
 /// Tailscale's https front for the devserver's loopback port, and the token
 /// `chan devserver status --url` prints. A plain-http address carries the
@@ -2304,6 +2322,9 @@ pub async fn fetch_workspaces(conn: &DevserverConn) -> Result<Vec<DevserverWorks
         "listing devserver workspaces",
     )
     .await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(direct_token_rejected());
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

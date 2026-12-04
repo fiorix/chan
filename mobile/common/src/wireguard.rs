@@ -1486,7 +1486,7 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
                 });
                 previous
             };
-            if let Err(error) = window.navigate(url.clone()) {
+            if let Err(error) = crate::navigate_main(&window, &state, url.clone()) {
                 if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
                     *state.selected_wireguard.lock().unwrap() = previous_selected;
                 }

@@ -88,5 +88,5 @@ commands.allow = ["request_close_window"]
 
 [[permission]]
 identifier = "allow-mobile-deliver-pending-show-card"
-description = "Enables the loopback-only mobile_deliver_pending_show_card command after the launcher listener attaches."
+description = "Enables the loopback-only mobile_deliver_pending_show_card command, which emits the pending notices and show-computers card after the launcher listener attaches."
 commands.allow = ["mobile_deliver_pending_show_card"]

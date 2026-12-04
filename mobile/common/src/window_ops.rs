@@ -410,6 +410,23 @@ mod tests {
         }
     }
 
+    /// Mobile boot fills the rejected-token hook with the handler that tells
+    /// the person and disconnects the row; the mock runtime cannot run boot,
+    /// and an unfilled hook leaves a rejected row connected and unpolled.
+    #[test]
+    fn boot_fills_the_rejected_token_hook() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let hook = BOOT_RS
+            .split_once(".devserver_token_rejected_hook.set(")
+            .expect("the rejected-token hook is filled")
+            .1;
+        let hook = &hook[..hook.find("_hook.set(").expect("the next hook follows")];
+        assert!(
+            hook.contains("crate::reject_direct_devserver_token("),
+            "the hook runs the rejection handler: {hook}"
+        );
+    }
+
     /// The Disconnect op and a removed row stop a connect still in flight
     /// before the teardown; both run on the production app, which the mock
     /// runtime cannot stand in for, so their calls are pinned here.

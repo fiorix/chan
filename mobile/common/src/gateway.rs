@@ -858,9 +858,63 @@ pub async fn fetch_roster(roster_url: &str, pat_secret: &str, etag: Option<&str>
     }
 }
 
+/// A launcher-notice bubble: the shape the launcher's `notices.svelte.ts`
+/// mirrors.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LauncherNotice {
+    id: String,
+    kind: String,
+    source: NoticeSource,
+    title: String,
+    message: String,
+    at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct NoticeSource {
+    r#type: String,
+    id: String,
+    label: String,
+}
+
+impl LauncherNotice {
+    pub(crate) fn new(
+        kind: &str,
+        source_type: &str,
+        source_id: &str,
+        source_label: &str,
+        title: &str,
+        message: &str,
+    ) -> Self {
+        let mut buf = [0u8; 2];
+        let id = match getrandom::getrandom(&mut buf) {
+            Ok(()) => format!("ntc-{:02x}{:02x}", buf[0], buf[1]),
+            Err(_) => format!("ntc-{:04x}", config::now_millis() as u16),
+        };
+        Self {
+            id,
+            kind: kind.to_string(),
+            source: NoticeSource {
+                r#type: source_type.to_string(),
+                id: source_id.to_string(),
+                label: source_label.to_string(),
+            },
+            title: title.to_string(),
+            message: message.to_string(),
+            at: config::now_millis(),
+        }
+    }
+
+    /// The id of the row or gateway the notice is about.
+    pub(crate) fn source_id(&self) -> &str {
+        &self.source.id
+    }
+}
+
 /// Emit a launcher-notice bubble. Fire-and-forget: the launcher's notice
-/// store keeps what it receives; nothing is replayed to a launcher that
-/// was not yet listening.
+/// store keeps what it receives; a page other than the launcher has no
+/// listener, so a notice that must survive one goes through
+/// [`crate::notify_launcher`].
 pub fn emit_notice<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     kind: &str,
@@ -870,41 +924,18 @@ pub fn emit_notice<R: tauri::Runtime>(
     title: &str,
     message: &str,
 ) {
-    #[derive(Serialize)]
-    struct Source<'a> {
-        r#type: &'a str,
-        id: &'a str,
-        label: &'a str,
-    }
-    #[derive(Serialize)]
-    struct Notice<'a> {
-        id: String,
-        kind: &'a str,
-        source: Source<'a>,
-        title: &'a str,
-        message: &'a str,
-        at: u64,
-    }
-    let mut buf = [0u8; 2];
-    let id = match getrandom::getrandom(&mut buf) {
-        Ok(()) => format!("ntc-{:02x}{:02x}", buf[0], buf[1]),
-        Err(_) => format!("ntc-{:04x}", config::now_millis() as u16),
-    };
-    let _ = app.emit(
-        LAUNCHER_NOTICE,
-        &Notice {
-            id,
-            kind,
-            source: Source {
-                r#type: source_type,
-                id: source_id,
-                label: source_label,
-            },
-            title,
-            message,
-            at: config::now_millis(),
-        },
+    emit_launcher_notice(
+        app,
+        &LauncherNotice::new(kind, source_type, source_id, source_label, title, message),
     );
+}
+
+/// Emit a built launcher notice.
+pub(crate) fn emit_launcher_notice<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    notice: &LauncherNotice,
+) {
+    let _ = app.emit(LAUNCHER_NOTICE, notice);
 }
 
 /// Push the launcher a fresh devserver/gateway list (the feed re-lists
