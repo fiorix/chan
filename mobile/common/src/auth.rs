@@ -54,8 +54,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
-use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -109,9 +107,6 @@ pub const AUTH_CHANGED: &str = "auth-changed";
 /// string suitable for a banner.
 pub const AUTH_ERROR: &str = "auth-error";
 
-#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
-const KEYCHAIN_SERVICE: &str = "chan-desktop";
-
 /// Account-level mobile gateway scope: one PAT reads the account's
 /// devserver roster and mints entries for any of its devservers (own or
 /// shared). Requested as the SOLE scope; the gateway rejects mixed
@@ -153,9 +148,16 @@ pub struct AuthStatus {
     pub expires_at: Option<String>,
 }
 
+/// The host tests' credential service: one process-wide map in place of the
+/// OS keychain, which on a developer's Mac is the login keychain where
+/// chan-desktop keeps its own gateway PATs under the same account names.
 #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
-fn entry_for(account: &str) -> Result<Entry, String> {
-    Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("keychain entry: {e}"))
+fn host_test_credentials() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    static CREDENTIALS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CREDENTIALS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
@@ -170,9 +172,8 @@ fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
     #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
     {
         let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
-        entry_for(account)?
-            .set_password(&json)
-            .map_err(|e| format!("writing keychain: {e}"))
+        host_test_credentials().insert(account.to_string(), json);
+        Ok(())
     }
     #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
     {
@@ -298,10 +299,9 @@ pub fn mobile_pat_label(prefix: &str, host: &str) -> String {
     format!("{prefix} @ {host}")
 }
 
-/// Test-only gateway PAT source, consulted before the OS keyring:
-/// entry-scoped keyring mocks don't share state across `Entry`
-/// instances, and a headless test host has no real credential service,
-/// so flow tests seed credentials here.
+/// Test-only gateway PAT source keyed by identity origin, consulted before
+/// the platform store and the host-test credentials, so flow tests seed a
+/// credential without going through an account name.
 #[cfg(test)]
 pub(crate) fn test_gateway_pats() -> &'static Mutex<std::collections::HashMap<String, StoredPat>> {
     static PATS: OnceLock<Mutex<std::collections::HashMap<String, StoredPat>>> = OnceLock::new();
@@ -402,13 +402,12 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
     }
     #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
     {
-        match entry_for(&account)?.get_password() {
-            Ok(s) => serde_json::from_str(&s)
-                .map(Some)
-                .map_err(|e| format!("decoding stored gateway PAT: {e}")),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("reading gateway keychain: {e}")),
-        }
+        let stored = host_test_credentials().get(&account).cloned();
+        stored
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|e| format!("decoding stored gateway PAT: {e}"))
+            })
+            .transpose()
     }
     #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
     {
@@ -450,10 +449,8 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
     }
     #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
     {
-        match entry_for(&account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("clearing gateway keychain: {e}")),
-        }
+        host_test_credentials().remove(&account);
+        Ok(())
     }
     #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
     {
