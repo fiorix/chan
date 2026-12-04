@@ -3866,6 +3866,11 @@ fn spawn_devserver_tunnel(
                 }
             }
         });
+        // Keep a reference to the WireGuard connector alive past `select!` so
+        // dropping `chan_tunnel_client::run` does not abort the userspace
+        // WireGuard driver before the detached h2 driver flushes RST_STREAM /
+        // GOAWAY and smoltcp transmits the TCP close packet to the gateway.
+        let wireguard_keepalive = connector.clone();
         let cfg = chan_tunnel_client::ClientConfig {
             tunnel_url: url,
             token,
@@ -3893,6 +3898,10 @@ fn spawn_devserver_tunnel(
         }
         events_task.abort();
         let _ = events_task.await;
+        if let Some(keepalive) = wireguard_keepalive {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(keepalive);
+        }
     })
 }
 

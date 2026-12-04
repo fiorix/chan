@@ -413,7 +413,8 @@ pub(crate) async fn devserver_enroll(
             &config.first().ingress.id,
             body.replace,
         )
-        .await?;
+        .await
+        .map_err(map_devserver_enroll_profile_error)?;
     let tunnel_origin = state
         .cfg
         .devserver_tunnel_origin
@@ -434,6 +435,26 @@ pub(crate) async fn devserver_enroll(
         HeaderValue::from_static("no-referrer"),
     );
     Ok(response)
+}
+
+/// `ProfileClient` puts profile-service's raw HTTP error body (typically
+/// `{"error": "..."}`) into `ProfileError::Conflict` / `BadRequest`. Unwrap
+/// the inner `"error"` string before converting to `identity::Error` so the
+/// public response is not double-encoded JSON.
+fn map_devserver_enroll_profile_error(err: gateway_common::profile_client::ProfileError) -> Error {
+    use gateway_common::profile_client::ProfileError;
+    let unwrap_error_json = |raw: String| -> String {
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw)
+    };
+    match err {
+        ProfileError::Conflict(raw) => Error::Conflict(unwrap_error_json(raw)),
+        ProfileError::BadRequest(raw) => Error::BadRequest(unwrap_error_json(raw)),
+        other => Error::from(other),
+    }
 }
 
 #[cfg(test)]
