@@ -4508,13 +4508,18 @@ mod tests {
                     if line.starts_with("//") {
                         continue;
                     }
-                    if ["emit(", "emit_to(", "emit_filter(", "emit_str("]
-                        .iter()
-                        .any(|call| {
-                            line.contains(&format!(".{call}"))
-                                || line.contains(&format!("::{call}"))
-                        })
-                    {
+                    if [
+                        "emit(",
+                        "emit_to(",
+                        "emit_filter(",
+                        "emit_str(",
+                        "emit_str_to(",
+                        "emit_str_filter(",
+                    ]
+                    .iter()
+                    .any(|call| {
+                        line.contains(&format!(".{call}")) || line.contains(&format!("::{call}"))
+                    }) {
                         direct.push(format!("{name}: {line}"));
                     }
                 }
