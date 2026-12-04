@@ -15,6 +15,7 @@
   import {
     flushAndCloseWindow,
     flushAndHideWindow,
+    nativeCloseOccupancy,
     uiCloseConfirm,
     requestNativeWindowClose,
   } from "./state/closeConfirm.svelte";
@@ -115,6 +116,7 @@
     cancelPaneMode,
     closeFind,
     closePane,
+    confirmPaneClose,
     closeTab,
     closeTabsInPane,
     commitPaneMode,
@@ -1458,9 +1460,21 @@
     if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
-        if (isManagedNativeCloseSurface() && await requestNativeWindowClose()) {
-          refused = true;
-          return;
+        if (isManagedNativeCloseSurface() && await supportsNativeWindowClose()) {
+          const occupancy = nativeCloseOccupancy();
+          if (!(await confirmPaneClose(paneId, opts))) {
+            refused = true;
+            return;
+          }
+          if (nativeCloseOccupancy() !== occupancy) {
+            refused = true;
+            setTransientStatus("Window changed; close it again to confirm.");
+            return;
+          }
+          if (await requestNativeWindowClose()) {
+            refused = true;
+            return;
+          }
         }
         const refusal = await closeWindowRefusal();
         if (refusal) {

@@ -15,13 +15,16 @@ import {
 } from "../api/desktop";
 import { discardWindowSessionLocal, retainNativeTerminalExit, recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
-import { allPaneTabs, consumeLastMovedOutSession, flushEditsToRecovery, layout, peekLastMovedOutSession } from "./tabs.svelte";
+import { allPaneTabs, consumeLastMovedOutSession, flushEditsToRecovery, hasAnyTab, layout, peekLastMovedOutSession, terminalCloseIdentity } from "./tabs.svelte";
 
 export type CloseConfirmChoice = "hide" | "close" | "cancel";
 
 export const closeConfirmState = $state<{
   open: boolean;
   native: NativeCloseDecision | null;
+  /// Exit and empty-close requests only offer Keep/Cancel or Close. Title-bar
+  /// requests keep Hide and tmux Detach even when the window is empty.
+  twoChoice: boolean;
   moved: MovedNativeTerminal | null;
   resolve: ((choice: CloseConfirmChoice) => void) | null;
   /// Why the desktop refused the choice just made, shown on the prompt
@@ -33,6 +36,7 @@ export const closeConfirmState = $state<{
 }>({
   open: false,
   native: null,
+  twoChoice: false,
   moved: null,
   resolve: null,
   refusal: null,
@@ -44,11 +48,12 @@ export const closeConfirmState = $state<{
 /// Cancel. A pending prompt from an earlier red-dot resolves as "cancel" first
 /// so it never leaks its resolver (the window is still open, so cancel is the
 /// truthful outcome for the superseded ask).
-function openConfirm(native: NativeCloseDecision | null, moved: MovedNativeTerminal | null): Promise<CloseConfirmChoice> {
+function openConfirm(native: NativeCloseDecision | null, moved: MovedNativeTerminal | null, twoChoice = false): Promise<CloseConfirmChoice> {
   return new Promise((resolve) => {
     closeConfirmState.resolve?.("cancel");
     closeConfirmState.resolve = resolve;
     closeConfirmState.native = native;
+    closeConfirmState.twoChoice = twoChoice;
     closeConfirmState.moved = moved;
     closeConfirmState.refusal = null;
     closeConfirmState.outageEpochAtOpen = connectionHealth.outageEpoch;
@@ -64,7 +69,7 @@ export function nativeCloseOccupancy(): string {
     root: layout.rootId,
     panes: Object.values(layout.nodes).map((node) => node.kind === "leaf"
       ? [node.id, allPaneTabs(node).map((tab) => tab.kind === "terminal"
-        ? [tab.id, tab.kind, tab.terminalSessionId, tab.keyboardProtocolGeneration]
+        ? [tab.id, tab.kind, ...terminalCloseIdentity(tab)]
         : [tab.id, tab.kind])]
       : [node.id, node.kind]),
     outage: connectionHealth.outageEpoch,
@@ -104,7 +109,7 @@ export async function requestNativeWindowClose(options: {
     if (options.terminalExit && hasOtherContent) {
       await answerNativeWindowClose(native.id, nativeCloseOccupancy(), false);
     } else if (native.last_shown) {
-      await openConfirm(native, moved);
+      await openConfirm(native, moved, !!options.terminalExit || !hasAnyTab());
     } else {
       flushEditsToRecovery();
       const answer = await answerNativeWindowClose(native.id, nativeCloseOccupancy(), true, moved);
@@ -151,6 +156,7 @@ export function resolveCloseConfirm(choice: CloseConfirmChoice): void {
   closeConfirmState.resolve = null;
   closeConfirmState.open = false;
   closeConfirmState.native = null;
+  closeConfirmState.twoChoice = false;
   closeConfirmState.moved = null;
   closeConfirmState.refusal = null;
   r?.(choice);

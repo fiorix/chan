@@ -917,19 +917,36 @@ pub struct WindowReaper {
     active: Arc<WindowActive>,
 }
 
-type WindowExited = dyn Fn(&str, &str, u64) + Send + Sync;
+/// Whether a viewer still owns the exited terminal's surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowExit {
+    /// Delivering an exit frame must preserve an unclaimed viewer's window.
+    Attached,
+    /// The last detached session was reaped by the host.
+    Detached,
+}
+
+type WindowExited = dyn Fn(&str, &str, u64, WindowExit) + Send + Sync;
 type WindowActive = dyn Fn(&str, Option<crate::windows::NativeTerminalExit>) + Send + Sync;
 
 impl WindowReaper {
-    /// Wrap a closure taking the reaped session's `window_id`.
+    /// Observe detached reaping by window id, preserving the legacy hook's
+    /// attached-viewer behavior.
     pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self::with_lifecycle(move |window, _, _| f(window), |_, _| {})
+        Self::with_lifecycle(
+            move |window, _, _, source| {
+                if source == WindowExit::Detached {
+                    f(window);
+                }
+            },
+            |_, _| {},
+        )
     }
 
     /// Observe the exact exited incarnation and invalidate a pending exit
     /// when a shell starts or is rebound to a window.
     pub fn with_lifecycle(
-        exited: impl Fn(&str, &str, u64) + Send + Sync + 'static,
+        exited: impl Fn(&str, &str, u64, WindowExit) + Send + Sync + 'static,
         active: impl Fn(&str, Option<crate::windows::NativeTerminalExit>) + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -938,8 +955,8 @@ impl WindowReaper {
         }
     }
 
-    fn call(&self, window_id: &str, session: &str, generation: u64) {
-        (self.exited)(window_id, session, generation)
+    fn call(&self, window_id: &str, session: &str, generation: u64, source: WindowExit) {
+        (self.exited)(window_id, session, generation, source)
     }
 }
 
@@ -2886,6 +2903,7 @@ impl Registry {
         window_id: &str,
         native_window: &str,
     ) -> Result<crate::windows::NativeTerminalClaim, String> {
+        let ended = self.exited_window_sessions(window_id);
         let sessions = self.sessions.lock().expect("terminal registry poisoned");
         let mut claim = windows.claim_native_terminal(window_id, native_window)?;
         if claim.active.is_none() && claim.pending.is_none() {
@@ -2893,7 +2911,7 @@ impl Registry {
                 .values()
                 .filter(|session| {
                     session.window_id().as_deref() == Some(window_id)
-                        && !session.closed.load(Ordering::Relaxed)
+                        && !ended.iter().any(|old| Arc::ptr_eq(old, session))
                 })
                 .max_by_key(|session| session.generation)
             {
@@ -2907,7 +2925,7 @@ impl Registry {
         Ok(claim)
     }
 
-    fn window_session_exited(&self, session: &Session) {
+    fn window_session_exited(&self, session: &Session, source: WindowExit) {
         let Some(window_id) = session.window_id() else {
             return;
         };
@@ -2948,16 +2966,24 @@ impl Registry {
             );
             return;
         }
-        reaper.call(&window_id, &session.id, session.generation);
+        reaper.call(&window_id, &session.id, session.generation, source);
     }
 
     fn exited_window_sessions(&self, window_id: &str) -> Vec<Arc<Session>> {
+        self.exited_sessions_matching(|session| session.window_id().as_deref() == Some(window_id))
+    }
+
+    fn exited_sessions(&self) -> Vec<Arc<Session>> {
+        self.exited_sessions_matching(|_| true)
+    }
+
+    fn exited_sessions_matching(&self, matches: impl Fn(&Session) -> bool) -> Vec<Arc<Session>> {
         let sessions: Vec<_> = self
             .sessions
             .lock()
             .expect("terminal registry poisoned")
             .values()
-            .filter(|session| session.window_id().as_deref() == Some(window_id))
+            .filter(|session| matches(session))
             .cloned()
             .collect();
         sessions
@@ -3835,6 +3861,7 @@ impl Registry {
         if window_id.is_none() {
             return true;
         }
+        let ended = self.exited_sessions();
         let sessions = self.sessions.lock().expect("terminal registry poisoned");
         if self.native_window_closed(window_id.as_deref()) {
             return false;
@@ -3861,7 +3888,7 @@ impl Registry {
                     .values()
                     .find(|current| {
                         current.window_id().as_deref() == Some(previous)
-                            && !current.closed.load(Ordering::Relaxed)
+                            && !ended.iter().any(|old| Arc::ptr_eq(old, current))
                     })
                     .map(|current| crate::windows::NativeTerminalExit {
                         session: current.id.clone(),
@@ -3950,6 +3977,7 @@ impl Registry {
         reason: CloseReason,
         wanted: impl FnOnce(&Arc<Session>) -> bool,
     ) -> bool {
+        let ended = self.exited_sessions();
         let session = {
             let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
             let session = if sessions.get(id).is_some_and(wanted) {
@@ -3957,6 +3985,20 @@ impl Registry {
             } else {
                 None
             };
+            if let Some(window_id) = session.as_ref().and_then(|session| session.window_id()) {
+                // Preserve an existing pending exit when no live work remains;
+                // detached reaping still needs the removed exact incarnation.
+                if let Some(survivor) = sessions
+                    .values()
+                    .filter(|current| {
+                        current.window_id().as_deref() == Some(&window_id)
+                            && !ended.iter().any(|old| Arc::ptr_eq(old, current))
+                    })
+                    .max_by_key(|current| current.generation)
+                {
+                    self.window_became_active(survivor);
+                }
+            }
             if session.is_some() && reason == CloseReason::Explicit {
                 self.record_end(id, SessionEnd::Closed);
             }
@@ -4033,7 +4075,7 @@ impl Registry {
             // removals); the drainer no longer sees it, so perform it here.
             self.perform_tmux_work(&session);
             if session.recorded_exit().is_some() {
-                self.window_session_exited(&session);
+                self.window_session_exited(&session, WindowExit::Attached);
             }
             self.notify_roster_change();
             true
@@ -4712,7 +4754,7 @@ impl Registry {
                 // The shared terminal tenant's hook drops the window-feed row +
                 // refreshes the feed. No-op on a workspace / control window
                 // (the host scopes it; the row guard double-checks the kind).
-                self.window_session_exited(session);
+                self.window_session_exited(session, WindowExit::Detached);
             }
         }
         reaped
@@ -13040,7 +13082,7 @@ mod tests {
         let exited = windows.clone();
         let active = windows.clone();
         registry.install_window_reaper(WindowReaper::with_lifecycle(
-            move |window, session, generation| {
+            move |window, session, generation, _| {
                 exited.defer_terminal_exit(
                     window,
                     crate::windows::NativeTerminalExit {
@@ -13057,7 +13099,7 @@ mod tests {
         assert_eq!(first.active.as_ref().unwrap().session, session.id);
         assert!(registry.rebind_session_window(&session.id, Some(row.window_id.clone())));
         *session.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
-        registry.window_session_exited(&session);
+        registry.window_session_exited(&session, WindowExit::Attached);
         let pending = windows.snapshot()[0].native_terminal.clone().unwrap();
         assert_eq!(pending.pending, first.active);
         assert!(windows.answer_terminal_exit(&row.window_id, &pending, true));
@@ -13066,6 +13108,123 @@ mod tests {
             .unwrap();
         assert!(kept.kept);
         assert_eq!(kept.pending, pending.pending);
+    }
+
+    #[test]
+    fn native_terminal_attached_removal_observes_exit_without_legacy_reaping() {
+        let registry = Registry::new(test_config(64, 16, 600));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = calls.clone();
+        registry.install_window_reaper(WindowReaper::new(move |_| {
+            called.fetch_add(1, Ordering::Relaxed);
+        }));
+        let first = dummy_session("legacy", Some("window"), None, false);
+        *first.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        insert_session(&registry, first);
+        assert!(registry.remove("legacy"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let observed = sources.clone();
+        registry.install_window_reaper(WindowReaper::with_lifecycle(
+            move |_, _, _, source| observed.lock().unwrap().push(source),
+            |_, _| {},
+        ));
+        let second = dummy_session("claimed", Some("window"), None, false);
+        *second.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        insert_session(&registry, second);
+        assert!(registry.remove("claimed"));
+        assert_eq!(*sources.lock().unwrap(), [WindowExit::Attached]);
+    }
+
+    #[test]
+    fn native_terminal_explicit_tab_close_preserves_the_surviving_exit_owner() {
+        use crate::windows::{NativeTerminalExit, WindowKind, WindowRegistry};
+        let dir = tempfile::tempdir().unwrap();
+        let windows = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        let row = windows.create(WindowKind::Terminal, None);
+        windows
+            .claim_native_terminal(&row.window_id, "native")
+            .unwrap();
+        let registry = Registry::new(test_config(64, 16, 600));
+        let exited = windows.clone();
+        let active = windows.clone();
+        registry.install_window_reaper(WindowReaper::with_lifecycle(
+            move |window, session, generation, _| {
+                exited.defer_terminal_exit(
+                    window,
+                    NativeTerminalExit {
+                        session: session.into(),
+                        generation,
+                    },
+                );
+            },
+            move |window, session| active.set_native_terminal_session(window, session),
+        ));
+        let first = dummy_session("s1", Some(&row.window_id), None, false);
+        let second = dummy_session("s2", Some(&row.window_id), None, false);
+        for session in [&first, &second] {
+            insert_session(&registry, session.clone());
+            registry.window_became_active(session);
+        }
+        assert_eq!(
+            windows.snapshot()[0]
+                .native_terminal
+                .as_ref()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .session,
+            "s2"
+        );
+        assert!(registry.close("s2", CloseReason::Explicit));
+        assert_eq!(
+            windows.snapshot()[0]
+                .native_terminal
+                .as_ref()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .session,
+            "s1"
+        );
+        *first.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        assert!(registry.remove("s1"));
+        let pending = windows.snapshot()[0].native_terminal.clone().unwrap();
+        assert_eq!(pending.pending.unwrap().session, "s1");
+    }
+
+    #[test]
+    fn native_terminal_claim_and_rebind_skip_recorded_exits() {
+        use crate::windows::{WindowKind, WindowRegistry};
+        let dir = tempfile::tempdir().unwrap();
+        let windows = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        let row = windows.create(WindowKind::Terminal, None);
+        let registry = Registry::new(test_config(64, 16, 600));
+        let ended = dummy_session("ended", Some(&row.window_id), None, false);
+        *ended.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
+        insert_session(&registry, ended);
+        assert!(registry
+            .claim_native_terminal(&windows, &row.window_id, "native")
+            .unwrap()
+            .active
+            .is_none());
+        let active = windows.clone();
+        registry.install_window_reaper(WindowReaper::with_lifecycle(
+            |_, _, _, _| {},
+            move |window, session| active.set_native_terminal_session(window, session),
+        ));
+        let live = dummy_session("live", Some(&row.window_id), None, false);
+        insert_session(&registry, live.clone());
+        registry.window_became_active(&live);
+        assert!(registry.rebind_session_window("live", Some("elsewhere".into())));
+        assert!(windows.snapshot()[0]
+            .native_terminal
+            .as_ref()
+            .unwrap()
+            .active
+            .is_none());
     }
 
     #[test]
@@ -13137,7 +13296,7 @@ mod tests {
             let exited = windows.clone();
             let active = windows.clone();
             registry.install_window_reaper(WindowReaper::with_lifecycle(
-                move |window, session, generation| {
+                move |window, session, generation, _| {
                     assert!(exited.defer_terminal_exit(
                         window,
                         NativeTerminalExit {
@@ -13222,7 +13381,7 @@ mod tests {
             let (entered_hook, release_hook) = (entered.clone(), release.clone());
             let target = window.clone();
             registry.install_window_reaper(WindowReaper::with_lifecycle(
-                |_, _, _| {},
+                |_, _, _, _| {},
                 move |window, active| {
                     if window == target {
                         entered_hook.wait();
@@ -13267,7 +13426,7 @@ mod tests {
             );
             let active = windows.clone();
             registry.install_window_reaper(WindowReaper::with_lifecycle(
-                |_, _, _| {},
+                |_, _, _, _| {},
                 move |window, session| active.set_native_terminal_session(window, session),
             ));
             let mut idle = registry.native_window_idle(&window).unwrap();
@@ -13326,7 +13485,7 @@ mod tests {
         let exited_windows = windows.clone();
         let active_windows = windows.clone();
         registry.install_window_reaper(WindowReaper::with_lifecycle(
-            move |window, session, generation| {
+            move |window, session, generation, _| {
                 entered_hook.wait();
                 release_hook.wait();
                 exited_windows.defer_terminal_exit(
@@ -13340,7 +13499,8 @@ mod tests {
             move |window, session| active_windows.set_native_terminal_session(window, session),
         ));
         let worker = registry.clone();
-        let exiting = std::thread::spawn(move || worker.window_session_exited(&old));
+        let exiting =
+            std::thread::spawn(move || worker.window_session_exited(&old, WindowExit::Attached));
         entered.wait();
         let locked = registry.sessions.try_lock().is_err();
         let worker = registry.clone();

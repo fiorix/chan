@@ -1,7 +1,7 @@
 <script lang="ts">
   // The last shown native window asks before quitting, including an empty
   // window. Cancel or Keep Window is the safe default and Escape action.
-  // Other shown windows and older hosts retain Hide / Close / Cancel.
+  // Title-bar requests retain Hide and tmux Detach alongside the close choice.
 
   import {
     cancelCloseConfirmForConnectionChange,
@@ -50,6 +50,7 @@
   const refusal = $derived(closeConfirmState.refusal);
   const lastShown = $derived(closeConfirmState.native?.last_shown ?? false);
   const terminalExit = $derived(closeConfirmState.native?.terminal_exit ?? false);
+  const twoChoice = $derived(closeConfirmState.twoChoice);
 
   // Hide: bury the window (sessions stay warm, reopenable from the Window menu).
   // The desktop refuses chan's last shown window while terminals would end with
@@ -201,11 +202,11 @@
         <div class="refusal" role="alert">{refusal}</div>
       {/if}
       <div class="actions">
-        {#if !lastShown}
+        {#if !twoChoice}
           <button class="hide" bind:this={hideBtn} onclick={() => void hide()}> Hide </button>
         {/if}
         <button class="close" bind:this={closeBtn} onclick={() => void close()}> {lastShown ? "Close and Quit" : "Close"} </button>
-        {#if tmuxWindow && !lastShown}
+        {#if tmuxWindow && !twoChoice}
           <button class="detach" bind:this={detachBtn} onclick={detach}> Detach </button>
         {/if}
         <button class="cancel" bind:this={cancelBtn} onclick={() => void cancel()}> {terminalExit ? "Keep Window" : "Cancel"} </button>

@@ -62,7 +62,7 @@ pub(crate) fn refusal(gesture: Gesture, reading: &Reading) -> Option<String> {
     }
 }
 
-/// The labels of the windows that keep chan running and are in sight:
+/// The labels of visible or minimized windows that keep chan running:
 /// watcher-opened local and devserver windows and control terminals, less the
 /// ones the desktop put away ([`put_away`]). The About window is not one:
 /// closing it as the last window ends chan with no guard, so it cannot stand
@@ -72,12 +72,19 @@ pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) ->
     app.webview_windows()
         .into_iter()
         .filter(|(label, window)| {
-            keeps_chan_running(label)
-                && !gone.contains(label)
-                && window.is_visible().unwrap_or(false)
+            counts_as_shown(
+                label,
+                gone.contains(label),
+                window.is_visible().unwrap_or(false),
+                window.is_minimized().unwrap_or(false),
+            )
         })
         .map(|(label, _)| label)
         .collect()
+}
+
+fn counts_as_shown(label: &str, put_away: bool, visible: bool, minimized: bool) -> bool {
+    keeps_chan_running(label) && !put_away && (visible || minimized)
 }
 
 /// The labels of the windows the desktop put away itself: the buried ones (a
@@ -207,6 +214,18 @@ pub(crate) mod tests {
             live,
             own,
         }
+    }
+
+    #[test]
+    fn minimized_native_windows_count_but_buried_hidden_and_auxiliary_windows_do_not() {
+        for label in ["local::w", "lib-owner::w", "control-terminal-owner"] {
+            assert!(counts_as_shown(label, false, true, false));
+            assert!(counts_as_shown(label, false, false, true));
+            assert!(!counts_as_shown(label, false, false, false));
+            assert!(!counts_as_shown(label, true, true, false));
+            assert!(!counts_as_shown(label, true, false, true));
+        }
+        assert!(!counts_as_shown("about", false, true, true));
     }
 
     #[test]

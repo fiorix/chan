@@ -34,6 +34,7 @@ struct Pending {
     occupancy: String,
     reading: last_window::Reading,
     exit: Option<chan_server::NativeTerminalClaim>,
+    page: Option<crate::serve::PageReading>,
 }
 
 impl Pending {
@@ -108,6 +109,7 @@ impl NativeCloses {
         occupancy: String,
         reading: last_window::Reading,
         exit: Option<chan_server::NativeTerminalClaim>,
+        page: Option<crate::serve::PageReading>,
     ) -> Decision {
         let native_window = self.identity(label);
         let decision = Decision {
@@ -122,6 +124,7 @@ impl NativeCloses {
             occupancy,
             reading,
             exit,
+            page,
         };
         if let Some(window) = self.windows.lock().unwrap().get_mut(label) {
             window.pending = Some(pending);
@@ -170,6 +173,16 @@ pub(crate) fn prepare(
     occupancy: String,
     terminal_exit: bool,
 ) -> Result<Option<Decision>, String> {
+    prepare_with_page(app, label, occupancy, terminal_exit, None)
+}
+
+fn prepare_with_page(
+    app: &AppHandle,
+    label: &str,
+    occupancy: String,
+    terminal_exit: bool,
+    page: Option<crate::serve::PageReading>,
+) -> Result<Option<Decision>, String> {
     // The separate terminal application keeps its process-owned lifecycle.
     if !crate::serve::is_workspace_webview_label(label) && !label.starts_with("control-terminal-") {
         return Ok(None);
@@ -186,7 +199,9 @@ pub(crate) fn prepare(
         None
     };
     Ok(Some(
-        state.native_closes.prepare(label, occupancy, reading, exit),
+        state
+            .native_closes
+            .prepare(label, occupancy, reading, exit, page),
     ))
 }
 
@@ -270,7 +285,11 @@ pub(crate) async fn answer(
     }
     // The final shown remote surface cannot rely on a process-local retry
     // surviving quit. Complete its owning DELETE before normal shutdown.
-    if pending.decision.last_shown && label.starts_with("lib-") {
+    let page = pending.page.unwrap_or(crate::serve::PageReading::Other);
+    if pending.decision.last_shown
+        && label.starts_with("lib-")
+        && page == crate::serve::PageReading::Other
+    {
         let (devserver_id, record) = state
             .devserver_feed
             .record_for_native_label(&label)
@@ -286,8 +305,7 @@ pub(crate) async fn answer(
     }
     // Admission is complete. Registry/blob cleanup remains with its existing
     // local owner or the remote pending-delete path.
-    crate::close_window_with_page(app.clone(), window, Some(crate::serve::PageReading::Other))
-        .await?;
+    crate::close_window_with_page(app.clone(), window, Some(page)).await?;
     if pending.decision.last_shown {
         quit_after_close(&app);
     }
@@ -302,7 +320,7 @@ fn quit_after_close(app: &AppHandle) {
 /// answered through a safe native dialog, with navigation checked again too.
 pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::serve::PageReading) {
     let occupancy = format!("page:{page:?}");
-    let decision = match prepare(app, label, occupancy.clone(), false) {
+    let decision = match prepare_with_page(app, label, occupancy.clone(), false, Some(page)) {
         Ok(Some(decision)) => decision,
         Ok(None) => return,
         Err(error) => {
@@ -372,31 +390,58 @@ mod tests {
     #[test]
     fn native_close_questions_include_zero_and_only_count_other_process_owned_sessions() {
         let closes = NativeCloses::default();
-        let zero = closes.prepare("local::w", "empty".into(), reading(0, 0, 0), None);
+        let zero = closes.prepare("local::w", "empty".into(), reading(0, 0, 0), None, None);
         assert!(zero.last_shown);
         assert_eq!(zero.other_sessions, 0);
-        let hidden = closes.prepare("local::w", "empty".into(), reading(0, 5, 2), None);
+        let hidden = closes.prepare("local::w", "empty".into(), reading(0, 5, 2), None, None);
         assert!(hidden.last_shown);
         assert_eq!(hidden.other_sessions, 3);
         assert!(
             !closes
-                .prepare("local::w", "empty".into(), reading(1, 5, 2), None)
+                .prepare("local::w", "empty".into(), reading(1, 5, 2), None, None)
                 .last_shown
+        );
+    }
+
+    #[test]
+    fn native_close_preserves_the_connecting_page_disposition() {
+        let closes = NativeCloses::default();
+        for others in [0, 1] {
+            let decision = closes.prepare(
+                "lib-owner::w",
+                "page:Connecting".into(),
+                reading(others, 0, 0),
+                None,
+                Some(crate::serve::PageReading::Connecting),
+            );
+            let pending = closes.take("lib-owner::w", &decision.id).unwrap();
+            assert_eq!(pending.page, Some(crate::serve::PageReading::Connecting));
+        }
+        let source = include_str!("native_close.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(source
+            .contains("match prepare_with_page(app, label, occupancy.clone(), false, Some(page))"));
+        assert!(source.contains("crate::close_window_with_page(app.clone(), window, Some(page))"));
+        assert!(
+            source.contains("&& page == crate::serve::PageReading::Other"),
+            "only a live page may discard its remote row before quitting"
         );
     }
 
     #[test]
     fn native_close_answers_are_once_only_and_do_not_survive_supersession_or_rebuild() {
         let closes = NativeCloses::default();
-        let first = closes.prepare("local::w", "pane-a".into(), reading(0, 0, 0), None);
-        let second = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None);
+        let first = closes.prepare("local::w", "pane-a".into(), reading(0, 0, 0), None, None);
+        let second = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None, None);
         assert!(closes.take("local::w", &first.id).is_none());
         assert_eq!(
             closes.take("local::w", &second.id).unwrap().occupancy,
             "pane-b"
         );
         assert!(closes.take("local::w", &second.id).is_none());
-        let old = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None);
+        let old = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None, None);
         let identity = closes.identity("local::w");
         closes.forget("local::w");
         assert_ne!(closes.identity("local::w"), identity);
@@ -420,6 +465,7 @@ mod tests {
             "pane".into(),
             reading(0, 3, 0),
             Some(claim.clone()),
+            None,
         );
         let pending = closes.take("local::w", &decision.id).unwrap();
         assert!(pending.current("pane", Some(reading(0, 3, 0)), Some(&claim)));

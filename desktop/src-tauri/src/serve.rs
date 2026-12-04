@@ -1744,9 +1744,10 @@ pub(crate) fn bury_window_now(app: &AppHandle<impl Runtime>, state: &Arc<AppStat
 /// The result callback runs on the main thread (where the view/menu/destroy
 /// mutations are safe); on macOS `native_dialog::confirm` defers the modal to a
 /// later main-loop turn so this close handler stays non-blocking.
-fn prompt_transfer_close(app: &AppHandle, _state: &Arc<AppState>, label: &str) {
+fn prompt_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
     let title = window_title_or_label(app, label);
     let app_cb = app.clone();
+    let state_cb = Arc::clone(state);
     let label_cb = label.to_string();
     crate::native_dialog::confirm(
         app,
@@ -1762,13 +1763,30 @@ fn prompt_transfer_close(app: &AppHandle, _state: &Arc<AppState>, label: &str) {
                 // Keep open: `prevent_close` already kept it open + visible.
                 return;
             }
-            crate::native_close::request_without_page(
-                &app_cb,
-                &label_cb,
-                read_page(&app_cb, &label_cb),
-            );
+            if let Err(error) = close_transfer_window(&app_cb, &state_cb, &label_cb) {
+                tracing::warn!(%error, "transfer close refused");
+                use tauri_plugin_dialog::DialogExt;
+                app_cb
+                    .dialog()
+                    .message(error)
+                    .title("Close Window")
+                    .show(|_| {});
+            }
         },
     );
+}
+
+fn close_transfer_window(
+    app: &AppHandle<impl Runtime>,
+    state: &Arc<AppState>,
+    label: &str,
+) -> Result<(), String> {
+    crate::last_window::check(app, state, label, crate::last_window::Gesture::Hide)?;
+    bury_window_now(app, state, label);
+    if let Some(window) = app.get_webview_window(label) {
+        window.destroy().map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Active-transfer guard prompt for a CONNECTED-DEVSERVER window. The transfer
@@ -4716,16 +4734,65 @@ mod tests {
                 "the prompt owner's raise must leave {own} to the shared raise"
             );
         }
-        // The real-close cases (control terminal still connecting and pre-SPA
-        // connecting screen) return WITHOUT prevent_close.
-        assert!(arm.contains("if !ask {"));
+        // No-SPA pages hold the close and delegate the captured reading to
+        // the native question, which owns their final close disposition.
+        assert!(arm.contains("if !has_spa {\n        api.prevent_close();"));
+        assert!(arm.contains("crate::native_close::request_without_page(app, label, page)"));
         assert!(arm.contains("strip_prefix(\"control-terminal-\")"));
         assert!(arm.contains("read_page(app, label)"));
         // A kept-dead control terminal's red button routes through the same
         // explicit-close cleanup as Cmd+W / the SPA Close, clearing the
         // reconnect block instead of stranding it on a destroyed window.
         assert!(arm.contains("control_terminal_dead"));
-        assert!(arm.contains("close_devserver_control_terminal"));
+        let close_owner = include_str!("main.rs")
+            .split("async fn close_window_with_page(")
+            .nth(1)
+            .unwrap()
+            .split("fn close_devserver_window")
+            .next()
+            .unwrap();
+        assert!(close_owner.contains("close_devserver_control_terminal"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transfer_close_buries_its_row_and_preserves_terminals_or_refuses_last_shown() {
+        if !crate::embedded::in_own_chan_home("serve::tests::transfer_close_buries_its_row_and_preserves_terminals_or_refuses_last_shown") {
+            return;
+        }
+        for another_shown in [false, true] {
+            let desk = crate::last_window::tests::Desk::new().await;
+            desk.embedded().install_local_window_registry_for_tests();
+            let windows = desk.embedded().host_for_tests().window_registry().unwrap();
+            let row = windows.create(chan_server::WindowKind::Terminal, None);
+            let label = format!("local::{}", row.window_id);
+            desk.window(&label);
+            if another_shown {
+                desk.window("local::other");
+            }
+            let url = desk
+                .embedded()
+                .open_terminal_with_command(crate::embedded::LONG_RUNNING_TEST_COMMAND.into())
+                .await
+                .unwrap()
+                .0;
+            desk.embedded()
+                .spawn_terminal_for_tests(&url, Some(&row.window_id))
+                .await;
+            let result = close_transfer_window(desk.app.handle(), &desk.state, &label);
+            let retained = windows
+                .snapshot()
+                .into_iter()
+                .find(|current| current.window_id == row.window_id)
+                .expect("transfer close preserves the row");
+            assert_eq!(
+                desk.embedded().live_terminal_sessions(),
+                1,
+                "transfer close never reaps the shell"
+            );
+            assert_eq!(retained.hidden, another_shown);
+            assert_eq!(result.is_ok(), another_shown);
+            assert_eq!(desk.app.get_webview_window(&label).is_none(), another_shown);
+        }
     }
 
     #[test]
@@ -4996,7 +5063,9 @@ mod tests {
         let (close_arm, _) = rest
             .split_once("\n}\n")
             .expect("on_close_requested ends at a column-0 brace");
-        assert!(close_arm.contains("if on_connecting && label.starts_with(\"lib-\")"));
+        assert!(close_arm.contains("let page = read_page(app, label);"));
+        assert!(close_arm.contains("page != PageReading::Connecting"));
+        assert!(close_arm.contains("crate::native_close::request_without_page(app, label, page)"));
         // KEY_BRIDGE_JS claims the close chord (window capture +
         // stopImmediatePropagation) before BOTH the page's listener and
         // the File-menu accelerator, so the bridge itself must route

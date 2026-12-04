@@ -7,6 +7,7 @@ vi.mock("../api/desktop", async (original) => ({
   isManagedNativeCloseSurface: () => true,
   prepareNativeWindowClose: vi.fn(),
   answerNativeWindowClose: vi.fn(),
+  hideWindowFromCloseConfirm: vi.fn(async (): Promise<string | null> => null),
 }));
 vi.mock("../state/store.svelte", async (original) => ({
   ...(await original<typeof import("../state/store.svelte")>()),
@@ -14,9 +15,10 @@ vi.mock("../state/store.svelte", async (original) => ({
   discardWindowSessionLocal: vi.fn(),
 }));
 
-import { answerNativeWindowClose, prepareNativeWindowClose, type NativeCloseDecision } from "../api/desktop";
+import { answerNativeWindowClose, hideWindowFromCloseConfirm, prepareNativeWindowClose, type NativeCloseDecision } from "../api/desktop";
+import { api } from "../api/client";
 import { resetLayout, terminalTab } from "../__tests__/tabs";
-import { closeTab, consumeLastMovedOutSession, isTerminalMoving, markTerminalMovingOut, peekLastMovedOutSession } from "../state/tabs.svelte";
+import { activePane, clearTerminalSession, closeTab, consumeLastMovedOutSession, ensureTerminalKeyboardProtocol, isTerminalMoving, markTerminalMovingOut, peekLastMovedOutSession, setTerminalKeyboardProtocolGeneration, setTerminalSession, type TerminalTab } from "../state/tabs.svelte";
 import { closeConfirmState, requestNativeWindowClose, resolveCloseConfirm, uiCloseConfirm } from "../state/closeConfirm.svelte";
 import { discardWindowSession, discardWindowSessionLocal, ui } from "../state/store.svelte";
 import { resetConnectionHealthForTests, setConnectionWatchStatus } from "../state/connectionHealth.svelte";
@@ -74,11 +76,122 @@ test("the title-bar question still asks at zero and Cancel leaves cleanup to nob
   const pending = uiCloseConfirm();
   await shown();
   expect(target.textContent).toContain("0 other live terminal sessions");
-  expect(button("Hide")).toBeUndefined();
+  expect(button("Hide")).toBeDefined();
   button("Cancel").click();
   await expect(pending).resolves.toBe("cancel");
   expect(discardWindowSession).not.toHaveBeenCalled();
   expect(discardWindowSessionLocal).not.toHaveBeenCalled();
+});
+
+test.each(["Keep Window", "Close and Quit"])("%s accepts the exact shell exit cleared after the host prepared it", async (choice) => {
+  const pending = requestNativeWindowClose({ terminalExit: true });
+  await shown();
+  const before = vi.mocked(prepareNativeWindowClose).mock.calls[0]![0];
+  clearTerminalSession(activePane().tabs[0] as TerminalTab, true);
+  clearTerminalSession(activePane().tabs[0] as TerminalTab, true);
+  button(choice).click();
+  await pending;
+  expect(vi.mocked(answerNativeWindowClose).mock.calls[0]![1]).toBe(before);
+});
+
+test("last-shown title-bar Hide still uses the native guard and retains the prompt on refusal", async () => {
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, terminal_exit: false });
+  vi.mocked(hideWindowFromCloseConfirm).mockResolvedValueOnce("Another terminal would end; show another window first.");
+  const pending = uiCloseConfirm();
+  await shown();
+  button("Hide").click();
+  await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toContain("Another terminal would end"));
+  expect(closeConfirmState.open).toBe(true);
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  expect(discardWindowSessionLocal).not.toHaveBeenCalled();
+  button("Hide").click();
+  await expect(pending).resolves.toBe("hide");
+  expect(hideWindowFromCloseConfirm).toHaveBeenCalledTimes(2);
+});
+
+test("last-shown tmux title-bar Detach preserves the tmux connection's session", async () => {
+  resetLayout([terminalTab({ terminalSessionId: "tmux-shell", tmuxPane: { connection: 3, pane: "%1" } })]);
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, terminal_exit: false });
+  const detach = vi.spyOn(api, "tmuxRequest").mockResolvedValue();
+  try {
+    const pending = uiCloseConfirm();
+    await shown();
+    expect(button("Hide")).toBeDefined();
+    button("Detach").click();
+    await expect(pending).resolves.toBe("cancel");
+    expect(detach).toHaveBeenCalledWith("tmux-shell", { request: "detach" });
+    expect(answerNativeWindowClose).not.toHaveBeenCalled();
+    expect(discardWindowSessionLocal).not.toHaveBeenCalled();
+  } finally {
+    detach.mockRestore();
+  }
+});
+
+test("an exit during native prepare still admits ordinary close with a second shown window", async () => {
+  let finish!: () => void;
+  vi.mocked(prepareNativeWindowClose).mockImplementation(() => new Promise((resolve) => {
+    finish = () => resolve({ ...decision, last_shown: false });
+  }));
+  const pending = requestNativeWindowClose({ terminalExit: true });
+  const before = vi.mocked(prepareNativeWindowClose).mock.calls[0]![0];
+  clearTerminalSession(activePane().tabs[0] as TerminalTab, true);
+  finish();
+  await pending;
+  expect(vi.mocked(answerNativeWindowClose).mock.calls[0]![1]).toBe(before);
+});
+
+test.each(["clear", "fresh", "new-session", "new-generation", "new-object"])("a %s cannot borrow the old exited slot", async (change) => {
+  const pending = requestNativeWindowClose({ terminalExit: true });
+  await shown();
+  const before = vi.mocked(prepareNativeWindowClose).mock.calls[0]![0];
+  const tab = activePane().tabs[0] as TerminalTab;
+  clearTerminalSession(tab, true);
+  if (change === "clear") clearTerminalSession(tab);
+  if (change === "fresh") ensureTerminalKeyboardProtocol(tab, true);
+  if (change === "new-session") {
+    setTerminalSession(tab, "replacement");
+    setTerminalKeyboardProtocolGeneration(tab, 7);
+    clearTerminalSession(tab, true);
+  }
+  if (change === "new-generation") {
+    setTerminalSession(tab, "shell");
+    setTerminalKeyboardProtocolGeneration(tab, 8);
+    clearTerminalSession(tab, true);
+  }
+  if (change === "new-object") resetLayout([terminalTab()]);
+  button("Keep Window").click();
+  await pending;
+  expect(vi.mocked(answerNativeWindowClose).mock.calls[0]![1]).not.toBe(before);
+});
+
+test("a restored slot's absent generation does not match a later known generation", async () => {
+  const pane = resetLayout([terminalTab({ terminalSessionId: "restored" })]);
+  const tab = pane.tabs[0] as TerminalTab;
+  const pending = requestNativeWindowClose({ terminalExit: true });
+  await shown();
+  const before = vi.mocked(prepareNativeWindowClose).mock.calls[0]![0];
+  clearTerminalSession(tab, true);
+  setTerminalSession(tab, "restored");
+  setTerminalKeyboardProtocolGeneration(tab, 7);
+  clearTerminalSession(tab, true);
+  button("Keep Window").click();
+  await pending;
+  expect(vi.mocked(answerNativeWindowClose).mock.calls[0]![1]).not.toBe(before);
+});
+
+test("an empty close keeps two choices while an empty title-bar request still offers Hide", async () => {
+  resetLayout([]);
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, terminal_exit: false });
+  const empty = requestNativeWindowClose();
+  await shown();
+  expect(button("Hide")).toBeUndefined();
+  button("Cancel").click();
+  await empty;
+  const titlebar = uiCloseConfirm();
+  await shown();
+  expect(button("Hide")).toBeDefined();
+  button("Cancel").click();
+  await titlebar;
 });
 
 test("Close and Quit only stops page persistence after the native owner accepts", async () => {

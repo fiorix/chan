@@ -21,10 +21,13 @@ vi.mock("./state/store.svelte", async (original) => ({
 import { answerNativeWindowClose, prepareNativeWindowClose, requestCloseWindow } from "./api/desktop";
 import { api, sessionWindowId } from "./api/client";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
-import { fileTab, resetLayout } from "./__tests__/tabs";
+import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
+import { draftPath } from "./__tests__/drafts";
+import { seatedGhostty } from "./__tests__/ghosttyTab";
+import { resolveConfirm } from "./state/confirm.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
-import { __testResetSessionDiscarded, discardWindowSession, discardWindowSessionLocal } from "./state/store.svelte";
-import { hasAnyTab } from "./state/tabs.svelte";
+import { __testResetSessionDiscarded, discardWindowSession, discardWindowSessionLocal, ui } from "./state/store.svelte";
+import { activePane, hasAnyTab } from "./state/tabs.svelte";
 
 stubAppEnvironment();
 const decision = { id: "native-question", last_shown: true, other_sessions: 0, terminal_exit: false };
@@ -41,9 +44,77 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  resolveConfirm(false);
   resolveCloseConfirm("cancel");
   await unmountApp();
   vi.restoreAllMocks();
+});
+
+test.each([true, false])("pane close preserves the draft's individual Save/Discard flow (last shown: %s)", async (lastShown) => {
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, last_shown: lastShown });
+  resetLayout([fileTab({ path: draftPath("native-close"), content: "unsaved draft", saved: "" })]);
+  await settle();
+  hostCommand("app.pane.kill");
+  await vi.waitFor(() => expect(ui.status).toBe("Close Drafts individually to save or discard them"));
+  expect(hasAnyTab()).toBe(true);
+  expect(prepareNativeWindowClose).not.toHaveBeenCalled();
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  intact();
+});
+
+test.each([true, false])("pane close confirms a live terminal before native admission (last shown: %s)", async (lastShown) => {
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, last_shown: lastShown });
+  resetLayout([terminalTab({ id: "live-term", terminalSessionId: "live-shell" })]);
+  await settle();
+  await seatedGhostty();
+  hostCommand("app.pane.kill");
+  await vi.waitFor(() => expect(document.querySelector(".modal .title")?.textContent).toContain("Close"));
+  expect(prepareNativeWindowClose).not.toHaveBeenCalled();
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  expect(hasAnyTab()).toBe(true);
+  document.querySelector<HTMLButtonElement>(".modal .actions button.cancel")!.click();
+  await settle();
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  expect(hasAnyTab()).toBe(true);
+  intact();
+});
+
+test.each([true, false])("accepted terminal confirmation leaves its pane intact until native admission (last shown: %s)", async (lastShown) => {
+  vi.mocked(prepareNativeWindowClose).mockResolvedValue({ ...decision, last_shown: lastShown });
+  resetLayout([terminalTab({ id: "live-term", terminalSessionId: "live-shell" })]);
+  await settle();
+  await seatedGhostty();
+  const endSession = vi.spyOn(api, "closeTerminal");
+  hostCommand("app.pane.kill");
+  await vi.waitFor(() => expect(document.querySelector(".modal .title")?.textContent).toContain("Close"));
+  document.querySelector<HTMLButtonElement>(".modal .actions button:not(.cancel)")!.click();
+  await vi.waitFor(() => expect(prepareNativeWindowClose).toHaveBeenCalledOnce());
+  expect(hasAnyTab()).toBe(true);
+  expect(endSession).not.toHaveBeenCalled();
+  if (lastShown) {
+    await question();
+    action("Cancel").click();
+  } else {
+    await vi.waitFor(() => expect(answerNativeWindowClose).toHaveBeenCalledWith("native-question", expect.any(String), true, null));
+  }
+  await settle();
+  expect(hasAnyTab()).toBe(true);
+  intact();
+});
+
+test("content arriving during terminal confirmation requires a fresh close gesture", async () => {
+  resetLayout([terminalTab({ id: "live-term", terminalSessionId: "live-shell" })]);
+  await settle();
+  await seatedGhostty();
+  hostCommand("app.pane.kill");
+  await vi.waitFor(() => expect(document.querySelector(".modal .title")?.textContent).toContain("Close"));
+  activePane().tabs.push(fileTab({ id: "arrived", path: "README.md" }));
+  document.querySelector<HTMLButtonElement>(".modal .actions button:not(.cancel)")!.click();
+  await vi.waitFor(() => expect(ui.status).toBe("Window changed; close it again to confirm."));
+  expect(prepareNativeWindowClose).not.toHaveBeenCalled();
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  expect(activePane().tabs).toHaveLength(2);
+  intact();
 });
 
 function action(label: string): HTMLButtonElement {

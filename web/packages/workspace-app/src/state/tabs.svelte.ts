@@ -1129,6 +1129,20 @@ export function setTerminalGroup(t: TerminalTab, group: string): void {
   t.group = group.trim() || DEFAULT_TERMINAL_GROUP;
 }
 
+const exitedTerminalIdentities = new WeakMap<TerminalTab, readonly [string, number | undefined]>();
+
+/// Native close compares the same exited slot before and after its Exit frame.
+/// Only that exact tab's recorded incarnation survives the clear; it is not a
+/// live session and is never serialized or used to reconnect. A restored tab
+/// can exit before its Session prelude; its absent generation stays absent.
+export function terminalCloseIdentity(tab: TerminalTab): readonly [string | undefined, number | undefined] {
+  if (tab.terminalSessionId === undefined && tab.keyboardProtocolGeneration === undefined) {
+    const exited = exitedTerminalIdentities.get(tab);
+    if (exited) return exited;
+  }
+  return [tab.terminalSessionId, tab.keyboardProtocolGeneration];
+}
+
 /// Return the tab's keyboard-protocol state, lazily creating it on first
 /// use. `fresh` resets it in place and drops its generation when the caller
 /// cannot prove it belongs to the current session. A proven reattach keeps
@@ -1138,7 +1152,10 @@ export function ensureTerminalKeyboardProtocol(
   tab: TerminalTab,
   fresh: boolean,
 ): TerminalKeyboardProtocolState {
-  if (fresh || !tab.keyboardProtocol) tab.keyboardProtocolGeneration = undefined;
+  if (fresh || !tab.keyboardProtocol) {
+    exitedTerminalIdentities.delete(tab);
+    tab.keyboardProtocolGeneration = undefined;
+  }
   if (!tab.keyboardProtocol) {
     tab.keyboardProtocol = createTerminalKeyboardProtocolState();
   } else if (fresh) {
@@ -1154,6 +1171,7 @@ export function isTerminalKeyboardProtocolGeneration(generation: unknown): gener
 
 /// Bind the keyboard snapshot to the generation confirmed by a session answer.
 export function setTerminalKeyboardProtocolGeneration(tab: TerminalTab, generation: number): void {
+  exitedTerminalIdentities.delete(tab);
   tab.keyboardProtocolGeneration = isTerminalKeyboardProtocolGeneration(generation)
     ? generation : undefined;
 }
@@ -2718,6 +2736,7 @@ export function terminalBroadcastTargets(tab: TerminalTab): TerminalBroadcastTar
 }
 
 export function setTerminalSession(tab: TerminalTab, sessionId: string): void {
+  exitedTerminalIdentities.delete(tab);
   const wasFresh = !tab.terminalSessionId || tab.terminalSessionId !== sessionId;
   if (tab.terminalSessionId !== sessionId) ensureTerminalKeyboardProtocol(tab, true);
   tab.terminalSessionId = sessionId;
@@ -2969,6 +2988,7 @@ export function clearPendingPrompt(tab: TerminalTab): void {
 }
 
 export function clearTerminalSession(tab: TerminalTab, retainProgramStatus = false): void {
+  const [session, generation] = terminalCloseIdentity(tab);
   if (tab.terminalMetadataPending) {
     tab.terminalMetadataPending = undefined;
     tab.terminalMetadataError =
@@ -2976,6 +2996,9 @@ export function clearTerminalSession(tab: TerminalTab, retainProgramStatus = fal
   }
   tab.terminalSessionId = undefined;
   ensureTerminalKeyboardProtocol(tab, true);
+  if (retainProgramStatus && session && (generation === undefined || isTerminalKeyboardProtocolGeneration(generation))) {
+    exitedTerminalIdentities.set(tab, [session, generation]);
+  }
   tab.cliCommandPending = undefined;
   if (!retainProgramStatus) tab.programStatus = undefined;
   // Unlike the final status, the reading never outlives the session: nothing
@@ -4666,6 +4689,13 @@ export async function closeTabsInPane(
   if (!(await runTerminalCloseSinks(closing))) return false;
   dropTabsById(new Set(closing.map((t) => t.id)));
   return true;
+}
+
+/// Run pane-close consent without ending sessions or removing tabs. A native
+/// window close owns that cleanup only after its separate admission succeeds.
+export async function confirmPaneClose(paneId: string, opts?: CloseTabsOptions): Promise<boolean> {
+  const p = pane(paneId);
+  return confirmCloseTabs([...paneTabs(p, "a"), ...paneTabs(p, "b")], opts);
 }
 
 /// "Close pane" button. Closes the tabs the pane held when the button was

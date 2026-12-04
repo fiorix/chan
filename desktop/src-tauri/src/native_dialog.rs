@@ -14,9 +14,8 @@
 //! wedge the outer event loop -- it cannot deadlock the main thread (it pumps
 //! itself).
 //!
-//! Off macOS the plugin path is kept verbatim (rfd routes Return fine on
-//! GTK / Win32), so `confirm` is cfg-split internally and callers stay
-//! platform-agnostic.
+//! On GTK and Win32 the plugin dialog handles Return, then its result is
+//! dispatched back to the main thread. Callers stay platform-agnostic.
 //!
 //! `confirm` is callback-shaped: the result callback runs on the main thread.
 //! On macOS the modal is scheduled via `run_on_main_thread`, so it fires on a
@@ -75,7 +74,10 @@ pub(crate) fn confirm(
                 default_label.to_owned(),
                 secondary_label.to_owned(),
             ))
-            .show(on_result);
+            .show({
+                let app = app.clone();
+                move |answer| dispatch_result(&app, answer, on_result)
+            });
     }
 }
 
@@ -125,11 +127,23 @@ pub(crate) fn close_window(
                 "Close and Quit".into(),
                 "Cancel".into(),
             ))
-            .show_with_result(move |answer| {
-                on_result(matches!(
-                    answer, MessageDialogResult::Custom(ref label) if label == "Close and Quit"
-                ))
+            .show_with_result({
+                let app = app.clone();
+                move |answer| {
+                    dispatch_result(&app, matches!(
+                        answer, MessageDialogResult::Custom(ref label) if label == "Close and Quit"
+                    ), on_result);
+                }
             });
+    }
+}
+
+/// Plugin dialogs complete on a worker thread; callers may read or mutate
+/// native webviews only after their result returns to the event loop.
+#[cfg(not(target_os = "macos"))]
+fn dispatch_result(app: &AppHandle, answer: bool, on_result: impl FnOnce(bool) + Send + 'static) {
+    if let Err(error) = app.run_on_main_thread(move || on_result(answer)) {
+        tracing::warn!(%error, "scheduling native dialog result failed");
     }
 }
 
@@ -180,4 +194,32 @@ fn run_native_alert(
     // (it does not depend on the outer event loop, so no deadlock).
     let response = alert.runModal();
     response == NSAlertFirstButtonReturn
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plugin_dialog_answers_return_to_the_main_thread() {
+        let production = include_str!("native_dialog.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let confirm = production
+            .split("pub(crate) fn confirm(")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn close_window(")
+            .next()
+            .unwrap();
+        let close = production
+            .split("pub(crate) fn close_window(")
+            .nth(1)
+            .unwrap()
+            .split("fn dispatch_result(")
+            .next()
+            .unwrap();
+        assert!(confirm.contains("dispatch_result(&app, answer, on_result)"));
+        assert!(close.contains("dispatch_result("));
+        assert!(production.contains("app.run_on_main_thread(move || on_result(answer))"));
+    }
 }

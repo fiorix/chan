@@ -1,6 +1,6 @@
 # Native closes of the last visible window do not ask the last-window question
 
-Status: implemented; scoped Rust compilation, clippy and 237 frontend regression checks passed. Independent review, isolated runtime checks and native macOS reading remain required before acceptance.
+Status: implemented with independent review corrections; scoped Rust compilation, clippy, concurrency barriers and frontend regressions pass. Independent re-review, the full desktop and web guest checks, integrated gate and native macOS/Linux/Windows readings remain required before acceptance.
 
 ## What is there now
 

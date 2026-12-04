@@ -3043,6 +3043,7 @@ function mintedWithoutSeed(): boolean {
 let nativeCloseManaged = false;
 export function usesNativeWindowClose(): boolean { return nativeCloseManaged; }
 let nativeExitRetained = false;
+let nativeEmptyRetained = false;
 export function retainNativeTerminalExit(): void { nativeExitRetained = true; }
 
 async function bootstrapStandalone(): Promise<void> {
@@ -3152,7 +3153,7 @@ async function bootstrapStandalone(): Promise<void> {
   // its content is the frame parked for its first `/ws` attach, so seeding a
   // terminal here would put one beside a tab the user never asked to sit next
   // to it. The frame has already been requested by the time the socket is up.
-  if (!hasAnyTab() && !mintedWithoutSeed() && !nativeExitRetained && !restoredLayout) {
+  if (!hasAnyTab() && !mintedWithoutSeed() && !nativeExitRetained && !(nativeCloseManaged && restoredLayout)) {
     openTerminalInActivePane({});
   }
   // Self-heal. Delivery is take-once and unacknowledged: `ws.rs` removes every
@@ -3162,7 +3163,7 @@ async function bootstrapStandalone(): Promise<void> {
   // waits for a first tab. If nothing has arrived shortly after the socket is
   // up, fall back to the terminal, which is exactly what this window would
   // have done before. Never fires on the happy path: by then a tab exists.
-  if (mintedWithoutSeed() && !nativeExitRetained && !restoredLayout) {
+  if (mintedWithoutSeed() && !nativeExitRetained && !(nativeCloseManaged && restoredLayout)) {
     window.setTimeout(() => {
       if (!hasAnyTab()) openTerminalInActivePane({});
     }, ROUTED_SEED_FALLBACK_MS);
@@ -4307,7 +4308,10 @@ function serializeSession(): SessionPayload | null {
   // deleted and the window leaves nothing in `cs window list`.
   if (isSessionDiscarded()) return null;
   const layout = serializeLayout({ terminalSessions: true });
-  if (!layout) return nativeCloseManaged ? { layout: { k: "l", t: [] } } : null;
+  if (!layout) {
+    const retained = sessionLoadFoundBlob || !!lastSessionSnapshot || nativeExitRetained || nativeEmptyRetained;
+    return nativeCloseManaged && retained ? { layout: { k: "l", t: [] } } : null;
+  }
   // Durable (file / graph / browser) content OR a terminal carrying a live
   // server session to RE-ATTACH (a `tsid`): persist WITH the session ids, so a
   // close->reopen, or a chan-desktop disconnect->reconnect that re-creates the
@@ -4832,6 +4836,7 @@ export async function closeEmptiedWindow(opts: {
   discard?: typeof discardWindowSession;
 }): Promise<void> {
   if (isManagedNativeCloseSurface()) {
+    nativeEmptyRetained = true;
     const { requestNativeWindowClose } = await import("./closeConfirm.svelte");
     if (await requestNativeWindowClose({ moved: opts.movedOut ? { session: opts.movedOut.session ?? null } : null })) return;
   }

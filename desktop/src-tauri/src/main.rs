@@ -1812,6 +1812,8 @@ async fn scrape_control_terminal_token(
     app: &tauri::AppHandle,
     state: &AppState,
     control_label: &str,
+    id: &str,
+    generation: u64,
     prefix: &str,
 ) -> Result<String, ConnectDevserverError> {
     let Some(embedded) = state.embedded() else {
@@ -1825,6 +1827,11 @@ async fn scrape_control_terminal_token(
     // disappearance reads as a user close (below) rather than the build race.
     let mut window_seen = false;
     for _ in 0..MAX_ATTEMPTS {
+        if !control_run_is_current(state, id, generation, prefix) {
+            return Err(ConnectDevserverError::ControlTerminated(
+                "the control terminal was closed or replaced before the devserver connected".into(),
+            ));
+        }
         // The scrollback is read BEFORE the exit probe: a daemonizing connect
         // script prints the token and returns inside a single poll window, and
         // a token it already printed must win over the exit that follows it.
@@ -2571,6 +2578,8 @@ async fn connect_devserver_impl_inner(
                     &app,
                     &state,
                     &serve::control_terminal_label(&id),
+                    &id,
+                    *generation,
                     &ct.prefix,
                 )
                 .await?;
@@ -10170,6 +10179,13 @@ mod tests {
             .find("control_terminal_exit")
             .expect("scrape probes the script exit");
         assert!(token_pos < exit_pos);
+        assert!(
+            scrape
+                .find("control_run_is_current(state, id, generation, prefix)")
+                .unwrap()
+                < token_pos,
+            "a reaped attempt must stop polling even before its native window was seen"
+        );
 
         // Exit watcher: a CLEAN exit with the connection up splits on the
         // registration age. Within the handshake grace it is the daemonizing
@@ -11671,7 +11687,8 @@ mod tests {
             .next()
             .expect("the connecting arm returns");
         assert!(
-            connecting.contains("close_window_with_page(app, window, Some(page))"),
+            connecting
+                .contains("crate::native_close::request_without_page(app, window.label(), page)"),
             "the menu's close of a connecting window does not hand its reading to the close"
         );
         assert!(
@@ -11696,14 +11713,14 @@ mod tests {
         const SERVE_RS: &str = include_str!("serve.rs");
         let handler = source_region(SERVE_RS, "\nfn on_close_requested(", "\nfn on_destroyed(");
         let connecting = handler
-            .split("if on_connecting && label.starts_with(\"lib-\") {")
+            .split("if !has_spa {")
             .nth(1)
             .expect("the close handler has an arm for a connecting devserver window")
             .split("return;")
             .next()
             .expect("the connecting arm returns");
         assert!(
-            connecting.contains("crate::close_window_with_page(app, window, Some(page))"),
+            connecting.contains("crate::native_close::request_without_page(app, label, page)"),
             "the close button of a connecting window does not hand its reading to the close"
         );
         assert!(

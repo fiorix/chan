@@ -3040,15 +3040,14 @@ impl WorkspaceHost {
                 let active_registry = Arc::clone(&window_registry);
                 artifacts.terminal_sessions.install_window_reaper(
                     crate::terminal_sessions::WindowReaper::with_lifecycle(
-                        move |window_id, session, generation| {
-                            if reaper_registry.defer_terminal_exit(
+                        move |window_id, session, generation, source| {
+                            if terminal_window_exited(
+                                &reaper_registry,
                                 window_id,
-                                crate::windows::NativeTerminalExit {
-                                    session: session.to_owned(),
-                                    generation,
-                                },
-                            ) || reaper_registry.remove_terminal(window_id)
-                            {
+                                session,
+                                generation,
+                                source,
+                            ) {
                                 // Fire the feed change directly too, so the push does
                                 // not hinge on the registry-bridge task's scheduling
                                 // (mirrors `mint_window`).
@@ -6829,6 +6828,23 @@ impl WorkspaceHost {
             Err(e) => match e {},
         }
     }
+}
+
+fn terminal_window_exited(
+    windows: &WindowRegistry,
+    window_id: &str,
+    session: &str,
+    generation: u64,
+    source: crate::terminal_sessions::WindowExit,
+) -> bool {
+    windows.defer_terminal_exit(
+        window_id,
+        crate::windows::NativeTerminalExit {
+            session: session.to_owned(),
+            generation,
+        },
+    ) || (source == crate::terminal_sessions::WindowExit::Detached
+        && windows.remove_terminal(window_id))
 }
 
 /// A refusal the dispatch answers itself, in the envelope every refusal of
@@ -17005,6 +17021,73 @@ mod tests {
             .close_terminal_tenant("/absent")
             .await
             .expect("absent close is false"));
+    }
+
+    #[test]
+    fn native_terminal_attached_unclaimed_exit_preserves_native_and_browser_rows() {
+        use crate::terminal_sessions::WindowExit;
+        for origin in [WindowOrigin::Native, WindowOrigin::Browser] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("windows.json");
+            let windows = WindowRegistry::open(path.clone());
+            let row = windows.create_with_origin(WindowKind::Terminal, None, origin);
+            assert!(!terminal_window_exited(
+                &windows,
+                &row.window_id,
+                "exited",
+                1,
+                WindowExit::Attached
+            ));
+            assert_eq!(
+                windows.snapshot().len(),
+                1,
+                "an attached legacy viewer retains its row"
+            );
+            assert_eq!(WindowRegistry::open(path.clone()).snapshot().len(), 1);
+            assert!(terminal_window_exited(
+                &windows,
+                &row.window_id,
+                "exited",
+                1,
+                WindowExit::Detached
+            ));
+            assert!(
+                WindowRegistry::open(path).snapshot().is_empty(),
+                "detached legacy reaping still removes the row"
+            );
+        }
+    }
+
+    #[test]
+    fn native_terminal_attached_claimed_exit_defers_and_persists() {
+        use crate::terminal_sessions::WindowExit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windows.json");
+        let windows = WindowRegistry::open(path.clone());
+        let row = windows.create(WindowKind::Terminal, None);
+        windows
+            .claim_native_terminal(&row.window_id, "native")
+            .unwrap();
+        let exit = crate::windows::NativeTerminalExit {
+            session: "shell".into(),
+            generation: 2,
+        };
+        windows.set_native_terminal_session(&row.window_id, Some(exit.clone()));
+        assert!(terminal_window_exited(
+            &windows,
+            &row.window_id,
+            "shell",
+            2,
+            WindowExit::Attached
+        ));
+        assert_eq!(
+            WindowRegistry::open(path).snapshot()[0]
+                .native_terminal
+                .as_ref()
+                .unwrap()
+                .pending,
+            Some(exit)
+        );
     }
 
     #[tokio::test]
