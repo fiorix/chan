@@ -81,6 +81,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [tsoverlap]: v0.138.0/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md
 [desktopfollow]: v0.138.0/the-desktop-lacks-the-phones-capability-string-check-and-its-forwarded-events-can-be-parked.md
 [mobiletimeouts]: v0.138.0/mobile-tests-that-wait-on-a-tauri-listener-with-a-timeout-can-flake-under-load.md
+[testsockets]: v0.138.0/in-process-test-servers-bind-their-sockets-in-the-developers-real-socket-directory.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -129,6 +130,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [Tailscale range overlap][tsoverlap] | not started | read |
 | [desktop follow-ups][desktopfollow] | not started | build |
 | [mobile listener timeouts][mobiletimeouts] | not started | build |
+| [test sockets in the real directory][testsockets] | not started | decide |
 
 
 ## Completed
