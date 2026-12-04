@@ -187,6 +187,10 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) teardown_observed_urls:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<url::Url>>>>,
+    /// The teardown the last Abandon spawned, for a test to await.
+    #[cfg(test)]
+    pub(crate) abandon_teardown:
+        Mutex<Option<tauri::async_runtime::JoinHandle<tauri::Result<String>>>>,
     /// Per-devserver cancellation token stopping its window feed and workspace
     /// poll tasks on disconnect or replacement.
     devserver_cancels: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
@@ -260,6 +264,8 @@ impl AppState {
             connect_after_commit: Mutex::new(None),
             #[cfg(test)]
             teardown_observed_urls: Mutex::new(None),
+            #[cfg(test)]
+            abandon_teardown: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
     }
