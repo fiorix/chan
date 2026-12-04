@@ -243,14 +243,14 @@ jobs:
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
           set -e
-          mkdir -p release-artifacts
-          cp "target/release/chan-${MUSL_TARGET}.tar.gz" release-artifacts/
-          ls -la release-artifacts
+          mkdir -p target/release-artifacts
+          cp "target/release/chan-${MUSL_TARGET}.tar.gz" target/release-artifacts/
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-linux-cli-${{ matrix.musl_target }}
-          path: chan/release-artifacts/*
+          path: chan/target/release-artifacts/*
           if-no-files-found: error
 
   freebsd-cli-artifacts:
@@ -336,14 +336,14 @@ jobs:
           esac
           tarball="target/release/chan-$FREEBSD_TARGET.tar.gz"
           tar -tzf "$tarball" | sort
-          mkdir -p release-artifacts
-          cp "$tarball" release-artifacts/
-          ls -la release-artifacts
+          mkdir -p target/release-artifacts
+          cp "$tarball" target/release-artifacts/
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-freebsd-cli
-          path: chan/release-artifacts/chan-x86_64-unknown-freebsd.tar.gz
+          path: chan/target/release-artifacts/chan-x86_64-unknown-freebsd.tar.gz
           if-no-files-found: error
 
   freebsd-cli-arm64-artifacts:
@@ -427,14 +427,14 @@ jobs:
           esac
           tarball="target/release/chan-$FREEBSD_TARGET.tar.gz"
           tar -tzf "$tarball" | sort
-          mkdir -p release-artifacts
-          cp "$tarball" release-artifacts/
-          ls -la release-artifacts
+          mkdir -p target/release-artifacts
+          cp "$tarball" target/release-artifacts/
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-freebsd-cli-arm64
-          path: chan/release-artifacts/chan-aarch64-unknown-freebsd.tar.gz
+          path: chan/target/release-artifacts/chan-aarch64-unknown-freebsd.tar.gz
           if-no-files-found: error
 
   gateway-linux-packages:
@@ -497,19 +497,19 @@ jobs:
         working-directory: chan/gateway
         run: |
           set -e
-          mkdir -p release-artifacts
+          mkdir -p target/release-artifacts
           for crate in $(make -C .. -s gateway-release-crates); do
             cargo deb --no-build --no-strip \
               --target ${{ matrix.target }} \
               -p "$crate" \
-              --output release-artifacts/
+              --output target/release-artifacts/
           done
-          ls -la release-artifacts
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-gateway-${{ matrix.package_arch }}
-          path: chan/gateway/release-artifacts/*.deb
+          path: chan/gateway/target/release-artifacts/*.deb
           if-no-files-found: error
 
   linux-desktop-artifacts:
@@ -666,7 +666,7 @@ jobs:
         working-directory: chan
         run: |
           set -e
-          mkdir -p release-artifacts
+          mkdir -p target/release-artifacts
           # Tauri targets:"all" also emits a .deb and .rpm per arch, but CI
           # stages only the AppImage (plus its detached updater signature)
           # as GitHub Release artifacts; the deb/rpm channel is COPR/PPA/AUR
@@ -683,14 +683,14 @@ jobs:
               find target/release/bundle -type f || true
               exit 1
             fi
-            cp "$file" release-artifacts/
+            cp "$file" target/release-artifacts/
           done
-          ls -la release-artifacts
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-linux-desktop-${{ matrix.package_arch }}
-          path: chan/release-artifacts/*
+          path: chan/target/release-artifacts/*
           if-no-files-found: error
 
   macos-validate:
@@ -776,16 +776,16 @@ jobs:
         working-directory: chan
         run: |
           set -e
-          mkdir -p release-artifacts staging
-          cp target/release/chan staging/
-          cp LICENSE README.md staging/
-          tar -czf release-artifacts/chan-aarch64-apple-darwin.tar.gz -C staging .
-          ls -la release-artifacts
+          mkdir -p target/release-artifacts target/staging
+          cp target/release/chan target/staging/
+          cp LICENSE README.md target/staging/
+          tar -czf target/release-artifacts/chan-aarch64-apple-darwin.tar.gz -C target/staging .
+          ls -la target/release-artifacts
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos-cli
-          path: chan/release-artifacts/*
+          path: chan/target/release-artifacts/*
           if-no-files-found: error
 
   macos-desktop-artifacts:
@@ -922,11 +922,11 @@ jobs:
           VERSION: ${{ needs.context.outputs.version }}
         run: |
           set -e
-          mkdir -p release-artifacts
-          cp "target/release/bundle/dmg/Chan_${VERSION}.dmg" release-artifacts/
-          cp "target/release/bundle/macos/Chan_${VERSION}_aarch64.app.tar.gz" release-artifacts/
-          cp "target/release/bundle/macos/Chan_${VERSION}_aarch64.app.tar.gz.sig" release-artifacts/
-          ls -la release-artifacts
+          mkdir -p target/release-artifacts
+          cp "target/release/bundle/dmg/Chan_${VERSION}.dmg" target/release-artifacts/
+          cp "target/release/bundle/macos/Chan_${VERSION}_aarch64.app.tar.gz" target/release-artifacts/
+          cp "target/release/bundle/macos/Chan_${VERSION}_aarch64.app.tar.gz.sig" target/release-artifacts/
+          ls -la target/release-artifacts
 
       - if: failure()
         name: Upload notarization diagnostics
@@ -943,7 +943,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos-desktop
-          path: chan/release-artifacts/*
+          path: chan/target/release-artifacts/*
           if-no-files-found: error
 
   windows-artifacts:
@@ -1136,11 +1136,11 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File desktop/src-tauri/scripts/windows/sign.ps1 target/release/chan.exe
           LLVM_OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe" \
             bash scripts/check-windows-crt.sh target/release/chan.exe
-          mkdir -p release-artifacts staging
-          cp target/release/chan.exe staging/
-          cp LICENSE README.md staging/
+          mkdir -p target/release-artifacts target/staging
+          cp target/release/chan.exe target/staging/
+          cp LICENSE README.md target/staging/
           # chan-x86_64-pc-windows-msvc.zip -- the name the install page resolves.
-          (cd staging && 7z a -tzip ../release-artifacts/chan-x86_64-pc-windows-msvc.zip chan.exe LICENSE README.md)
+          (cd target/staging && 7z a -tzip ../release-artifacts/chan-x86_64-pc-windows-msvc.zip chan.exe LICENSE README.md)
           cargo build --release -p chan-desktop
           powershell -NoProfile -ExecutionPolicy Bypass -File desktop/src-tauri/scripts/windows/sign.ps1 target/release/chan-desktop.exe
           # NSIS only: bundle.targets "all" would also try the WiX MSI we dropped.
@@ -1149,8 +1149,8 @@ jobs:
           # signCommand in tauri.windows.conf.json signs the NSIS installer.
           (cd desktop/src-tauri && cargo tauri build --bundles nsis --config tauri.windows.conf.json)
           powershell -NoProfile -ExecutionPolicy Bypass -File desktop/src-tauri/scripts/windows/sign.ps1 target/release/chan-desktop.exe
-          cp "target/release/bundle/nsis/Chan_${VERSION}_x64-setup.exe" release-artifacts/
-          ls -la release-artifacts
+          cp "target/release/bundle/nsis/Chan_${VERSION}_x64-setup.exe" target/release-artifacts/
+          ls -la target/release-artifacts
 
       - name: Sign the NSIS installer updater payload
         working-directory: chan
@@ -1165,7 +1165,7 @@ jobs:
           # downloads it, verifies this minisign signature, and runs it passively
           # over the install. Sign AFTER Authenticode (the signCommand ran during
           # bundling) so the signature covers the exact bytes the release ships.
-          payload="release-artifacts/Chan_${VERSION}_x64-setup.exe"
+          payload="target/release-artifacts/Chan_${VERSION}_x64-setup.exe"
           output=$(cd desktop/src-tauri && cargo tauri signer sign "../../$payload")
           printf '%s\n' "$output"
           signature=$(printf '%s\n' "$output" | sed -n 's/^Signature: //p' | tail -1)
@@ -1176,8 +1176,8 @@ jobs:
             echo "::error::cargo tauri signer did not produce a signature"
             exit 1
           fi
-          printf '%s\n' "$signature" > "release-artifacts/Chan_${VERSION}_x64-setup.exe.sig"
-          ls -la release-artifacts
+          printf '%s\n' "$signature" > "target/release-artifacts/Chan_${VERSION}_x64-setup.exe.sig"
+          ls -la target/release-artifacts
 
       - name: Verify Windows Authenticode signatures
         working-directory: chan
@@ -1186,10 +1186,10 @@ jobs:
           VERSION: ${{ needs.context.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $installer = "release-artifacts/Chan_${env:VERSION}_x64-setup.exe"
+          $installer = "target/release-artifacts/Chan_${env:VERSION}_x64-setup.exe"
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
             Write-Output "::error::Missing NSIS installer: $installer"
-            Get-ChildItem -LiteralPath "release-artifacts" -Recurse | Select-Object FullName
+            Get-ChildItem -LiteralPath "target/release-artifacts" -Recurse | Select-Object FullName
             exit 1
           }
 
@@ -1232,6 +1232,13 @@ jobs:
             }
             if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
               throw "Silent NSIS install did not create $uninstaller"
+            }
+
+            foreach ($name in @("chan", "chan-desktop")) {
+              bash scripts/check-release-build-id.sh $env:VERSION $name (Join-Path $installDir "$name.exe")
+              if ($LASTEXITCODE -ne 0) {
+                throw "Installed $name does not identify the clean release commit"
+              }
             }
 
             $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
@@ -1308,7 +1315,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows
-          path: chan/release-artifacts/*
+          path: chan/target/release-artifacts/*
           if-no-files-found: error
 
   publish-release:

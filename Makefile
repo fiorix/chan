@@ -500,6 +500,7 @@ build-matrix-check: ## Verify every shipped build surface remains gated.
 	$(PYTHON) scripts/check-build-matrix.py
 	$(PYTHON) scripts/test-check-build-matrix.py
 	$(PYTHON) scripts/test-desktop-package-version.py
+	bash scripts/test-check-release-build-id.sh
 
 .PHONY: desktop-entries-check
 desktop-entries-check: ## Check the chan-files, chan-edit and chan-term desktop entries (Linux: desktop-file-validate).
