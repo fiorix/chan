@@ -1,6 +1,6 @@
 # The Windows handoff's account check reads the pipe's PID
 
-Status: pipe-owner authentication, a real process-account comparison regression and the owner's requested `ConnectDevserver` foreground grant are built on `v0138/win-handoffsid`. Native Windows readings and mutation proofs, full server and desktop checks, full gate, CI and independent re-review remain pending. The item was named by Fable's reading of the v0.137.0 foreground grant (ReviewA2 41, ReviewA8 043).
+Status: reviewed; pipe-owner authentication, a real process-account comparison regression and the owner's requested `ConnectDevserver` foreground grant are built on `v0138/win-handoffsid`, and independent follow-up review accepts the change. Native Windows readings and mutation proofs, full server and desktop checks, full gate and CI remain pending. The item was named by Fable's reading of the v0.137.0 foreground grant (ReviewA2 41, ReviewA8 043).
 
 ## What exists
 
@@ -12,4 +12,4 @@ Before it writes to the running Chan's handoff pipe, and before it grants that p
 - Pin the account comparison with a test that can fail (today a mutant that compares nothing passes).
 - Decide whether a `ConnectDevserver` request, which can open the devserver's control terminal window, should also pass the foreground right.
 
-Next: run the native owner/handle and account-comparison regressions with their mutations, read the control-terminal foreground after an external `chan devserver connect`, and finish the server, desktop and full gates and independent re-review.
+Next: run the native owner/handle and account-comparison regressions with their mutations, read the control-terminal foreground after an external `chan devserver connect`, and finish the server, desktop and full gates and CI.
