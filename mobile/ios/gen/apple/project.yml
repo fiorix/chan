@@ -2,7 +2,7 @@ name: chan-ios
 options:
   bundleIdPrefix: app.chan.ios
   deploymentTarget:
-    iOS: 17.0
+    iOS: 17.4
 fileGroups: [../../src]
 configs:
   debug: debug

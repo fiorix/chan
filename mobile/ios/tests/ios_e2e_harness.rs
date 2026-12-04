@@ -677,7 +677,8 @@ struct RedeemHost {
 }
 
 // ---------------------------------------------------------------------------
-// F1: Version pins and iOS deployment floor (17.0)
+// F1: Version pins and iOS deployment floor (17.4, the first iOS with
+// AbortSignal.any, which every workspace page's requests use)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -693,7 +694,7 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
     assert_eq!(tauri_json["identifier"].as_str(), Some("app.chan.ios"));
     assert_eq!(
         tauri_json["bundle"]["iOS"]["minimumSystemVersion"].as_str(),
-        Some("17.0")
+        Some("17.4")
     );
 
     let plist = std::fs::read_to_string(dir.join("gen/apple/chan-ios_iOS/Info.plist"))
@@ -718,8 +719,8 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
     let project_yml =
         std::fs::read_to_string(dir.join("gen/apple/project.yml")).expect("read project.yml");
     assert!(
-        project_yml.contains("iOS: 17.0"),
-        "project.yml deploymentTarget.iOS must be 17.0"
+        project_yml.contains("iOS: 17.4"),
+        "project.yml deploymentTarget.iOS must be 17.4"
     );
     assert!(
         project_yml.contains(&format!("CFBundleShortVersionString: {version}")),
@@ -732,8 +733,35 @@ fn f1_ios_version_and_deployment_floor_manifests_align() {
 
     let podfile = std::fs::read_to_string(dir.join("gen/apple/Podfile")).expect("read Podfile");
     assert!(
-        podfile.contains("platform :ios, '17.0'"),
-        "Podfile platform must be iOS 17.0"
+        podfile.contains("platform :ios, '17.4'"),
+        "Podfile platform must be iOS 17.4"
+    );
+
+    let pbxproj = std::fs::read_to_string(dir.join("gen/apple/chan-ios.xcodeproj/project.pbxproj"))
+        .expect("read project.pbxproj");
+    let targets: Vec<&str> = pbxproj
+        .lines()
+        .filter(|line| line.contains("IPHONEOS_DEPLOYMENT_TARGET"))
+        .map(str::trim)
+        .collect();
+    assert!(
+        !targets.is_empty(),
+        "the Xcode project sets a deployment target"
+    );
+    assert!(
+        targets
+            .iter()
+            .all(|line| *line == "IPHONEOS_DEPLOYMENT_TARGET = 17.4;"),
+        "every Xcode deployment target must be 17.4: {targets:?}"
+    );
+
+    // The launcher's screen for an engine below the floor names the same iOS.
+    let floor =
+        std::fs::read_to_string(dir.join("../../web/packages/launcher/src/state/engineFloor.ts"))
+            .expect("read the launcher's engine floor");
+    assert!(
+        floor.contains("export const IOS_FLOOR = \"17.4\";"),
+        "the launcher's IOS_FLOOR must match the app's minimum"
     );
 }
 

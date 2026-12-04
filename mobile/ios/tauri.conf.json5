@@ -31,7 +31,7 @@
     "shortDescription": "Supercharged terminal emulator",
     "longDescription": "Chan is a supercharged terminal emulator: scriptable, multiplexed, the same locally and on remote machines, with workspaces for any directory.",
     "iOS": {
-      "minimumSystemVersion": "17.0",
+      "minimumSystemVersion": "17.4",
       "developmentTeam": "W73XV5CK3N"
     }
   }

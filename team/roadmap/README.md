@@ -104,7 +104,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phones skip the tunnel refresh][phonerefreshcall] | not started | build |
 | [phone release-build hardening][phonehardening] | not started | design |
-| [the Portal's old WebView][portalwebview] | not started | read |
+| [the Portal's old WebView][portalwebview] | built | device reading |
 | [Tauri init runs twice on Android][tauriinit] | not started | read |
 | [the handoff's account check][winhandoffsid] | not started | design |
 | [the document epoch][docepoch] | not started | design |
