@@ -10,21 +10,6 @@ vi.mock("./caretIndex");
 
 const socket = vi.hoisted(() => ({ ready: null as (() => void) | null }));
 
-vi.mock("../api/client", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../api/client")>();
-  return {
-    ...actual,
-    openWatchSocket: (_onEvent: unknown, _onStatus: unknown, onReady?: () => void) => {
-      socket.ready = onReady ?? null;
-      return Object.assign(() => {}, {
-        subscribeDir() {},
-        unsubscribeDir() {},
-        reportTransfers() {},
-      });
-    },
-  };
-});
-
 let client: typeof import("../api/client");
 let store: typeof import("./store.svelte");
 let tabs: typeof import("./tabs.svelte");
@@ -108,6 +93,17 @@ beforeEach(async () => {
   vi.resetModules();
   window.history.replaceState({}, "", `/?w=${W}`);
   client = await import("../api/client");
+  // Keep the real ApiError identity aligned with the freshly imported store.
+  vi.spyOn(client, "openWatchSocket").mockImplementation((_onEvent, _onStatus, onReady) => {
+    socket.ready = onReady ?? null;
+    return Object.assign(() => {}, {
+      subscribeDir() {},
+      unsubscribeDir() {},
+      reportTransfers() {},
+      probe() {},
+      close() {},
+    });
+  });
   store = await import("./store.svelte");
   tabs = await import("./tabs.svelte");
   fixtures = await import("../__tests__/tabs");
@@ -616,7 +612,7 @@ test("a discarded-window PUT refusal stops queued saves, retry and failed-close 
   expect(writes, "neither the queued save, a retry nor later changes may resurrect the blob").toHaveLength(1);
   expect(discards(), "the refused PUT wrote nothing and needs no compensating DELETE").toHaveLength(0);
   expect(store.__testReadLayoutReloadSnapshot(), "reload must not recover the discarded layout").toBeNull();
-  expect(store.ui.status).not.toContain("saving continues");
+  expect(store.ui.status ?? "").not.toContain("saving continues");
 });
 
 test.each([
