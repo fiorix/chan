@@ -80,6 +80,8 @@ mod util;
 mod window_bus;
 mod wireguard_connector;
 
+/// Console-free background helpers for the desktop and in-process server.
+pub use chan_library::background_command;
 pub use config::ServerConfig;
 /// The bounds of `terminal.background_opacity`, for an embedder that writes
 /// the file the way `chan config set` does and clamps as the settings route

@@ -784,7 +784,16 @@ mod tests {
         assert!(!production.contains("Command::new("));
         assert!(production.contains("crate::background_command(program)"));
         assert!(!production.contains("command_stdout(\"where\""));
-        assert!(!include_str!("platform.rs").contains("Command::new(\"where\")"));
+        let platform = include_str!("platform.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .unwrap()
+            .0;
+        let (before_macos, macos_and_after) = platform
+            .split_once("#[cfg(target_os = \"macos\")]\npub(super) fn process_cwd(")
+            .unwrap();
+        let (_, after_macos) = macos_and_after.split_once("\n}\n").unwrap();
+        assert!(!before_macos.contains("Command::new("));
+        assert!(!after_macos.contains("Command::new("));
     }
 
     #[cfg(windows)]
@@ -806,43 +815,84 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        let path = format!("\"{}\";{}", first.display(), second.display());
+        let quoted = format!("\"{}\";{}", first.display(), second.display());
+        let with_empty = format!(";{};;{};", first.display(), second.display());
+        for (path, extensions) in [
+            (Some(quoted.as_str()), Some(".CMD;.EXE")),
+            (Some(with_empty.as_str()), Some(".CMD;.EXE")),
+            (Some(r"..\Power Shell;..\other"), Some(".CMD;.EXE")),
+            (Some(quoted.as_str()), None),
+            (Some(quoted.as_str()), Some("")),
+            (None, Some(".CMD;.EXE")),
+        ] {
+            for name in ["pwsh", "pwsh.EXE"] {
+                let mut child = crate::background_command(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "terminal_sessions::shell_profiles::tests::shell_lookup_reference_child",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .current_dir(&cwd)
+                    .env("CHAN_TEST_SHELL_NAME", name);
+                if let Some(path) = path {
+                    child.env("PATH", path);
+                } else {
+                    child.env_remove("PATH");
+                }
+                if let Some(extensions) = extensions {
+                    child.env("PATHEXT", extensions);
+                } else {
+                    child.env_remove("PATHEXT");
+                }
+                let output = child.output().expect("run shell lookup reference child");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success(),
+                    "path={path:?}, extensions={extensions:?}, name={name}: {output:?}"
+                );
+                assert!(stdout.contains("1 passed"), "child did not run: {stdout}");
+                assert!(stdout.contains("direct shell lookup matches where"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "child of the shell lookup reference test"]
+    fn shell_lookup_reference_child() {
+        let name = std::env::var("CHAN_TEST_SHELL_NAME").expect("parent armed shell lookup");
         let where_exe = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
             .join("System32")
             .join("where.exe");
-        for (name, extensions) in [("pwsh", ".CMD;.EXE"), ("pwsh.EXE", ".CMD")] {
-            let output = crate::background_command(&where_exe)
-                .arg(name)
-                .current_dir(&cwd)
-                .env("PATH", &path)
-                .env("PATHEXT", extensions)
-                .output()
-                .expect("run reference lookup");
-            assert!(output.status.success(), "{output:?}");
-            let expected = [cwd.clone()]
-                .into_iter()
-                .chain(std::env::split_paths(&path));
-            let found = shell_paths_in(name, expected, extensions);
-            let listed: Vec<_> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from)
-                .collect();
-            // `where` uses the console codepage. The fixture's final two
-            // components are ASCII even if the user's temporary root is not.
-            let tail = |path: &PathBuf| {
-                path.components()
-                    .rev()
-                    .take(2)
-                    .map(|part| part.as_os_str().to_owned())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                found.iter().map(tail).collect::<Vec<_>>(),
-                listed.iter().map(tail).collect::<Vec<_>>()
-            );
-        }
+        let output = crate::background_command(&where_exe)
+            .arg(&name)
+            .output()
+            .expect("run reference lookup");
+        assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+        let found = windows_shell_paths(&name);
+        assert!(found.iter().all(|path| path.is_absolute()), "{found:?}");
+        let listed: Vec<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        // `where` uses the console codepage. The fixture's final two
+        // components are ASCII even if the user's temporary root is not.
+        let tail = |path: &PathBuf| {
+            path.components()
+                .rev()
+                .take(2)
+                .map(|part| part.as_os_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found.iter().map(tail).collect::<Vec<_>>(),
+            listed.iter().map(tail).collect::<Vec<_>>()
+        );
+        println!("direct shell lookup matches where");
     }
 
     fn profile(kind: ShellKind, args: &[&str]) -> ShellProfile {

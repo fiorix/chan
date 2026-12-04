@@ -1,6 +1,6 @@
 # Starting the Windows desktop opens console windows for where.exe
 
-Status: built on `v0138/win-where`; direct shell lookup and shared background-command suppression have Linux library tests and mutation proofs. Native Windows, server, desktop, full-gate, CI and independent review checks remain pending. The original symptom was seen in the v0.137.0 release smoke's screenshot on the Windows VM (PlatformA 342, 2026-12-03).
+Status: built on `v0138/win-where`; direct shell lookup and shared background-command suppression have Linux library tests and mutation proofs. Native Windows PATH/PATHEXT equivalence and console readings, server, desktop, full-gate, CI and independent re-review checks remain pending. The original symptom was seen in the v0.137.0 release smoke's screenshot on the Windows VM (PlatformA 342, 2026-12-03).
 
 ## What exists
 

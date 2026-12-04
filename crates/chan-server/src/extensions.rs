@@ -952,6 +952,7 @@ mod tests {
             .0;
         assert!(constructor.contains("chan_library::background_command(program)"));
         assert!(!constructor.contains("Command::new("));
+        assert!(!constructor.contains(".creation_flags("));
     }
 
     #[tokio::test(start_paused = true)]
