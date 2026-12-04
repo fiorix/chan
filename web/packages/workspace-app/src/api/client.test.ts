@@ -268,6 +268,24 @@ describe("the watch socket's window id and holder tag", () => {
     }
   });
 
+  test("redials as managed after a control window becomes an ordinary terminal", async () => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?lib=local&w=control-terminal-ds&kind=control");
+    const dialed = recordDials();
+    const watch = openWatchSocket(() => {});
+    try {
+      expect(query(dialed[0]).get("managed")).toBeNull();
+      window.history.replaceState(null, "", "/?lib=local&w=control-terminal-ds&kind=terminal");
+      dialed[0].close();
+      await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MIN_MS);
+      expect(dialed).toHaveLength(2);
+      expect(query(dialed[1]).get("managed")).toBe("local");
+      expect(query(dialed[1]).get("w")).toBe("control-terminal-ds");
+    } finally {
+      watch.close();
+    }
+  });
+
   test("dials with the id and the tag of the page's URL, and redials with both", () => {
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?t=token&w=w-1&h=tag_1");

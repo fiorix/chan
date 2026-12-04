@@ -593,8 +593,8 @@ export type WatchDrop = { reason: "deadline" | "closed"; lastFrameAt: number | n
 /// the shorter focused read deadline; all focused answered watchers ping fast.
 export type WatchOptions = {
   remote?: boolean;
-  /// Present only when the page URL explicitly names its library and window.
-  managedLibrary?: string;
+  /// Read on every dial because a control window can become an ordinary terminal.
+  managedLibrary?: () => string | null;
 };
 
 /// The heartbeat `pong` is liveness-only: the transport counts it against the
@@ -806,7 +806,7 @@ export function openWatch(
     // server counts a socket, not a page, and a redial is a new one.
     let path = withTokenQuery("/ws");
     const clientName = new URLSearchParams(window.location.search).get("client_name");
-    for (const [key, value] of [["w", windowId], ["h", holder], ["client_name", clientName], ["managed", options.managedLibrary]] as const) {
+    for (const [key, value] of [["w", windowId], ["h", holder], ["client_name", clientName], ["managed", options.managedLibrary?.()]] as const) {
       if (!value) continue;
       const sep = path.includes("?") ? "&" : "?";
       path = `${path}${sep}${key}=${encodeURIComponent(value)}`;

@@ -137,16 +137,22 @@ pub(super) mod test_support {
 mod tests {
     use super::*;
 
-    #[test]
-    fn managed_window_unavailable_and_malformed_are_not_discarded() {
+    async fn assert_unavailable(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "managed_window_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_window_unavailable_and_malformed_are_not_discarded() {
         let mut state = crate::state::test_support::make_test_state(false);
         assert!(!discarded(&state, None, Some("browser")).unwrap());
-        assert_eq!(
-            discarded(&state, Some("local"), Some("w"))
-                .unwrap_err()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_unavailable(*discarded(&state, Some("local"), Some("w")).unwrap_err()).await;
         for (library, window) in [("", Some("w")), ("local", None), ("local", Some(" "))] {
             assert_eq!(
                 discarded(&state, Some(library), window)
@@ -158,19 +164,9 @@ mod tests {
         let host = test_support::install(&mut state, |_, _, _| {
             Err(chan_library::Error::Config("unreadable registry".into()))
         });
-        assert_eq!(
-            discarded(&state, Some("local"), Some("w"))
-                .unwrap_err()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_unavailable(*discarded(&state, Some("local"), Some("w")).unwrap_err()).await;
         assert!(!discarded(&state, None, Some("legacy")).unwrap());
         drop(host);
-        assert_eq!(
-            discarded(&state, Some("local"), Some("w"))
-                .unwrap_err()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_unavailable(*discarded(&state, Some("local"), Some("w")).unwrap_err()).await;
     }
 }

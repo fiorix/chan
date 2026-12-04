@@ -920,6 +920,10 @@ mod tests {
                 assert_eq!(id, "live");
                 // Discard immediately after the successful read. Its receiver
                 // must already exist even though the upgraded pump has not run.
+                assert!(
+                    events.receiver_count() > 0,
+                    "watch must subscribe before reading managed membership"
+                );
                 events.send(r#"{"type":"window_command","window_id":"live","command":"window_discarded"}"#.into()).unwrap();
                 Ok(true)
             },

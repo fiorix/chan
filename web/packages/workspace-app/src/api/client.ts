@@ -2006,7 +2006,7 @@ export function openWatchSocket(
   const holder = holderTagOf(window.location.href) ?? undefined;
   const socket: WatchSocket = openWatch(onEvent, onStatus, onReady, sessionWindowId(), holder, connectionProbe, {
     ...options,
-    managedLibrary: managedWindowLibraryId() ?? undefined,
+    managedLibrary: managedWindowLibraryId,
   });
   const sub = (() => socket.close()) as WatchSubscription;
   sub.subscribeDir = (dir: WatchScopeDir) => socket.send({ type: "sub", dir });
