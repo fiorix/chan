@@ -34,6 +34,12 @@ use crate::gateway::GatewayAttempt;
 
 const RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long one recovery attempt waits on its gateway's tunnel refresh
+/// before reporting a retry; the refresh itself keeps running.
+#[cfg(not(test))]
+const REFRESH_WAIT: Duration = Duration::from_secs(12);
+#[cfg(test)]
+const REFRESH_WAIT: Duration = Duration::from_millis(300);
 const RECOVERY_COMMAND_COOLDOWN: Duration = Duration::from_secs(30);
 const LISTENER_RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -752,11 +758,16 @@ async fn recover_gateway<R: tauri::Runtime>(
         .get()
         .expect("recovery fabric exists");
     let mut delay = RECOVERY_INITIAL_BACKOFF;
+    #[cfg(test)]
+    if let Some(first) = *fabric.first_recovery_backoff.lock().unwrap() {
+        delay = first;
+    }
     let mut first_pending = true;
     loop {
         if cancel.is_cancelled() || fabric.resume_ticket() & !1 != ticket & !1 {
             break;
         }
+        let mut refresh_timed_out = false;
         let enabled = state.store.lock().unwrap().get().is_ok_and(|cfg| {
             cfg.gateways
                 .iter()
@@ -782,29 +793,17 @@ async fn recover_gateway<R: tauri::Runtime>(
             if let Some(refusal) = refusal {
                 return Err(refusal);
             }
-            if fabric.can_refresh_tunnels() {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
-                    result = tokio::time::timeout(Duration::from_secs(12), fabric.refresh_gateway(&id)) => {
-                        result.map_err(|_| "WireGuard: authenticated tunnel refresh timed out".to_string())??;
-                    }
-                }
-                if fabric.is_configured(&id) {
-                    // The tunnel driver ticks every 250 ms. Read its status after
-                    // two ticks so a refresh that loses its session is retried.
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
-                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
-                    }
-                    let (_, ingresses, refusal) = fabric.view(&id);
-                    if let Some(refusal) = refusal {
-                        return Err(refusal);
-                    }
-                    if ingresses.is_empty()
-                        || ingresses.iter().any(|ingress| ingress.status != "connected")
-                    {
-                        return Err("WireGuard: no connected session after foreground refresh".into());
-                    }
+            // The refresh's Ok is an authenticated answer through the
+            // tunnels' new sockets, so no status read follows it. A wait that
+            // times out or is cancelled leaves the refresh running for the
+            // next attempt to join. A cancel wins over an answer in the same
+            // poll, so a replaced job leaves the answer to its successor.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
+                result = fabric.refresh_gateway(&id, REFRESH_WAIT) => {
+                    refresh_timed_out = result == Err(crate::wireguard::RefreshError::TimedOut);
+                    result?
                 }
             }
             let current = fabric.resume_ticket();
@@ -828,39 +827,19 @@ async fn recover_gateway<R: tauri::Runtime>(
                 crate::gateway::resync_roster_polls(&app, &state);
                 crate::resync_rostered_devserver_polls(&state);
                 state.devserver_feed.ping_now();
-                let (_, ingresses, _) = fabric.view(&id);
-                if !fabric.can_refresh_tunnels()
-                    || !fabric.is_configured(&id)
-                    || (!ingresses.is_empty()
-                        && ingresses
-                            .iter()
-                            .all(|ingress| ingress.status == "connected"))
-                {
-                    if !cancel.is_cancelled() && fabric.resume_ticket() & 1 == 0 {
-                        crate::refresh_launcher(&app, &state);
-                        emit_recovery_state(
-                            &app,
-                            &state,
-                            RecoveryPhase::Ready,
-                            RecoveryImpact::Gateway(&id),
-                            None,
-                            false,
-                        );
-                    }
-                    tracing::info!(gateway = %id, "gateway foreground recovery ready");
-                    break;
-                }
                 if !cancel.is_cancelled() && fabric.resume_ticket() & 1 == 0 {
+                    crate::refresh_launcher(&app, &state);
                     emit_recovery_state(
                         &app,
                         &state,
-                        RecoveryPhase::Connecting,
+                        RecoveryPhase::Ready,
                         RecoveryImpact::Gateway(&id),
                         None,
                         false,
                     );
                 }
-                delay = Duration::from_secs(10);
+                tracing::info!(gateway = %id, "gateway foreground recovery ready");
+                break;
             }
             Err(error) => {
                 tracing::warn!(gateway = %id, %error, "gateway foreground recovery retry scheduled");
@@ -876,9 +855,21 @@ async fn recover_gateway<R: tauri::Runtime>(
                 }
             }
         }
+        // After a wait that timed out, a refresh that answers before or
+        // during the backoff ends it: the next attempt joins the answer
+        // instead of waiting out the delay. Any other failure keeps the
+        // whole backoff.
+        let answered = async {
+            if refresh_timed_out {
+                fabric.refresh_answered(&id).await;
+            } else {
+                futures::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(delay) => {}
+            () = answered => {}
         }
         delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
     }
@@ -2449,7 +2440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn simulated_absent_transport_operations_leave_the_page_live_after_wake() {
+    async fn an_absent_proxy_probe_leaves_the_page_live_after_wake() {
         use std::sync::atomic::Ordering;
 
         for launcher in [true, false] {
@@ -2460,7 +2451,6 @@ mod tests {
             let state = Arc::new(crate::AppState::with_store(store));
             let fabric = crate::wireguard::tests::fabric().await;
             fabric.probe_unavailable.store(true, Ordering::Release);
-            fabric.refresh_unavailable.store(true, Ordering::Release);
             state
                 .gateway_manager
                 .fabric
@@ -2502,26 +2492,26 @@ mod tests {
             assert!(!state.mobile_suspended.load(Ordering::Acquire));
             assert!(state.listeners_proved.load(Ordering::Acquire));
             assert!(!fabric.can_probe_proxy_listener());
-            assert!(!fabric.can_refresh_tunnels());
-            assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
-            assert_eq!(fabric.refresh_gateway("absent-operation").await, Ok(()));
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn simulated_absent_tunnel_refresh_does_not_require_a_handshake() {
-        assert_ready_without_refresh(false).await;
+    async fn a_wake_without_a_proxy_probe_is_ready_after_one_refresh() {
+        assert_ready_after_one_refresh(false).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn production_shape_proves_proxy_and_reports_ready_without_refresh() {
-        assert_ready_without_refresh(true).await;
+    async fn a_wake_with_a_proxy_probe_is_ready_after_one_refresh() {
+        assert_ready_after_one_refresh(true).await;
     }
 
+    /// A wake refreshes the gateway's tunnel once and reports ready on its
+    /// `Ok`, without reading the tunnel's status after it: the stand-in
+    /// refresh answers while the silent peer leaves the status unconnected.
     #[cfg(unix)]
-    async fn assert_ready_without_refresh(probe_available: bool) {
+    async fn assert_ready_after_one_refresh(probe_available: bool) {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::Ordering;
@@ -2536,9 +2526,7 @@ mod tests {
         fabric
             .probe_unavailable
             .store(!probe_available, Ordering::Release);
-        fabric.refresh_unavailable.store(true, Ordering::Release);
         assert_eq!(fabric.can_probe_proxy_listener(), probe_available);
-        assert!(!fabric.can_refresh_tunnels());
         state
             .gateway_manager
             .fabric
@@ -2612,10 +2600,10 @@ mod tests {
             }
         })
         .await
-        .expect("unchecked tunnel does not stall application recovery");
+        .expect("the refresh's Ok makes the gateway ready");
         assert_eq!(main.url().unwrap(), home);
         assert!(state.listeners_proved.load(Ordering::Acquire));
-        assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(fabric.refresh_calls.load(Ordering::Acquire), 1);
         assert!(fabric
             .view("gw-release-seam")
             .1
@@ -2794,12 +2782,15 @@ mod tests {
         let _ = holder.await;
     }
 
+    /// A direct devserver has no tunnel: recovering its page proves the
+    /// listeners and starts no gateway recovery, so nothing is refreshed,
+    /// while the launcher's recovery refreshes the same gateway once.
     #[cfg(unix)]
     #[tokio::test]
-    async fn gateway_recovery_retries_when_refresh_has_no_connected_session() {
+    async fn a_direct_devservers_page_recovers_without_a_tunnel_refresh() {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
-        use tauri::Listener;
+        use std::sync::atomic::Ordering;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
@@ -2823,8 +2814,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
-            "id":"gw-status",
-            "url":"https://status.example.test",
+            "id":"gw-beside-direct",
+            "url":"https://beside.example.test",
             "enabled":true,
         }))
         .unwrap();
@@ -2834,45 +2825,209 @@ mod tests {
             addresses: vec!["10.7.0.1".parse().unwrap()],
         }];
         gateway.wireguard_protection = crate::wireguard::prepare(&gateway).protection;
-        {
-            let mut guard = store.lock().unwrap();
-            let mut config = guard.get().unwrap();
-            config.gateways.push(gateway);
-            guard.save(&config).unwrap();
-        }
-        crate::wireguard::reconcile_saved(&state, "gw-status").unwrap();
+        let mut config = store.lock().unwrap().get().unwrap();
+        config.gateways.push(gateway);
+        store.lock().unwrap().save(&config).unwrap();
+        crate::wireguard::reconcile_saved(&state, "gw-beside-direct").unwrap();
         fabric.settled().await.unwrap();
-        assert!(fabric
-            .view("gw-status")
-            .1
-            .iter()
-            .any(|ingress| ingress.status != "connected"));
-
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
         let app = crate::runtime_capability::tests::mock_mobile_app();
+        let direct = "https://devbox.example.test";
+        let main =
+            crate::runtime_capability::tests::window_at(&app, "main", &format!("{direct}/notes"));
+        *state.last_remote_origin.lock().unwrap() = Some((direct.into(), "direct-1".into()));
         app.manage(Arc::clone(&state));
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.listen("mobile-recovery-state", move |event| {
-            let _ =
-                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
-        });
-        start_wireguard_recovery(app.handle(), &state, Some(fabric.resume_ticket())).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let event = events_rx.recv().await.unwrap();
-                if event["gatewayId"] == "gw-status" {
-                    break event;
-                }
+
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            mobile_recover_connection(app.handle().clone(), main.clone(), app.state()),
+        )
+        .await
+        .expect("a direct page's recovery answers");
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(state.recovery_jobs.lock().unwrap().is_empty());
+        assert_eq!(fabric.refresh_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(fabric.refresh_calls.load(Ordering::Acquire), 0);
+
+        main.navigate(mobile_launcher_url(&state).unwrap()).unwrap();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            mobile_recover_connection(app.handle().clone(), main.clone(), app.state()),
+        )
+        .await
+        .expect("the launcher's recovery answers");
+        assert!(answer.is_ok(), "{answer:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fabric.refresh_calls.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("gateway must report its first status");
-        assert_eq!(event["phase"], "retrying");
-        assert!(event["error"]
-            .as_str()
-            .unwrap()
-            .contains("no connected session"));
-        assert!(event["sequence"].as_u64().unwrap() > 0);
+        .expect("the launcher's recovery refreshes the gateway");
+        assert_eq!(fabric.refresh_calls.load(Ordering::Acquire), 1);
         state.cancel_recovery_jobs();
+    }
+
+    /// A gateway recovery whose first attempt timed out on a held refresh,
+    /// now in a 30 s backoff.
+    #[cfg(unix)]
+    struct HeldRecovery {
+        _dir: tempfile::TempDir,
+        _app: tauri::App<tauri::test::MockRuntime>,
+        state: Arc<crate::AppState>,
+        fabric: Arc<crate::wireguard::Fabric>,
+        gate: Arc<tokio::sync::Semaphore>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl HeldRecovery {
+        fn calls(&self) -> u64 {
+            self.fabric
+                .refresh_calls
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn attempts(&self) -> u64 {
+            self.fabric
+                .refresh_attempts
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn finished(&self) -> bool {
+            self.finished.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[cfg(unix)]
+    async fn held_recovery() -> HeldRecovery {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *fabric.refresh_gate.lock().unwrap() = Arc::clone(&gate);
+        *fabric.first_recovery_backoff.lock().unwrap() = Some(Duration::from_secs(30));
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let conf = dir.path().join("gw.conf");
+        let private = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let peer = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        std::fs::write(
+            &conf,
+            format!("[Interface]\nPrivateKey = {private}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {peer}\nEndpoint = 127.0.0.1:9\nAllowedIPs = 10.7.0.0/24\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut gateway: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id":"gw-join",
+            "url":"https://join.example.test",
+            "enabled":true,
+        }))
+        .unwrap();
+        gateway.wireguard = Some(conf);
+        gateway.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.p1.localtest.me".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        gateway.wireguard_protection = crate::wireguard::prepare(&gateway).protection;
+        let mut config = store.lock().unwrap().get().unwrap();
+        config.gateways.push(gateway);
+        store.lock().unwrap().save(&config).unwrap();
+        crate::wireguard::reconcile_saved(&state, "gw-join").unwrap();
+        fabric.settled().await.unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        start_wireguard_recovery(app.handle(), &state, Some(fabric.resume_ticket())).unwrap();
+        let (mut first, finished) = {
+            let jobs = state.recovery_jobs.lock().unwrap();
+            let job = jobs.get("gw-join").expect("a recovery job for the gateway");
+            (job.first.clone(), Arc::clone(&job.finished))
+        };
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(answer) = first.borrow_and_update().clone() {
+                    break answer;
+                }
+                first.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the first attempt answers after its wait");
+        assert!(first.unwrap_err().contains("timed out"));
+        let held = HeldRecovery {
+            _dir: dir,
+            _app: app,
+            state,
+            fabric,
+            gate,
+            finished,
+        };
+        assert_eq!(held.calls(), 1);
+        assert!(!held.finished());
+        held
+    }
+
+    /// An attempt that times out on a refresh leaves it running; when it
+    /// answers during the backoff, the next attempt joins the answer at once
+    /// and the gateway is ready after one tunnel refresh.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_joins_its_refresh_and_is_ready_when_it_answers() {
+        let held = held_recovery().await;
+        held.gate.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !held.finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the gateway is ready once its refresh answers, not after the backoff");
+        assert_eq!(held.calls(), 1);
+        assert_eq!(held.attempts(), 2);
+        held.state.cancel_recovery_jobs();
+    }
+
+    /// An answer ends the backoff only after a wait that timed out: an
+    /// attempt that fails before its refresh keeps the whole backoff, though
+    /// the answer is still kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovery_failing_before_its_refresh_keeps_its_backoff() {
+        let held = held_recovery().await;
+        held.fabric
+            .fail_refresh
+            .store(true, std::sync::atomic::Ordering::Release);
+        held.gate.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while held.attempts() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the answer ends the first backoff");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(held.attempts(), 2, "a failed attempt skipped its backoff");
+        assert!(!held.finished());
+        held.state.cancel_recovery_jobs();
     }
 
     #[cfg(unix)]

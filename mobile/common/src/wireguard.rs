@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use chan_wireguard::{ConnectProxy, HostRoute, ProtectedDestinations, ProxyRoute, Tunnel};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -392,11 +393,60 @@ fn next_ingress_instance() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+type RefreshResult = Shared<BoxFuture<'static, Result<(), String>>>;
+
+/// Why a gateway's tunnel refresh did not end ready.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RefreshError {
+    /// The wait ended with no ingress answered; the refreshes keep running.
+    TimedOut,
+    Failed(String),
+}
+
+impl std::fmt::Display for RefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("WireGuard: authenticated tunnel refresh timed out"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<RefreshError> for String {
+    fn from(error: RefreshError) -> Self {
+        error.to_string()
+    }
+}
+
+/// A tunnel refresh of this foreground period, shared by every recovery
+/// that waits on it. A waiter that gives up leaves it running, so the next
+/// waiter joins it instead of restarting the tunnel's handshake; an answer
+/// is kept until its gateway's refresh succeeds, and a background aborts
+/// it.
+#[derive(Clone)]
+struct InflightRefresh {
+    result: RefreshResult,
+    task: tokio::task::AbortHandle,
+    /// Still running when its gateway's refresh succeeded without it. A
+    /// later answer then belongs to no recovery and is not reused; a
+    /// recovery that joins it while it runs claims it again.
+    superseded: bool,
+}
+
+impl InflightRefresh {
+    /// The refresh's answer once it has ended, whether or not a waiter has
+    /// seen it yet.
+    fn answer(&self) -> Option<Result<(), String>> {
+        self.result.clone().now_or_never()
+    }
+}
+
 #[derive(Clone)]
 struct Ingress {
     id: String,
     fingerprint: [u8; 32],
     route: ProxyRoute,
+    refresh: Option<InflightRefresh>,
     #[cfg(test)]
     instance: u64,
     #[cfg(test)]
@@ -444,8 +494,21 @@ pub(crate) struct Fabric {
     pub(crate) fail_refresh: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) probe_unavailable: std::sync::atomic::AtomicBool,
+    /// Tunnel refreshes started, each one call to a tunnel.
     #[cfg(test)]
-    pub(crate) refresh_unavailable: std::sync::atomic::AtomicBool,
+    pub(crate) refresh_calls: AtomicU64,
+    /// Run the tunnel's own refresh instead of the stand-in.
+    #[cfg(test)]
+    pub(crate) real_refresh: std::sync::atomic::AtomicBool,
+    /// The stand-in refresh answers once this gate opens or closes.
+    #[cfg(test)]
+    pub(crate) refresh_gate: Mutex<Arc<tokio::sync::Semaphore>>,
+    /// The stand-in refresh answers `Err` instead of `Ok`.
+    #[cfg(test)]
+    pub(crate) refresh_fails: std::sync::atomic::AtomicBool,
+    /// A gateway recovery's first backoff, in place of the production one.
+    #[cfg(test)]
+    pub(crate) first_recovery_backoff: Mutex<Option<Duration>>,
     #[cfg(test)]
     pub(crate) on_suspend: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -473,7 +536,19 @@ impl Fabric {
             #[cfg(test)]
             probe_unavailable: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            refresh_unavailable: std::sync::atomic::AtomicBool::new(false),
+            refresh_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            real_refresh: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refresh_gate: Mutex::new({
+                let open = tokio::sync::Semaphore::new(0);
+                open.close();
+                Arc::new(open)
+            }),
+            #[cfg(test)]
+            refresh_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            first_recovery_backoff: Mutex::new(None),
             #[cfg(test)]
             on_suspend: Mutex::new(None),
             #[cfg(test)]
@@ -676,6 +751,7 @@ impl Fabric {
                                 tunnel,
                                 hosts: next.hosts,
                             },
+                            refresh: None,
                             #[cfg(test)]
                             instance: next_ingress_instance(),
                             #[cfg(test)]
@@ -749,6 +825,12 @@ impl Fabric {
         let mut policy = self.policy.lock().unwrap();
         for row in policy.rows.values_mut() {
             row.suspended = true;
+            // A refresh left waiting would hold the tunnel's next one behind it.
+            for ingress in &mut row.routes {
+                if let Some(refresh) = ingress.refresh.take() {
+                    refresh.task.abort();
+                }
+            }
         }
         self.lifecycle
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
@@ -797,46 +879,187 @@ impl Fabric {
             .is_some_and(|row| row.configured)
     }
 
-    /// Refresh every ingress in parallel without discarding live streams
-    /// when the tunnel owner exposes an authenticated refresh operation.
-    pub(crate) async fn refresh_gateway(&self, id: &str) -> Result<(), String> {
-        if !self.can_refresh_tunnels() {
-            return Ok(());
-        }
+    /// Refresh every ingress of a gateway in parallel without discarding
+    /// live streams. `Ok` when every ingress's tunnel answered, through its
+    /// new sockets, a handshake the refresh sent or adopted, or when `wait`
+    /// ends with at least one answered and none failed; the others keep
+    /// refreshing, and a later recovery joins them. A gateway without
+    /// WireGuard answers `Ok` at once. Refused while the app is in the
+    /// background.
+    pub(crate) async fn refresh_gateway(
+        &self,
+        id: &str,
+        wait: Duration,
+    ) -> Result<(), RefreshError> {
+        let failed = |error: &str| RefreshError::Failed(error.into());
         #[cfg(test)]
         {
             self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
             if self.fail_refresh.load(Ordering::Relaxed) {
-                return Err("WireGuard: test refresh failed".into());
+                return Err(failed("WireGuard: test refresh failed"));
             }
         }
-        let tunnels = {
-            let policy = self.policy.lock().unwrap();
+        let refreshes = {
+            let mut policy = self.policy.lock().unwrap();
+            // `suspend` moves the lifecycle under this lock.
+            if self.lifecycle.load(Ordering::Acquire) & 1 != 0 {
+                return Err(failed(
+                    "WireGuard: no tunnel refresh while the app is in the background",
+                ));
+            }
             let row = policy
                 .rows
-                .get(id)
-                .ok_or("WireGuard: gateway route is missing")?;
+                .get_mut(id)
+                .ok_or_else(|| failed("WireGuard: gateway route is missing"))?;
             if !row.configured {
                 return Ok(());
             }
             if row.routes.is_empty() {
-                return Err("WireGuard: no active ingress to refresh".into());
+                return Err(failed("WireGuard: no active ingress to refresh"));
             }
             row.routes
-                .iter()
-                .map(|ingress| ingress.route.tunnel.clone())
+                .iter_mut()
+                .map(|ingress| self.join_refresh(ingress))
                 .collect::<Vec<_>>()
         };
-        futures::future::try_join_all(tunnels.into_iter().map(refresh_tunnel)).await?;
-        tracing::info!(gateway = %id, "gateway ingress refresh authenticated");
+        let total = refreshes.len();
+        let mut answers = refreshes
+            .into_iter()
+            .collect::<futures::stream::FuturesUnordered<_>>();
+        let deadline = tokio::time::sleep(wait);
+        tokio::pin!(deadline);
+        let mut answered = 0;
+        loop {
+            // Answers first: an answer ready at the deadline counts.
+            tokio::select! {
+                biased;
+                answer = futures::StreamExt::next(&mut answers) => match answer {
+                    Some(Ok(())) => answered += 1,
+                    Some(Err(error)) => return Err(RefreshError::Failed(error)),
+                    None => break,
+                },
+                () = &mut deadline => {
+                    if answered == 0 {
+                        return Err(RefreshError::TimedOut);
+                    }
+                    tracing::warn!(gateway = %id, answered, total, "gateway refresh answered by some ingresses; the rest keep refreshing");
+                    break;
+                }
+            }
+        }
+        self.release_refreshes(id);
+        tracing::info!(gateway = %id, answered, total, "gateway ingress refresh authenticated");
         Ok(())
     }
 
-    pub(crate) fn can_refresh_tunnels(&self) -> bool {
+    /// Resolves once the gateway has a refresh answered for the next
+    /// attempt to join and none failed; at once when one already is. A
+    /// failed refresh leaves it pending, so a retry keeps its backoff. A
+    /// superseded refresh is no recovery's, and does not count.
+    pub(crate) async fn refresh_answered(&self, id: &str) {
+        loop {
+            let refreshes = self
+                .policy
+                .lock()
+                .unwrap()
+                .rows
+                .get(id)
+                .map(|row| {
+                    row.routes
+                        .iter()
+                        .filter_map(|ingress| ingress.refresh.clone())
+                        .filter(|refresh| !refresh.superseded)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let answers = refreshes
+                .iter()
+                .map(InflightRefresh::answer)
+                .collect::<Vec<_>>();
+            if answers.iter().any(|answer| matches!(answer, Some(Err(_)))) {
+                return futures::future::pending().await;
+            }
+            if answers.iter().any(Option::is_some) {
+                return;
+            }
+            if refreshes.is_empty() {
+                return futures::future::pending().await;
+            }
+            let _ =
+                futures::future::select_all(refreshes.into_iter().map(|refresh| refresh.result))
+                    .await;
+        }
+    }
+
+    /// The ingress's refresh: the one running, or the one answered for a
+    /// recovery of this foreground period; a new one when there is none, it
+    /// failed, or its answer came after it was superseded.
+    fn join_refresh(&self, ingress: &mut Ingress) -> RefreshResult {
+        if let Some(current) = &mut ingress.refresh {
+            match current.answer() {
+                None => {
+                    current.superseded = false;
+                    return current.result.clone();
+                }
+                Some(Ok(())) if !current.superseded => return current.result.clone(),
+                Some(_) => {}
+            }
+        }
+        let task = self
+            .runtime
+            .spawn(self.start_refresh(ingress.route.tunnel.clone()));
+        let abort = task.abort_handle();
+        let result = async move {
+            task.await
+                .unwrap_or_else(|error| Err(format!("WireGuard: tunnel refresh stopped: {error}")))
+        }
+        .boxed()
+        .shared();
+        ingress.refresh = Some(InflightRefresh {
+            result: result.clone(),
+            task: abort,
+            superseded: false,
+        });
+        result
+    }
+
+    /// Once the gateway's refresh succeeded, forget its answered refreshes,
+    /// so the next recovery refreshes again, and mark the running ones
+    /// superseded: a later recovery joins them, but their answers are not
+    /// kept for it.
+    fn release_refreshes(&self, id: &str) {
+        if let Some(row) = self.policy.lock().unwrap().rows.get_mut(id) {
+            for ingress in &mut row.routes {
+                let Some(refresh) = &mut ingress.refresh else {
+                    continue;
+                };
+                if refresh.answer().is_some() {
+                    ingress.refresh = None;
+                } else {
+                    refresh.superseded = true;
+                }
+            }
+        }
+    }
+
+    fn start_refresh(&self, tunnel: Tunnel) -> BoxFuture<'static, Result<(), String>> {
         #[cfg(test)]
-        return !self.refresh_unavailable.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        false
+        {
+            self.refresh_calls.fetch_add(1, Ordering::AcqRel);
+            if !self.real_refresh.load(Ordering::Acquire) {
+                let gate = Arc::clone(&self.refresh_gate.lock().unwrap());
+                let fails = self.refresh_fails.load(Ordering::Acquire);
+                return async move {
+                    let _ = gate.acquire().await;
+                    if fails {
+                        return Err("WireGuard: test tunnel refresh failed".into());
+                    }
+                    Ok(())
+                }
+                .boxed();
+            }
+        }
+        refresh_tunnel(tunnel).boxed()
     }
 
     pub(crate) fn require_destination(&self, id: &str, origin: &str) -> Result<(), String> {
@@ -1263,17 +1486,14 @@ fn parse_public_key(value: &str) -> Result<chan_wireguard::x25519::PublicKey, ()
     Ok(chan_wireguard::x25519::PublicKey::from(bytes))
 }
 
+async fn refresh_tunnel(tunnel: Tunnel) -> Result<(), String> {
+    tunnel
+        .refresh()
+        .await
+        .map_err(|error| format!("WireGuard: authenticated tunnel refresh failed: {error}"))
+}
+
 /// Persist newly validated policy before admitting its destinations.
-#[cfg(test)]
-async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(test))]
-async fn refresh_tunnel(_tunnel: Tunnel) -> Result<(), String> {
-    Ok(())
-}
-
 pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), String> {
     let Some(fabric) = state.gateway_manager.fabric.get() else {
         return Ok(());
@@ -2215,6 +2435,357 @@ pub(crate) mod tests {
             "ok"
         );
         assert_eq!(fabric.view(&gw.id).0.as_deref(), Some("connected"));
+    }
+
+    /// A gateway whose one ingress is the silent peer at 127.0.0.1:9.
+    async fn silent_gateway(fabric: &Fabric, dir: &std::path::Path) -> Gateway {
+        let gw = manual(dir);
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+        gw
+    }
+
+    /// Hold the stand-in refresh until the returned gate closes.
+    fn hold_refreshes(fabric: &Fabric) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *fabric.refresh_gate.lock().unwrap() = Arc::clone(&gate);
+        gate
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    const LONG_WAIT: Duration = Duration::from_secs(10);
+
+    fn spawn_refresh(
+        fabric: &Arc<Fabric>,
+        id: &str,
+    ) -> tokio::task::JoinHandle<Result<(), RefreshError>> {
+        let fabric = Arc::clone(fabric);
+        let id = id.to_string();
+        tokio::spawn(async move { fabric.refresh_gateway(&id, LONG_WAIT).await })
+    }
+
+    fn calls(fabric: &Fabric) -> u64 {
+        fabric.refresh_calls.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_of_a_gateway_share_one_tunnel_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = fabric().await;
+        let gw = silent_gateway(&fabric, dir.path()).await;
+        let gate = hold_refreshes(&fabric);
+        let first = spawn_refresh(&fabric, &gw.id);
+        let second = spawn_refresh(&fabric, &gw.id);
+        wait_until("both refreshes joined", || {
+            fabric.refresh_attempts.load(Ordering::Acquire) == 2
+        })
+        .await;
+        assert_eq!(calls(&fabric), 1);
+        gate.close();
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert_eq!(second.await.unwrap(), Ok(()));
+        assert_eq!(calls(&fabric), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_outlives_a_waiter_that_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = fabric().await;
+        let gw = silent_gateway(&fabric, dir.path()).await;
+        let gate = hold_refreshes(&fabric);
+        assert_eq!(
+            fabric
+                .refresh_gateway(&gw.id, Duration::from_millis(50))
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+        assert_eq!(calls(&fabric), 1);
+
+        // Every retry reconciles first; the kept ingress keeps its refresh.
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        let retry = spawn_refresh(&fabric, &gw.id);
+        wait_until("the retry joined", || {
+            fabric.refresh_attempts.load(Ordering::Acquire) == 2
+        })
+        .await;
+        assert_eq!(calls(&fabric), 1);
+        gate.close();
+        assert_eq!(retry.await.unwrap(), Ok(()));
+        assert_eq!(calls(&fabric), 1);
+
+        // The gateway's refresh succeeded: the next recovery refreshes again.
+        assert_eq!(fabric.refresh_gateway(&gw.id, LONG_WAIT).await, Ok(()));
+        assert_eq!(calls(&fabric), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_no_one_waited_for_is_kept_for_the_next_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = fabric().await;
+        let gw = silent_gateway(&fabric, dir.path()).await;
+        let gate = hold_refreshes(&fabric);
+        assert!(fabric
+            .refresh_gateway(&gw.id, Duration::from_millis(50))
+            .await
+            .is_err());
+        let answered = fabric.refresh_answered(&gw.id);
+        gate.close();
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("the refresh in flight reports its end");
+
+        assert_eq!(
+            fabric
+                .refresh_gateway(&gw.id, Duration::from_millis(50))
+                .await,
+            Ok(())
+        );
+        assert_eq!(calls(&fabric), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fabric.refresh_answered(&gw.id))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_drops_the_refresh_in_flight_and_refuses_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = fabric().await;
+        let gw = silent_gateway(&fabric, dir.path()).await;
+        let gate = hold_refreshes(&fabric);
+        let waiting = spawn_refresh(&fabric, &gw.id);
+        wait_until("the refresh started", || calls(&fabric) == 1).await;
+        fabric.suspend();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("a background stops the refresh's waiter")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(stopped.contains("tunnel refresh stopped"), "{stopped}");
+
+        let refused = fabric
+            .refresh_gateway(&gw.id, LONG_WAIT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("background"), "{refused}");
+        assert_eq!(calls(&fabric), 1);
+
+        assert!(fabric.resume(fabric.resume_ticket()));
+        let next = spawn_refresh(&fabric, &gw.id);
+        wait_until("the next foreground refreshes again", || {
+            calls(&fabric) == 2
+        })
+        .await;
+        gate.close();
+        assert_eq!(next.await.unwrap(), Ok(()));
+    }
+
+    /// The phone's refresh is the tunnel's own: it answers once the peer
+    /// does, and keeps waiting while the peer is silent.
+    #[tokio::test]
+    async fn the_gateway_refresh_waits_for_the_peer_to_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (client_secret, client_public) = generate_secret();
+        let peer = start_loopback_peer(&client_public, "ok").await;
+        let conf = dir.path().join("live.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "[Interface]\nPrivateKey = {}\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = 10.7.0.1/32\n",
+                base64::engine::general_purpose::STANDARD.encode(client_secret.to_bytes()),
+                peer.public_key,
+                peer.endpoint
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut live = gateway();
+        live.wireguard = Some(conf);
+        live.wireguard_hosts = vec![crate::config::WireguardHost {
+            name: "*.private.example.test".into(),
+            addresses: vec!["10.7.0.1".parse().unwrap()],
+        }];
+        let answered = fabric().await;
+        answered.real_refresh.store(true, Ordering::Release);
+        answered.reconcile(&live, prepare(&live)).unwrap();
+        answered.settled().await.unwrap();
+        assert_eq!(answered.refresh_gateway(&live.id, LONG_WAIT).await, Ok(()));
+
+        let silent = fabric().await;
+        silent.real_refresh.store(true, Ordering::Release);
+        let gw = silent_gateway(&silent, dir.path()).await;
+        assert_eq!(
+            silent.refresh_gateway(&gw.id, Duration::from_secs(1)).await,
+            Err(RefreshError::TimedOut)
+        );
+        assert_eq!(calls(&answered), 1);
+        assert_eq!(calls(&silent), 1);
+    }
+
+    /// With several ingresses, the gateway's refresh succeeds once its wait
+    /// ends with one answered and none failed. The silent ingress keeps its
+    /// refresh for the next call to join; the answered one refreshes again.
+    #[tokio::test]
+    async fn a_silent_ingress_does_not_hold_back_its_answered_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::wireguard_keys::generate(dir.path(), "gw-two").unwrap();
+        let p1 = start_loopback_peer(&key.public_key, "p1").await;
+        let p2 = start_loopback_peer(&key.public_key, "p2").await;
+        let gw = enrolled_gateway_with_peers("gw-two", &key, &[("p1", &p1), ("p2", &p2)]);
+        drop(p2);
+        let fabric = fabric().await;
+        fabric.real_refresh.store(true, Ordering::Release);
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+        let short = Duration::from_millis(50);
+
+        // The live ingress answers within the handshake floor; each short
+        // wait until then joins the same two refreshes.
+        tokio::time::timeout(LONG_WAIT, async {
+            while let Err(error) = fabric.refresh_gateway(&gw.id, short).await {
+                assert_eq!(error, RefreshError::TimedOut);
+            }
+        })
+        .await
+        .expect("the gateway is ready once its live ingress answers");
+        assert_eq!(calls(&fabric), 2);
+
+        // The answer was used: the live ingress refreshes again, the silent
+        // one is still on its first refresh.
+        let _ = fabric.refresh_gateway(&gw.id, short).await;
+        assert_eq!(calls(&fabric), 3);
+    }
+
+    /// A failed refresh is no answer: a retry keeps its backoff, and the
+    /// next attempt starts that refresh again.
+    #[tokio::test]
+    async fn a_failed_refresh_is_not_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric = fabric().await;
+        let gw = silent_gateway(&fabric, dir.path()).await;
+        fabric.refresh_fails.store(true, Ordering::Release);
+        let failed = fabric
+            .refresh_gateway(&gw.id, LONG_WAIT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("test tunnel refresh failed"), "{failed}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fabric.refresh_answered(&gw.id))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls(&fabric), 1);
+        fabric.refresh_fails.store(false, Ordering::Release);
+        assert_eq!(fabric.refresh_gateway(&gw.id, LONG_WAIT).await, Ok(()));
+        assert_eq!(calls(&fabric), 2);
+    }
+
+    /// Answer the ingress's refresh at once, as its peer would.
+    fn answer_now(fabric: &Fabric, gateway: &str, ingress: &str) {
+        let result = futures::future::ready(Ok(())).boxed().shared();
+        let mut policy = fabric.policy.lock().unwrap();
+        let route = policy
+            .rows
+            .get_mut(gateway)
+            .unwrap()
+            .routes
+            .iter_mut()
+            .find(|route| route.id == ingress)
+            .unwrap();
+        if let Some(old) = route.refresh.take() {
+            old.task.abort();
+        }
+        route.refresh = Some(InflightRefresh {
+            result,
+            task: tokio::spawn(async {}).abort_handle(),
+            superseded: false,
+        });
+    }
+
+    /// A gateway of two ingresses whose refresh just succeeded with p1
+    /// answered and p2's refresh still held.
+    async fn partly_ready(
+        id: &'static str,
+        dir: &std::path::Path,
+    ) -> (
+        Arc<Fabric>,
+        Gateway,
+        Arc<tokio::sync::Semaphore>,
+        [LoopbackPeer; 2],
+    ) {
+        let key = crate::wireguard_keys::generate(dir, id).unwrap();
+        let p1 = start_loopback_peer(&key.public_key, "p1").await;
+        let p2 = start_loopback_peer(&key.public_key, "p2").await;
+        let gw = enrolled_gateway_with_peers(id, &key, &[("p1", &p1), ("p2", &p2)]);
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+        let gate = hold_refreshes(&fabric);
+        let short = Duration::from_millis(50);
+        assert_eq!(
+            fabric.refresh_gateway(&gw.id, short).await,
+            Err(RefreshError::TimedOut)
+        );
+        answer_now(&fabric, &gw.id, &format!("{id}/p1"));
+        assert_eq!(fabric.refresh_gateway(&gw.id, short).await, Ok(()));
+        assert_eq!(calls(&fabric), 2);
+        (fabric, gw, gate, [p1, p2])
+    }
+
+    /// After a ready with one ingress silent, that ingress's later answer
+    /// belongs to no recovery: the next one refreshes both ingresses.
+    #[tokio::test]
+    async fn an_answer_after_a_partial_ready_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fabric, gw, gate, _peers) = partly_ready("gw-late", dir.path()).await;
+        let answered =
+            || tokio::time::timeout(Duration::from_millis(50), fabric.refresh_answered(&gw.id));
+        assert!(answered().await.is_err());
+        gate.close();
+        wait_until("the superseded refresh ends", || {
+            fabric.policy.lock().unwrap().rows[&gw.id].routes[1]
+                .refresh
+                .as_ref()
+                .is_some_and(|refresh| refresh.answer().is_some())
+        })
+        .await;
+        assert!(answered().await.is_err());
+        assert_eq!(fabric.refresh_gateway(&gw.id, LONG_WAIT).await, Ok(()));
+        assert_eq!(calls(&fabric), 4);
+    }
+
+    /// A recovery that joins a superseded refresh while it runs claims it:
+    /// its answer then serves the recovery's next attempt.
+    #[tokio::test]
+    async fn a_recovery_that_joins_a_superseded_refresh_keeps_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fabric, gw, gate, _peers) = partly_ready("gw-claim", dir.path()).await;
+        let short = Duration::from_millis(50);
+        assert_eq!(
+            fabric.refresh_gateway(&gw.id, short).await,
+            Err(RefreshError::TimedOut)
+        );
+        assert_eq!(calls(&fabric), 3);
+        gate.close();
+        tokio::time::timeout(Duration::from_secs(5), fabric.refresh_answered(&gw.id))
+            .await
+            .expect("both refreshes answer");
+        assert_eq!(fabric.refresh_gateway(&gw.id, short).await, Ok(()));
+        assert_eq!(calls(&fabric), 3);
     }
 
     #[tokio::test]
