@@ -1850,9 +1850,9 @@ refuses its own ports, and it keeps every port from 49152 up that a
 tunnel used away from its own pages: past 1024 of those it refuses a
 new one, so ask for a lower port, or 0. Its pane menu lists this
 devserver's tunnels under Tunnels; a row opens the page in the app's
-in-app browser view. When this window is open on a desktop as well,
-the phone app waits about 1.5 seconds before it answers, and leaves
-the tunnel to a desktop that took it.
+in-app browser view. The phone app waits about 1.5 seconds before it
+answers, so a desktop showing this window normally takes the tunnel
+first.
 "#;
 
 /// `cs tunnel` examples, side effects, and caveats.

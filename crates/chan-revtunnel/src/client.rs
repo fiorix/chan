@@ -136,26 +136,40 @@ impl TunnelHandle {
 /// Why a dial of a tunnel's control socket, or what follows it, failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
-    /// The devserver answered the dial with 409, another app holds the
-    /// tunnel, or with 404, the tunnel has ended. Another app answered, so
-    /// there is nothing left to report.
-    AnsweredElsewhere(u16),
+    /// A directly attached devserver answered the dial with 409: another app
+    /// holds the tunnel.
+    Taken,
+    /// A directly attached devserver answered the dial with 404: the tunnel
+    /// has ended, because the app that held it refused it or `cs tunnel`
+    /// stopped waiting.
+    Ended,
     /// Any other failure, as text.
     Failed(String),
+}
+
+impl ControlError {
+    /// Whether the tunnel no longer waits for this app, which then has
+    /// nothing to report: another app holds it, or it has ended.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Self::Taken | Self::Ended)
+    }
 }
 
 impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AnsweredElsewhere(status) => write!(
-                f,
-                "connect tunnel control socket: another app holds the tunnel or it has ended \
-                 (HTTP {status})"
+            Self::Taken => f.write_str(
+                "connect tunnel control socket: another app holds the tunnel (HTTP 409)",
             ),
+            Self::Ended => {
+                f.write_str("connect tunnel control socket: the tunnel has ended (HTTP 404)")
+            }
             Self::Failed(message) => f.write_str(message),
         }
     }
 }
+
+impl std::error::Error for ControlError {}
 
 impl From<String> for ControlError {
     fn from(message: String) -> Self {
@@ -163,18 +177,12 @@ impl From<String> for ControlError {
     }
 }
 
-impl From<ControlError> for String {
-    fn from(error: ControlError) -> Self {
-        error.to_string()
-    }
-}
-
 /// Refuse a tunnel without binding anything: dial the control socket and send
 /// `message` as its `Failed` frame, so the blocked `cs tunnel` prints the
 /// reason instead of waiting out its ready timeout. An unreachable devserver
-/// is an error, as it is for [`open`], and a devserver that answers that
-/// another app holds the tunnel or that it has ended is
-/// [`ControlError::AnsweredElsewhere`].
+/// is an error, as it is for [`open`], and a directly attached devserver
+/// that answers that another app holds the tunnel or that it has ended is
+/// [`ControlError::Taken`] or [`ControlError::Ended`].
 pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), ControlError> {
     let mut control = dial_control(&cfg).await?;
     let sent = send_frame(
@@ -198,13 +206,23 @@ async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, ControlError> {
         cfg.tunnel_id
     );
     let request = build_request(cfg, &control_url)?;
-    let (control, _) = dial(cfg, request).await.map_err(|e| match &e {
-        tokio_tungstenite::tungstenite::Error::Http(response)
-            if matches!(response.status().as_u16(), 404 | 409) =>
-        {
-            ControlError::AnsweredElsewhere(response.status().as_u16())
+    // A directly attached devserver's 409 and 404 are its tunnel registry's
+    // answers. A gateway answers the upgrade itself and closes on any
+    // devserver refusal, and a status it answers is its own (an expired
+    // session's 404), so a dial through one reads every status as a failure.
+    let direct = cfg.cookie.is_none();
+    let (control, _) = dial(cfg, request).await.map_err(|e| {
+        let status = match &e {
+            tokio_tungstenite::tungstenite::Error::Http(response) if direct => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        };
+        match status {
+            Some(409) => ControlError::Taken,
+            Some(404) => ControlError::Ended,
+            _ => ControlError::Failed(format!("connect tunnel control socket: {e}")),
         }
-        _ => ControlError::Failed(format!("connect tunnel control socket: {e}")),
     })?;
     Ok(control)
 }
@@ -216,7 +234,7 @@ async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, ControlError> {
 /// collision, a privileged port) instead of timing out. Only an unreachable
 /// devserver returns without reporting: there is nothing to report to.
 pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
-    let mut control = dial_control(&cfg).await?;
+    let mut control = dial_control(&cfg).await.map_err(|e| e.to_string())?;
 
     let listener = match TcpListener::bind((cfg.spec.bind_addr, cfg.spec.desktop_port)).await {
         Ok(listener) => listener,
@@ -245,7 +263,8 @@ pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
 /// and reports a refusal there with [`refuse`]. `check` runs once the control
 /// socket is up, just before `Ready`: an error is sent as the `Failed` frame
 /// instead, and returned. An unreachable devserver is an error, as it is for
-/// [`open`].
+/// [`open`], and a taken or ended tunnel is one too, as it is for
+/// [`refuse`].
 pub async fn adopt(
     cfg: ClientConfig,
     listener: std::net::TcpListener,
@@ -955,23 +974,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_another_app_answered_is_told_apart_from_a_failure() {
-        for (status, code) in [("409 Conflict", 409), ("404 Not Found", 404)] {
+    async fn a_taken_or_ended_tunnel_is_told_apart_from_a_failure() {
+        for (status, settled, text) in [
+            (
+                "409 Conflict",
+                ControlError::Taken,
+                "another app holds the tunnel (HTTP 409)",
+            ),
+            (
+                "404 Not Found",
+                ControlError::Ended,
+                "the tunnel has ended (HTTP 404)",
+            ),
+        ] {
             let base = answering(status).await;
             let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
             assert_eq!(
                 refuse(cfg(&base, spec.clone()), "no").await,
-                Err(ControlError::AnsweredElsewhere(code))
+                Err(settled.clone())
             );
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let err = adopt(cfg(&base, spec.clone()), listener, || Ok(()))
                 .await
                 .unwrap_err();
-            assert_eq!(err, ControlError::AnsweredElsewhere(code));
+            assert_eq!(err, settled);
             std::net::TcpListener::bind(addr).expect("the listener is closed");
-            let err = open(cfg(&base, spec)).await.unwrap_err();
-            assert!(err.contains("another app holds the tunnel"), "{err}");
+            let err = open(cfg(&base, spec.clone())).await.unwrap_err();
+            assert!(err.ends_with(text), "{err}");
+            // A gateway answers the upgrade itself and closes on any
+            // devserver refusal; a status it answers is its own, such as an
+            // expired session's 404, and a failure.
+            let through_a_gateway = ClientConfig {
+                cookie: Some("chan_session=s".into()),
+                ..cfg(&base, spec)
+            };
+            match refuse(through_a_gateway, "no").await {
+                Err(ControlError::Failed(message)) => {
+                    assert!(message.contains(&status[..3]), "{message}")
+                }
+                other => panic!("{status} through a gateway: {other:?}"),
+            }
         }
     }
 

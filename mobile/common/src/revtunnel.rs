@@ -17,10 +17,12 @@
 //!   and Android's WebView loads cleartext from 127.0.0.1 alone.
 //! - A trigger reaches every app showing the window, and the first to dial
 //!   back takes the tunnel. The phone waits [`YIELD_DELAY`] first, so a
-//!   desktop showing the same window, which dials at once, takes it first,
-//!   and the phone stays silent when the devserver answers that another app
-//!   holds the tunnel or that it has ended
-//!   ([`ControlError::AnsweredElsewhere`]): no refusal, no error.
+//!   desktop showing the same window normally takes it. On a direct
+//!   devserver the phone then stays silent, with no refusal and no error,
+//!   when the devserver answers that another app holds the tunnel or that it
+//!   has ended (`ControlError::is_settled`). A gateway answers the upgrade
+//!   itself and closes on any devserver refusal, so through one the phone
+//!   cannot tell those answers from a failure.
 //! - At most [`MAX_TUNNELS`] are open at once.
 //! - Tunnels live in the foreground only. Suspending the app closes every one
 //!   ([`Tunnels::close_all`]), which ends each blocked `cs tunnel`, and a
@@ -72,7 +74,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chan_revtunnel::client::{ClientConfig, ConnectFuture, ControlError, Transport, TunnelHandle};
+use chan_revtunnel::client::{ClientConfig, ConnectFuture, Transport, TunnelHandle};
 use chan_revtunnel::{Proto, TunnelOpen, TunnelSpec};
 use tokio_tungstenite::tungstenite::http::Uri;
 
@@ -519,8 +521,8 @@ async fn report_refusal(
 ) -> bool {
     match within(bound, chan_revtunnel::client::refuse(cfg, message)).await {
         Ok(()) => true,
-        Err(ControlError::AnsweredElsewhere(status)) => {
-            tracing::info!(tunnel = %tunnel_id, status, "another app answered the tunnel; not refusing it");
+        Err(error) if error.is_settled() => {
+            tracing::info!(tunnel = %tunnel_id, %error, "the tunnel is taken or has ended; not refusing it");
             false
         }
         Err(error) => {
@@ -574,6 +576,9 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     tokio::time::sleep(state.tunnels.yield_delay()).await;
     let refusal = if state.mobile_suspended.load(Ordering::Acquire) {
         Some(SUSPENDED.to_string())
+    } else if !state.devservers.is_same_conn(&devserver_id, &conn) {
+        // Retired during the wait.
+        Some(RETIRED.to_string())
     } else if spec.bind_addr != IpAddr::V4(Ipv4Addr::LOCALHOST) {
         Some(format!(
             "the phone app listens on 127.0.0.1 only, its own loopback; ask for 127.0.0.1, not {}",
@@ -623,8 +628,8 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     .await;
     let handle = match adopted {
         Ok(handle) => handle,
-        Err(ControlError::AnsweredElsewhere(status)) => {
-            tracing::info!(tunnel = %payload.tunnel_id, status, "another app answered the tunnel");
+        Err(error) if error.is_settled() => {
+            tracing::info!(tunnel = %payload.tunnel_id, %error, "leaving a taken or ended tunnel");
             return Ok(());
         }
         Err(error) => {
@@ -1305,24 +1310,72 @@ mod tests {
         }
     }
 
+    /// The wait comes before every answer, a refusal included: a phone that
+    /// refused at once could end a `cs tunnel` a desktop was about to serve.
     #[tokio::test]
-    async fn a_phone_answers_a_trigger_only_after_it_yields_to_a_desktop() {
+    async fn a_phone_waits_before_it_answers_or_refuses_a_trigger() {
+        let wait = Duration::from_millis(300);
+        for bind in ["127.0.0.1", "0.0.0.0"] {
+            let mut page = page_on_a_devserver().await;
+            *page.state.tunnels.yield_delay.lock().unwrap() = Some(wait);
+            let started = std::time::Instant::now();
+            let opening = tokio::spawn({
+                let main = page.main.clone();
+                let state = Arc::clone(&page.state);
+                async move { open_reverse_tunnel_impl(&main, &state, payload("tun-1", bind)).await }
+            });
+            let (_control, frame) = control(&mut page.devserver).await;
+            assert!(
+                started.elapsed() >= wait,
+                "{bind}: the phone dialed after {:?}",
+                started.elapsed()
+            );
+            let answer = opening.await.unwrap();
+            match (bind, frame) {
+                ("127.0.0.1", ControlFrame::Ready { .. }) => answer.unwrap(),
+                ("0.0.0.0", ControlFrame::Failed { message }) => {
+                    assert_eq!(answer, Err(message))
+                }
+                (_, frame) => panic!("{bind}: {frame:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_retired_during_the_wait_is_refused_before_the_bind() {
         let mut page = page_on_a_devserver().await;
-        *page.state.tunnels.yield_delay.lock().unwrap() = Some(YIELD_DELAY);
-        let started = std::time::Instant::now();
+        *page.state.tunnels.yield_delay.lock().unwrap() = Some(Duration::from_millis(300));
+        let port = free_port_in(&LAUNCHER_PORTS);
         let opening = tokio::spawn({
             let main = page.main.clone();
             let state = Arc::clone(&page.state);
-            async move { open_reverse_tunnel_impl(&main, &state, payload("tun-1", "127.0.0.1")).await }
+            async move {
+                let request = TunnelOpen {
+                    desktop_port: port,
+                    ..payload("tun-1", "127.0.0.1")
+                };
+                open_reverse_tunnel_impl(&main, &state, request).await
+            }
         });
-        let (_control, frame) = control(&mut page.devserver).await;
-        assert!(
-            started.elapsed() >= Duration::from_millis(1500),
-            "the phone dialed after {:?}",
-            started.elapsed()
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A Reconnect with a new token retires the connection.
+        let current = page.state.devservers.get("ds:1").unwrap();
+        page.state.devservers.set(
+            "ds:1".into(),
+            DevserverConn {
+                token: "new".into(),
+                ..current
+            },
         );
-        assert!(matches!(frame, ControlFrame::Ready { .. }), "{frame:?}");
-        opening.await.unwrap().unwrap();
+        let err = opening.await.unwrap().unwrap_err();
+        assert_eq!(err, RETIRED);
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err }
+        );
+        // Refused before the bind, so its port is not kept.
+        let kept = page.state.store.lock().unwrap().get().unwrap().tunnel_ports;
+        assert!(!kept.contains(&port), "{port} in {kept:?}");
     }
 
     /// A devserver that answers every control dial with `status`, as one does
@@ -1353,7 +1406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_another_app_answered_is_left_to_it_silently() {
+    async fn a_taken_or_ended_tunnel_is_left_silently() {
         let page = page_on_a_devserver().await;
         for (status, id) in [
             ("409 Conflict", "tun-taken"),
