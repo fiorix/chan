@@ -1,6 +1,6 @@
 # A document version does not identify which server incarnation issued it
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-epoch`.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; landed on `main` from branch `v0138/docs-epoch`, reviewed, with its real-server script `scripts/e2e/doc-epoch-ws.mjs`. The session id is optional on the wire for one release: a page and a server one release apart compare versions as v0.137.0 does. A write to a path whose session is in the removed state goes to the disk path, where neither the version nor the id is compared.
 
 ## What is there now
 
