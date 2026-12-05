@@ -12844,7 +12844,9 @@ mod text_safety_tests {
         std::fs::write(root.path().join("big.md"), &text).unwrap();
         let id = workspace.create_draft("big", "draft.md", "seed").unwrap();
         std::fs::write(workspace.drafts_dir().join("big/draft.md"), &text).unwrap();
-        let chunk = super::JUDGED_READ_CHUNK;
+        // The core's own streaming chunk, not the constant the route reads
+        // with, bounds what a read may hand over at once.
+        let chunk = chan_workspace::BINARY_STREAM_CHUNK_SIZE;
         for (rel, uri) in [
             ("big.md", "/api/fs/big.md?".to_string()),
             (
