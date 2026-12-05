@@ -400,6 +400,12 @@ export function isMobileUserAgent(): boolean {
   return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
+/// True in the phone apps' WebView: the Tauri runtime on a mobile user
+/// agent. A phone's browser and the desktop app read false.
+export function isTauriMobileApp(): boolean {
+  return isTauriDesktop() && isMobileUserAgent();
+}
+
 /// Outcome returned by `mobile_recover_connection` on resolution. Any
 /// resolved outcome (`"recovered"` or `"tooSoon"`) proceeds to reload; only a
 /// rejection stops the reload and surfaces its error.

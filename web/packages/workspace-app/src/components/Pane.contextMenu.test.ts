@@ -8,20 +8,26 @@
 // included, and Open Inspector the desktop key bridge's chord. A tab's body
 // keeps its own menu, and Hybrid Nav's preview is left alone. Command
 // launcher opens the launcher through the window's command bus, with focus
-// handed back first to what held it as the menu opened.
+// handed back first to what held it as the menu opened. The phone apps, which
+// have no right-click on iOS and no address bar, also list Reload window in
+// the pane's hamburger, after Search workspace and away from Close pane; a
+// phone's browser and the desktop do not. The reload says on the status bar
+// that it is under way, and a refusal stays there with its reason.
 
 import { mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import Pane from "./Pane.svelte";
 import { cancelPaneMode, enterPaneMode, flipHybrid, layout, type LeafNode } from "../state/tabs.svelte";
-import { persistStateToHash } from "../state/store.svelte";
+import { persistStateToHash, ui } from "../state/store.svelte";
+import { RELOADING_STATUS } from "../state/menuReload";
 import { workspace } from "../state/workspace.svelte";
 import { assignOverride, clearOverride } from "../state/keymapOverrides.svelte";
 import { demoWorkspaceInfo } from "../demo/data";
-import { expectWords } from "../__tests__/menuWords";
+import { expectWords, wordsOf } from "../__tests__/menuWords";
 import { preferences } from "../__tests__/standalone";
 import { terminalTab } from "../__tests__/tabs";
+import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
 
 const mounted: Array<Record<string, unknown>> = [];
 const cleanups: Array<() => void> = [];
@@ -52,6 +58,8 @@ const AGENTS = {
   mac: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
   linux: "Mozilla/5.0 (X11; Linux x86_64)",
   windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+  iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+  android: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
 } as const;
 type Os = keyof typeof AGENTS;
 
@@ -172,6 +180,109 @@ describe("the pane menu's rows and chords", () => {
     await tick();
     row("Open Inspector").click();
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("open_devtools", undefined));
+  });
+});
+
+describe("the hamburger's Reload window on the phone apps", () => {
+  afterEach(() => {
+    resetHostVocabularyForTests();
+    ui.status = null;
+    ui.statusKind = null;
+    Reflect.deleteProperty(navigator, "platform");
+    Reflect.deleteProperty(navigator, "maxTouchPoints");
+  });
+
+  const RELOAD = { command: "app.window.reload" } as const;
+
+  /// Open the pane's hamburger and read its rows' labels.
+  async function hamburgerRows(target: HTMLElement): Promise<string[]> {
+    target.querySelector<HTMLButtonElement>('[aria-label="Menu"]')!.click();
+    await tick();
+    return rows().map(([label]) => label);
+  }
+
+  test.each(["iphone", "android"] as const)("on the %s app it follows Search workspace, away from Close pane", async (os) => {
+    onPlatform(os, true);
+    const labels = await hamburgerRows(await renderPane(emptyPane()));
+    expectWords(labels.slice(0, 4), [
+      { shortcut: "app.launcher.toggle" },
+      { command: "app.pane.mode" },
+      { command: "app.search.toggle" },
+      RELOAD,
+    ]);
+    expectWords(labels.slice(-1), [{ command: "app.pane.kill" }]);
+  });
+
+  test("on the iPad app, which reports a Mac with touch, it is listed", async () => {
+    onPlatform("mac", true);
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 5 });
+    const labels = await hamburgerRows(await renderPane(emptyPane()));
+    expect(labels).toContain(wordsOf(RELOAD));
+  });
+
+  test.each([
+    ["iphone", false],
+    ["android", false],
+    ["mac", true],
+    ["linux", false],
+  ] as const)("on %s, app %s, it is not listed", async (os, app) => {
+    onPlatform(os, app);
+    const labels = await hamburgerRows(await renderPane(emptyPane()));
+    expect(labels).toContain(wordsOf({ command: "app.pane.kill" }));
+    expect(labels).not.toContain(wordsOf(RELOAD));
+  });
+
+  test("it runs the phone's recovery, then the native reload, and closes the menu", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(AGENTS.iphone);
+    const invoke = vi.fn(async (command: string) =>
+      command === "native_vocabulary"
+        ? { version: "test", build: "test", commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"] }
+        : undefined,
+    );
+    tauri.__TAURI_INTERNALS__ = { invoke };
+    const target = await renderPane(emptyPane());
+    await hamburgerRows(target);
+    row(wordsOf(RELOAD)).click();
+    await vi.waitFor(() => expect(invoke.mock.calls.map(([command]) => command)).toContain("reload_window"));
+    const commands = invoke.mock.calls.map(([command]) => command);
+    expect(commands.indexOf("mobile_recover_connection")).toBeGreaterThan(-1);
+    expect(commands.indexOf("mobile_recover_connection")).toBeLessThan(commands.indexOf("reload_window"));
+    expect(document.querySelector(".hamburger-menu")).toBeNull();
+  });
+
+  test("says the reload is under way, takes no second press, and keeps a refusal", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(AGENTS.iphone);
+    let refuse: (err: Error) => void = () => {};
+    const invoke = vi.fn((command: string) => {
+      if (command === "native_vocabulary") {
+        return Promise.resolve({ version: "test", build: "test", commands: ["native_vocabulary", "mobile_recover_connection", "reload_window"] });
+      }
+      if (command === "mobile_recover_connection") {
+        return new Promise((_, reject) => {
+          refuse = reject;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    tauri.__TAURI_INTERNALS__ = { invoke };
+    const sent = () => invoke.mock.calls.map(([command]) => command);
+    const target = await renderPane(emptyPane());
+    await hamburgerRows(target);
+    row(wordsOf(RELOAD)).click();
+    await vi.waitFor(() => expect(sent()).toContain("mobile_recover_connection"));
+    expect(ui.status).toBe(RELOADING_STATUS);
+    expect(ui.statusKind).toBe("persistent");
+
+    await hamburgerRows(target);
+    row(wordsOf(RELOAD)).click();
+    await tick();
+    expect(sent().filter((command) => command === "mobile_recover_connection")).toHaveLength(1);
+
+    refuse(new Error("mobile recovery timed out after 30 seconds"));
+    await vi.waitFor(() => expect(ui.status).toBe("reload failed: mobile recovery timed out after 30 seconds"));
+    expect(ui.statusKind).toBe("persistent");
+    expect(sent()).not.toContain("reload_window");
   });
 });
 

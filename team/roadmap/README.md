@@ -107,7 +107,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | Item | State | Next |
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
-| [phones cannot refresh a page][phonerefresh] | not started | read |
+| [phones cannot refresh a page][phonerefresh] | built | simulator reading |
 | [`cs tunnel` on the phones][phonetunnel] | not started | read |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phones skip the tunnel refresh][phonerefreshcall] | built, unmeasured | measure |

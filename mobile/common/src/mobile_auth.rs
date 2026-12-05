@@ -2224,6 +2224,42 @@ mod tests {
         assert_eq!(state.recovery_runs.load(Ordering::Relaxed), 3);
     }
 
+    /// A direct devserver's page, opened as the launcher opens it, gets the
+    /// local listeners' recovery scope when the person reloads it, rather
+    /// than a refusal.
+    #[tokio::test]
+    async fn a_direct_devserver_page_recovers_the_listeners_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let window =
+            crate::runtime_capability::tests::window_at(&app, "main", "https://example.invalid/");
+        let conn = crate::devserver::direct_conn("https://box.tail1234.ts.net", "tok").unwrap();
+        let page: url::Url = "https://box.tail1234.ts.net/notes/index.html?w=w-1"
+            .parse()
+            .unwrap();
+
+        crate::wireguard::navigate(
+            app.handle(),
+            &state,
+            "direct-1",
+            &conn,
+            window.clone(),
+            page,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            recovery_scope_for_window(&window, &state),
+            Ok(RecoveryScope::ListenersOnly(origin)) if origin == "https://box.tail1234.ts.net"
+        ));
+    }
+
     #[tokio::test]
     async fn remote_recovery_is_scoped_to_selected_gateway_and_refuses_stale_origin() {
         let dir = tempfile::tempdir().unwrap();

@@ -15,12 +15,17 @@
   // there instead, since the frameless window wears no menubar, and the
   // window's title after them. A tmux pane has no strip, so while one is
   // active the band marks the window as tmux's and names no pane: the
-  // window's title names the window. Under the reconnecting cover it keeps
+  // window's title names the window. In the phone apps, where the hidden
+  // strip takes the pane menu with it and iOS has no right-click, the mark
+  // opens the window's own menu: Command launcher and Reload window. Under
+  // the reconnecting cover it keeps
   // the title while hiding the tree button and strip in place.
 
   import { untrack } from "svelte";
+  import { Command as CommandIcon, RefreshCw } from "@lucide/svelte";
   import {
     isTauriDesktop,
+    isTauriMobileApp,
     titlebarMenuPopup,
     titlebarWindowControl,
     type TitlebarWindowAction,
@@ -38,7 +43,8 @@
     paneTree,
     togglePaneTree,
   } from "../state/paneTree.svelte";
-  import { chordFor, currentIsMobile } from "../state/shortcuts";
+  import { reloadWindowFromMenu } from "../state/menuReload";
+  import { chordFor, currentIsMobile, shortcutLabel } from "../state/shortcuts";
   import { ui } from "../state/store.svelte";
   import { activeLayout, paneShowsTmux } from "../state/tabs.svelte";
   import {
@@ -57,6 +63,7 @@
   import { loadWindowTitle, windowName } from "../state/windowTitle.svelte";
   import { privacy } from "@chan/web-shared/privacy";
   import { WINDOW_TITLE_END_ATTR, windowTitleMover, type WindowTitlePlace } from "./windowBarTitle";
+  import HamburgerMenu from "./HamburgerMenu.svelte";
 
   // `restored` is false until the boot has restored the window's layout:
   // the tabs that restore brings are not a first tab opening, so the title
@@ -89,6 +96,34 @@
   // the window (with automatic renaming, its active pane's command), and
   // the pane tree names each pane.
   const tmuxWindow = $derived(paneShowsTmux(viewLayout.nodes[viewLayout.activePaneId]));
+
+  // The tmux mark's menu in the phone apps: the launcher, whose toggle has
+  // no catalog row and so takes its words from the shortcut table, and the
+  // window's reload. Nothing in it acts on tmux's own windows or panes.
+  const phoneApp = isTauriMobileApp();
+  const launcherLabel = shortcutLabel("app.launcher.toggle");
+  let tmuxMenu: HamburgerMenu | undefined = $state();
+  let tmuxMenuOpen = $state(false);
+  let tmuxBadge: HTMLButtonElement | undefined = $state();
+
+  function toggleTmuxMenu(): void {
+    if (tmuxMenuOpen) {
+      tmuxMenu?.close();
+      return;
+    }
+    const r = tmuxBadge?.getBoundingClientRect();
+    if (r) tmuxMenu?.openAtCursor(r.right, r.bottom + 6);
+  }
+
+  function openLauncherFromTmuxMenu(): void {
+    tmuxMenu?.close();
+    window.dispatchEvent(new CustomEvent("chan:command", { detail: { name: "app.launcher.toggle" } }));
+  }
+
+  function reloadFromTmuxMenu(): void {
+    tmuxMenu?.close();
+    void reloadWindowFromMenu();
+  }
 
   // The window's title: the one the desktop sends, or in privacy mode the
   // generated name alone. Display only.
@@ -196,7 +231,9 @@
   const reconnectCovered = $derived(ui.disconnectBlocking && !keyboardOwnedAbovePanes());
   const covered = $derived(launcherCovered || reconnectCovered);
   $effect(() => {
-    if (covered) closePaneTree();
+    if (!covered) return;
+    closePaneTree();
+    untrack(() => tmuxMenu?.close());
   });
 
   // Only Windows, whose frameless window wears no menubar, gets launcher
@@ -354,7 +391,37 @@
   <!-- The title's place at the bar's end while no strip shows in the bar to
        take it: a tmux window, whose title then sits before the badge. -->
   <div class="title-end" {...endPlace}></div>
-  {#if tmuxWindow}
+  {#if tmuxWindow && phoneApp}
+    <!-- In the phone apps the mark opens the window's menu, the only one a
+         tmux window has there: nothing in it reopens the hidden strip or
+         acts on tmux's panes. -->
+    <button
+      bind:this={tmuxBadge}
+      type="button"
+      class="tmux-badge"
+      class:covered
+      title="tmux window"
+      aria-haspopup="menu"
+      aria-expanded={tmuxMenuOpen}
+      onclick={toggleTmuxMenu}
+    >tmux</button>
+    <HamburgerMenu bind:this={tmuxMenu} bind:open={tmuxMenuOpen} showTrigger={false} width={220} height={80}>
+      <li>
+        <button role="menuitem" onclick={openLauncherFromTmuxMenu}>
+          <CommandIcon size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span class="menu-row-label">{launcherLabel}</span>
+          <span class="menu-row-chord">{chordFor("app.launcher.toggle") ?? ""}</span>
+        </button>
+      </li>
+      <li>
+        <button role="menuitem" onclick={reloadFromTmuxMenu}>
+          <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span class="menu-row-label">{commandTitle("app.window.reload")}</span>
+          <span class="menu-row-chord">{chordFor("app.window.reload") ?? ""}</span>
+        </button>
+      </li>
+    </HamburgerMenu>
+  {:else if tmuxWindow}
     <!-- Where the A and B toggle sits in a window whose panes have sides;
          a tmux window's have none. Display only, so nothing here reopens
          the hidden strip or offers a tab action tmux cannot take; on the
@@ -585,6 +652,12 @@
     font-size: 11px;
     font-weight: 700;
     line-height: 20px;
+  }
+  /* The phone apps' mark opens a menu: the same black chip as a button. */
+  button.tmux-badge {
+    border: 0;
+    font-family: inherit;
+    cursor: pointer;
   }
   /* Windows 11 caption buttons: square-cornered, clear at rest, a light
      wash under the pointer and a lighter one with a dimmed glyph while
