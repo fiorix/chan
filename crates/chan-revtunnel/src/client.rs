@@ -193,6 +193,47 @@ pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
             return Err(message);
         }
     };
+    announce(cfg, listener, control).await
+}
+
+/// Announce a listener the caller bound and start serving: dial the control
+/// socket, send `Ready` with the listener's address, and serve. A caller that
+/// binds its own listener makes its checks between the bind and this call,
+/// and reports a refusal there with [`refuse`]. `check` runs once the control
+/// socket is up, just before `Ready`: an error is sent as the `Failed` frame
+/// instead, and returned. An unreachable devserver is an error, as it is for
+/// [`open`].
+pub async fn adopt(
+    cfg: ClientConfig,
+    listener: std::net::TcpListener,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<TunnelHandle, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("adopting the listener: {e}"))?;
+    let listener =
+        TcpListener::from_std(listener).map_err(|e| format!("adopting the listener: {e}"))?;
+    let mut control = dial_control(&cfg).await?;
+    if let Err(message) = check() {
+        let _ = send_frame(
+            &mut control,
+            &ControlFrame::Failed {
+                message: message.clone(),
+            },
+        )
+        .await;
+        let _ = control.close(None).await;
+        return Err(message);
+    }
+    announce(cfg, listener, control).await
+}
+
+/// Send `Ready` with the listener's address and start serving.
+async fn announce(
+    cfg: ClientConfig,
+    listener: TcpListener,
+    mut control: WsStream,
+) -> Result<TunnelHandle, String> {
     let bound = listener
         .local_addr()
         .map_err(|e| format!("resolving the bound address: {e}"))?;
@@ -776,6 +817,59 @@ mod tests {
                 message: "a phone holds at most 8 tunnels".into()
             }
         );
+    }
+
+    /// The first frame a mock control socket hears.
+    async fn first_frame(server: tokio::task::JoinHandle<WsServer>) -> ControlFrame {
+        let mut ws = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the client dials the control socket")
+            .unwrap();
+        let first = ws.next().await.unwrap().unwrap();
+        let Message::Text(text) = first else {
+            panic!("the first frame is text: {first:?}");
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_adopted_listener_is_announced_and_served() {
+        let (base, server) = mock_control().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+        let handle = adopt(cfg(&base, spec), listener, || Ok(()))
+            .await
+            .expect("the tunnel opens");
+        assert_eq!(handle.bound, addr);
+        assert_eq!(
+            first_frame(server).await,
+            ControlFrame::Ready {
+                bound: addr.to_string()
+            }
+        );
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn an_adopted_listener_whose_check_fails_is_refused_and_closed() {
+        let (base, server) = mock_control().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+        let err = adopt(cfg(&base, spec), listener, || {
+            Err("the app went away".into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "the app went away");
+        assert_eq!(
+            first_frame(server).await,
+            ControlFrame::Failed {
+                message: "the app went away".into()
+            }
+        );
+        std::net::TcpListener::bind(addr).expect("the refused listener is closed");
     }
 
     #[tokio::test]
