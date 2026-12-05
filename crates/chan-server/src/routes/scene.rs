@@ -287,6 +287,10 @@ async fn scene_ws(
             return;
         }
     };
+    // The socket holds no workspace past its attach: an open canvas must
+    // not keep a storage reset or a metadata import from draining it.
+    // Nothing the socket does from here reads the workspace.
+    drop(workspace);
     let mut frames = handle.take_frames();
     let mut shutdown_rx = state.shutdown_rx.clone();
 

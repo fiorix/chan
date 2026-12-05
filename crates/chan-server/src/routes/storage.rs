@@ -17,14 +17,14 @@ use axum::response::{IntoResponse, Response};
 use chan_workspace::{ResetMode, ResetReport, Workspace};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_from, err_state};
+use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::Json;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
 use super::metadata::{
-    close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
-    reopen_released, restore_busy_workspace, workspace_search_aggression, Release,
+    close_workspace_sessions, flush_workspace_sessions, held_past_release, install_workspace_cell,
+    lock_still_held, reopen_released, restore_busy_workspace, workspace_search_aggression, Release,
     WorkspaceCellInstallError,
 };
 
@@ -106,8 +106,17 @@ pub async fn api_storage_reset(
 #[derive(Debug)]
 enum ResetError {
     Busy,
+    /// An Everything reset would wipe the recovery records of these paths,
+    /// whose text did not reach their files.
+    Unwritten(Vec<String>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
+}
+
+/// The paths an Everything reset refused over, beside the sentence.
+#[derive(Serialize)]
+struct UnwrittenPaths {
+    paths: Vec<String>,
 }
 
 impl From<WorkspaceCellInstallError> for ResetError {
@@ -132,6 +141,19 @@ fn err_from_reset(e: &ResetError) -> Response {
                 .insert(RETRY_AFTER, HeaderValue::from_static("1"));
             response
         }
+        ResetError::Unwritten(paths) => err_code(
+            StatusCode::CONFLICT,
+            format!(
+                "unsaved text: {} not written to disk (a failed write or an unresolved \
+                 conflict); an Everything reset would wipe its recovery copy, so nothing \
+                 was reset",
+                paths.join(", ")
+            ),
+            "unsaved_documents",
+            UnwrittenPaths {
+                paths: paths.clone(),
+            },
+        ),
         ResetError::Core(c) => err_from(c),
         ResetError::Poisoned(what) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -269,9 +291,28 @@ fn perform_reset_with(
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(ResetError::Busy);
     }
+    // An Everything reset wipes the recovery records. Every document and
+    // drawing is flushed first, and one whose text still did not reach its
+    // file (a failed write, an unresolved conflict) refuses the reset with
+    // nothing closed: no session, no terminal, the cell as it was.
+    let wipes_records = matches!(mode, ResetMode::Everything);
+    if wipes_records {
+        let unwritten = flush_workspace_sessions(state, &workspace_strong);
+        if !unwritten.is_empty() {
+            restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+            return Err(ResetError::Unwritten(unwritten));
+        }
+    }
     // Admission succeeded. Flush dirty authorities against the old workspace
-    // and close sessions before releasing its writer lock.
-    close_workspace_sessions(state, &workspace_strong, "reset");
+    // and close sessions before releasing its writer lock. A text an edit
+    // made after the flush above that the close could not write refuses the
+    // wipe too: its record stays, and the workspace is reinstalled, which
+    // loads it again.
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset");
+    if wipes_records && !unwritten.is_empty() {
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+        return Err(ResetError::Unwritten(unwritten));
+    }
     // Drop our reference, then wait for the workspace's last owner to let it
     // go, so chan-workspace's flock is released before `reset_workspace`
     // verifies exclusive access.
@@ -312,7 +353,14 @@ fn perform_reset_with(
         // it reopened.
         (Err(error), _) if releasing && lock_still_held(&error) => Err(ResetError::Busy),
         (Err(error), _) | (Ok(_), Some(error)) => Err(ResetError::Core(error)),
-        (Ok(report), None) => Ok(report),
+        (Ok(report), None) => {
+            if wipes_records {
+                // The records and drafts the notices name are gone.
+                state.doc_sessions.clear_recovery_notices();
+                state.scene_sessions.clear_recovery_notices();
+            }
+            Ok(report)
+        }
     }
 }
 
@@ -1670,5 +1718,169 @@ mod tests {
             "a reset whose reopen was refused to the end of its bound has no workspace \
              to fill its cell with"
         );
+    }
+
+    fn terminal(state: &AppState) -> crate::terminal_sessions::AttachHandle {
+        state
+            .terminal_sessions
+            .create(crate::terminal_sessions::CreateOptions {
+                size: portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: Some("live".into()),
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                env: Default::default(),
+                profile: None,
+            })
+            .unwrap()
+    }
+
+    async fn reset(state: &Arc<AppState>, mode: ResetModeView) -> (StatusCode, serde_json::Value) {
+        let response = api_storage_reset(State(state.clone()), Json(ResetBody { mode })).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// An Everything reset wipes the recovery records. With a document in
+    /// conflict, whose text no flush can write, it refuses with the path
+    /// named and closes nothing: the session, the terminal and the cell are
+    /// as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_unwritten_text_and_closes_nothing() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "base").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let mut frames = doc.take_frames();
+        workspace.write_text("live.md", "disk").unwrap();
+        let stat = workspace.stat("live.md").unwrap();
+        doc.session().test_force_conflict("disk".into(), &stat);
+        let terminal = terminal(&state);
+        drop(workspace);
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "unsaved_documents");
+        assert_eq!(body["paths"], serde_json::json!(["live.md"]));
+        assert!(state.doc_sessions.get("live.md").is_some());
+        assert!(state
+            .terminal_sessions
+            .roster()
+            .iter()
+            .any(|entry| entry.id == terminal.id()));
+        assert!(state.try_workspace().is_ok(), "the cell is restored");
+        assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
+        }));
+    }
+
+    /// An edit that lands after the reset's first flush, and that the close
+    /// cannot write, refuses the wipe too: its record stays, and the
+    /// reinstalled workspace loads it again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_whose_closing_flush_fails_keeps_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let doc = {
+            let mut doc = state
+                .doc_sessions
+                .attach(&workspace, "live.md", "window", None)
+                .await
+                .unwrap();
+            let _ = doc.take_frames();
+            doc
+        };
+        let file = workspace.root().join("live.md");
+        drop(workspace);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let resetting = {
+            let state = state.clone();
+            tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
+        };
+        at_close.await.unwrap();
+        doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+            }],
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        release.send(()).unwrap();
+        let (status, body) = resetting.await.unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["paths"], serde_json::json!(["live.md"]));
+        let recovered = state
+            .doc_sessions
+            .get("live.md")
+            .expect("the reinstalled workspace loaded the record");
+        assert_eq!(recovered.http_read_view().content, "oneY");
+    }
+
+    /// An open document socket does not hold the workspace past its attach,
+    /// so a reset drains and runs while a live tab is open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_document_socket_does_not_hold_a_reset_at_its_drain() {
+        use futures::StreamExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("live.md", "one")
+            .unwrap();
+        let app = axum::Router::new()
+            .route("/api/doc/ws", axum::routing::get(crate::routes::api_doc_ws))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/api/doc/ws?path=live.md&w=win-1"
+        ))
+        .await
+        .unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let message = tokio::time::timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("the attach is answered")
+                .unwrap()
+                .unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                frames.push(text.to_string());
+            }
+        }
+        assert!(frames[1].contains("\"snapshot\""), "{frames:?}");
+
+        let (status, body) = reset(&state, ResetModeView::Workspace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        server.abort();
     }
 }

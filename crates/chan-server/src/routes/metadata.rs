@@ -719,7 +719,7 @@ pub(super) fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
-) {
+) -> Vec<String> {
     #[cfg(all(test, unix))]
     {
         let gate = TEST_SESSION_CLOSE_GATES
@@ -733,17 +733,42 @@ pub(super) fn close_workspace_sessions(
                 .expect("session-close test gate was not released");
         }
     }
-    futures::executor::block_on(async {
-        state
+    let unwritten = futures::executor::block_on(async {
+        let mut unwritten = state
             .doc_sessions
             .close_all(reason, Some(workspace), &state.self_writes)
             .await;
-        state
-            .scene_sessions
-            .close_all(reason, Some(workspace), &state.self_writes)
-            .await;
+        unwritten.extend(
+            state
+                .scene_sessions
+                .close_all(reason, Some(workspace), &state.self_writes)
+                .await,
+        );
+        unwritten
     });
     state.terminal_sessions.close_all(CloseReason::Workspace);
+    unwritten
+}
+
+/// Flush every document and drawing session of `workspace`, closing none,
+/// and return the paths whose text is still not on disk. Blocking.
+pub(super) fn flush_workspace_sessions(
+    state: &AppState,
+    workspace: &Arc<Workspace>,
+) -> Vec<String> {
+    futures::executor::block_on(async {
+        let mut unwritten = state
+            .doc_sessions
+            .flush_all(workspace, &state.self_writes)
+            .await;
+        unwritten.extend(
+            state
+                .scene_sessions
+                .flush_all(workspace, &state.self_writes)
+                .await,
+        );
+        unwritten
+    })
 }
 
 /// Fill the cell again with the workspace a route's first wait found another
@@ -793,12 +818,23 @@ pub(super) fn workspace_search_aggression(
         .map_err(|_| WorkspaceCellInstallError::Poisoned("server config lock"))
 }
 
+/// Load the editor recovery records a previous process (or the sessions
+/// this one closed) left for `workspace`, documents and drawings, into the
+/// tenant's registries. Called before the workspace serves a request: at
+/// startup and at every fill of the cell, which its write guard keeps from
+/// handlers until it returns. Blocking.
+pub(crate) fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
+    state.doc_sessions.load_recoveries(workspace);
+    state.scene_sessions.load_recoveries(workspace);
+}
+
 pub(super) fn install_workspace_cell(
     state: &AppState,
     cell_slot: &mut Option<WorkspaceCell>,
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
 ) {
+    load_editor_recoveries(state, &workspace);
     #[cfg(test)]
     {
         let hook = TEST_CELL_FILL_HOOKS

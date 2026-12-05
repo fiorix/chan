@@ -442,6 +442,7 @@ pub(crate) mod test_support {
         // Sender is leaked so the rx isn't seen as closed.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         std::mem::forget(shutdown_tx);
+        let path_locks = Arc::new(crate::path_locks::PathLocks::default());
         AppState {
             library,
             unserve: chan_library::UnserveScope::Unsupported,
@@ -464,8 +465,12 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::new()),
-            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::new()),
+            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_path_locks(
+                path_locks.clone(),
+            )),
+            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_path_locks(
+                path_locks,
+            )),
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),

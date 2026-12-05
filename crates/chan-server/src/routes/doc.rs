@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::doc_sessions::changes::{ApplyError, UpdateJson};
-use crate::doc_sessions::{PushError, Resume};
+use crate::doc_sessions::{AttachError, PushError, Resume};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -324,10 +324,18 @@ async fn doc_ws(
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
             // attach.
-            error_close(&mut socket, &e.to_string(), "attach-failed").await;
+            let reason = match e {
+                AttachError::RecordTooLarge => "doc-too-large",
+                _ => "attach-failed",
+            };
+            error_close(&mut socket, &e.to_string(), reason).await;
             return;
         }
     };
+    // The socket holds no workspace past its attach: an open tab must not
+    // keep a storage reset or a metadata import from draining it. Nothing
+    // the socket does from here reads the workspace.
+    drop(workspace);
     let mut frames = handle.take_frames();
     let mut shutdown_rx = state.shutdown_rx.clone();
 
@@ -1369,6 +1377,18 @@ mod tests {
         let (address, server) = serve(crate::state::test_support::make_test_state(false)).await;
         let (texts, close) = whole_exchange(address, "a.md").await;
         assert_hello_then_refusal(&texts, close, "no-workspace");
+        server.abort();
+    }
+
+    /// A document whose recovery record could not be written is refused
+    /// live editing with the reason a page stops for good on.
+    #[tokio::test]
+    async fn a_document_whose_record_cannot_fit_hears_doc_too_large() {
+        let (_cfg, root, state) = note_state();
+        std::fs::write(root.path().join("big.md"), "\u{1}".repeat(5 * 1024 * 1024)).unwrap();
+        let (address, server) = serve(state).await;
+        let (texts, close) = whole_exchange(address, "big.md").await;
+        assert_hello_then_refusal(&texts, close, "doc-too-large");
         server.abort();
     }
 

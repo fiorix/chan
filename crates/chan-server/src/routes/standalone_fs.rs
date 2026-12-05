@@ -578,15 +578,23 @@ pub struct StandaloneWriteQuery {
     /// digits in either case.
     #[serde(default)]
     expected_sha256: Option<String>,
+    /// Create only (`1` or `true`): a file at the path refuses the write as
+    /// the write conflict, unless it already holds the write's text.
+    #[serde(default)]
+    if_absent: Option<String>,
 }
 
-/// The hash a save says its writer loaded. A value of any other shape than
-/// 64 hexadecimal digits is refused, never read as absent.
-fn parse_optional_sha256(value: Option<&str>) -> Result<Option<[u8; 32]>, String> {
+/// A SHA-256 a write names in the query parameter `name`. A value of any
+/// other shape than 64 hexadecimal digits, in either case, is refused, never
+/// read as absent.
+pub(crate) fn parse_optional_sha256(
+    name: &str,
+    value: Option<&str>,
+) -> Result<Option<[u8; 32]>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let malformed = || "expected_sha256 must be 64 hexadecimal characters".to_string();
+    let malformed = || format!("{name} must be 64 hexadecimal characters");
     let digits = value.as_bytes();
     if digits.len() != 64 {
         return Err(malformed());
@@ -619,15 +627,16 @@ pub async fn api_standalone_write_file(
         Ok(mtime_ns) => mtime_ns,
         Err(message) => return err(StatusCode::BAD_REQUEST, message),
     };
-    let loaded_sha256 = match parse_optional_sha256(query.expected_sha256.as_deref()) {
-        Ok(hash) => hash,
-        Err(message) => return err(StatusCode::BAD_REQUEST, message),
-    };
+    let loaded_sha256 =
+        match parse_optional_sha256("expected_sha256", query.expected_sha256.as_deref()) {
+            Ok(hash) => hash,
+            Err(message) => return err(StatusCode::BAD_REQUEST, message),
+        };
     let preconditions = WritePreconditions {
         expected_mtime: query.expected_mtime,
         expected_mtime_ns,
-        authority_version: None,
-        authority_epoch: None,
+        if_absent: crate::routes::files::query_flag(&query.if_absent),
+        ..WritePreconditions::default()
     };
     // The accumulation ceiling matches the atomic sink's semantic budget:
     // an existing file larger than the editor limit stays shrinkable.
@@ -668,7 +677,7 @@ pub async fn api_standalone_write_file(
             loaded_sha256,
             &content,
         ) {
-            Ok(stat) => {
+            Ok(StandaloneWrite::Written(stat)) => {
                 #[cfg(test)]
                 super::announce_hold::after_store(held_w.as_deref());
                 commit_mutation(
@@ -676,6 +685,11 @@ pub async fn api_standalone_write_file(
                     ticket,
                     vec![WatchEvent::file(WatchKind::Modified, &path, generation())],
                 );
+                Ok(stat)
+            }
+            // The file holds the body: nothing changed, nothing to announce.
+            Ok(StandaloneWrite::Unchanged(stat)) => {
+                cancel_mutation(&task_files, ticket);
                 Ok(stat)
             }
             Err(error) => {
@@ -708,28 +722,46 @@ pub async fn api_standalone_write_file(
     .into_response()
 }
 
+/// How a standalone write ended without an error.
+enum StandaloneWrite {
+    Written(FileStat),
+    /// The file already held the body; nothing was written.
+    Unchanged(FileStat),
+}
+
 fn standalone_write_sync(
     fs: &MiniWorkspace,
     path: &str,
     preconditions: WritePreconditions,
     loaded_sha256: Option<[u8; 32]>,
     content: &str,
-) -> chan_workspace::Result<FileStat> {
+) -> chan_workspace::Result<StandaloneWrite> {
     let writable = fs.ensure_writable(path)?;
     let current_mtime_ns = writable.stat.as_ref().and_then(|stat| stat.mtime_ns);
     let conditional = preconditions.expected_mtime.is_some()
         || preconditions.expected_mtime_ns.is_some()
-        || loaded_sha256.is_some();
-    // With a precondition in play, capture the current text: byte-equal
-    // content passes the CAS (equal bytes cannot lose an update), the hash of
-    // what the writer loaded is held against this text's, and the captured
-    // observation is what the write below re-verifies.
-    let current_disk = if conditional && writable.stat.is_some() {
-        fs.read_text_with_stat(path).ok().map(|(text, _)| text)
-    } else {
-        None
+        || loaded_sha256.is_some()
+        || preconditions.if_absent;
+    // Capture the current text when it can equal the body or a precondition
+    // is in play: an equal body is a success that writes nothing (equal
+    // bytes cannot lose an update, and a retried save that landed must not
+    // read as a change on disk), the hash of what the writer loaded is held
+    // against this text's, and the captured observation is what the write
+    // below re-verifies.
+    let current_disk = match writable.stat.as_ref() {
+        Some(stat) if conditional || stat.size == content.len() as u64 => {
+            fs.read_text_with_stat(path).ok().map(|(text, _)| text)
+        }
+        _ => None,
     };
     let content_equal = current_disk.as_deref() == Some(content);
+    if content_equal {
+        let stat = writable.stat.expect("an equal body met a file");
+        return Ok(StandaloneWrite::Unchanged(stat));
+    }
+    if preconditions.if_absent && writable.stat.is_some() {
+        return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
+    }
     match check_write_preconditions(current_mtime_ns, None, content_equal, &preconditions) {
         Ok(()) => {}
         Err(WritePreconditionError::Conflict) => {
@@ -762,7 +794,7 @@ fn standalone_write_sync(
     } else {
         fs.write_text(path, content)?;
     }
-    fs.stat(path)
+    fs.stat(path).map(StandaloneWrite::Written)
 }
 
 /// The Files-app branch of `POST /api/fs/upload`, dispatched from the
@@ -2549,5 +2581,56 @@ mod tests {
             rx.try_recv().is_err(),
             "an unattributed mutation must not emit a synthetic frame"
         );
+    }
+
+    /// A save whose answer was lost, sent again unchanged with its old token,
+    /// succeeds and writes nothing: the file is not rewritten, so no watcher
+    /// event follows it.
+    #[tokio::test]
+    async fn an_equal_body_succeeds_and_writes_nothing() {
+        let fx = files_fixture();
+        let token = load_note(&fx).await;
+        let on_disk = fx.root.join("note.md");
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&on_disk)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        let response = raw_put(
+            &fx,
+            &format!("/api/fs/note.md?expected_mtime_ns={token}"),
+            "loaded",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::metadata(&on_disk).unwrap().modified().unwrap(),
+            past,
+            "the file was not rewritten"
+        );
+        let unconditional = raw_put(&fx, "/api/fs/note.md", "loaded").await;
+        assert_eq!(unconditional.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::metadata(&on_disk).unwrap().modified().unwrap(),
+            past
+        );
+    }
+
+    #[tokio::test]
+    async fn create_only_refuses_a_file_that_holds_other_text() {
+        let fx = files_fixture();
+        let created = raw_put(&fx, "/api/fs/new.md?if_absent=1", "first").await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let again = raw_put(&fx, "/api/fs/new.md?if_absent=1", "first").await;
+        assert_eq!(
+            again.status(),
+            StatusCode::OK,
+            "an equal body beats create-only"
+        );
+        let refused = raw_put(&fx, "/api/fs/new.md?if_absent=1", "second").await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(fx.root.join("new.md")).unwrap(), b"first");
     }
 }

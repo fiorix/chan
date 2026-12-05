@@ -55,6 +55,7 @@ mod indexer;
 mod local_socket;
 mod mcp_bridge;
 pub mod metrics;
+mod path_locks;
 mod preferences;
 #[cfg(test)]
 mod refusal_check;
@@ -1236,6 +1237,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         shutdown_rx.clone(),
     );
 
+    // One lock per path, shared by both editor registries and the files
+    // route's disk path.
+    let path_locks = Arc::new(path_locks::PathLocks::default());
     let state = Arc::new(AppState {
         // The host's live registry handle, shared by every tenant: a terminal
         // has no workspace of its own, but `/api/config` still joins the
@@ -1260,8 +1264,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         self_writes,
         last_activity: last_activity.clone(),
         terminal_sessions,
-        doc_sessions: Arc::new(doc_sessions::DocRegistry::new()),
-        scene_sessions: Arc::new(scene_sessions::SceneRegistry::new()),
+        doc_sessions: Arc::new(doc_sessions::DocRegistry::with_path_locks(
+            path_locks.clone(),
+        )),
+        scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_path_locks(path_locks)),
         shutdown_rx,
         scope_registry,
         survey_bus,
@@ -1287,6 +1293,19 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         session_reaper,
     ];
     if matches!(tenant, TenantKind::Workspace { .. }) {
+        // Every recovery record a previous process left becomes a session
+        // (or a draft) before the tenant serves a request, so no path whose
+        // text the file lacks reads as free.
+        if let Ok(workspace) = state.try_workspace() {
+            let loader = state.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                routes::load_editor_recoveries(&loader, &workspace)
+            })
+            .await
+            {
+                tracing::warn!(%error, "loading editor recovery records failed");
+            }
+        }
         // Doc-session background tasks: the flusher debounces dirty
         // sessions to atomic CAS disk writes and runs the detach-grace
         // reaper; the reconciler folds raw watcher events back into live

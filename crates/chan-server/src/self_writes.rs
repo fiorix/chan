@@ -78,6 +78,17 @@ pub(crate) struct WritePreconditions {
     /// The id of the session object the caller read `authority_version`
     /// from, when that object named itself.
     pub authority_epoch: Option<String>,
+    /// SHA-256 of the text the write was based on, with its line ends
+    /// normalized to LF: the document a tab last saw saved. Held against
+    /// the normalized file on the disk path and the authority text on a
+    /// document session's; equal, it satisfies the precondition whichever
+    /// object or token the write names.
+    pub base_sha256: Option<[u8; 32]>,
+    /// Create only: a file at the path refuses the write, unless it holds
+    /// the write's text already.
+    pub if_absent: bool,
+    /// When the request reached the server, stamped before its body is read.
+    pub arrived: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +104,16 @@ pub(crate) enum WritePreconditionError {
 pub(crate) struct LiveAuthority<'a> {
     pub version: u64,
     pub epoch: Option<&'a str>,
+}
+
+/// The SHA-256 of `text` with its line ends normalized to LF (CRLF and a
+/// lone CR each become LF), as a write's base hash names it.
+pub(crate) fn normalized_text_sha256(text: &str) -> [u8; 32] {
+    if text.contains('\r') {
+        chan_workspace::loaded_text_sha256(&text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        chan_workspace::loaded_text_sha256(text)
+    }
 }
 
 /// Apply the one raw-text CAS matrix used by disk, document-session,
@@ -115,8 +136,37 @@ pub(crate) fn check_write_preconditions(
     content_equal: bool,
     requested: &WritePreconditions,
 ) -> Result<(), WritePreconditionError> {
+    check_write_preconditions_based(current_mtime_ns, authority, content_equal, None, requested)
+}
+
+/// [`check_write_preconditions`] for a write whose base hash the caller has
+/// held against the current text: `base_matches` is `None` when the write
+/// names no base hash, and otherwise whether the hash is the current text's.
+///
+/// A named base hash decides alone where it applies: equal, the write is
+/// based on exactly the current text, so it loses nothing whichever object,
+/// version or token it names; unequal, the text moved since. A changed
+/// write to a live authority must still name a version, so a write from a
+/// tab that never saw a session keeps today's answer there.
+pub(crate) fn check_write_preconditions_based(
+    current_mtime_ns: Option<i64>,
+    authority: Option<LiveAuthority<'_>>,
+    content_equal: bool,
+    base_matches: Option<bool>,
+    requested: &WritePreconditions,
+) -> Result<(), WritePreconditionError> {
     if content_equal {
         return Ok(());
+    }
+    if let Some(base_matches) = base_matches {
+        if authority.is_some() && requested.authority_version.is_none() {
+            return Err(WritePreconditionError::Required);
+        }
+        return if base_matches {
+            Ok(())
+        } else {
+            Err(WritePreconditionError::Conflict)
+        };
     }
     if let Some(authority) = authority {
         if let (Some(current), Some(named)) =

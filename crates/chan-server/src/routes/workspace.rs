@@ -9,6 +9,7 @@ use axum::Json;
 use serde::Serialize;
 
 use super::preferences::{preferences_view, PreferencesView};
+use crate::collab_sessions::RecoveryNotice;
 use crate::error::{err, err_state};
 use crate::routes::files::{FileIdentity, FileRoot};
 use crate::routes::{blocking_response, run_blocking};
@@ -133,8 +134,59 @@ fn workspace_info(
             .map(str::to_string),
         metadata_key: entry.map(|e| e.metadata_key.clone()),
         preferences: preferences_view(state).map_err(|e| e.to_string())?,
-        warnings: workspace_warnings(workspace),
+        warnings: workspace_warnings(workspace)
+            .into_iter()
+            .chain(recovery_warnings(state))
+            .collect(),
     })
+}
+
+/// What the open-time loads of editor recovery records turned into that the
+/// person must be told, as warnings: unsaved text from before a restart that
+/// conflicts with its file (kind `recovered_conflict`, the path the editor
+/// opens), or that was kept as a draft because its file is gone (kind
+/// `recovered_draft`, naming the draft as its source). A client that knows
+/// neither kind shows them as any other warning.
+pub(crate) fn recovery_warnings(state: &AppState) -> Vec<WorkspaceWarning> {
+    state
+        .doc_sessions
+        .recovery_notices()
+        .into_iter()
+        .chain(state.scene_sessions.recovery_notices())
+        .map(|notice| match notice {
+            RecoveryNotice::Conflict { path } => WorkspaceWarning {
+                kind: "recovered_conflict",
+                message: "unsaved text recovered after a restart conflicts with the file on \
+                          disk; open it to choose which text to keep"
+                    .into(),
+                source: Some(FileIdentity {
+                    root: FileRoot::Workspace,
+                    path: path.clone(),
+                    draft_id: None,
+                }),
+                path,
+                draft_name: None,
+            },
+            RecoveryNotice::Draft {
+                path,
+                draft,
+                draft_id,
+            } => WorkspaceWarning {
+                kind: "recovered_draft",
+                message: format!(
+                    "unsaved text of {path} recovered after a restart was kept as this draft, \
+                     because the file is gone"
+                ),
+                source: Some(FileIdentity {
+                    root: FileRoot::Draft,
+                    path: draft.clone(),
+                    draft_id: Some(draft_id),
+                }),
+                path,
+                draft_name: Some(draft),
+            },
+        })
+        .collect()
 }
 
 pub(crate) fn workspace_warnings(workspace: &chan_workspace::Workspace) -> Vec<WorkspaceWarning> {
@@ -185,7 +237,60 @@ pub(crate) fn workspace_warnings(workspace: &chan_workspace::Workspace) -> Vec<W
 
 #[cfg(test)]
 mod tests {
-    use super::{workspace_warnings, FileRoot};
+    use super::{recovery_warnings, workspace_warnings, FileRoot};
+    use crate::collab_sessions::RecoveryNotice;
+
+    #[tokio::test]
+    async fn recoveries_that_became_a_conflict_or_a_draft_are_warnings() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        let state = crate::state::test_support::workspace_app_state(
+            lib,
+            root.path().to_path_buf(),
+            workspace,
+        );
+        state
+            .doc_sessions
+            .test_note_recovery(RecoveryNotice::Conflict {
+                path: "a.md".into(),
+            });
+        state
+            .doc_sessions
+            .test_note_recovery(RecoveryNotice::Draft {
+                path: "gone/b.md".into(),
+                draft: "recovered-gone-b.md".into(),
+                draft_id: "id-1".into(),
+            });
+        let warnings = recovery_warnings(&state);
+        let shapes: Vec<_> = warnings
+            .iter()
+            .map(|warning| {
+                let source = warning.source.as_ref().unwrap();
+                (
+                    warning.kind,
+                    warning.path.as_str(),
+                    source.root,
+                    source.path.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                ("recovered_conflict", "a.md", FileRoot::Workspace, "a.md"),
+                (
+                    "recovered_draft",
+                    "gone/b.md",
+                    FileRoot::Draft,
+                    "recovered-gone-b.md"
+                ),
+            ]
+        );
+        assert!(warnings[1].message.contains("gone/b.md"));
+    }
 
     #[test]
     fn workspace_warnings_report_broken_drafts() {

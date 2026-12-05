@@ -67,6 +67,24 @@ pub(crate) struct ConflictObservation {
     pub(crate) seen: Instant,
 }
 
+/// What the open-time load of a recovery record turned into that the
+/// person has to be told: unsaved text from before a restart that now
+/// conflicts with the file, or that was kept as a draft because its file is
+/// gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryNotice {
+    /// The path's session holds the recovered text and the file's, for the
+    /// person to resolve.
+    Conflict { path: String },
+    /// The recovered text of `path` is the draft `draft`, whose lifetime id
+    /// is `draft_id`.
+    Draft {
+        path: String,
+        draft: String,
+        draft_id: String,
+    },
+}
+
 /// Three-way merge result consumed by the session state transition.
 pub(crate) enum MergeOutcome {
     Merged(String),
