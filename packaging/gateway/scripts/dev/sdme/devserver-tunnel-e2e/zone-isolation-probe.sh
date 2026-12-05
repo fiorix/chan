@@ -28,7 +28,9 @@ say(){ printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 res(){ printf '   %-40s %s\n' "$1" "$2"; }
 mk(){ $SDME create --name "$1" -r $RFS --storage btrfs --network-zone "$2" --started -t 90 >/dev/null 2>&1
   for _ in $(seq 1 20); do $SDME ps 2>/dev/null | grep -qE "^$1[[:space:]].*running" && return 0; sleep 1; done; return 1; }
-ipof(){ for _ in $(seq 1 15); do ip=$($SDME exec "$1" -- /usr/bin/hostname -I 2>/dev/null | awk '{print $1}'); [ -n "$ip" ] && { echo "$ip"; return; }; sleep 1; done; }
+# A container's link-local address goes away once a lease arrives, so prefer
+# a leased one, as run.sh's cip does.
+ipof(){ local all="" ip=""; for _ in $(seq 1 15); do all=$($SDME exec "$1" -- /usr/bin/hostname -I 2>/dev/null || true); ip=$(printf '%s\n' "$all" | tr -s ' ' '\n' | grep -v ':' | grep -v '^169\.254\.' | head -1 || true); [ -n "$ip" ] && { echo "$ip"; return; }; sleep 1; done; printf '%s\n' "$all" | tr -s ' ' '\n' | grep -v ':' | grep . | head -1 || true; }
 conn(){ $SDME exec "$1" -- /usr/bin/python3 -c "import socket
 try:
  c=socket.create_connection(('$2',$3),timeout=4);print(c.recv(8).decode());c.close()
