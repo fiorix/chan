@@ -207,22 +207,22 @@ function main(argv) {
             assert.equal(tauriConf.version, probeRed ? "0.133.0" : "0.137.0");
             return "tauri.conf.json5 version=0.137.0";
         });
-        check("tier1", "f1-tauri-min-ios-17.0", () => {
-            assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, "17.0");
-            return "minimumSystemVersion=17.0";
+        check("tier1", "f1-tauri-min-ios-17.4", () => {
+            assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, "17.4");
+            return "minimumSystemVersion=17.4";
         });
         check("tier1", "f1-plist-version-0.137.0", () => {
             assert.equal(infoPlistJson.CFBundleShortVersionString, "0.137.0");
             assert.equal(infoPlistJson.CFBundleVersion, "0.137.0");
             return "Info.plist 0.137.0";
         });
-        check("tier1", "f1-project-yml-ios-17.0", () => {
-            assert.ok(projectYml.includes("iOS: 17.0") && projectYml.includes("CFBundleShortVersionString: 0.137.0"));
-            return "project.yml iOS 17.0 + 0.137.0";
+        check("tier1", "f1-project-yml-ios-17.4", () => {
+            assert.ok(projectYml.includes("iOS: 17.4") && projectYml.includes("CFBundleShortVersionString: 0.137.0"));
+            return "project.yml iOS 17.4 + 0.137.0";
         });
-        check("tier1", "f1-podfile-ios-17.0", () => {
-            assert.ok(podfile.includes("platform :ios, '17.0'"));
-            return "Podfile platform iOS 17.0";
+        check("tier1", "f1-podfile-ios-17.4", () => {
+            assert.ok(podfile.includes("platform :ios, '17.4'"));
+            return "Podfile platform iOS 17.4";
         });
 
         // F2 (5)
@@ -813,7 +813,7 @@ function main(argv) {
                 libResults,
                 "wireguard::tests::ios17_floor_gates_mobile_enrollment_key_generation_and_routes",
             );
-            assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, probeRed ? "15.0" : "17.0");
+            assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, probeRed ? "15.0" : "17.4");
             const disc = JSON.parse(invoke(server, "GET", "/.well-known/chan-gateway").body);
             assert.equal(disc.wireguard.mobile_enrollment, true);
             return "F1+F2 iOS 17 floor gates WG enrollment and routes";
@@ -1186,7 +1186,7 @@ function main(argv) {
             const builtPlist = join(repoRoot, "mobile/ios/gen/apple/build/arm64-sim/Chan.app/Info.plist");
             if (existsSync(builtPlist)) {
                 const builtInfo = parseInfoPlist(builtPlist);
-                assert.equal(builtInfo.MinimumOSVersion, "17.0");
+                assert.equal(builtInfo.MinimumOSVersion, "17.4");
                 assert.equal(builtInfo.CFBundleShortVersionString, "0.137.0");
                 assert.equal(builtInfo.CFBundleVersion, "0.137.0");
                 assert.equal(builtInfo.CFBundleIdentifier, "app.chan.ios");

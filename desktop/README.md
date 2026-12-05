@@ -8,7 +8,7 @@ chan-desktop is a Tauri shell: it puts chan's windows on the desktop, embeds the
 
 Notarized macOS builds, signed Windows installers, and Linux builds (`.AppImage`, `.deb`, `.rpm`) are published on https://chan.app. End users should grab the build from there rather than building from source.
 
-chan-desktop requires macOS 14 (Sonoma) or later. Its self-updater refuses an update whose published macOS minimum exceeds the running version and keeps the installed app. See [Self-update](design.md#self-update) for the update metadata and checks.
+chan-desktop requires macOS 14.4 (Sonoma) or later, the first macOS whose WebKit runs Chan's pages. Its self-updater refuses an update whose published macOS minimum exceeds the running version and keeps the installed app. See [Self-update](design.md#self-update) for the update metadata and checks.
 
 ## Build and run
 

@@ -47,15 +47,17 @@ const proxyPort = process.env.VITE_PROXY_PORT ?? "8787";
 // builder, config-backed per-machine collapse, the Gateways screen, the
 // Computers command launcher, and the desktop's carousel deck with its Add
 // devserver card, All windows, the tmux connection cards and plasma
-// background and viewer privacy fields, the scrolling connection chart, and
-// the phone's https devserver address guidance, about 82.1 KiB on CI's Linux
-// runner and 81.8 KiB on macOS) leaves a few KiB below the ceiling; raise it
-// deliberately when adding real surface, and treat an unexpected jump as an
-// accidental heavy import. Keep a few KiB of headroom rather than trimming to
-// the line: gzip output differs slightly between zlib versions, so a bundle
-// measured just under the ceiling on one machine can be measured just over it
-// on another, which makes the local build stop predicting CI.
-const LAUNCHER_GZIP_BUDGET_BYTES = 84 * 1024;
+// background and viewer privacy fields, the scrolling connection chart, the
+// phone's https devserver address guidance, and the screen for an engine
+// below Chan's floor, 82.8 KiB on macOS and so about 83.1 KiB on CI's Linux
+// runner, which has measured 0.3 KiB higher) leaves a few KiB below the
+// ceiling; raise it deliberately when adding real surface, and treat an
+// unexpected jump as an accidental heavy import. Keep a few KiB of headroom
+// rather than trimming to the line: gzip output differs slightly between zlib
+// versions, so a bundle measured just under the ceiling on one machine can be
+// measured just over it on another, which makes the local build stop
+// predicting CI.
+const LAUNCHER_GZIP_BUDGET_BYTES = 86 * 1024;
 
 function launcherSizeBudget(): Plugin {
   return {
