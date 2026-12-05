@@ -892,6 +892,14 @@ async fn reconnect_devserver_for_window(
     reconnect_devserver_for_window_impl(&app, state.inner(), &window).await
 }
 
+/// Tell the app that Abandon tore `id`'s connection down.
+fn emit_devserver_abandon<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+) -> tauri::Result<()> {
+    tauri::Emitter::emit(app, "devserver-abandon", id)
+}
+
 pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -915,12 +923,16 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
         }
     };
     if let Some(id) = id {
-        let app = app.clone();
-        let state = Arc::clone(state);
-        tauri::async_runtime::spawn(async move {
-            teardown_devserver_connection(&app, &state, &id).await;
-            let _ = tauri::Emitter::emit(&app, "devserver-abandon", id);
+        let task_app = app.clone();
+        let task_state = Arc::clone(state);
+        let teardown = tauri::async_runtime::spawn(async move {
+            teardown_devserver_connection(&task_app, &task_state, &id).await;
+            emit_devserver_abandon(&task_app, &id).map(|()| id)
         });
+        #[cfg(test)]
+        state.abandon_teardown.lock().unwrap().replace(teardown);
+        #[cfg(not(test))]
+        drop(teardown);
     }
     navigation
 }
@@ -3879,10 +3891,6 @@ mod tests {
         assert!(same_page(&main.url().unwrap(), &home));
 
         // abandon_devserver_for_window tears down, navigates home, and emits devserver-abandon.
-        let (aban_tx, mut aban_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        app.listen("devserver-abandon", move |event| {
-            let _ = aban_tx.send(event.payload().to_string());
-        });
         state.devservers.set(
             "gw:1".into(),
             devserver::DevserverConn {
@@ -3900,25 +3908,47 @@ mod tests {
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
-        let teardown_url =
-            tokio::time::timeout(std::time::Duration::from_secs(2), teardown_rx.recv())
-                .await
-                .expect("Abandon teardown must start")
-                .expect("Abandon teardown must report the current URL")
-                .expect("main URL must be readable during teardown");
+        assert_eq!(settle_abandon(&state).await, "gw:1");
+        let teardown_url = teardown_rx
+            .try_recv()
+            .expect("Abandon teardown must report the current URL")
+            .expect("main URL must be readable during teardown");
         assert!(
             same_page(&teardown_url, &home),
             "Abandon must navigate before teardown"
         );
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), aban_rx.recv())
-                .await
-                .unwrap()
-                .unwrap(),
-            "\"gw:1\""
-        );
         assert!(!state.devservers.is_connected("gw:1"));
         assert!(same_page(&main.url().unwrap(), &home));
+    }
+
+    /// Awaits the teardown the last Abandon spawned and returns the devserver id
+    /// it emitted `devserver-abandon` for, once that emit returned. A Rust
+    /// listener on the event is no witness here: Tauri parks an emit that meets
+    /// another thread's emit on the same app and hands it to Rust listeners
+    /// only at a later emit that finds one.
+    async fn settle_abandon(state: &AppState) -> String {
+        let teardown = state
+            .abandon_teardown
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Abandon recorded no teardown");
+        tokio::time::timeout(std::time::Duration::from_secs(30), teardown)
+            .await
+            .expect("Abandon teardown still running after 30 s")
+            .expect("Abandon teardown task panicked")
+            .expect("Abandon's devserver-abandon emit failed")
+    }
+
+    #[test]
+    fn the_abandon_event_names_the_devserver() {
+        let app = runtime_capability::tests::mock_mobile_app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.listen("devserver-abandon", move |event| {
+            let _ = tx.send(event.payload().to_string());
+        });
+        emit_devserver_abandon(app.handle(), "gw:1").unwrap();
+        assert_eq!(rx.try_recv().as_deref(), Ok("\"gw:1\""));
     }
 
     #[tokio::test]
@@ -4112,10 +4142,6 @@ mod tests {
             .expect("reconnect with gone window navigates home");
         assert!(same_page(&main.url().unwrap(), &home));
 
-        let (abandoned, mut abandon_events) = tokio::sync::mpsc::unbounded_channel();
-        app.listen("devserver-abandon", move |_| {
-            let _ = abandoned.send(());
-        });
         state.remove_devserver(&synth_id);
         for restart in [true, false] {
             main.navigate(stale_url.parse().unwrap()).unwrap();
@@ -4147,10 +4173,7 @@ mod tests {
             abandon_devserver_for_window_impl(app.handle(), &state, &main)
                 .await
                 .expect("Abandon reaches Computers while a connect is pending");
-            tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
-                .await
-                .expect("Abandon teardown completed")
-                .expect("Abandon event delivered");
+            assert_eq!(settle_abandon(&state).await, synth_id);
             assert!(same_page(&main.url().unwrap(), &home));
             let feed_starts = state.feed_connect_starts.lock().unwrap().len();
             release_workspaces.notify_one();
@@ -4197,10 +4220,7 @@ mod tests {
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
-            .await
-            .expect("Abandon teardown completed")
-            .expect("Abandon event delivered");
+        assert_eq!(settle_abandon(&state).await, synth_id);
         let feed_starts = state.feed_connect_starts.lock().unwrap().len();
         commit_release.notify_one();
         assert!(
@@ -4276,10 +4296,7 @@ mod tests {
         assert_eq!(state.feed_connect_starts.lock().unwrap().len(), feed_starts);
         drop(proof_guard);
         abandoning.await.unwrap().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
-            .await
-            .expect("Abandon teardown completed")
-            .expect("Abandon event delivered");
+        assert_eq!(settle_abandon(&state).await, synth_id);
         assert!(!state.devservers.is_connected(&synth_id));
         assert!(same_page(&main.url().unwrap(), &home));
         *state.connect_after_commit.lock().unwrap() = None;
@@ -4315,10 +4332,7 @@ mod tests {
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
-            .await
-            .expect("Abandon teardown completed")
-            .expect("Abandon event delivered");
+        assert_eq!(settle_abandon(&state).await, synth_id);
         drop(policy_guard);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(3), pending)
@@ -4467,10 +4481,7 @@ mod tests {
             abandon_devserver_for_window_impl(app.handle(), &state, &main)
                 .await
                 .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(3), abandon_events.recv())
-                .await
-                .expect("Abandon teardown completed")
-                .expect("Abandon event delivered");
+            assert_eq!(settle_abandon(&state).await, synth_id);
             assert!(tokio::time::timeout(std::time::Duration::from_secs(2), old)
                 .await
                 .expect("Abandon must stop the old connect without a remote reply")
