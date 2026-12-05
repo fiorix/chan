@@ -33,7 +33,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   pname = "chan-desktop";
   inherit version src;
 
-  cargoHash = "sha256-DF/jVWWCACxe59P1sVUZRJJ4Eikx83y2OnwY081QH18=";
+  cargoHash = "sha256-Z2VzPoHKRUEdRwWx3DbXZuNETRWVizgPAPy2yv1QWs0=";
 
   npmDeps = fetchNpmDeps {
     name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
