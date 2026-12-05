@@ -23,16 +23,18 @@ import java.io.ByteArrayInputStream
  */
 internal object TunnelView {
     private var current: Dialog? = null
+    private var owner: MainActivity? = null
 
     private fun onTunnel(uri: Uri, port: Int): Boolean =
         uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == port
 
-    /** Close the dialog with the activity that shows it, so its page stops. */
-    fun close() {
-        current?.let { dialog ->
-            current = null
-            runCatching { dialog.dismiss() }
-        }
+    /** Close the dialog `activity` shows, if it shows one, so its page stops. */
+    fun close(activity: MainActivity) {
+        val dialog = current ?: return
+        if (owner !== activity) return
+        current = null
+        owner = null
+        runCatching { dialog.dismiss() }
     }
 
     /** Returns a credential-free error, or null once the dialog shows. */
@@ -45,6 +47,7 @@ internal object TunnelView {
         // A dialog whose activity is gone cannot be dismissed; it went with it.
         current?.let { previous ->
             current = null
+            owner = null
             runCatching { previous.dismiss() }
         }
         val dialog = Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
@@ -85,7 +88,10 @@ internal object TunnelView {
         dialog.setContentView(layout)
         dialog.setOnDismissListener {
             web.destroy()
-            if (current === dialog) current = null
+            if (current === dialog) {
+                current = null
+                owner = null
+            }
         }
         try {
             dialog.show()
@@ -94,6 +100,7 @@ internal object TunnelView {
             return "The tunnel view could not open"
         }
         current = dialog
+        owner = activity
         web.loadUrl(url)
         return null
     }
