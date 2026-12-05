@@ -34,10 +34,11 @@ pub struct SidecarStore {
 pub struct SidecarListing {
     /// Every record found, as a store-relative path, in no set order.
     pub records: Vec<String>,
-    /// Every directory under the listed one that could not be listed, and
-    /// every entry that could not be looked at, as store-relative paths, in
-    /// no set order: records under them, or that they are, are not in
-    /// `records`.
+    /// What the listing could not read, as store-relative paths, in no set
+    /// order: every directory, the listed one included, that could not be
+    /// listed or had an entry that could not be read, named with a trailing
+    /// `/`, and every entry that could not be looked at, named as it is.
+    /// Records under them, or that they are, may be missing from `records`.
     pub unreadable: Vec<String>,
 }
 
@@ -50,6 +51,31 @@ impl SidecarStore {
         Ok(Self {
             fs: RootedFs::open(dir, transfer_max_bytes)?,
         })
+    }
+
+    /// Open the store at `dir` to read what it holds, creating nothing:
+    /// `None` when there is no directory there, so a store that was never
+    /// written holds nothing. Its writer takes no bytes past the reader's
+    /// own bounds.
+    pub fn open_existing(dir: PathBuf) -> Result<Option<Self>> {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ChanError::io_with_context(
+                    error,
+                    format!("looking at {}", dir.display()),
+                ))
+            }
+        }
+        Ok(Some(Self {
+            fs: RootedFs::open(dir, 0)?,
+        }))
+    }
+
+    /// The directory the store is opened at, as it was given.
+    pub fn root(&self) -> &std::path::Path {
+        self.fs.root()
     }
 
     /// Classify a store-relative path through the capability sandbox.
@@ -90,11 +116,13 @@ impl SidecarStore {
     ///
     /// Only regular files are records: a symlink, a FIFO or another special
     /// file in the store is skipped, never followed, and so is a name that
-    /// is not UTF-8 or an atomic writer's temporary. Each directory is held
-    /// to the facade's one-level listing cap. A directory under `dir` that
-    /// cannot be listed, and an entry that cannot be looked at, is logged
-    /// and named in [`SidecarListing::unreadable`]: it costs the records
-    /// under it, never the rest.
+    /// is not UTF-8 (no record is named so) or an atomic writer's temporary.
+    /// Each directory is held to the facade's one-level listing cap. A
+    /// directory under `dir` that cannot be listed, a directory (`dir`
+    /// included) whose listing skipped an entry it could not read, and an
+    /// entry that cannot be looked at, is logged and named in
+    /// [`SidecarListing::unreadable`]: it costs the records under it, never
+    /// the rest, and the caller knows the listing may be short.
     pub fn list(&self, dir: &str) -> Result<SidecarListing> {
         let mut listing = SidecarListing::default();
         match self.fs.classify_workspace_path(dir)? {
@@ -112,21 +140,29 @@ impl SidecarStore {
     /// The records under `dir`, which must list; what is under it and
     /// cannot be read is named as unreadable.
     fn list_into(&self, dir: &str, listing: &mut SidecarListing) -> Result<()> {
-        let entries = self.fs.list_with(
+        let listed = self.fs.list_counted(
             dir,
             ListPolicy {
                 hide_internal_top_level: false,
                 skip_non_utf8: true,
             },
         )?;
-        for entry in entries {
+        if listed.unread > 0 {
+            tracing::warn!(
+                dir,
+                unread = listed.unread,
+                "a sidecar record directory has entries that could not be read"
+            );
+            listing.unreadable.push(format!("{dir}/"));
+        }
+        for entry in listed.entries {
             let rel = format!("{dir}/{}", entry.name);
             match self.fs.classify_workspace_path(&rel) {
                 Ok(WorkspacePath::Regular(_)) => listing.records.push(rel),
                 Ok(WorkspacePath::Directory(_)) => {
                     if let Err(error) = self.list_into(&rel, listing) {
                         tracing::warn!(dir = rel, %error, "skipping a sidecar record directory");
-                        listing.unreadable.push(rel);
+                        listing.unreadable.push(format!("{rel}/"));
                     }
                 }
                 // Gone since the listing, or not a record.
@@ -176,6 +212,42 @@ impl SidecarStore {
             }
             None => crate::fs_ops::sync_dir_handle(&dir),
         }
+    }
+
+    /// Move one record to `to`, a name nothing in the store holds, creating
+    /// its parent directories, and make the move durable in both
+    /// directories. Anything but a regular file at `from` is refused and
+    /// left; an entry at `to` is never replaced: the move is then
+    /// `PathAlreadyExists` and the record stays where it was.
+    pub fn move_record(&self, from: &str, to: &str) -> Result<()> {
+        match self.fs.classify_workspace_path(from)? {
+            WorkspacePath::Regular(_) => {}
+            WorkspacePath::Missing => {
+                return Err(ChanError::NotFound(format!("sidecar record {from}")));
+            }
+            WorkspacePath::Directory(_) | WorkspacePath::Special(_) => {
+                return Err(ChanError::Io(format!(
+                    "sidecar record {from} is not a regular file"
+                )));
+            }
+        }
+        self.fs.rename(from, to)?;
+        for rel in [to, from] {
+            let (dir, rel_path) = self.fs.resolve_io(rel)?;
+            match rel_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => {
+                    let parent = dir.open_dir(parent).map_err(|error| {
+                        ChanError::io_with_context(error, format!("opening the directory of {rel}"))
+                    })?;
+                    crate::fs_ops::sync_dir_handle(&parent)?;
+                }
+                None => crate::fs_ops::sync_dir_handle(&dir)?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -269,10 +341,98 @@ mod tests {
         assert!(
             matches!(
                 unreadable.as_slice(),
-                [locked, unsearchable] if locked == "v1/documents/locked"
+                [locked, unsearchable] if locked == "v1/documents/locked/"
                     && unsearchable.starts_with("v1/documents/unsearchable")
             ),
             "{unreadable:?}"
+        );
+    }
+
+    /// An entry a listing of a directory of the store skipped because it
+    /// could not be read (an entry error, or a type that could not be read,
+    /// here injected) may be a record: the listing names that directory as
+    /// unreadable and lists the rest. A listing that reads every entry names
+    /// nothing.
+    #[test]
+    fn list_names_a_directory_whose_entries_it_could_not_read() {
+        use crate::rooted_fs::list_entry_faults::{fail, Fault};
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"{}");
+        write(&store, "v1/documents/sub/b.md.json", b"{}");
+        let whole = store.list("v1/documents").unwrap();
+        assert_eq!(
+            (sorted(whole.records), whole.unreadable),
+            (
+                vec![
+                    "v1/documents/a.md.json".to_string(),
+                    "v1/documents/sub/b.md.json".to_string(),
+                ],
+                Vec::<String>::new()
+            )
+        );
+        for fault in [Fault::Entry, Fault::Type] {
+            let _fault = fail(&dir.path().join("records/v1/documents/sub"), fault);
+            let partial = store.list("v1/documents").unwrap();
+            assert_eq!(
+                (sorted(partial.records), partial.unreadable),
+                (
+                    vec!["v1/documents/a.md.json".to_string()],
+                    vec!["v1/documents/sub/".to_string()]
+                ),
+                "{fault:?}"
+            );
+        }
+    }
+
+    /// A record moves to a free name, its new directory made; a name that
+    /// is taken is refused and both records stay as they were, and so is a
+    /// move of what is not a record.
+    #[test]
+    fn move_record_takes_only_a_free_name() {
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"first");
+        store
+            .move_record("v1/documents/a.md.json", "aside/documents/a.md.json")
+            .unwrap();
+        let records = dir.path().join("records");
+        assert!(!records.join("v1/documents/a.md.json").exists());
+        assert_eq!(
+            std::fs::read(records.join("aside/documents/a.md.json")).unwrap(),
+            b"first"
+        );
+        write(&store, "v1/documents/a.md.json", b"second");
+        assert!(matches!(
+            store.move_record("v1/documents/a.md.json", "aside/documents/a.md.json"),
+            Err(ChanError::PathAlreadyExists(_))
+        ));
+        assert_eq!(
+            std::fs::read(records.join("v1/documents/a.md.json")).unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            std::fs::read(records.join("aside/documents/a.md.json")).unwrap(),
+            b"first"
+        );
+        assert!(store.move_record("v1/documents", "aside/v1").is_err());
+        assert!(records.join("v1/documents").is_dir());
+    }
+
+    /// Opening a store to read it creates nothing where there is none.
+    #[test]
+    fn open_existing_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(SidecarStore::open_existing(dir.path().join("records"))
+            .unwrap()
+            .is_none());
+        assert!(!dir.path().join("records").exists());
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"{}");
+        let opened = SidecarStore::open_existing(dir.path().join("records"))
+            .unwrap()
+            .expect("the store");
+        assert_eq!(
+            opened.list("v1").unwrap().records,
+            vec!["v1/documents/a.md.json".to_string()]
         );
     }
 

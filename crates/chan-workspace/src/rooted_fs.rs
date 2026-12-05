@@ -92,6 +92,13 @@ pub(crate) struct ListPolicy {
     pub(crate) skip_non_utf8: bool,
 }
 
+/// A one-level listing and the count of entries it skipped because they
+/// could not be read ([`RootedFs::list_counted`]).
+pub(crate) struct Listed {
+    pub(crate) entries: Vec<DirEntry>,
+    pub(crate) unread: usize,
+}
+
 /// Crate-private capability-rooted filesystem core shared by `Workspace`
 /// and future root-scoped owners: the display root, its canonical form and
 /// unix identity, the cap-std directory handle every user-path operation
@@ -925,17 +932,32 @@ impl RootedFs {
     }
 
     /// One-level listing under an explicit owner policy; see [`ListPolicy`].
+    /// An entry that cannot be read is logged and skipped.
     pub(crate) fn list_with(&self, rel: &str, policy: ListPolicy) -> Result<Vec<DirEntry>> {
+        self.list_counted(rel, policy).map(|listed| listed.entries)
+    }
+
+    /// [`list_with`](Self::list_with), counting the entries it skipped
+    /// because they could not be read: an entry error, or a type that could
+    /// not be read. A name the policy skips is not counted.
+    pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
-        let read = if at_root {
-            self.dir().read_dir(".").map_err(ChanError::from)?
+        let (read, listed) = if at_root {
+            let read = self.dir().read_dir(".").map_err(ChanError::from)?;
+            (read, self.root_path.clone())
         } else {
             let rel_path = self.rel(rel)?;
-            self.dir().read_dir(&rel_path).map_err(ChanError::from)?
+            let read = self.dir().read_dir(&rel_path).map_err(ChanError::from)?;
+            (read, self.root_path.join(rel_path))
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let failing = list_entry_faults::failing(&listed);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = listed;
         let mut out = Vec::new();
         let mut skipped = 0usize;
+        let mut unread = 0usize;
         for entry in read {
             if out.len() >= fs_ops::LIST_DIR_LIMIT {
                 return Err(ChanError::ListingTooLarge {
@@ -943,11 +965,19 @@ impl RootedFs {
                     limit: fs_ops::LIST_DIR_LIMIT,
                 });
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            let entry = match entry {
+                Ok(_) if failing == Some(list_entry_faults::Fault::Entry) => {
+                    Err(std::io::Error::other("injected listing entry failure"))
+                }
+                entry => entry,
+            };
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(?rel, ?e, "list: read_dir entry error; skipping");
                     skipped += 1;
+                    unread += 1;
                     continue;
                 }
             };
@@ -971,11 +1001,20 @@ impl RootedFs {
             if fs_ops::is_atomic_write_temp_name(&name) {
                 continue;
             }
-            let ft = match entry.file_type() {
+            let ft = entry.file_type();
+            #[cfg(any(test, feature = "test-hooks"))]
+            let ft = match ft {
+                Ok(_) if failing == Some(list_entry_faults::Fault::Type) => {
+                    Err(std::io::Error::other("injected listing type failure"))
+                }
+                ft => ft,
+            };
+            let ft = match ft {
                 Ok(ft) => ft,
                 Err(e) => {
                     tracing::warn!(?rel, ?name, ?e, "list: file_type failed; skipping");
                     skipped += 1;
+                    unread += 1;
                     continue;
                 }
             };
@@ -995,7 +1034,10 @@ impl RootedFs {
                 "list: directory listing partial",
             );
         }
-        Ok(out)
+        Ok(Listed {
+            entries: out,
+            unread,
+        })
     }
 
     /// Rename two validated root-relative paths, refusing an existing
@@ -1749,6 +1791,68 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
         .map(|t| t.into_std())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
+}
+
+/// A test's fault in the listings of one directory: while its guard lives,
+/// every entry a one-level listing of that directory reads is an entry
+/// error, or has a type that cannot be read, the shapes a filesystem that
+/// fails one entry gives. Keyed by the directory as the core's root path and
+/// the listed path spell it.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod list_entry_faults {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// How the entries of a faulted directory fail.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault {
+        /// The entry itself is an error.
+        Entry,
+        /// The entry reads, its type does not.
+        Type,
+    }
+
+    static FAILING: LazyLock<Mutex<HashMap<PathBuf, Fault>>> = LazyLock::new(Default::default);
+
+    /// Removes its fault when dropped.
+    pub struct EntryFault(PathBuf);
+
+    impl Drop for EntryFault {
+        fn drop(&mut self) {
+            FAILING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Fail every entry the listings of `dir` read, as `fault` says, until
+    /// the guard drops.
+    pub fn fail(dir: &Path, fault: Fault) -> EntryFault {
+        FAILING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.to_path_buf(), fault);
+        EntryFault(dir.to_path_buf())
+    }
+
+    /// Fail every entry the listings of `dir` read until the guard drops.
+    pub fn fail_entries_of(dir: &Path) -> EntryFault {
+        fail(dir, Fault::Entry)
+    }
+
+    pub(crate) fn failing(dir: &Path) -> Option<Fault> {
+        FAILING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dir)
+            .copied()
+    }
 }
 
 pub(crate) fn file_stat_from_cap(meta: &cap_std::fs::Metadata) -> FileStat {

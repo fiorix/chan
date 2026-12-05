@@ -239,16 +239,17 @@ fn recorded_path(dir: &str, rel: &str) -> Option<String> {
 }
 
 /// The workspace path the records under a part of the store under `dir`
-/// are for: the record's path for an entry that spells one, the directory
-/// with a trailing slash for anything else, and `./`, the whole workspace,
-/// for `dir` itself.
+/// are for: `./`, the whole workspace, for `dir` itself; the directory, with
+/// its trailing slash, for a directory; the record's path for an entry that
+/// spells one, and the entry as a directory for anything else.
 fn covered_path(dir: &str, part: &str) -> String {
     match part
         .strip_prefix(dir)
-        .and_then(|rest| rest.strip_prefix('/'))
+        .map(|rest| rest.trim_start_matches('/'))
     {
+        None | Some("") => "./".to_string(),
+        Some(rest) if rest.ends_with('/') => rest.to_string(),
         Some(rest) => recorded_path(dir, part).unwrap_or_else(|| format!("{rest}/")),
-        None => "./".to_string(),
     }
 }
 

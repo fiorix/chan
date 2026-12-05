@@ -2149,6 +2149,49 @@ mod tests {
         assert!(record_of(&state, "x.md").is_file());
     }
 
+    /// A listing of the record store that skipped an entry it could not read
+    /// (an entry error, injected here) may have missed a record: an
+    /// Everything reset refuses, naming the directory of the workspace its
+    /// records are for, and wipes nothing. Once the listing reads every
+    /// entry, the reset loads the record, writes its text and goes ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_while_a_listing_of_records_skips_an_entry() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("sub/a.md", "hello")
+            .unwrap();
+        leave_dirty_record(&state, "sub/a.md", serde_json::json!([5, [0, "Y"]])).await;
+        let record = record_of(&state, "sub/a.md");
+        let fault = chan_workspace::list_entry_faults::fail_entries_of(record.parent().unwrap());
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                record.is_file()
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["sub/"]),
+                true
+            ),
+            "{body}"
+        );
+
+        drop(fault);
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert_eq!(
+            std::fs::read_to_string(state.workspace_root.join("sub/a.md")).unwrap(),
+            "helloY"
+        );
+    }
+
     /// An Everything reset that wiped the records and drafts forgets the
     /// notices that name them, although its workspace, no longer registered
     /// after such a reset, is not reopened.

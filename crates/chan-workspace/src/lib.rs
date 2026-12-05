@@ -108,6 +108,9 @@ pub use progress::{
     eta_secs_from, progress_fn, NoProgress, ProgressCallback, ProgressEvent, ProgressStage,
 };
 pub use registry::{KnownWorkspace, Registry, DEFAULT_INDEX_EXCLUDED_DIRS};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::list_entry_faults;
 pub use rooted_fs::loaded_text_sha256;
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
