@@ -174,8 +174,8 @@ pub(crate) use library::{
 pub use mentions::api_get_mentions;
 #[cfg(all(test, unix))]
 pub(crate) use metadata::install_test_session_close_gate;
-pub(crate) use metadata::load_editor_recoveries;
 pub use metadata::{api_metadata_export, api_metadata_import};
+pub(crate) use metadata::{forget_refusal, forget_refusal_sentence, load_editor_recoveries};
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;
 pub use preferences::{api_get_config, api_patch_config};

@@ -17,15 +17,16 @@ use axum::response::{IntoResponse, Response};
 use chan_workspace::{ResetMode, ResetReport, Workspace};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_code, err_from, err_state};
+use crate::doc_sessions::recovery::Unsettled;
+use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
 use super::metadata::{
     close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
-    reopen_released, restore_busy_workspace, workspace_search_aggression, EditorFreeze, Keep,
-    Release, UnwrittenPaths, WorkspaceCellInstallError,
+    reopen_released, restore_busy_workspace, unsaved_text_refusal, workspace_search_aggression,
+    EditorFreeze, Keep, Release, WorkspaceCellInstallError, UNSETTLED_WHY,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -107,8 +108,8 @@ pub async fn api_storage_reset(
 enum ResetError {
     Busy,
     /// An Everything reset would wipe the recovery records of these paths,
-    /// whose text did not reach their files, or which it cannot read.
-    Unwritten(Vec<String>),
+    /// whose text did not reach their files, or which it cannot read or use.
+    Unwritten(Unsettled),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
@@ -135,18 +136,10 @@ fn err_from_reset(e: &ResetError) -> Response {
                 .insert(RETRY_AFTER, HeaderValue::from_static("1"));
             response
         }
-        ResetError::Unwritten(paths) => err_code(
-            StatusCode::CONFLICT,
-            format!(
-                "unsaved text: {} not written to disk (a failed write, an unresolved \
-                 conflict, or a recovery copy that cannot be read); an Everything reset \
-                 would wipe its recovery copy, so nothing was reset",
-                paths.join(", ")
-            ),
-            "unsaved_documents",
-            UnwrittenPaths {
-                paths: paths.clone(),
-            },
+        ResetError::Unwritten(unwritten) => unsaved_text_refusal(
+            unwritten,
+            UNSETTLED_WHY,
+            "an Everything reset would wipe its recovery copy, so nothing was reset",
         ),
         ResetError::Core(c) => err_from(c),
         ResetError::Poisoned(what) => err(
@@ -290,12 +283,14 @@ fn perform_reset_with(
     let _frozen = EditorFreeze::new(state);
     // Admission succeeded. Flush dirty authorities against the old workspace
     // and close sessions before releasing its writer lock. An Everything
-    // reset wipes the recovery records, so it first loads the records the
-    // opens left, then flushes with every session open; text that is still
-    // not on disk (a failed write, an unresolved conflict, a record no
-    // session holds or that cannot be read) refuses the reset with nothing
-    // closed: the sessions keep their text and their records, the terminals
-    // stay open, and the cell is restored.
+    // reset wipes the recovery records and the drafts, so it first loads the
+    // records the opens left, making no draft of one whose file is gone,
+    // then flushes with every session open; text that is still not on disk
+    // (a failed write, an unresolved conflict, a record no session holds or
+    // that cannot be read or used, a record whose file is gone) refuses the
+    // reset with nothing closed: the sessions keep their text and their
+    // records, the terminals stay open, and the cell is restored, whose
+    // reopen keeps a gone file's text as a draft and tells of it.
     let wipes_records = matches!(mode, ResetMode::Everything);
     let keep = if wipes_records {
         Keep::UnwrittenAndRecords
@@ -2119,23 +2114,32 @@ mod tests {
         assert!(record_of(&state, "sub/a.md").is_file());
     }
 
-    /// A record the reader cannot use may still be text no session holds:
-    /// an Everything reset refuses over it, naming its path.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_everything_reset_refuses_over_a_record_it_cannot_use() {
-        let test = reset_test_state();
-        let state = test.state.clone();
+    /// What a reader cannot use, written where `path`'s record goes.
+    const UNUSABLE_RECORD: &[u8] = br#"{"not": "a record"}"#;
+
+    fn leave_unusable_record(state: &AppState, path: &str) {
         state
             .try_workspace()
             .unwrap()
             .editor_sessions()
             .unwrap()
             .write_atomic_stream(
-                "v1/documents/x.md.json",
+                &format!("v1/documents/{path}.json"),
                 chan_workspace::AtomicWriteKind::Bytes,
-                |sink| sink.write_chunk(br#"{"not": "a record"}"#),
+                |sink| sink.write_chunk(UNUSABLE_RECORD),
             )
             .unwrap();
+    }
+
+    /// A record the reader cannot use may still be text no session holds:
+    /// an Everything reset refuses over it, naming its path, where the store
+    /// keeps it and why it cannot be used, and saying how to clear it. Once
+    /// that file is removed, the reset goes ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_record_it_cannot_use() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        leave_unusable_record(&state, "x.md");
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_eq!(
             (status, body["code"].clone(), body["paths"].clone()),
@@ -2146,7 +2150,191 @@ mod tests {
             ),
             "{body}"
         );
-        assert!(record_of(&state, "x.md").is_file());
+        let named = body["unusable"].as_array().cloned().unwrap_or_default();
+        let [unusable] = named.as_slice() else {
+            panic!("one unusable record named: {body}");
+        };
+        let place = std::path::PathBuf::from(unusable["record"].as_str().unwrap());
+        assert_eq!(unusable["path"], "x.md", "{body}");
+        assert!(
+            unusable["reason"].as_str().unwrap().contains("parse"),
+            "{body}"
+        );
+        assert_eq!(std::fs::read(&place).unwrap(), UNUSABLE_RECORD, "{body}");
+        let sentence = body["error"].as_str().unwrap();
+        assert!(
+            sentence.contains(place.to_str().unwrap()) && sentence.contains("remove"),
+            "{sentence}"
+        );
+        let warnings: Vec<_> = super::super::workspace::recovery_warnings(&state)
+            .into_iter()
+            .map(|warning| (warning.kind, warning.path))
+            .collect();
+        assert_eq!(
+            warnings,
+            vec![("unusable_recovery", "x.md".to_string())],
+            "a workspace warning names it"
+        );
+
+        std::fs::remove_file(&place).unwrap();
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+    }
+
+    /// A tab open on the file of a record the reader cannot use does not let
+    /// a reset wipe that record: its session never removes or overwrites a
+    /// record it could not use, so the reset refuses over it as it does with
+    /// no tab open, and the record is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_tab_does_not_let_a_reset_wipe_a_record_it_cannot_use() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("x.md", "hello").unwrap();
+        leave_unusable_record(&state, "x.md");
+        let mut tab = state
+            .doc_sessions
+            .attach(&workspace, "x.md", "window", None)
+            .await
+            .unwrap();
+        let _frames = tab.take_frames();
+        drop(workspace);
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(
+            (status, body["code"].clone(), body["paths"].clone()),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["x.md"])
+            ),
+            "{body}"
+        );
+        let kept = body["unusable"][0]["record"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| record_of(&state, "x.md"));
+        assert_eq!(
+            std::fs::read(&kept).ok().as_deref(),
+            Some(UNUSABLE_RECORD),
+            "{body}"
+        );
+    }
+
+    /// Leave an element of the drawing at `path` confirmed and recorded but
+    /// not written, as a process that ended before its flush leaves it.
+    async fn leave_dirty_scene_record(state: &AppState, path: &str) {
+        let workspace = state.try_workspace().unwrap();
+        let before = Arc::new(crate::scene_sessions::SceneRegistry::new());
+        let mut canvas = before.attach(&workspace, path, "w-before").await.unwrap();
+        let _frames = canvas.take_frames();
+        canvas
+            .push(
+                vec![serde_json::json!({
+                    "id": "recovered", "type": "rectangle", "version": 1, "versionNonce": 1,
+                    "index": "a1", "isDeleted": false,
+                })],
+                None,
+                None,
+            )
+            .unwrap();
+        before
+            .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
+            .await;
+        assert!(
+            workspace
+                .paths()
+                .editor_sessions
+                .join(format!("v1/scenes/{path}.json"))
+                .is_file(),
+            "the record was left"
+        );
+    }
+
+    /// An Everything reset's own load makes no draft it would then wipe: a
+    /// dirty record whose file is gone (deleted, or a directory on its path
+    /// a file now), of a document or a drawing, refuses the reset, naming its
+    /// path. The refusal's reopen keeps the text as a draft and says so, as
+    /// every open does, and a later reset wipes that draft knowingly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_record_whose_file_is_gone() {
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        for (path, drawing, parent_is_a_file) in [
+            ("d/a.md", false, false),
+            ("d/a.md", false, true),
+            ("d/b.excalidraw", true, false),
+            ("d/b.excalidraw", true, true),
+        ] {
+            let case = format!("{path}, parent a file: {parent_is_a_file}");
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let root = state.workspace_root.clone();
+            if drawing {
+                state
+                    .try_workspace()
+                    .unwrap()
+                    .write_text(path, board)
+                    .unwrap();
+                leave_dirty_scene_record(&state, path).await;
+            } else {
+                state
+                    .try_workspace()
+                    .unwrap()
+                    .write_text(path, "hello")
+                    .unwrap();
+                leave_dirty_record(&state, path, serde_json::json!([5, [0, "Y"]])).await;
+            }
+            if parent_is_a_file {
+                std::fs::remove_dir_all(root.join("d")).unwrap();
+                std::fs::write(root.join("d"), "a file now").unwrap();
+            } else {
+                std::fs::remove_file(root.join(path)).unwrap();
+            }
+
+            let (status, body) = reset(&state, ResetModeView::Everything).await;
+            assert_eq!(
+                (status, body["code"].clone(), body["paths"].clone()),
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!("unsaved_documents"),
+                    serde_json::json!([path])
+                ),
+                "{case}: {body}"
+            );
+            let notices = if drawing {
+                state.scene_sessions.recovery_notices()
+            } else {
+                state.doc_sessions.recovery_notices()
+            };
+            let [crate::collab_sessions::RecoveryNotice::Draft { draft, .. }] = notices.as_slice()
+            else {
+                panic!("{case}: one draft notice after the refusal: {notices:?}");
+            };
+            let primary = if drawing {
+                format!("{draft}.excalidraw")
+            } else {
+                "draft.md".to_string()
+            };
+            let kept = std::fs::read_to_string(
+                state
+                    .try_workspace()
+                    .unwrap()
+                    .drafts_dir()
+                    .join(draft)
+                    .join(primary),
+            )
+            .unwrap();
+            assert!(
+                kept.contains(if drawing { "recovered" } else { "helloY" }),
+                "{case}: {kept}"
+            );
+
+            let (status, body) = reset(&state, ResetModeView::Everything).await;
+            assert_ne!(
+                body["code"], "unsaved_documents",
+                "{case}: {status}: {body}"
+            );
+        }
     }
 
     /// A listing of the record store that skipped an entry it could not read

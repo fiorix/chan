@@ -69,8 +69,8 @@ pub(crate) struct ConflictObservation {
 
 /// What the open-time load of a recovery record turned into that the
 /// person has to be told: unsaved text from before a restart that now
-/// conflicts with the file, or that was kept as a draft because its file is
-/// gone.
+/// conflicts with the file, that was kept as a draft because its file is
+/// gone, or that is in a record this reader cannot use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryNotice {
     /// The path's session holds the recovered text and the file's, for the
@@ -83,12 +83,20 @@ pub(crate) enum RecoveryNotice {
         draft: String,
         draft_id: String,
     },
+    /// A record of `path` this reader cannot use, for `reason`, is set
+    /// aside at `record`, a file in the chan home.
+    Unusable {
+        path: String,
+        record: String,
+        reason: String,
+    },
 }
 
 /// A recovery notice as a registry keeps it. A conflict's notice lasts while
 /// the session at its path holds the conflict it was loaded in, whose
 /// baseline does not move until the conflict is resolved: a session that is
-/// resolved, turns clean or is removed ends it.
+/// resolved, turns clean or is removed ends it. An unusable record's lasts
+/// while its file is there.
 #[derive(Clone, Debug)]
 pub(crate) struct KeptNotice {
     pub(crate) notice: RecoveryNotice,
@@ -111,6 +119,9 @@ impl KeptNotice {
         match (&self.notice, self.conflict_baseline) {
             (RecoveryNotice::Conflict { path }, Some(baseline)) => {
                 conflict_now(path) == Some(baseline)
+            }
+            (RecoveryNotice::Unusable { record, .. }, _) => {
+                std::fs::symlink_metadata(record).is_ok()
             }
             _ => true,
         }

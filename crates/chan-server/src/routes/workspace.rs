@@ -144,9 +144,11 @@ fn workspace_info(
 /// What the open-time loads of editor recovery records turned into that the
 /// person must be told, as warnings: unsaved text from before a restart that
 /// conflicts with its file (kind `recovered_conflict`, the path the editor
-/// opens), or that was kept as a draft because its file is gone (kind
-/// `recovered_draft`, naming the draft as its source). A client that knows
-/// neither kind shows them as any other warning.
+/// opens), that was kept as a draft because its file is gone (kind
+/// `recovered_draft`, naming the draft as its source), or that is in a
+/// record this reader cannot use, set aside in the chan home (kind
+/// `unusable_recovery`, its message naming that file and why). A client
+/// that knows none of these kinds shows them as any other warning.
 pub(crate) fn recovery_warnings(state: &AppState) -> Vec<WorkspaceWarning> {
     state
         .doc_sessions
@@ -184,6 +186,21 @@ pub(crate) fn recovery_warnings(state: &AppState) -> Vec<WorkspaceWarning> {
                 }),
                 path,
                 draft_name: Some(draft),
+            },
+            RecoveryNotice::Unusable {
+                path,
+                record,
+                reason,
+            } => WorkspaceWarning {
+                kind: "unusable_recovery",
+                message: format!(
+                    "a recovery copy of unsaved text of {path} cannot be used ({reason}); it \
+                     was set aside at {record}, and an Everything reset or a forget of this \
+                     workspace refuses until that file is removed"
+                ),
+                source: None,
+                path,
+                draft_name: None,
             },
         })
         .collect()

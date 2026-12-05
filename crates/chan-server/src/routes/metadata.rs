@@ -18,6 +18,7 @@ use chan_workspace::{
 };
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
+use crate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
 use crate::indexer::Indexer;
@@ -168,15 +169,134 @@ enum MetadataImportError {
     Busy,
     /// The import closes every document and drawing, and these paths hold
     /// text that did not reach their files.
-    Unwritten(Vec<String>),
+    Unwritten(Unsettled),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
 
-/// The paths a reset or an import refused over, beside the sentence.
+/// What a reset, an import or a forget refused over, beside the sentence:
+/// the paths whose text no file holds, and, when there are any, the records
+/// among them this reader cannot use, with where each is and why.
 #[derive(serde::Serialize)]
-pub(super) struct UnwrittenPaths {
-    pub(super) paths: Vec<String>,
+struct UnsavedText<'a> {
+    paths: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unusable: Vec<UnusableView<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct UnusableView<'a> {
+    path: &'a str,
+    record: String,
+    reason: &'a str,
+}
+
+/// The `409 unsaved_documents` refusal of an operation that would close or
+/// wipe `unsettled`, with [`unsaved_text_sentence`] and the paths and records
+/// beside it.
+pub(crate) fn unsaved_text_refusal(
+    unsettled: &Unsettled,
+    why: &str,
+    consequence: &str,
+) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        unsaved_text_sentence(unsettled, why, consequence),
+        "unsaved_documents",
+        UnsavedText {
+            paths: &unsettled.paths,
+            unusable: unsettled
+                .unusable
+                .iter()
+                .map(|aside| UnusableView {
+                    path: &aside.path,
+                    record: aside.record.to_string_lossy().into_owned(),
+                    reason: &aside.reason,
+                })
+                .collect(),
+        },
+    )
+}
+
+/// The sentence of a refusal over `unsettled`: the paths, `why` their text
+/// may not be on disk, and `consequence`, what the operation would have done
+/// and that it did nothing, then where each record this reader cannot use
+/// was set aside, why, and how to clear it.
+fn unsaved_text_sentence(unsettled: &Unsettled, why: &str, consequence: &str) -> String {
+    let mut sentence = format!(
+        "unsaved text: {} not written to disk ({why}); {consequence}",
+        unsettled.paths.join(", ")
+    );
+    if !unsettled.unusable.is_empty() {
+        let records: Vec<String> = unsettled
+            .unusable
+            .iter()
+            .map(|aside| {
+                format!(
+                    "{} at {} ({})",
+                    aside.path,
+                    aside.record.display(),
+                    aside.reason
+                )
+            })
+            .collect();
+        sentence.push_str(&format!(
+            ". Recovery copies chan cannot use were set aside: {}; remove each such file once \
+             nothing in it is needed, then try again",
+            records.join("; ")
+        ));
+    }
+    sentence
+}
+
+/// Why text the record store holds may not be on disk, as a wipe of the
+/// store refuses over it.
+pub(super) const UNSETTLED_WHY: &str = "a failed write, an unresolved conflict, a file that is \
+     gone, or a recovery copy that cannot be read";
+const FORGET_CONSEQUENCE: &str = "forgetting the workspace would wipe its recovery copy, so \
+     nothing was forgotten; open the workspace to save or resolve it";
+
+/// What a forget of the registered workspace at `root` would wipe that no
+/// file holds: the text its editor-session store holds
+/// ([`recovery::unsettled_at`](crate::doc_sessions::recovery::unsettled_at)).
+/// A forget wipes that store and the drafts, as an Everything reset does,
+/// and refuses as it does, before anything is closed or unregistered. The
+/// root is resolved and the store read on the blocking pool; a record the
+/// store holds that this reader cannot use is set aside. A root no row
+/// stores holds nothing.
+pub(crate) async fn unsaved_before_forget(library: &Library, root: &Path) -> Unsettled {
+    let (library, root) = (library.clone(), root.to_path_buf());
+    match tokio::task::spawn_blocking(move || match library.workspace_paths_for(&root) {
+        Some(paths) => crate::doc_sessions::recovery::unsettled_at(paths.editor_sessions),
+        None => Unsettled::default(),
+    })
+    .await
+    {
+        Ok(unsettled) => unsettled,
+        Err(error) => {
+            tracing::warn!(%error, "reading the recovery records before a forget failed");
+            Unsettled {
+                paths: vec!["./".to_string()],
+                unusable: Vec::new(),
+            }
+        }
+    }
+}
+
+/// The HTTP refusal of a forget of the workspace at `root` while its record
+/// store holds text no file does ([`unsaved_before_forget`]).
+pub(crate) async fn forget_refusal(library: &Library, root: &Path) -> Option<Response> {
+    let unsettled = unsaved_before_forget(library, root).await;
+    (!unsettled.is_empty())
+        .then(|| unsaved_text_refusal(&unsettled, UNSETTLED_WHY, FORGET_CONSEQUENCE))
+}
+
+/// [`forget_refusal`] as its sentence alone, for a caller that answers in
+/// words.
+pub(crate) async fn forget_refusal_sentence(library: &Library, root: &Path) -> Option<String> {
+    let unsettled = unsaved_before_forget(library, root).await;
+    (!unsettled.is_empty())
+        .then(|| unsaved_text_sentence(&unsettled, UNSETTLED_WHY, FORGET_CONSEQUENCE))
 }
 
 #[derive(Debug)]
@@ -199,17 +319,10 @@ fn err_from_metadata_import(e: &MetadataImportError) -> Response {
             "workspace busy: in-flight requests still hold the writer lock; retry in a moment"
                 .into(),
         ),
-        MetadataImportError::Unwritten(paths) => err_code(
-            StatusCode::CONFLICT,
-            format!(
-                "unsaved text: {} not written to disk (a failed write or an unresolved \
-                 conflict); an import closes every open document, so nothing was imported",
-                paths.join(", ")
-            ),
-            "unsaved_documents",
-            UnwrittenPaths {
-                paths: paths.clone(),
-            },
+        MetadataImportError::Unwritten(unwritten) => unsaved_text_refusal(
+            unwritten,
+            "a failed write or an unresolved conflict",
+            "an import closes every open document, so nothing was imported",
         ),
         MetadataImportError::Core(c) => err_from(c),
         MetadataImportError::Poisoned(what) => err(
@@ -324,7 +437,7 @@ fn perform_metadata_import_with(
     // import, the sessions, their records and the terminals as they were.
     let _frozen = EditorFreeze::new(state);
     let unwritten = close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten);
-    if !unwritten.is_empty() {
+    if !unwritten.paths.is_empty() {
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(MetadataImportError::Unwritten(unwritten));
     }
@@ -776,7 +889,9 @@ pub(super) enum Keep {
     /// Every session, while one holds text its closing flush cannot write
     /// or the record store holds text no session does or cannot be read (an
     /// Everything reset, which wipes the store). What the store holds is
-    /// loaded first, so the flush writes what it can.
+    /// loaded first, so the flush writes what it can; a record whose file is
+    /// gone is left for the refusal's reopen, which keeps it as a draft the
+    /// person is told of, rather than made a draft the wipe would take.
     UnwrittenAndRecords,
 }
 
@@ -790,13 +905,14 @@ pub(super) enum Keep {
 /// Unless `keep` is [`Keep::Nothing`], the closing flush runs with every
 /// session still open, and text not on disk closes nothing: every session
 /// stays in its registry and every terminal open, and the paths of that text
-/// are returned for the caller to refuse on.
+/// are returned for the caller to refuse on. Past that, the paths returned
+/// are those whose text the close could not write.
 pub(super) fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
     keep: Keep,
-) -> Vec<String> {
+) -> Unsettled {
     #[cfg(all(test, unix))]
     {
         let gate = TEST_SESSION_CLOSE_GATES
@@ -813,14 +929,15 @@ pub(super) fn close_workspace_sessions(
     if keep == Keep::UnwrittenAndRecords {
         // A record the opens left (a file they could not look at, one left
         // since) becomes a session the flush below writes, if it can.
-        load_editor_recoveries(state, workspace);
+        load_editor_recoveries_with(state, workspace, GoneFiles::Leave);
     }
     if keep != Keep::Nothing {
-        let mut unwritten = flush_workspace_sessions(state, workspace);
+        let mut unwritten = Unsettled {
+            paths: flush_workspace_sessions(state, workspace),
+            unusable: Vec::new(),
+        };
         if keep == Keep::UnwrittenAndRecords {
             unwritten.extend(unsettled_records(workspace));
-            unwritten.sort();
-            unwritten.dedup();
         }
         if !unwritten.is_empty() {
             return unwritten;
@@ -840,17 +957,20 @@ pub(super) fn close_workspace_sessions(
         unwritten
     });
     state.terminal_sessions.close_all(CloseReason::Workspace);
-    unwritten
+    Unsettled {
+        paths: unwritten,
+        unusable: Vec::new(),
+    }
 }
 
-/// The paths whose text the record store may hold and no file does, or
-/// whose records it cannot read, documents and drawings
+/// What the record store holds that no file does, or cannot be read,
+/// documents and drawings
 /// ([`recovery::unsettled`](crate::doc_sessions::recovery::unsettled)).
-fn unsettled_records(workspace: &Workspace) -> Vec<String> {
+fn unsettled_records(workspace: &Workspace) -> Unsettled {
     use crate::doc_sessions::recovery::{unsettled, RecoveryKind};
-    let mut paths = unsettled(workspace, RecoveryKind::Document);
-    paths.extend(unsettled(workspace, RecoveryKind::Scene));
-    paths
+    let mut found = unsettled(workspace, RecoveryKind::Document);
+    found.extend(unsettled(workspace, RecoveryKind::Scene));
+    found
 }
 
 /// Flush every document and drawing session of `workspace`, closing none,
@@ -924,8 +1044,13 @@ pub(super) fn workspace_search_aggression(
 /// startup and at every fill of the cell, which its write guard keeps from
 /// handlers until it returns. Blocking.
 pub(crate) fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
-    state.doc_sessions.load_recoveries(workspace);
-    state.scene_sessions.load_recoveries(workspace);
+    load_editor_recoveries_with(state, workspace, GoneFiles::Draft);
+}
+
+/// [`load_editor_recoveries`], doing `gone` with a record whose file is gone.
+fn load_editor_recoveries_with(state: &AppState, workspace: &Arc<Workspace>, gone: GoneFiles) {
+    state.doc_sessions.load_recoveries_with(workspace, gone);
+    state.scene_sessions.load_recoveries_with(workspace, gone);
 }
 
 pub(super) fn install_workspace_cell(

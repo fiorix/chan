@@ -62,8 +62,8 @@ use crate::collab_sessions::{
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
-    self, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
-    RecoveryState,
+    self, GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
+    RecoveryRecord, RecoveryState,
 };
 use crate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, CELL_RETRY, STOP_CELL_WARN_AFTER,
@@ -295,15 +295,15 @@ fn scene_seed_read(
     Ok((disk, unreadable_disk, recovery))
 }
 
-/// A scene record whose two scenes parse, or `None` with a warning.
-fn usable_scene_record(path: &str, record: RecoveryRecord) -> Option<RecoveryRecord> {
+/// A scene record whose two scenes parse, or why this reader cannot use it.
+fn usable_scene_record(path: &str, record: RecoveryRecord) -> Result<RecoveryRecord, String> {
     let validation = Scene::parse(&record.authority.content)
         .and_then(|_| Scene::parse(&record.baseline.content));
     match validation {
-        Ok(_) => Some(record),
+        Ok(_) => Ok(record),
         Err(error) => {
-            tracing::warn!(path, %error, "ignoring incompatible scene recovery record");
-            None
+            tracing::warn!(path, %error, "a scene recovery record holds no drawing this reader can read");
+            Err(recovery::UNREADABLE_DRAWING.to_string())
         }
     }
 }
@@ -1651,13 +1651,30 @@ impl SceneRegistry {
             }
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
-            let (disk, unreadable_disk, recovery) = tokio::task::spawn_blocking(move || {
-                let recovery = recovery::load(&ws, RecoveryKind::Scene, &read_path)?
-                    .and_then(|record| usable_scene_record(&read_path, record));
-                scene_seed_read(&ws, &read_path, recovery)
-            })
-            .await
-            .map_err(|e| AttachError::Task(e.to_string()))??;
+            let ((disk, unreadable_disk, recovery), set_aside) =
+                tokio::task::spawn_blocking(move || {
+                    let (recovery, mut set_aside) =
+                        recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
+                    // A record whose drawing this reader cannot read is set
+                    // aside as any record it cannot use.
+                    let recovery = match recovery
+                        .map(|record| usable_scene_record(&read_path, record))
+                    {
+                        Some(Ok(record)) => Some(record),
+                        Some(Err(reason)) => {
+                            set_aside =
+                                recovery::set_aside(&ws, RecoveryKind::Scene, &read_path, &reason)?;
+                            None
+                        }
+                        None => None,
+                    };
+                    scene_seed_read(&ws, &read_path, recovery).map(|seed| (seed, set_aside))
+                })
+                .await
+                .map_err(|e| AttachError::Task(e.to_string()))??;
+            if let Some(aside) = set_aside {
+                self.keep_notices(vec![KeptNotice::of(aside.notice())]);
+            }
             if disk.is_none() && recovery.is_none() {
                 return Err(AttachError::Workspace(ChanError::NotFound(format!(
                     "not found: {path}"
@@ -1710,16 +1727,25 @@ impl SceneRegistry {
         }
     }
 
+    /// The load every open makes ([`Self::load_recoveries_with`] and
+    /// [`GoneFiles::Draft`]).
+    #[cfg(test)]
+    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+        self.load_recoveries_with(workspace, GoneFiles::Draft);
+    }
+
     /// Load every drawing record a previous process left, before the
     /// workspace serves a request; the document registry's
-    /// [`load_recoveries`](crate::doc_sessions::DocRegistry::load_recoveries)
-    /// rule, for scenes. Runs on a thread that may block.
-    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+    /// [`load_recoveries_with`](crate::doc_sessions::DocRegistry::load_recoveries_with)
+    /// rule, for scenes. A record whose drawing this reader cannot read is
+    /// set aside as any record it cannot use. Runs on a thread that may
+    /// block.
+    pub(crate) fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let paths = match recovery::list(workspace, RecoveryKind::Scene) {
             Ok(paths) => paths,
             Err(error) => {
                 tracing::warn!(%error, "listing scene recovery records failed");
-                return;
+                Vec::new()
             }
         };
         let mut notices = Vec::new();
@@ -1731,10 +1757,19 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            if let Some(notice) = self.load_recovery(workspace, &path) {
+            if let Some(notice) = self.load_recovery(workspace, &path, gone) {
                 notices.push(notice);
             }
         }
+        notices.extend(
+            recovery::unusable(workspace, RecoveryKind::Scene)
+                .iter()
+                .map(|aside| KeptNotice::of(aside.notice())),
+        );
+        self.keep_notices(notices);
+    }
+
+    fn keep_notices(&self, notices: Vec<KeptNotice>) {
         keep_notices(
             &mut self
                 .notices
@@ -1744,8 +1779,22 @@ impl SceneRegistry {
         );
     }
 
-    /// [`Self::load_recoveries`] for one path, under its lock.
-    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<KeptNotice> {
+    /// [`Self::load_recoveries_with`] for one path, under its lock.
+    fn load_recovery(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        gone: GoneFiles,
+    ) -> Option<KeptNotice> {
+        let set_aside = |reason: &str| {
+            if let Err(error) = recovery::set_aside(workspace, RecoveryKind::Scene, path, reason) {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "setting aside an unusable scene recovery record failed; left"
+                );
+            }
+        };
         let record = match recovery::read(workspace, RecoveryKind::Scene, path) {
             Ok(recovery::Stored::Record(record)) => record,
             Ok(recovery::Stored::Skipped) => {
@@ -1754,7 +1803,7 @@ impl SceneRegistry {
             }
             Ok(recovery::Stored::Missing) => return None,
             Ok(recovery::Stored::Unusable(error)) => {
-                tracing::warn!(path, %error, "leaving an unusable scene recovery record");
+                set_aside(&error.to_string());
                 return None;
             }
             Err(error) => {
@@ -1769,15 +1818,30 @@ impl SceneRegistry {
             sweep_record(workspace, RecoveryKind::Scene, path);
             return None;
         }
-        let record = usable_scene_record(path, record)?;
+        let record = match usable_scene_record(path, record) {
+            Ok(record) => record,
+            Err(reason) => {
+                set_aside(&reason);
+                return None;
+            }
+        };
         // As the document loader: a draft only for a file confirmed missing
-        // or whose path runs through a file.
+        // or whose path runs through a file, and none for a load that leaves
+        // such a record where it is.
         match recovery::classify_recorded_file(workspace, path) {
             Err(error) => {
                 tracing::warn!(
                     path,
                     %error,
                     "the file of a scene recovery record cannot be checked; record kept"
+                );
+                return None;
+            }
+            Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
+                tracing::info!(
+                    path,
+                    "the file of a scene recovery record is gone; record left for an open \
+                     that keeps it as a draft"
                 );
                 return None;
             }
@@ -5220,8 +5284,64 @@ mod tests {
         assert!(registry.sessions_snapshot().is_empty());
         assert_eq!(
             recovery::list(&fx.workspace, RecoveryKind::Scene).unwrap(),
-            vec!["corrupt.excalidraw".to_string()],
-            "settled records are swept; one the reader cannot use is left"
+            Vec::<String>::new(),
+            "settled records are swept; one the reader cannot use is set aside"
+        );
+        assert!(fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/scenes/corrupt.excalidraw.json")
+            .is_file());
+        assert!(matches!(
+            registry.recovery_notices().as_slice(),
+            [RecoveryNotice::Unusable { path, .. }] if path == "corrupt.excalidraw"
+        ));
+    }
+
+    /// A drawing record whose scenes this reader cannot read is set aside by
+    /// the attach that meets it, before the session it builds from the file
+    /// can remove or write over it, and the attach tells of it.
+    #[tokio::test]
+    async fn an_attach_sets_aside_a_scene_record_whose_drawing_it_cannot_read() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let unreadable = json!({
+            "format": 1, "kind": "scene", "path": "b.excalidraw",
+            "authority": "not a drawing", "authority_version": 1, "write_budget": 1024,
+            "flushed_mtime_ns": null,
+            "baseline": {"content": "c", "content_hash": content_hash("c"),
+                          "mtime_ns": null, "authority_version": 0},
+            "lifecycle": {"state": "dirty"},
+        })
+        .to_string();
+        fx.workspace
+            .editor_sessions()
+            .unwrap()
+            .write_atomic_stream(
+                "v1/scenes/b.excalidraw.json",
+                chan_workspace::AtomicWriteKind::Bytes,
+                |sink| sink.write_chunk(unreadable.as_bytes()),
+            )
+            .unwrap();
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        assert!(!handle.session().holds_unwritten_text());
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        let aside = fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/scenes/b.excalidraw.json");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), unreadable);
+        assert!(!scene_record_exists(&fx, "b.excalidraw"));
+        let notices = fx.registry.recovery_notices();
+        assert!(
+            matches!(
+                notices.as_slice(),
+                [RecoveryNotice::Unusable { path, reason, .. }]
+                    if path == "b.excalidraw" && reason.contains("drawing")
+            ),
+            "{notices:?}"
         );
     }
 

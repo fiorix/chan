@@ -88,7 +88,7 @@ use crate::collab_sessions::{
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
-    RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
+    GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
     RecoveryState,
 };
 use crate::path_locks::PathLocks;
@@ -2356,6 +2356,40 @@ fn seed_read(
     })
 }
 
+/// Leave `changes` to the document at `path` of `workspace` confirmed and
+/// recorded but not written, as a process that ended before its flush leaves
+/// them, and return where the record is: a record no session of the caller
+/// holds.
+#[cfg(test)]
+pub(crate) async fn leave_dirty_record_in(
+    workspace: &Arc<Workspace>,
+    path: &str,
+    changes: serde_json::Value,
+) -> std::path::PathBuf {
+    let before = Arc::new(DocRegistry::new());
+    let mut page = before
+        .attach(workspace, path, "w-before", None)
+        .await
+        .unwrap();
+    let _frames = page.take_frames();
+    page.push(
+        0,
+        None,
+        vec![UpdateJson {
+            client_id: "c1".into(),
+            changes: serde_json::from_value(changes).unwrap(),
+        }],
+    )
+    .unwrap();
+    before.flush_pass(workspace, &SelfWrites::new()).await;
+    let record = workspace
+        .paths()
+        .editor_sessions
+        .join(format!("v1/documents/{path}.json"));
+    assert!(record.is_file(), "the record was left");
+    record
+}
+
 /// Remove a record the open-time loader found settled; a failure is logged
 /// and the record is swept at a later open.
 pub(crate) fn sweep_record(workspace: &Workspace, kind: RecoveryKind, path: &str) {
@@ -2518,12 +2552,16 @@ impl DocRegistry {
             }
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
-            let seed = tokio::task::spawn_blocking(move || {
-                let recovery = recovery::load(&ws, RecoveryKind::Document, &read_path)?;
-                seed_read(&ws, &read_path, recovery)
+            let (seed, set_aside) = tokio::task::spawn_blocking(move || {
+                let (recovery, set_aside) =
+                    recovery::load(&ws, RecoveryKind::Document, &read_path)?;
+                seed_read(&ws, &read_path, recovery).map(|seed| (seed, set_aside))
             })
             .await
             .map_err(|e| AttachError::Task(e.to_string()))??;
+            if let Some(aside) = set_aside {
+                self.keep_notices(vec![KeptNotice::of(aside.notice())]);
+            }
             let session = match seed {
                 Seed {
                     recovery: Some(record),
@@ -2578,9 +2616,19 @@ impl DocRegistry {
         }
     }
 
+    /// The load every open makes ([`Self::load_recoveries_with`] and
+    /// [`GoneFiles::Draft`]).
+    #[cfg(test)]
+    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+        self.load_recoveries_with(workspace, GoneFiles::Draft);
+    }
+
     /// Load every document record a previous process left, before the
     /// workspace serves a request: at startup and at every reinstall of the
-    /// workspace cell. Runs on a thread that may block.
+    /// workspace cell, keeping the text of a record whose file is gone as a
+    /// draft ([`GoneFiles::Draft`]), and at an Everything reset, leaving such
+    /// a record where it is ([`GoneFiles::Leave`]). Runs on a thread that may
+    /// block.
     ///
     /// A path that already has a session is skipped: that session owns the
     /// record. Each other record is handled under its path's lock. A clean or
@@ -2592,21 +2640,23 @@ impl DocRegistry {
     /// kept. A dirty or conflicted record whose file is confirmed gone
     /// becomes a draft and is removed, so the text is kept where the person
     /// sees it and a new file at the path starts clean (a path that runs
-    /// through a file where a directory was is a file that is gone too); a
-    /// directory or a special file at the path is not, and the record loads
-    /// in conflict with it. A record the reader cannot use, one whose
-    /// file cannot be looked at (a mount that does not answer, a directory
-    /// the process may not search), and one in a directory of the store that
-    /// cannot be listed, is left for a later open. Recoveries that became a
-    /// conflict or a draft are added to [`Self::recovery_notices`].
+    /// through a file where a directory was is a file that is gone too), or
+    /// with [`GoneFiles::Leave`] stays where it is; a directory or a special
+    /// file at the path is not a gone file, and the record loads in conflict
+    /// with it. A record the reader cannot use is set aside
+    /// ([`recovery::set_aside`]). One whose file cannot be looked at (a mount
+    /// that does not answer, a directory the process may not search), and
+    /// one in a directory of the store that cannot be listed, is left for a
+    /// later open. Recoveries that became a conflict or a draft, and every
+    /// record set aside, are added to [`Self::recovery_notices`].
     ///
     /// Takes each path's lock blocking, so it never runs on a runtime worker.
-    pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
+    pub(crate) fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let paths = match recovery::list(workspace, RecoveryKind::Document) {
             Ok(paths) => paths,
             Err(error) => {
                 tracing::warn!(%error, "listing document recovery records failed");
-                return;
+                Vec::new()
             }
         };
         let mut notices = Vec::new();
@@ -2618,10 +2668,19 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            if let Some(notice) = self.load_recovery(workspace, &path) {
+            if let Some(notice) = self.load_recovery(workspace, &path, gone) {
                 notices.push(notice);
             }
         }
+        notices.extend(
+            recovery::unusable(workspace, RecoveryKind::Document)
+                .iter()
+                .map(|aside| KeptNotice::of(aside.notice())),
+        );
+        self.keep_notices(notices);
+    }
+
+    fn keep_notices(&self, notices: Vec<KeptNotice>) {
         keep_notices(
             &mut self
                 .notices
@@ -2631,8 +2690,13 @@ impl DocRegistry {
         );
     }
 
-    /// [`Self::load_recoveries`] for one path, under its lock.
-    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<KeptNotice> {
+    /// [`Self::load_recoveries_with`] for one path, under its lock.
+    fn load_recovery(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        gone: GoneFiles,
+    ) -> Option<KeptNotice> {
         let record = match recovery::read(workspace, RecoveryKind::Document, path) {
             Ok(recovery::Stored::Record(record)) => record,
             Ok(recovery::Stored::Skipped) => {
@@ -2641,7 +2705,16 @@ impl DocRegistry {
             }
             Ok(recovery::Stored::Missing) => return None,
             Ok(recovery::Stored::Unusable(error)) => {
-                tracing::warn!(path, %error, "leaving an unusable document recovery record");
+                let reason = error.to_string();
+                if let Err(error) =
+                    recovery::set_aside(workspace, RecoveryKind::Document, path, &reason)
+                {
+                    tracing::warn!(
+                        path,
+                        %error,
+                        "setting aside an unusable document recovery record failed; left"
+                    );
+                }
                 return None;
             }
             Err(error) => {
@@ -2667,6 +2740,14 @@ impl DocRegistry {
                     path,
                     %error,
                     "the file of a document recovery record cannot be checked; record kept"
+                );
+                return None;
+            }
+            Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
+                tracing::info!(
+                    path,
+                    "the file of a document recovery record is gone; record left for an open \
+                     that keeps it as a draft"
                 );
                 return None;
             }
@@ -8050,9 +8131,67 @@ mod tests {
         assert!(registry.sessions_snapshot().is_empty());
         assert_eq!(
             recovery::list(&fx.workspace, RecoveryKind::Document).unwrap(),
-            vec!["corrupt.md".to_string()],
-            "settled records are swept; one the reader cannot use is left"
+            Vec::<String>::new(),
+            "settled records are swept; one the reader cannot use is set aside"
         );
+        let aside = fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/documents/corrupt.md.json");
+        assert_eq!(
+            std::fs::read(&aside).unwrap(),
+            json!({"not": "a record"}).to_string().as_bytes()
+        );
+        let notices = registry.recovery_notices();
+        let [RecoveryNotice::Unusable { path, record, .. }] = notices.as_slice() else {
+            panic!("one notice of the record set aside: {notices:?}");
+        };
+        assert_eq!(
+            (path.as_str(), std::path::Path::new(record)),
+            ("corrupt.md", aside.as_path())
+        );
+        // A later open tells of it again, and no more once it is removed.
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert_eq!(restarted.recovery_notices(), notices);
+        std::fs::remove_file(&aside).unwrap();
+        assert_eq!(restarted.recovery_notices(), Vec::new());
+    }
+
+    /// A session an attach builds from the file beside a record the reader
+    /// cannot use never removes or writes over that record: the attach sets
+    /// it aside first and tells of it.
+    #[tokio::test]
+    async fn an_attach_sets_aside_a_record_it_cannot_use() {
+        let fx = fixture(&[("a.md", "hello")]);
+        fx.workspace
+            .editor_sessions()
+            .unwrap()
+            .write_atomic_stream(
+                "v1/documents/a.md.json",
+                chan_workspace::AtomicWriteKind::Bytes,
+                |sink| sink.write_chunk(b"{not json"),
+            )
+            .unwrap();
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        backdate_dirty(handle.session());
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        assert_eq!(fx.workspace.read_text("a.md").unwrap(), "helloY");
+        let aside = fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/documents/a.md.json");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{not json");
+        assert!(matches!(
+            fx.registry.recovery_notices().as_slice(),
+            [RecoveryNotice::Unusable { path, .. }] if path == "a.md"
+        ));
     }
 
     #[tokio::test]

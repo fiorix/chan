@@ -4464,6 +4464,10 @@ async fn handle_open(
 /// lock another process holds answers as that delete does too: 409 and the
 /// sentence of
 /// [`workspace_open_elsewhere`](crate::error::workspace_open_elsewhere).
+/// While the workspace's editor recovery records hold text no file does, the
+/// forget, which wipes them, is refused as an Everything reset is: 409
+/// `unsaved_documents`, with nothing changed
+/// ([`forget_refusal`](crate::routes::forget_refusal)).
 async fn handle_forget(
     State(state): State<Arc<DevserverState>>,
     AxumPath(prefix_tail): AxumPath<String>,
@@ -4472,6 +4476,11 @@ async fn handle_forget(
     // The wildcard captures the prefix without its leading slash (the
     // client appends the prefix value verbatim to the route base).
     let prefix = format!("/{}", prefix_tail.trim_start_matches('/'));
+    if let Some((root, _, _)) = state.forgettable_at(&prefix) {
+        if let Some(refusal) = crate::routes::forget_refusal(state.host.library(), &root).await {
+            return refusal;
+        }
+    }
     match state.forget_workspace(&prefix, query.force).await {
         Ok(WorkspaceLifecycleOutcome::Completed) => StatusCode::NO_CONTENT.into_response(),
         Ok(WorkspaceLifecycleOutcome::NotFound) => {
@@ -21158,6 +21167,140 @@ mod tests {
             .await
             .expect("already removed")
             .not_found());
+    }
+
+    /// A forget, which wipes the workspace's recovery records and drafts,
+    /// refuses as an Everything reset does while the record store holds text
+    /// no file does, naming its path, or a record the reader cannot use,
+    /// naming where it set that record aside and why, and changes nothing:
+    /// the workspace stays registered and the records stay. Once the text is
+    /// written (here by an open that loads the record and flushes it) and the
+    /// unusable record removed, the forget goes ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forget_refuses_while_the_record_store_holds_unsaved_text() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "hello").unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let stored = state
+            .host
+            .library()
+            .register_workspace(root.path())
+            .unwrap()
+            .root_path;
+        let prefix = registered_workspace_prefix(&stored).unwrap();
+        // What a process that ended before its flush leaves, and a drawing's
+        // record no reader of this release can use.
+        let record = {
+            let workspace = state.host.library().open_workspace(root.path()).unwrap();
+            workspace
+                .editor_sessions()
+                .unwrap()
+                .write_atomic_stream(
+                    "v1/scenes/x.excalidraw.json",
+                    chan_workspace::AtomicWriteKind::Bytes,
+                    |sink| sink.write_chunk(b"{not a record"),
+                )
+                .unwrap();
+            crate::doc_sessions::leave_dirty_record_in(
+                &workspace,
+                "a.md",
+                serde_json::json!([5, [0, "Y"]]),
+            )
+            .await
+        };
+        let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+
+        let (status, _, body) = forget_over_the_router(app.clone(), prefix.clone()).await;
+        assert_eq!(
+            (status, body["code"].clone(), body["paths"].clone()),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["a.md", "x.excalidraw"])
+            ),
+            "{body}"
+        );
+        let aside = std::path::PathBuf::from(
+            body["unusable"][0]["record"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the unusable record is named: {body}")),
+        );
+        assert_eq!(body["unusable"][0]["path"], "x.excalidraw", "{body}");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{not a record");
+        assert_eq!(state.host.library().list_workspaces().len(), 1);
+        assert!(record.is_file(), "the refused forget kept the record");
+        std::fs::remove_file(&aside).unwrap();
+
+        {
+            let workspace = state.host.library().open_workspace(root.path()).unwrap();
+            let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
+            let loader = {
+                let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
+                tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
+            };
+            loader.await.unwrap();
+            assert!(registry.get("a.md").is_some(), "the open loads the record");
+            let unwritten = registry
+                .flush_all(&workspace, &crate::self_writes::SelfWrites::new())
+                .await;
+            assert!(unwritten.is_empty(), "{unwritten:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+            "helloY"
+        );
+        let (status, _, body) = forget_over_the_router(app, prefix).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(state.host.library().list_workspaces().is_empty());
+    }
+
+    /// A mounted workspace's forget refuses over unsaved text in its record
+    /// store as an unmounted one's does, and before it closes anything: the
+    /// workspace stays mounted, through the devserver's management route and
+    /// the launcher's delete alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mounted_workspaces_forget_refuses_over_unsaved_text_and_closes_nothing() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "hello").unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let prefix = state.register_workspace(root.path()).await.expect("mount");
+        // A record the mounted tenant's sessions do not hold, as one an open
+        // that could not look at its file leaves.
+        let record = crate::doc_sessions::leave_dirty_record_in(
+            &state.host.live_workspace(root.path()).expect("mounted"),
+            "a.md",
+            serde_json::json!([5, [0, "Y"]]),
+        )
+        .await;
+        let app = devserver_app_with_a_mutable_launcher(&state);
+
+        for (route, (status, _, body)) in [
+            (
+                "the management route",
+                forget_over_the_router(app.clone(), prefix.clone()).await,
+            ),
+            (
+                "the launcher's delete",
+                launcher_delete_over_the_router(app.clone(), prefix.clone()).await,
+            ),
+        ] {
+            assert_eq!(
+                (status, body["code"].clone(), body["paths"].clone()),
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!("unsaved_documents"),
+                    serde_json::json!(["a.md"])
+                ),
+                "{route}: {body}"
+            );
+        }
+        assert_eq!(state.host.mounted_prefixes().unwrap(), vec![prefix]);
+        assert_eq!(state.host.library().list_workspaces().len(), 1);
+        assert!(record.is_file());
     }
 
     #[tokio::test]

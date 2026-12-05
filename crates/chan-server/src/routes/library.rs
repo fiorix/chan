@@ -2879,6 +2879,11 @@ async fn handle_workspace_off(
 ///
 /// A surface with a [`WorkspaceRemoval`] runs that in place of the host's
 /// removal, and answers what it returns the same way.
+///
+/// The removal wipes the workspace's editor recovery records and drafts, so
+/// while its record store holds text no file does it is refused as an
+/// Everything reset is (`unsaved_documents`), with nothing changed
+/// ([`forget_refusal`](crate::routes::forget_refusal)).
 async fn handle_remove_workspace(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2894,6 +2899,9 @@ async fn handle_remove_workspace(
     let Some((prefix, root)) = resolve_workspace(&host, &id) else {
         return crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into());
     };
+    if let Some(refusal) = crate::routes::forget_refusal(host.library(), &root).await {
+        return refusal;
+    }
     let removed = match &state.removal {
         Some(removal) => removal(prefix, query.force).await,
         None => host.remove_workspace_for_root(&root, query.force).await,
