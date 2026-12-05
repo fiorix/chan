@@ -9,12 +9,13 @@ Status: accepted for v0.138.0 by the owner on 2026-12-05 as a follow-up row from
 ## What exists today, by reading
 
 - `cs upload` and `cs download` send `Upload` and `Download` control requests naming the terminal's window (`crates/chan-shell/src/cli.rs`), which the devserver turns into `upload` and `download` window commands for the workspace app showing that window.
-- The workspace app takes its desktop paths only under chan-desktop (`isTauriDesktop()`, `web/packages/workspace-app/src/state/store.svelte.ts`). On a phone it takes the browser's: an upload request bubble whose tap opens an `<input type="file">` picker (`web/packages/workspace-app/src/state/uploadRequest.svelte.ts`), and a download through an `<a download>` hand-off to the browser's download manager (`fileOps.downloadPath`).
-- The phone apps handle neither: nothing under `mobile/` answers a WebView download (no WKDownload delegate on iOS, no DownloadListener on Android) or gives Android's WebView a file chooser, while iOS's WKWebView presents a picker for a file input on its own. So by reading a download most likely does nothing on either phone, or opens the file in place, and an upload most likely works on iOS and not on Android. None of this has been observed.
+- The workspace app takes its native paths in any Tauri webview (`isTauriDesktop()`, `web/packages/workspace-app/src/api/desktop.ts`), the phone apps included, since they carry the Tauri runtime and grant it to the devserver's origin: an upload raises the native picker and sends the files through `upload_files_native`, and a download calls `download_file_native` (`web/packages/workspace-app/src/state/store.svelte.ts`). The browser's paths, an upload request bubble with an `<input type="file">` picker (`uploadRequest.svelte.ts`) and an `<a download>` hand-off (`fileOps.downloadPath`), run only outside Tauri.
+- The phone apps register neither native command: both are on the desktop-only list (`mobile/common/test_support/acl.rs`) and absent from the phone's handler (`mobile/common/src/lib.rs`). So by reading both fail on both phones with a refused call: a failed transfer row for a download, and "upload failed" for an upload. Nothing under `mobile/` answers a WebView download (no WKDownload delegate on iOS, no DownloadListener on Android) or gives Android's WebView a file chooser either, which matters only if the phones take the browser's paths. None of this has been observed.
 - Through a gateway both are plain HTTP requests on the workspace's origin with the session cookie, which the gateway relays (`gateway/crates/devserver-proxy/src/proxy.rs`); not observed either.
 
 ## To decide
 
+- Which path the phones take: the two native commands built for the phones (a picker for the upload and a save for the download, on iOS and Android), or the workspace app sending the phones down the browser's paths (`isTauriMobileApp()`) with a WebView download handler on each phone and a file chooser on Android.
 - Where a download lands on each phone: the iOS share sheet or Files, Android's Downloads.
 - Whether a directory's download (an archive) is in scope on the phones.
 
