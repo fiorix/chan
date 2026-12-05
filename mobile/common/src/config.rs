@@ -1848,6 +1848,20 @@ mod tests {
     }
 
     #[test]
+    fn port_draws_stay_in_their_range_and_the_ranges_are_apart() {
+        assert!(TUNNEL_PICK_PORTS.end() < LAUNCHER_PORTS.start());
+        let small = 10..=11;
+        let drawn: std::collections::HashSet<u16> =
+            (0..200).map(|_| draw_port(&small).unwrap()).collect();
+        assert_eq!(drawn, [10, 11].into_iter().collect());
+        for range in [TUNNEL_PICK_PORTS, LAUNCHER_PORTS] {
+            for _ in 0..1000 {
+                assert!(range.contains(&draw_port(&range).unwrap()));
+            }
+        }
+    }
+
+    #[test]
     fn tunnel_ports_in_the_launchers_range_are_kept_for_good_and_capped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
