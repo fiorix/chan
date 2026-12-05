@@ -14,6 +14,8 @@ mod platform;
 mod runtime_capability;
 #[cfg(test)]
 pub mod test_support;
+#[cfg(target_os = "ios")]
+mod webview_cache;
 #[cfg(any(target_os = "ios", test))]
 mod webview_proxy;
 

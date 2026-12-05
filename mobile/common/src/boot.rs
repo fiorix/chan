@@ -216,7 +216,14 @@ pub fn run(
                     tracing::warn!(%error, "mobile listeners are not proved at boot");
                 }
             }
-            let url = boot_page_url(&state_for_setup).map_err(std::io::Error::other)?;
+            // A pending WebView cache clean-up holds main on a native page:
+            // the launcher opens only once the clear is done.
+            let clear_cache = crate::webview_cache::clear_pending(&state_for_setup);
+            let url = if clear_cache {
+                crate::webview_cache::starting_url()
+            } else {
+                boot_page_url(&state_for_setup).map_err(std::io::Error::other)?
+            };
             let (build_url, native_page) = main_build_target(&url);
             let builder =
                 WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
@@ -233,7 +240,7 @@ pub fn run(
             if let Some(page) = native_page {
                 main.navigate(page)?;
             }
-            let unavailable = url.scheme() == "data";
+            let unavailable = !clear_cache && url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
             if unavailable {
                 crate::mobile_auth::schedule_listener_recovery(app.handle());
@@ -273,6 +280,13 @@ pub fn run(
                     rx,
                 ));
             }
+            if clear_cache {
+                crate::webview_cache::start_clear(
+                    app.handle(),
+                    state_for_setup.platform().map_err(std::io::Error::other)?,
+                    crate::webview_cache::CLEAR_TIMEOUT,
+                );
+            }
             Ok(())
         })
         .invoke_handler(crate::app_invoke_handler())
@@ -293,6 +307,27 @@ fn main_build_target(url: &url::Url) -> (url::Url, Option<url::Url>) {
         (blank, Some(url.clone()))
     } else {
         (url.clone(), None)
+    }
+}
+
+/// Open on `"main"` what boot opens once the WebView cache clean-up is done
+/// ([`crate::webview_cache`]): the launcher, or the native Computers page and
+/// the listener recovery while the listeners are not proved.
+pub(crate) fn open_main_after_clear<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    main: &tauri::WebviewWindow<R>,
+) {
+    match boot_page_url(state) {
+        Ok(url) if url.scheme() != "data" => {
+            if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(main, state) {
+                tracing::warn!(%error, "opening the launcher after the cache clean-up failed");
+            }
+        }
+        _ => {
+            crate::show_computers_unavailable(main, state);
+            crate::mobile_auth::schedule_listener_recovery(app);
+        }
     }
 }
 
@@ -429,6 +464,33 @@ mod tests {
         assert_eq!(main.url().unwrap(), page);
         let launcher: url::Url = "http://127.0.0.1:8471/?t=tok".parse().unwrap();
         assert_eq!(main_build_target(&launcher), (launcher.clone(), None));
+    }
+
+    /// While the one-time WebView cache clean-up is pending, boot builds
+    /// main on the native starting page, leaves the listener recovery to the
+    /// clean-up's end, and starts the clear only after its setup is done.
+    /// The mock runtime cannot run boot, so the order is pinned on the source.
+    #[test]
+    fn boot_holds_the_launcher_until_the_cache_clean_up() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let pending = setup
+            .find("let clear_cache = crate::webview_cache::clear_pending(&state_for_setup);")
+            .expect("boot asks whether the clean-up is pending");
+        let page = setup
+            .find("crate::webview_cache::starting_url()")
+            .expect("boot opens the starting page while it is");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let recovery = setup
+            .find("let unavailable = !clear_cache && url.scheme() == \"data\";")
+            .expect("the clean-up's end, not boot, schedules recovery");
+        let clear = setup
+            .find("if clear_cache {\n                crate::webview_cache::start_clear(")
+            .expect("boot starts the clear when it is pending");
+        let end = setup.rfind("Ok(())").unwrap();
+        assert!(
+            pending < page && page < main && main < recovery && recovery < clear && clear < end
+        );
     }
 
     #[tokio::test]

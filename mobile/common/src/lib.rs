@@ -25,6 +25,7 @@ pub(crate) mod state;
 pub(crate) mod terminal_opacity;
 #[cfg(feature = "diagnostic-log")]
 pub(crate) mod timing;
+pub(crate) mod webview_cache;
 pub(crate) mod window_feed;
 pub(crate) mod window_ops;
 pub(crate) mod wireguard;

@@ -513,6 +513,12 @@ impl ConfigStore {
         self.path.with_file_name("wireguard")
     }
 
+    /// The marker of the one-time WebView cache clean-up, beside this file
+    /// ([`crate::webview_cache`]).
+    pub fn webview_cache_marker(&self) -> PathBuf {
+        self.path.with_file_name("webview-cache-cleared")
+    }
+
     pub fn get(&self) -> io::Result<Config> {
         #[cfg(test)]
         if self.read_failure {

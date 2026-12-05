@@ -118,6 +118,14 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn exclude_from_backup(&self, _dir: &Path) -> Result<(), String> {
         Ok(())
     }
+
+    /// Clear the WebView's HTTP caches and service workers, keeping local
+    /// storage and cookies, and call `done` with the outcome, once. The
+    /// default has nothing to clear: Android's activity deletes the
+    /// WebView's cache before any WebView exists.
+    fn clear_webview_cache(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        done(Ok(()));
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +135,8 @@ pub(crate) struct FakePlatform {
     pub(crate) pat: std::sync::Mutex<Option<StoredPat>>,
     pub(crate) fail_signin: std::sync::atomic::AtomicBool,
     pub(crate) fail_stop: std::sync::atomic::AtomicBool,
+    #[allow(clippy::type_complexity)]
+    pub(crate) clear_done: std::sync::Mutex<Option<Box<dyn FnOnce(Result<(), String>) + Send>>>,
 }
 
 #[cfg(test)]
@@ -195,5 +205,12 @@ impl MobilePlatform for FakePlatform {
             .unwrap()
             .push(format!("exclude-from-backup:{}", dir.display()));
         Ok(())
+    }
+    fn clear_webview_cache(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("clear-webview-cache".into());
+        *self.clear_done.lock().unwrap() = Some(done);
     }
 }
