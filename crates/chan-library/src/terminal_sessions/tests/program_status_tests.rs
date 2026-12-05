@@ -1965,14 +1965,14 @@ fn owned_status_tunnel_error_is_removed_at_arrival_or_next_yes() {
     tunnel.tunnel_ready([("127.0.0.1:4444", 3000)]);
     assert_eq!(
         rig.snapshot().records[0].msg.as_deref(),
-        Some("desktop 127.0.0.1:4444 -> devserver 127.0.0.1:3000")
+        Some("app 127.0.0.1:4444 -> devserver 127.0.0.1:3000")
     );
     tunnel.tunnel_failed(true);
     assert_eq!(rig.snapshot().records.len(), 1, "tunnel error is retained");
     assert_eq!(rig.snapshot().records[0].state, ProgramState::Error);
     assert_eq!(
         rig.snapshot().records[0].msg.as_deref(),
-        Some("Tunnel closed by the desktop")
+        Some("Tunnel closed by the app")
     );
     rig.session.set_focused(false);
     assert_eq!(
@@ -2130,7 +2130,7 @@ fn owned_status_tunnel_message_is_bounded_and_control_characters_are_replaced() 
     let message = snapshot.records[0].msg.as_deref().unwrap();
     assert_eq!(
         message,
-        format!("desktop \u{fffd}{}", "é".repeat(1018)),
+        format!("app \u{fffd}{}", "é".repeat(1020)),
         "message clips to 2048 bytes on a UTF-8 boundary"
     );
     assert!(message.len() <= 2048);
@@ -2144,7 +2144,7 @@ fn owned_status_tunnel_message_names_every_tunnel_of_a_command() {
     let snapshot = rig.snapshot();
     assert_eq!(
         snapshot.records[0].msg.as_deref(),
-        Some("desktop 127.0.0.1:4444 -> devserver 127.0.0.1:3000; desktop [::1]:4445 -> devserver 127.0.0.1:3001")
+        Some("app 127.0.0.1:4444 -> devserver 127.0.0.1:3000; app [::1]:4445 -> devserver 127.0.0.1:3001")
     );
     // Many pairs clip as one message, on a pair boundary or inside one.
     let bound = "127.0.0.1:65000";
@@ -2152,7 +2152,7 @@ fn owned_status_tunnel_message_names_every_tunnel_of_a_command() {
     let snapshot = rig.snapshot();
     let message = snapshot.records[0].msg.as_deref().unwrap();
     assert!(message.len() <= 2048, "{}", message.len());
-    assert!(message.starts_with("desktop 127.0.0.1:65000 -> devserver 127.0.0.1:3000; "));
+    assert!(message.starts_with("app 127.0.0.1:65000 -> devserver 127.0.0.1:3000; "));
 }
 
 fn publications(rig: &Rig) -> usize {

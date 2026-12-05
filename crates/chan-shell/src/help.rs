@@ -1808,7 +1808,7 @@ SEE ALSO:
 "#;
 
 /// `cs tunnel` long help (manpage head).
-pub(crate) const CS_TUNNEL: &str = r#"Forward ports of the machine viewing this window back to this devserver host.
+pub(crate) const CS_TUNNEL: &str = r#"Forward ports of the machine viewing this window back to this host.
 
 `cs tunnel 8080:3000` asks the chan app viewing this window
 (chan-desktop, or the chan phone app) to listen on 127.0.0.1:8080 of
@@ -1836,16 +1836,20 @@ The command IS the tunnels: it stays in the foreground for their
 whole life, they die when it exits (Ctrl-C), and it exits when they
 die (the app disconnects or, on a phone, leaves the foreground, or the
 window closes). The group is all or nothing: a listener the app
-cannot bind fails the command and closes the others. A devserver admits at most 32 live tunnels
-across every terminal (server.tunnel.max_live in server.toml); a
-command that would exceed it is refused whole. Today the tunnels
+cannot bind fails the command and closes the others. A devserver
+admits at most 32 live tunnels across every terminal
+(server.tunnel.max_live in server.toml); a command that would exceed
+it is refused whole. Today the tunnels
 carry TCP only; --proto udp is recognized but refused as not
 implemented yet.
 
 The phone app holds at most 8 tunnels, and only while it is in the
-foreground: sending it to the background closes every one. Its pane
-menu lists this devserver's tunnels under Tunnels; a row opens the
-page in the app's in-app browser view.
+foreground: sending it to the background closes every one, and so
+does disconnecting or reconnecting this computer in the app. It
+refuses its own ports, and after 1024 different tunnel ports it asks
+for one an earlier tunnel used. Its pane menu lists this devserver's
+tunnels under Tunnels; a row opens the page in the app's in-app
+browser view.
 "#;
 
 /// `cs tunnel` examples, side effects, and caveats.
@@ -1895,10 +1899,11 @@ CAUTIONS:
   all down. A bind failure in the app fails the command with the
   app's error and closes the other listeners, and no listener
   acknowledged within 10 seconds exits 124. When the tunnels die
-  first (the app quits or, on a phone, goes to the background, the
-  window closes), the command exits 1 with the reason. A command that would take the devserver
-  past server.tunnel.max_live live tunnels (32 by default) is
-  refused before any listener opens; the error names the counts.
+  first (the app quits or, on a phone, goes to the background, or
+  the window closes), the command exits 1 with the reason. A command
+  that would take the devserver past server.tunnel.max_live live
+  tunnels (32 by default) is refused before any listener opens; the
+  error names the counts.
 
 CAVEATS:
   The window must be viewed by the owner's chan-desktop or chan

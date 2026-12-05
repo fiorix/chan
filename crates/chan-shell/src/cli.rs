@@ -2197,8 +2197,9 @@ fn tunnel_request_specs(proto: Proto, specs: Vec<TunnelSpecArg>) -> Result<Vec<T
 }
 
 /// Warn, once per address, when specs bind a non-loopback interface on the
-/// desktop machine: everything that can reach that interface reaches the
-/// forwarded devserver ports, and there is no gate on the listeners.
+/// machine viewing the window: everything that can reach that interface
+/// reaches the forwarded devserver ports, and there is no gate on the
+/// listeners. A phone app refuses such a bind outright.
 fn warn_non_loopback_tunnel_binds(specs: &[TunnelSpec]) {
     let mut warned = Vec::new();
     for spec in specs.iter().filter(|spec| !spec.is_loopback_bind()) {
@@ -2212,9 +2213,9 @@ fn warn_non_loopback_tunnel_binds(specs: &[TunnelSpec]) {
         let ports = |ports: Vec<String>| ports.join(", ");
         eprintln!(
             "WARNING: binding {} on port{} {} exposes the tunnel on a non-loopback \
-             interface of the desktop machine; anything that reaches it reaches \
-             port{} {} on this host. Omit the bind address to keep the listener \
-             on loopback.",
+             interface of the machine viewing this window; anything that reaches \
+             it reaches port{} {} on this host. Omit the bind address to keep the \
+             listener on loopback; a phone app refuses any address but 127.0.0.1.",
             spec.bind_addr,
             if specs.len() > 1 { "s" } else { "" },
             ports(

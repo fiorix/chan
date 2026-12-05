@@ -60,7 +60,7 @@ impl fmt::Display for TunnelSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "desktop {} -> devserver 127.0.0.1:{} ({})",
+            "app {} -> devserver 127.0.0.1:{} ({})",
             render_authority(self.bind_addr, self.desktop_port),
             self.devserver_port,
             self.proto
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(spec.devserver_port, 3000);
         assert_eq!(
             spec.to_string(),
-            "desktop 127.0.0.1:3000 -> devserver 127.0.0.1:3000 (tcp)"
+            "app 127.0.0.1:3000 -> devserver 127.0.0.1:3000 (tcp)"
         );
 
         // The shorthand composes with a bracketed bind address.
@@ -478,7 +478,7 @@ mod tests {
         let spec = tcp("8080:3000").unwrap();
         assert_eq!(
             spec.to_string(),
-            "desktop 127.0.0.1:8080 -> devserver 127.0.0.1:3000 (tcp)"
+            "app 127.0.0.1:8080 -> devserver 127.0.0.1:3000 (tcp)"
         );
     }
 

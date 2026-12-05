@@ -4400,7 +4400,7 @@ async fn handle_tunnel<R, W>(
                         return write_response(
                             write,
                             &ControlResponse::Error {
-                                message: "tunnel registration ended before the desktop answered"
+                                message: "tunnel registration ended before the app answered"
                                     .into(),
                             },
                         )
@@ -15111,7 +15111,7 @@ position = { row = 0, col = 1 }
         let mut reader = tokio::io::BufReader::new(&mut client);
         match read_response(&mut reader).await {
             Some(ControlResponse::Ok { message }) => {
-                assert!(message.contains("desktop 127.0.0.1:8080"), "{message}");
+                assert!(message.contains("app 127.0.0.1:8080"), "{message}");
                 assert!(message.contains("devserver 127.0.0.1:3000"), "{message}");
                 assert!(message.contains("(tcp)"), "{message}");
             }
@@ -15317,7 +15317,7 @@ position = { row = 0, col = 1 }
                     message.starts_with("the app refused the tunnel"),
                     "{message}"
                 );
-                assert!(message.contains("desktop 127.0.0.1:8081"), "{message}");
+                assert!(message.contains("app 127.0.0.1:8081"), "{message}");
                 assert!(message.contains("address in use"), "{message}");
             }
             other => panic!("expected the refusal, got {other:?}"),
