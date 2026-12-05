@@ -18,7 +18,7 @@ use chan_workspace::{
 };
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
-use crate::error::{err, err_from};
+use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
 use crate::indexer::Indexer;
 use crate::routes::run_blocking;
@@ -166,8 +166,17 @@ pub(super) const IMPORT_DRAIN_DEADLINE: Duration = Duration::from_millis(2000);
 #[derive(Debug)]
 enum MetadataImportError {
     Busy,
+    /// The import closes every document and drawing, and these paths hold
+    /// text that did not reach their files.
+    Unwritten(Vec<String>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
+}
+
+/// The paths a reset or an import refused over, beside the sentence.
+#[derive(serde::Serialize)]
+pub(super) struct UnwrittenPaths {
+    pub(super) paths: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -189,6 +198,18 @@ fn err_from_metadata_import(e: &MetadataImportError) -> Response {
             StatusCode::CONFLICT,
             "workspace busy: in-flight requests still hold the writer lock; retry in a moment"
                 .into(),
+        ),
+        MetadataImportError::Unwritten(paths) => err_code(
+            StatusCode::CONFLICT,
+            format!(
+                "unsaved text: {} not written to disk (a failed write or an unresolved \
+                 conflict); an import closes every open document, so nothing was imported",
+                paths.join(", ")
+            ),
+            "unsaved_documents",
+            UnwrittenPaths {
+                paths: paths.clone(),
+            },
         ),
         MetadataImportError::Core(c) => err_from(c),
         MetadataImportError::Poisoned(what) => err(
@@ -298,7 +319,15 @@ fn perform_metadata_import_with(
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(MetadataImportError::Busy);
     }
-    close_workspace_sessions(state, &workspace_strong, "import", false);
+    // As a reset: no push changes a document or a drawing from here on, and
+    // text the closing flush cannot write closes nothing and refuses the
+    // import, the sessions, their records and the terminals as they were.
+    let _frozen = EditorFreeze::new(state);
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "import", true);
+    if !unwritten.is_empty() {
+        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
+        return Err(MetadataImportError::Unwritten(unwritten));
+    }
     let released = Arc::downgrade(&workspace_strong);
     let lock_dir = workspace_strong.paths().lock.clone();
     drop(workspace_strong);
@@ -710,11 +739,12 @@ pub(super) fn another_processes_lock(
 }
 
 /// Refuses every push to the document and drawing sessions while it lives,
-/// for a storage reset's span: with the cell's write guard, which keeps out
-/// every HTTP write and the flusher and reconciler, nothing changes a session
-/// between the reset's flush check and its close. A refused push closes its
-/// socket with the `resetting` reason, which a page takes as transient: it
-/// redials and sends the edit again once the reset has ended.
+/// for a storage reset's or a metadata import's span: with the cell's write
+/// guard, which keeps out every HTTP write and the flusher and reconciler,
+/// nothing changes a session between the closing flush and the close. A
+/// refused push closes its socket with the `resetting` reason, which a page
+/// takes as transient: it redials and sends the edit again once the reset
+/// or the import has ended.
 pub(super) struct EditorFreeze<'a> {
     state: &'a AppState,
 }
@@ -741,11 +771,11 @@ impl Drop for EditorFreeze<'_> {
 /// [`held_past_release`] found the workspace still held or chan-workspace
 /// refused the operation over a lock still held.
 ///
-/// With `keep_unwritten` (a reset that wipes the records), the closing
-/// flush runs with every session still open, and text it cannot write
-/// closes nothing: every session stays in its registry and every terminal
-/// open, and the paths of that text are returned for the caller to refuse
-/// on.
+/// With `keep_unwritten` (an Everything reset, which wipes the records, and
+/// an import), the closing flush runs with every session still open, and
+/// text it cannot write closes nothing: every session stays in its registry
+/// and every terminal open, and the paths of that text are returned for the
+/// caller to refuse on.
 pub(super) fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
@@ -1246,6 +1276,179 @@ mod tests {
             }
             state.library.open_workspace(&state.workspace_root)
         }
+    }
+
+    /// The import of `archive`, on a thread that may block, as the route
+    /// runs it: its answer's status and body.
+    #[cfg(unix)]
+    async fn import(
+        state: Arc<AppState>,
+        archive: Vec<u8>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let response = match tokio::task::spawn_blocking(move || {
+            perform_metadata_import(&state, archive, false, false)
+        })
+        .await
+        .unwrap()
+        {
+            Ok(report) => Json(report).into_response(),
+            Err(error) => err_from_metadata_import(&error),
+        };
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    fn open_terminal(state: &AppState) -> crate::terminal_sessions::AttachHandle {
+        state
+            .terminal_sessions
+            .create(crate::terminal_sessions::CreateOptions {
+                size: portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: Some("live".into()),
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                env: Default::default(),
+                profile: None,
+            })
+            .unwrap()
+    }
+
+    /// A page's push during an import, here as it reaches its close, is
+    /// refused for a document and a drawing alike, as during a reset: what
+    /// the closing flush finds written stays written through the close.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_during_an_import_is_refused() {
+        let test = import_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("live.excalidraw", board).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "live.excalidraw", "window")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        drop(workspace);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let importing = tokio::spawn(import(state.clone(), test.archive.clone()));
+        at_close.await.unwrap();
+        let pushed = doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
+            }],
+        );
+        let drawn = canvas.push(
+            vec![serde_json::json!({
+                "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                "index": "a1", "isDeleted": false,
+            })],
+            None,
+            None,
+        );
+        let held = (
+            doc.session().http_read_view().content,
+            canvas.session().http_read_view().authority_version,
+        );
+        release.send(()).unwrap();
+        let (status, body) = importing.await.unwrap();
+        assert_eq!(
+            (pushed.is_err(), drawn.is_err(), held),
+            (true, true, ("hello".to_string(), 0)),
+            "the pushes answered {pushed:?} and {drawn:?}"
+        );
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    }
+
+    /// Text a session holds unwritten when an import closes it (set on the
+    /// session at the close, past the freeze no page's push gets through),
+    /// with a closing flush that cannot write it, keeps the import from
+    /// closing anything: it is refused naming the path, and the same session
+    /// is in its registry with its text, the terminals open, its record on
+    /// disk.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_whose_closing_flush_fails_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = import_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        let doc = {
+            let mut doc = state
+                .doc_sessions
+                .attach(&workspace, "note.md", "window", None)
+                .await
+                .unwrap();
+            let _ = doc.take_frames();
+            doc
+        };
+        let terminal = open_terminal(&state);
+        let file = workspace.root().join("note.md");
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/note.md.json");
+        drop(workspace);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let importing = tokio::spawn(import(state.clone(), test.archive.clone()));
+        at_close.await.unwrap();
+        doc.session().apply_replace("c1", "helloY").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        release.send(()).unwrap();
+        let (status, body) = importing.await.unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            (status, body["code"].clone(), body["paths"].clone()),
+            (
+                axum::http::StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["note.md"])
+            ),
+            "{body}"
+        );
+        let kept = state
+            .doc_sessions
+            .get("note.md")
+            .expect("the session is still in its registry");
+        assert_eq!(
+            (
+                Arc::ptr_eq(&kept, doc.session()),
+                kept.http_read_view().content.as_str(),
+                state
+                    .terminal_sessions
+                    .roster()
+                    .iter()
+                    .any(|entry| entry.id == terminal.id()),
+                record.is_file(),
+            ),
+            (true, "helloY", true, true),
+            "(same session, its text, terminal open, record on disk)"
+        );
     }
 
     #[cfg(unix)]

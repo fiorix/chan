@@ -25,7 +25,7 @@ use crate::state::AppState;
 use super::metadata::{
     close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
     reopen_released, restore_busy_workspace, workspace_search_aggression, EditorFreeze, Release,
-    WorkspaceCellInstallError,
+    UnwrittenPaths, WorkspaceCellInstallError,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -111,12 +111,6 @@ enum ResetError {
     Unwritten(Vec<String>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
-}
-
-/// The paths an Everything reset refused over, beside the sentence.
-#[derive(Serialize)]
-struct UnwrittenPaths {
-    paths: Vec<String>,
 }
 
 impl From<WorkspaceCellInstallError> for ResetError {
