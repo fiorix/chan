@@ -65,7 +65,7 @@ Two separate sdme zones are not reachable with sdme-only privileges, and `zone-i
 | container -> container, cross zone | BLOCKED                                 |
 | `-p` published port, cross zone   | BLOCKED                                  |
 
-Each zone bridge (`vz-<zone>`) reuses `169.254.0.0/16`, and the host drops container-initiated TCP to itself and forwards nothing between zone bridges. So a container can only initiate TCP to a same-zone peer. The tunnel is `chan devserver` to `devserver-proxy` (client to server), so the two must share a zone. Bridging two isolated zones would need host `iptables` or forwarding changes as root; the e2e's sudo is `sdme`-only (`NOPASSWD /usr/local/bin/sdme`).
+Each zone bridge (`vz-<zone>`) reuses `169.254.0.0/16` (and, on a host whose zones hand out leases, one leased subnet too), and the host drops container-initiated TCP to itself and forwards nothing between zone bridges. So a container can only initiate TCP to a same-zone peer. The tunnel is `chan devserver` to `devserver-proxy` (client to server), so the two must share a zone. Bridging two isolated zones would need host `iptables` or forwarding changes as root; the e2e's sudo is `sdme`-only (`NOPASSWD /usr/local/bin/sdme`).
 
 The containers are still fully separate (own netns, filesystem, process tree); the tunnel genuinely crosses between two containers. Only the L2 zone is shared.
 
@@ -86,7 +86,7 @@ packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/run.sh --clean
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/zone-isolation-probe.sh
 ```
 
-On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`. Either way the rig waits up to 15 seconds for each container's leased address, since on a host whose zones hand out leases the link-local address a container starts with goes away once its lease arrives; where they hand out none, as above, it says so and keeps the link-local address.
+On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`. Either way the rig waits up to 15 seconds for each container's leased address, since on a host whose zones hand out leases the link-local address a container starts with goes away once its lease arrives; where they hand out none, as the topology section describes, it says so and keeps the link-local address.
 
 `run.sh` leaves the containers up on PASS for inspection (`sudo sdme join gw-e2e-proxy`, `sudo sdme logs gw-e2e-ds`).
 

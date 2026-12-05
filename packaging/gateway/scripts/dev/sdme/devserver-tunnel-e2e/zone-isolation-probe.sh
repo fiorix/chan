@@ -7,7 +7,8 @@
 # These two checks are container-INITIATED to a peer container IP, so they do
 # not touch the host's routing and are fully deterministic. The host-involving
 # facts are noted below but NOT asserted here, because every sdme zone bridge
-# reuses 169.254.0.0/16, which makes host<->container routing ambiguous once
+# reuses 169.254.0.0/16 (and, where zones hand out leases, one leased subnet
+# too), which makes host<->container routing ambiguous once
 # more than one zone exists (the single-zone e2e is unaffected: one bridge):
 #
 #   host -> container          : OK in the single-zone e2e (run.sh healthz/200)

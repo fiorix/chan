@@ -93,8 +93,10 @@ cip() {
     [ -n "$leased" ] && { echo "$leased"; return; }
     sleep 1
   done
-  info "no leased address on $1 after 15 s; using the address it holds" >&2
-  printf '%s\n' "$addrs" | tr -s ' ' '\n' | grep -v ':' | grep . | head -1 || true
+  local held
+  held="$(printf '%s\n' "$addrs" | tr -s ' ' '\n' | grep -v ':' | grep . | head -1 || true)"
+  info "no leased address on $1 after 15 s; using ${held:-none}" >&2
+  echo "$held"
 }
 proxy_curl() {
   curl --noproxy '*' --cacert "$TLS_DIR/ca.crt" \
