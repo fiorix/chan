@@ -4250,7 +4250,8 @@ fn tunnel_ready_timeout_message(window_id: &str, unanswered: usize, total: usize
 /// deregisters every tunnel of the command and closes the desktop's control
 /// sockets, so there is exactly one teardown path and the group ends whole:
 /// one listener the desktop cannot bind, or one it never reports, ends the
-/// others with it. Two lines can reach the client: the `Ok` acknowledgement
+/// others with it, and so does the app that answered one leaving before the
+/// rest have answered. Two lines can reach the client: the `Ok` acknowledgement
 /// once every listener is reported bound, and a later `Error` if the desktop
 /// dies while the tunnels are up.
 async fn handle_tunnel<R, W>(
@@ -4368,9 +4369,11 @@ async fn handle_tunnel<R, W>(
         chan_revtunnel::wire::READY_TIMEOUT_SECS,
     ));
     tokio::pin!(ready_window);
+    // Each answering app's leaving, watched while the group waits and after it
+    // opens; one stream, so no receiver is polled after it has resolved.
+    let mut left = futures::stream::FuturesUnordered::new();
     {
         let mut reports = futures::stream::FuturesUnordered::new();
-        let mut left = futures::stream::FuturesUnordered::new();
         for (index, registration) in registrations.iter_mut().enumerate() {
             let chan_revtunnel::server::Registration {
                 ready,
@@ -4424,7 +4427,7 @@ async fn handle_tunnel<R, W>(
                         write,
                         &ControlResponse::Error {
                             message: format!(
-                                "the app serving {} left before the other tunnels answered: {}",
+                                "the app left the tunnel ({}) before the others answered: {}",
                                 specs[index],
                                 chan_revtunnel::wire::TunnelEnd::DesktopGone.close_reason()
                             ),
@@ -4485,16 +4488,12 @@ async fn handle_tunnel<R, W>(
     )
     .await;
 
-    let mut gone: futures::stream::FuturesUnordered<_> = registrations
-        .iter_mut()
-        .map(|registration| &mut registration.desktop_gone)
-        .collect();
     tokio::select! {
         // The normal end: the user stopped `cs tunnel`.
         _ = wait_for_client_eof(&mut reader) => {}
         // One desktop serves every tunnel of the command, so one lost
         // control socket ends them all.
-        _ = gone.next() => {
+        Some(_) = left.next() => {
             if let Some(status) = status.take() { status.tunnel_failed(true); }
             write_response(
                 write,
@@ -15229,16 +15228,17 @@ position = { row = 0, col = 1 }
         );
         let ids = tunnel_triggers(&mut frames, 2).await;
 
-        // The app answers the first tunnel and leaves before the second: the
-        // command fails at once instead of opening a group already gone.
-        let first = fake
+        // The app answers the second tunnel and leaves before the first: the
+        // command fails at once, naming it, instead of opening a group
+        // already gone.
+        let second = fake
             .tunnels
-            .attach_control(&ids[&8080])
-            .expect("attach first");
-        assert!(first.report(chan_revtunnel::server::ReadyReport::Ready {
-            bound: "127.0.0.1:8080".into(),
+            .attach_control(&ids[&8081])
+            .expect("attach second");
+        assert!(second.report(chan_revtunnel::server::ReadyReport::Ready {
+            bound: "[::1]:8081".into(),
         }));
-        drop(first);
+        drop(second);
         let mut reader = tokio::io::BufReader::new(&mut client);
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -15248,9 +15248,10 @@ position = { row = 0, col = 1 }
         {
             Ok(Some(ControlResponse::Error { message })) => {
                 assert!(
-                    message.contains("left before the other tunnels answered"),
+                    message.contains("left the tunnel (app [::1]:8081 ->"),
                     "{message}"
                 );
+                assert!(message.contains("before the others answered"), "{message}");
                 assert!(
                     message.contains("desktop or phone app disconnected"),
                     "{message}"

@@ -34,7 +34,9 @@
 //!
 //! ## A dropped control socket is fatal, which the gateway path outgrows
 //!
-//! Losing the control socket fails the blocked `cs tunnel` immediately. That
+//! Losing the control socket of the app that answered fails the blocked
+//! `cs tunnel` immediately (one that leaves before it answers leaves the
+//! tunnel to the next app that dials). That
 //! matches a directly attached desktop, where the socket drops only if the
 //! desktop really went away. It does not match a gateway-attached one: those
 //! browser sessions expire absolutely (an hour at most) and are revocable, and
