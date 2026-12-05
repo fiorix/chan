@@ -19,9 +19,9 @@
 //! - Tunnels live in the foreground only. Suspending the app closes every one
 //!   ([`Tunnels::close_all`]), which ends each blocked `cs tunnel`, and a
 //!   request that arrives while the app is suspended is refused.
-//! - Retiring a devserver's connection closes its tunnels
-//!   ([`Tunnels::close_for`]), since each holds that connection's
-//!   credential.
+//! - Retiring a devserver's connection, which a Reconnect does too, closes
+//!   its tunnels ([`Tunnels::close_for`]), since each holds that
+//!   connection's credential; a tunnel still opening then is not kept.
 //! - The launcher never takes a port a tunnel held as its origin (the
 //!   config's tunnel ports): a tunnelled page may have left cache entries or
 //!   a service worker on that loopback origin. The list keeps the 256 most
@@ -65,6 +65,11 @@ pub(crate) const MAX_TUNNELS: usize = 8;
 
 /// What a request refused because the app is suspended says.
 const SUSPENDED: &str = "the phone app is not in the foreground; open it and run cs tunnel again";
+
+/// What a tunnel whose devserver's connection was retired while it opened
+/// says.
+const RETIRED: &str =
+    "the devserver's connection closed while the tunnel opened; reconnect and run cs tunnel again";
 
 /// How long a tunnel's control dial may take, TLS and WebSocket handshakes
 /// included. `cs tunnel` stops waiting for an answer at 10 s; past this the
@@ -149,16 +154,29 @@ impl Tunnels {
         Ok(Opening(self))
     }
 
-    /// Keep a tunnel that is listening, unless the app was suspended while it
-    /// opened. `suspended` is read under the lock [`Tunnels::close_all`]
-    /// takes, and the suspension sets it before the close, so a tunnel is
-    /// either kept before the close ends it or refused after.
-    fn keep(&self, key: Key, tunnel: Tunnel, suspended: &AtomicBool) -> Result<(), String> {
+    /// Keep a tunnel that is listening, unless the app was suspended or its
+    /// devserver's connection retired while it opened. Both are read under
+    /// the lock [`Tunnels::close_all`] and [`Tunnels::close_for`] take, and
+    /// the suspension sets `suspended` before its close as the retirement
+    /// removes the connection before its own, so a tunnel is either kept
+    /// before the close ends it or refused after. `current` says whether the
+    /// connection the tunnel dialed is still the devserver's.
+    fn keep(
+        &self,
+        key: Key,
+        tunnel: Tunnel,
+        suspended: &AtomicBool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let previous = {
             let mut inner = self.inner.lock().unwrap();
             if suspended.load(Ordering::Acquire) {
                 tunnel.handle.stop();
                 return Err(SUSPENDED.to_string());
+            }
+            if !current() {
+                tunnel.handle.stop();
+                return Err(RETIRED.to_string());
             }
             inner.live.insert(key, tunnel)
         };
@@ -436,6 +454,7 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
             handle,
         },
         &state.mobile_suspended,
+        || state.devservers.is_same_conn(&devserver_id, &conn),
     );
     drop(opening);
     kept
@@ -518,6 +537,35 @@ mod tests {
             }
         });
         (addr, rx)
+    }
+
+    /// A devserver that holds its first control socket's handshake until
+    /// told: `accepted` hears the connection, and `release` lets the
+    /// handshake go on.
+    async fn held_devserver() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::mpsc::Receiver<WsServer>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted) = tokio::sync::mpsc::channel(1);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = accepted_tx.send(()).await;
+            if released.await.is_err() {
+                return;
+            }
+            if let Ok(ws) = tokio_tungstenite::accept_async(sock).await {
+                let _ = tx.send(ws).await;
+            }
+        });
+        (addr, accepted, release, rx)
     }
 
     fn direct(addr: std::net::SocketAddr) -> DevserverConn {
@@ -868,6 +916,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tunnel_still_opening_when_its_devserver_is_removed_is_not_kept() {
+        let page = page_on_a_devserver().await;
+        let (addr, mut accepted, release, mut devserver) = held_devserver().await;
+        page.state.devservers.set("ds:2".into(), direct(addr));
+        page.main
+            .navigate(format!("http://{addr}/notes/").parse().unwrap())
+            .unwrap();
+        let opening = tokio::spawn({
+            let main = page.main.clone();
+            let state = Arc::clone(&page.state);
+            async move { open_reverse_tunnel_impl(&main, &state, payload("tun-1", "127.0.0.1")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+            .await
+            .expect("the phone dials the control socket")
+            .unwrap();
+        page.state.remove_devserver("ds:2");
+        release.send(()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("the open ends")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("closed while the tunnel opened"), "{err}");
+        assert_eq!(page.state.tunnels.live_count(), 0);
+        let mut ws = devserver.recv().await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the devserver never saw the tunnel close");
+    }
+
+    #[tokio::test]
     async fn suspending_the_app_closes_every_tunnel() {
         let mut page = page_on_a_devserver().await;
         page._app.manage(Arc::clone(&page.state));
@@ -929,6 +1015,7 @@ mod tests {
                     handle,
                 },
                 &suspended,
+                || true,
             )
             .unwrap_err();
         assert!(err.contains("not in the foreground"), "{err}");
