@@ -27,6 +27,14 @@ internal object TunnelView {
     private fun onTunnel(uri: Uri, port: Int): Boolean =
         uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == port
 
+    /** Close the dialog with the activity that shows it, so its page stops. */
+    fun close() {
+        current?.let { dialog ->
+            current = null
+            runCatching { dialog.dismiss() }
+        }
+    }
+
     /** Returns a credential-free error, or null once the dialog shows. */
     fun show(activity: MainActivity, url: String): String? {
         val target = Uri.parse(url)

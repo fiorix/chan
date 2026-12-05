@@ -113,6 +113,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        TunnelView.close()
         webView = null
         ChanAndroidBridge.detach(this)
         super.onDestroy()
