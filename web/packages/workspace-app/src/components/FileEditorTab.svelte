@@ -71,7 +71,7 @@
   import { displayPath, isDraftClientPath } from "../api/fileIdentity";
   import StyleToolbar from "./StyleToolbar.svelte";
   import MobileEditorBar from "./MobileEditorBar.svelte";
-  import { isMobileTouchHost } from "../terminal/mobileKeyboard";
+  import { isMobileTouchHost, onSoftKeyboard } from "../terminal/mobileKeyboard";
   import { clampMenu } from "./menuClamp";
   import { menuEscape } from "./menuEscape";
   import { portal } from "./portal";
@@ -213,38 +213,73 @@
   // hidden. Elsewhere it floats over the editor's top corner.
   const touchHost = isMobileTouchHost();
   const floatingToolbar = $derived(!touchHost && styleToolbarShown(tab));
-  // The touch keyboard is up for this editor once a tap lands in its focused
-  // text: focus the editor takes on its own, as when a file opens, raises no
-  // keyboard on a phone. It is down once focus leaves the text and the bar
-  // that formats it, whose block picker takes focus to open.
-  let keyboardUp = $state(false);
+  // The bar rides the keyboard: it is up while the text has focus and a soft
+  // keyboard shows, however either came about (a tap, a long-press
+  // selection, focus coming back from a prompt or from the background).
+  // Focus the editor takes on its own, as when a file opens, raises no
+  // keyboard on a phone. A keyboard the page cannot see (a tablet's hardware
+  // keyboard, an iPad's floating keyboard, a Pencil) leaves only the touch
+  // tap in the focused text to go by, so that tap raises the bar too, until
+  // focus leaves the text or a soft keyboard goes down, as Android's Back
+  // drops it with the text still focused. Focus in the bar itself keeps it,
+  // since its block picker takes focus to open and may replace the keyboard
+  // while it does.
+  let editorFocus: "text" | "bar" | null = $state(null);
+  let softKeyboard = $state(false);
+  let tapped = $state(false);
+  const keyboardUp = $derived(editorFocus === "bar" || (editorFocus === "text" && (softKeyboard || tapped)));
   function within(el: EventTarget | null, selector: string): boolean {
     return el instanceof Element && editorTabEl?.contains(el) === true && el.closest(selector) !== null;
+  }
+  function focusPlace(el: EventTarget | null): "text" | "bar" | null {
+    if (within(el, ".mobile-editor-bar")) return "bar";
+    if (within(el, ".cm-editor")) return "text";
+    return null;
   }
   $effect(() => {
     const el = editorTabEl;
     if (!touchHost || !el) return;
+    editorFocus = focusPlace(document.activeElement);
     let touch = false;
     const onPointerDown = (e: PointerEvent): void => {
       touch = e.pointerType === "touch";
     };
     const onClick = (e: MouseEvent): void => {
-      if (touch && within(e.target, ".cm-editor") && within(document.activeElement, ".cm-editor")) keyboardUp = true;
+      if (touch && within(e.target, ".cm-editor") && within(document.activeElement, ".cm-editor")) tapped = true;
+    };
+    const onFocusIn = (e: FocusEvent): void => {
+      editorFocus = focusPlace(e.target);
     };
     const onFocusOut = (e: FocusEvent): void => {
-      if (!within(e.relatedTarget, ".cm-editor, .mobile-editor-bar")) keyboardUp = false;
+      editorFocus = focusPlace(e.relatedTarget);
+      if (editorFocus === null) tapped = false;
     };
     el.addEventListener("pointerdown", onPointerDown, true);
     el.addEventListener("click", onClick, true);
+    el.addEventListener("focusin", onFocusIn);
     el.addEventListener("focusout", onFocusOut);
+    // A plain local, so the first call, made while the effect runs, does
+    // not make the effect depend on the keyboard.
+    let wasUp = false;
+    const stopFollowing = onSoftKeyboard((up) => {
+      if (wasUp && !up) tapped = false;
+      wasUp = up;
+      softKeyboard = up;
+      // A focused node removed with its editor or toolbar fires no
+      // focusout; the keyboard's change is a moment to look again.
+      editorFocus = focusPlace(document.activeElement);
+    });
     return () => {
       el.removeEventListener("pointerdown", onPointerDown, true);
       el.removeEventListener("click", onClick, true);
+      el.removeEventListener("focusin", onFocusIn);
       el.removeEventListener("focusout", onFocusOut);
+      stopFollowing();
     };
   });
   function hideKeyboard(): void {
-    keyboardUp = false;
+    editorFocus = null;
+    tapped = false;
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
 

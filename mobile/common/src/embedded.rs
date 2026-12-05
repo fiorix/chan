@@ -1440,13 +1440,25 @@ mod tests {
             tokio::net::TcpListener::from_std(bind_test_port_with_retry(addr).unwrap()).unwrap();
         let impostor = tokio::spawn(async move {
             let (mut socket, _) = fake.accept().await.unwrap();
+            // Read the whole request, the 32-byte nonce the probe writes after
+            // its headers included: closing with any of it unread resets the
+            // connection, and the probe would see the reset, not the answer.
+            let mut request = Vec::new();
             let mut buf = [0u8; 2048];
-            let read = socket.read(&mut buf).await.unwrap();
-            let head_end = buf[..read]
-                .windows(4)
-                .position(|part| part == b"\r\n\r\n")
-                .unwrap();
-            let headers = String::from_utf8_lossy(&buf[..head_end]);
+            let head_end = loop {
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break end;
+                }
+                let read = socket.read(&mut buf).await.unwrap();
+                assert!(read > 0, "the probe closed before its headers ended");
+                request.extend_from_slice(&buf[..read]);
+            };
+            while request.len() < head_end + 4 + 32 {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert!(read > 0, "the probe closed before its nonce");
+                request.extend_from_slice(&buf[..read]);
+            }
+            let headers = String::from_utf8_lossy(&request[..head_end]);
             assert!(!headers.contains("Authorization:"));
             assert!(!headers.contains("Cookie:"));
             assert!(!headers.contains(&token));

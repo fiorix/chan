@@ -840,6 +840,17 @@ impl chan_server::LocalThemeStore for LocalThemeConfig {
     }
 }
 
+/// The name the launcher shows for a devserver row: its label, or
+/// `host:port` from its address (`devserverName` in the launcher's
+/// `Library.svelte`).
+pub(crate) fn devserver_name(d: &Devserver) -> String {
+    if !d.label.trim().is_empty() {
+        return d.label.clone();
+    }
+    let (host, port) = parse_devserver_url(&d.url).unwrap_or_else(|_| (d.url.clone(), 0));
+    format!("{host}:{port}")
+}
+
 /// Split a stored devserver URL into (host, port): the port defaults
 /// from the scheme when the URL omits it (`https` 443, `http` 80), so
 /// `https://p1.proxy.chan.app` resolves without an explicit port. Bare
@@ -877,6 +888,14 @@ fn devserver_url(input: &DevserverInput) -> Result<String, String> {
     }
     let url = format!("http://{host}:{}", input.port);
     crate::devserver::normalize_devserver_url(&url)
+}
+
+/// The origin a saved direct address is dialed at, or None when it does not
+/// parse.
+fn direct_origin_of(url: &str) -> Option<String> {
+    crate::devserver::direct_conn(url, "")
+        .ok()
+        .map(|conn| crate::devserver::conn_base_origin(&conn))
 }
 
 /// Project a stored devserver to the launcher entry, exposing host and port, token presence, live connection status, and cached feed metadata without exposing the token.
@@ -1083,6 +1102,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
         let Some(ds) = cfg.devservers.iter_mut().find(|d| d.id == id) else {
             return Ok(None);
         };
+        let origin_moved = direct_origin_of(&ds.url) != direct_origin_of(&url);
         ds.url = url;
         // label/script are full-replace (None/empty clears, which the display
         // path reads as "derive the label from the URL host" / "no script").
@@ -1091,8 +1111,11 @@ impl DevserverRegistry for DevserverConfigRegistry {
         // The auto-hide flag is full-replace like label/script (the edit form resubmits it).
         ds.auto_hide_control = input.auto_hide_control;
         // Token is write-only: the edit form can't echo the stored secret, so
-        // blank/absent still means keep. `clear_token` is the explicit removal
-        // path; a pasted replacement token wins over the checkbox.
+        // blank/absent means keep while the address keeps its origin. An edit
+        // that moves the origin clears it instead, since the token belongs to
+        // the old devserver and must not be sent to whatever answers the new
+        // address. `clear_token` is the explicit removal path; a pasted
+        // replacement token wins over both.
         let replacement_token = input
             .token
             .as_deref()
@@ -1100,7 +1123,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
             .filter(|t| !t.is_empty());
         if let Some(tok) = replacement_token {
             ds.token = tok.to_string();
-        } else if input.clear_token {
+        } else if input.clear_token || origin_moved {
             ds.token.clear();
         }
         let entry = entry_from_devserver(ds, &self.conns, &self.connecting, &self.feed);
@@ -2034,8 +2057,30 @@ mod tests {
             })
             .expect("add")
             .id;
-        // Blank token + new url/label: token survives, the rest replace.
+        // Blank token + new label at the same address: the token survives,
+        // the rest replace.
         let updated = reg
+            .update(
+                &id,
+                DevserverInput {
+                    host: "127.0.0.1".into(),
+                    port: 8787,
+                    label: Some("renamed".into()),
+                    token: None,
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert_eq!(updated.label, "renamed");
+        assert!(updated.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_one"
+        );
+        // Blank token + an address that moves its origin: the token is the
+        // old devserver's, so it is cleared.
+        let moved = reg
             .update(
                 &id,
                 DevserverInput {
@@ -2048,20 +2093,31 @@ mod tests {
             )
             .expect("update")
             .expect("found");
-        assert_eq!(updated.host, "127.0.0.1");
-        assert_eq!(updated.port, 9000);
-        assert_eq!(updated.label, "renamed");
-        assert!(updated.has_token);
+        assert_eq!(moved.port, 9000);
+        assert!(!moved.has_token);
+        assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+        // A token pasted with the moved address is kept.
+        reg.update(
+            &id,
+            DevserverInput {
+                host: "127.0.0.1".into(),
+                port: 9001,
+                token: Some("tok_moved".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update")
+        .expect("found");
         assert_eq!(
             store.lock().unwrap().get().unwrap().devservers[0].token,
-            "tok_one"
+            "tok_moved"
         );
         // A non-blank token replaces it.
         reg.update(
             &id,
             DevserverInput {
                 host: "127.0.0.1".into(),
-                port: 9000,
+                port: 9001,
                 token: Some("tok_two".into()),
                 ..Default::default()
             },
@@ -2078,7 +2134,7 @@ mod tests {
                 &id,
                 DevserverInput {
                     host: "127.0.0.1".into(),
-                    port: 9000,
+                    port: 9001,
                     clear_token: true,
                     ..Default::default()
                 },

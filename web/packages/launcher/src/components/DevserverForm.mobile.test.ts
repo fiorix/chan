@@ -67,7 +67,28 @@ describe("the devserver form in the phone app", () => {
     expect(addressInput().disabled).toBe(false);
     const tip = document.querySelector(".devserver-form .tip")!.textContent ?? "";
     expect(tip).toContain("chan devserver status --url");
-    expect(tip).toContain("tailscale serve");
+    expect(tip).toContain("tailscale serve --bg 8787");
+    expect(tip).toContain(".ts.net/?t=");
+  });
+
+  it("refuses the status URL's loopback address: it is the phone itself", async () => {
+    const { onsaved } = mountForm();
+    type(addressInput(), "http://127.0.0.1:8787/?t=tok");
+    await submit();
+    const error = document.querySelector(".devserver-form .error")?.textContent ?? "";
+    expect(error).toContain("is this phone");
+    expect(error).toContain("tailscale serve --bg 8787");
+    expect(saved.calls).toHaveLength(0);
+    expect(onsaved).not.toHaveBeenCalled();
+  });
+
+  it("refuses a plain-http address on another machine", async () => {
+    const { onsaved } = mountForm();
+    type(addressInput(), "http://100.101.102.103:8787/?t=tok");
+    await submit();
+    expect(document.querySelector(".devserver-form .error")?.textContent).toContain("over https only");
+    expect(saved.calls).toHaveLength(0);
+    expect(onsaved).not.toHaveBeenCalled();
   });
 
   it("refuses an address without a token", async () => {
@@ -85,6 +106,31 @@ describe("the devserver form in the phone app", () => {
     await submit();
     expect(saved.calls).toHaveLength(1);
     expect(saved.calls[0][0]).toMatchObject({ host: "devbox.tail1234.ts.net", port: 443, token: "tok" });
+    expect(onsaved).toHaveBeenCalledWith("ds-1");
+  });
+
+  it("asks for the token when an edit moves the address to another origin", async () => {
+    const editing = {
+      id: "ds-1",
+      url: "https://devbox.tail1234.ts.net",
+      host: "devbox.tail1234.ts.net",
+      port: 443,
+      label: "",
+      script: "",
+      status: "disconnected",
+      has_token: true,
+      auto_hide_control: false,
+    } as unknown as DevserverEntry;
+    const { onsaved } = mountForm(editing);
+    type(addressInput(), "https://other.tail1234.ts.net");
+    await submit();
+    expect(document.querySelector(".devserver-form .error")?.textContent).toContain("needs its token");
+    expect(saved.calls).toHaveLength(0);
+
+    type(addressInput(), "https://other.tail1234.ts.net/?t=tok2");
+    await submit();
+    expect(saved.calls).toHaveLength(1);
+    expect(saved.calls[0][0]).toMatchObject({ host: "other.tail1234.ts.net", token: "tok2" });
     expect(onsaved).toHaveBeenCalledWith("ds-1");
   });
 

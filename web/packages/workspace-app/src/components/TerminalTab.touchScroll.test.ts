@@ -144,4 +144,125 @@ describe("a touch drag over a terminal", () => {
     touch(canvas, "touchend", 100, 100);
     expect(document.activeElement).toBe(textarea);
   });
+
+  /// A flick from `from` toward `to`, 10 ms between moves, on a faked clock.
+  function flick(canvas: Element, from: number, to: number): void {
+    touch(canvas, "touchstart", 100, from);
+    const step = (to - from) / 4;
+    for (let i = 1; i <= 4; i += 1) {
+      vi.advanceTimersByTime(10);
+      touch(canvas, "touchmove", 100, from + i * step);
+    }
+    touch(canvas, "touchend", 100, to);
+  }
+
+  test("a flick against the end of history stops, so the next tap raises the keyboard", async () => {
+    const { term, socket, canvas } = await attached();
+    await output(socket, Array.from({ length: 100 }, (_, i) => `line ${i}\r\n`).join(""));
+    const textarea = ghosttyTextarea(term);
+    textarea.blur();
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      expect(term.viewport.offset).toBe(0);
+      flick(canvas, 300, 220);
+      vi.advanceTimersByTime(50);
+
+      touch(canvas, "touchstart", 100, 100);
+      touch(canvas, "touchend", 100, 100);
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flick into history keeps coasting past the finger's release", async () => {
+    const { term, socket, canvas } = await attached();
+    await output(socket, Array.from({ length: 100 }, (_, i) => `line ${i}\r\n`).join(""));
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      flick(canvas, 100, 180);
+      const released = term.viewport.offset;
+      vi.advanceTimersByTime(20);
+      const firstFrame = term.viewport.offset;
+      vi.advanceTimersByTime(50);
+      expect(firstFrame).toBeGreaterThan(released);
+      expect(term.viewport.offset).toBeGreaterThan(firstFrame);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flick on the alternate screen stops sending arrows a second after the release", async () => {
+    const { socket, canvas } = await attached();
+    await output(socket, "\x1b[?1049h");
+    socket.sent.splice(0);
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      flick(canvas, 100, 180);
+      vi.advanceTimersByTime(500);
+      const halfway = inputs(socket).length;
+      vi.advanceTimersByTime(400);
+      expect(inputs(socket).length, "still coasting at 0.9 s").toBeGreaterThan(halfway);
+      vi.advanceTimersByTime(200);
+      const stopped = inputs(socket).length;
+      vi.advanceTimersByTime(2000);
+      expect(inputs(socket).length, "no arrows after 1 s").toBe(stopped);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a history flick that a program's screen interrupts stops a second after the release", async () => {
+    const { socket, canvas } = await attached();
+    await output(socket, Array.from({ length: 1000 }, (_, i) => `line ${i}\r\n`).join(""));
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      flick(canvas, 100, 180);
+      vi.advanceTimersByTime(200);
+      socket.sent.splice(0);
+      await output(socket, "\x1b[?1049h");
+      vi.advanceTimersByTime(500);
+      expect(inputs(socket).length, "arrows once the program has the screen").toBeGreaterThan(0);
+      vi.advanceTimersByTime(400);
+      const stopped = inputs(socket).length;
+      vi.advanceTimersByTime(2000);
+      expect(inputs(socket).length, "no arrows after 1 s").toBe(stopped);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flick into history is not cut short at a second", async () => {
+    const { term, socket, canvas } = await attached();
+    await output(socket, Array.from({ length: 1000 }, (_, i) => `line ${i}\r\n`).join(""));
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      flick(canvas, 100, 180);
+      vi.advanceTimersByTime(1100);
+      const atLimit = term.viewport.offset;
+      vi.advanceTimersByTime(600);
+      expect(term.viewport.offset).toBeGreaterThan(atLimit);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flick on the alternate screen keeps sending arrows past the first frame", async () => {
+    const { socket, canvas } = await attached();
+    await output(socket, "\x1b[?1049h");
+    socket.sent.splice(0);
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      flick(canvas, 100, 180);
+      const released = inputs(socket).length;
+      vi.advanceTimersByTime(20);
+      const firstFrame = inputs(socket).length;
+      vi.advanceTimersByTime(50);
+      expect(firstFrame).toBeGreaterThan(released);
+      expect(inputs(socket).length).toBeGreaterThan(firstFrame);
+      expect(new Set(inputs(socket))).toEqual(new Set(["\x1b[A"]));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

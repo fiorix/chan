@@ -1498,6 +1498,7 @@
       const touchScrollCleanup = installTerminalTouchScroll(host, {
         begin: () => touchScrollRows.reset(),
         scroll: scrollByTouch,
+        coastLimitMs: () => (touchScrollsProgram() ? PROGRAM_COAST_LIMIT_MS : undefined),
       });
       rollback.push(touchScrollCleanup);
       const ghosttyKeyParity = installGhosttyKeyParity(host, {
@@ -2552,28 +2553,47 @@
     return true;
   }
 
+  /// How long a flick may coast when its travel goes to a program, as wheel
+  /// reports or arrow keys: a program at its own limit, or one that ignores
+  /// the wheel, never says it stopped, so the coast would run its full decay
+  /// (about 2.8 s) and keep a stopping tap from the canvas.
+  const PROGRAM_COAST_LIMIT_MS = 1000;
+
+  /// Whether touch travel goes to the program (mouse tracking, or the
+  /// alternate screen) rather than to this view's scrollback.
+  function touchScrollsProgram(): boolean {
+    if (!opened) return false;
+    const t = opened.term;
+    return t.hasMouseTracking() || t.buffer.active === t.buffer.alternate;
+  }
+
   /// Touch travel over the terminal (touchScroll.ts), positive when the
   /// finger moves down, routed as the wheel is. Where the shell's history
   /// scrolls, the view follows the finger through the fractional viewport.
   /// Where the program owns the wheel, each row of travel sends one wheel
   /// report under mouse tracking, or one up/down arrow on the alternate
-  /// screen without it, at most a screenful per move.
-  function scrollByTouch(deltaY: number, clientX: number, clientY: number): void {
-    if (!opened) return;
+  /// screen without it, at most a screenful per move. Returns false when the
+  /// history is already at its end; a program's own scrolling cannot be seen
+  /// from here, so its routes return true.
+  function scrollByTouch(deltaY: number, clientX: number, clientY: number): boolean {
+    if (!opened) return false;
     const t = opened.term;
     const tracking = t.hasMouseTracking();
-    if (!tracking && t.buffer.active !== t.buffer.alternate) {
+    if (!touchScrollsProgram()) {
       const cellHeight = t.getMetrics()?.height ?? 0;
-      if (cellHeight > 0) t.viewport.scrollBy(deltaY / cellHeight);
-      return;
+      if (!(cellHeight > 0)) return false;
+      const before = t.viewport.offset;
+      t.viewport.scrollBy(deltaY / cellHeight);
+      return t.viewport.offset !== before;
     }
     const cell = canvasCell(host?.querySelector("canvas") ?? null, clientX, clientY);
-    if (!cell) return;
+    if (!cell) return false;
     const rows = Math.max(-t.rows, Math.min(t.rows, touchScrollRows.consume(deltaY / cell.height)));
     for (let i = 0; i < Math.abs(rows); i += 1) {
       if (tracking) sendWheelReport(rows > 0, cell, 0);
       else sendUserInput(ghosttyWheelArrow(rows > 0, t.getMode(1, false)), false, false);
     }
+    return true;
   }
 
   /// The 1-based cell under a point on the terminal canvas, from the
@@ -4004,6 +4024,11 @@
        of the host sits under the renderer's canvas, showing wherever the
        canvas is see-through, as in a transparent window. */
     caret-color: transparent;
+    /* Touch drags here are the terminal's own scroll (touchScroll.ts). iOS
+       decides its own pan at touchstart, before a drag passes the slop, so
+       without this the web view pans or jitters under a slow drag, most of
+       all with the keyboard up. */
+    touch-action: none;
   }
   /* The pane marks its sides on the window's edge. The host reaches the
      pane's top only under no strip, and its right only beside no inspector;

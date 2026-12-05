@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use tauri::Manager;
 
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{class, define_class, extern_methods, msg_send, sel};
 
 /// The app handle for the back gesture: set once in setup, read when
@@ -39,40 +39,6 @@ pub fn ios_entry() {
 
 pub(crate) fn stash_back_app(app: &tauri::AppHandle) {
     let _ = BACK_APP.set(app.clone());
-}
-
-/// Drop the prev/next/Done bar iOS stacks on the software keyboard. The
-/// terminal's own key bar carries a hide-keyboard key, so the system bar only
-/// costs vertical space. WebKit has no public switch for it: the bar is the
-/// `inputAccessoryView` of the private `WKContentView`, the view that takes
-/// first responder when web content gains focus, so replace that getter with
-/// one returning nil. The patch is per class, so every web input in the
-/// process loses the bar. If a future WebKit renames the class, the lookup
-/// fails and the bar returns; nothing else changes.
-pub(crate) fn hide_keyboard_accessory_bar() {
-    type Getter = extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject;
-    extern "C-unwind" fn no_accessory_view(_this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
-        std::ptr::null_mut()
-    }
-    let Some(class) = AnyClass::get(c"WKContentView") else {
-        tracing::warn!("WKContentView not found; iOS keyboard accessory bar stays");
-        return;
-    };
-    // SAFETY: `no_accessory_view` has the `@@:` signature of the getter it
-    // replaces (returns id, takes self and _cmd), so calls through the
-    // untyped `Imp` reach it with matching arguments, and nil is UIKit's "no
-    // accessory view". `class_replaceMethod` is thread-safe and the class
-    // lives for the process.
-    unsafe {
-        let imp: Imp = std::mem::transmute::<Getter, Imp>(no_accessory_view);
-        objc2::ffi::class_replaceMethod(
-            (class as *const AnyClass).cast_mut(),
-            sel!(inputAccessoryView),
-            imp,
-            c"@@:".as_ptr(),
-        );
-    }
-    tracing::info!("iOS keyboard accessory bar hidden");
 }
 
 /// Install the native back affordance on `"main"`'s `UIWindow` if it is not

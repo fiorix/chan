@@ -32,7 +32,7 @@
     startDesktopTerminalOpacity,
   } from "./terminal/desktopTerminalOpacity.svelte";
   import { installSeeThroughBackdrop } from "./terminal/seeThroughBackdrop";
-  import { installVisualViewportInset } from "./terminal/mobileKeyboard";
+  import { installVisualViewportInset, isMobileTouchHost, startSoftKeyboardWatch } from "./terminal/mobileKeyboard";
   import { installFileDropGuard } from "./state/fileDropGuard";
   import { refreshDrafts } from "./state/drafts.svelte";
   import { reportUncertainOutcome } from "./state/mutationReport";
@@ -535,6 +535,9 @@
     stopTrackers.push(installScreensaverTracker());
     stopTrackers.push(installLockMediaPause());
     stopTrackers.push(installVisualViewportInset());
+    // The phone editor's keyboard bar reads this watcher; started here, its
+    // heights predate any keyboard.
+    if (isMobileTouchHost()) stopTrackers.push(startSoftKeyboardWatch());
     // Hook pagehide BEFORE bootstrap so a fast reload during the
     // initial load still flushes any in-flight session changes.
     installSessionFlushHook();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAddress, validPort } from "./devserverAddress";
+import { addressOrigin, parseAddress, phoneAddressRefusal, validPort } from "./devserverAddress";
 
 describe("parseAddress", () => {
   it("reads a bare host:port", () => {
@@ -45,5 +45,54 @@ describe("validPort", () => {
     expect(validPort(0)).toBe(false);
     expect(validPort(65536)).toBe(false);
     expect(validPort(null)).toBe(false);
+  });
+});
+
+describe("the phone's direct address rule", () => {
+  it("takes another machine over https", () => {
+    for (const raw of ["https://devbox.tail1234.ts.net/?t=tok", "https://100.101.102.103:8443"]) {
+      expect(phoneAddressRefusal(parseAddress(raw)!), raw).toBeNull();
+    }
+  });
+
+  it("refuses plain http with the tailscale serve hint", () => {
+    for (const raw of ["http://100.101.102.103:8787", "devbox.tail1234.ts.net:8787", "http://127.example.com:8787"]) {
+      const refusal = phoneAddressRefusal(parseAddress(raw)!) ?? "";
+      expect(refusal, raw).toContain("over https only");
+      expect(refusal, raw).toContain("tailscale serve --bg 8787");
+    }
+  });
+
+  it("refuses an address that is the phone itself, as the status URL prints", () => {
+    for (const raw of [
+      "http://127.0.0.1:8787/?t=tok",
+      "127.0.0.1:8787",
+      "https://127.1.2.3:8787",
+      "https://LOCALHOST:8443",
+      "https://app.localhost",
+      "https://localhost.:8443",
+      "https://[::1]:8443",
+      "https://0.0.0.0:8443",
+      "https://[::]:8443",
+      "https://[::ffff:127.0.0.1]:8443",
+    ]) {
+      const refusal = phoneAddressRefusal(parseAddress(raw)!) ?? "";
+      expect(refusal, raw).toContain("is this phone");
+      expect(refusal, raw).toContain("chan devserver status --url");
+    }
+  });
+
+  it("fronts the port a plain-http address names, and the default behind https", () => {
+    const hint = (raw: string) => phoneAddressRefusal(parseAddress(raw)!) ?? "";
+    expect(hint("http://127.0.0.1:9123/?t=tok")).toContain("tailscale serve --bg 9123”");
+    expect(hint("100.101.102.103:9123")).toContain("tailscale serve --bg 9123”");
+    expect(hint("https://localhost:8443")).toContain("tailscale serve --bg 8787”");
+  });
+
+  it("names the origin an address is dialed at", () => {
+    expect(addressOrigin("https://devbox.tail1234.ts.net/")).toBe("https://devbox.tail1234.ts.net");
+    expect(addressOrigin("https://devbox.tail1234.ts.net:443/x")).toBe("https://devbox.tail1234.ts.net");
+    expect(addressOrigin("http://127.0.0.1:9000")).not.toBe(addressOrigin("http://127.0.0.1:8787"));
+    expect(addressOrigin("")).toBeNull();
   });
 });

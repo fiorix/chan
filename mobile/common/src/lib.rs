@@ -186,8 +186,7 @@ async fn reload_window_impl<R: tauri::Runtime>(
     } else {
         current.clone()
     };
-    window
-        .navigate(target.clone())
+    navigate_main(window, state, target.clone())
         .map_err(|error| format!("reloading window: {error}"))?;
     *state.main_url.lock().unwrap() = Some(target);
     *last = Some((current, std::time::Instant::now()));
@@ -238,29 +237,98 @@ pub fn main_is_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<
         .ok_or("mobile platform state is unavailable")?;
     app.get_webview_window("main")
         .ok_or("main WebView is unavailable")?;
+    recorded_main_is_launcher(&state)
+}
+
+/// Whether the page `"main"` was last sent to, or last finished loading, is
+/// the loopback launcher. A launcher that is still loading counts: its
+/// listeners may not be up yet (see [`notify_launcher`]).
+fn recorded_main_is_launcher(state: &AppState) -> Result<bool, String> {
     let current = state
         .main_url
         .lock()
         .unwrap()
         .clone()
         .ok_or("main WebView URL is unavailable")?;
-    let home = mobile_auth::mobile_launcher_url(&state)?;
+    let home = mobile_auth::mobile_launcher_url(state)?;
     Ok(same_page(&current, &home))
 }
 
-/// Run post-navigation hooks when `"main"` finishes loading a page.
+/// Navigate `"main"` from native code. The page it shows stops counting as
+/// current at once, before the next page's load starts, so a launcher that
+/// is being replaced is not taken for a listening one.
+pub(crate) fn navigate_main<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+    url: url::Url,
+) -> tauri::Result<()> {
+    state
+        .main_page_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    window.navigate(url)
+}
+
+/// The launcher's delivery script for page generation `generation`. It waits
+/// for a FIFO-ordered event listen on the launcher so App.svelte's onMount
+/// listeners (the notice listener, then the card listener) are active in
+/// EventManager before it asks for the pending notices and card.
+fn launcher_delivery_script(generation: u64) -> String {
+    format!(
+        r#"(function(){{
+  var generation={generation};
+  var deliver=function(){{
+    var api=window.__TAURI__;
+    var invoke=(api&&((api.core&&api.core.invoke)||api.invoke))||(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);
+    var listen=api&&api.event&&api.event.listen;
+    if(!invoke)return;
+    var ask=function(){{return invoke("mobile_deliver_pending_show_card",{{generation:generation}});}};
+    if(listen){{
+      listen("launcher-show-devserver-card",function(){{}}).then(function(u){{
+        if(typeof u==="function")u();
+        return ask();
+      }},ask);
+    }}else{{
+      ask();
+    }}
+  }};
+  if(document.readyState==="complete"){{deliver();}}
+  else{{window.addEventListener("load",deliver,{{once:true}});}}
+}})();"#
+    )
+}
+
+/// Run the page hooks of `"main"`, for every page-load event boot hears: a
+/// load's start retires the page it replaces, and a finished load tells the
+/// platform the WebView is ready, records its URL and, on the launcher,
+/// schedules the delivery that proves its listener and hands it what waited.
+/// A load that finishes after a native navigation's dispatch and before the
+/// next load starts is the outgoing page's, and gets no delivery.
 pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     event: tauri::webview::PageLoadEvent,
     url: &url::Url,
 ) {
-    if !matches!(event, tauri::webview::PageLoadEvent::Finished) {
-        return;
-    }
     if webview.label() != "main" {
         return;
     }
-    let state = webview.state::<Arc<AppState>>();
+    let Some(state) = webview.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if matches!(event, tauri::webview::PageLoadEvent::Started) {
+        let started = state
+            .main_page_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        state
+            .main_started_generation
+            .store(started, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    #[cfg(feature = "diagnostic-log")]
+    let _timing = crate::timing::Span::new("webview.page_load.callback");
+    if let Ok(platform) = state.platform() {
+        platform.on_main_webview_ready();
+    }
     *state.main_url.lock().unwrap() = Some(url.clone());
     let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
         return;
@@ -268,33 +336,20 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     if !same_page(url, &home) {
         return;
     }
-    if state.pending_show_card.lock().unwrap().is_none() {
+    let generation = state
+        .main_page_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    if generation
+        != state
+            .main_started_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
         return;
     }
-    // Wait for a FIFO-ordered event listen on the launcher so App.svelte's
-    // onMount listener is active in EventManager before emitting the card event.
-    const DELIVER_SHOW_CARD_JS: &str = r#"(function(){
-  var deliver=function(){
-    var api=window.__TAURI__;
-    var invoke=(api&&((api.core&&api.core.invoke)||api.invoke))||(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);
-    var listen=api&&api.event&&api.event.listen;
-    if(!invoke)return;
-    if(listen){
-      listen("launcher-show-devserver-card",function(){}).then(function(u){
-        if(typeof u==="function")u();
-        return invoke("mobile_deliver_pending_show_card");
-      }).catch(function(){
-        return invoke("mobile_deliver_pending_show_card");
-      });
-    }else{
-      invoke("mobile_deliver_pending_show_card");
-    }
-  };
-  if(document.readyState==="complete"){deliver();}
-  else{window.addEventListener("load",deliver,{once:true});}
-})();"#;
-    if let Err(error) = webview.eval(DELIVER_SHOW_CARD_JS) {
-        tracing::warn!(%error, "scheduling pending show-card delivery failed");
+    #[cfg(test)]
+    state.delivery_evals.lock().unwrap().push(generation);
+    if let Err(error) = webview.eval(launcher_delivery_script(generation)) {
+        tracing::warn!(%error, "scheduling the launcher's delivery failed");
     }
 }
 
@@ -689,7 +744,7 @@ pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
     state
         .computers_error_page
         .store(true, std::sync::atomic::Ordering::Release);
-    if let Err(error) = window.navigate(computers_unavailable_url()) {
+    if let Err(error) = navigate_main(window, state, computers_unavailable_url()) {
         tracing::warn!(%error, "native Computers error page navigation failed");
         if let Err(close_error) = window.close() {
             tracing::warn!(%close_error, "closing unsafe mobile webview failed");
@@ -748,10 +803,16 @@ async fn show_computers_for_window(
     show_computers_for_window_impl(&window, state.inner()).await
 }
 
+/// Emit what waited for the launcher on `"main"`: the pending notices, then
+/// the pending show-computers card. Runs only on the loopback launcher page,
+/// once its listeners attach, and marks that page as listening for later
+/// notices. A call from a page `"main"` has since replaced (its generation
+/// is not current) does nothing: what waits stays for the next launcher.
 pub(crate) fn mobile_deliver_pending_show_card_impl<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
+    generation: u64,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("launcher card delivery is restricted to main".to_string());
@@ -762,6 +823,21 @@ pub(crate) fn mobile_deliver_pending_show_card_impl<R: tauri::Runtime>(
         .map_err(|e| format!("reading window URL: {e}"))?;
     if !same_page(&current, &home) {
         return Err("launcher card delivery requires the loopback launcher page".to_string());
+    }
+    let notices = {
+        let mut pending = state.pending_notices.lock().unwrap();
+        if generation
+            != state
+                .main_page_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        *state.launcher_listening.lock().unwrap() = Some(generation);
+        std::mem::take(&mut *pending)
+    };
+    for notice in &notices {
+        gateway::emit_launcher_notice(app, notice);
     }
     let Some(card) = state.pending_show_card.lock().unwrap().take() else {
         return Ok(());
@@ -775,13 +851,44 @@ pub(crate) fn mobile_deliver_pending_show_card_impl<R: tauri::Runtime>(
     .map_err(|e| format!("emitting launcher-show-devserver-card: {e}"))
 }
 
+/// The most launcher notices kept for a launcher that is not listening: as
+/// many as the launcher shows at once (`MAX_NOTICES` in its
+/// `notices.svelte.ts`).
+pub(crate) const PENDING_NOTICES_MAX: usize = 4;
+
+/// Show the person a launcher notice: at once when the launcher page on
+/// `"main"` is current and has proven its listener, else once the next
+/// launcher page does, since another page, or a launcher still loading or
+/// being replaced, has no listener to hear it. A newer pending notice about
+/// the same source replaces the older one.
+pub(crate) fn notify_launcher<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    notice: gateway::LauncherNotice,
+) {
+    let mut pending = state.pending_notices.lock().unwrap();
+    let current = state
+        .main_page_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    if *state.launcher_listening.lock().unwrap() == Some(current) {
+        drop(pending);
+        gateway::emit_launcher_notice(app, &notice);
+        return;
+    }
+    pending.retain(|queued| queued.source_id() != notice.source_id());
+    pending.push(notice);
+    let excess = pending.len().saturating_sub(PENDING_NOTICES_MAX);
+    pending.drain(..excess);
+}
+
 #[tauri::command]
 fn mobile_deliver_pending_show_card(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Arc<AppState>>,
+    generation: u64,
 ) -> Result<(), String> {
-    mobile_deliver_pending_show_card_impl(&app, &window, state.inner())
+    mobile_deliver_pending_show_card_impl(&app, &window, state.inner(), generation)
 }
 
 pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
@@ -953,6 +1060,18 @@ pub(crate) fn refresh_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sta
         embedded.signal_library_change();
     }
     let _ = tauri::Emitter::emit(app, serve::SERVES_CHANGED, ());
+}
+
+/// Disconnect a devserver at the person's request, or because its row was
+/// removed, moved or lost trust, or a direct devserver rejected the phone's
+/// token: stop any connect still in flight, then tear the connection down.
+pub(crate) async fn disconnect_devserver<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    id: &str,
+) {
+    state.invalidate_devserver_connect(id);
+    teardown_devserver_connection(app, state, id).await;
 }
 
 /// Fully tear down a devserver connection: drop the connection, forget
@@ -1309,8 +1428,9 @@ pub(crate) fn rostered_devserver_poll_suspend_generation(state: &AppState) -> (u
 
 /// Periodically refresh a connected devserver's workspace and window lists in
 /// [`DevserverFeed`], stopping cleanly once `id` is disconnected or replaced by
-/// another connection in `state.devservers`. A direct devserver has no window
-/// feed, so the window list rides this poll.
+/// another connection in `state.devservers`, or once a direct devserver
+/// rejects the phone's token, which it hands to the rejected-token hook. A
+/// direct devserver has no window feed, so the window list rides this poll.
 fn spawn_devserver_poll(
     state: Arc<AppState>,
     id: String,
@@ -1419,6 +1539,22 @@ fn spawn_devserver_poll(
                             "ignoring devserver workspace poll failure across background suspension"
                         );
                         continue;
+                    }
+                    if conn.gateway.is_none() && devserver::is_direct_token_rejection(&e) {
+                        // A rotated or reset token stays rejected: stop
+                        // polling with it, and let the hook tell the person
+                        // and disconnect the row.
+                        tracing::warn!(devserver = %id, "direct devserver rejected the phone's token");
+                        state.devserver_feed.set_down(&id, true);
+                        if let Some(embedded) = state.embedded() {
+                            embedded.signal_library_change();
+                        }
+                        if let Some(hook) = state.devserver_token_rejected_hook.get() {
+                            hook(&id, &e);
+                        }
+                        #[cfg(test)]
+                        state.devserver_poll_processed.notify_one();
+                        return;
                     }
                     tracing::debug!(
                         devserver = %id,
@@ -1675,14 +1811,64 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Tell the person a direct devserver rejected the phone's token and
+/// disconnect its row, so the connect after they paste the new token starts
+/// fresh. The boot's rejected-token hook runs this. A row removed meanwhile
+/// gets no notice: the removal already tore it down.
+pub(crate) async fn reject_direct_devserver_token<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    message: &str,
+) {
+    let row = state
+        .store
+        .lock()
+        .unwrap()
+        .get()
+        .ok()
+        .and_then(|cfg| cfg.devservers.into_iter().find(|d| d.id == id));
+    if let Some(row) = row {
+        notify_launcher(
+            app,
+            state,
+            gateway::LauncherNotice::new(
+                "error",
+                "devserver",
+                id,
+                &config::devserver_name(&row),
+                "Devserver token rejected",
+                message,
+            ),
+        );
+    }
+    disconnect_devserver(app, state, id).await;
+}
+
+/// Grant a direct devserver's pages the app's native commands when its
+/// address earns them ([`devserver::direct_origin_may_call_native`]): an https
+/// address on another machine, the only kind a connect accepts.
+fn grant_direct_origin<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    conn: &devserver::DevserverConn,
+) -> Result<(), String> {
+    if devserver::direct_origin_may_call_native(conn) {
+        runtime_capability::mint_exact_origin_grant(app, &devserver::conn_base_origin(conn))
+            .map_err(|e| format!("granting native access for this devserver failed: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Connect a devserver saved by address, as the person typed or pasted it:
 /// no connect script runs on a phone, so the devserver must already be
-/// reachable, over a tailnet for instance, and the token must have come with
-/// the address. Probe its health, check its protocol, authenticate by fetching
-/// its workspaces (plus best-effort windows, tmux connections and colour),
-/// grant its pages the app's native commands when the origin earns them
-/// ([`devserver::direct_origin_may_call_native`]), populate [`DevserverFeed`],
-/// and start the poll loop, which carries its window list.
+/// reachable, at an https address on another machine such as the one
+/// `tailscale serve` gives it, and the token must have come with the address.
+/// Refuse any other address before sending anything
+/// ([`devserver::direct_address_refusal`]). Probe its health, check its
+/// protocol, authenticate by fetching its workspaces (plus best-effort
+/// windows, tmux connections and colour), grant its pages the app's native
+/// commands ([`grant_direct_origin`]), populate [`DevserverFeed`], and start
+/// the poll loop, which carries its window list.
 async fn connect_direct_devserver_inner<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -1709,11 +1895,22 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
             .ok_or_else(|| format!("no devserver {id}"))?;
         (ds.url.clone(), ds.token.trim().to_string())
     };
-    if token.is_empty() {
-        return Err("this devserver has no token: edit it and paste its address with the token, as `chan devserver status --url` prints it".into());
-    }
     let mut conn = devserver::direct_conn(&url, &token)?;
-    require_webview_reachable(&conn)?;
+    if let Some(refusal) = devserver::direct_address_refusal(&conn) {
+        #[cfg(test)]
+        let admitted = state
+            .admit_loopback_direct_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && devserver::is_this_device_host(&conn.host);
+        #[cfg(not(test))]
+        let admitted = false;
+        if !admitted {
+            return Err(refusal);
+        }
+    }
+    if token.is_empty() {
+        return Err("this devserver has no token: edit it and paste its https address with `?t=<token>`, the token `chan devserver status --url` prints".into());
+    }
     let info = devserver::fetch_devserver_info(&conn).await?;
     require_connect_generation(state, id, policy_generation)?;
     if info.protocol != chan_server::devserver_api::DEVSERVER_API_PROTOCOL {
@@ -1747,10 +1944,7 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         .map_err(|e| tracing::debug!(devserver = %id, error = %e, "eager pane-colour seed failed"))
         .ok();
     require_connect_generation(state, id, policy_generation)?;
-    if devserver::direct_origin_may_call_native(&conn) {
-        runtime_capability::mint_exact_origin_grant(app, &devserver::conn_base_origin(&conn))
-            .map_err(|e| format!("granting native access for this devserver failed: {e}"))?;
-    }
+    grant_direct_origin(app, &conn)?;
     let library_id = Some(info.library_id.clone())
         .filter(|lib_id| !lib_id.is_empty())
         .or_else(|| library_id_from_records(&windows, &tmux_connections));
@@ -1765,6 +1959,13 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         os,
         color,
     };
+    #[cfg(test)]
+    let commit_gate = state.connect_before_commit.lock().unwrap().clone();
+    #[cfg(test)]
+    if let Some((entered, release)) = commit_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
     let (snapshot, cancel) =
         commit_devserver_connection(state, id, policy_generation, &conn, &fetched)?;
     spawn_devserver_poll(
@@ -1775,16 +1976,6 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
         fetched.rows,
         cancel,
     );
-    Ok(())
-}
-
-/// Android lets its WebView load plain http only from the phone itself, so a
-/// direct devserver anywhere else has to be served over https; refusing here
-/// names that instead of failing on the first page load.
-fn require_webview_reachable(conn: &devserver::DevserverConn) -> Result<(), String> {
-    if cfg!(target_os = "android") && !conn.https && !devserver::is_loopback_host(&conn.host) {
-        return Err("Android opens plain-http pages only from this phone: serve the devserver over https, for example with `tailscale serve`".into());
-    }
     Ok(())
 }
 
@@ -2225,6 +2416,12 @@ mod tests {
         state.cancel_listener_recovery();
     }
 
+    /// The page generation `"main"` shows now: what the delivery script of
+    /// the page showing now carries.
+    fn current_page(state: &AppState) -> u64 {
+        state.main_page_generation.load(Ordering::Acquire)
+    }
+
     fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
@@ -2283,18 +2480,76 @@ mod tests {
             tauri::webview::PageLoadEvent::Started,
             &remote,
         );
+        assert_eq!(current_page(&state), 1, "a load's start retires the page");
+        on_main_page_load(
+            other.as_ref(),
+            tauri::webview::PageLoadEvent::Started,
+            &remote,
+        );
         on_main_page_load(
             other.as_ref(),
             tauri::webview::PageLoadEvent::Finished,
             &remote,
         );
         assert!(state.main_url.lock().unwrap().is_none());
+        assert_eq!(current_page(&state), 1, "another webview is not main");
         on_main_page_load(
             main.as_ref(),
             tauri::webview::PageLoadEvent::Finished,
             &remote,
         );
         assert_eq!(*state.main_url.lock().unwrap(), Some(remote));
+        assert_eq!(current_page(&state), 1);
+        assert!(
+            state.delivery_evals.lock().unwrap().is_empty(),
+            "only the launcher gets the delivery script"
+        );
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        assert_eq!(*state.delivery_evals.lock().unwrap(), vec![1]);
+    }
+
+    /// Each native navigation of `"main"` retires the page it replaces as it
+    /// is dispatched, before the next page's load starts.
+    #[tokio::test]
+    async fn every_native_navigation_of_main_retires_its_page() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+
+        reload_window_impl(&main, &state).await.unwrap();
+        assert_eq!(current_page(&state), 1, "a reload");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        assert_eq!(current_page(&state), 2, "the way back to Computers");
+        show_computers_unavailable(&main, &state);
+        assert_eq!(current_page(&state), 3, "the Computers error page");
+        let conn = devserver::DevserverConn {
+            https: false,
+            host: "example.com".into(),
+            port: 443,
+            token: String::new(),
+            name: "remote".into(),
+            gateway: None,
+        };
+        wireguard::navigate(
+            app.handle(),
+            &state,
+            "gw:remote",
+            &conn,
+            main.clone(),
+            remote,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(current_page(&state), 4, "a remote page");
     }
 
     #[tokio::test]
@@ -3876,13 +4131,15 @@ mod tests {
         main.listen("launcher-show-devserver-card", move |event| {
             let _ = card_tx.send(event.payload().to_string());
         });
-        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state).unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
         let payload = card_rx.try_recv().expect("card event emitted");
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["devserverId"], "gw:1");
         assert!(state.pending_show_card.lock().unwrap().is_none());
         // Second call is a no-op.
-        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state).unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
         assert!(card_rx.try_recv().is_err());
 
         // toggle_launcher_panel from remote navigates home.
@@ -4513,6 +4770,37 @@ mod tests {
             assert!(state.devservers.is_connected(&synth_id));
         }
 
+        // Disconnect during a first connect, before it commits: the teardown
+        // finds no connection and no selected page, so only the disconnect's
+        // own invalidation stops the commit.
+        disconnect_devserver(app.handle(), &state, &synth_id).await;
+        assert!(state.selected_wireguard.lock().unwrap().is_none());
+        hold_workspaces.store(false, Ordering::Release);
+        let commit_entered = Arc::new(tokio::sync::Notify::new());
+        let commit_release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_before_commit.lock().unwrap() =
+            Some((Arc::clone(&commit_entered), Arc::clone(&commit_release)));
+        let connecting = tokio::spawn(connect_devserver(
+            app.handle().clone(),
+            Arc::clone(&state),
+            synth_id.clone(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), commit_entered.notified())
+            .await
+            .expect("the first connect reached its commit");
+        disconnect_devserver(app.handle(), &state, &synth_id).await;
+        commit_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), connecting)
+                .await
+                .expect("the overtaken connect settled")
+                .expect("the overtaken connect did not panic")
+                .is_err(),
+            "a gateway connect overtaken by a disconnect must not commit"
+        );
+        assert!(!state.devservers.is_connected(&synth_id));
+        *state.connect_before_commit.lock().unwrap() = None;
+
         auth::test_gateway_pats()
             .lock()
             .unwrap()
@@ -5115,21 +5403,35 @@ mod tests {
         );
 
         // Card delivery rejects non-main and non-loopback, then emits once on main at home.
-        assert!(mobile_deliver_pending_show_card_impl(app.handle(), &other, &state).is_err());
+        assert!(mobile_deliver_pending_show_card_impl(
+            app.handle(),
+            &other,
+            &state,
+            current_page(&state)
+        )
+        .is_err());
         main.navigate(REMOTE_PAGE.parse().unwrap()).unwrap();
-        assert!(mobile_deliver_pending_show_card_impl(app.handle(), &main, &state).is_err());
+        assert!(mobile_deliver_pending_show_card_impl(
+            app.handle(),
+            &main,
+            &state,
+            current_page(&state)
+        )
+        .is_err());
 
         main.navigate(home.clone()).unwrap();
         let (card_tx, mut card_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         main.listen("launcher-show-devserver-card", move |event| {
             let _ = card_tx.send(event.payload().to_string());
         });
-        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state).unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
         let payload = card_rx.try_recv().expect("card event emitted");
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["devserverId"], "gw:1");
         assert!(state.pending_show_card.lock().unwrap().is_none());
-        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state).unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
         assert!(card_rx.try_recv().is_err());
 
         // toggle_launcher_panel returns home from remote and resets epoch/state, then is a no-op on loopback.
@@ -7651,13 +7953,23 @@ mod tests {
     async fn fake_direct_devserver(
         protocol: u32,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        fake_direct_devserver_accepting(protocol, Arc::new(Mutex::new("tok".to_string()))).await
+    }
+
+    /// A fake direct devserver whose bearer token is `accepted`, which the
+    /// test can change to play a rotation.
+    async fn fake_direct_devserver_accepting(
+        protocol: u32,
+        accepted: Arc<Mutex<String>>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         use axum::http::{HeaderMap, StatusCode};
-        fn authed(headers: &HeaderMap) -> Result<(), StatusCode> {
+        let authed = move |headers: &HeaderMap| -> Result<(), StatusCode> {
+            let expected = format!("Bearer {}", accepted.lock().unwrap());
             match headers.get(axum::http::header::AUTHORIZATION) {
-                Some(value) if value == "Bearer tok" => Ok(()),
+                Some(value) if value == expected.as_str() => Ok(()),
                 _ => Err(StatusCode::UNAUTHORIZED),
             }
-        }
+        };
         let router = axum::Router::new()
             .route(
                 "/api/devserver/info",
@@ -7678,42 +7990,62 @@ mod tests {
             )
             .route(
                 "/api/devserver/workspaces",
-                axum::routing::get(|headers: HeaderMap| async move {
-                    authed(&headers)?;
-                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([{
-                        "prefix": "/notes-1a2b",
-                        "path": "/home/dev/notes",
-                        "label": "notes",
-                        "on": true,
-                        "token": "ws-tok",
-                    }])))
+                axum::routing::get({
+                    let authed = authed.clone();
+                    move |headers: HeaderMap| async move {
+                        authed(&headers)?;
+                        Ok::<_, StatusCode>(axum::Json(serde_json::json!([{
+                            "prefix": "/notes-1a2b",
+                            "path": "/home/dev/notes",
+                            "label": "notes",
+                            "on": true,
+                            "token": "ws-tok",
+                        }])))
+                    }
                 }),
             )
             .route(
                 "/api/library/windows",
-                axum::routing::get(|headers: HeaderMap| async move {
-                    authed(&headers)?;
-                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                axum::routing::get({
+                    let authed = authed.clone();
+                    move |headers: HeaderMap| async move {
+                        authed(&headers)?;
+                        Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                    }
                 }),
             )
             .route(
                 "/api/library/tmux",
-                axum::routing::get(|headers: HeaderMap| async move {
-                    authed(&headers)?;
-                    Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                axum::routing::get({
+                    let authed = authed.clone();
+                    move |headers: HeaderMap| async move {
+                        authed(&headers)?;
+                        Ok::<_, StatusCode>(axum::Json(serde_json::json!([])))
+                    }
                 }),
             )
             .route(
                 "/api/library/local-color",
-                axum::routing::get(|headers: HeaderMap| async move {
-                    authed(&headers)?;
-                    Ok::<_, StatusCode>(axum::Json(serde_json::json!({ "color": "#336699" })))
+                axum::routing::get({
+                    let authed = authed.clone();
+                    move |headers: HeaderMap| async move {
+                        authed(&headers)?;
+                        Ok::<_, StatusCode>(axum::Json(serde_json::json!({ "color": "#336699" })))
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (addr, task)
+    }
+
+    /// Let the connects of `state` reach the fake devserver, which a host
+    /// test can serve only over plain http on this machine.
+    fn admit_loopback_direct(state: &AppState) {
+        state
+            .admit_loopback_direct_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn save_direct_devserver(state: &AppState, url: &str, token: &str) -> String {
@@ -7742,6 +8074,7 @@ mod tests {
         let (addr, server) =
             fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
         let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
         let app = runtime_capability::tests::mock_mobile_app();
 
         connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
@@ -7768,8 +8101,8 @@ mod tests {
         );
         assert_eq!(
             runtime_capability::mint_exact_origin_grant(app.handle(), &format!("http://{addr}")),
-            Ok(false),
-            "a loopback devserver's pages were granted native commands at connect"
+            Ok(true),
+            "a plain-http devserver's pages were granted native commands at connect"
         );
 
         teardown_devserver_connection(app.handle(), &state, &id).await;
@@ -7778,10 +8111,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_direct_devserver_disconnected_mid_connect_stays_disconnected() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *state.connect_before_commit.lock().unwrap() =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+        let connecting = tokio::spawn(connect_devserver(
+            app.handle().clone(),
+            Arc::clone(&state),
+            id.clone(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+            .await
+            .expect("the connect reached its commit");
+
+        disconnect_devserver(app.handle(), &state, &id).await;
+        release.notify_one();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), connecting)
+            .await
+            .expect("the connect settled")
+            .expect("the connect did not panic");
+        assert!(
+            outcome.is_err(),
+            "a connect overtaken by a disconnect must not commit"
+        );
+        assert!(!state.devservers.is_connected(&id));
+        assert!(state.devservers.get(&id).is_none());
+        assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn direct_devserver_refuses_without_a_token_or_a_matching_protocol() {
         let (_dir, state) = test_state();
         let (addr, server) =
             fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL + 1).await;
+        admit_loopback_direct(&state);
         let app = runtime_capability::tests::mock_mobile_app();
 
         let id = save_direct_devserver(&state, &format!("http://{addr}"), "");
@@ -7804,5 +8176,429 @@ mod tests {
         assert!(state.devservers.get(&id).is_none());
         assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
         server.abort();
+    }
+
+    /// A connect refuses a direct address that is this phone or plain http
+    /// before it sends anything.
+    #[tokio::test]
+    async fn a_direct_devserver_on_this_phone_or_plain_http_is_refused_at_connect() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        for (url, expected) in [
+            (format!("http://{addr}"), "is this phone"),
+            (
+                format!("https://localhost:{}", addr.port()),
+                "is this phone",
+            ),
+            ("http://100.101.102.103:8787".to_string(), "over https only"),
+        ] {
+            let id = save_direct_devserver(&state, &url, "tok");
+            let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(expected) && err.contains("tailscale serve --bg "),
+                "{url}: {err}"
+            );
+            assert!(state.devservers.get(&id).is_none(), "{url}");
+            assert!(
+                !state.devserver_connecting.lock().unwrap().contains(&id),
+                "{url}"
+            );
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.devservers.clear();
+            store.save(&cfg).unwrap();
+        }
+        server.abort();
+    }
+
+    /// A connect whose token the devserver refuses says so, and how to get
+    /// the current one, instead of a bare HTTP 401.
+    #[tokio::test]
+    async fn a_direct_devserver_that_rejects_the_token_names_the_cause_at_connect() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "stale");
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(devserver::DIRECT_TOKEN_REJECTED)
+                && err.contains("chan devserver rotate-token")
+                && err.contains("chan devserver status --url"),
+            "{err}"
+        );
+        assert!(state.devservers.get(&id).is_none());
+        server.abort();
+    }
+
+    /// When a connected direct devserver starts refusing the token, as it
+    /// does once the token rotates, the poll fires the rejected-token hook
+    /// once with the message and stops polling with the dead token.
+    #[tokio::test]
+    async fn a_rotated_token_fires_the_rejection_hook_once_and_stops_the_direct_poll() {
+        let (_dir, state) = test_state();
+        let accepted = Arc::new(Mutex::new("tok".to_string()));
+        let (addr, server) = fake_direct_devserver_accepting(
+            chan_server::devserver_api::DEVSERVER_API_PROTOCOL,
+            Arc::clone(&accepted),
+        )
+        .await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        assert!(state
+            .devserver_token_rejected_hook
+            .set(Arc::new(move |id: &str, message: &str| {
+                let _ = tx.send((id.to_string(), message.to_string()));
+            }))
+            .is_ok());
+        let app = runtime_capability::tests::mock_mobile_app();
+        connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .expect("a direct devserver connects");
+
+        *accepted.lock().unwrap() = "rotated".to_string();
+        let processed = state.devserver_poll_processed.notified();
+        tokio::pin!(processed);
+        processed.as_mut().enable();
+        state.devserver_poll_resync.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), processed)
+            .await
+            .expect("the poll processed the refusal");
+        let (fired_id, message) = rx.try_recv().expect("the rejected-token hook fired");
+        assert_eq!(fired_id, id);
+        assert!(devserver::is_direct_token_rejection(&message), "{message}");
+        assert!(state.devserver_feed.is_down(&id));
+
+        // The poll has stopped: another resync brings no second refusal.
+        state.devserver_poll_resync.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "the poll kept going with the rejected token"
+        );
+        server.abort();
+    }
+
+    /// The boot's rejected-token hook tells the person, naming the row, and
+    /// disconnects it; on the launcher the notice shows at once.
+    #[tokio::test]
+    async fn rejecting_a_direct_devserver_token_tells_the_person_and_disconnects_the_row() {
+        let (_dir, state) = test_state();
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        *state.main_url.lock().unwrap() = Some(home.clone());
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+        // The launcher shows and its delivery script has run.
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
+        connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .expect("a direct devserver connects");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        app.listen(gateway::LAUNCHER_NOTICE, move |event| {
+            let _ = tx.send(event.payload().to_string());
+        });
+
+        reject_direct_devserver_token(
+            app.handle(),
+            &state,
+            &id,
+            "the devserver rejected this phone's token, test",
+        )
+        .await;
+
+        let payload = rx.try_recv().expect("rejected-token notice emitted");
+        let notice: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(notice["kind"], "error");
+        assert_eq!(notice["source"]["type"], "devserver");
+        assert_eq!(notice["source"]["id"], id.as_str());
+        // Named as the launcher names the row: host:port, with no label.
+        assert_eq!(notice["source"]["label"], addr.to_string());
+        assert_eq!(notice["title"], "Devserver token rejected");
+        assert_eq!(
+            notice["message"],
+            "the devserver rejected this phone's token, test"
+        );
+        assert!(state.pending_notices.lock().unwrap().is_empty());
+        assert!(
+            state.devservers.get(&id).is_none(),
+            "the row is still connected"
+        );
+        server.abort();
+    }
+
+    /// A page other than the launcher has no notice listener, so a notice
+    /// raised while one shows waits, one per row, for the launcher to load;
+    /// a row removed in the meantime gets none.
+    #[tokio::test]
+    async fn a_rejected_token_notice_waits_for_the_launcher_while_a_page_shows() {
+        let (_dir, state) = test_state();
+        let (_lib_home, _notify) = install_test_embedded(&state).await;
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let page: url::Url = "https://box.tail1234.ts.net/notes/index.html?w=w-1"
+            .parse()
+            .unwrap();
+        *state.main_url.lock().unwrap() = Some(page.clone());
+        let id = save_direct_devserver(&state, "https://box.tail1234.ts.net", "tok");
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.devservers[0].label = "Build box".into();
+            store.save(&cfg).unwrap();
+        }
+        let app = tauri::test::mock_app();
+        let main =
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::External(page))
+                .build()
+                .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        app.listen(gateway::LAUNCHER_NOTICE, move |event| {
+            let _ = tx.send(event.payload().to_string());
+        });
+
+        reject_direct_devserver_token(app.handle(), &state, &id, "first").await;
+        reject_direct_devserver_token(app.handle(), &state, &id, "second").await;
+        reject_direct_devserver_token(app.handle(), &state, "removed-row", "gone").await;
+        assert!(rx.try_recv().is_err(), "a page has no notice listener");
+        assert_eq!(state.pending_notices.lock().unwrap().len(), 1);
+        assert!(
+            mobile_deliver_pending_show_card_impl(
+                app.handle(),
+                &main,
+                &state,
+                current_page(&state)
+            )
+            .is_err(),
+            "delivery waits for the launcher page"
+        );
+        assert_eq!(state.pending_notices.lock().unwrap().len(), 1);
+
+        main.navigate(home).unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
+        let notice: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("the waiting notice")).unwrap();
+        assert_eq!(notice["source"]["id"], id.as_str());
+        assert_eq!(notice["source"]["label"], "Build box");
+        assert_eq!(notice["message"], "second");
+        assert!(rx.try_recv().is_err(), "one notice per row");
+        assert!(state.pending_notices.lock().unwrap().is_empty());
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "delivered once");
+    }
+
+    /// A notice is emitted only to a launcher that is current and has proven
+    /// its listener. One raised while the launcher reloads, as the way back
+    /// to Computers does after a wake, waits for the new page's delivery; a
+    /// late delivery from the page being replaced takes nothing.
+    #[tokio::test]
+    async fn a_notice_raised_while_the_launcher_loads_waits_for_its_listener() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        app.listen(gateway::LAUNCHER_NOTICE, move |event| {
+            let _ = tx.send(event.payload().to_string());
+        });
+        let notice = |message: &str| {
+            gateway::LauncherNotice::new("error", "devserver", message, "", "t", message)
+        };
+        let delivered = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<String> {
+            rx.try_iter()
+                .map(|payload| {
+                    let notice: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                    notice["message"].as_str().unwrap().to_string()
+                })
+                .collect()
+        };
+
+        notify_launcher(app.handle(), &state, notice("before the launcher loaded"));
+        on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Started, &home);
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        assert!(delivered(&rx).is_empty(), "no delivery has run yet");
+        let first = *state.delivery_evals.lock().unwrap().last().unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, first).unwrap();
+        assert_eq!(delivered(&rx), ["before the launcher loaded"]);
+        notify_launcher(app.handle(), &state, notice("while it listens"));
+        assert_eq!(delivered(&rx), ["while it listens"]);
+
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        notify_launcher(app.handle(), &state, notice("while it reloads"));
+        assert!(
+            delivered(&rx).is_empty(),
+            "the reloading launcher has no listener"
+        );
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, first).unwrap();
+        assert!(
+            delivered(&rx).is_empty(),
+            "the replaced page's late delivery takes nothing"
+        );
+        on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Started, &home);
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        let second = *state.delivery_evals.lock().unwrap().last().unwrap();
+        assert_ne!(second, first);
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, second).unwrap();
+        assert_eq!(delivered(&rx), ["while it reloads"]);
+        assert!(state.pending_notices.lock().unwrap().is_empty());
+    }
+
+    /// A load that finishes after a native navigation's dispatch and before
+    /// the next load starts belongs to the page being replaced: a launcher
+    /// that finishes late, or Android's Finished for a load it dropped. It
+    /// gets no delivery script, so what waits stays for the new launcher.
+    #[tokio::test]
+    async fn an_outgoing_launchers_late_finish_takes_no_delivery() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        app.listen(gateway::LAUNCHER_NOTICE, move |event| {
+            let _ = tx.send(event.payload().to_string());
+        });
+        on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Started, &home);
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        let first = *state.delivery_evals.lock().unwrap().last().unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, first).unwrap();
+
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        notify_launcher(
+            app.handle(),
+            &state,
+            gateway::LauncherNotice::new("error", "devserver", "row", "", "t", "while it reloads"),
+        );
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        assert_eq!(
+            *state.delivery_evals.lock().unwrap(),
+            vec![first],
+            "the outgoing launcher gets no delivery script"
+        );
+        assert!(rx.try_recv().is_err());
+
+        on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Started, &home);
+        on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &home,
+        );
+        let second = *state.delivery_evals.lock().unwrap().last().unwrap();
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, second).unwrap();
+        let notice: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(notice["message"], "while it reloads");
+    }
+
+    /// No more notices wait than the launcher shows at once, so a flush on
+    /// its load evicts none of them.
+    #[test]
+    fn waiting_notices_fit_the_launchers_ring() {
+        const NOTICES_TS: &str =
+            include_str!("../../../web/packages/launcher/src/state/notices.svelte.ts");
+        let ring = NOTICES_TS
+            .split_once("const MAX_NOTICES = ")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .map(|(n, _)| n.trim().parse::<usize>().unwrap())
+            .expect("the launcher's MAX_NOTICES");
+        assert_eq!(PENDING_NOTICES_MAX, ring);
+    }
+
+    /// The launcher keeps the newest notices that wait for it.
+    #[tokio::test]
+    async fn waiting_launcher_notices_keep_the_newest() {
+        let (_dir, state) = test_state();
+        let app = tauri::test::mock_app();
+        for n in 0..PENDING_NOTICES_MAX + 2 {
+            notify_launcher(
+                app.handle(),
+                &state,
+                gateway::LauncherNotice::new(
+                    "error",
+                    "devserver",
+                    &format!("row-{n}"),
+                    "",
+                    "t",
+                    "m",
+                ),
+            );
+        }
+        let pending = state.pending_notices.lock().unwrap();
+        let ids: Vec<&str> = pending.iter().map(|notice| notice.source_id()).collect();
+        let expected: Vec<String> = (2..PENDING_NOTICES_MAX + 2)
+            .map(|n| format!("row-{n}"))
+            .collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    /// An https address on another machine earns its pages the native
+    /// commands; any other direct address earns nothing.
+    #[test]
+    fn a_direct_devserver_over_https_on_another_machine_is_granted_native_commands() {
+        let app = runtime_capability::tests::mock_mobile_app();
+        let accepted =
+            devserver::direct_conn("https://grant-test.tail1234.ts.net:8443", "tok").unwrap();
+        grant_direct_origin(app.handle(), &accepted).unwrap();
+        assert_eq!(
+            runtime_capability::mint_exact_origin_grant(
+                app.handle(),
+                "https://grant-test.tail1234.ts.net:8443"
+            ),
+            Ok(false),
+            "an accepted address was not granted its native commands"
+        );
+        for url in [
+            "http://100.101.102.103:8787",
+            "https://localhost:8443",
+            "http://127.0.0.1:8787",
+        ] {
+            let refused = devserver::direct_conn(url, "tok").unwrap();
+            grant_direct_origin(app.handle(), &refused).unwrap();
+            assert_eq!(
+                runtime_capability::mint_exact_origin_grant(
+                    app.handle(),
+                    &devserver::conn_base_origin(&refused)
+                ),
+                Ok(true),
+                "{url} was granted native commands"
+            );
+        }
     }
 }

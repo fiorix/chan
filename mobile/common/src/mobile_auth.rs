@@ -618,8 +618,7 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
     state
         .navigation_epoch
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    window
-        .navigate(url.clone())
+    crate::navigate_main(window, state, url.clone())
         .map_err(|e| format!("returning to Computers: {e}"))?;
     #[cfg(feature = "diagnostic-log")]
     crate::timing::mark("launcher.dispatch.sent");
