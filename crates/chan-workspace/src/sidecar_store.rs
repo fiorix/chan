@@ -8,12 +8,16 @@
 //! chunk-fed atomic writer and bounded reader as a file of the workspace,
 //! and its path cannot leave the store's directory, without the record
 //! passing through the facade that serves the user's own tree.
+//!
+//! The store also lists its records and removes them, so a layer that keeps
+//! one record per unsaved state can drop a record once the state is saved
+//! and find, at the next open, every record a previous process left.
 
 use std::path::PathBuf;
 
 use crate::error::{ChanError, Result};
 use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink};
-use crate::rooted_fs::RootedFs;
+use crate::rooted_fs::{ListPolicy, RootedFs};
 use crate::workspace::{BoundedFileReader, FileStat, WorkspacePath};
 
 /// Records under one directory of a workspace's sidecar. Paths are relative
@@ -63,5 +67,171 @@ impl SidecarStore {
     /// the caller's thread.
     pub fn read_bytes_bounded(&self, rel: &str) -> Result<BoundedFileReader> {
         self.fs.read_bytes_bounded(rel)
+    }
+
+    /// Every record under the store-relative directory `dir`, at any depth,
+    /// as store-relative paths in no set order. A missing `dir` lists
+    /// nothing.
+    ///
+    /// Only regular files are records: a symlink, a FIFO or another special
+    /// file in the store is skipped, never followed, and so is a name that
+    /// is not UTF-8 or an atomic writer's temporary. Each directory is held
+    /// to the facade's one-level listing cap.
+    pub fn list(&self, dir: &str) -> Result<Vec<String>> {
+        let mut records = Vec::new();
+        match self.fs.classify_workspace_path(dir)? {
+            WorkspacePath::Directory(_) => self.list_into(dir, &mut records)?,
+            WorkspacePath::Missing => {}
+            WorkspacePath::Regular(_) | WorkspacePath::Special(_) => {
+                return Err(ChanError::Io(format!(
+                    "sidecar record directory {dir} is not a directory"
+                )));
+            }
+        }
+        Ok(records)
+    }
+
+    fn list_into(&self, dir: &str, records: &mut Vec<String>) -> Result<()> {
+        let entries = self.fs.list_with(
+            dir,
+            ListPolicy {
+                hide_internal_top_level: false,
+                skip_non_utf8: true,
+            },
+        )?;
+        for entry in entries {
+            let rel = format!("{dir}/{}", entry.name);
+            match self.fs.classify_workspace_path(&rel)? {
+                WorkspacePath::Regular(_) => records.push(rel),
+                WorkspacePath::Directory(_) => self.list_into(&rel, records)?,
+                // Gone since the listing, or not a record.
+                WorkspacePath::Missing | WorkspacePath::Special(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove one record and make the removal durable in its directory. A
+    /// record that is already gone is removed. Anything but a regular file
+    /// at `rel` is refused and left in place.
+    pub fn remove(&self, rel: &str) -> Result<()> {
+        match self.fs.classify_workspace_path(rel)? {
+            WorkspacePath::Missing => return Ok(()),
+            WorkspacePath::Regular(_) => {}
+            WorkspacePath::Directory(_) | WorkspacePath::Special(_) => {
+                return Err(ChanError::Io(format!(
+                    "sidecar record {rel} is not a regular file"
+                )));
+            }
+        }
+        let (dir, rel_path) = self.fs.resolve_io(rel)?;
+        match dir.remove_file(&rel_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(ChanError::io_with_context(
+                    error,
+                    format!("removing sidecar record {rel}"),
+                ))
+            }
+        }
+        let parent = rel_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        match parent {
+            Some(parent) => {
+                let parent = dir.open_dir(parent).map_err(|error| {
+                    ChanError::io_with_context(error, format!("opening the directory of {rel}"))
+                })?;
+                crate::fs_ops::sync_dir_handle(&parent)
+            }
+            None => crate::fs_ops::sync_dir_handle(&dir),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, SidecarStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SidecarStore::open(dir.path().join("records"), 1 << 20).unwrap();
+        (dir, store)
+    }
+
+    fn write(store: &SidecarStore, rel: &str, bytes: &[u8]) {
+        store
+            .write_atomic_stream(rel, AtomicWriteKind::Bytes, |sink| sink.write_chunk(bytes))
+            .unwrap();
+    }
+
+    fn sorted(mut records: Vec<String>) -> Vec<String> {
+        records.sort();
+        records
+    }
+
+    #[test]
+    fn list_finds_records_at_any_depth_and_only_regular_files() {
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"{}");
+        write(&store, "v1/documents/notes/deep/b.md.json", b"{}");
+        write(&store, "v1/scenes/c.excalidraw.json", b"{}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            dir.path().join("records/v1/documents/a.md.json"),
+            dir.path().join("records/v1/documents/link.md.json"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            sorted(store.list("v1/documents").unwrap()),
+            vec![
+                "v1/documents/a.md.json".to_string(),
+                "v1/documents/notes/deep/b.md.json".to_string(),
+            ]
+        );
+        assert!(store.list("v1/missing").unwrap().is_empty());
+        assert!(store.list("v1/documents/a.md.json").is_err());
+    }
+
+    #[test]
+    fn remove_deletes_a_record_and_a_missing_one_is_removed_already() {
+        let (_dir, store) = store();
+        write(&store, "v1/documents/notes/a.md.json", b"{}");
+        store.remove("v1/documents/notes/a.md.json").unwrap();
+        assert!(matches!(
+            store.classify("v1/documents/notes/a.md.json").unwrap(),
+            WorkspacePath::Missing
+        ));
+        store.remove("v1/documents/notes/a.md.json").unwrap();
+        assert!(store.list("v1/documents").unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_refuses_what_is_not_a_record_and_cannot_leave_the_store() {
+        let (dir, store) = store();
+        write(&store, "v1/documents/notes/a.md.json", b"{}");
+        assert!(store.remove("v1/documents/notes").is_err());
+        assert!(store.remove("../outside.json").is_err());
+        std::fs::write(dir.path().join("outside.json"), b"keep").unwrap();
+        assert!(store.remove("../outside.json").is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("outside.json")).unwrap(),
+            b"keep"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("outside.json"),
+                dir.path().join("records/v1/link.json"),
+            )
+            .unwrap();
+            assert!(store.remove("v1/link.json").is_err());
+            assert_eq!(
+                std::fs::read(dir.path().join("outside.json")).unwrap(),
+                b"keep"
+            );
+        }
     }
 }
