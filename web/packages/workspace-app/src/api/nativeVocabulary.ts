@@ -78,6 +78,13 @@ export function hostRunsTransfer(command: NativeTransfer): boolean {
   return !isTauriMobileApp();
 }
 
+/// Whether the WebView saves a download of bytes the page made (an
+/// `<a download>` on a `blob:` address): a browser and the iOS app do; the
+/// Android app fetches a download itself and cannot read the page's blobs.
+export function hostSavesPageBytes(): boolean {
+  return !(isTauriMobileApp() && /Android/i.test(navigator.userAgent));
+}
+
 export function resetHostVocabularyForTests(): void {
   cached = null;
 }

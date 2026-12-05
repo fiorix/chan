@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
   hostRunsTransfer,
+  hostSavesPageBytes,
   hostVocabulary,
   isAclRefusal,
   resetHostVocabularyForTests,
@@ -101,7 +102,21 @@ describe("hostRunsTransfer", () => {
       onPhone(agent);
       expect(hostRunsTransfer("download_file_native"), agent).toBe(false);
       expect(hostRunsTransfer("upload_files_native"), agent).toBe(false);
+      expect(hostRunsTransfer("begin_generated_download"), agent).toBe(false);
     }
+  });
+
+  test("a desktop whose vocabulary cannot be read keeps its native transfers", async () => {
+    // An app older than the query refuses it; the refusal is not cached as
+    // a vocabulary, so the desktop's rule still holds after the read.
+    asDesktop(async () => {
+      throw new Error("Command native_vocabulary not allowed by ACL");
+    });
+    expect(await hostVocabulary()).toBeNull();
+
+    expect(hostRunsTransfer("download_file_native")).toBe(true);
+    expect(hostRunsTransfer("upload_files_native")).toBe(true);
+    expect(hostRunsTransfer("begin_generated_download")).toBe(true);
   });
 
   test("once read, the vocabulary decides on any host", async () => {
@@ -120,5 +135,25 @@ describe("hostRunsTransfer", () => {
     await hostVocabulary();
     expect(hostRunsTransfer("download_file_native")).toBe(false);
     expect(hostRunsTransfer("upload_files_native")).toBe(false);
+  });
+});
+
+describe("hostSavesPageBytes", () => {
+  const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const ANDROID = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36 wv";
+
+  test("only the Android app cannot save bytes the page made", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ANDROID);
+    expect(hostSavesPageBytes(), "Android's browser").toBe(true);
+
+    asDesktop(async () => null);
+    expect(hostSavesPageBytes(), "the Android app").toBe(false);
+
+    vi.restoreAllMocks();
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE);
+    expect(hostSavesPageBytes(), "the iOS app").toBe(true);
+
+    vi.restoreAllMocks();
+    expect(hostSavesPageBytes(), "chan-desktop").toBe(true);
   });
 });

@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   read: null as null | (() => Promise<{ content: string }>),
   app: false,
   phone: false,
+  android: false,
 }));
 
 vi.mock("./store.svelte", () => ({
@@ -28,6 +29,7 @@ vi.mock("../api/desktop", () => ({
 }));
 vi.mock("../api/nativeVocabulary", () => ({
   hostRunsTransfer: (command: string) => h.app && !h.phone && command === "begin_generated_download",
+  hostSavesPageBytes: () => !h.android,
 }));
 vi.mock("../api/download", () => ({ downloadBytes: vi.fn() }));
 vi.mock("../editor/pdf_export", async (importOriginal) => ({
@@ -45,6 +47,7 @@ afterEach(() => {
   h.read = null;
   h.app = false;
   h.phone = false;
+  h.android = false;
   vi.clearAllMocks();
 });
 
@@ -91,5 +94,21 @@ describe("where the PDF goes", () => {
     expect(downloadBytes).toHaveBeenCalledWith(expect.any(Uint8Array), "a.pdf", "application/pdf");
     expect(saveBytesToDownloads).not.toHaveBeenCalled();
     expect(h.statuses.at(-1)).toBe("exported a.pdf");
+  });
+});
+
+describe("in the Android app", () => {
+  test("the export says it is not available rather than claiming a file it cannot save", async () => {
+    h.app = true;
+    h.phone = true;
+    h.android = true;
+    h.read = async () => ({ content: "# a" });
+
+    await exportPathToPdf("notes/a.md");
+
+    expect(downloadBytes).not.toHaveBeenCalled();
+    expect(saveBytesToDownloads).not.toHaveBeenCalled();
+    expect(h.statuses).not.toContain("exported a.pdf");
+    expect(ui.status).toBe("PDF export failed: not available in the Android app yet");
   });
 });
