@@ -12,6 +12,8 @@ mod pat_store;
 mod platform;
 #[cfg(test)]
 mod runtime_capability;
+#[cfg(target_os = "ios")]
+mod share_sheet;
 #[cfg(test)]
 pub mod test_support;
 #[cfg(target_os = "ios")]

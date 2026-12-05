@@ -1129,6 +1129,7 @@ dependencies = [
  "chan-wireguard",
  "keyring",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
  "reqwest 0.12.28",
  "serde",

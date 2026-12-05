@@ -4,8 +4,9 @@
 // more than one surface needs the identical behavior.
 
 import { api } from "../api/client";
-import { isTauriDesktop, saveBytesToDownloads } from "../api/desktop";
+import { saveBytesToDownloads } from "../api/desktop";
 import { downloadBytes } from "../api/download";
+import { hostRunsTransfer, hostSavesPageBytes } from "../api/nativeVocabulary";
 import { errorText } from "../api/errors";
 import { basename } from "./format";
 import { effectiveHybridSurfaceTheme, setTransientStatus, ui } from "./store.svelte";
@@ -29,10 +30,12 @@ export async function exportPathToPdf(path: string): Promise<void> {
       styleSource: null,
     });
     const filename = pdfFilenameFor(path);
-    if (isTauriDesktop()) {
+    if (hostRunsTransfer("begin_generated_download")) {
       await saveBytesToDownloads(bytes, filename);
-    } else {
+    } else if (hostSavesPageBytes()) {
       downloadBytes(bytes, filename, "application/pdf");
+    } else {
+      throw new Error("not available in the Android app yet");
     }
     setTransientStatus(`exported ${filename}`);
   } catch (err) {

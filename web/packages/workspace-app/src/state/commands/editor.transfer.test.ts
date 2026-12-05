@@ -23,7 +23,6 @@ import {
 
 const h = vi.hoisted(() => ({
   caps: { workspace: true, files: true, drafts: true, terminal: true },
-  desktop: false,
   desktopDownloads: [] as unknown[][],
 }));
 
@@ -34,7 +33,6 @@ vi.mock("../windowCaps", async (importOriginal) => ({
 
 vi.mock("../../api/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/desktop")>()),
-  isTauriDesktop: () => h.desktop,
   runDesktopDownload: async (...args: unknown[]) => {
     h.desktopDownloads.push(args);
     return "/home/me/Downloads/draft.md";
@@ -44,6 +42,7 @@ vi.mock("../../api/desktop", async (importOriginal) => ({
 vi.mock("../fileActionExecutors", () => ({ exportPathToPdf: vi.fn(async () => {}) }));
 
 import { api } from "../../api/client";
+import { resetHostVocabularyForTests } from "../../api/nativeVocabulary";
 import type { FileWriteResponse } from "../../api/types";
 import { exportPathToPdf } from "../fileActionExecutors";
 import { fileOps, ui } from "../store.svelte";
@@ -53,6 +52,16 @@ import { standaloneDrafts } from "../workspace.svelte";
 import "./editor";
 
 const DOWNLOAD = "app.editor.download";
+const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+
+type AppWindow = Window & { __TAURI__?: unknown };
+
+/// The Tauri runtime the desktop and the phone apps both carry; a phone app
+/// is told apart by its user agent.
+function inApp(agent?: string): void {
+  (window as AppWindow).__TAURI__ = { core: { invoke: vi.fn(async () => null) } };
+  if (agent) vi.spyOn(navigator, "userAgent", "get").mockReturnValue(agent);
+}
 const EXPORT = "app.editor.exportPdf";
 
 function onFileSurface(): CommandContext {
@@ -93,7 +102,8 @@ function downloads() {
 afterEach(() => {
   resetLayout([]);
   h.caps.workspace = true;
-  h.desktop = false;
+  delete (window as AppWindow).__TAURI__;
+  resetHostVocabularyForTests();
   h.desktopDownloads.splice(0);
   standaloneDrafts.dir = null;
   vi.restoreAllMocks();
@@ -168,7 +178,7 @@ describe("on a workspace's draft", () => {
   });
 
   test("on the desktop Download goes to the Downloads folder under the draft's file name, with no source kept to retry from", () => {
-    h.desktop = true;
+    inApp();
     resetLayout([fileTab({ id: "draft", path: DRAFT })]);
     const { tracked, plain } = downloads();
 
@@ -178,6 +188,17 @@ describe("on a workspace's draft", () => {
       [new URL(api.downloadUrl(DRAFT), window.location.href).toString(), "draft.md"],
     ]);
     expect([tracked.mock.calls, plain.mock.calls]).toEqual([[], []]);
+  });
+
+  test("in a phone app Download asks the WebView for the draft, as a browser does", () => {
+    inApp(IPHONE);
+    resetLayout([fileTab({ id: "draft", path: DRAFT })]);
+    const { tracked, plain } = downloads();
+
+    command(DOWNLOAD).run();
+
+    expect(plain.mock.calls).toEqual([[DRAFT, false]]);
+    expect([tracked.mock.calls, h.desktopDownloads]).toEqual([[], []]);
   });
 
   test("a draft that is not Markdown downloads and does not export", () => {

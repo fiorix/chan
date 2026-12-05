@@ -56,7 +56,8 @@ import { notify } from "../notify.svelte";
 import { isDraftPath } from "../workspace.svelte";
 import { basename, parentDir } from "../format";
 import { api } from "../../api/client";
-import { isTauriDesktop, runDesktopDownload } from "../../api/desktop";
+import { runDesktopDownload } from "../../api/desktop";
+import { hostRunsTransfer } from "../../api/nativeVocabulary";
 import { displayPath, isDraftClientPath } from "../../api/fileIdentity";
 import { terminalFromHereTarget } from "../../terminal/fromHere";
 import { stripTrailingWhitespaceText } from "../../editor/tools";
@@ -158,7 +159,7 @@ export async function downloadFile(tab: FileTab): Promise<void> {
   // storage to offer Retry after a reload, and a workspace draft's client
   // path is never stored. So the desktop downloads one with no source to
   // retry from, and the browser's own download keeps no record at all.
-  if (isTauriDesktop()) {
+  if (hostRunsTransfer("download_file_native")) {
     const url = new URL(api.downloadUrl(path), window.location.href).toString();
     void runDesktopDownload(url, basename(path)).catch(() => {});
     return;

@@ -157,6 +157,8 @@ object ChanAndroidBridge {
             Thread.currentThread().interrupt()
             throw IllegalStateException("WebView proxy installation interrupted", error)
         }
+        // The app's own fetch of a WebView download takes the same route.
+        WebDownloads.useProxy(host, port)
     }
 
     /** UI dispatch only; the Rust request retains its writer through nativeCookiesComplete. */

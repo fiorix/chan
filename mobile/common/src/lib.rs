@@ -10,6 +10,8 @@ mod boot;
 pub(crate) mod config;
 pub(crate) mod connection_health;
 pub(crate) mod devserver;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod downloads;
 pub(crate) mod embedded;
 mod external_open;
 pub(crate) mod gateway;

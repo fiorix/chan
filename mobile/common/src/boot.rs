@@ -239,6 +239,17 @@ pub fn run(
             // height: build the webview with no accessory view at all.
             #[cfg(target_os = "ios")]
             let builder = builder.with_input_accessory_view_builder(|_| None);
+            // WKWebView cancels an `<a download>` unless the app names its
+            // file: save each under the app's temporary directory and offer
+            // the finished file through the share sheet.
+            #[cfg(target_os = "ios")]
+            let builder = {
+                let downloads =
+                    crate::downloads::Downloads::new(std::env::temp_dir().join("downloads"));
+                builder.on_download(move |webview, event| {
+                    crate::downloads::on_download(&downloads, webview, event)
+                })
+            };
             let main = builder.build()?;
             if let Some(page) = native_page {
                 main.navigate(page)?;
@@ -494,6 +505,29 @@ mod tests {
         assert!(
             pending < page && page < main && main < recovery && recovery < clear && clear < end
         );
+    }
+
+    /// On iOS boot builds main with the download hook, so WebKit saves an
+    /// `<a download>` under the app's temporary directory rather than
+    /// cancelling it. The mock runtime cannot run boot, so the hook is
+    /// pinned on the source: iOS only, on main's builder, before it builds.
+    #[test]
+    fn boot_hands_mains_downloads_to_the_download_hook_on_ios() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let hook = setup
+            .find(concat!(
+                "#[cfg(target_os = \"ios\")]\n",
+                "            let builder = {\n",
+                "                let downloads =\n",
+                "                    crate::downloads::Downloads::new(std::env::temp_dir().join(\"downloads\"));\n",
+                "                builder.on_download(move |webview, event| {\n",
+                "                    crate::downloads::on_download(&downloads, webview, event)\n",
+            ))
+            .expect("boot installs the download hook on iOS");
+        let build = setup.find("let main = builder.build()?;").unwrap();
+        assert!(main < hook && hook < build);
     }
 
     #[tokio::test]
