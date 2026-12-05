@@ -596,6 +596,30 @@ describe("file read streaming", () => {
     await expect(api.readStream("a.md")).rejects.toThrow("bad read");
   });
 
+  test.each([
+    ['"authority_version":4,"authority_epoch":"object-1",', 4, "object-1"],
+    ['"authority_version":4,', 4, null],
+    ["", null, null],
+  ])("a streamed read hands the session object's id on with the version (%s)", async (fields, version, epoch) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          `{"type":"meta","path":"a.md","size":1,"mtime":1,${fields}"writable":true}\n{"type":"chunk","content":"x","bytes":1}\n{"type":"done"}\n`,
+        ));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
+    const metas: { version: unknown; epoch: unknown }[] = [];
+
+    const file = await api.readStream("a.md", {
+      onMeta: (meta) => metas.push({ version: meta.authority_version, epoch: meta.authority_epoch }),
+    });
+
+    expect(metas).toEqual([{ version, epoch }]);
+    expect({ version: file.authority_version, epoch: file.authority_epoch }).toEqual({ version, epoch });
+  });
+
   test("refuses a meta event that does not say whether the file is writable", async () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -785,6 +809,25 @@ describe("raw file writes", () => {
       "text/plain; charset=utf-8",
     );
     expect(result.authority_version).toBe(8);
+  });
+
+  test("names the session object beside the authority version when it is given one", async () => {
+    const answer = () => new Response(
+      JSON.stringify({ mtime: 2, mtime_ns: "200", authority_version: 8, authority_epoch: "object-1", disk_conflicted: false }),
+      { status: 200 },
+    );
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => answer());
+
+    const result = await api.write("notes/a.md", "text", "100", null, 7, null, "object-1");
+    await api.write("notes/a.md", "text", "100", null, 7, null, null);
+    await api.write("notes/a.md", "text", "100", null, 7);
+
+    expect(fetchMock.mock.calls.map(([url]) => String(url).split("?")[1])).toEqual([
+      "expected_mtime_ns=100&authority_version=7&authority_epoch=object-1",
+      "expected_mtime_ns=100&authority_version=7",
+      "expected_mtime_ns=100&authority_version=7",
+    ]);
+    expect(result.authority_epoch).toBe("object-1");
   });
 
   test("preserves structured conflict metadata on ApiError", async () => {

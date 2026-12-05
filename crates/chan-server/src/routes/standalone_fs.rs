@@ -450,6 +450,7 @@ pub(crate) async fn standalone_read_file(
             mtime,
             mtime_ns: mtime_ns.map(|ns| ns.to_string()),
             authority_version: None,
+            authority_epoch: None,
             disk_conflicted: false,
             writable,
             max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -497,6 +498,7 @@ where
                     mtime: stat.mtime,
                     mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
                     authority_version: None,
+                    authority_epoch: None,
                     disk_conflicted: false,
                     path_class: standalone_path_class(fs, path),
                     writable: fs.ensure_writable(path).is_ok(),
@@ -625,6 +627,7 @@ pub async fn api_standalone_write_file(
         expected_mtime: query.expected_mtime,
         expected_mtime_ns,
         authority_version: None,
+        authority_epoch: None,
     };
     // The accumulation ceiling matches the atomic sink's semantic budget:
     // an existing file larger than the editor limit stays shrinkable.
@@ -699,6 +702,7 @@ pub async fn api_standalone_write_file(
         mtime: stat.mtime,
         mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
         authority_version: None,
+        authority_epoch: None,
         disk_conflicted: false,
     })
     .into_response()
@@ -726,7 +730,7 @@ fn standalone_write_sync(
         None
     };
     let content_equal = current_disk.as_deref() == Some(content);
-    match check_write_preconditions(current_mtime_ns, None, content_equal, preconditions) {
+    match check_write_preconditions(current_mtime_ns, None, content_equal, &preconditions) {
         Ok(()) => {}
         Err(WritePreconditionError::Conflict) => {
             return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });

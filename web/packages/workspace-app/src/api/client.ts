@@ -789,6 +789,8 @@ async function readFileStream(
         mtime_ns: typeof event.mtime_ns === "string" ? event.mtime_ns : null,
         authority_version:
           typeof event.authority_version === "number" ? event.authority_version : null,
+        authority_epoch:
+          typeof event.authority_epoch === "string" ? event.authority_epoch : null,
         disk_conflicted:
           typeof event.disk_conflicted === "boolean" ? event.disk_conflicted : false,
         path_class: event.path_class as FileResponse["path_class"],
@@ -841,6 +843,7 @@ async function readFileStream(
     mtime: meta.mtime ?? null,
     mtime_ns: meta.mtime_ns ?? null,
     authority_version: meta.authority_version ?? null,
+    authority_epoch: meta.authority_epoch ?? null,
     disk_conflicted: meta.disk_conflicted ?? false,
     path_class: meta.path_class,
     writable: meta.writable,
@@ -1034,6 +1037,10 @@ const calls = {
   /// Persist raw UTF-8 text progressively. A changed write under a
   /// live authority requires both its open-time mtime and authority
   /// version; stale values reject with structured retry metadata.
+  /// `authorityEpoch` is the id of the session object the version was
+  /// read from, where the reader got one: the server refuses a write that
+  /// names another object than the one holding the path, whatever its
+  /// version and mtime.
   write: async (
     path: string,
     content: string,
@@ -1041,6 +1048,7 @@ const calls = {
     expectedMtime?: number | null,
     authorityVersion?: number | null,
     loadedText?: string | null,
+    authorityEpoch?: string | null,
   ): Promise<FileWriteResponse> => {
     const params = new URLSearchParams();
     if (expectedMtimeNs !== undefined && expectedMtimeNs !== null) {
@@ -1050,6 +1058,9 @@ const calls = {
     }
     if (authorityVersion !== undefined && authorityVersion !== null) {
       params.set("authority_version", String(authorityVersion));
+    }
+    if (authorityEpoch !== undefined && authorityEpoch !== null) {
+      params.set("authority_epoch", authorityEpoch);
     }
     const standalone = usesStandaloneFiles();
     // A draft's save names its window, as a standalone save does: the

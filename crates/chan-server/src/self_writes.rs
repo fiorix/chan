@@ -70,17 +70,29 @@ pub(crate) struct SelfWriteReservation {
 }
 
 /// Open-time concurrency metadata carried by a raw text write.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WritePreconditions {
     pub expected_mtime: Option<i64>,
     pub expected_mtime_ns: Option<i64>,
     pub authority_version: Option<u64>,
+    /// The id of the session object the caller read `authority_version`
+    /// from, when that object named itself.
+    pub authority_epoch: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WritePreconditionError {
     Required,
     Conflict,
+}
+
+/// The live authority a write lands on: its version, and for a document
+/// session the id of the session object that counts it. A drawing session
+/// names no object.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveAuthority<'a> {
+    pub version: u64,
+    pub epoch: Option<&'a str>,
 }
 
 /// Apply the one raw-text CAS matrix used by disk, document-session,
@@ -91,20 +103,33 @@ pub(crate) enum WritePreconditionError {
 /// content under a live authority requires both its version and an
 /// open-time disk token. A disk-only write uses no-token last-write-wins
 /// behavior.
+///
+/// A version counts the updates of one session object, so a write that
+/// names another object's id is a conflict before its version or its token
+/// is read: both were taken from an object that no longer holds the path.
+/// The id is compared only where both sides have one. A write that names
+/// none, and a write no live authority takes, are judged without it.
 pub(crate) fn check_write_preconditions(
     current_mtime_ns: Option<i64>,
-    current_authority_version: Option<u64>,
+    authority: Option<LiveAuthority<'_>>,
     content_equal: bool,
-    requested: WritePreconditions,
+    requested: &WritePreconditions,
 ) -> Result<(), WritePreconditionError> {
     if content_equal {
         return Ok(());
     }
-    if let Some(current_version) = current_authority_version {
+    if let Some(authority) = authority {
+        if let (Some(current), Some(named)) =
+            (authority.epoch, requested.authority_epoch.as_deref())
+        {
+            if named != current {
+                return Err(WritePreconditionError::Conflict);
+            }
+        }
         let Some(expected_version) = requested.authority_version else {
             return Err(WritePreconditionError::Required);
         };
-        if expected_version != current_version {
+        if expected_version != authority.version {
             return Err(WritePreconditionError::Conflict);
         }
         if requested.expected_mtime_ns.is_none() && requested.expected_mtime.is_none() {
@@ -317,6 +342,14 @@ mod tests {
         assert!(sw.should_suppress_at("notes/foo.md", base + Duration::from_millis(45)));
     }
 
+    /// A live authority at `version` that names no session object.
+    fn unnamed(version: u64) -> Option<LiveAuthority<'static>> {
+        Some(LiveAuthority {
+            version,
+            epoch: None,
+        })
+    }
+
     #[test]
     fn live_changed_write_requires_version_and_disk_token() {
         let current = WritePreconditions {
@@ -325,15 +358,15 @@ mod tests {
             ..WritePreconditions::default()
         };
         assert_eq!(
-            check_write_preconditions(10.into(), 3.into(), false, WritePreconditions::default()),
+            check_write_preconditions(10.into(), unnamed(3), false, &WritePreconditions::default()),
             Err(WritePreconditionError::Required)
         );
         assert_eq!(
             check_write_preconditions(
                 10.into(),
-                3.into(),
+                unnamed(3),
                 false,
-                WritePreconditions {
+                &WritePreconditions {
                     authority_version: Some(3),
                     ..WritePreconditions::default()
                 },
@@ -341,7 +374,7 @@ mod tests {
             Err(WritePreconditionError::Required)
         );
         assert_eq!(
-            check_write_preconditions(10.into(), 3.into(), false, current),
+            check_write_preconditions(10.into(), unnamed(3), false, &current),
             Ok(())
         );
     }
@@ -354,11 +387,104 @@ mod tests {
             ..WritePreconditions::default()
         };
         assert_eq!(
-            check_write_preconditions(10.into(), 3.into(), false, stale),
+            check_write_preconditions(10.into(), unnamed(3), false, &stale),
             Err(WritePreconditionError::Conflict)
         );
         assert_eq!(
-            check_write_preconditions(10.into(), 3.into(), true, stale),
+            check_write_preconditions(10.into(), unnamed(3), true, &stale),
+            Ok(())
+        );
+    }
+
+    /// The whole matrix of the id on a write: each row is the object's id,
+    /// the id the write names, whether the write's version and token are
+    /// current, and the answer.
+    #[test]
+    fn epoch_on_a_write_is_compared_only_where_both_sides_name_one() {
+        use WritePreconditionError::{Conflict, Required};
+
+        let requested = |epoch: Option<&str>, current: bool| WritePreconditions {
+            expected_mtime_ns: Some(if current { 10 } else { 9 }),
+            authority_version: Some(if current { 3 } else { 2 }),
+            authority_epoch: epoch.map(str::to_string),
+            ..WritePreconditions::default()
+        };
+        let named = |epoch: Option<&'static str>| Some(LiveAuthority { version: 3, epoch });
+        /// The object's id, the id the write names, whether the write's
+        /// numbers are current, and the answer.
+        type Row = (
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            Result<(), WritePreconditionError>,
+        );
+        let rows: [Row; 8] = [
+            // The object's own id: the version and the token decide.
+            (Some("a"), Some("a"), true, Ok(())),
+            (Some("a"), Some("a"), false, Err(Conflict)),
+            // Another object's id: a conflict whatever the numbers say.
+            (Some("a"), Some("b"), true, Err(Conflict)),
+            (Some("a"), Some("b"), false, Err(Conflict)),
+            // No id named: as a write of the previous release.
+            (Some("a"), None, true, Ok(())),
+            (Some("a"), None, false, Err(Conflict)),
+            // An authority that names no object compares none.
+            (None, Some("b"), true, Ok(())),
+            (None, Some("b"), false, Err(Conflict)),
+        ];
+        for (object, write, current, answer) in rows {
+            assert_eq!(
+                check_write_preconditions(
+                    10.into(),
+                    named(object),
+                    false,
+                    &requested(write, current)
+                ),
+                answer,
+                "object {object:?}, write names {write:?}, current numbers: {current}"
+            );
+        }
+
+        // Another object's id answers before a missing version or token is
+        // asked for, and equal text passes whatever the id.
+        let id_alone = WritePreconditions {
+            authority_epoch: Some("b".into()),
+            ..WritePreconditions::default()
+        };
+        assert_eq!(
+            check_write_preconditions(10.into(), named(Some("a")), false, &id_alone),
+            Err(Conflict)
+        );
+        assert_eq!(
+            check_write_preconditions(10.into(), named(Some("a")), true, &id_alone),
+            Ok(())
+        );
+        assert_eq!(
+            check_write_preconditions(
+                10.into(),
+                named(Some("a")),
+                false,
+                &WritePreconditions {
+                    authority_epoch: Some("a".into()),
+                    ..WritePreconditions::default()
+                }
+            ),
+            Err(Required),
+            "the object's own id does not stand in for the version"
+        );
+
+        // No live authority takes the write: the id is not compared and the
+        // disk token decides.
+        assert_eq!(
+            check_write_preconditions(10.into(), None, false, &requested(Some("b"), true)),
+            Ok(())
+        );
+        assert_eq!(
+            check_write_preconditions(10.into(), None, false, &requested(Some("b"), false)),
+            Err(Conflict)
+        );
+        assert_eq!(
+            check_write_preconditions(10.into(), None, false, &id_alone),
             Ok(())
         );
     }

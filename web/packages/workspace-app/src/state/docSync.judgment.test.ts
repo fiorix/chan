@@ -1123,7 +1123,7 @@ describe("settlement recovery", () => {
     const tab = readTab(f.tab.id)!;
     expect({ choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open, saveError: tab.saveError,
       pushes: replacement.pushes().length, ...documents(f) })
-      .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server to confirm or refuse the last sent edits.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
+      .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server's document to change: the last sent edits may still arrive. Those edits or another writer's edit end the wait; this tab's typing does not. With no other writer it may never end: choose Use server text to go on.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
     expect(api.write).not.toHaveBeenCalled();
   });
 
@@ -1143,7 +1143,7 @@ describe("settlement recovery", () => {
     const tab = readTab(f.tab.id)!;
     expect({ choice: session.firstAttachChoicePending(), dialog: conflictDialog.open, saveError: tab.saveError,
       pushes: replacement.pushes().length, ...documents(f) })
-      .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server to confirm or refuse the last sent edits.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
+      .toEqual({ choice: true, dialog: true, saveError: "Overwrite waits for the server's document to change: the last sent edits may still arrive. Those edits or another writer's edit end the wait; this tab's typing does not. With no other writer it may never end: choose Use server text to go on.", pushes: 0, writer: "helloAB", observer: "hello", authority: "hello" });
     expect(api.write).not.toHaveBeenCalled();
   });
 
@@ -1161,7 +1161,7 @@ describe("settlement recovery", () => {
     await f.authority.settle();
     expect({ first, later: { dirty: isDirty(tab), saveError: tab.saveError, unresolved: tab.unresolvedLivePush === true },
       ...documents(f), pushes: replacement.pushes().length, puts: vi.mocked(api.write).mock.calls.length })
-      .toEqual({ first: { dirty: true, saveError: "Saving resumes when the server confirms or refuses the last sent edits.", unresolved: true }, later: { dirty: true, saveError: "Saving resumes when the server confirms or refuses the last sent edits.", unresolved: true },
+      .toEqual({ first: { dirty: true, saveError: "Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.", unresolved: true }, later: { dirty: true, saveError: "Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.", unresolved: true },
         writer: "hello", observer: "hello", authority: "hello", pushes: 0, puts: 0 });
   });
 });
@@ -1432,7 +1432,7 @@ describe("discarded save ownership", () => {
     enterPaneMode(); commitPaneMode(); await micro();
     expect(readTab(f.tab.id)).not.toBe(prior);
     await vi.advanceTimersByTimeAsync(4001); await saving;
-    expect(readTab(f.tab.id)!.saveError).toBe("Saving resumes when the server confirms or refuses the last sent edits.");
+    expect(readTab(f.tab.id)!.saveError).toBe("Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.");
     expect(isDirty(readTab(f.tab.id)!)).toBe(true);
     expect(api.write).not.toHaveBeenCalled();
   });
@@ -1525,8 +1525,8 @@ describe("recovered authority answers", () => {
   });
 });
 
-const WAIT = "Overwrite waits for the server to confirm or refuse the last sent edits.";
-const DISCARDED = "Saving resumes when the server confirms or refuses the last sent edits.";
+const WAIT = "Overwrite waits for the server's document to change: the last sent edits may still arrive. Those edits or another writer's edit end the wait; this tab's typing does not. With no other writer it may never end: choose Use server text to go on.";
+const DISCARDED = "Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.";
 const CHOICE = "Saving paused: choose which text to keep.";
 function settlementState(f: Fixture, session: DocSession = f.session) {
   const tab = readTab(f.tab.id)!;

@@ -276,8 +276,16 @@ export const DOC_SAVE_SENTENCES = {
   waitingForEditor: "Waiting for this editor to attach before saving.",
   choosing: "Saving paused: choose which text to keep.",
   overwriteOffline: "Saving paused: reconnect before overwriting the server text.",
-  overwriteWaiting: "Overwrite waits for the server to confirm or refuse the last sent edits.",
-  discardedWaiting: "Saving resumes when the server confirms or refuses the last sent edits.",
+  // The two waits on a version of one session object name what ends them.
+  // A packet whose socket died is never answered, so neither waits on an
+  // answer: both end when the document's version moves on the server.
+  // Overwrite's tab sends nothing while its choice is open, so the sent
+  // edits arriving or another writer's edit ends it and its own typing
+  // does not: with no other writer and the edits lost, nothing does, and
+  // Use server text is the way on. After Use server text the tab's own
+  // next edit ends the wait too.
+  overwriteWaiting: "Overwrite waits for the server's document to change: the last sent edits may still arrive. Those edits or another writer's edit end the wait; this tab's typing does not. With no other writer it may never end: choose Use server text to go on.",
+  discardedWaiting: "Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.",
   checking: "Save unconfirmed: checking whether the last sent edits reached the server.",
   disconnected: "Save unconfirmed: reconnecting. Your text is still in this tab.",
   timedOut: "Save unconfirmed: reconnecting after the server did not answer.",
@@ -381,6 +389,14 @@ export type FileTab = {
   /// bytes. Required alongside the disk token for fallback PUTs while
   /// an attached authority still exists.
   authorityVersion?: number | null;
+  /// The id of the server's document session object `authorityVersion`
+  /// counts in, when that object named itself. The two are one statement:
+  /// every writer of the version writes this with it, and a write echoes
+  /// both, so the server never reads the number against another object.
+  /// Null with a drawing's version, with a server that names no object,
+  /// and wherever the version is null. Not persisted: a reload reads both
+  /// again.
+  authorityEpoch?: string | null;
   /// The live authority has retained divergent disk state and requires
   /// explicit conflict resolution.
   diskConflicted?: boolean;
@@ -3710,6 +3726,7 @@ async function loadTabContent(
       start.savedMtime = null;
       start.savedMtimeNs = null;
       start.authorityVersion = null;
+      start.authorityEpoch = null;
       start.diskConflicted = false;
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
@@ -3734,6 +3751,7 @@ async function loadTabContent(
         t.savedMtime = meta.mtime ?? null;
         t.savedMtimeNs = meta.mtime_ns ?? null;
         t.authorityVersion = meta.authority_version ?? null;
+        t.authorityEpoch = meta.authority_epoch ?? null;
         t.diskConflicted = meta.disk_conflicted ?? false;
         t.fsWritable = meta.writable;
         t.loadProgress = {
@@ -3759,6 +3777,7 @@ async function loadTabContent(
       t.savedMtime = r.mtime ?? null;
       t.savedMtimeNs = r.mtime_ns ?? null;
       t.authorityVersion = r.authority_version ?? null;
+      t.authorityEpoch = r.authority_epoch ?? null;
       t.diskConflicted = r.disk_conflicted ?? false;
       t.error = null;
       t.fileMissing = null;
@@ -3881,6 +3900,7 @@ export async function openInPane(
     pendingReopen.savedMtime = null;
     pendingReopen.savedMtimeNs = null;
     pendingReopen.authorityVersion = null;
+    pendingReopen.authorityEpoch = null;
     pendingReopen.diskConflicted = false;
     pendingReopen.mode = defaultModeForPath(path, pendingReopen.fileKind);
     pendingReopen.loading = true;
@@ -3942,6 +3962,7 @@ export async function openInPane(
     savedMtime: null,
     savedMtimeNs: null,
     authorityVersion: null,
+    authorityEpoch: null,
     diskConflicted: false,
     mode:
       opts.mode !== undefined && isModeValidForPath(opts.mode, path, fileKind)
@@ -4782,6 +4803,7 @@ type TabFieldName = KeysOfUnion<Tab>;
 /// carry or drop, not depth: how deep a carried container is copied is decided
 /// by the per-kind block in `cloneTab`.
 const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
+  authorityEpoch: "carry",
   authorityVersion: "carry",
   autoRotate: "carry",
   broadcastEnabled: "carry",
@@ -5068,7 +5090,7 @@ const PANE_MODE_SESSION_FIELDS = [
 ] as const;
 
 /// The other half: the bytes the authority holds and the version that names
-/// them. These four and `content` are one tuple, "these bytes, at this
+/// them. These five and `content` are one tuple, "these bytes, at this
 /// version", and the carry splits it, keeping the draft's `content` and
 /// taking the live tab's version.
 ///
@@ -5091,6 +5113,7 @@ const PANE_MODE_AUTHORITY_FIELDS = [
   "savedMtime",
   "savedMtimeNs",
   "authorityVersion",
+  "authorityEpoch",
 ] as const;
 
 /// The whole tuple, for the case where the draft has no claim on the
@@ -5103,6 +5126,7 @@ const PANE_MODE_BUFFER_FIELDS = [
   "savedMtime",
   "savedMtimeNs",
   "authorityVersion",
+  "authorityEpoch",
   "loading",
   "loadProgress",
   "openedEmpty",
@@ -6431,6 +6455,10 @@ export const conflictDialog = $state<{
   currentMtime: number | null;
   currentMtimeNs: string | null;
   currentAuthorityVersion: number | null;
+  /// The id of the session object that refused the write, per the same
+  /// body. Overwrite adopts it with the version: a write that kept the id
+  /// of an object that is gone would be refused again whatever its number.
+  currentAuthorityEpoch: string | null;
   diskConflicted: boolean;
 }>({
   open: false,
@@ -6440,6 +6468,7 @@ export const conflictDialog = $state<{
   currentMtime: null,
   currentMtimeNs: null,
   currentAuthorityVersion: null,
+  currentAuthorityEpoch: null,
   diskConflicted: false,
 });
 
@@ -6463,6 +6492,7 @@ export function showFirstAttachConflict(t: FileTab): void {
     currentMtime: null,
     currentMtimeNs: null,
     currentAuthorityVersion: null,
+    currentAuthorityEpoch: null,
     diskConflicted: t.diskConflicted ?? false,
   });
 }
@@ -6487,6 +6517,7 @@ export function dismissConflict(): void {
   conflictDialog.currentMtime = null;
   conflictDialog.currentMtimeNs = null;
   conflictDialog.currentAuthorityVersion = null;
+  conflictDialog.currentAuthorityEpoch = null;
   conflictDialog.diskConflicted = false;
 }
 
@@ -6521,6 +6552,7 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse): void {
   tab.savedMtime = response.mtime ?? null;
   tab.savedMtimeNs = response.mtime_ns ?? null;
   tab.authorityVersion = response.authority_version ?? null;
+  tab.authorityEpoch = response.authority_epoch ?? null;
   tab.diskConflicted = response.disk_conflicted ?? false;
   tab.fsWritable = response.writable;
   tab.error = null;
@@ -6579,6 +6611,7 @@ export async function overwriteConflictedTab(): Promise<void> {
   const currentMtime = conflictDialog.currentMtime;
   const currentMtimeNs = conflictDialog.currentMtimeNs;
   const currentAuthorityVersion = conflictDialog.currentAuthorityVersion;
+  const currentAuthorityEpoch = conflictDialog.currentAuthorityEpoch;
   const diskConflicted = conflictDialog.diskConflicted;
   dismissConflict();
   if (!tabId) return;
@@ -6603,6 +6636,7 @@ export async function overwriteConflictedTab(): Promise<void> {
   found.tab.savedMtime = currentMtime;
   found.tab.savedMtimeNs = currentMtimeNs;
   found.tab.authorityVersion = currentAuthorityVersion;
+  found.tab.authorityEpoch = currentAuthorityEpoch;
   found.tab.diskConflicted = diskConflicted;
   overwritePending.add(tabId);
   try {
@@ -6927,6 +6961,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const expectedMtimeNs = live.savedMtimeNs ?? null;
   const expectedMtime = live.savedMtime;
   const authorityVersion = live.authorityVersion ?? null;
+  const authorityEpoch = live.authorityEpoch ?? null;
   // The tab's saved text, which the standalone surface hashes into the
   // write's precondition: the token is a timestamp, and a change to the
   // file can keep it. That text is what the tab's last load or accepted
@@ -6943,13 +6978,18 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     usesStandaloneFiles() && holdsToken && !overwriting ? live.saved : null;
   try {
     // The loaded text is an argument only of a save that has one, so every
-    // other save is the same request on both surfaces.
+    // other save is the same request on both surfaces. The id of the
+    // session object is an argument only of a save that holds one: it names
+    // the object the version was read from, and a tab that holds none
+    // sends the request a server that names no object expects.
     // A stale answer to a draft's write is decided by the drafts list, as
     // its read is.
     const r = await decidingStale(path, () =>
-      loadedText === null
-        ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion)
-        : api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText),
+      authorityEpoch !== null
+        ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText, authorityEpoch)
+        : loadedText === null
+          ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion)
+          : api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText),
     );
     // Resolved again: the write is the second await a move can land in.
     const done = liveFileTabById(t.id) ?? live;
@@ -6960,6 +7000,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     done.savedMtime = r.mtime ?? null;
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;
+    done.authorityEpoch = r.authority_epoch ?? null;
     done.diskConflicted = r.disk_conflicted ?? false;
     done.error = null;
     done.saveError = null;
@@ -7018,6 +7059,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         currentMtime: data?.current_mtime ?? null,
         currentMtimeNs: data?.current_mtime_ns ?? null,
         currentAuthorityVersion: data?.current_authority_version ?? null,
+        currentAuthorityEpoch: data?.current_authority_epoch ?? null,
         diskConflicted: data?.disk_conflicted ?? false,
       });
       return null;
@@ -7034,6 +7076,7 @@ type WriteConflictBody = {
   current_mtime?: number | null;
   current_mtime_ns?: string | null;
   current_authority_version?: number | null;
+  current_authority_epoch?: string | null;
   disk_conflicted?: boolean;
 };
 
@@ -8424,6 +8467,7 @@ function restoreFileTabFromSer(sertab: SerTab): FileTab {
     savedMtime: null,
     savedMtimeNs: null,
     authorityVersion: null,
+    authorityEpoch: null,
     diskConflicted: false,
     // Trust the persisted mode when it is a valid pair for
     // this tab's path; otherwise fall back to the default.
@@ -9390,6 +9434,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     live.savedMtime = null;
     live.savedMtimeNs = null;
     live.authorityVersion = null;
+    live.authorityEpoch = null;
     live.diskConflicted = false;
   } else {
     live.fileMissing = null;

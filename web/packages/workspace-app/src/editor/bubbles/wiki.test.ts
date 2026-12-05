@@ -211,6 +211,36 @@ describe("the heading and block pickers", () => {
   });
 });
 
+describe("the block anchor's write names the session object its read named", () => {
+  test("the id read with the version is echoed with it", async () => {
+    vi.spyOn(api, "read").mockResolvedValue({
+      path: "notes/other.md",
+      content: "First paragraph.\n\nSecond paragraph.\n",
+      mtime: 1,
+      mtime_ns: "1",
+      authority_version: 1,
+      authority_epoch: "object-1",
+    } as never);
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2 } as never);
+    const { view, key } = open("see [[notes/other.md^Second", 4);
+
+    await vi.waitFor(() => expect(rows()).toEqual(["BLKSecond paragraph."]));
+    key("Enter");
+
+    await vi.waitFor(() => expect(view.state.doc.toString()).toMatch(/^see \[other\]\(\.\/other\.md#\^[\w-]+\)$/));
+    const id = /#\^([\w-]+)\)$/.exec(view.state.doc.toString())![1];
+    expect(write.mock.calls).toEqual([[
+      "notes/other.md",
+      `First paragraph.\n\nSecond paragraph. ^${id}\n`,
+      "1",
+      1,
+      1,
+      "First paragraph.\n\nSecond paragraph.\n",
+      "object-1",
+    ]]);
+  });
+});
+
 describe("the block anchor's write, as the request it sends", () => {
   const LOADED = "First paragraph.\n\nSecond paragraph.\n";
 

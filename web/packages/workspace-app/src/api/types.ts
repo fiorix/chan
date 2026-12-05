@@ -580,6 +580,10 @@ export type FileResponse = {
   /// Live document/scene authority version. Null when the file is
   /// served directly from disk without an attached authority.
   authority_version?: number | null;
+  /// The id of the document session object `authority_version` counts in.
+  /// Absent with a drawing's version, with no attached authority, and from
+  /// a server that names no object.
+  authority_epoch?: string | null;
   /// True when the live authority retained divergent disk state and
   /// requires explicit conflict resolution.
   disk_conflicted?: boolean;
@@ -594,6 +598,8 @@ export type FileWriteResponse = {
   mtime: number | null;
   mtime_ns?: string | null;
   authority_version?: number | null;
+  /// As `FileResponse.authority_epoch`.
+  authority_epoch?: string | null;
   disk_conflicted?: boolean;
 };
 

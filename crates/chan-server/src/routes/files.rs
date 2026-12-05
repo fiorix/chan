@@ -13,14 +13,16 @@ use tokio::sync::mpsc;
 
 use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
-use crate::collab_sessions::{HttpReplaceOutcome, HttpWriteView};
+use crate::collab_sessions::{HttpReadView, HttpReplaceOutcome, HttpWriteView};
 use crate::doc_sessions::{flush_session, DocSession};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::routes::run_blocking;
 use crate::scene_sessions::scene::SceneError;
 use crate::scene_sessions::{flush_session as flush_scene_session, SceneSession};
-use crate::self_writes::{check_write_preconditions, WritePreconditionError, WritePreconditions};
+use crate::self_writes::{
+    check_write_preconditions, LiveAuthority, WritePreconditionError, WritePreconditions,
+};
 use crate::state::AppState;
 use crate::static_assets::content_type_for;
 
@@ -298,6 +300,11 @@ pub(crate) struct FileResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mtime_ns: Option<String>,
     pub(crate) authority_version: Option<u64>,
+    /// The id of the document session object `authority_version` counts
+    /// in. Absent where the path has no document session: a version of a
+    /// drawing session names no object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) authority_epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) path_class: Option<chan_workspace::PathClass>,
@@ -324,6 +331,9 @@ pub(crate) enum FileStreamEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         mtime_ns: Option<String>,
         authority_version: Option<u64>,
+        /// As [`FileResponse::authority_epoch`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authority_epoch: Option<&'a str>,
         disk_conflicted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         path_class: Option<chan_workspace::PathClass>,
@@ -477,6 +487,7 @@ where
                     mtime: stat.mtime,
                     mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
                     authority_version: None,
+                    authority_epoch: None,
                     disk_conflicted: false,
                     path_class: path_class_for_wire(workspace, path),
                     writable: workspace_path_writable(workspace, path),
@@ -529,6 +540,7 @@ where
                     mtime: stat.mtime,
                     mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
                     authority_version: None,
+                    authority_epoch: None,
                     disk_conflicted: false,
                     path_class: None,
                     writable: files.ensure_writable(path, pin.id()).is_ok(),
@@ -1564,33 +1576,13 @@ pub async fn api_read_file(
     // carry, and an old client's read-modify-PUT loop stays
     // token-consistent with the PUT divert below.
     if let Some(session) = state.doc_sessions.get(&path) {
-        let view = session.http_read_view();
-        return read_via_session(
-            &workspace,
-            view.content,
-            view.disk_mtime_ns,
-            view.authority_version,
-            view.disk_conflicted,
-            &path,
-            &query,
-        )
-        .await;
+        return read_via_session(&workspace, session.http_read_view(), &path, &query).await;
     }
     // Same divert for a live scene session: every read mode serves the
     // scene's file form (exactly what a flush would write) under the
     // session token.
     if let Some(session) = state.scene_sessions.get(&path) {
-        let view = session.http_read_view();
-        return read_via_session(
-            &workspace,
-            view.content,
-            view.disk_mtime_ns,
-            view.authority_version,
-            view.disk_conflicted,
-            &path,
-            &query,
-        )
-        .await;
+        return read_via_session(&workspace, session.http_read_view(), &path, &query).await;
     }
     let range_header = headers
         .get(header::RANGE)
@@ -1644,6 +1636,7 @@ pub async fn api_read_file(
             mtime,
             mtime_ns: mtime_ns.map(|ns| ns.to_string()),
             authority_version: None,
+            authority_epoch: None,
             disk_conflicted: false,
             writable,
             max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -1737,6 +1730,7 @@ async fn read_draft_file(
                 mtime,
                 mtime_ns: mtime_ns.map(|ns| ns.to_string()),
                 authority_version: None,
+                authority_epoch: None,
                 disk_conflicted: false,
                 writable,
                 max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -1851,13 +1845,9 @@ pub async fn api_resolve_session_conflict(
             );
         }
         session.persist_recovery(&workspace).await;
-        let view = session.http_read_view();
         return read_via_session(
             &workspace,
-            view.content,
-            view.disk_mtime_ns,
-            view.authority_version,
-            view.disk_conflicted,
+            session.http_read_view(),
             &body.path,
             &ReadFileQuery::default(),
         )
@@ -1880,13 +1870,9 @@ pub async fn api_resolve_session_conflict(
             );
         }
         session.persist_recovery(&workspace).await;
-        let view = session.http_read_view();
         return read_via_session(
             &workspace,
-            view.content,
-            view.disk_mtime_ns,
-            view.authority_version,
-            view.disk_conflicted,
+            session.http_read_view(),
             &body.path,
             &ReadFileQuery::default(),
         )
@@ -1916,18 +1902,22 @@ pub(crate) fn is_active_content_path(path: &str) -> bool {
 
 /// Serve an attached path from its live session (doc or scene):
 /// authority content under the session CAS token, in whichever of the
-/// three read modes the query picked. The wire shapes are identical to
-/// the disk path's, so the SPA and scripts cannot tell an attached
-/// read from a disk read.
+/// three read modes the query picked. The wire shapes are those of the
+/// disk path with the authority's version filled in and, for a document
+/// session, the id of the session object that counts it.
 async fn read_via_session(
     workspace: &Arc<chan_workspace::Workspace>,
-    content: String,
-    token: Option<i64>,
-    authority_version: u64,
-    disk_conflicted: bool,
+    view: HttpReadView,
     path: &str,
     query: &ReadFileQuery,
 ) -> Response {
+    let HttpReadView {
+        content,
+        disk_mtime_ns: token,
+        authority_version,
+        epoch,
+        disk_conflicted,
+    } = view;
     let mtime = token.map(|ns| ns / 1_000_000_000);
     let mtime_ns = token.map(|ns| ns.to_string());
     if query_flag(&query.download) {
@@ -1984,6 +1974,7 @@ async fn read_via_session(
                 mtime,
                 mtime_ns: mtime_ns.clone(),
                 authority_version: Some(authority_version),
+                authority_epoch: epoch.as_deref(),
                 disk_conflicted,
                 path_class,
                 writable,
@@ -2011,6 +2002,7 @@ async fn read_via_session(
         mtime,
         mtime_ns,
         authority_version: Some(authority_version),
+        authority_epoch: epoch,
         disk_conflicted,
         writable,
         max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
@@ -2069,6 +2061,12 @@ pub struct WriteFileQuery {
     /// whenever an attached authority exists.
     #[serde(default)]
     authority_version: Option<u64>,
+    /// The id of the document session object `authority_version` was read
+    /// from. A write that names another object than the one holding the
+    /// path is refused as the write conflict unless its text is equal;
+    /// a write that names none is judged by its version and token alone.
+    #[serde(default)]
+    authority_epoch: Option<String>,
 }
 
 #[cfg(test)]
@@ -2089,6 +2087,9 @@ pub(crate) struct WriteResponse {
     pub(crate) mtime_ns: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) authority_version: Option<u64>,
+    /// As [`FileResponse::authority_epoch`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) authority_epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
 }
 
@@ -2104,13 +2105,19 @@ struct WriteConflictBody {
     current_mtime_ns: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_authority_version: Option<u64>,
+    /// The id of the document session object that refused the write, for
+    /// the retry to name beside `current_authority_version`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_authority_epoch: Option<String>,
     disk_conflicted: bool,
 }
 
+/// The write conflict's answer. `authority` is the live authority that
+/// refused the write, absent on the disk path.
 pub(crate) fn write_precondition_response(
     status: StatusCode,
     current_mtime_ns: Option<i64>,
-    current_authority_version: Option<u64>,
+    authority: Option<LiveAuthority<'_>>,
     disk_conflicted: bool,
 ) -> Response {
     let message = if status == StatusCode::PRECONDITION_REQUIRED {
@@ -2125,7 +2132,10 @@ pub(crate) fn write_precondition_response(
         WriteConflictBody {
             current_mtime: current_mtime_ns.map(|ns| ns / 1_000_000_000),
             current_mtime_ns: current_mtime_ns.map(|ns| ns.to_string()),
-            current_authority_version,
+            current_authority_version: authority.map(|authority| authority.version),
+            current_authority_epoch: authority
+                .and_then(|authority| authority.epoch)
+                .map(str::to_string),
             disk_conflicted,
         },
     )
@@ -2133,13 +2143,13 @@ pub(crate) fn write_precondition_response(
 
 fn session_write_conflict_response(
     current_mtime_ns: Option<i64>,
-    current_authority_version: u64,
+    authority: LiveAuthority<'_>,
     disk_conflicted: bool,
 ) -> Response {
     write_precondition_response(
         StatusCode::CONFLICT,
         current_mtime_ns,
-        Some(current_authority_version),
+        Some(authority),
         disk_conflicted,
     )
 }
@@ -2436,7 +2446,9 @@ async fn write_streamed_text(
         let check_disk = || {
             let writable = workspace.ensure_writable(&path)?;
             let current_mtime_ns = writable.stat.as_ref().and_then(|stat| stat.mtime_ns);
-            match check_write_preconditions(current_mtime_ns, None, false, preconditions) {
+            // No live authority takes this write, so the id it may name is
+            // compared with nothing: the disk token decides.
+            match check_write_preconditions(current_mtime_ns, None, false, &preconditions) {
                 Ok(()) => Ok(()),
                 Err(WritePreconditionError::Conflict) => {
                     Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })
@@ -2488,6 +2500,7 @@ pub async fn api_write_file(
         expected_mtime: query.expected_mtime,
         expected_mtime_ns,
         authority_version: query.authority_version,
+        authority_epoch: query.authority_epoch,
     };
     if query.root == Some(FileRoot::Draft) {
         return write_draft_file(
@@ -2524,14 +2537,17 @@ pub async fn api_write_file(
     // re-create intent: take the classic disk path below (which
     // recreates) and let the reconciler fold the new file back into
     // the session. Conflicted sessions always stay on the divert,
-    // including a delete conflict whose disk token is None.
+    // including a delete conflict whose disk token is None. The write
+    // that takes the disk path is judged there by its disk token alone,
+    // as its version already is: the session's id is compared only by
+    // the session that takes a write.
     if let Some(session) = state.doc_sessions.get(&path) {
         if session.diverts_http_write() {
             let view = session.http_write_view();
             if view.conflict_mtime_ns.is_some() {
                 return session_write_conflict_response(
                     view.conflict_mtime_ns.flatten(),
-                    view.authority_version,
+                    view.authority(),
                     true,
                 );
             }
@@ -2559,7 +2575,7 @@ pub async fn api_write_file(
             if view.conflict_mtime_ns.is_some() {
                 return session_write_conflict_response(
                     view.conflict_mtime_ns.flatten(),
-                    view.authority_version,
+                    view.authority(),
                     true,
                 );
             }
@@ -2603,6 +2619,7 @@ pub async fn api_write_file(
         mtime: stat.mtime,
         mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
         authority_version: None,
+        authority_epoch: None,
         disk_conflicted: false,
     })
     .into_response()
@@ -2631,7 +2648,7 @@ async fn write_draft_file(
             let files = pin.workspace().draft_files()?;
             let writable = files.ensure_writable(&write_path, pin.id())?;
             let current_mtime_ns = writable.stat.as_ref().and_then(|stat| stat.mtime_ns);
-            match check_write_preconditions(current_mtime_ns, None, false, preconditions) {
+            match check_write_preconditions(current_mtime_ns, None, false, &preconditions) {
                 Ok(()) => Ok(()),
                 Err(WritePreconditionError::Conflict) => {
                     Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })
@@ -2673,13 +2690,20 @@ async fn write_draft_file(
         mtime: stat.mtime,
         mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
         authority_version: None,
+        authority_epoch: None,
         disk_conflicted: false,
     })
     .into_response()
 }
 
+/// The refusal a session's replace gate answered with, if it refused.
+/// `epoch` is the id of the session object that judged the write, which a
+/// document session has and a drawing session does not; it rides every
+/// refusal beside the version, so the retry can name the object that holds
+/// the path now.
 fn session_replace_response(
     outcome: HttpReplaceOutcome,
+    epoch: Option<&str>,
     view: impl FnOnce() -> HttpWriteView,
 ) -> Option<Response> {
     match outcome {
@@ -2690,7 +2714,10 @@ fn session_replace_response(
         } => Some(write_precondition_response(
             StatusCode::PRECONDITION_REQUIRED,
             disk_mtime_ns,
-            Some(current_version),
+            Some(LiveAuthority {
+                version: current_version,
+                epoch,
+            }),
             false,
         )),
         HttpReplaceOutcome::Stale {
@@ -2698,17 +2725,17 @@ fn session_replace_response(
             disk_mtime_ns,
         } => Some(session_write_conflict_response(
             disk_mtime_ns,
-            current_version,
+            LiveAuthority {
+                version: current_version,
+                epoch,
+            },
             false,
         )),
-        HttpReplaceOutcome::Conflicted { disk_mtime_ns } => {
-            let version = view().authority_version;
-            Some(session_write_conflict_response(
-                disk_mtime_ns,
-                version,
-                true,
-            ))
-        }
+        HttpReplaceOutcome::Conflicted { disk_mtime_ns } => Some(session_write_conflict_response(
+            disk_mtime_ns,
+            view().authority(),
+            true,
+        )),
     }
 }
 
@@ -2725,7 +2752,7 @@ fn session_write_flush_response(
     let view = view();
     if !flushed {
         if let Some(disk_mtime_ns) = view.conflict_mtime_ns {
-            return session_write_conflict_response(disk_mtime_ns, view.authority_version, true);
+            return session_write_conflict_response(disk_mtime_ns, view.authority(), true);
         }
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2736,6 +2763,7 @@ fn session_write_flush_response(
         mtime: view.disk_mtime_ns.map(|ns| ns / 1_000_000_000),
         mtime_ns: view.disk_mtime_ns.map(|ns| ns.to_string()),
         authority_version: Some(view.authority_version),
+        authority_epoch: view.epoch,
         disk_conflicted: false,
     })
     .into_response()
@@ -2750,7 +2778,9 @@ fn session_write_flush_response(
 /// is byte-identical to the authority text answers 200 (token-adopt)
 /// instead of 409, because equal bytes cannot lose an update. An
 /// unresolved session conflict takes precedence and always answers 409
-/// with the conflicting disk token.
+/// with the conflicting disk token. A write that names another session
+/// object's id is the same 409 whatever its version and token, since
+/// both were read from an object that no longer holds the path.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -2767,7 +2797,9 @@ async fn write_via_session(
             return err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string());
         }
     };
-    if let Some(response) = session_replace_response(outcome, || session.http_write_view()) {
+    if let Some(response) =
+        session_replace_response(outcome, Some(session.epoch()), || session.http_write_view())
+    {
         return response;
     }
     let flushed = flush_session(session, workspace, &state.self_writes).await;
@@ -2797,7 +2829,7 @@ async fn write_via_scene_session(
             };
         }
     };
-    if let Some(response) = session_replace_response(outcome, || session.http_write_view()) {
+    if let Some(response) = session_replace_response(outcome, None, || session.http_write_view()) {
         return response;
     }
     let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
@@ -2832,10 +2864,10 @@ fn write_file_sync(
         current_mtime_ns,
         None,
         false,
-        WritePreconditions {
+        &WritePreconditions {
             expected_mtime,
             expected_mtime_ns,
-            authority_version: None,
+            ..WritePreconditions::default()
         },
     )
     .map_err(|_| chan_workspace::ChanError::WriteConflict { current_mtime_ns })?;
@@ -7429,7 +7461,15 @@ mod tests {
     #[tokio::test]
     async fn write_precondition_refusals_have_code_and_fields() {
         super::super::refusal_tests::assert_refusal(
-            write_precondition_response(StatusCode::CONFLICT, Some(1_234_567_890), Some(7), true),
+            write_precondition_response(
+                StatusCode::CONFLICT,
+                Some(1_234_567_890),
+                Some(LiveAuthority {
+                    version: 7,
+                    epoch: None,
+                }),
+                true,
+            ),
             StatusCode::CONFLICT,
             serde_json::json!({
                 "error": "file changed on disk since it was read",
@@ -7438,6 +7478,29 @@ mod tests {
                 "current_mtime_ns": "1234567890",
                 "current_authority_version": 7,
                 "disk_conflicted": true,
+            }),
+        )
+        .await;
+        // A document session's refusal names its object beside its version.
+        super::super::refusal_tests::assert_refusal(
+            write_precondition_response(
+                StatusCode::CONFLICT,
+                Some(1_234_567_890),
+                Some(LiveAuthority {
+                    version: 7,
+                    epoch: Some("0123456789abcdef0123456789abcdef"),
+                }),
+                false,
+            ),
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "file changed on disk since it was read",
+                "code": "write_conflict",
+                "current_mtime": 1,
+                "current_mtime_ns": "1234567890",
+                "current_authority_version": 7,
+                "current_authority_epoch": "0123456789abcdef0123456789abcdef",
+                "disk_conflicted": false,
             }),
         )
         .await;
@@ -7452,6 +7515,101 @@ mod tests {
             }),
         )
         .await;
+    }
+
+    /// Each place that answers a session's refusal or acceptance of a write
+    /// names the session object beside the version: the replace gate's three
+    /// refusals, the conflict that arrives between replace and flush, and
+    /// the accepted write. A drawing session names none at any of them.
+    #[tokio::test]
+    async fn epoch_rides_each_answer_a_session_write_builds() {
+        const EPOCH: &str = "0123456789abcdef0123456789abcdef";
+        let view = |epoch: Option<&str>, conflict: Option<Option<i64>>| HttpWriteView {
+            disk_mtime_ns: Some(2_000_000_000),
+            authority_version: 5,
+            epoch: epoch.map(str::to_string),
+            conflict_mtime_ns: conflict,
+            write_budget: 1024,
+        };
+        let body = |response: Response| async {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        for epoch in [Some(EPOCH), None] {
+            let named = epoch.map_or(serde_json::Value::Null, serde_json::Value::from);
+            let outcomes = [
+                (
+                    HttpReplaceOutcome::PreconditionRequired {
+                        current_version: 5,
+                        disk_mtime_ns: Some(2_000_000_000),
+                    },
+                    StatusCode::PRECONDITION_REQUIRED,
+                ),
+                (
+                    HttpReplaceOutcome::Stale {
+                        current_version: 5,
+                        disk_mtime_ns: Some(2_000_000_000),
+                    },
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    HttpReplaceOutcome::Conflicted {
+                        disk_mtime_ns: Some(3_000_000_000),
+                    },
+                    StatusCode::CONFLICT,
+                ),
+            ];
+            for (outcome, status) in outcomes {
+                let response = session_replace_response(outcome, epoch, || view(epoch, None))
+                    .expect("a refusal");
+                assert_eq!(response.status(), status);
+                let refused = body(response).await;
+                assert_eq!(refused["code"], "write_conflict", "{refused}");
+                assert_eq!(refused["current_authority_version"], 5, "{refused}");
+                assert_eq!(
+                    refused
+                        .get("current_authority_epoch")
+                        .cloned()
+                        .unwrap_or_default(),
+                    named,
+                    "{refused}"
+                );
+            }
+            assert!(
+                session_replace_response(HttpReplaceOutcome::Applied, epoch, || view(epoch, None))
+                    .is_none()
+            );
+
+            let response = session_write_flush_response(
+                false,
+                || view(epoch, Some(Some(3_000_000_000))),
+                "doc",
+            );
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let refused = body(response).await;
+            assert_eq!(refused["disk_conflicted"], true, "{refused}");
+            assert_eq!(
+                refused
+                    .get("current_authority_epoch")
+                    .cloned()
+                    .unwrap_or_default(),
+                named,
+                "{refused}"
+            );
+
+            let response = session_write_flush_response(true, || view(epoch, None), "doc");
+            assert_eq!(response.status(), StatusCode::OK);
+            let written = body(response).await;
+            assert_eq!(written["authority_version"], 5, "{written}");
+            assert_eq!(
+                written.get("authority_epoch").cloned().unwrap_or_default(),
+                named,
+                "{written}"
+            );
+        }
     }
 
     /// Only Markdown (.md) is the `document` wire kind; .txt is editable +
@@ -7484,6 +7642,7 @@ mod tests {
             mtime: Some(1),
             mtime_ns: Some("1000000000".to_string()),
             authority_version: None,
+            authority_epoch: None,
             disk_conflicted: false,
             path_class: Some(chan_workspace::PathClass {
                 kind: chan_workspace::PathKind::RegularFile,
@@ -8468,6 +8627,7 @@ mod doc_divert_tests {
                 expected_mtime,
                 expected_mtime_ns,
                 authority_version,
+                authority_epoch: None,
                 root: None,
                 draft_id: None,
                 w: None,
@@ -8636,6 +8796,7 @@ mod doc_divert_tests {
         handle
             .push(
                 0,
+                None,
                 vec![UpdateJson {
                     client_id: "c-1".into(),
                     changes: replace_diff("disk v1\n", "live v2\n"),
@@ -8917,6 +9078,7 @@ mod doc_divert_tests {
             handle
                 .push(
                     0,
+                    None,
                     vec![UpdateJson {
                         client_id: "c-1".into(),
                         changes: replace_diff(disk, live),
@@ -9461,6 +9623,7 @@ mod doc_divert_tests {
         handle
             .push(
                 0,
+                None,
                 vec![UpdateJson {
                     client_id: "c-1".into(),
                     changes: replace_diff("one\n", "live v2\n"),
@@ -9848,6 +10011,338 @@ mod doc_divert_tests {
             "one\n"
         );
     }
+
+    // ---- the session object's id over HTTP --------------------------------
+
+    /// An id no session object has.
+    const ANOTHER_EPOCH: &str = "00000000000000000000000000000000";
+
+    /// One request through the tenant's router: its status and its JSON
+    /// body, which for an NDJSON stream is the first line.
+    pub(super) async fn http(
+        state: &Arc<AppState>,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let content_type = if method == "POST" {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let response = crate::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let first = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap_or("null");
+        (status, serde_json::from_str(first).unwrap_or(Value::Null))
+    }
+
+    /// A document session over `n.md` holding `text`, with its snapshot
+    /// frame.
+    async fn attached_note(
+        state: &Arc<AppState>,
+        text: &str,
+    ) -> (crate::doc_sessions::DocAttachHandle, Value) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", text).unwrap();
+        let mut handle = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let mut frames = handle.take_frames();
+        let snapshot: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+        (handle, snapshot)
+    }
+
+    /// The id a session's snapshot frame names its object by.
+    fn epoch_of(snapshot: &Value) -> String {
+        snapshot["epoch"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the snapshot names no session object: {snapshot}"))
+            .to_string()
+    }
+
+    fn write_uri(token: i64, version: Option<u64>, epoch: Option<&str>) -> String {
+        let mut uri = format!("/api/fs/n.md?expected_mtime_ns={token}");
+        if let Some(version) = version {
+            uri.push_str(&format!("&authority_version={version}"));
+        }
+        if let Some(epoch) = epoch {
+            uri.push_str(&format!("&authority_epoch={epoch}"));
+        }
+        uri
+    }
+
+    #[tokio::test]
+    async fn epoch_rides_every_http_answer_that_carries_the_authority_version() {
+        let (_cfg, _root, state) = divert_app();
+        let (handle, snapshot) = attached_note(&state, "one\n").await;
+        let epoch = epoch_of(&snapshot);
+        let session = handle.session().clone();
+        let token = session.token().expect("seeded token");
+
+        // Both reads.
+        let (status, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["authority_version"], 0, "{read}");
+        assert_eq!(read["authority_epoch"], epoch.as_str(), "{read}");
+        let (status, meta) = http(&state, "GET", "/api/fs/n.md?stream=1", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta["type"], "meta", "{meta}");
+        assert_eq!(meta["authority_version"], 0, "{meta}");
+        assert_eq!(meta["authority_epoch"], epoch.as_str(), "{meta}");
+
+        // A refused write: the version is missing, then stale.
+        let (status, required) = http(&state, "PUT", &write_uri(token, None, None), "two\n").await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(required["current_authority_version"], 0, "{required}");
+        assert_eq!(
+            required["current_authority_epoch"],
+            epoch.as_str(),
+            "{required}"
+        );
+        let (status, stale) = http(&state, "PUT", &write_uri(token, Some(4), None), "two\n").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stale["current_authority_version"], 0, "{stale}");
+        assert_eq!(stale["current_authority_epoch"], epoch.as_str(), "{stale}");
+
+        // An accepted write.
+        let (status, written) =
+            http(&state, "PUT", &write_uri(token, Some(0), None), "two\n").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert_eq!(written["authority_version"], 1, "{written}");
+        assert_eq!(written["authority_epoch"], epoch.as_str(), "{written}");
+
+        // A session in disk conflict: the refusal, then the resolution.
+        let workspace = state.try_workspace().unwrap();
+        session.apply_replace("c-1", "local\n").unwrap();
+        workspace.write_text("n.md", "disk\n").unwrap();
+        let stat = workspace.stat("n.md").unwrap();
+        session.test_force_conflict("disk\n".into(), &stat);
+        let (status, conflicted) =
+            http(&state, "PUT", &write_uri(token, Some(2), None), "mine\n").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflicted["disk_conflicted"], true, "{conflicted}");
+        assert_eq!(
+            conflicted["current_authority_epoch"],
+            epoch.as_str(),
+            "{conflicted}"
+        );
+        let (status, resolved) = http(
+            &state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            r#"{"path":"n.md","action":"reload"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resolved}");
+        assert_eq!(resolved["content"], "disk\n", "{resolved}");
+        assert_eq!(resolved["authority_epoch"], epoch.as_str(), "{resolved}");
+    }
+
+    #[tokio::test]
+    async fn epoch_is_absent_from_answers_where_no_session_holds_the_path() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+
+        let (status, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["authority_version"], Value::Null, "{read}");
+        assert!(read.get("authority_epoch").is_none(), "{read}");
+        let (_, meta) = http(&state, "GET", "/api/fs/n.md?stream=1", "").await;
+        assert_eq!(meta["type"], "meta", "{meta}");
+        assert!(meta.get("authority_epoch").is_none(), "{meta}");
+
+        let (status, refused) =
+            http(&state, "PUT", &write_uri(token + 1, None, None), "two\n").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            refused.get("current_authority_epoch").is_none(),
+            "{refused}"
+        );
+        let (status, written) = http(&state, "PUT", &write_uri(token, None, None), "two\n").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert!(written.get("authority_epoch").is_none(), "{written}");
+    }
+
+    #[tokio::test]
+    async fn epoch_named_on_a_write_decides_before_the_version_and_the_token() {
+        let (_cfg, root, state) = divert_app();
+        let (handle, snapshot) = attached_note(&state, "one\n").await;
+        let session = handle.session().clone();
+        let token = session.token().expect("seeded token");
+
+        // Another object's id, with this object's current version and token:
+        // refused as the write conflict, and nothing is applied.
+        let (status, refused) = http(
+            &state,
+            "PUT",
+            &write_uri(token, Some(0), Some(ANOTHER_EPOCH)),
+            "two\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let epoch = epoch_of(&snapshot);
+        assert_eq!(refused["code"], "write_conflict", "{refused}");
+        assert_eq!(refused["current_authority_version"], 0, "{refused}");
+        assert_eq!(
+            refused["current_authority_epoch"],
+            epoch.as_str(),
+            "{refused}"
+        );
+        assert_eq!(refused["current_mtime_ns"], token.to_string(), "{refused}");
+        assert_eq!(session.authority_view().0, "one\n");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "one\n"
+        );
+
+        // The refusal holds with no version named and with no token named:
+        // the id answers before either is asked for.
+        let (status, _) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?authority_epoch={ANOTHER_EPOCH}"),
+            "two\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Equal text passes whatever the id: equal bytes lose no update.
+        let (status, equal) = http(
+            &state,
+            "PUT",
+            &write_uri(token, Some(0), Some(ANOTHER_EPOCH)),
+            "one\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{equal}");
+
+        // This object's id passes as a write that names none does.
+        let (status, written) = http(
+            &state,
+            "PUT",
+            &write_uri(token, Some(0), Some(&epoch)),
+            "two\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert_eq!(written["authority_version"], 1, "{written}");
+        assert_eq!(session.authority_view().0, "two\n");
+    }
+
+    #[tokio::test]
+    async fn epoch_named_on_a_write_is_not_compared_where_no_object_takes_the_write() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+
+        // No session: the disk token decides, for and against.
+        let (status, _) = http(
+            &state,
+            "PUT",
+            &write_uri(token + 1, Some(3), Some(ANOTHER_EPOCH)),
+            "two\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, written) = http(
+            &state,
+            "PUT",
+            &write_uri(token, Some(3), Some(ANOTHER_EPOCH)),
+            "two\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "two\n"
+        );
+
+        // A session in the removed state does not take the write either:
+        // the write recreates the file on the disk path.
+        let mut handle = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let _frames = handle.take_frames();
+        let session = handle.session().clone();
+        std::fs::remove_file(root.path().join("n.md")).unwrap();
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(
+                    WatchKind::Removed,
+                    "n.md",
+                    chan_workspace::WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+        session.test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert_eq!(session.token(), None, "removed state");
+        let (status, recreated) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?authority_epoch={ANOTHER_EPOCH}"),
+            "three\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{recreated}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "three\n"
+        );
+    }
+
+    /// A write that names no id is judged as the previous release judges
+    /// it: the version and the token under a live session, the equal-text
+    /// pass, and the answers' codes.
+    #[tokio::test]
+    async fn epoch_not_named_on_a_write_is_judged_as_the_previous_release_judges_it() {
+        let (_cfg, _root, state) = divert_app();
+        let (handle, _snapshot) = attached_note(&state, "one\n").await;
+        let session = handle.session().clone();
+        let token = session.token().expect("seeded token");
+
+        let (status, _) = http(&state, "PUT", &write_uri(token, None, None), "two\n").await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "no version");
+        let (status, _) = http(&state, "PUT", "/api/fs/n.md?authority_version=0", "two\n").await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "no token");
+        let (status, _) = http(&state, "PUT", &write_uri(token, Some(1), None), "two\n").await;
+        assert_eq!(status, StatusCode::CONFLICT, "stale version");
+        let (status, _) = http(&state, "PUT", &write_uri(token + 1, Some(0), None), "two\n").await;
+        assert_eq!(status, StatusCode::CONFLICT, "stale token");
+        let (status, _) = http(&state, "PUT", "/api/fs/n.md", "one\n").await;
+        assert_eq!(status, StatusCode::OK, "equal text");
+        assert_eq!(session.authority_view().0, "one\n");
+        let (status, written) =
+            http(&state, "PUT", &write_uri(token, Some(0), None), "two\n").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert_eq!(written["authority_version"], 1, "{written}");
+        assert_eq!(written["disk_conflicted"], false, "{written}");
+        assert_eq!(session.authority_view().0, "two\n");
+    }
 }
 
 #[cfg(test)]
@@ -9860,7 +10355,7 @@ mod scene_divert_tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::doc_divert_tests::{api_write_file, body_json, divert_app, raw_put};
+    use super::doc_divert_tests::{api_write_file, body_json, divert_app, http, raw_put};
     use super::{api_read_file, ReadFileQuery, WriteBody};
 
     fn scene_body(elements: Value) -> String {
@@ -10090,6 +10585,59 @@ mod scene_divert_tests {
         assert_eq!(body["current_authority_version"], current.authority_version);
         assert_eq!(retained.authority_version, current.authority_version);
         assert_eq!(retained.disk_mtime_ns, Some(token));
+    }
+
+    /// A drawing session answers no id, and one a write names is compared
+    /// with nothing: its version and its token decide alone.
+    #[tokio::test]
+    async fn epoch_is_neither_answered_nor_compared_by_a_drawing_session() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let handle = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let open = handle.session().http_read_view();
+        let token = open.disk_mtime_ns.expect("open-time disk token");
+
+        let (status, read) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["authority_version"], open.authority_version, "{read}");
+        assert!(read.get("authority_epoch").is_none(), "{read}");
+        let (_, meta) = http(&state, "GET", "/api/fs/b.excalidraw?stream=1", "").await;
+        assert_eq!(meta["type"], "meta", "{meta}");
+        assert!(meta.get("authority_epoch").is_none(), "{meta}");
+
+        let uri = format!(
+            "/api/fs/b.excalidraw?expected_mtime_ns={token}&authority_version={}\
+             &authority_epoch=00000000000000000000000000000000",
+            open.authority_version
+        );
+        let (status, written) = http(
+            &state,
+            "PUT",
+            &uri,
+            &scene_body(json!([elem("z", 1, 3, "a3")])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert!(written.get("authority_epoch").is_none(), "{written}");
+        let (status, refused) = http(
+            &state,
+            "PUT",
+            &uri,
+            &scene_body(json!([elem("q", 1, 4, "a4")])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "the version is stale now");
+        assert!(
+            refused.get("current_authority_epoch").is_none(),
+            "{refused}"
+        );
     }
 
     #[cfg(unix)]

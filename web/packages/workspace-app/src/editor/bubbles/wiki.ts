@@ -237,6 +237,8 @@ export function openWikiBubble(opts: WikiBubbleOpts): WikiBubbleHandle {
   let blockMtime: number | null = null;
   let blockMtimeNs: string | null = null;
   let blockAuthorityVersion: number | null = null;
+  // The session object that version was read from, echoed with it.
+  let blockAuthorityEpoch: string | null = null;
   let blockHits: ParsedBlock[] = [];
   let selectedIndex = 0;
   let reqSeq = 0;
@@ -564,6 +566,7 @@ export function openWikiBubble(opts: WikiBubbleOpts): WikiBubbleHandle {
     blockMtime = null;
     blockMtimeNs = null;
     blockAuthorityVersion = null;
+    blockAuthorityEpoch = null;
     render();
     api
       .read(target)
@@ -575,6 +578,7 @@ export function openWikiBubble(opts: WikiBubbleOpts): WikiBubbleHandle {
         blockMtime = res.mtime;
         blockMtimeNs = res.mtime_ns ?? null;
         blockAuthorityVersion = res.authority_version ?? null;
+        blockAuthorityEpoch = res.authority_epoch ?? null;
         blockAll = parseBlocks(res.content);
         filterBlocksLocal();
       })
@@ -747,19 +751,30 @@ export function openWikiBubble(opts: WikiBubbleOpts): WikiBubbleHandle {
       const newContent = insertBlockAnchor(blockOriginalText, block, anchorId);
       status.textContent = "Adding anchor...";
       try {
-        const res = await api.write(
-          target,
-          newContent,
-          blockMtimeNs,
-          blockMtime,
-          blockAuthorityVersion,
-          blockOriginalText,
-        );
+        const res = await (blockAuthorityEpoch === null
+          ? api.write(
+              target,
+              newContent,
+              blockMtimeNs,
+              blockMtime,
+              blockAuthorityVersion,
+              blockOriginalText,
+            )
+          : api.write(
+              target,
+              newContent,
+              blockMtimeNs,
+              blockMtime,
+              blockAuthorityVersion,
+              blockOriginalText,
+              blockAuthorityEpoch,
+            ));
         if (!alive) return;
         blockOriginalText = newContent;
         blockMtime = res.mtime;
         blockMtimeNs = res.mtime_ns ?? null;
         blockAuthorityVersion = res.authority_version ?? null;
+        blockAuthorityEpoch = res.authority_epoch ?? null;
       } catch (err: unknown) {
         const msg = errorText(err);
         status.textContent = `Anchor write failed: ${msg}`;

@@ -64,7 +64,8 @@ use crate::doc_sessions::{
 };
 use crate::routes::scene::{PeerSceneCursor, ServerFrame};
 use crate::self_writes::{
-    check_write_preconditions, SelfWrites, WritePreconditionError, WritePreconditions,
+    check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
+    WritePreconditions,
 };
 use crate::state::WorkspaceCell;
 use scene::{Applied, Scene, SceneError};
@@ -675,6 +676,7 @@ impl SceneSession {
             content: st.scene.serialize_file(),
             disk_mtime_ns: st.flushed_mtime_ns,
             authority_version: st.version,
+            epoch: None,
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
         }
     }
@@ -686,6 +688,7 @@ impl SceneSession {
         HttpWriteView {
             disk_mtime_ns: st.flushed_mtime_ns,
             authority_version: st.version,
+            epoch: None,
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
             write_budget: st.write_budget,
         }
@@ -732,9 +735,12 @@ impl SceneSession {
         let content_equal = Scene::parse(body)?.file_content_eq(&st.scene);
         match check_write_preconditions(
             st.flushed_mtime_ns,
-            Some(st.version),
+            Some(LiveAuthority {
+                version: st.version,
+                epoch: None,
+            }),
             content_equal,
-            preconditions,
+            &preconditions,
         ) {
             Ok(()) => {}
             Err(WritePreconditionError::Required) => {

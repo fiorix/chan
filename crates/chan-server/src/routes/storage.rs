@@ -578,7 +578,7 @@ mod tests {
             "dirty content"
         );
         assert!(matches!(
-            doc.push(1, Vec::new()),
+            doc.push(1, None, Vec::new()),
             Err(crate::doc_sessions::PushError::Closed)
         ));
         assert!(std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {

@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use crate::self_writes::LiveAuthority;
+
 #[derive(Debug)]
 pub(crate) enum SessionState {
     Clean,
@@ -90,14 +92,30 @@ pub(crate) enum HttpReplaceOutcome {
 pub(crate) struct HttpWriteView {
     pub(crate) disk_mtime_ns: Option<i64>,
     pub(crate) authority_version: u64,
+    /// The id of the session object `authority_version` counts in. A
+    /// document session names its object; a drawing session answers none.
+    pub(crate) epoch: Option<String>,
     pub(crate) conflict_mtime_ns: Option<Option<i64>>,
     pub(crate) write_budget: u64,
+}
+
+impl HttpWriteView {
+    /// The authority this view was taken from, as a write's precondition
+    /// reads it and its refusal names it.
+    pub(crate) fn authority(&self) -> LiveAuthority<'_> {
+        LiveAuthority {
+            version: self.authority_version,
+            epoch: self.epoch.as_deref(),
+        }
+    }
 }
 
 pub(crate) struct HttpReadView {
     pub(crate) content: String,
     pub(crate) disk_mtime_ns: Option<i64>,
     pub(crate) authority_version: u64,
+    /// As [`HttpWriteView::epoch`].
+    pub(crate) epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
 }
 

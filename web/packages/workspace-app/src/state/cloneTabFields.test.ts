@@ -108,6 +108,7 @@ function loadedFileTab(): FileTab {
     savedMtime: 1,
     savedMtimeNs: "1000000000",
     authorityVersion: 4,
+    authorityEpoch: "object-1",
     diskConflicted: false,
     mode: "wysiwyg",
     loading: false,

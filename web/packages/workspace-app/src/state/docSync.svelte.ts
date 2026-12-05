@@ -24,6 +24,17 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// `content !== saved` consumer (dots, close guards, `cs pane` flags) keeps
 /// working with the correct meaning while attached.
 ///
+/// A version counts the updates of ONE server session object, and a path
+/// gets another object whenever the server builds its session again (a
+/// clean session dropped after its last detach, a restart). The server
+/// names the object on every versioned frame as `epoch`; the session keeps
+/// that id beside the shadow version, names it on a resume and on each
+/// push, and compares two versions only through `versionLineage`. While it
+/// holds an id it counts a socket as up when the server has answered the
+/// attach, not when the socket opens. A server that sends no id leaves it
+/// unknown, and the session then compares and dials as it does against the
+/// previous release.
+///
 /// Import cycle note: tabs.svelte.ts consumes this module only through the
 /// registered hooks at the bottom (save delegate + release hook), so the
 /// import edge points one way (docSync -> tabs) and the classic save path
@@ -205,17 +216,50 @@ function freshClientId(): string {
 
 /// Build the doc-ws path. `version` rides only on reconnects that can
 /// take the incremental catch-up; a fresh attach omits it and gets a
-/// snapshot.
-function docWsPath(path: string, windowId: string, version?: number): string {
+/// snapshot. `epoch` is the id of the session object that version was read
+/// from, named beside it when the session holds one: another object then
+/// answers with a snapshot whatever the number.
+function docWsPath(
+  path: string,
+  windowId: string,
+  version?: number,
+  epoch?: string | null,
+): string {
   const params = new URLSearchParams({ path, w: windowId });
-  if (version !== undefined) params.set("version", String(version));
+  if (version !== undefined) {
+    params.set("version", String(version));
+    if (epoch != null) params.set("epoch", epoch);
+  }
   return `/api/doc/ws?${params.toString()}`;
 }
 
-function docWsUrl(path: string, version?: number): string {
+function docWsUrl(path: string, version?: number, epoch?: string | null): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const p = withTokenQuery(docWsPath(path, sessionWindowId(), version));
+  const p = withTokenQuery(docWsPath(path, sessionWindowId(), version, epoch));
   return `${proto}//${window.location.host}${p}`;
+}
+
+/// What two versions can say of each other, from the ids of the server
+/// session objects that issued them. `held` is the id kept beside a version
+/// this page holds; `answered` is the id on the frame it is compared with.
+///
+/// - `same`: both known and equal. One object, one history: the numbers
+///   compare with their full meaning.
+/// - `other`: both known and different. Two objects whose numbers mean
+///   nothing to each other: an equal number is a coincidence, and nothing
+///   kept from the held one may be compared, waited on or resumed.
+/// - `unknown`: either is absent, as with a server that names no object.
+///   Nothing can be told, and the numbers are compared as they are against
+///   that server.
+///
+/// Every comparison of a held version with an answered one goes through
+/// here; a caller acts differently only on `other`.
+export function versionLineage(
+  held: string | null | undefined,
+  answered: string | null | undefined,
+): "same" | "other" | "unknown" {
+  if (held == null || answered == null) return "unknown";
+  return held === answered ? "same" : "other";
 }
 
 /// LF-normalize for comparisons against CodeMirror docs (CM normalizes
@@ -260,10 +304,13 @@ type ServerFrame =
   /// snapshot bound on a fresh dial or while the session is not attached.
   /// A slow attach is not read as a dial that failed.
   | { type: "hello" }
+  /// `epoch` on the four versioned frames names the server session object
+  /// their `version` counts in. A server that sends none leaves it unknown.
   | {
       type: "snapshot";
       path: string;
       version: number;
+      epoch?: string;
       doc: string;
       dirty: boolean;
       conflicted?: boolean;
@@ -271,9 +318,9 @@ type ServerFrame =
       size?: number;
       cursors: PeerCursorFrame[];
     }
-  | { type: "updates"; version: number; updates: WireUpdate[] }
-  | { type: "push-ok"; version: number }
-  | { type: "push-stale"; version: number }
+  | { type: "updates"; version: number; epoch?: string; updates: WireUpdate[] }
+  | { type: "push-ok"; version: number; epoch?: string }
+  | { type: "push-stale"; version: number; epoch?: string }
   | ({ type: "cursor" } & PeerCursorFrame)
   | { type: "cursor-gone"; id: number }
   | { type: "flush"; dirty: boolean; mtime_ns?: string | null; size?: number; error?: string }
@@ -300,6 +347,20 @@ export type PeerCursorFrame = {
 /// malformed-frame, session-closed) recover through reconnect +
 /// snapshot instead.
 const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
+
+/// Error reasons with which the server refuses a push whole and applies
+/// none of it: the push names another session object, a change set does
+/// not fit the document, a client id is reserved, or the result is past
+/// the size limit. Such a frame on the socket that carries the push in
+/// flight is that push's answer. Other reasons say nothing of a push: a
+/// frame the server could not parse may have been any frame, and a closed
+/// session's refusal follows a `closed` frame that already stopped this one.
+const PUSH_REFUSAL_REASONS = new Set([
+  "wrong-epoch",
+  "bad-changeset",
+  "reserved-client-id",
+  "doc-too-large",
+]);
 
 export type PeerCursor = {
   w: string;
@@ -369,6 +430,15 @@ export class DocSession {
   /// Confirmed shadow: the authority text/version as of the last frame.
   private shadowText: Text = Text.empty;
   private shadowVersion = 0;
+  /// The id of the server session object `shadowVersion` counts in, from
+  /// the frames that set it. Null while unknown: before a first snapshot,
+  /// and against a server that names no object.
+  private shadowEpoch: string | null = null;
+  /// The id the current socket's first versioned frame named (null when it
+  /// named none); undefined until that frame. Null too once the server has
+  /// answered a resume that named an object with no versioned frame. One
+  /// socket is one object.
+  private socketEpoch: string | null | undefined = undefined;
   private shadowMtimeNs: string | null = null;
   private shadowConflicted = false;
   private haveSnapshot = false;
@@ -390,6 +460,23 @@ export class DocSession {
   /// lands. Normal remounts (`firstAttachBase === null`) still bind collab
   /// against the confirmed shadow so the snapshot can three-way rebase them.
   private awaitingInitialSnapshot = false;
+  /// True from a dial made while the session holds the object's id until
+  /// the server has answered that attach: a snapshot adopted, the opening
+  /// `updates` frame of a resume judged, or a resume's conflict-and-flush
+  /// pair. Until then the socket does not count as up: nothing promotes the
+  /// session, resets the backoff or the reconnect grace, or pushes (the
+  /// dial sets `awaitingInitialSnapshot` with it), and a degraded session
+  /// still reads as an outage to the classic save, an open choice does not
+  /// take Overwrite, and the caret is not relayed. A session that holds no
+  /// id never sets it, since a server that names no object sends a resume
+  /// no frame to wait for.
+  private awaitingAnswer = false;
+  /// The snapshot bound passed on this socket, a dial that asked for a
+  /// snapshot, with its attach unanswered. The socket stays open and its
+  /// answer is still what counts it as up, but it stops holding the
+  /// classic save, as the bound does for a first attach. A resume's socket
+  /// never reads so: the bound closes it.
+  private answerOverdue = false;
   /// True when a save during `awaitingInitialSnapshot` withheld the tab's
   /// classic fallback with no actual unresolved push on the wire, so degrading
   /// at the snapshot timeout or permanent stop releases that hold-only gate.
@@ -519,10 +606,19 @@ export class DocSession {
   /// and for every permanent stop (CRLF, doc-too-large,
   /// attach-failed, closed, capability-off - `retryStopped` true or a
   /// self-close - where the server is alive and classic errors belong).
+  /// A session that holds the object's id counts an open socket only once
+  /// the server has answered the attach (`awaitingAnswer`), so the outage
+  /// lasts until then; on a dial that asked for a snapshot, until the
+  /// snapshot bound too, while a resume's socket is closed at the bound.
   isOutagePaused(): boolean {
     if (this.retryStopped || this.closedByUs) return false;
     if (this.status !== "degraded") return false;
-    return !(this.ws !== null && this.ws.readyState === WebSocket.OPEN);
+    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return true;
+    // An open socket whose attach the server has not answered is not up
+    // yet: the outage that degraded the session has not ended, until the
+    // snapshot bound gives the classic save back on a dial that asked for
+    // a snapshot.
+    return this.awaitingAnswer && !this.answerOverdue;
   }
 
   /// True while the authority holds state the DISK does not:
@@ -835,6 +931,9 @@ export class DocSession {
     this.cursorTimer = setTimeout(() => {
       this.cursorTimer = null;
       if (!this.view || !this.collabInstalled || this.isReadOnlyAttach()) return;
+      // An offset in this page's text means nothing in a document the
+      // server has not yet said the socket is attached to.
+      if (this.awaitingAnswer) return;
       const sel = this.view.state.selection.main;
       this.send({ type: "cursor", anchor: sel.anchor, head: sel.head });
     }, DOC_CURSOR_THROTTLE_MS);
@@ -874,7 +973,7 @@ export class DocSession {
     }
     this.firstAttachUnknownPush = false;
     this.endFirstAttachChoice();
-    this.tab.authorityVersion = this.shadowVersion;
+    this.stampAuthority(this.shadowVersion);
     this.stampMtime(this.shadowMtimeNs);
     this.tab.diskConflicted = false;
     if (buffer === authority || buffer === base) {
@@ -1043,9 +1142,12 @@ export class DocSession {
     this.pushSocket = this.ws;
     this.pushOutcomeUnresolved = true;
     this.tab.lastLivePushText = this.batch.sentText;
+    // The push names the object its base version was read from, so a
+    // socket attached to another object refuses it instead of applying it.
     this.send({
       type: "push",
       version: getSyncedVersion(this.view.state),
+      ...(this.shadowEpoch !== null ? { epoch: this.shadowEpoch } : {}),
       updates: wire,
     });
   }
@@ -1164,6 +1266,7 @@ export class DocSession {
     if (this.needsSnapshot) return true;
     this.clearPushInFlight("settled");
     this.awaitingInitialSnapshot = false;
+    this.awaitingAnswer = false;
     this.clearAttachTimer();
     this.onChannelUp();
     for (const frame of frames) if (frame.type !== "updates") this.onFrame(frame);
@@ -1189,10 +1292,17 @@ export class DocSession {
     this.judgment = version !== undefined && this.batch ? [] : null;
     this.initialConflict = false;
     this.resumedAnswerOpen = version !== undefined;
-    this.awaitingInitialSnapshot = version === undefined || this.judgment !== null;
+    // A session that holds the object's id waits for the server's answer
+    // on every dial: an incremental resume too, whose socket may be
+    // attached to another object than the one the held version counts in.
+    this.awaitingAnswer = this.shadowEpoch !== null;
+    this.answerOverdue = false;
+    this.awaitingInitialSnapshot =
+      version === undefined || this.judgment !== null || this.awaitingAnswer;
+    this.socketEpoch = undefined;
     let ws: WebSocket;
     try {
-      ws = createSocket(docWsUrl(this.path, version));
+      ws = createSocket(docWsUrl(this.path, version, this.shadowEpoch));
     } catch {
       this.onSocketClosed();
       return;
@@ -1211,14 +1321,16 @@ export class DocSession {
     }, DOC_ATTACH_TIMEOUT_MS);
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      if (this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON) {
-        this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
-      }
+      // Overwrite's "reconnect first" ends when the socket is up: at open,
+      // or at the answer for a session that holds the object's id.
+      if (!this.awaitingAnswer) this.endOverwriteOffline();
       // An editor with collab installed is attached on open, including on
       // a fresh redial (so single-writer ownership holds while awaiting the
       // snapshot). `maybePush()` still holds every push until a fresh dial's
       // initial snapshot has been adopted (`awaitingInitialSnapshot`).
-      if (this.collabInstalled && !this.pushOutcomeUnresolved) {
+      // Not so for a session that holds the object's id: its socket is up
+      // when the server has answered the attach (`awaitingAnswer`).
+      if (this.collabInstalled && !this.pushOutcomeUnresolved && !this.awaitingAnswer) {
         this.onChannelUp();
         this.setStatus("attached");
         this.maybePush();
@@ -1236,19 +1348,32 @@ export class DocSession {
         this.sawFrameOnSocket = true;
         serverSupportsDocSync = true;
         this.clearAttachTimer();
-        if (!this.batchInDoubt()) this.onChannelUp();
+        if (!this.batchInDoubt() && !this.awaitingAnswer) this.onChannelUp();
         if (frame.type === "hello" && (version === undefined || this.status !== "attached")) {
           this.attachTimer = setTimeout(() => {
             if (this.ws !== ws) return;
             console.warn("[chan] doc session: no snapshot after the hello, degrading", this.path);
             const doubtful = this.batchInDoubt();
-            if (doubtful) {
-              this.answerTimedOut = true;
+            // A resume that named the object is answered on this socket
+            // however late, and that answer promotes the session and pushes.
+            // Left open beside a classic save, the socket would send the
+            // edit the save is writing. It is a dead channel: it is closed,
+            // the session dials for a snapshot, and the classic save stays
+            // held as it does while any socket is down.
+            const deadResume = this.awaitingAnswer && version !== undefined;
+            if (doubtful) this.answerTimedOut = true;
+            if (doubtful || deadResume) {
               this.needsSnapshot = true;
               this.closeSocket();
+            } else {
+              // A dial that asked for a snapshot keeps its socket, which
+              // stops holding the classic save for an answer here. The
+              // answer is still awaited: pushes and promotion go on
+              // waiting for it.
+              this.answerOverdue = true;
             }
             this.degrade();
-            if (doubtful) this.onSocketClosed();
+            if (doubtful || deadResume) this.onSocketClosed();
             if (doubtful) this.tab.saveError = DOC_SAVE_SENTENCES.timedOut;
             this.mirror();
           }, DOC_SNAPSHOT_TIMEOUT_MS);
@@ -1267,6 +1392,65 @@ export class DocSession {
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     this.reconnectAttempts = 0;
     this.droppedAt = 0;
+  }
+
+  /// An Overwrite asked for while the socket was not up left "reconnect
+  /// first" on an open choice. The socket is up: the choice can be taken.
+  private endOverwriteOffline(): void {
+    if (this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON) {
+      this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
+    }
+  }
+
+  /// The server answered the attach a session holding the object's id was
+  /// waiting on, with a frame that continues its shadow: the socket counts
+  /// as up from here. A snapshot answer runs the same steps in `onSnapshot`.
+  private onAttachAnswered(): void {
+    this.awaitingAnswer = false;
+    this.awaitingInitialSnapshot = false;
+    this.clearAttachTimer();
+    this.onChannelUp();
+    this.endOverwriteOffline();
+    // A first-attach judgment held with the pushes while the answer was
+    // awaited runs now.
+    if (this.firstAttachBase !== null && !this.collabInstalled) this.tryAttach();
+    this.promoteIfChannelUp();
+    this.maybePush();
+    this.checkFlushWaiters();
+  }
+
+  /// The conflict-and-flush pair alone answered a resume that named an
+  /// object. A server that names its object answers such a resume with a
+  /// versioned frame first, so this one names none: the socket names none
+  /// from here, the session holds no id, and neither does the tab where
+  /// its pair is the shadow's. With a choice open the tab's pair stays
+  /// that of its saved text, whole, until the choice stamps it.
+  private onAnswerNamedNoObject(): void {
+    this.socketEpoch = null;
+    this.shadowEpoch = null;
+    if (!this.firstAttachChoice && this.tab.authorityVersion != null) {
+      this.stampAuthority(this.shadowVersion);
+    }
+  }
+
+  /// One socket is attached to one server session object, so every
+  /// versioned frame on it names the object its first one named, or none
+  /// where that one named none. A resume's first versioned frame continues
+  /// the shadow, so it must not name another object than the one the
+  /// shadow was read from. A snapshot replaces the shadow and is compared
+  /// in `onSnapshot`. False is a protocol error: the caller resyncs from a
+  /// snapshot. Passing this check moves nothing the session holds: the
+  /// shadow's id follows the socket's where a frame is applied to the
+  /// shadow, in `onUpdates` and `onSnapshot`, so a frame that is then
+  /// rejected, ignored or held for a batch's judgment leaves it alone.
+  private acceptsFrameEpoch(f: ServerFrame): boolean {
+    if (f.type !== "snapshot" && f.type !== "updates" &&
+        f.type !== "push-ok" && f.type !== "push-stale") return true;
+    const epoch = typeof f.epoch === "string" ? f.epoch : null;
+    if (this.socketEpoch !== undefined) return epoch === this.socketEpoch;
+    this.socketEpoch = epoch;
+    if (f.type === "snapshot") return true;
+    return versionLineage(this.shadowEpoch, epoch) !== "other";
   }
 
   private onSocketClosed(): void {
@@ -1339,15 +1523,30 @@ export class DocSession {
   // ---- frames ------------------------------------------------------------
 
   private onFrame(f: ServerFrame): void {
+    if (!this.acceptsFrameEpoch(f)) {
+      console.warn("[chan] doc frame names another session object, resyncing", this.path);
+      this.hardResync();
+      return;
+    }
     if (this.judgment !== null && this.judgeFrame(f)) return;
     if (f.type === "conflict" && this.resumedAnswerOpen) this.initialConflict = true;
-    if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict && !this.awaitingInitialSnapshot) {
+    // A resume's answer ends with conflict then flush. It is also the
+    // whole answer of a server that names no object to a session that
+    // holds an id from before, which then waits on nothing else and holds
+    // no id from there.
+    if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict &&
+        (!this.awaitingInitialSnapshot || this.awaitingAnswer)) {
       this.initialConflict = false;
       this.resumedAnswerOpen = false;
       this.answerTimedOut = false;
-      this.clearAttachTimer();
-      this.onChannelUp();
-      this.promoteIfChannelUp();
+      if (this.awaitingAnswer) {
+        if (this.socketEpoch === undefined) this.onAnswerNamedNoObject();
+        this.onAttachAnswered();
+      } else {
+        this.clearAttachTimer();
+        this.onChannelUp();
+        this.promoteIfChannelUp();
+      }
     }
     // Sync-progress frames restart the save funnel's quiet window;
     // presence traffic (cursor frames) deliberately does not, so a
@@ -1367,11 +1566,16 @@ export class DocSession {
         this.onSnapshot(f);
         return;
       case "updates":
-        this.onUpdates(f);
+        // The first one a resume gets while it waits is the server's
+        // answer to the attach: it carries what the session missed, or
+        // nothing, and names the object that sent it.
+        if (this.onUpdates(f) && this.awaitingAnswer && this.resumedAnswerOpen) {
+          this.onAttachAnswered();
+        }
         return;
       case "push-ok":
         if (this.ws === null || this.pushSocket !== this.ws) return;
-        this.tab.authorityVersion = f.version;
+        this.stampAuthority(f.version);
         this.clearPushInFlight("settled");
         this.maybePush();
         this.checkFlushWaiters();
@@ -1426,20 +1630,43 @@ export class DocSession {
         this.endFirstAttachChoice();
         this.tab.savedMtimeNs = null;
         this.tab.savedMtime = null;
-        this.tab.authorityVersion = null;
+        this.stampAuthority(null);
         markTabFileMissing(this.tabId);
         return;
-      case "error":
+      case "error": {
         console.warn("[chan] doc session error", this.path, f.reason, f.message);
-        if (f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason)) {
+        const permanent = f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason);
+        // An answer to the push in flight on this socket: the server
+        // applied none of it, so the batch is refused, not unanswered.
+        const refused = this.pushInFlight && this.ws !== null && this.pushSocket === this.ws &&
+          f.reason !== undefined && PUSH_REFUSAL_REASONS.has(f.reason);
+        if (permanent) {
           this.endFirstAttachChoice();
           this.retryStopped = true;
           this.degrade();
-          this.mirror();
+        } else if (refused) {
+          // What this session sent does not fit the object it reached.
+          // It takes that object's text before it sends again, and drops
+          // the socket the server is closing so nothing more goes out on
+          // it.
+          this.needsSnapshot = true;
+          this.closeSocket();
         }
+        if (refused) this.clearPushInFlight("settled");
+        // An answer leaves nothing unconfirmed: a save held while the push
+        // was out holds nothing now. Its edits are unsent text, which the
+        // tab reads as unsaved by its content. A discarded batch that can
+        // still land keeps its hold.
+        if (refused && !this.pushOutcomeUnresolved) {
+          this.holdWithheldSave = false;
+          clearUnresolvedLiveSave(this.tab);
+        }
+        if (permanent) this.mirror();
+        else if (refused) this.onSocketClosed();
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
         return;
+      }
       case "closed":
         this.answerTimedOut = false;
         // Registry-initiated teardown (storage reset, shutdown): stop
@@ -1470,6 +1697,14 @@ export class DocSession {
     }
     const sameSocket = this.ws !== null && this.snapshotSocket === this.ws;
     const pushOwnedByThisSocket = this.ws !== null && this.pushSocket === this.ws;
+    const epoch = typeof f.epoch === "string" ? f.epoch : null;
+    // Whether this snapshot comes from another server session object than
+    // the versions it is about to be compared with: the shadow's on a
+    // redial, the tab's on a session's first snapshot. Every number kept
+    // from that other object is void here. An unanswered batch is judged
+    // by text alone, and no wait on a version is kept or started.
+    const otherObject =
+      versionLineage(this.haveSnapshot ? this.shadowEpoch : this.tab.authorityEpoch, epoch) === "other";
     if (f.doc.indexOf("\r") !== -1) {
       // CodeMirror normalizes CR/CRLF on input, so client-side UTF-16
       // offsets would desync from the authority's exact text. Degrade to
@@ -1496,7 +1731,15 @@ export class DocSession {
       if (this.tab.unresolvedLivePush) {
         const sent = this.tab.lastLivePushText;
         const priorVersion = this.tab.authorityVersion;
-        if (priorVersion == null || sent === undefined || f.version === priorVersion) {
+        if (otherObject) {
+          // The old object's packet cannot land in this one, so the text
+          // decides below. Without the sent text there is nothing to judge
+          // by: hold, and wait on no version.
+          if (sent === undefined) {
+            this.firstAttachMustHold = true;
+            if (this.choiceReason !== "commit") this.choiceReason = "unconfirmed";
+          }
+        } else if (priorVersion == null || sent === undefined || f.version === priorVersion) {
           this.firstAttachMustHold = true;
           if (this.choiceReason !== "commit") this.choiceReason = "unconfirmed";
           this.discardedVersion = priorVersion ?? f.version;
@@ -1514,8 +1757,11 @@ export class DocSession {
     try { flushTabEdits([this.tab]); } catch { hold = true; holdReason = "commit"; }
     const local = this.view?.state.doc.toString() ?? lf(this.tab.content);
     // With one authority, a changed base version or text rules out the old batch.
+    // Another session object rules it out whatever its version and text:
+    // the sent text there means the batch landed, its base text means it
+    // did not and no longer can, and anything else is not known.
     const batchBaseChanged = batch !== null &&
-      (f.version !== batch.baseVersion || f.doc !== batch.baseText);
+      (otherObject || f.version !== batch.baseVersion || f.doc !== batch.baseText);
     let pendingOverride: ChangeSet | null | undefined;
     if (batch && !batch.echoed && !sameSocket && !pushOwnedByThisSocket) {
       if (!batchBaseChanged) {
@@ -1527,7 +1773,8 @@ export class DocSession {
         hold = true;
       }
     } else if (this.view && this.collabInstalled) {
-      keepState = f.doc === this.shadowText.toString() && f.version === this.shadowVersion &&
+      keepState = !otherObject &&
+        f.doc === this.shadowText.toString() && f.version === this.shadowVersion &&
         getSyncedVersion(this.view.state) === this.shadowVersion;
       if (!keepState) {
         try {
@@ -1545,18 +1792,20 @@ export class DocSession {
     }
     this.shadowText = Text.of(f.doc.split("\n"));
     this.shadowVersion = f.version;
+    this.shadowEpoch = epoch;
     this.shadowMtimeNs = f.mtime_ns ?? null;
     this.shadowConflicted = f.conflicted ?? false;
     this.noteDiskStat(f.mtime_ns, f.size);
     this.haveSnapshot = true;
     this.snapshotSocket = this.ws;
     this.awaitingInitialSnapshot = false;
+    this.awaitingAnswer = false;
     this.resumedAnswerOpen = false;
     this.answerTimedOut = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
-    if (this.discardedVersion !== null && f.version !== this.discardedVersion) {
+    if (this.discardedVersion !== null && (otherObject || f.version !== this.discardedVersion)) {
       this.discardedVersion = null;
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
@@ -1580,14 +1829,14 @@ export class DocSession {
     if (hold) {
       this.holdLocalText(holdReason);
     } else if (keepState) {
-      this.tab.authorityVersion = f.version;
+      this.stampAuthority(f.version);
       this.stampMtime(f.mtime_ns ?? null);
       this.tab.diskConflicted = this.shadowConflicted;
       this.writeSaved();
       this.promoteIfChannelUp();
       this.maybePush();
     } else if (this.collabInstalled) {
-      this.tab.authorityVersion = f.version;
+      this.stampAuthority(f.version);
       this.stampMtime(f.mtime_ns ?? null);
       this.tab.diskConflicted = this.shadowConflicted;
       this.writeSaved();
@@ -1595,7 +1844,7 @@ export class DocSession {
     } else if (this.firstAttachBase !== null) {
       this.tryAttach();
     } else {
-      this.tab.authorityVersion = f.version;
+      this.stampAuthority(f.version);
       this.stampMtime(f.mtime_ns ?? null);
       this.tab.diskConflicted = this.shadowConflicted;
       this.writeSaved();
@@ -1647,8 +1896,12 @@ export class DocSession {
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {
     if (!this.firstAttachChoice) return false;
+    // Overwrite pushes over the text of the object the socket reached, so
+    // it needs a socket that is up: one whose attach the server has yet to
+    // answer may be another object's than the one this choice was shown
+    // against.
     if (action === "overwrite" &&
-        (this.ws === null || this.ws.readyState !== WebSocket.OPEN)) {
+        (this.ws === null || this.ws.readyState !== WebSocket.OPEN || this.awaitingAnswer)) {
       this.tab.saveError = FIRST_ATTACH_RECONNECT_REASON;
       showFirstAttachConflict(this.tab);
       return true;
@@ -1676,7 +1929,7 @@ export class DocSession {
     this.firstAttachBase = authority;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
-    this.tab.authorityVersion = this.shadowVersion;
+    this.stampAuthority(this.shadowVersion);
     this.stampMtime(this.shadowMtimeNs);
     if (action === "reload") {
       this.tab.content = authority;
@@ -1711,7 +1964,9 @@ export class DocSession {
     this.mirror();
   }
 
-  private onUpdates(f: Extract<ServerFrame, { type: "updates" }>): void {
+  /// Apply an `updates` frame to the shadow and the editor. False when the
+  /// frame was not applied and the session resynced instead.
+  private onUpdates(f: Extract<ServerFrame, { type: "updates" }>): boolean {
     if (f.version !== this.shadowVersion) {
       // Frames are strict version order per socket; a gap means this
       // client is desynced. Resync loudly rather than guess.
@@ -1722,7 +1977,7 @@ export class DocSession {
         this.shadowVersion,
       );
       this.hardResync();
-      return;
+      return false;
     }
     let parsed: { clientID: string; changes: ChangeSet }[];
     let text = this.shadowText;
@@ -1735,12 +1990,16 @@ export class DocSession {
     } catch (e) {
       console.warn("[chan] doc updates failed to apply, resyncing", e);
       this.hardResync();
-      return;
+      return false;
     }
     if (this.batch && f.version === this.batch.baseVersion &&
         sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) this.batch.echoed = true;
     this.shadowText = text;
     this.shadowVersion += parsed.length;
+    // The shadow now continues in the object this socket is attached to,
+    // so its id is the socket's: learned from a server that names its
+    // object, dropped for one that names none.
+    if (this.socketEpoch !== undefined) this.shadowEpoch = this.socketEpoch;
     if (parsed.length > 0 && this.firstAttachChoice && this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
       this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
     }
@@ -1752,12 +2011,14 @@ export class DocSession {
         this.tab.unresolvedLivePush = false;
       }
     }
-    this.serverDirty = true;
+    // A frame with no update in it is the opening frame of a resume that
+    // is current: it changes nothing the server has to write.
+    if (parsed.length > 0) this.serverDirty = true;
     const hadCollab = this.collabInstalled;
     if (this.firstAttachBase !== null && !this.collabInstalled) {
       this.tryAttach();
     } else if (!this.firstAttachChoice) {
-      this.tab.authorityVersion = this.shadowVersion;
+      this.stampAuthority(this.shadowVersion);
       this.writeSaved();
     }
     if (this.view && hadCollab && this.collabInstalled && !this.firstAttachChoice) {
@@ -1769,7 +2030,7 @@ export class DocSession {
       } catch (e) {
         console.warn("[chan] receiveUpdates failed, resyncing", e);
         this.hardResync();
-        return;
+        return false;
       }
     }
     if (this.staleLatch !== null && this.shadowVersion >= this.staleLatch) {
@@ -1777,6 +2038,7 @@ export class DocSession {
       this.maybePush();
     }
     this.checkFlushWaiters();
+    return true;
   }
 
   private onFlush(f: Extract<ServerFrame, { type: "flush" }>): void {
@@ -1814,6 +2076,14 @@ export class DocSession {
   /// "unconfirmed local edits" for every existing consumer.
   private writeSaved(): void {
     this.tab.saved = this.shadowText.toString();
+  }
+
+  /// Stamp the authority version the tab's saved text has, with the id of
+  /// the session object that counts it. The two are one statement, which a
+  /// classic write echoes whole; a null version takes the id with it.
+  private stampAuthority(version: number | null): void {
+    this.tab.authorityVersion = version;
+    this.tab.authorityEpoch = version === null ? null : this.shadowEpoch;
   }
 
   /// Stamp the authority's flush mtime as the tab's CAS token; this is
@@ -1906,6 +2176,7 @@ export class DocSession {
   private destroy(): void {
     this.closedByUs = true;
     this.awaitingInitialSnapshot = false;
+    this.awaitingAnswer = false;
     this.releaseHoldWithheldSave();
     this.disposeWake?.();
     this.disposeWake = null;

@@ -1,6 +1,6 @@
 # A document version does not identify which server incarnation issued it
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; not started.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-epoch`.
 
 ## What is there now
 

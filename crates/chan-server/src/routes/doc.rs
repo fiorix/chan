@@ -13,6 +13,15 @@
 //! session is attached. The snapshot or the catch-up follows it, or the
 //! `error` frame of a dial this route refuses.
 //!
+//! A version counts the updates of one session object, and a path gets a
+//! new object whenever its session is built again: after the reaper dropped
+//! a clean one, and after a restart. Every versioned frame therefore names
+//! its object by `epoch`, an opaque id minted with the object and never
+//! stored. A client names the id it holds beside the version it resumes
+//! from and on each push, so a number is never read against an object that
+//! did not issue it. The field is optional in both directions: a client
+//! that names none is answered as the previous release answers it.
+//!
 //! The frame enums below ARE the wire contract the SPA's docSync layer
 //! builds against; the serde tests in this module pin every tag, field
 //! name, and shape. Change a pin only together with the client.
@@ -26,7 +35,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::doc_sessions::changes::{ApplyError, UpdateJson};
-use crate::doc_sessions::PushError;
+use crate::doc_sessions::{PushError, Resume};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -47,6 +56,12 @@ pub struct DocQuery {
     /// session's log base it earns an incremental `updates` catch-up;
     /// below the base or absent it earns a fresh `snapshot`.
     version: Option<u64>,
+    /// The id of the session object `version` was read from. Another
+    /// object's id earns a `snapshot` whatever the version; this object's
+    /// id makes the incremental answer open with an `updates` frame, empty
+    /// when the client is current. Read only beside `version`.
+    #[serde(default)]
+    epoch: Option<String>,
     /// The file root the dial names. A session serves the workspace root
     /// alone, as `names_another_root` says.
     #[serde(default)]
@@ -80,15 +95,25 @@ enum ClientFrame {
     /// which tolerates and drops a client `effects` field): the
     /// ChangeSet section grammar is enforced by that type's serde, so a
     /// malformed `changes` fails the frame decode and the error+close
-    /// path fires before the session is ever touched.
+    /// path fires before the session is ever touched. `epoch` names the
+    /// session object the client believes it pushes into: another
+    /// object's id is refused with the `wrong-epoch` error and nothing is
+    /// applied.
     #[serde(rename = "push")]
     Push {
         version: u64,
+        #[serde(default)]
+        epoch: Option<String>,
         updates: Vec<UpdateJson>,
     },
-    /// Explicit catch-up request from `version`.
+    /// Explicit catch-up request from `version`. `epoch` is read as on a
+    /// resume: another object's id is answered with a snapshot.
     #[serde(rename = "pull")]
-    Pull { version: u64 },
+    Pull {
+        version: u64,
+        #[serde(default)]
+        epoch: Option<String>,
+    },
     /// Local selection moved. UTF-16 doc offsets, client-throttled; the
     /// server clamps, stamps the current version, and fans to the other
     /// attachments without rebasing.
@@ -127,11 +152,13 @@ pub(crate) enum ServerFrame {
     /// precision), null when the disk state is unknown. `size` is the
     /// saved file size paired with that token, omitted when unknown.
     /// `conflicted` mirrors the retained disk-conflict state so a fresh attach can
-    /// surface the resolve UI immediately.
+    /// surface the resolve UI immediately. `epoch` names the session
+    /// object `version` counts in, here and on the three frames below.
     #[serde(rename = "snapshot")]
     Snapshot {
         path: String,
         version: u64,
+        epoch: String,
         doc: String,
         dirty: bool,
         conflicted: bool,
@@ -144,22 +171,25 @@ pub(crate) enum ServerFrame {
     /// sender: the own-clientID echo is the sender's confirmation
     /// (standard `@codemirror/collab` pattern). `version` is the base the
     /// first update applies to; each socket sees strictly increasing,
-    /// gapless versions.
+    /// gapless versions. A resume that named this object's id is answered
+    /// with one of these first, with no update in it when the client is
+    /// current: it is the frame that says which object answers.
     #[serde(rename = "updates")]
     Updates {
         version: u64,
+        epoch: String,
         updates: Vec<UpdateJson>,
     },
     /// The in-flight push committed; `version` is the authority version
     /// after the commit.
     #[serde(rename = "push-ok")]
-    PushOk { version: u64 },
+    PushOk { version: u64, epoch: String },
     /// The in-flight push's base version did not match; `version` is the
     /// authority's current version. The missed `updates` frames are
     /// already in flight on this same socket: rebase through them and
     /// re-push.
     #[serde(rename = "push-stale")]
-    PushStale { version: u64 },
+    PushStale { version: u64, epoch: String },
     /// A peer's cursor moved. Same fields as a `snapshot.cursors` entry.
     #[serde(rename = "cursor")]
     Cursor {
@@ -207,10 +237,11 @@ pub(crate) enum ServerFrame {
     /// flushing (a deliberate delete is never resurrected by a flush).
     #[serde(rename = "removed")]
     Removed,
-    /// Protocol error (malformed frame, bad changeset, oversized doc),
-    /// followed by the server closing this attachment: a garbled frame
-    /// means a desynced peer, so this route errors loudly, unlike `/ws`'s
-    /// silent drop.
+    /// Protocol error (malformed frame, bad changeset, oversized doc, a
+    /// push that names another session object), followed by the server
+    /// closing this attachment: a garbled frame means a desynced peer, so
+    /// this route errors loudly, unlike `/ws`'s silent drop. A push the
+    /// session refuses with one of these is applied in no part.
     #[serde(rename = "error")]
     Error {
         message: String,
@@ -277,9 +308,15 @@ async fn doc_ws(
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
+    // An id is read only beside a version: without one the attach is a
+    // first attach and gets a snapshot whatever it names.
+    let resume = query.version.map(|version| Resume {
+        version,
+        epoch: query.epoch.as_deref(),
+    });
     let mut handle = match state
         .doc_sessions
-        .attach(&workspace, &query.path, &query.w, query.version)
+        .attach(&workspace, &query.path, &query.w, resume)
         .await
     {
         Ok(handle) => handle,
@@ -312,17 +349,19 @@ async fn doc_ws(
                 let Some(msg) = msg else { break };
                 match msg {
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {
-                        Ok(ClientFrame::Push { version, updates }) => {
+                        Ok(ClientFrame::Push { version, epoch, updates }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             // A stale base is not an error: the session
                             // already answered `push-stale` on the outbox.
-                            if let Err(e) = handle.push(version, updates) {
+                            if let Err(e) = handle.push(version, epoch.as_deref(), updates) {
                                 error_close(&mut socket, &e.to_string(), push_error_reason(&e))
                                     .await;
                                 break;
                             }
                         }
-                        Ok(ClientFrame::Pull { version }) => handle.pull(version),
+                        Ok(ClientFrame::Pull { version, epoch }) => {
+                            handle.pull(version, epoch.as_deref());
+                        }
                         Ok(ClientFrame::Cursor { anchor, head }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             handle.cursor(anchor, head);
@@ -395,6 +434,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Apply(ApplyError::DocTooLarge { .. }) => "doc-too-large",
         PushError::Apply(_) => "bad-changeset",
         PushError::Closed => "session-closed",
+        PushError::WrongEpoch => "wrong-epoch",
     }
 }
 
@@ -484,7 +524,15 @@ mod tests {
             resume: Option<(u64, &str)>,
         ) -> Self {
             let mut handle = registry
-                .attach(workspace, path, w, resume.map(|(v, _)| v))
+                .attach(
+                    workspace,
+                    path,
+                    w,
+                    resume.map(|(version, _)| Resume {
+                        version,
+                        epoch: None,
+                    }),
+                )
                 .await
                 .expect("attach");
             let frames = handle.take_frames();
@@ -545,6 +593,7 @@ mod tests {
             let changes = replace_diff(&self.doc, target);
             self.handle.push(
                 self.version,
+                None,
                 vec![UpdateJson {
                     client_id: self.id.to_string(),
                     changes,
@@ -674,6 +723,7 @@ mod tests {
             .handle
             .push(
                 0,
+                None,
                 vec![UpdateJson {
                     client_id: "$disk".into(),
                     changes,
@@ -819,8 +869,13 @@ mod tests {
         )
         .unwrap();
         match frame {
-            ClientFrame::Push { version, updates } => {
+            ClientFrame::Push {
+                version,
+                epoch,
+                updates,
+            } => {
                 assert_eq!(version, 7);
+                assert_eq!(epoch, None, "a push that names no object decodes");
                 assert_eq!(updates.len(), 2);
                 assert_eq!(updates[0].client_id, "a-1");
                 assert_eq!(
@@ -881,10 +936,17 @@ mod tests {
             r#"{"type":"push","version":1,"updates":[{"clientID":"a","changes":[[0,"hi"]],"effects":["e"]}]}"#,
         )
         .unwrap();
-        let ClientFrame::Push { version, updates } = frame else {
+        let ClientFrame::Push {
+            version, updates, ..
+        } = frame
+        else {
             panic!("expected Push");
         };
-        let echo = enc(&ServerFrame::Updates { version, updates });
+        let echo = enc(&ServerFrame::Updates {
+            version,
+            epoch: "e".into(),
+            updates,
+        });
         assert!(!echo.contains("effects"), "echo must drop effects: {echo}");
     }
 
@@ -892,7 +954,10 @@ mod tests {
     fn client_pull_and_cursor_decode() {
         let pull: ClientFrame = serde_json::from_str(r#"{"type":"pull","version":42}"#).unwrap();
         match pull {
-            ClientFrame::Pull { version } => assert_eq!(version, 42),
+            ClientFrame::Pull { version, epoch } => {
+                assert_eq!(version, 42);
+                assert_eq!(epoch, None, "a pull that names no object decodes");
+            }
             other => panic!("expected Pull, got {other:?}"),
         }
         let cursor: ClientFrame =
@@ -904,6 +969,38 @@ mod tests {
             }
             other => panic!("expected Cursor, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn epoch_decodes_on_a_push_a_pull_and_a_resume() {
+        let push: ClientFrame = serde_json::from_str(
+            r#"{"type":"push","version":7,"epoch":"e","updates":[{"clientID":"a","changes":[[0,"x"]]}]}"#,
+        )
+        .unwrap();
+        match push {
+            ClientFrame::Push { version, epoch, .. } => {
+                assert_eq!(version, 7);
+                assert_eq!(epoch.as_deref(), Some("e"));
+            }
+            other => panic!("expected Push, got {other:?}"),
+        }
+        let pull: ClientFrame =
+            serde_json::from_str(r#"{"type":"pull","version":42,"epoch":"e"}"#).unwrap();
+        match pull {
+            ClientFrame::Pull { version, epoch } => {
+                assert_eq!(version, 42);
+                assert_eq!(epoch.as_deref(), Some("e"));
+            }
+            other => panic!("expected Pull, got {other:?}"),
+        }
+        let q: DocQuery =
+            serde_json::from_str(r#"{"path":"a","w":"win-1","version":12,"epoch":"e"}"#).unwrap();
+        assert_eq!(q.version, Some(12));
+        assert_eq!(q.epoch.as_deref(), Some("e"));
+        let q: DocQuery = serde_json::from_str(r#"{"path":"a","w":"win-1","version":12}"#).unwrap();
+        assert_eq!(q.epoch, None, "a resume that names no object decodes");
+        // The reason a refused push names on the wire.
+        assert_eq!(push_error_reason(&PushError::WrongEpoch), "wrong-epoch");
     }
 
     #[test]
@@ -932,6 +1029,7 @@ mod tests {
         let full = ServerFrame::Snapshot {
             path: "notes/a.md".into(),
             version: 3,
+            epoch: "0123456789abcdef0123456789abcdef".into(),
             doc: "hi".into(),
             dirty: false,
             conflicted: false,
@@ -947,13 +1045,14 @@ mod tests {
         };
         assert_eq!(
             enc(&full),
-            r#"{"type":"snapshot","path":"notes/a.md","version":3,"doc":"hi","dirty":false,"conflicted":false,"mtime_ns":"1751234567890123456","cursors":[{"id":7,"w":"win-1","anchor":2,"head":5,"version":3}]}"#
+            r#"{"type":"snapshot","path":"notes/a.md","version":3,"epoch":"0123456789abcdef0123456789abcdef","doc":"hi","dirty":false,"conflicted":false,"mtime_ns":"1751234567890123456","cursors":[{"id":7,"w":"win-1","anchor":2,"head":5,"version":3}]}"#
         );
         // Disk state unknown (e.g. after `removed`): mtime_ns is null, not
         // omitted; the client stamps savedMtimeNs unconditionally.
         let unknown = ServerFrame::Snapshot {
             path: "a".into(),
             version: 0,
+            epoch: "e".into(),
             doc: String::new(),
             dirty: true,
             conflicted: true,
@@ -963,7 +1062,7 @@ mod tests {
         };
         assert_eq!(
             enc(&unknown),
-            r#"{"type":"snapshot","path":"a","version":0,"doc":"","dirty":true,"conflicted":true,"mtime_ns":null,"cursors":[]}"#
+            r#"{"type":"snapshot","path":"a","version":0,"epoch":"e","doc":"","dirty":true,"conflicted":true,"mtime_ns":null,"cursors":[]}"#
         );
     }
 
@@ -994,19 +1093,36 @@ mod tests {
                 .unwrap();
         let updates = ServerFrame::Updates {
             version: 4,
+            epoch: "e".into(),
             updates: vec![entry],
         };
         assert_eq!(
             enc(&updates),
-            r#"{"type":"updates","version":4,"updates":[{"clientID":"$disk","changes":[2,[1,"z"]]}]}"#
+            r#"{"type":"updates","version":4,"epoch":"e","updates":[{"clientID":"$disk","changes":[2,[1,"z"]]}]}"#
+        );
+        // The opening frame of a resume that named the object and is
+        // current: the same frame with no update in it.
+        assert_eq!(
+            enc(&ServerFrame::Updates {
+                version: 4,
+                epoch: "e".into(),
+                updates: vec![],
+            }),
+            r#"{"type":"updates","version":4,"epoch":"e","updates":[]}"#
         );
         assert_eq!(
-            enc(&ServerFrame::PushOk { version: 5 }),
-            r#"{"type":"push-ok","version":5}"#
+            enc(&ServerFrame::PushOk {
+                version: 5,
+                epoch: "e".into(),
+            }),
+            r#"{"type":"push-ok","version":5,"epoch":"e"}"#
         );
         assert_eq!(
-            enc(&ServerFrame::PushStale { version: 9 }),
-            r#"{"type":"push-stale","version":9}"#
+            enc(&ServerFrame::PushStale {
+                version: 9,
+                epoch: "e".into(),
+            }),
+            r#"{"type":"push-stale","version":9,"epoch":"e"}"#
         );
     }
 
@@ -1449,6 +1565,363 @@ mod tests {
         .expect("server frames are JSON");
         assert_eq!(second["type"], "snapshot", "{second}");
         assert_eq!(second["doc"], "user text\n", "{second}");
+        server.abort();
+    }
+
+    // ---- the session object's id, over a real route -----------------------
+
+    /// An id no session object has: the form is right, the bits are not.
+    const ANOTHER_EPOCH: &str = "00000000000000000000000000000000";
+
+    /// The edit that appends `x` to the note of [`note_state`].
+    const APPEND_X: &str = r#"[{"clientID":"c1","changes":[9,[0,"x"]]}]"#;
+
+    async fn next_frame(client: &mut Client) -> Value {
+        let text = text_within(client, std::time::Duration::from_secs(30))
+            .await
+            .expect("a server frame within the deadline");
+        serde_json::from_str(&text).expect("server frames are JSON")
+    }
+
+    /// The next `count` frames as their wire text.
+    async fn next_texts(client: &mut Client, count: usize) -> Vec<String> {
+        let mut texts = Vec::with_capacity(count);
+        for _ in 0..count {
+            texts.push(
+                text_within(client, std::time::Duration::from_secs(30))
+                    .await
+                    .expect("a server frame within the deadline"),
+            );
+        }
+        texts
+    }
+
+    async fn assert_silent(client: &mut Client, what: &str) {
+        let extra = text_within(client, std::time::Duration::from_millis(200)).await;
+        assert_eq!(extra, None, "{what}");
+    }
+
+    async fn send_text(client: &mut Client, frame: String) {
+        use futures::SinkExt;
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(frame))
+            .await
+            .expect("send a client frame");
+    }
+
+    /// A first attach of the note: the socket after its hello and snapshot,
+    /// and the snapshot.
+    async fn attach_note(address: std::net::SocketAddr) -> (Client, Value) {
+        let mut client = dial_query(address, "path=a.md&w=win-1").await;
+        assert_eq!(next_texts(&mut client, 1).await, [HELLO]);
+        let snapshot = next_frame(&mut client).await;
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        (client, snapshot)
+    }
+
+    /// The id a frame names its session object by.
+    fn epoch_of(frame: &Value) -> String {
+        frame["epoch"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the frame names no session object: {frame}"))
+            .to_string()
+    }
+
+    /// The tail of a resume's incremental answer for a session that holds
+    /// one unflushed update and no conflict.
+    fn resumed_tail(token: &Value, size: &Value) -> [String; 2] {
+        [
+            r#"{"type":"conflict","active":false}"#.to_string(),
+            format!(r#"{{"type":"flush","dirty":true,"mtime_ns":{token},"size":{size}}}"#),
+        ]
+    }
+
+    #[tokio::test]
+    async fn epoch_names_the_session_object_on_every_versioned_frame() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut client, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        assert_eq!(epoch.len(), 32, "128 bits as hex: {epoch}");
+        assert!(
+            epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "lowercase hex: {epoch}"
+        );
+
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"push","version":0,"updates":{APPEND_X}}}"#),
+        )
+        .await;
+        assert_eq!(
+            next_texts(&mut client, 2).await,
+            [
+                format!(
+                    r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#
+                ),
+                format!(r#"{{"type":"push-ok","version":1,"epoch":"{epoch}"}}"#),
+            ]
+        );
+
+        // The same base again is stale now.
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"push","version":0,"updates":{APPEND_X}}}"#),
+        )
+        .await;
+        assert_eq!(
+            next_texts(&mut client, 1).await,
+            [format!(
+                r#"{{"type":"push-stale","version":1,"epoch":"{epoch}"}}"#
+            )]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn epoch_resume_naming_the_object_opens_with_an_updates_frame() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut first, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        send_text(
+            &mut first,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let echo = next_texts(&mut first, 2).await;
+        assert!(
+            echo[1].starts_with(r#"{"type":"push-ok","version":1"#),
+            "{echo:?}"
+        );
+        let token = Value::from(state_token(address).await);
+        let size = Value::from(9);
+
+        // Current: the opening frame is empty and still says which object
+        // answers.
+        let mut current = dial_query(
+            address,
+            &format!("path=a.md&w=win-2&version=1&epoch={epoch}"),
+        )
+        .await;
+        let mut expected = vec![
+            HELLO.to_string(),
+            format!(r#"{{"type":"updates","version":1,"epoch":"{epoch}","updates":[]}}"#),
+        ];
+        expected.extend(resumed_tail(&token, &size));
+        assert_eq!(next_texts(&mut current, 4).await, expected);
+        assert_silent(&mut current, "a resume's answer ends with the flush frame").await;
+
+        // Behind by one: the opening frame carries what was missed.
+        let mut behind = dial_query(
+            address,
+            &format!("path=a.md&w=win-3&version=0&epoch={epoch}"),
+        )
+        .await;
+        let mut expected = vec![
+            HELLO.to_string(),
+            format!(r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        ];
+        expected.extend(resumed_tail(&token, &size));
+        assert_eq!(next_texts(&mut behind, 4).await, expected);
+        server.abort();
+    }
+
+    /// The session's disk token as its snapshot spells it: a decimal string.
+    /// Read from a fresh attach, which leaves every other socket's stream
+    /// untouched.
+    async fn state_token(address: std::net::SocketAddr) -> String {
+        let mut probe = dial_query(address, "path=a.md&w=win-probe").await;
+        assert_eq!(next_texts(&mut probe, 1).await, [HELLO]);
+        let snapshot = next_frame(&mut probe).await;
+        snapshot["mtime_ns"]
+            .as_str()
+            .expect("a seeded session has a disk token")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn epoch_resume_naming_another_object_gets_a_snapshot() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut first, _) = attach_note(address).await;
+        send_text(
+            &mut first,
+            format!(r#"{{"type":"push","version":0,"updates":{APPEND_X}}}"#),
+        )
+        .await;
+        next_texts(&mut first, 2).await;
+
+        // The version is inside the log, where a resume that names no object
+        // is answered incrementally.
+        let mut other = dial_query(
+            address,
+            &format!("path=a.md&w=win-2&version=1&epoch={ANOTHER_EPOCH}"),
+        )
+        .await;
+        assert_eq!(next_texts(&mut other, 1).await, [HELLO]);
+        let answer = next_frame(&mut other).await;
+        assert_eq!(answer["type"], "snapshot", "{answer}");
+        assert_eq!(answer["version"], 1, "{answer}");
+        assert_eq!(answer["doc"], "one note\nx", "{answer}");
+        assert_ne!(epoch_of(&answer), ANOTHER_EPOCH, "{answer}");
+        assert_silent(&mut other, "a snapshot answer is the snapshot alone").await;
+        server.abort();
+    }
+
+    /// A resume that names a version and no object is answered as the
+    /// previous release answers it: no opening `updates` frame when the
+    /// client is current, and the missed updates when it is behind.
+    #[tokio::test]
+    async fn epoch_resume_naming_no_object_is_answered_as_the_previous_release_answers() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut first, snapshot) = attach_note(address).await;
+        send_text(
+            &mut first,
+            format!(r#"{{"type":"push","version":0,"updates":{APPEND_X}}}"#),
+        )
+        .await;
+        next_texts(&mut first, 2).await;
+        let token = Value::from(state_token(address).await);
+        let size = Value::from(9);
+
+        let mut current = dial_query(address, "path=a.md&w=win-2&version=1").await;
+        let mut expected = vec![HELLO.to_string()];
+        expected.extend(resumed_tail(&token, &size));
+        assert_eq!(next_texts(&mut current, 3).await, expected);
+        assert_silent(&mut current, "a resume's answer ends with the flush frame").await;
+
+        // Behind: the missed updates, in a frame that differs from the
+        // previous release's by the id alone.
+        let mut behind = dial_query(address, "path=a.md&w=win-3&version=0").await;
+        let epoch = epoch_of(&snapshot);
+        let mut expected = vec![
+            HELLO.to_string(),
+            format!(r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        ];
+        expected.extend(resumed_tail(&token, &size));
+        assert_eq!(next_texts(&mut behind, 4).await, expected);
+
+        // Below nothing and above the version: a snapshot, as before.
+        let mut ahead = dial_query(address, "path=a.md&w=win-4&version=7").await;
+        assert_eq!(next_texts(&mut ahead, 1).await, [HELLO]);
+        assert_eq!(next_frame(&mut ahead).await["type"], "snapshot");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn epoch_push_naming_another_object_is_refused_and_applies_nothing() {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut writer, _) = attach_note(address).await;
+        let (mut peer, _) = attach_note(address).await;
+
+        send_text(
+            &mut writer,
+            format!(
+                r#"{{"type":"push","version":0,"epoch":"{ANOTHER_EPOCH}","updates":{APPEND_X}}}"#
+            ),
+        )
+        .await;
+        let refusal = next_frame(&mut writer).await;
+        assert_eq!(refusal["type"], "error", "{refusal}");
+        assert_eq!(refusal["reason"], "wrong-epoch", "{refusal}");
+        let close = tokio::time::timeout(std::time::Duration::from_secs(30), writer.next())
+            .await
+            .expect("the close within the deadline");
+        match close {
+            Some(Ok(Sent::Close(Some(frame)))) => {
+                assert_eq!(u16::from(frame.code), 1008);
+                assert_eq!(frame.reason.to_string(), "wrong-epoch");
+            }
+            other => panic!("expected the policy close, got {other:?}"),
+        }
+
+        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        assert_eq!(session.authority_view().0, "one note\n");
+        assert_eq!(session.http_read_view().authority_version, 0);
+        // The other attachment hears of the writer leaving and of no update.
+        let heard = text_within(&mut peer, std::time::Duration::from_millis(300)).await;
+        assert!(
+            heard
+                .as_deref()
+                .is_none_or(|text| !text.contains("\"updates\"")),
+            "a refused push was fanned: {heard:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn epoch_push_naming_the_object_is_applied() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut writer, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        send_text(
+            &mut writer,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let answer = next_texts(&mut writer, 2).await;
+        assert_eq!(
+            answer[1],
+            format!(r#"{{"type":"push-ok","version":1,"epoch":"{epoch}"}}"#)
+        );
+        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        assert_eq!(session.authority_view().0, "one note\nx");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn epoch_pull_takes_the_same_field_as_a_resume() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut client, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"push","version":0,"updates":{APPEND_X}}}"#),
+        )
+        .await;
+        next_texts(&mut client, 2).await;
+        let caught_up =
+            format!(r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
+
+        // Naming no object: inside the log, the missed updates.
+        send_text(&mut client, r#"{"type":"pull","version":0}"#.to_string()).await;
+        assert_eq!(next_texts(&mut client, 1).await, [caught_up.as_str()]);
+
+        // Naming this object: the same answer.
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"pull","version":0,"epoch":"{epoch}"}}"#),
+        )
+        .await;
+        assert_eq!(next_texts(&mut client, 1).await, [caught_up.as_str()]);
+
+        // Naming another object: a snapshot, whatever the version.
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"pull","version":0,"epoch":"{ANOTHER_EPOCH}"}}"#),
+        )
+        .await;
+        let answer = next_frame(&mut client).await;
+        assert_eq!(answer["type"], "snapshot", "{answer}");
+        assert_eq!(answer["epoch"], epoch.as_str(), "{answer}");
+
+        // At the current version a pull of this object has nothing to say.
+        send_text(
+            &mut client,
+            format!(r#"{{"type":"pull","version":1,"epoch":"{epoch}"}}"#),
+        )
+        .await;
+        assert_silent(&mut client, "a pull at the current version answers nothing").await;
         server.abort();
     }
 
