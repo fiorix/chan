@@ -100,7 +100,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [phones cannot refresh a page][phonerefresh] | not started | read |
-| [`cs tunnel` on the phones][phonetunnel] | part built | decision 25, device reading |
+| [`cs tunnel` on the phones][phonetunnel] | part built | device reading |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phones skip the tunnel refresh][phonerefreshcall] | not started | build |
 | [phone release-build hardening][phonehardening] | part built | credential, device reading |
