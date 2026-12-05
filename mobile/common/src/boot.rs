@@ -218,7 +218,10 @@ pub fn run(
             }
             // A pending WebView cache clean-up holds main on a native page:
             // the launcher opens only once the clear is done.
-            let clear_cache = crate::webview_cache::clear_pending(&state_for_setup);
+            let clear_cache = crate::webview_cache::clear_pending(
+                &state_for_setup,
+                state_for_setup.platform().map_err(std::io::Error::other)?,
+            );
             let url = if clear_cache {
                 crate::webview_cache::starting_url()
             } else {
@@ -475,7 +478,7 @@ mod tests {
         const BOOT_RS: &str = include_str!("boot.rs");
         let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
         let pending = setup
-            .find("let clear_cache = crate::webview_cache::clear_pending(&state_for_setup);")
+            .find("let clear_cache = crate::webview_cache::clear_pending(\n                &state_for_setup,")
             .expect("boot asks whether the clean-up is pending");
         let page = setup
             .find("crate::webview_cache::starting_url()")

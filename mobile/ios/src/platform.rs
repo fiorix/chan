@@ -116,6 +116,10 @@ impl MobilePlatform for IosPlatform {
         crate::webview_cache::clear(done);
     }
 
+    fn clears_webview_cache(&self) -> bool {
+        true
+    }
+
     fn install_lifecycle_observer(&self) -> Result<(), String> {
         crate::mobile_auth_ios::ensure_mobile_lifecycle_observer(&self.app);
         Ok(())

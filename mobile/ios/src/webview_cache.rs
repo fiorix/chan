@@ -22,6 +22,12 @@ extern "C" {
 /// Start the clear on the main thread, where boot's setup runs; WebKit
 /// calls the completion there, and `done` with it.
 pub(crate) fn clear(done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+    if objc2_foundation::MainThreadMarker::new().is_none() {
+        done(Err(
+            "the WebView cache clears on the main thread only".to_string()
+        ));
+        return;
+    }
     let done = Cell::new(Some(done));
     let completion = RcBlock::new(move || {
         if let Some(done) = done.take() {

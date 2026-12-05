@@ -22,14 +22,18 @@ internal object WebViewCacheCleanup {
         if (clear(context.cacheDir, context.dataDir)) prefs.edit().putBoolean(CLEARED, true).apply()
     }
 
-    /** The WebView's HTTP caches under [cacheDir] and its service workers under [dataDir]. */
+    /**
+     * The WebView's HTTP caches under [cacheDir] and its service workers under
+     * [dataDir], in the current layout and the one before profiles.
+     */
     fun targets(cacheDir: File, dataDir: File): List<File> = listOf(
         File(cacheDir, "WebView"),
         File(cacheDir, "org.chromium.android_webview"),
         File(dataDir, "app_webview/Default/Service Worker"),
+        File(dataDir, "app_webview/Service Worker"),
     )
 
-    /** Deletes [targets]; true when none of them remains. */
+    /** Deletes every one of [targets], even after one fails; true when none of them remains. */
     fun clear(cacheDir: File, dataDir: File): Boolean =
-        targets(cacheDir, dataDir).all { !it.exists() || it.deleteRecursively() }
+        targets(cacheDir, dataDir).map { !it.exists() || it.deleteRecursively() }.all { it }
 }

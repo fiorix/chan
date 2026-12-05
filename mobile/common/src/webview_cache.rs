@@ -21,9 +21,10 @@ use crate::AppState;
 /// launcher anyway; the next start then tries again.
 pub(crate) const CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Whether this start still has the clear to run.
-pub(crate) fn clear_pending(state: &AppState) -> bool {
-    !state.store.lock().unwrap().webview_cache_marker().exists()
+/// Whether this start still has the clear to run: the platform clears from
+/// here and no clear has succeeded yet.
+pub(crate) fn clear_pending(state: &AppState, platform: &dyn crate::MobilePlatform) -> bool {
+    platform.clears_webview_cache() && !state.store.lock().unwrap().webview_cache_marker().exists()
 }
 
 fn mark_cleared(state: &AppState) -> std::io::Result<()> {
@@ -123,6 +124,21 @@ mod tests {
         main
     }
 
+    /// A platform that clears nothing from Rust (Android, whose activity
+    /// deletes the cache first) never holds the launcher, so its main is
+    /// built on the launcher's URL, the one a re-created WebView loads again.
+    #[tokio::test]
+    async fn a_platform_that_clears_nothing_from_here_holds_nothing() {
+        let (_dir, state) = ready_state().await;
+        let platform = crate::platform::FakePlatform::default();
+        assert!(clear_pending(&state, &platform), "the first start clears");
+        platform.no_cache_clear.store(true, Ordering::Relaxed);
+        assert!(
+            !clear_pending(&state, &platform),
+            "nothing to hold the launcher for"
+        );
+    }
+
     /// The marker is written only by a clear that succeeded, so a failed
     /// clear runs again at the next start and a cleared one never does.
     #[tokio::test]
@@ -131,11 +147,20 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let _main = main_on_starting_page(&app);
-        assert!(clear_pending(&state));
+        assert!(clear_pending(
+            &state,
+            &crate::platform::FakePlatform::default()
+        ));
         finish(app.handle(), Err("refused".into()));
-        assert!(clear_pending(&state), "a failed clear is tried again");
+        assert!(
+            clear_pending(&state, &crate::platform::FakePlatform::default()),
+            "a failed clear is tried again"
+        );
         finish(app.handle(), Ok(()));
-        assert!(!clear_pending(&state), "a successful clear is not repeated");
+        assert!(
+            !clear_pending(&state, &crate::platform::FakePlatform::default()),
+            "a successful clear is not repeated"
+        );
     }
 
     /// Main stays on the native page until the platform answers, then opens
@@ -161,7 +186,10 @@ mod tests {
         done(Ok(()));
         let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
         assert_eq!(main.url().unwrap(), home);
-        assert!(!clear_pending(&state));
+        assert!(!clear_pending(
+            &state,
+            &crate::platform::FakePlatform::default()
+        ));
     }
 
     /// A platform that never answers does not keep main on the native page:
@@ -184,11 +212,14 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(clear_pending(&state), "a timed-out clear is tried again");
+        assert!(
+            clear_pending(&state, &crate::platform::FakePlatform::default()),
+            "a timed-out clear is tried again"
+        );
         let late = platform.clear_done.lock().unwrap().take().unwrap();
         late(Ok(()));
         assert!(
-            clear_pending(&state),
+            clear_pending(&state, &crate::platform::FakePlatform::default()),
             "an answer after the timeout is ignored"
         );
     }

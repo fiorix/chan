@@ -126,6 +126,16 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn clear_webview_cache(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
         done(Ok(()));
     }
+
+    /// Whether the WebView's cache is cleared from here
+    /// ([`Self::clear_webview_cache`]), so boot holds the launcher until the
+    /// clear answers. Android's activity deletes the cache before any WebView
+    /// exists, so it has nothing to hold for, and its main is built on the
+    /// launcher's URL, which a WebView re-created after a configuration change
+    /// loads again.
+    fn clears_webview_cache(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +145,8 @@ pub(crate) struct FakePlatform {
     pub(crate) pat: std::sync::Mutex<Option<StoredPat>>,
     pub(crate) fail_signin: std::sync::atomic::AtomicBool,
     pub(crate) fail_stop: std::sync::atomic::AtomicBool,
+    /// Act as a platform that clears nothing from Rust, as Android does.
+    pub(crate) no_cache_clear: std::sync::atomic::AtomicBool,
     #[allow(clippy::type_complexity)]
     pub(crate) clear_done: std::sync::Mutex<Option<Box<dyn FnOnce(Result<(), String>) + Send>>>,
 }
@@ -212,5 +224,10 @@ impl MobilePlatform for FakePlatform {
             .unwrap()
             .push("clear-webview-cache".into());
         *self.clear_done.lock().unwrap() = Some(done);
+    }
+    fn clears_webview_cache(&self) -> bool {
+        !self
+            .no_cache_clear
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
