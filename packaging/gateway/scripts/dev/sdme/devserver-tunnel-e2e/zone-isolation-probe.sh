@@ -18,7 +18,8 @@
 #   -p publish does not bridge zones either.
 #
 # Net: two separate zones for the tunnel would need host iptables/forwarding
-# (root). The e2e's sudo is sdme-only, so it uses one zone, two containers.
+# (root). The e2e's sudo is sdme-only, so the tunnel's two containers share
+# one zone.
 # The tunnel still crosses between two separate containers.
 set -uo pipefail
 SDME="sudo -n sdme"; RFS=chan-e2e-run

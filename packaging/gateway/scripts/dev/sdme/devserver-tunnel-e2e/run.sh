@@ -93,6 +93,7 @@ cip() {
     [ -n "$leased" ] && { echo "$leased"; return; }
     sleep 1
   done
+  info "no leased address on $1 after 15 s; using the address it holds" >&2
   printf '%s\n' "$addrs" | tr -s ' ' '\n' | grep -v ':' | grep . | head -1 || true
 }
 proxy_curl() {
@@ -442,7 +443,7 @@ for METHOD in PUT DELETE; do
   info "$METHOD native-trust: owner and grantee both reached route (409 no desktop)"
 done
 
-say "reverse-tunnel legs: only the owner's desktop session reaches them"
+say "reverse-tunnel legs: only the owner's desktop and phone sessions reach them"
 # A browser session for the owner, through the stub's share landing: the same
 # no-store handoff page identity serves, whose credential names the browser.
 BROWSER_PAGE="$($SDME exec "$C_PROXY" -- /usr/bin/curl -fsS \
@@ -511,7 +512,7 @@ ds_journal() { # the devserver's journal with the log formatter's ANSI colour co
 ds_client_count() { # ds_client_count <uuid> <client>: tunnel requests the devserver accepted as that subject and client
   ds_journal | grep -c "gateway assertion accepted.*sub=$1 .*client=$2" || true
 }
-ds_leg_refusals() { # reverse-tunnel legs the devserver refused as not the owner's desktop
+ds_leg_refusals() { # reverse-tunnel legs the devserver refused as not the owner's desktop or phone
   ds_journal | grep -c 'reverse tunnel leg refused' || true
 }
 proxy_journal() {
