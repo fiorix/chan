@@ -322,15 +322,39 @@ fn gateway_enabled_default() -> bool {
 
 const MAX_RETIRED_EMBEDDED_PORTS: usize = 16;
 
-fn push_retired_embedded_port(ports: &mut Vec<u16>, port: u16) {
+/// The most ports `cs tunnel` listeners may ever use. Each is kept from the
+/// launcher for good, so the cap keeps the launcher's draw of a fresh port
+/// from an OS range of thousands clear of them.
+pub(crate) const MAX_TUNNEL_PORTS: usize = 1024;
+
+/// Move `port` to the newest end of a bounded port list, dropping the oldest
+/// past `bound`.
+fn push_port(ports: &mut Vec<u16>, port: u16, bound: usize) {
     if port == 0 {
         return;
     }
     ports.retain(|existing| *existing != port);
     ports.push(port);
-    if ports.len() > MAX_RETIRED_EMBEDDED_PORTS {
+    if ports.len() > bound {
         ports.remove(0);
     }
+}
+
+fn push_retired_embedded_port(ports: &mut Vec<u16>, port: u16) {
+    push_port(ports, port, MAX_RETIRED_EMBEDDED_PORTS);
+}
+
+/// A port list read leniently: entries that are not ports are dropped.
+fn ports_from_json(raw: serde_json::Value, bound: usize) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            if let Some(port) = item.as_u64().and_then(|port| u16::try_from(port).ok()) {
+                push_port(&mut ports, port, bound);
+            }
+        }
+    }
+    ports
 }
 
 fn retired_embedded_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
@@ -338,15 +362,15 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
-    let mut ports = Vec::new();
-    if let Some(items) = raw.as_array() {
-        for item in items {
-            if let Some(port) = item.as_u64().and_then(|port| u16::try_from(port).ok()) {
-                push_retired_embedded_port(&mut ports, port);
-            }
-        }
-    }
-    Ok(ports)
+    Ok(ports_from_json(raw, MAX_RETIRED_EMBEDDED_PORTS))
+}
+
+fn tunnel_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(ports_from_json(raw, MAX_TUNNEL_PORTS))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +388,16 @@ pub struct Config {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) embedded_retired_ports: Vec<u16>,
+    /// Loopback ports a `cs tunnel` listener has held, never dropped and at
+    /// most [`MAX_TUNNEL_PORTS`]. The launcher never takes one as its origin:
+    /// a tunnelled page may have left cache entries or a service worker on
+    /// it. Private transport state, like the retired ports.
+    #[serde(
+        default,
+        deserialize_with = "tunnel_ports",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) tunnel_ports: Vec<u16>,
     /// Configured devservers (multi-workspace aggregators the desktop
     /// dials out to). Each renders its own `[DEVSERVER {host}]` launcher
     /// section. The per-workspace URLs/tokens are NOT persisted (the
@@ -392,6 +426,24 @@ pub struct Config {
     /// (their host installs no store).
     #[serde(default)]
     pub launcher_theme: Option<String>,
+}
+
+impl Config {
+    /// The ports the launcher never takes as its origin: its own retired
+    /// ones and every port a tunnel held.
+    pub(crate) fn launcher_excluded_ports(&self) -> Vec<u16> {
+        let mut ports = self.embedded_retired_ports.clone();
+        ports.extend(&self.tunnel_ports);
+        ports
+    }
+
+    /// Whether a tunnel may listen on `port` without passing the cap: a port
+    /// a tunnel used before takes no new place, and 0, which the OS answers
+    /// with a port, counts as a new one.
+    pub(crate) fn tunnel_port_has_room(&self, port: u16) -> bool {
+        (port != 0 && self.tunnel_ports.contains(&port))
+            || self.tunnel_ports.len() < MAX_TUNNEL_PORTS
+    }
 }
 
 /// An app without a `config.json` runs with the empty object's config, so a
@@ -559,6 +611,23 @@ impl ConfigStore {
             self.save(&cfg)?;
         }
         Ok(())
+    }
+
+    /// Keep a port a tunnel listened on from ever being the launcher's
+    /// origin. A port is never dropped; past [`MAX_TUNNEL_PORTS`] a new one
+    /// is an error.
+    pub(crate) fn record_tunnel_port(&mut self, port: u16) -> io::Result<()> {
+        let mut cfg = self.get()?;
+        if port == 0 || cfg.tunnel_ports.contains(&port) {
+            return Ok(());
+        }
+        if cfg.tunnel_ports.len() >= MAX_TUNNEL_PORTS {
+            return Err(io::Error::other(format!(
+                "the phone app has used {MAX_TUNNEL_PORTS} tunnel ports, its limit"
+            )));
+        }
+        cfg.tunnel_ports.push(port);
+        self.save(&cfg)
     }
 
     /// Forget the current launcher origin after its listener fails identity proof.
@@ -1743,6 +1812,51 @@ mod tests {
             store.lock().unwrap().get().unwrap().embedded_port,
             Some(43210)
         );
+    }
+
+    #[test]
+    fn tunnel_ports_are_never_dropped_and_a_new_one_past_the_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut seeded: Vec<u16> = (1000..).take(MAX_TUNNEL_PORTS - 1).collect();
+        let mut listed: Vec<serde_json::Value> =
+            seeded.iter().map(|port| serde_json::json!(port)).collect();
+        listed.extend([
+            serde_json::json!("bad"),
+            serde_json::json!(70000),
+            serde_json::json!(0),
+        ]);
+        std::fs::write(
+            &path,
+            serde_json::json!({"embedded_retired_ports": [40000], "tunnel_ports": listed})
+                .to_string(),
+        )
+        .unwrap();
+        let mut store = ConfigStore::at_path(path);
+        assert_eq!(
+            store.get().unwrap().tunnel_ports,
+            seeded,
+            "bad entries are dropped"
+        );
+        store.record_tunnel_port(8080).unwrap();
+        // A port already held takes no new place and keeps its own.
+        store.record_tunnel_port(1000).unwrap();
+        let err = store.record_tunnel_port(8081).unwrap_err();
+        assert!(
+            err.to_string().contains(&MAX_TUNNEL_PORTS.to_string()),
+            "{err}"
+        );
+        let cfg = store.get().unwrap();
+        seeded.push(8080);
+        assert_eq!(cfg.tunnel_ports, seeded, "no port is ever dropped");
+        assert!(cfg.tunnel_port_has_room(1000));
+        assert!(!cfg.tunnel_port_has_room(8081));
+        assert!(
+            !cfg.tunnel_port_has_room(0),
+            "an OS-picked port is a new one"
+        );
+        let excluded = cfg.launcher_excluded_ports();
+        assert!(excluded.contains(&40000) && excluded.contains(&1000) && excluded.contains(&8080));
     }
 
     #[test]

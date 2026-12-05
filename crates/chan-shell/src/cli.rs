@@ -112,8 +112,9 @@ terminal. A workspace-only command's refusal IS the check.
 itself; a devserver terminal the desktop views refuses them, and so does a
 `chan-term` window started with a command, `--hold`, `--app-id` or
 `--title`, which runs in a process of its own. `window rm` also works
-headless. `tunnel` needs a devserver terminal viewed in the desktop app;
-the desktop's own terminals and a standalone `chan serve` refuse it.
+headless. `tunnel` needs a devserver terminal viewed in the desktop app or
+the phone app; the desktop's own terminals and a standalone `chan serve`
+refuse it.
 
 EXAMPLES:
 Confirm you are in a chan terminal, and find out which one:
@@ -475,7 +476,7 @@ pub enum ShellAction {
         #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: PathBuf,
     },
-    /// Forward ports of the desktop machine back to this host
+    /// Forward ports of the machine viewing this window back to this host
     #[command(long_about = help::CS_TUNNEL)]
     #[command(after_long_help = help::CS_TUNNEL_AFTER)]
     Tunnel {
@@ -2196,8 +2197,9 @@ fn tunnel_request_specs(proto: Proto, specs: Vec<TunnelSpecArg>) -> Result<Vec<T
 }
 
 /// Warn, once per address, when specs bind a non-loopback interface on the
-/// desktop machine: everything that can reach that interface reaches the
-/// forwarded devserver ports, and there is no gate on the listeners.
+/// machine viewing the window: everything that can reach that interface
+/// reaches the forwarded devserver ports, and there is no gate on the
+/// listeners. A phone app refuses such a bind outright.
 fn warn_non_loopback_tunnel_binds(specs: &[TunnelSpec]) {
     let mut warned = Vec::new();
     for spec in specs.iter().filter(|spec| !spec.is_loopback_bind()) {
@@ -2211,9 +2213,9 @@ fn warn_non_loopback_tunnel_binds(specs: &[TunnelSpec]) {
         let ports = |ports: Vec<String>| ports.join(", ");
         eprintln!(
             "WARNING: binding {} on port{} {} exposes the tunnel on a non-loopback \
-             interface of the desktop machine; anything that reaches it reaches \
-             port{} {} on this host. Omit the bind address to keep the listener \
-             on loopback.",
+             interface of the machine viewing this window; anything that reaches \
+             it reaches port{} {} on this host. Omit the bind address to keep the \
+             listener on loopback; a phone app refuses any address but 127.0.0.1.",
             spec.bind_addr,
             if specs.len() > 1 { "s" } else { "" },
             ports(

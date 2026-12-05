@@ -101,6 +101,21 @@ fn mobile_deliver_pending_show_card() -> &'static str {
     "stub-deliver-card"
 }
 
+#[tauri::command]
+fn open_reverse_tunnel() -> &'static str {
+    "stub-open-tunnel"
+}
+
+#[tauri::command]
+fn list_reverse_tunnels() -> &'static str {
+    "stub-list-tunnels"
+}
+
+#[tauri::command]
+fn open_reverse_tunnel_view() -> &'static str {
+    "stub-tunnel-view"
+}
+
 pub fn mock_app_with_context_and_handler<F>(handler: F) -> tauri::App<tauri::test::MockRuntime>
 where
     F: Fn(tauri::ipc::Invoke<tauri::test::MockRuntime>) -> bool + Send + Sync + 'static,
@@ -136,6 +151,9 @@ pub fn mock_ios_app() -> tauri::App<tauri::test::MockRuntime> {
         reload_window,
         abandon_devserver_for_window,
         mobile_deliver_pending_show_card,
+        open_reverse_tunnel,
+        list_reverse_tunnels,
+        open_reverse_tunnel_view,
     ])
 }
 

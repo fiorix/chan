@@ -136,6 +136,13 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn clears_webview_cache(&self) -> bool {
         false
     }
+
+    /// Show `url`, a `cs tunnel` listener on the phone's loopback, in a
+    /// native view that carries no IPC and keeps the app in the foreground,
+    /// so the tunnel stays open while it shows.
+    fn open_tunnel_view(&self, _url: &str) -> Result<(), String> {
+        Err("this platform has no view to open a tunnel in".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +236,12 @@ impl MobilePlatform for FakePlatform {
         !self
             .no_cache_clear
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn open_tunnel_view(&self, url: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("open-tunnel-view:{url}"));
+        Ok(())
     }
 }

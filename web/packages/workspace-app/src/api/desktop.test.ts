@@ -157,6 +157,52 @@ describe("requestCloseWindow outcome", () => {
 
 // The desktop's write_clipboard_text returns Result<(), String>, and Tauri
 // rejects a failed command with that bare string.
+// The phone apps list a page's tunnels only where the host advertises the
+// command; the desktop and a browser list none without asking.
+describe("listPhoneTunnels", () => {
+  beforeEach(() => resetHostVocabularyForTests());
+  afterEach(() => {
+    clearTauriGlobals();
+    resetHostVocabularyForTests();
+  });
+
+  test("asks a host that offers the list", async () => {
+    const rows = [{ id: "tun-1", url: "http://127.0.0.1:8080/", devserverPort: 3000 }];
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { commands: ["list_reverse_tunnels"] };
+      if (cmd === "list_reverse_tunnels") return rows;
+    });
+    setTauriInternals(invoke);
+    const { listPhoneTunnels } = await import("./desktop");
+    await expect(listPhoneTunnels()).resolves.toEqual(rows);
+  });
+
+  test("lists nothing where the host does not offer it", async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { commands: ["reload_window"] };
+      throw new Error(`unexpected ${cmd}`);
+    });
+    setTauriInternals(invoke);
+    const { listPhoneTunnels } = await import("./desktop");
+    await expect(listPhoneTunnels()).resolves.toEqual([]);
+    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["native_vocabulary"]);
+  });
+
+  test("lists nothing in a browser", async () => {
+    clearTauriGlobals();
+    const { listPhoneTunnels } = await import("./desktop");
+    await expect(listPhoneTunnels()).resolves.toEqual([]);
+  });
+
+  test("opens a tunnel's view by its id", async () => {
+    const invoke = vi.fn(async () => {});
+    setTauriInternals(invoke);
+    const { openPhoneTunnel } = await import("./desktop");
+    await openPhoneTunnel("tun-1");
+    expect(invoke).toHaveBeenCalledWith("open_reverse_tunnel_view", { tunnelId: "tun-1" });
+  });
+});
+
 describe("writeClipboardText", () => {
   afterEach(() => {
     clearTauriGlobals();

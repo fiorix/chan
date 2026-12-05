@@ -19,6 +19,7 @@ pub(crate) mod last_window;
 pub(crate) mod mobile_auth;
 pub(crate) mod native_transfer;
 mod platform;
+pub(crate) mod revtunnel;
 pub mod runtime_capability;
 pub(crate) mod serve;
 pub(crate) mod state;
@@ -130,6 +131,11 @@ pub(crate) fn app_invoke_handler(
         abandon_devserver_for_window,
         // Loopback-only delivery trigger for pending Computers card focus.
         mobile_deliver_pending_show_card,
+        // `cs tunnel`: a listener on the phone's loopback, the page's list
+        // of its devserver's tunnels, and the native view one opens in.
+        revtunnel::open_reverse_tunnel,
+        revtunnel::list_reverse_tunnels,
+        revtunnel::open_reverse_tunnel_view,
     ]
 }
 

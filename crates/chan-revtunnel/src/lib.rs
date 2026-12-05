@@ -1,9 +1,10 @@
-//! Reverse port forwarding from a chan devserver to a connected chan-desktop.
+//! Reverse port forwarding from a chan devserver to a connected chan-desktop
+//! or chan phone app.
 //!
 //! `cs tunnel [bind:]desktop-port:devserver-port ...`, run in a devserver
-//! terminal, asks the desktop that owns the terminal's window to listen on
-//! ports of the desktop machine and forward every connection back to ports on
-//! the devserver host. One command names one or more tunnels, each side of a
+//! terminal, asks the app that shows the terminal's window to listen on
+//! ports of its machine and forward every connection back to ports on the
+//! devserver host. One command names one or more tunnels, each side of a
 //! spec a port or a range, and they live and die together. It is `ssh -R` with the roles the chan topology already
 //! has, and it exists because the devserver can never dial the desktop: only
 //! the desktop can open connections, so the devserver asks over a channel the

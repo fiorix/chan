@@ -2458,12 +2458,12 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     typeof frame.desktop_port === "number" &&
     typeof frame.devserver_port === "number"
   ) {
-    // `cs tunnel`: only a native desktop can bind the listener and answer the
-    // devserver over its own control socket. A browser tab has no way to
-    // answer, so say so visibly instead of letting the blocked CLI time out
-    // in silence.
+    // `cs tunnel`: only a native app, the desktop or a phone, can bind the
+    // listener and answer the devserver over its own control socket. A
+    // browser tab has no way to answer, so say so visibly instead of letting
+    // the blocked CLI time out in silence.
     if (!isTauriDesktop()) {
-      setTransientStatus("cs tunnel needs this window open in chan-desktop");
+      setTransientStatus("cs tunnel needs this window open in the desktop or phone app");
       return;
     }
     try {
@@ -2476,8 +2476,9 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
         half_close: frame.half_close === true,
       });
     } catch (err) {
-      // The desktop refused (udp, gateway attach, no live connection) or the
-      // ACL denied. Bind failures are reported to the devserver by the native
+      // The app refused (udp, gateway attach, no live connection, a phone's
+      // limits) or the ACL denied. Bind failures, and a phone's refusals once
+      // it knows the devserver, are reported to the devserver by the native
       // side; everything else only surfaces here.
       console.warn("openReverseTunnel: open_reverse_tunnel IPC failed", err);
       setTransientStatus(`tunnel failed: ${errorText(err)}`);

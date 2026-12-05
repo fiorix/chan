@@ -819,7 +819,7 @@ pub fn launcher_listener_proof_mac(
 /// requests already passed the gateway's `__Host-devserver_gate` check and arrive with
 /// client credentials stripped, so they bypass this local bearer; the
 /// reverse-tunnel legs, the only launcher routes that tell the owner from a
-/// grantee, are guarded separately by [`require_owner_desktop`].
+/// grantee, are guarded separately by [`require_owner_app`].
 /// Other requests accept the token in the `Authorization: Bearer` header on
 /// every route, and additionally as the `?t=` query param on watch WebSockets
 /// (a browser WS can't header). The comparison is constant-time so a wrong token
@@ -1440,34 +1440,36 @@ fn tunnel_legs() -> Router<LauncherHost> {
         )
         // Before the gate, so the owner check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
-        .route_layer(middleware::from_fn(require_owner_desktop))
+        .route_layer(middleware::from_fn(require_owner_app))
 }
 
-/// Restrict the tunnel legs to the devserver owner's desktop app.
+/// Restrict the tunnel legs to the devserver owner's apps: the desktop app
+/// and the phone apps, each of which binds a tunnel's listener on the
+/// owner's own device.
 ///
 /// A grant is all-or-nothing over the devserver, and these are the only
 /// launcher routes a grantee does not share with the owner. This gate
 /// classifies each tunnel leg; it does not govern the window-addressed trigger.
-/// A grantee's shell can address that trigger to the owner's desktop, which
-/// then dials with its owner session.
+/// A grantee's shell can address that trigger to a window the owner's desktop
+/// or phone app holds, which then dials with its owner session.
 ///
-/// The gateway assertion must name the owner on a desktop session. A grantee's
-/// desktop session, the owner's browser session, and an unknown client are
-/// refused from attaching legs. The native client and a main-frame script at
-/// the tenant origin present the same admitted session because the desktop
-/// installs its session cookies in the webview store; this gate does not
-/// distinguish them. An extension frame's opaque Origin fails the gateway's
+/// The gateway assertion must name the owner on a desktop or phone session. A
+/// grantee's session on any client, the owner's browser session, and an
+/// unknown client are refused from attaching legs. The native client and a
+/// main-frame script at the tenant origin present the same admitted session
+/// because each app installs its session cookies in its webview store; this
+/// gate does not distinguish them. An extension frame's opaque Origin fails the gateway's
 /// exact-Origin check first. Local (non-tunnel) requests are unaffected: the
 /// launcher bearer already gates those.
-async fn require_owner_desktop(req: Request<Body>, next: Next) -> Response {
+async fn require_owner_app(req: Request<Body>, next: Next) -> Response {
     if let Some(origin) = req.extensions().get::<crate::TunnelOrigin>() {
-        if !origin.owner_desktop() {
+        if !origin.owner_app() {
             tracing::warn!(
                 sub = %origin.caller.sub,
                 owner = origin.owner(),
                 client = %origin.caller.client,
                 path = %req.uri().path(),
-                "reverse tunnel leg refused: not the owner's desktop app",
+                "reverse tunnel leg refused: not the owner's desktop or phone app",
             );
             return crate::error::err(
                 StatusCode::FORBIDDEN,
@@ -7938,13 +7940,13 @@ mod window_op_route_tests {
         }
     }
 
-    /// The reverse-tunnel leg gate admits only the owner's desktop session.
-    /// The owner on a browser session and a grantee are refused before the
-    /// upgrade; the owner's desktop and a local caller reach the
+    /// The reverse-tunnel leg gate admits only the owner's desktop or phone
+    /// session. The owner on a browser session and a grantee are refused
+    /// before the upgrade; the owner's apps and a local caller reach the
     /// `WebSocketUpgrade` extractor, which rejects a plain GET. This test does
     /// not exercise the separate window-addressed trigger.
     #[tokio::test]
-    async fn only_the_owners_desktop_and_a_local_caller_reach_the_reverse_tunnel_legs() {
+    async fn only_the_owners_apps_and_a_local_caller_reach_the_reverse_tunnel_legs() {
         let host = Arc::new(WorkspaceHost::new(library(), crate::route_builder()));
         let router = launcher_router(host, None, None);
         for uri in [
@@ -7953,7 +7955,10 @@ mod window_op_route_tests {
         ] {
             for caller in Caller::ALL {
                 let (status, body) = send_as(&router, caller, "GET", uri, None).await;
-                if matches!(caller, Caller::Local | Caller::DesktopOwner) {
+                if matches!(
+                    caller,
+                    Caller::Local | Caller::DesktopOwner | Caller::MobileOwner
+                ) {
                     assert_eq!(status, StatusCode::BAD_REQUEST, "{caller:?} {uri}: {body}");
                 } else {
                     assert_eq!(status, StatusCode::FORBIDDEN, "{caller:?} {uri}");
@@ -9537,7 +9542,7 @@ mod refusal_envelopes {
     }
 
     #[tokio::test]
-    async fn owner_desktop() {
+    async fn owner_app() {
         use crate::route_authority::test_support::Caller;
         let (_dir, host) = host();
         let app = launcher_router(host, None, None);

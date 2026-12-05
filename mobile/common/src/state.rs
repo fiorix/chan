@@ -187,6 +187,8 @@ pub struct AppState {
     /// launcher was dispatched at. Until a load starts and moves the
     /// generation on, the next native navigation has left that launcher too.
     pub(crate) launcher_left_at: Mutex<Option<u64>>,
+    /// The `cs tunnel` listeners open on the phone's loopback.
+    pub(crate) tunnels: crate::revtunnel::Tunnels,
     /// Immediate wake signal for connected rostered-devserver poll loops on
     /// foreground resume, so workspace, window, and tmux caches refresh as
     /// soon as mobile polling unpauses instead of waiting out the poll timer.
@@ -293,6 +295,7 @@ impl AppState {
             recovery_event_tap: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
             launcher_left_at: Mutex::new(None),
+            tunnels: Default::default(),
             devserver_poll_resync: tokio::sync::Notify::new(),
             #[cfg(test)]
             devserver_poll_processed: tokio::sync::Notify::new(),
@@ -434,6 +437,7 @@ impl AppState {
         let removed = self.devservers.remove(id);
         self.cancel_devserver(id);
         self.devserver_feed.forget(id);
+        self.tunnels.close_for(id);
         removed
     }
 

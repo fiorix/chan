@@ -2286,7 +2286,7 @@ async fn a_desktop_that_disconnects_writes_a_second_error_line() {
     handle.stop();
     let second = cs.expect_error("desktop-gone second line").await;
     assert!(
-        second.contains("desktop disconnected"),
+        second.contains("desktop or phone app disconnected"),
         "the second line must name the desktop's death: {second:?}"
     );
     cs.expect_eof("connection close after desktop-gone").await;
@@ -2331,7 +2331,7 @@ async fn tunnel_status_waits_for_ack_and_clears_on_client_end() {
         .await
         .unwrap();
     cs.expect_ok("held tunnel ready ack").await;
-    let message = format!("desktop {bound} -> devserver 127.0.0.1:3000");
+    let message = format!("app {bound} -> devserver 127.0.0.1:3000");
     caller
         .expect_records(&rig, "acknowledged tunnel", &[("working", &message)])
         .await;
@@ -2355,7 +2355,7 @@ async fn tunnel_status_uses_assigned_ports_and_keeps_two_requests_independent() 
     first.expect_ok("first ready").await;
     assert_ne!(first_desktop.bound.port(), 0);
     let first_msg = format!(
-        "desktop {} -> devserver 127.0.0.1:{}",
+        "app {} -> devserver 127.0.0.1:{}",
         first_desktop.bound, echo.port
     );
     caller
@@ -2376,7 +2376,7 @@ async fn tunnel_status_uses_assigned_ports_and_keeps_two_requests_independent() 
     second.expect_ok("second ready").await;
     assert_ne!(second_desktop.bound.port(), 0);
     let second_msg = format!(
-        "desktop {} -> devserver 127.0.0.1:{}",
+        "app {} -> devserver 127.0.0.1:{}",
         second_desktop.bound, echo.port
     );
     caller
@@ -2421,10 +2421,7 @@ async fn tunnel_status_retains_desktop_loss_until_seen() {
     let trigger = next_tunnel_open(&mut spa).await;
     let handle = rig.open_desktop(&trigger).await;
     cs.expect_ok("ready before desktop loss").await;
-    let message = format!(
-        "desktop {} -> devserver 127.0.0.1:{}",
-        handle.bound, echo.port
-    );
+    let message = format!("app {} -> devserver 127.0.0.1:{}", handle.bound, echo.port);
     caller
         .expect_records(
             &rig,
@@ -2439,7 +2436,7 @@ async fn tunnel_status_retains_desktop_loss_until_seen() {
         .expect_records(
             &rig,
             "desktop loss retains error",
-            &[("error", "Tunnel closed by the desktop")],
+            &[("error", "Tunnel closed by the app")],
         )
         .await;
     caller.see_error(&rig).await;
@@ -2478,15 +2475,15 @@ async fn tunnel_status_retains_refusal_and_no_ack_timeout_until_seen() {
         // A refusal is the generic error; the elapsed ready window is the
         // timeout line, so the CLI exits 124 for it and 1 for the refusal.
         let error = if refused {
-            cs.expect_error("desktop refused the tunnel").await
+            cs.expect_error("the app refused the tunnel").await
         } else {
-            cs.expect_timeout("no desktop answered").await
+            cs.expect_timeout("no app answered").await
         };
         assert!(
             error.contains(if refused {
-                "desktop refused"
+                "the app refused"
             } else {
-                "no chan-desktop answered"
+                "no chan app answered"
             }),
             "readiness failure: {error}"
         );
@@ -2588,14 +2585,14 @@ async fn a_group_of_two_specs_opens_two_listeners_and_ends_together() {
     assert_eq!(
         lines[0],
         format!(
-            "tunnel open: desktop {} -> devserver 127.0.0.1:{} (tcp)",
+            "tunnel open: app {} -> devserver 127.0.0.1:{} (tcp)",
             first.bound, first_echo.port
         )
     );
     assert_eq!(
         lines[1],
         format!(
-            "tunnel open: desktop {} -> devserver 127.0.0.1:{} (tcp)",
+            "tunnel open: app {} -> devserver 127.0.0.1:{} (tcp)",
             second.bound, second_echo.port
         )
     );
@@ -2641,9 +2638,9 @@ async fn a_listener_the_desktop_cannot_bind_fails_the_group_and_closes_the_other
     assert!(failure.contains("cannot listen on"), "{failure}");
 
     let error = cs.expect_error("group refusal").await;
-    assert!(error.starts_with("desktop refused the tunnel"), "{error}");
+    assert!(error.starts_with("the app refused the tunnel"), "{error}");
     assert!(
-        error.contains(&format!("desktop 127.0.0.1:{taken_port}")),
+        error.contains(&format!("app 127.0.0.1:{taken_port}")),
         "the refused spec is named: {error}"
     );
     assert!(error.contains("cannot listen on"), "{error}");
@@ -2739,7 +2736,7 @@ async fn tunnel_status_names_every_tunnel_of_a_group() {
     let second = rig.open_desktop(&next_tunnel_open(&mut spa).await).await;
     cs.expect_ok("group ready").await;
     let message = format!(
-        "desktop {} -> devserver 127.0.0.1:{}; desktop {} -> devserver 127.0.0.1:{}",
+        "app {} -> devserver 127.0.0.1:{}; app {} -> devserver 127.0.0.1:{}",
         first.bound, echo.port, second.bound, echo.port
     );
     caller

@@ -81,7 +81,7 @@ impl ChanStatusLease {
         let pairs: Vec<String> = tunnels
             .into_iter()
             .map(|(bound, devserver_port)| {
-                format!("desktop {bound} -> devserver 127.0.0.1:{devserver_port}")
+                format!("app {bound} -> devserver 127.0.0.1:{devserver_port}")
             })
             .collect();
         let message = clip_text(&pairs.join("; "), super::program_status::MAX_MSG_BYTES);
@@ -93,7 +93,7 @@ impl ChanStatusLease {
         self.set(
             ProgramState::Error,
             if was_ready {
-                "Tunnel closed by the desktop"
+                "Tunnel closed by the app"
             } else {
                 "Tunnel could not be opened"
             },

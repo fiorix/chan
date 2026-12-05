@@ -39,6 +39,7 @@ chan-workspace = { workspace = true, default-features = false }
 # Userspace tunnels and the stable loopback proxy shared by native HTTP
 # and the WebView. No operating-system VPN interface is installed.
 chan-wireguard = { workspace = true }
+chan-revtunnel = { workspace = true, features = ["client"] }
 # WireGuard enrollment helpers in src/config.rs: base64 key encoding,
 # SHA-256 file digests, and OS randomness for key generation.
 base64 = { workspace = true }

@@ -60,6 +60,21 @@ description = "Enables the open_new_window command (open another window or tmux 
 commands.allow = ["open_new_window"]
 
 [[permission]]
+identifier = "allow-open-reverse-tunnel"
+description = "Enables the open_reverse_tunnel command (a cs tunnel listener on the phone's loopback for the page's own devserver)."
+commands.allow = ["open_reverse_tunnel"]
+
+[[permission]]
+identifier = "allow-list-reverse-tunnels"
+description = "Enables the list_reverse_tunnels command (the page's own devserver's open tunnels)."
+commands.allow = ["list_reverse_tunnels"]
+
+[[permission]]
+identifier = "allow-open-reverse-tunnel-view"
+description = "Enables the open_reverse_tunnel_view command (one of the page's own devserver's tunnels in a native view with no IPC)."
+commands.allow = ["open_reverse_tunnel_view"]
+
+[[permission]]
 identifier = "allow-toggle-launcher-panel"
 description = "Enables the toggle_launcher_panel command (return to Computers from a remote window)."
 commands.allow = ["toggle_launcher_panel"]

@@ -306,7 +306,7 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
                 assert_eq!(rows[0]["state"], "working");
                 assert_eq!(
                     rows[0]["msg"],
-                    "desktop 127.0.0.1:4567 -> devserver 127.0.0.1:3000"
+                    "app 127.0.0.1:4567 -> devserver 127.0.0.1:3000"
                 );
                 if outcome == "eof-ready" {
                     client.get_mut().shutdown().await.unwrap();
@@ -333,7 +333,7 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
             assert_eq!(
                 rows[0]["msg"],
                 if outcome == "desktop-gone" {
-                    "Tunnel closed by the desktop"
+                    "Tunnel closed by the app"
                 } else {
                     "Tunnel could not be opened"
                 }

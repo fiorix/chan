@@ -44,15 +44,15 @@ pub(crate) enum Verb {
 ///   bind, holding whatever bearer the router asks for.
 /// - The **owner** is a tunnel caller whose verified subject is the
 ///   devserver's owner. The assertion also names the client the owner's
-///   gateway session was minted for: the owner's desktop app, a browser, or
-///   unknown (a gateway that does not state it).
+///   gateway session was minted for: the owner's desktop app, a phone app, a
+///   browser, or unknown (a gateway that does not state it).
 /// - A **grantee** is a tunnel caller with any other verified subject, on any
 ///   client. The gateway admits only the owner and a grantee to a devserver
 ///   session, and a grant is all-or-nothing: one binary, shell-equivalent
 ///   authority over the devserver
 ///   (`gateway/migrations/0014_drop_devserver_grant_roles.sql`). A grantee
 ///   meets what the owner meets everywhere except the reverse-tunnel legs,
-///   where `require_owner_desktop` refuses the grantee's session. That leg
+///   where `require_owner_app` refuses the grantee's session. That leg
 ///   gate does not govern who can send the window-addressed trigger.
 ///
 /// There is no anonymous tunnel caller. The gateway forwards nothing without a
@@ -72,12 +72,13 @@ pub(crate) enum Authority {
     /// Every caller reaches the handler: no gate on the route tells the owner
     /// and a grantee apart, or one client from another.
     NonOwner,
-    /// The owner calling from the desktop app and a local caller reach the
-    /// handler; the owner from a browser or an unknown client, and a grantee on
-    /// any client, are refused with 403. On reverse-tunnel routes this keeps
-    /// those sessions from attaching a leg; it does not govern the
-    /// window-addressed trigger that asks the owner's desktop to dial.
-    DesktopOwner,
+    /// The owner calling from the desktop app or a phone app and a local
+    /// caller reach the handler; the owner from a browser or an unknown
+    /// client, and a grantee on any client, are refused with 403. On
+    /// reverse-tunnel routes this keeps those sessions from attaching a leg;
+    /// it does not govern the window-addressed trigger that asks the owner's
+    /// app to dial.
+    AppOwner,
     /// Only a local caller holding the devserver's bearer reaches the
     /// handler. The gateway strips client credentials, so no tunnel caller
     /// does, the owner included.
@@ -92,7 +93,7 @@ pub(crate) type RouteTable = &'static [(Verb, &'static str, Authority)];
 /// route path starts with `/`.
 pub(crate) const FALLBACK: &str = "{fallback}";
 
-use Authority::{DesktopOwner, Local, NonOwner, Public};
+use Authority::{AppOwner, Local, NonOwner, Public};
 use Verb::{Any, Connect, Delete, Get, Options, Patch, Post, Put, Trace};
 
 /// The workspace tenant: `router_with_extensions` in `lib.rs`.
@@ -295,7 +296,7 @@ pub(crate) static TERMINAL_TENANT: RouteTable = &[
 ];
 
 /// The launcher root: `routes::library::launcher_router`. No gate on it
-/// consults the caller except `require_owner_desktop` on the reverse-tunnel
+/// consults the caller except `require_owner_app` on the reverse-tunnel
 /// legs. That gate classifies the leg caller, not who sent the window-addressed
 /// trigger; a grantee reaches every other route the owner does.
 pub(crate) static LAUNCHER: RouteTable = &[
@@ -350,11 +351,11 @@ pub(crate) static LAUNCHER: RouteTable = &[
     (Post, "/api/library/gateways/{id}/disconnect", NonOwner),
     (Post, "/api/library/gateways/{id}/wireguard-key", NonOwner),
     (Post, "/api/library/fs/pick-folder", NonOwner),
-    // A gateway leg is admitted only for the owner's desktop session; a local
-    // caller holding the launcher bearer is admitted too. This classifies the
+    // A gateway leg is admitted only for the owner's desktop or phone
+    // session; a local caller holding the launcher bearer is admitted too. This classifies the
     // leg caller, not who sent the window-addressed trigger.
-    (Get, "/api/library/tunnel/control", DesktopOwner),
-    (Get, "/api/library/tunnel/conn", DesktopOwner),
+    (Get, "/api/library/tunnel/control", AppOwner),
+    (Get, "/api/library/tunnel/conn", AppOwner),
     (Get, "/api/library/workspaces", NonOwner),
     (Post, "/api/library/workspaces", NonOwner),
     (Post, "/api/library/workspaces/{id}/on", NonOwner),
@@ -618,6 +619,9 @@ pub(crate) mod test_support {
         /// session minted for the desktop app.
         DesktopOwner,
         /// A verified assertion whose subject is the devserver's owner, on a
+        /// session minted for a phone app.
+        MobileOwner,
+        /// A verified assertion whose subject is the devserver's owner, on a
         /// session minted for a browser.
         BrowserOwner,
         /// A verified assertion with a subject that is not the owner's, on a
@@ -628,9 +632,10 @@ pub(crate) mod test_support {
     }
 
     impl Caller {
-        pub(crate) const ALL: [Caller; 4] = [
+        pub(crate) const ALL: [Caller; 5] = [
             Caller::Local,
             Caller::DesktopOwner,
+            Caller::MobileOwner,
             Caller::BrowserOwner,
             Caller::Grantee,
         ];
@@ -658,6 +663,7 @@ pub(crate) mod test_support {
             match self {
                 Caller::Local => None,
                 Caller::DesktopOwner => Some(verified(Self::OWNER_ID, ClientType::Desktop)),
+                Caller::MobileOwner => Some(verified(Self::OWNER_ID, ClientType::Mobile)),
                 Caller::BrowserOwner => Some(verified(Self::OWNER_ID, ClientType::Browser)),
                 Caller::Grantee => Some(verified(Self::GRANTEE_ID, ClientType::Desktop)),
             }
@@ -705,10 +711,15 @@ pub(crate) mod test_support {
     fn expected(authority: Authority, caller: Caller) -> Outcome {
         match authority {
             Authority::Public | Authority::NonOwner => Outcome::Reach,
-            Authority::DesktopOwner if matches!(caller, Caller::Local | Caller::DesktopOwner) => {
+            Authority::AppOwner
+                if matches!(
+                    caller,
+                    Caller::Local | Caller::DesktopOwner | Caller::MobileOwner
+                ) =>
+            {
                 Outcome::Reach
             }
-            Authority::DesktopOwner => Outcome::Refused,
+            Authority::AppOwner => Outcome::Refused,
             Authority::Local if caller == Caller::Local => Outcome::Reach,
             Authority::Local => Outcome::NoBearer,
         }
