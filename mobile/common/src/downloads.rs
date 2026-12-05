@@ -4,7 +4,9 @@
 //! which no device backup carries and the system may clear, and the
 //! finished file is offered through the platform's share sheet, where Save
 //! to Files keeps it where the user picks. A finished download stays an
-//! hour for its share sheet; a later download removes older ones.
+//! hour for its share sheet, counted from its finish; the next download, or
+//! the next start, removes older ones. One download of an address runs at a
+//! time: wry names a finished download by its address alone.
 //!
 //! The page asks for a download two ways: a file of the server by its
 //! http(s) address, and bytes it made (a PDF export, a metadata archive) by
@@ -47,13 +49,16 @@ pub(crate) enum Answer {
 }
 
 impl Downloads {
-    /// Downloads saved under `root`, made on the first one.
+    /// Downloads saved under `root`, made on the first one. A previous
+    /// run's downloads past their hour go now.
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self {
+        let downloads = Self {
             root,
             started: Mutex::new(Vec::new()),
             next: AtomicU64::new(0),
-        }
+        };
+        downloads.prune(SystemTime::now());
+        downloads
     }
 
     /// Answer one WebKit download event: a request gets a file of its own,
@@ -88,10 +93,24 @@ impl Downloads {
             );
             return None;
         }
+        if self
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(asked, _)| asked == url)
+        {
+            tracing::warn!("a download of an address already downloading is refused");
+            return None;
+        }
         let now = SystemTime::now();
         self.prune(now);
+        // WebKit proposes its download directory joined with its suggested
+        // name, so a proposal ending in a separator suggested none.
+        let named = !proposed.as_os_str().to_string_lossy().ends_with('/');
         let name = proposed
             .file_name()
+            .filter(|_| named)
             .map_or_else(|| FALLBACK_NAME.into(), ToOwned::to_owned);
         let stamp = now
             .duration_since(UNIX_EPOCH)
@@ -120,6 +139,12 @@ impl Downloads {
             started.remove(index).1
         };
         if success && path.is_file() {
+            // Its hour counts from now: the directory's time is when WebKit
+            // made the file.
+            if let Some(dir) = path.parent() {
+                let _ =
+                    std::fs::File::open(dir).and_then(|dir| dir.set_modified(SystemTime::now()));
+            }
             return Some(path);
         }
         if let Some(dir) = path.parent() {
@@ -209,6 +234,8 @@ mod tests {
     }
 
     const FILE: &str = "https://ws.example/api/fs/notes/a.md?download=1";
+    const OTHER: &str = "https://ws.example/api/fs/old/a.md?download=1";
+    const THIRD: &str = "https://ws.example/api/fs/c.md?download=1";
 
     #[test]
     fn a_file_of_the_server_gets_a_directory_of_its_own_under_the_root() {
@@ -230,10 +257,25 @@ mod tests {
         let downloads = Downloads::new(tmp.path().to_path_buf());
 
         let (_, first) = request(&downloads, FILE, "/Downloads/a.md");
-        let (_, second) = request(&downloads, FILE, "/Downloads/a.md");
+        let (_, second) = request(&downloads, OTHER, "/Downloads/a.md");
 
         assert_ne!(first.parent(), second.parent());
         assert_eq!(second.file_name().unwrap(), "a.md");
+    }
+
+    #[test]
+    fn an_address_already_downloading_is_refused_until_it_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let downloads = Downloads::new(tmp.path().to_path_buf());
+        let (_, first) = request(&downloads, FILE, "/Downloads/a.md");
+
+        let (answer, path) = request(&downloads, FILE, "/Downloads/a.md");
+        assert_eq!(answer, Answer::Refuse);
+        assert_eq!(path, PathBuf::from("/Downloads/a.md"));
+
+        std::fs::write(&first, "# a\n").unwrap();
+        assert_eq!(finish(&downloads, FILE, true), Answer::Share(first));
+        assert_eq!(request(&downloads, FILE, "/Downloads/a.md").0, Answer::Save);
     }
 
     #[test]
@@ -269,10 +311,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let downloads = Downloads::new(tmp.path().to_path_buf());
 
-        let (answer, path) = request(&downloads, FILE, "/");
-
-        assert_eq!(answer, Answer::Save);
-        assert_eq!(path.file_name().unwrap(), FALLBACK_NAME);
+        for (address, proposed) in [
+            (FILE, "/"),
+            (OTHER, "/Downloads/"),
+            (THIRD, "/Downloads/.."),
+        ] {
+            let (answer, path) = request(&downloads, address, proposed);
+            assert_eq!(answer, Answer::Save, "{proposed}");
+            assert_eq!(path.file_name().unwrap(), FALLBACK_NAME, "{proposed}");
+            assert_eq!(
+                path.parent().unwrap().parent().unwrap(),
+                tmp.path(),
+                "{proposed}"
+            );
+        }
     }
 
     #[test]
@@ -319,7 +371,7 @@ mod tests {
     fn finished_downloads_go_after_an_hour_and_one_being_written_stays() {
         let tmp = tempfile::tempdir().unwrap();
         let downloads = Downloads::new(tmp.path().to_path_buf());
-        let other = "https://ws.example/api/fs/notes/b.md?download=1";
+        let other = OTHER;
         let (_, done) = request(&downloads, FILE, "/Downloads/a.md");
         std::fs::write(&done, "# a\n").unwrap();
         finish(&downloads, FILE, true);
@@ -337,5 +389,47 @@ mod tests {
             writing.parent().unwrap().is_dir(),
             "one WebKit is writing stays"
         );
+    }
+
+    #[test]
+    fn a_downloads_hour_counts_from_its_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let downloads = Downloads::new(tmp.path().to_path_buf());
+        let (_, path) = request(&downloads, FILE, "/Downloads/a.md");
+        std::fs::write(&path, "# a\n").unwrap();
+        let dir = path.parent().unwrap();
+        let started = SystemTime::now() - KEEP - Duration::from_secs(60);
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(started)
+            .unwrap();
+
+        finish(&downloads, FILE, true);
+        downloads.prune(SystemTime::now());
+
+        assert!(
+            path.is_file(),
+            "a download that ran past the hour stays for its sheet"
+        );
+    }
+
+    #[test]
+    fn a_start_removes_the_last_runs_old_downloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("1-0");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("a.md"), "# a\n").unwrap();
+        let then = SystemTime::now() - KEEP - Duration::from_secs(60);
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let recent = tmp.path().join("2-0");
+        std::fs::create_dir_all(&recent).unwrap();
+
+        Downloads::new(tmp.path().to_path_buf());
+
+        assert!(!old.exists());
+        assert!(recent.is_dir());
     }
 }
