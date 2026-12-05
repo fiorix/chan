@@ -215,7 +215,7 @@ impl EmbeddedServer {
         let (saved_port, retired_ports) = match config_store.lock().unwrap().get() {
             Ok(cfg) => (
                 cfg.embedded_port.filter(|port| *port != 0),
-                cfg.embedded_retired_ports,
+                cfg.launcher_excluded_ports(),
             ),
             Err(e) => {
                 tracing::warn!(error = %e, "reading saved embedded port failed");
@@ -867,7 +867,7 @@ impl EmbeddedServer {
         let port = self.addr().port();
         let mut store = store.lock().unwrap();
         match store.get() {
-            Ok(cfg) if cfg.embedded_retired_ports.contains(&port) => {
+            Ok(cfg) if cfg.launcher_excluded_ports().contains(&port) => {
                 tracing::warn!(port, "proved launcher port is in the retired set; next start will choose a new origin");
             }
             Ok(_) => {
@@ -983,7 +983,7 @@ impl EmbeddedServer {
                 retired_ports = store
                     .get()
                     .map_err(|error| format!("reading retired launcher ports: {error}"))?
-                    .embedded_retired_ports;
+                    .launcher_excluded_ports();
             }
             let old = serve_task.lock().unwrap().take();
             if let Some(old) = old {
@@ -2056,6 +2056,63 @@ mod tests {
         let refusal = refusal.unwrap_err();
         assert!(refusal.contains("local windows are unavailable on mobile"));
         server.shutdown_all().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_port_a_tunnel_held_is_not_the_next_launcher_origin() {
+        if !in_own_chan_home(
+            "embedded::tests::a_port_a_tunnel_held_is_not_the_next_launcher_origin",
+        ) {
+            return;
+        }
+        let store = Arc::new(Mutex::new(ConfigStore::new().unwrap()));
+        let deps = || RegistryDeps {
+            config_store: Arc::clone(&store),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        };
+        let free_port = || {
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        // Control: a free saved launcher port is the next origin.
+        let saved = free_port();
+        store
+            .lock()
+            .unwrap()
+            .save_embedded_port_if_absent(saved)
+            .unwrap();
+        let first = EmbeddedServer::start(deps()).await.unwrap();
+        assert_eq!(first.addr().port(), saved, "a free saved port is reused");
+        first.shutdown_all().await.unwrap();
+        drop(first);
+        // A free saved port that a tunnel listened on while the launcher was
+        // elsewhere is not.
+        let port = free_port();
+        {
+            let mut store = store.lock().unwrap();
+            store.retire_embedded_port(saved).unwrap();
+            store.save_embedded_port_if_absent(port).unwrap();
+            store.record_tunnel_port(port).unwrap();
+        }
+        let second = EmbeddedServer::start(deps()).await.unwrap();
+        assert_ne!(second.addr().port(), port);
+        assert!(second.probe_listener().await.unwrap());
+        second.save_proved_port();
+        assert_ne!(
+            store.lock().unwrap().get().unwrap().embedded_port,
+            Some(port)
+        );
+        second.shutdown_all().await.unwrap();
     }
 
     #[cfg(unix)]

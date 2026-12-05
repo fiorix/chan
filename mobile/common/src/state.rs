@@ -437,6 +437,7 @@ impl AppState {
         let removed = self.devservers.remove(id);
         self.cancel_devserver(id);
         self.devserver_feed.forget(id);
+        self.tunnels.close_for(id);
         removed
     }
 
