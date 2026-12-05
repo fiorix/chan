@@ -1821,15 +1821,16 @@ SPEC is [bind-address:]desktop:devserver, or one side for both ends:
 3000 reads as 3000:3000. Each side is a port or an inclusive range
 first-last: 8000-8010 pairs each desktop port with the same devserver
 port, 8000-8010:3000-3010 pairs the two ranges in order (they must
-have the same length), and 0:3000-3010 lets the OS pick a desktop
+have the same length), and 0:3000-3010 lets the app pick a desktop
 port for each devserver port. The desktop side is the port on the
 app's machine: the phone's, in the phone app. Several SPECs open as
 one group. The bind address defaults to loopback and applies to
 every tunnel of its SPEC. chan-desktop accepts an explicit
 non-loopback address with a warning, because it exposes the
 forwarded ports to that machine's network; the phone app listens on
-127.0.0.1 only and refuses any other address. Desktop port 0 asks
-the OS there for a free port; the acknowledgement names the port
+127.0.0.1 only and refuses any other address. Desktop port 0 picks
+a free port: chan-desktop asks its OS for one, and the phone app
+draws one from 32768 to 49151. The acknowledgement names the port
 that was bound.
 
 The command IS the tunnels: it stays in the foreground for their
@@ -1872,9 +1873,8 @@ pub(crate) const CS_TUNNEL_AFTER: &str = r#"EXAMPLES:
     the same port on this host.
 
   cs tunnel 0:3000-3002
-    Three tunnels to ports 3000, 3001 and 3002 on this host; the OS
-    on the app's machine picks a free port for each, read them from
-    the ack on stderr.
+    Three tunnels to ports 3000, 3001 and 3002 on this host; the app
+    picks a free port for each, read them from the ack on stderr.
 
   cs tunnel 0.0.0.0:8080:3000
     Listens on every interface of the desktop machine. Warns:

@@ -345,6 +345,17 @@ pub(crate) fn draw_port(range: &std::ops::RangeInclusive<u16>) -> io::Result<u16
 /// thousands of ports to draw from.
 pub(crate) const MAX_TUNNEL_PORTS: usize = 1024;
 
+/// The refusal of a new tunnel port in [`LAUNCHER_PORTS`] past
+/// [`MAX_TUNNEL_PORTS`], with what to ask for instead.
+pub(crate) fn tunnel_ports_full() -> String {
+    let from = LAUNCHER_PORTS.start();
+    format!(
+        "the phone app keeps every port from {from} up that a tunnel used away from its own \
+         pages and holds {MAX_TUNNEL_PORTS}, its limit; ask for a port below {from}, for 0, \
+         or for one an earlier cs tunnel used"
+    )
+}
+
 /// Move `port` to the newest end of a bounded port list, dropping the oldest
 /// past `bound`.
 fn push_port(ports: &mut Vec<u16>, port: u16, bound: usize) {
@@ -464,15 +475,6 @@ impl Config {
         ports.extend(&self.tunnel_ports);
         ports
     }
-
-    /// Whether a tunnel may listen on `port` without passing the cap: a port
-    /// outside [`LAUNCHER_PORTS`] is never kept, and one a tunnel used
-    /// before takes no new place.
-    pub(crate) fn tunnel_port_has_room(&self, port: u16) -> bool {
-        !LAUNCHER_PORTS.contains(&port)
-            || self.tunnel_ports.contains(&port)
-            || self.tunnel_ports.len() < MAX_TUNNEL_PORTS
-    }
 }
 
 /// An app without a `config.json` runs with the empty object's config, so a
@@ -549,6 +551,11 @@ impl ConfigStore {
             repeat: false,
             readback_error: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_reads_for_test(&mut self) {
+        self.read_failure = true;
     }
 
     #[cfg(test)]
@@ -650,17 +657,21 @@ impl ConfigStore {
         if !LAUNCHER_PORTS.contains(&port) {
             return Ok(());
         }
-        let mut cfg = self.get()?;
+        let context = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("recording the tunnel's port failed: {error}"),
+            )
+        };
+        let mut cfg = self.get().map_err(context)?;
         if cfg.tunnel_ports.contains(&port) {
             return Ok(());
         }
         if cfg.tunnel_ports.len() >= MAX_TUNNEL_PORTS {
-            return Err(io::Error::other(format!(
-                "the phone app has used {MAX_TUNNEL_PORTS} tunnel ports, its limit"
-            )));
+            return Err(io::Error::other(tunnel_ports_full()));
         }
         cfg.tunnel_ports.push(port);
-        self.save(&cfg)
+        self.save(&cfg).map_err(context)
     }
 
     /// Forget the current launcher origin after its listener fails identity proof.
@@ -1893,6 +1904,7 @@ mod tests {
         // A port the launcher never draws is not kept, and takes no place.
         store.record_tunnel_port(8081).unwrap();
         let err = store.record_tunnel_port(60001).unwrap_err();
+        assert!(err.to_string().contains("ask for a port below"), "{err}");
         assert!(
             err.to_string().contains(&MAX_TUNNEL_PORTS.to_string()),
             "{err}"
@@ -1900,10 +1912,6 @@ mod tests {
         let cfg = store.get().unwrap();
         seeded.push(60000);
         assert_eq!(cfg.tunnel_ports, seeded, "no port is ever dropped");
-        assert!(cfg.tunnel_port_has_room(50000));
-        assert!(!cfg.tunnel_port_has_room(60001));
-        assert!(cfg.tunnel_port_has_room(8081));
-        assert!(cfg.tunnel_port_has_room(0), "port 0 asks for no kept port");
         let excluded = cfg.launcher_excluded_ports();
         assert!(
             excluded.contains(&40000) && excluded.contains(&50000) && excluded.contains(&60000)

@@ -27,13 +27,16 @@
 //! - The launcher never takes a port a tunnel held as its origin: a
 //!   tunnelled page may have left cache entries or a service worker on that
 //!   loopback origin. The launcher draws a fresh port itself from
-//!   [`LAUNCHER_PORTS`] and skips the config's tunnel ports, so the phone
-//!   binds a tunnel's listener and keeps its port there before the devserver
-//!   hears the tunnel is ready. A kept port is never dropped, and past
-//!   [`MAX_TUNNEL_PORTS`] a new one in that range is refused; a tunnel that
-//!   asks for port 0 draws from [`TUNNEL_PICK_PORTS`], below it, and keeps
-//!   none. The launcher's own ports (live, saved, retired, or holding its
-//!   grant, which lasts until the app restarts) are refused to a tunnel.
+//!   [`LAUNCHER_PORTS`](crate::config::LAUNCHER_PORTS) and skips the
+//!   config's tunnel ports, so the phone binds a tunnel's listener and, if
+//!   its port is in that range, keeps the port there before the devserver
+//!   hears the tunnel is ready. A port is kept once it is bound, whether or
+//!   not the tunnel then opens, and is never dropped; past
+//!   [`MAX_TUNNEL_PORTS`](crate::config::MAX_TUNNEL_PORTS) a new one in
+//!   that range is refused. A tunnel that asks for port 0 draws from
+//!   [`TUNNEL_PICK_PORTS`], below the launcher's range, and keeps none. The
+//!   launcher's own ports (live, saved, retired, or holding its grant, which
+//!   lasts until the app restarts) are refused to a tunnel.
 //! - A tunnel's dial, handshakes included, is bounded, so a devserver that
 //!   never answers cannot hold a place under the cap.
 //!
@@ -43,7 +46,8 @@
 //! socket that cannot be dialed, such as a WireGuard route while the app is
 //! suspended, leaves the command to its timeout. A suspension or retirement
 //! in the moment between the announcement and keeping the tunnel closes it
-//! unreported, which `cs tunnel` reads as the app disconnecting. A refusal before that (an unsupported protocol, a page of no
+//! unreported, which `cs tunnel` reads as the app disconnecting. A refusal
+//! made before the devserver is known (an unsupported protocol, a page of no
 //! connected devserver) has no devserver to tell and reaches only the page;
 //! `cs` refuses those protocols and addresses itself.
 //!
@@ -66,7 +70,7 @@ use chan_revtunnel::client::{ClientConfig, ConnectFuture, Transport, TunnelHandl
 use chan_revtunnel::{Proto, TunnelOpen, TunnelSpec};
 use tokio_tungstenite::tungstenite::http::Uri;
 
-use crate::config::{LAUNCHER_PORTS, MAX_TUNNEL_PORTS, TUNNEL_PICK_PORTS};
+use crate::config::TUNNEL_PICK_PORTS;
 use crate::devserver::DevserverConn;
 use crate::AppState;
 
@@ -396,9 +400,9 @@ fn launcher_own_ports(state: &AppState, cfg: &crate::config::Config) -> Vec<u16>
     ports
 }
 
-/// Why the phone will not listen on `port`, if it will not: one of the
-/// launcher's own ports, or a new port in [`LAUNCHER_PORTS`] past the cap of
-/// those a tunnel may hold. Port 0 asks for neither.
+/// Why the phone will not listen on `port`, if it will not: it is one of the
+/// launcher's own ports. Port 0 is none of them. The cap on kept ports is
+/// decided when the port is recorded, under the store's lock.
 fn port_refusal(state: &AppState, port: u16) -> Option<String> {
     if port == 0 {
         return None;
@@ -412,14 +416,6 @@ fn port_refusal(state: &AppState, port: u16) -> Option<String> {
             "port {port} is the phone app's own; ask for another"
         ));
     }
-    if !cfg.tunnel_port_has_room(port) {
-        let from = LAUNCHER_PORTS.start();
-        return Some(format!(
-            "the phone app keeps every port from {from} up that a tunnel used away from its own \
-             pages and holds {MAX_TUNNEL_PORTS}, its limit; ask for a port below {from}, for 0, \
-             or for one an earlier cs tunnel used"
-        ));
-    }
     None
 }
 
@@ -431,8 +427,11 @@ fn bind_tunnel_listener(state: &AppState, requested: u16) -> Result<std::net::Tc
     let listener = if requested == 0 {
         draw_tunnel_listener(state)?
     } else {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, requested))
-            .map_err(|error| format!("cannot listen on 127.0.0.1:{requested}: {error}"))?
+        // A port that cannot be bound may be the launcher's live one; say so.
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, requested)).map_err(|error| {
+            port_refusal(state, requested)
+                .unwrap_or_else(|| format!("cannot listen on 127.0.0.1:{requested}: {error}"))
+        })?
     };
     let port = listener
         .local_addr()
@@ -446,7 +445,7 @@ fn bind_tunnel_listener(state: &AppState, requested: u16) -> Result<std::net::Tc
         .lock()
         .unwrap()
         .record_tunnel_port(port)
-        .map_err(|error| format!("recording the tunnel's port failed: {error}"))?;
+        .map_err(|error| error.to_string())?;
     Ok(listener)
 }
 
@@ -545,7 +544,8 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
             spec.bind_addr
         ))
     } else {
-        port_refusal(state, spec.desktop_port)
+        // The port is checked once bound, in `bind_tunnel_listener`.
+        None
     };
     let reserved = match refusal {
         Some(message) => Err(message),
@@ -570,10 +570,11 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     // A suspension or retirement while the control socket was dialed is
     // refused before Ready, where `cs tunnel` still hears why; `keep` checks
     // both again for one that lands after.
+    let current = || state.devservers.is_same_conn(&devserver_id, &conn);
     let still_current = || {
         if state.mobile_suspended.load(Ordering::Acquire) {
             Err(SUSPENDED.to_string())
-        } else if !state.devservers.is_same_conn(&devserver_id, &conn) {
+        } else if !current() {
             Err(RETIRED.to_string())
         } else {
             Ok(())
@@ -595,7 +596,7 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
             handle,
         },
         &state.mobile_suspended,
-        || state.devservers.is_same_conn(&devserver_id, &conn),
+        current,
     );
     drop(opening);
     kept
@@ -645,6 +646,7 @@ pub(crate) fn open_reverse_tunnel_view_impl<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{LAUNCHER_PORTS, MAX_TUNNEL_PORTS};
     use crate::platform::FakePlatform;
     use chan_revtunnel::ControlFrame;
     use futures::StreamExt;
@@ -1118,6 +1120,11 @@ mod tests {
             format!("at most {MAX_TUNNELS} tunnels"),
             format!("every port from {} up", LAUNCHER_PORTS.start()),
             format!("past {MAX_TUNNEL_PORTS} of those"),
+            format!(
+                "from {} to {}",
+                TUNNEL_PICK_PORTS.start(),
+                TUNNEL_PICK_PORTS.end()
+            ),
         ] {
             assert!(help.contains(&phrase), "{phrase}");
         }
@@ -1154,6 +1161,103 @@ mod tests {
             ControlFrame::Failed { message: err },
             "the devserver hears why, not Ready"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_whose_app_is_suspended_while_it_opens_is_refused_and_reported() {
+        let page = page_on_a_devserver().await;
+        let (addr, mut accepted, release, mut devserver) = held_devserver().await;
+        page.state.devservers.set("ds:2".into(), direct(addr));
+        page.main
+            .navigate(format!("http://{addr}/notes/").parse().unwrap())
+            .unwrap();
+        let opening = tokio::spawn({
+            let main = page.main.clone();
+            let state = Arc::clone(&page.state);
+            async move { open_reverse_tunnel_impl(&main, &state, payload("tun-1", "127.0.0.1")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+            .await
+            .expect("the phone dials the control socket")
+            .unwrap();
+        page.state.mobile_suspended.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("the open ends")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("not in the foreground"), "{err}");
+        assert_eq!(page.state.tunnels.live_count(), 0);
+        assert_eq!(
+            control(&mut devserver).await.1,
+            ControlFrame::Failed { message: err },
+            "the devserver hears why, not Ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settings_read_failure_refuses_and_reports_the_tunnel() {
+        let mut page = page_on_a_devserver().await;
+        let named = free_port_in(&LAUNCHER_PORTS);
+        page.state.store.lock().unwrap().fail_reads_for_test();
+        for (id, port) in [("tun-named", named), ("tun-picked", 0)] {
+            let err = open_reverse_tunnel_impl(
+                &page.main,
+                &page.state,
+                TunnelOpen {
+                    desktop_port: port,
+                    ..payload(id, "127.0.0.1")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("reading the phone app's settings failed"),
+                "{id}: {err}"
+            );
+            assert_eq!(
+                control(&mut page.devserver).await.1,
+                ControlFrame::Failed { message: err }
+            );
+        }
+        assert_eq!(page.state.tunnels.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_named_port_that_cannot_be_bound_is_refused_by_whose_it_is() {
+        let mut page = page_on_a_devserver().await;
+        // The launcher's saved port, held as its live listener holds it.
+        let own = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let own_port = own.local_addr().unwrap().port();
+        page.state
+            .store
+            .lock()
+            .unwrap()
+            .save_embedded_port_if_absent(own_port)
+            .unwrap();
+        let other_port = free_port_in(&TUNNEL_PICK_PORTS);
+        let _other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, other_port)).unwrap();
+        for (id, port, says) in [
+            ("tun-own", own_port, "the phone app's own"),
+            ("tun-busy", other_port, "cannot listen on"),
+        ] {
+            let err = open_reverse_tunnel_impl(
+                &page.main,
+                &page.state,
+                TunnelOpen {
+                    desktop_port: port,
+                    ..payload(id, "127.0.0.1")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains(says), "{id}: {err}");
+            assert_eq!(
+                control(&mut page.devserver).await.1,
+                ControlFrame::Failed { message: err }
+            );
+        }
     }
 
     #[tokio::test]
