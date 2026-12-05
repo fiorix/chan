@@ -2134,6 +2134,50 @@ async fn devserver_request<T: Serialize + ?Sized>(
     }
 }
 
+/// One plain GET of `path` on the devserver, by whichever route it is
+/// attached, within `timeout`. Unlike [`devserver_request`] it never mints a
+/// new gateway session to ask again: its caller reads only a `200`, so a
+/// gateway's 404 or 401 is an answer like any other, and an older devserver
+/// without the route does not cost a session on every ask.
+pub(crate) async fn devserver_get_once(
+    conn: &DevserverConn,
+    path: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    match &conn.gateway {
+        Some(gw) => {
+            let epoch = gw.begin_operation()?;
+            let session = gateway_session(gw).await?;
+            gw.require_operation(epoch)?;
+            let response = gateway_request_builder(
+                gw,
+                &reqwest::Method::GET,
+                path,
+                None::<&()>,
+                timeout,
+                &session,
+            )?
+            .send()
+            .await
+            .map_err(|e| format!("gateway GET {path}: {e}"))?;
+            gw.require_operation(epoch)?;
+            Ok(response)
+        }
+        None => {
+            let url = format!("{}{}", conn_base_origin(conn), path);
+            raw_devserver_request(
+                conn,
+                reqwest::Method::GET,
+                &url,
+                None::<&()>,
+                Some(timeout),
+                "devserver GET",
+            )
+            .await
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PerArmLabel<'a> {
     gateway: &'a str,
@@ -4732,6 +4776,83 @@ mod tests {
                 .as_deref(),
             Ok("csrf-2")
         );
+
+        server.abort();
+    }
+
+    /// One plain GET through a gateway carries the cached session to the
+    /// proxy origin, and reads the gateway's 404 as its answer: it mints no
+    /// new session to ask again, as `devserver_request` would.
+    #[tokio::test]
+    async fn a_single_gateway_get_sends_the_session_and_mints_none() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let entry_hits = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entry_hits_route = Arc::clone(&entry_hits);
+        let asked_route = Arc::clone(&asked);
+        let app = axum::Router::new()
+            .route(
+                "/mobile/v1/devserver/entry",
+                axum::routing::post(move || {
+                    let entry_hits = Arc::clone(&entry_hits_route);
+                    async move {
+                        entry_hits.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            )
+            .route(
+                "/api/library/tunnel/state",
+                axum::routing::get(
+                    move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                        let asked = Arc::clone(&asked_route);
+                        async move {
+                            let cookie = headers
+                                .get(axum::http::header::COOKIE)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_string();
+                            let bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
+                            asked
+                                .lock()
+                                .unwrap()
+                                .push((uri.to_string(), cookie, bearer));
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let conn = gateway_test_conn(format!("http://{addr}/mobile/v1/devserver/entry"));
+        let gw = conn.gateway.as_ref().unwrap();
+        *gw.session.lock().unwrap() = Some(GatewaySession {
+            gate: "opaque-once".into(),
+            cookie_header: "__Host-devserver_gate=opaque-once; __Host-devserver_csrf=csrf-once"
+                .into(),
+            csrf: "csrf-once".into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        });
+
+        let response = devserver_get_once(
+            &conn,
+            "/api/library/tunnel/state?tunnel=tun-1",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the gateway answers");
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(entry_hits.load(Ordering::SeqCst), 0, "a session was minted");
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "/api/library/tunnel/state?tunnel=tun-1");
+        assert!(
+            asked[0].1.contains("__Host-devserver_gate=opaque-once"),
+            "{asked:?}"
+        );
+        assert!(!asked[0].2, "the devserver's bearer went to the gateway");
 
         server.abort();
     }

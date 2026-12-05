@@ -226,9 +226,15 @@ async fn tunnel_control_client_close_is_echoed() {
         )
         .await;
         assert_reply(&mut client, close).await;
-        tokio::time::timeout(BOUND, &mut registration.desktop_gone)
-            .await
-            .unwrap()
-            .unwrap();
+        // The socket never answered, so its close frees the tunnel for the
+        // next app's dial rather than ending it.
+        tokio::time::timeout(BOUND, async {
+            while host.tunnel_registry().attach_control(&id).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the closed control socket never freed its tunnel");
+        assert!(registration.desktop_gone.try_recv().is_err());
     }
 }

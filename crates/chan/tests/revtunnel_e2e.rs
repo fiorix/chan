@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use chan_revtunnel::client::{ClientConfig, ControlError, TunnelHandle};
 use chan_revtunnel::wire::{
-    ControlFrame, CONN_PATH, CONTROL_PATH, HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES,
+    ControlFrame, StateAnswer, TunnelState, CONN_PATH, CONTROL_PATH, HALF_CLOSE_MARKER,
+    MAX_DATA_FRAME_BYTES, STATE_PATH, TUNNEL_PARAM,
 };
 use chan_revtunnel::{parse_spec, Proto, SpecError, TunnelSpec};
 use chan_shell::{ControlRequest, ControlResponse, TunnelSpecRequest};
@@ -781,6 +782,34 @@ impl TunnelRig {
         .await
     }
 
+    /// The tunnel's state, as the phone apps ask it with a plain request.
+    async fn tunnel_state(&self, tunnel_id: &str) -> TunnelState {
+        let response = within(
+            "tunnel state request",
+            http()
+                .get(format!(
+                    "http://{}{STATE_PATH}?{TUNNEL_PARAM}={tunnel_id}",
+                    self.addr
+                ))
+                .bearer_auth(&self.token)
+                .send(),
+        )
+        .await
+        .expect("tunnel state request");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body = response.bytes().await.expect("tunnel state body");
+        serde_json::from_slice::<StateAnswer>(&body)
+            .expect("a state answer")
+            .state
+    }
+
     /// A second app's refusal of the tunnel, as the phone apps send one.
     async fn refuse_as_a_second_app(&self, trigger: &TriggerFrame) -> Result<(), ControlError> {
         let spec = TunnelSpec {
@@ -1457,6 +1486,36 @@ async fn a_second_apps_dial_reads_the_tunnel_as_taken_then_ended() {
         }
     })
     .await;
+}
+
+/// The plain request the phone apps make before they answer a trigger, which
+/// a gateway relays as it is: waiting until an app answers, held once one
+/// has, and ended once `cs` exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnels_state_reads_waiting_then_held_then_ended() {
+    let rig = TunnelRig::new().await;
+    let mut spa = rig.connect_window_ws().await;
+    let echo = EchoServer::bind(0).await.expect("bind echo server");
+    let mut cs = rig
+        .open_cs_tunnel(Proto::Tcp, "127.0.0.1", 0, echo.port)
+        .await;
+    let trigger = next_tunnel_open(&mut spa).await;
+    assert_eq!(
+        rig.tunnel_state(&trigger.tunnel_id).await,
+        TunnelState::Waiting
+    );
+    let handle = rig.open_desktop(&trigger).await;
+    cs.expect_ok("tunnel ready ack").await;
+    assert_eq!(
+        rig.tunnel_state(&trigger.tunnel_id).await,
+        TunnelState::Held
+    );
+    drop(cs);
+    within("desktop client teardown on cs exit", handle.wait()).await;
+    assert_eq!(
+        rig.tunnel_state(&trigger.tunnel_id).await,
+        TunnelState::Ended
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

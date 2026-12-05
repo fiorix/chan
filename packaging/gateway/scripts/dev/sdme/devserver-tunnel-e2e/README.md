@@ -1,6 +1,6 @@
 # devserver tunnel e2e (cross-container, sdme)
 
-An end-to-end test that drives authenticated desktop entry handoffs through a real `devserver-control-service`, `devserver-proxy-service`, and `chan devserver run --tunnel-url`, running in two separate sdme containers, over the gateway tunnel, into a mounted workspace. An authenticated `200` from the mounted workspace's `/api/health` is the data-path proof, so debug builds do not need a separately staged SPA bundle. The same owner and grantee sessions exercise both native-trust mutation routes, and both reach the desktop-bridge guard: a grant is all-or-nothing on the devserver.
+An end-to-end test that drives authenticated desktop entry handoffs through a real `devserver-control-service`, `devserver-proxy-service`, and `chan devserver run --tunnel-url`, running in two separate sdme containers (a third runs the phone app's stand-in for `cs tunnel`), over the gateway tunnel, into a mounted workspace. An authenticated `200` from the mounted workspace's `/api/health` is the data-path proof, so debug builds do not need a separately staged SPA bundle. The same owner and grantee sessions exercise both native-trust mutation routes, and both reach the desktop-bridge guard: a grant is all-or-nothing on the devserver.
 
 ## What it proves
 
@@ -18,6 +18,10 @@ flowchart TB
     Ds["chan devserver, dialed in and registered"]
     Ws["workspace notes mounted at /notes-hash8"]
     Ext["declared local extension"]
+    Cs["cs tunnel, echo server :9000"]
+  end
+  subgraph AppBox["container gw-e2e-app"]
+    App["gateway-app: the phone's stand-in"]
   end
   Stub --> Ctl
   Ctl --> Proxy
@@ -27,9 +31,11 @@ flowchart TB
   Proxy -->|"substreams"| Ds
   Ds --> Ws
   Ds --> Ext
+  Ds --> Cs
+  App -->|"phone session cookie"| TlsPub
 ```
 
-*Two containers in one sdme zone: the devserver dials the proxy's tunnel edge; the host reaches the tenant origin through the public edge.*
+*Three containers in one sdme zone: the devserver dials the proxy's tunnel edge; the host and the phone's stand-in reach the tenant origin through the public edge.*
 
 The request `GET /notes-<hash8>/api/health` at the exact `{owner}--{disc}.{proxy_id}` origin returns `200` with the live workspace instance id. The bearer-gated identity response pins the immutable owner UUID, the full devserver id, the exact proxy origin, the fixed `/_chan/entry` exchange URL, and a separate short-lived Ed25519 credential. The credential carries no name, email, or role, never appears in a URL, and succeeds exactly once in a bounded form POST from the configured identity origin. The real proxy exchanges it for opaque session and CSRF cookies.
 
@@ -37,15 +43,17 @@ With those authenticated sessions, the harness sends both `PUT` and `DELETE` to 
 
 Every entry credential names the client it was minted for, as identity's do: the desktop entry responses carry `client: "desktop"`, and the stub's share landing (`GET /s/{owner}/{workspace}` with the stub's browser-session cookie) hands off a `client: "browser"` credential in the same no-store form page identity serves, which the harness exchanges for the owner's browser session. The reverse-tunnel legs (`/api/library/tunnel/control` and `/api/library/tunnel/conn`, for a tunnel id nobody registered) then separate the callers. The owner's desktop session reaches both legs past the gate, including a real WebSocket upgrade through the TLS edge to the control leg's handler. The owner's browser session and the grantee's desktop session are refused on both legs and on the upgrade. The devserver's journal must show each request accepted with the caller's subject and client (`client=desktop` or `client=browser`) and a `reverse tunnel leg refused` line for each refusal. The owner's browser session still reaches the workspace, and after the owner's sessions are revoked later in the run it is refused too: a revocation reaches every client's session of the principal.
 
+The owner's phone session (a `client: "mobile"` credential from the stub's mobile entry) reaches both legs as the desktop's does. A tunnel's state (`GET /api/library/tunnel/state`) reads through the gateway for the owner's phone and desktop sessions, and is refused to the browser and grantee sessions. Then a whole `cs tunnel 127.0.0.1:0:9000` runs through the gateway with no desktop: `gateway-app`, built from `crates/chan-revtunnel/examples/gateway_app.rs`, holds the window's socket with the phone session's cookie and Origin over the platform's TLS trust, takes the trigger, binds and serves the tunnel with the client the phone apps use, and every socket it dials goes to the gateway's public edge. The state reads `waiting` before it answers and `held` after; 256 KiB written to its listener come back from an echo server behind the devserver, with a half-close; the devserver's journal shows the legs accepted as the owner's phone session; and when `cs` exits the stand-in sees the tunnel close and the state reads `ended`. The stand-in exercises the phone's client, cookie and trust, not its WireGuard fabric route or its app shell.
+
 The devserver also runs a declared local extension (`e2e-extension.py`, started by chan from `~/.chan/extensions/e2e.toml`), and the harness proves no caller reaches it without signing in. The extension's capability link from the tenant catalog answers the CORS-readable not-found to a cookieless fetch, a navigation with no session cookie, and a POST, and the extension's own request log stays untouched. Then for the grantee and for the owner in turn: an iframe navigation of that link carrying the session cookie is redirected to a bound path; a cookieless GET and a cookieless, CSRF-less POST on the bound path reach the extension (its log records exactly those two requests) and the devserver's journal records both as accepted from that user's subject; on the grantee's bound path, dot-segment climbs in several encodings, each of which would land on the tenant's own `/api/health` if any layer resolved it, are sent as GET and POST and must get the proxy's own not-found body while the extension's log gains nothing and the journal gains no accepted assertion, and the near miss `a..b` must still reach the extension; after devserver-control revokes that user's sessions, the bound GET, the bound POST and a new navigation with the revoked cookie are all refused and reach nothing. The devserver journal must hold no nil or empty subject, accepted or refused.
 
 The controller, proxy, and chan binaries (including the tunnel-client and tunnel-proto crates) are real release builds. Two narrow pieces are fixtures because the rig does not stand up Postgres-backed identity and profile or an edge TLS proxy:
 
-- **stub identity** (`stub-identity.py`): accepts one exact internal bearer and tunnel PAT, signs a controller-bound admission lease for the proxy-generated registration UUID, exposes owner and grantee desktop entry responses (desktop credentials), and serves share-landing handoff pages for the owner's fixed browser-session cookie (browser credentials); the real identity's grantee browser landing is covered by `scripts/e2e/gateway-zone.sh sharedroot`. It runs on the proxy container's loopback.
-- **credential helper** (`mint-signed-credential.py`): signs the current Ed25519 admission and entry wire formats with per-run keys; an entry credential takes the client (`--client desktop|browser`). The controller and proxy receive only verifying keys.
+- **stub identity** (`stub-identity.py`): accepts one exact internal bearer and tunnel PAT, signs a controller-bound admission lease for the proxy-generated registration UUID, exposes owner and grantee desktop entry responses (desktop credentials) and an owner mobile entry response (a mobile credential), and serves share-landing handoff pages for the owner's fixed browser-session cookie (browser credentials); the real identity's grantee browser landing is covered by `scripts/e2e/gateway-zone.sh sharedroot`. It runs on the proxy container's loopback.
+- **credential helper** (`mint-signed-credential.py`): signs the current Ed25519 admission and entry wire formats with per-run keys; an entry credential takes the client (`--client desktop|mobile|browser`). The controller and proxy receive only verifying keys.
 - **TLS forwarders** (`tls-forward.py`): expose the proxy's loopback-only listeners through a per-run CA. Public HTTP negotiates only HTTP/1.1 and the tunnel negotiates only h2. No `protected-overlay` assertion is made for the ordinary sdme bridge.
 
-## Topology: why one zone, two containers
+## Topology: why one zone
 
 Two separate sdme zones are not reachable with sdme-only privileges, and `zone-isolation-probe.sh` demonstrates why:
 
@@ -57,14 +65,14 @@ Two separate sdme zones are not reachable with sdme-only privileges, and `zone-i
 | container -> container, cross zone | BLOCKED                                 |
 | `-p` published port, cross zone   | BLOCKED                                  |
 
-Each zone bridge (`vz-<zone>`) reuses `169.254.0.0/16`, and the host drops container-initiated TCP to itself and forwards nothing between zone bridges. So a container can only initiate TCP to a same-zone peer. The tunnel is `chan devserver` to `devserver-proxy` (client to server), so the two must share a zone. Bridging two isolated zones would need host `iptables` or forwarding changes as root; the e2e's sudo is `sdme`-only (`NOPASSWD /usr/local/bin/sdme`).
+Each zone bridge (`vz-<zone>`) reuses `169.254.0.0/16` (and, on a host whose zones hand out leases, one leased subnet too), and the host drops container-initiated TCP to itself and forwards nothing between zone bridges. So a container can only initiate TCP to a same-zone peer. The tunnel is `chan devserver` to `devserver-proxy` (client to server), so the two must share a zone. Bridging two isolated zones would need host `iptables` or forwarding changes as root; the e2e's sudo is `sdme`-only (`NOPASSWD /usr/local/bin/sdme`).
 
 The containers are still fully separate (own netns, filesystem, process tree); the tunnel genuinely crosses between two containers. Only the L2 zone is shared.
 
 ## Run
 
 ```sh
-# 1. Build the three release binaries inside the toolchain container (one-time,
+# 1. Build the four release binaries inside the toolchain container (one-time,
 #    slow cold; reuses the cargo cache after). No host rust toolchain needed.
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/build-bins.sh
 
@@ -77,6 +85,8 @@ packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/run.sh --clean
 # the network finding, standalone
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/zone-isolation-probe.sh
 ```
+
+On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`. Either way the rig waits up to 15 seconds for each container's leased address, since on a host whose zones hand out leases the link-local address a container starts with goes away once its lease arrives; where they hand out none, as the topology section describes, it says so and keeps the link-local address.
 
 `run.sh` leaves the containers up on PASS for inspection (`sudo sdme join gw-e2e-proxy`, `sudo sdme logs gw-e2e-ds`).
 
@@ -101,7 +111,7 @@ One thing the edge configures that a default nginx does not: the idle timeouts. 
 
 | file                        | role                                                  |
 |-----------------------------|-------------------------------------------------------|
-| `build-bins.sh`             | container build of the three release binaries         |
+| `build-bins.sh`             | container build of the four release binaries          |
 | `chan-e2e-run.sdme`         | runtime rootfs (ubuntu, iproute2, curl, python3)      |
 | `run.sh`                    | stand up containers, register, drive the requests     |
 | `stub-identity.py`          | tunnel validation, desktop entry, share landing       |

@@ -4250,7 +4250,8 @@ fn tunnel_ready_timeout_message(window_id: &str, unanswered: usize, total: usize
 /// deregisters every tunnel of the command and closes the desktop's control
 /// sockets, so there is exactly one teardown path and the group ends whole:
 /// one listener the desktop cannot bind, or one it never reports, ends the
-/// others with it. Two lines can reach the client: the `Ok` acknowledgement
+/// others with it, and so does the app that answered one leaving before the
+/// rest have answered. Two lines can reach the client: the `Ok` acknowledgement
 /// once every listener is reported bound, and a later `Error` if the desktop
 /// dies while the tunnels are up.
 async fn handle_tunnel<R, W>(
@@ -4368,14 +4369,25 @@ async fn handle_tunnel<R, W>(
         chan_revtunnel::wire::READY_TIMEOUT_SECS,
     ));
     tokio::pin!(ready_window);
+    // Each answering app's leaving, watched while the group waits and after it
+    // opens; one stream, so no receiver is polled after it has resolved.
+    let mut left = futures::stream::FuturesUnordered::new();
     {
-        let mut reports: futures::stream::FuturesUnordered<_> = registrations
-            .iter_mut()
-            .enumerate()
-            .map(|(index, registration)| async move { (index, (&mut registration.ready).await) })
-            .collect();
+        let mut reports = futures::stream::FuturesUnordered::new();
+        for (index, registration) in registrations.iter_mut().enumerate() {
+            let chan_revtunnel::server::Registration {
+                ready,
+                desktop_gone,
+                ..
+            } = registration;
+            reports.push(async move { (index, ready.await) });
+            left.push(async move { (index, desktop_gone.await) });
+        }
         while bound.iter().any(Option::is_none) {
             tokio::select! {
+                // A report and its app's leaving can land together; the
+                // report says more.
+                biased;
                 Some((index, report)) = reports.next() => match report {
                     Ok(chan_revtunnel::server::ReadyReport::Ready { bound: authority }) => {
                         bound[index] = Some(authority);
@@ -4407,6 +4419,22 @@ async fn handle_tunnel<R, W>(
                         .await;
                     }
                 },
+                // The app that answered one tunnel of a group left before the
+                // rest answered, so the group cannot open.
+                Some((index, Ok(()))) = left.next() => {
+                    if let Some(status) = status.take() { status.tunnel_failed(false); }
+                    return write_response(
+                        write,
+                        &ControlResponse::Error {
+                            message: format!(
+                                "the app left the tunnel ({}) before the others answered: {}",
+                                specs[index],
+                                chan_revtunnel::wire::TunnelEnd::DesktopGone.close_reason()
+                            ),
+                        },
+                    )
+                    .await;
+                }
                 // The client left while waiting: drop the registrations and go.
                 _ = wait_for_client_eof(&mut reader) => return,
                 // The bounded wait elapsed: a `Timeout` line, which the CLI
@@ -4460,16 +4488,12 @@ async fn handle_tunnel<R, W>(
     )
     .await;
 
-    let mut gone: futures::stream::FuturesUnordered<_> = registrations
-        .iter_mut()
-        .map(|registration| &mut registration.desktop_gone)
-        .collect();
     tokio::select! {
         // The normal end: the user stopped `cs tunnel`.
         _ = wait_for_client_eof(&mut reader) => {}
         // One desktop serves every tunnel of the command, so one lost
         // control socket ends them all.
-        _ = gone.next() => {
+        Some(_) = left.next() => {
             if let Some(status) = status.take() { status.tunnel_failed(true); }
             write_response(
                 write,
@@ -15134,6 +15158,145 @@ position = { row = 0, col = 1 }
             fake.tunnels.is_empty(),
             "the registration drop must deregister the tunnel"
         );
+    }
+
+    #[tokio::test]
+    async fn a_control_socket_that_leaves_before_answering_leaves_the_tunnel_to_the_next_app() {
+        let fake = Arc::new(FakeHost::new(0));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let ctx = tunnel_ctx(&host);
+        let mut frames = ctx.events_tx.subscribe();
+        let (task, mut client) =
+            spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
+        let frame: Value =
+            serde_json::from_str(&frames.recv().await.expect("trigger frame")).expect("frame json");
+        let tunnel_id = frame["tunnel_id"].as_str().expect("tunnel id").to_string();
+
+        // The first app's socket leaves before its first frame; the next app
+        // to dial takes the tunnel and serves it until it leaves.
+        drop(fake.tunnels.attach_control(&tunnel_id).expect("attach"));
+        let attach = fake.tunnels.attach_control(&tunnel_id).expect("reattach");
+        assert!(attach.report(chan_revtunnel::server::ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into(),
+        }));
+        let mut reader = tokio::io::BufReader::new(&mut client);
+        match read_response(&mut reader).await {
+            Some(ControlResponse::Ok { message }) => {
+                assert!(message.contains("app 127.0.0.1:8080"), "{message}");
+            }
+            other => panic!("expected the ready acknowledgement, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                read_response(&mut reader)
+            )
+            .await
+            .is_err(),
+            "the tunnel closed while the app serving it was still there"
+        );
+        drop(attach);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_response(&mut reader),
+        )
+        .await
+        {
+            Ok(Some(ControlResponse::Error { message })) => {
+                assert!(
+                    message.contains("desktop or phone app disconnected"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the desktop-gone line, got {other:?}"),
+        }
+        task.await.expect("handler");
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_answering_app_leaves_fails_before_it_opens() {
+        let fake = Arc::new(FakeHost::new(0));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let ctx = group_ctx(&host);
+        let mut frames = ctx.events_tx.subscribe();
+        let (task, mut client) = spawn_tunnel(
+            ctx,
+            tunnel_group_request(
+                chan_revtunnel::Proto::Tcp,
+                &[("127.0.0.1", 8080, 3000), ("::1", 8081, 3001)],
+            ),
+        );
+        let ids = tunnel_triggers(&mut frames, 2).await;
+
+        // The app answers the second tunnel and leaves before the first: the
+        // command fails at once, naming it, instead of opening a group
+        // already gone.
+        let second = fake
+            .tunnels
+            .attach_control(&ids[&8081])
+            .expect("attach second");
+        assert!(second.report(chan_revtunnel::server::ReadyReport::Ready {
+            bound: "[::1]:8081".into(),
+        }));
+        drop(second);
+        let mut reader = tokio::io::BufReader::new(&mut client);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_response(&mut reader),
+        )
+        .await
+        {
+            Ok(Some(ControlResponse::Error { message })) => {
+                assert!(
+                    message.contains("left the tunnel (app [::1]:8081 ->"),
+                    "{message}"
+                );
+                assert!(message.contains("before the others answered"), "{message}");
+                assert!(
+                    message.contains("desktop or phone app disconnected"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the group to fail at once, got {other:?}"),
+        }
+        task.await.expect("handler");
+        assert!(fake.tunnels.is_empty(), "the group kept a registration");
+    }
+
+    /// An app closes right after it refuses, so the refusal and the leaving
+    /// can both be waiting when the command wakes; the refusal's reason is
+    /// what `cs` prints. In rounds, because a wake that picked its arm at
+    /// random would read the leaving first in one round of four.
+    #[tokio::test]
+    async fn a_refusal_is_read_before_its_apps_leaving() {
+        for round in 0..32 {
+            let fake = Arc::new(FakeHost::new(0));
+            let host: Arc<dyn chan_library::HostControl> = fake.clone();
+            let ctx = group_ctx(&host);
+            let mut frames = ctx.events_tx.subscribe();
+            let (task, mut client) =
+                spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
+            let ids = tunnel_triggers(&mut frames, 1).await;
+            let attach = fake.tunnels.attach_control(&ids[&8080]).expect("attach");
+            assert!(attach.report(chan_revtunnel::server::ReadyReport::Failed {
+                message: "cannot listen on 127.0.0.1:8080: address in use".into(),
+            }));
+            drop(attach);
+            let mut reader = tokio::io::BufReader::new(&mut client);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_response(&mut reader),
+            )
+            .await
+            {
+                Ok(Some(ControlResponse::Error { message })) => assert!(
+                    message.starts_with("the app refused the tunnel"),
+                    "round {round}: {message}"
+                ),
+                other => panic!("round {round}: expected the refusal, got {other:?}"),
+            }
+            task.await.expect("handler");
+        }
     }
 
     #[tokio::test]

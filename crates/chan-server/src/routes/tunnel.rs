@@ -1,6 +1,7 @@
-//! The desktop-dialed WebSocket legs of a reverse tunnel (`cs tunnel`).
+//! The devserver's side of a reverse tunnel (`cs tunnel`): the app-dialed
+//! WebSocket legs, and the plain request that reads a tunnel's state.
 //!
-//! Two GET WS routes on the launcher router, both addressed by the
+//! Three GET routes on the launcher router, each addressed by the
 //! server-minted unguessable tunnel id (see `chan_revtunnel::wire` for the
 //! full three-leg contract):
 //!
@@ -12,18 +13,22 @@
 //!   accepted TCP connection. Binary frames are raw bytes. On a negotiated
 //!   half-close leg, a Text `half_close` frame ends the sender's direction.
 //!   The devserver dials `127.0.0.1:{devserver_port}` and splices.
+//! - `STATE_PATH` (`?tunnel=<id>`): a plain request answered with where the
+//!   tunnel stands (waiting, held or ended), which a gateway relays as it is;
+//!   the phone apps ask it before they answer a trigger.
 //!
-//! Mounted from `routes::library` inside the launcher-bearer gate, so both
-//! paths accept the bearer as `?t=` (a WebSocket client cannot always set an
-//! `Authorization` header).
+//! Mounted from `routes::library` inside the launcher-bearer gate. The two
+//! WebSocket paths accept the bearer as `?t=` (a WebSocket client cannot
+//! always set an `Authorization` header); the state request takes it in the
+//! header only.
 
 use std::net::Ipv4Addr;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use chan_revtunnel::server::{AttachError, ControlAttach, ReadyReport};
-use chan_revtunnel::wire::{HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES};
+use chan_revtunnel::wire::{StateAnswer, HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES};
 use chan_revtunnel::ControlFrame;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -79,6 +84,22 @@ pub(super) async fn handle_tunnel_control(
     ws.on_upgrade(move |socket| serve_tunnel_control(socket, attach))
 }
 
+/// `GET STATE_PATH?tunnel=<id>`: where the tunnel stands. A plain request,
+/// which a gateway relays as it is while it answers a WebSocket upgrade
+/// itself, so an app reached through one learns here that another app holds
+/// the tunnel, or that it has ended, before it answers the trigger.
+pub(super) async fn handle_tunnel_state(
+    Host(host): Host,
+    Query(query): Query<TunnelControlQuery>,
+) -> Response {
+    let state = host.tunnel_registry().state(&query.tunnel);
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::Json(StateAnswer { state }),
+    )
+        .into_response()
+}
+
 /// Pump the control socket until one side ends it.
 ///
 /// Inbound `ready`/`failed` frames are reported to the registry (unblocking
@@ -86,8 +107,9 @@ pub(super) async fn handle_tunnel_control(
 /// compatibility. When the registration drops (the `cs tunnel` ended), the
 /// watched close reason is forwarded as a `close` frame and the attach
 /// detaches quietly -- the command is already gone, so no desktop-gone report.
-/// A socket close or error instead drops the attach plainly, which is what
-/// tells a still-blocked `cs tunnel` its desktop died.
+/// A socket close or error instead drops the attach plainly: after the first
+/// frame that tells `cs tunnel` its app died, and before it the tunnel is left
+/// to the next app that dials.
 async fn serve_tunnel_control(mut socket: WebSocket, attach: ControlAttach) {
     // A clone sidesteps borrowing `attach` mutably in the select while the
     // handler consumes it; a fresh receiver still sees the close value.
@@ -117,8 +139,8 @@ async fn serve_tunnel_control(mut socket: WebSocket, attach: ControlAttach) {
                     // frame is a newer peer speaking additively. Ignore both.
                     Ok(ControlFrame::Close { .. }) | Err(_) => {}
                 },
-                // The desktop hung up: the plain `attach` drop below reports
-                // desktop-gone to the blocked command.
+                // The app hung up: the plain `attach` drop below reports
+                // desktop-gone to the command if the app had answered.
                 Some(Ok(Message::Close(_))) => {
                     super::flush_client_close(&mut socket).await;
                     return;

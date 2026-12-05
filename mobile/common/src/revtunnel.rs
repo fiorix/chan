@@ -17,12 +17,15 @@
 //!   and Android's WebView loads cleartext from 127.0.0.1 alone.
 //! - A trigger reaches every app showing the window, and the first to dial
 //!   back takes the tunnel. The phone waits [`YIELD_DELAY`] first, so a
-//!   desktop showing the same window normally takes it. On a direct
-//!   devserver the phone then stays silent, with no refusal and no error,
-//!   when the devserver answers that another app holds the tunnel or that it
-//!   has ended (`ControlError::is_settled`). A gateway answers the upgrade
-//!   itself and closes on any devserver refusal, so through one the phone
-//!   cannot tell those answers from a failure.
+//!   desktop showing the same window normally takes it, and then asks the
+//!   devserver where the tunnel stands with a plain request ([`STATE_PATH`]),
+//!   which a gateway relays as it is. A tunnel already held or ended is left
+//!   alone before anything is bound, with no refusal and no error. An unclear
+//!   answer (an older devserver, a failed request) leaves the control dial to
+//!   decide, and on a direct devserver its 409 or 404 is read the same way
+//!   (`ControlError::is_settled`); a gateway answers the upgrade itself and
+//!   closes on any devserver refusal, so a dial through one cannot tell those
+//!   from a failure.
 //! - At most [`MAX_TUNNELS`] are open at once.
 //! - Tunnels live in the foreground only. Suspending the app closes every one
 //!   ([`Tunnels::close_all`]), which ends each blocked `cs tunnel`, and a
@@ -75,6 +78,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chan_revtunnel::client::{ClientConfig, ConnectFuture, Transport, TunnelHandle};
+use chan_revtunnel::wire::{StateAnswer, TunnelState, STATE_PATH, TUNNEL_PARAM};
 use chan_revtunnel::{Proto, TunnelOpen, TunnelSpec};
 use tokio_tungstenite::tungstenite::http::Uri;
 
@@ -98,9 +102,20 @@ const RETIRED: &str =
 /// which the app gives up too and frees the place the request held.
 const DIAL_BOUND: Duration = Duration::from_secs(chan_revtunnel::wire::READY_TIMEOUT_SECS + 5);
 
+/// How long the phone may take to ask a tunnel's state before it answers as
+/// if the devserver had not said.
+const STATE_BOUND: Duration = Duration::from_secs(3);
+
 /// How long the phone waits before it answers a trigger, so a desktop that
 /// shows the same window normally answers first.
 pub(crate) const YIELD_DELAY: Duration = Duration::from_millis(1500);
+
+// The wait and the state request leave `cs tunnel`'s wait for an answer at
+// least 5 seconds for the dial, the bind and the first frame.
+const _: () = assert!(
+    YIELD_DELAY.as_millis() + STATE_BOUND.as_millis() + 5_000
+        <= chan_revtunnel::wire::READY_TIMEOUT_SECS as u128 * 1_000
+);
 
 struct Tunnel {
     devserver_port: u16,
@@ -130,6 +145,12 @@ pub struct Tunnels {
     dial_bound: Mutex<Option<Duration>>,
     #[cfg(test)]
     yield_delay: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    state_bound: Mutex<Option<Duration>>,
+    /// Tests ask a tunnel's state only when they set this, since the other
+    /// tests' devservers answer WebSockets alone.
+    #[cfg(test)]
+    asks_state: Mutex<bool>,
 }
 
 /// One tunnel as a page lists it.
@@ -156,6 +177,13 @@ fn tunnel_url(tunnel: &Tunnel) -> String {
 }
 
 impl Tunnels {
+    fn asks_state(&self) -> bool {
+        #[cfg(test)]
+        return *self.asks_state.lock().unwrap();
+        #[cfg(not(test))]
+        true
+    }
+
     fn yield_delay(&self) -> Duration {
         #[cfg(test)]
         return self.yield_delay.lock().unwrap().unwrap_or(Duration::ZERO);
@@ -169,6 +197,14 @@ impl Tunnels {
             return bound;
         }
         DIAL_BOUND
+    }
+
+    fn state_bound(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(bound) = *self.state_bound.lock().unwrap() {
+            return bound;
+        }
+        STATE_BOUND
     }
 
     /// Hold a place under the cap for a devserver's `tunnel_id`, or refuse
@@ -509,6 +545,29 @@ fn draw_tunnel_port() -> Result<u16, String> {
         .map_err(|error| format!("drawing a tunnel port: {error}"))
 }
 
+/// Where the devserver says the tunnel stands, or `None` when it does not
+/// say within `bound`: a failed request, an older devserver without the
+/// route, a gateway's own refusal, or an answer that does not parse. Only a
+/// `200` carrying the state counts.
+async fn tunnel_state(
+    conn: &DevserverConn,
+    tunnel_id: &str,
+    bound: Duration,
+) -> Option<TunnelState> {
+    let path = format!("{STATE_PATH}?{TUNNEL_PARAM}={tunnel_id}");
+    let asked = async {
+        let response = crate::devserver::devserver_get_once(conn, &path, bound)
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let answer: StateAnswer = response.json().await.ok()?;
+        Some(answer.state)
+    };
+    tokio::time::timeout(bound, asked).await.ok().flatten()
+}
+
 /// Send `message` as the tunnel's `Failed` frame, so `cs tunnel` prints why,
 /// as a best effort within the dial bound. False when the devserver answers
 /// that another app holds the tunnel or that it has ended: the refusal is
@@ -575,6 +634,17 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     // A desktop showing the same window normally answers first; see the
     // module doc.
     tokio::time::sleep(state.tunnels.yield_delay()).await;
+    // A tunnel another app holds, or one that has ended, is left alone, on
+    // the devserver's word, before anything is bound; see the module doc.
+    if state.tunnels.asks_state() {
+        let bound = state.tunnels.state_bound();
+        if let Some(found @ (TunnelState::Held | TunnelState::Ended)) =
+            tunnel_state(&conn, &payload.tunnel_id, bound).await
+        {
+            tracing::info!(tunnel = %payload.tunnel_id, state = ?found, "leaving a held or ended tunnel");
+            return Ok(());
+        }
+    }
     let refusal = if state.mobile_suspended.load(Ordering::Acquire) {
         Some(SUSPENDED.to_string())
     } else if !state.devservers.is_same_conn(&devserver_id, &conn) {
@@ -1404,6 +1474,242 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A whole HTTP response with `body`.
+    fn answer(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A devserver that answers the tunnel-state request with `reply`, a
+    /// whole HTTP response, or holds it unanswered when `reply` is empty, and
+    /// accepts every other connection as a WebSocket handed to the test, as
+    /// `mock_devserver` does. `asked` hears the head of each state request.
+    async fn devserver_with_state(
+        reply: String,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::Receiver<WsServer>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (asked_tx, asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                if head.starts_with(&format!("GET {}?", chan_revtunnel::wire::STATE_PATH)) {
+                    let _ = asked_tx.send(head);
+                    if reply.is_empty() {
+                        unanswered.push(sock);
+                    } else {
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    }
+                    continue;
+                }
+                let key = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                });
+                let Some(key) = key else {
+                    continue;
+                };
+                let accept =
+                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                let switching = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
+                );
+                if sock.write_all(switching.as_bytes()).await.is_err() {
+                    continue;
+                }
+                let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    sock,
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                if tx.send(ws).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx, asked)
+    }
+
+    /// The app's page on a devserver whose tunnel-state request answers
+    /// `reply`, with the phone asking it.
+    async fn page_asking_state(
+        reply: String,
+    ) -> (
+        Page,
+        tokio::sync::mpsc::Receiver<WsServer>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let page = page_on_a_devserver().await;
+        *page.state.tunnels.asks_state.lock().unwrap() = true;
+        let (addr, devserver, asked) = devserver_with_state(reply).await;
+        page.state.devservers.set("ds:1".into(), direct(addr));
+        page.main
+            .navigate(format!("http://{addr}/notes/").parse().unwrap())
+            .unwrap();
+        (page, devserver, asked)
+    }
+
+    #[tokio::test]
+    async fn a_held_or_ended_tunnel_is_left_before_anything_is_bound() {
+        for state in ["held", "ended"] {
+            for bind in ["127.0.0.1", "0.0.0.0"] {
+                let reply = answer("200 OK", &format!(r#"{{"state":"{state}"}}"#));
+                let (page, mut devserver, mut asked) = page_asking_state(reply).await;
+                let port = free_port_in(&LAUNCHER_PORTS);
+                let request = TunnelOpen {
+                    desktop_port: port,
+                    ..payload("tun-1", bind)
+                };
+                open_reverse_tunnel_impl(&page.main, &page.state, request)
+                    .await
+                    .unwrap_or_else(|err| panic!("{state} {bind}: {err}"));
+                let head = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                    .await
+                    .expect("the phone asks the tunnel's state")
+                    .unwrap();
+                assert!(head.contains("?tunnel=tun-1 "), "{head}");
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer tok"),
+                    "{head}"
+                );
+                // Neither an answer nor a refusal reaches the devserver.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), devserver.recv())
+                        .await
+                        .is_err(),
+                    "{state} {bind}: the phone dialed the control socket"
+                );
+                let kept = page.state.store.lock().unwrap().get().unwrap().tunnel_ports;
+                assert!(!kept.contains(&port), "{state} {bind}: {port} kept");
+                assert_eq!(page.state.tunnels.live_count(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_tunnel_or_an_unclear_answer_is_answered_as_before() {
+        for reply in [
+            answer("200 OK", r#"{"state":"waiting"}"#),
+            answer("404 Not Found", r#"{"error":"not found"}"#),
+            answer("401 Unauthorized", ""),
+            answer("500 Internal Server Error", ""),
+            answer("200 OK", "<html>"),
+            answer("200 OK", r#"{"state":"later"}"#),
+            // Only a 200 counts, whatever another status carries.
+            answer("404 Not Found", r#"{"state":"ended"}"#),
+            answer("500 Internal Server Error", r#"{"state":"held"}"#),
+        ] {
+            let (page, mut devserver, mut asked) = page_asking_state(reply.clone()).await;
+            open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+                .await
+                .unwrap_or_else(|err| panic!("{reply}: {err}"));
+            tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("the phone asks the tunnel's state");
+            let (_control, frame) = control(&mut devserver).await;
+            assert!(
+                matches!(frame, ControlFrame::Ready { .. }),
+                "{reply}: {frame:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_request_that_outlasts_its_bound_is_answered_as_before() {
+        let (page, mut devserver, mut asked) = page_asking_state(String::new()).await;
+        // The dial bound stays at its default, well past this test's limit.
+        *page.state.tunnels.state_bound.lock().unwrap() = Some(Duration::from_millis(300));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1")),
+        )
+        .await
+        .expect("the phone goes on once the state request's bound passes")
+        .unwrap();
+        asked
+            .try_recv()
+            .expect("the phone asked the tunnel's state");
+        let (_control, frame) = control(&mut devserver).await;
+        assert!(matches!(frame, ControlFrame::Ready { .. }), "{frame:?}");
+    }
+
+    /// Through a gateway the phone asks at the proxy origin with its gateway
+    /// session and never the devserver's bearer, and leaves a held tunnel
+    /// before it dials.
+    #[tokio::test]
+    async fn through_a_gateway_a_held_tunnel_is_left_on_the_sessions_answer() {
+        let page = page_on_a_devserver().await;
+        *page.state.tunnels.asks_state.lock().unwrap() = true;
+        let (addr, mut devserver, mut asked) =
+            devserver_with_state(answer("200 OK", r#"{"state":"held"}"#)).await;
+        let host = "alice--aaaaaaaaaaaa.p1.localtest.me";
+        let origin = format!("http://{host}:{}", addr.port());
+        let gw = crate::devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf");
+        // The connection's own address reaches nothing: only the proxy
+        // origin answers.
+        page.state.devservers.set(
+            "ds:1".into(),
+            DevserverConn {
+                host: "direct.invalid".into(),
+                port: 9,
+                https: false,
+                token: "devserver-bearer".into(),
+                name: "box".into(),
+                gateway: Some(Box::new(gw)),
+            },
+        );
+        page.main
+            .navigate(format!("{origin}/notes/").parse().unwrap())
+            .unwrap();
+        open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+            .await
+            .expect("the phone asks the tunnel's state through the gateway")
+            .unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(head.contains("?tunnel=tun-1 "), "{head}");
+        assert!(
+            lower.contains("cookie: __host-devserver_gate=test-gate"),
+            "{head}"
+        );
+        assert!(!lower.contains("authorization:"), "{head}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), devserver.recv())
+                .await
+                .is_err(),
+            "the phone dialed the control socket"
+        );
+        assert_eq!(page.state.tunnels.live_count(), 0);
     }
 
     #[tokio::test]

@@ -84,6 +84,12 @@ impl Rig {
             "specs":[{"bind_addr":"127.0.0.1", "desktop_port":0, "devserver_port":3000}]})
     }
 
+    fn tunnel_group(&self) -> Value {
+        json!({"type":"tunnel", "session_id":self.caller.id(), "window_id":"window", "proto":"tcp",
+            "specs":[{"bind_addr":"127.0.0.1", "desktop_port":0, "devserver_port":3000},
+                     {"bind_addr":"127.0.0.1", "desktop_port":0, "devserver_port":3001}]})
+    }
+
     async fn frame(&mut self, command: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -263,6 +269,7 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
         "eof-ready",
         "desktop-gone",
         "refused",
+        "group-left",
         "timeout",
         "drop",
     ] {
@@ -270,7 +277,12 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
         let fake = Arc::new(FakeHost::new(0));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
         rig.ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
-        let (task, mut client) = rig.start(rig.tunnel()).await;
+        let request = if outcome == "group-left" {
+            rig.tunnel_group()
+        } else {
+            rig.tunnel()
+        };
+        let (task, mut client) = rig.start(request).await;
         let frame = rig.frame("tunnel_open").await;
         assert!(
             rig.records().await.is_empty(),
@@ -291,6 +303,32 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
                 assert!(attach.report(chan_revtunnel::server::ReadyReport::Failed {
                     message: "untrusted\x1b\nmessage".into()
                 }));
+                // The app's close follows its refusal at once, and both are
+                // waiting when the command wakes: the refusal's reason is
+                // still what `cs` reads.
+                drop(attach);
+                match Rig::response(&mut client).await {
+                    ControlResponse::Error { message } => assert!(
+                        message.starts_with("the app refused the tunnel"),
+                        "{message}"
+                    ),
+                    other => panic!("expected the refusal, got {other:?}"),
+                }
+            }
+            "group-left" => {
+                let second = rig.frame("tunnel_open").await;
+                assert_ne!(second["tunnel_id"], frame["tunnel_id"]);
+                let attach = fake.tunnels.attach_control(id).unwrap();
+                assert!(attach.report(chan_revtunnel::server::ReadyReport::Ready {
+                    bound: "127.0.0.1:4567".into()
+                }));
+                drop(attach);
+                match Rig::response(&mut client).await {
+                    ControlResponse::Error { message } => {
+                        assert!(message.contains("before the others answered"), "{message}")
+                    }
+                    other => panic!("expected the group to fail, got {other:?}"),
+                }
             }
             _ => {
                 let attach = fake.tunnels.attach_control(id).unwrap();
@@ -327,7 +365,10 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
             task.await.unwrap();
         }
         let rows = rig.records().await;
-        if matches!(outcome, "desktop-gone" | "refused" | "timeout") {
+        if matches!(
+            outcome,
+            "desktop-gone" | "refused" | "group-left" | "timeout"
+        ) {
             assert_eq!(rows.len(), 1, "tunnel error retained: {outcome}");
             assert_eq!(rows[0]["state"], "error");
             assert_eq!(

@@ -12,8 +12,11 @@
 //!    every app showing the window (the one desktop process whose webview it
 //!    is, and any phone app showing it) gets the trigger, and the first to
 //!    dial the control socket back takes the tunnel; a later dial is answered
-//!    409, and one after the tunnel has ended 404. The phone apps wait before
-//!    they answer, so a desktop showing the window normally answers first.
+//!    409, and one after the tunnel has ended 404. A socket that leaves before
+//!    its first frame leaves the tunnel to the next app that dials; once an
+//!    app has answered, its leaving ends the tunnel. The phone apps wait
+//!    before they answer, so a desktop showing the window normally answers
+//!    first.
 //! 2. CONTROL (one WebSocket per tunnel, desktop-dialed). Its first frame is
 //!    the acknowledgement `cs` is blocked on: [`ControlFrame::Ready`] with the
 //!    bound address, or [`ControlFrame::Failed`] with the reason. Afterwards
@@ -33,7 +36,13 @@
 //!    direct leg. The devserver dials `127.0.0.1:{devserver_port}` when the
 //!    socket opens and splices.
 //!
-//! Both WebSocket paths live under `/api/library/*` deliberately:
+//! A plain GET of [`STATE_PATH`] reads where a tunnel stands
+//! ([`TunnelState`]). A gateway answers a WebSocket upgrade itself and closes
+//! on any devserver refusal, so the 409 and 404 above reach only a direct
+//! dial; the phone apps ask the state after their wait instead, and leave a
+//! tunnel another app holds, or one that has ended, before they bind.
+//!
+//! All three paths live under `/api/library/*` deliberately:
 //! `/api/devserver/*` is 404'd by the gateway on the public wildcard, so a
 //! control surface there could never work for a gateway-attached desktop.
 
@@ -47,7 +56,14 @@ pub const CONTROL_PATH: &str = "/api/library/tunnel/control";
 /// Per-connection data socket. Query: `?tunnel=<id>&conn=<id>`.
 pub const CONN_PATH: &str = "/api/library/tunnel/conn";
 
-/// Query parameter naming the tunnel on both paths.
+/// Where a tunnel stands, asked with a plain GET. Query: `?tunnel=<id>`.
+/// Answered `200` with a [`StateAnswer`]: a gateway relays a plain answer as
+/// it is, while it answers a WebSocket upgrade itself, so an app reached
+/// through one learns here, and not from a control dial, that another app
+/// holds the tunnel or that it has ended.
+pub const STATE_PATH: &str = "/api/library/tunnel/state";
+
+/// Query parameter naming the tunnel on each path.
 pub const TUNNEL_PARAM: &str = "tunnel";
 
 /// Query parameter naming one accepted connection on [`CONN_PATH`].
@@ -76,6 +92,26 @@ pub const READY_TIMEOUT_SECS: u64 = 10;
 /// doubles as the receive cap: anything larger means a peer that is not
 /// speaking this protocol.
 pub const MAX_DATA_FRAME_BYTES: usize = 64 * 1024;
+
+/// Where a tunnel stands, as [`STATE_PATH`] answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelState {
+    /// Registered, no control socket is attached and no app has answered:
+    /// an app may answer.
+    Waiting,
+    /// A control socket is attached: an app has dialed back and holds it.
+    Held,
+    /// Not registered (never was, or its `cs tunnel` has ended), or the app
+    /// that answered has left.
+    Ended,
+}
+
+/// The body of a [`STATE_PATH`] answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateAnswer {
+    pub state: TunnelState,
+}
 
 /// The `tunnel_open` window_command payload: the trigger the SPA hands to its
 /// native host. It carries everything the desktop needs to act without a

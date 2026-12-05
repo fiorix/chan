@@ -34,12 +34,14 @@
 //!
 //! ## A dropped control socket is fatal, which the gateway path outgrows
 //!
-//! Losing the control socket fails the blocked `cs tunnel` immediately. That
-//! matches a directly attached desktop, where the socket drops only if the
-//! desktop really went away. It does not match a gateway-attached one: those
-//! browser sessions expire absolutely (an hour at most) and are revocable, and
-//! the proxy force-closes bridged WebSockets on both, so a long-lived gateway
-//! tunnel dies mid-flight through no fault of either end.
+//! Losing the control socket of the app that answered fails the blocked
+//! `cs tunnel` immediately (one that leaves before it answers leaves the
+//! tunnel to the next app that dials). That matches a directly attached
+//! desktop, where the socket drops only if the desktop really went away. It
+//! does not match a gateway-attached one: those browser sessions expire
+//! absolutely (an hour at most) and are revocable, and the proxy force-closes
+//! bridged WebSockets on both, so a long-lived gateway tunnel dies mid-flight
+//! through no fault of either end.
 //!
 //! TODO: hold a registration through a grace window instead of failing at
 //! once, and let the desktop redial by tunnel id to resume it. That makes the
@@ -68,8 +70,9 @@ struct Entry {
     devserver_port: u16,
     /// Fires once, when the desktop's control socket sends its first frame.
     ready_tx: Option<oneshot::Sender<ReadyReport>>,
-    /// Fires when a control socket that had attached goes away, so a blocked
-    /// `cs tunnel` learns its desktop died instead of hanging.
+    /// Fires when the control socket that answered goes away, so a blocked
+    /// `cs tunnel` learns its app died instead of hanging. One that leaves
+    /// before its first frame leaves the tunnel to the next app that dials.
     gone_tx: Option<oneshot::Sender<()>>,
     /// Set when the registration is dropped: the control socket observes this
     /// and sends a `Close` frame before hanging up.
@@ -95,7 +98,7 @@ pub struct Registration {
     pub tunnel_id: String,
     /// Resolves when the desktop answers the trigger.
     pub ready: oneshot::Receiver<ReadyReport>,
-    /// Resolves if an attached desktop later disappears.
+    /// Resolves if the app that answered later disappears.
     pub desktop_gone: oneshot::Receiver<()>,
     registry: Arc<TunnelRegistry>,
 }
@@ -144,7 +147,8 @@ impl Drop for ControlAttach {
 /// route turns into HTTP statuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
-    /// No such tunnel: never registered, or its `cs tunnel` already ended.
+    /// No such tunnel: never registered, its `cs tunnel` already ended, or
+    /// the app that answered it has left.
     Unknown,
     /// A control socket is already attached to this tunnel.
     AlreadyAttached,
@@ -262,6 +266,10 @@ impl TunnelRegistry {
         if entry.control_attached {
             return Err(AttachError::AlreadyAttached);
         }
+        // An app answered and has left: the tunnel is over, as `state` says.
+        if entry.ready_tx.is_none() {
+            return Err(AttachError::Unknown);
+        }
         entry.control_attached = true;
         Ok(ControlAttach {
             tunnel_id: tunnel_id.to_string(),
@@ -281,6 +289,19 @@ impl TunnelRegistry {
             return Err(AttachError::NotLive);
         }
         Ok(entry.devserver_port)
+    }
+
+    /// Where `tunnel_id` stands, as [`crate::wire::STATE_PATH`] answers it.
+    pub fn state(&self, tunnel_id: &str) -> crate::wire::TunnelState {
+        let map = self.inner.lock().expect("tunnel registry poisoned");
+        match map.get(tunnel_id) {
+            None => crate::wire::TunnelState::Ended,
+            Some(entry) if entry.control_attached => crate::wire::TunnelState::Held,
+            // A control socket reported its first frame and has left: no app
+            // can answer any more, and the tunnel is on its way out.
+            Some(entry) if entry.ready_tx.is_none() => crate::wire::TunnelState::Ended,
+            Some(_) => crate::wire::TunnelState::Waiting,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -314,7 +335,7 @@ impl TunnelRegistry {
         entry.control_attached = false;
         entry.live = false;
         entry.metrics = None;
-        if notify_gone {
+        if notify_gone && entry.ready_tx.is_none() {
             if let Some(tx) = entry.gone_tx.take() {
                 let _ = tx.send(());
             }
@@ -347,6 +368,53 @@ mod tests {
 
     fn spec() -> TunnelSpec {
         parse_spec("8080:3000", Proto::Tcp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tunnels_state_follows_its_registration_and_its_control_socket() {
+        use crate::wire::TunnelState;
+        let registry = TunnelRegistry::new();
+        assert_eq!(registry.state("tun-1"), TunnelState::Ended);
+        let registration = registry.register("tun-1", &spec());
+        assert_eq!(registry.state("tun-1"), TunnelState::Waiting);
+        let _attach = registry.attach_control("tun-1").unwrap();
+        assert_eq!(registry.state("tun-1"), TunnelState::Held);
+        drop(registration);
+        assert_eq!(registry.state("tun-1"), TunnelState::Ended);
+
+        // A control socket that leaves before its first frame leaves the
+        // tunnel to the next app; one that has answered leaves it ended.
+        let _registration = registry.register("tun-2", &spec());
+        drop(registry.attach_control("tun-2").unwrap());
+        assert_eq!(registry.state("tun-2"), TunnelState::Waiting);
+        let attach = registry.attach_control("tun-2").unwrap();
+        assert!(attach.report(ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into()
+        }));
+        assert_eq!(registry.state("tun-2"), TunnelState::Held);
+        drop(attach);
+        assert_eq!(registry.state("tun-2"), TunnelState::Ended);
+    }
+
+    #[tokio::test]
+    async fn only_the_app_that_answered_ends_a_tunnel_by_leaving() {
+        let registry = TunnelRegistry::new();
+        let mut registration = registry.register("tun-2", &spec());
+        drop(registry.attach_control("tun-2").unwrap());
+        assert!(
+            registration.desktop_gone.try_recv().is_err(),
+            "a socket that never answered ended the tunnel"
+        );
+        let attach = registry.attach_control("tun-2").unwrap();
+        assert!(attach.report(ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into()
+        }));
+        drop(attach);
+        assert!(registration.desktop_gone.try_recv().is_ok());
+        assert!(matches!(
+            registry.attach_control("tun-2"),
+            Err(AttachError::Unknown)
+        ));
     }
 
     #[tokio::test]
@@ -412,7 +480,7 @@ mod tests {
         drop(attach);
 
         reg.desktop_gone.try_recv().expect("desktop-gone fired");
-        // The data path closes with it: a reconnecting desktop must re-report.
+        // The data path closes with it, and no app can dial back in.
         assert_eq!(registry.dial_port("tun-4"), Err(AttachError::NotLive));
     }
 
@@ -421,6 +489,10 @@ mod tests {
         let registry = TunnelRegistry::new();
         let mut reg = registry.register("tun-5", &spec());
         let attach = registry.attach_control("tun-5").unwrap();
+        // Answered first, so a plain drop would report the app as gone.
+        assert!(attach.report(ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into()
+        }));
         attach.detach_quietly();
         assert!(reg.desktop_gone.try_recv().is_err());
     }
@@ -446,6 +518,8 @@ mod tests {
         assert_eq!(registry.dial_port("tun-nope"), Err(AttachError::Unknown));
     }
 
+    /// Only a socket that never answered frees the slot; once an app has
+    /// answered, its leaving ends the tunnel.
     #[test]
     fn a_detached_control_socket_frees_the_slot_for_a_reconnect() {
         let registry = TunnelRegistry::new();

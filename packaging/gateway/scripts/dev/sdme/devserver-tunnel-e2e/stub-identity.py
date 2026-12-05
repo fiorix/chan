@@ -3,7 +3,8 @@
 
 The real proxy still verifies signed admission and entry credentials. This
 fixture owns only the omitted postgres-backed identity boundary: one exact PAT,
-one immutable devserver owner, and owner/grantee desktop callers. The browser
+one immutable devserver owner, owner/grantee desktop callers, and the owner's
+phone (a mobile entry). The browser
 share landing admits only the owner, the caller this fixture exercises there;
 real grantee browser access is covered by gateway-zone.sh sharedroot. The
 credential names the client, as identity's does.
@@ -32,6 +33,7 @@ TUNNEL_PAT = os.environ["STUB_TUNNEL_PAT"]
 INTERNAL_TOKEN = os.environ["STUB_IDENTITY_INTERNAL_TOKEN"]
 OWNER_PAT = os.environ["STUB_DESKTOP_OWNER_PAT"]
 GRANTEE_PAT = os.environ["STUB_DESKTOP_GRANTEE_PAT"]
+MOBILE_OWNER_PAT = os.environ["STUB_MOBILE_OWNER_PAT"]
 # Stand-in for the owner's identity browser session cookie.
 OWNER_BROWSER_SESSION = os.environ["STUB_BROWSER_OWNER_SESSION"]
 BROWSER_SESSION_COOKIE = "stub_identity_session"
@@ -105,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.validate_token(body)
         if self.path == "/desktop/v1/devserver/entry":
             return self.desktop_entry(body)
+        if self.path == "/mobile/v1/devserver/entry":
+            return self.mobile_entry(body)
         return self.json_response(404, {"error": "not found"})
 
     def validate_token(self, body: dict):
@@ -175,6 +179,16 @@ class Handler(BaseHTTPRequestHandler):
             subject = GRANTEE_USER_ID
         else:
             return self.json_response(401, {"error": "unauthorized"})
+        return self.app_entry(body, subject, "desktop")
+
+    def mobile_entry(self, body: dict):
+        """`POST /mobile/v1/devserver/entry`: the phone apps' entry, for
+        the owner's mobile token alone."""
+        if not hmac.compare_digest(bearer(self.headers), MOBILE_OWNER_PAT):
+            return self.json_response(401, {"error": "unauthorized"})
+        return self.app_entry(body, USER_ID, "mobile")
+
+    def app_entry(self, body: dict, subject: str, client: str):
         if body.get("owner_user_id") != USER_ID or body.get("devserver_id") != DEVSERVER_ID:
             return self.json_response(404, {"error": "not found", "reason": "access_denied"})
         next_path = body.get("path") or "/"
@@ -186,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.json_response(400, {"error": "invalid entry path"})
         try:
-            credential = self.mint_entry(subject, "desktop", next_path)
+            credential = self.mint_entry(subject, client, next_path)
         except Exception as error:
             sys.stderr.write(f"[stub-identity] entry mint failed: {error}\n")
             return self.json_response(503, {"error": "entry unavailable"})
