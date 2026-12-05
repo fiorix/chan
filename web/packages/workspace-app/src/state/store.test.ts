@@ -68,6 +68,7 @@ import * as mediaOpen from "./mediaOpen";
 import { fileTab } from "../__tests__/tabs";
 import { disposeUploadRequests, uploadRequestState } from "./uploadRequest.svelte";
 import { draftPath } from "../__tests__/drafts";
+import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
 
 describe("command upload activation", () => {
   afterEach(() => {
@@ -2034,3 +2035,74 @@ for (const standalone of [true, false]) {
     }
   });
 }
+
+// The phone apps carry the Tauri runtime but not the desktop's transfer
+// commands, so every transfer there takes the browser's path: the WebView
+// hands an `<a download>` to the app and raises its own picker for a file
+// input.
+describe("on a phone app", () => {
+  const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  let invoke: ReturnType<typeof vi.fn>;
+  const phone = window as unknown as { __TAURI__?: unknown };
+
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/?w=window-a");
+    invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_transfer_status") return null;
+      throw new Error(`${cmd} not allowed. Command not found`);
+    });
+    phone.__TAURI__ = { core: { invoke } };
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE);
+  });
+
+  afterEach(() => {
+    delete phone.__TAURI__;
+    resetHostVocabularyForTests();
+    disposeUploadRequests();
+    vi.restoreAllMocks();
+    document.querySelectorAll('input[type="file"]').forEach((input) => input.remove());
+    window.history.replaceState(null, "", "/");
+  });
+
+  async function settled(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  function nativeCalls(): string[] {
+    return invoke.mock.calls
+      .map(([cmd]) => cmd as string)
+      .filter((cmd) => cmd === "download_file_native" || cmd === "upload_files_native");
+  }
+
+  test("cs download hands the file to the WebView's own download", async () => {
+    const plain = vi.spyOn(fileOps, "downloadPath").mockImplementation(() => {});
+
+    onWatchEvent({ type: "window_command", window_id: "window-a", command: "download", path: "notes/a.md", is_dir: false, root: "workspace" });
+    await settled();
+
+    expect(plain.mock.calls).toEqual([["notes/a.md", false, "workspace"]]);
+    expect(nativeCalls()).toEqual([]);
+  });
+
+  test("cs upload asks with the Choose files card, whose input the WebView answers", async () => {
+    const click = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
+
+    onWatchEvent({ type: "window_command", window_id: "window-a", command: "upload", path: "notes", root: "workspace" });
+    await settled();
+
+    expect(uploadRequestState.pending?.path).toBe("notes");
+    expect(click, "no live activation, so the card waits for a tap").not.toHaveBeenCalled();
+    expect(nativeCalls()).toEqual([]);
+  });
+
+  test("the Files app's upload and replace pickers are file inputs", async () => {
+    const click = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
+
+    raiseUploadPicker("notes", "workspace");
+    raiseReplacePicker("notes/a.md");
+    await settled();
+
+    expect(click).toHaveBeenCalledTimes(2);
+    expect(nativeCalls()).toEqual([]);
+  });
+});

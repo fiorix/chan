@@ -155,6 +155,7 @@ import {
   writeClipboardText,
 } from "../api/desktop";
 import { closeCurrentLibraryWindow } from "../api/libraryCommand";
+import { hostRunsTransfer } from "../api/nativeVocabulary";
 import {
   base64ToBytes,
   hintClipboardError,
@@ -2096,9 +2097,9 @@ function isSurveyCloseReason(value: unknown): value is SurveyCloseReason {
   );
 }
 
-/// Open the Files app's gesture-driven picker. Native windows stream paths through Rust; browser selections use the shared transfer queue.
+/// Open the Files app's gesture-driven picker. chan-desktop streams paths through Rust; a browser's or a phone app's selection uses the shared transfer queue.
 export function raiseUploadPicker(destDir: string, root?: TransferRoot, filesApp = true): void {
-  if (isTauriDesktop()) {
+  if (hostRunsTransfer("upload_files_native")) {
     void raiseDesktopUploadPicker(destDir, root, filesApp);
     return;
   }
@@ -2123,7 +2124,7 @@ export function raiseUploadPicker(destDir: string, root?: TransferRoot, filesApp
 }
 
 export function raiseReplacePicker(targetPath: string): void {
-  if (isTauriDesktop()) {
+  if (hostRunsTransfer("upload_files_native")) {
     void raiseDesktopReplacePicker(targetPath);
     return;
   }
@@ -2437,7 +2438,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     return;
   }
   if (frame.command === "upload" && typeof frame.path === "string") {
-    if (isTauriDesktop()) raiseUploadPicker(frame.path, frame.root, false);
+    if (hostRunsTransfer("upload_files_native")) raiseUploadPicker(frame.path, frame.root, false);
     else requestUpload(frame.path, frame.root, (path, files, root) => {
       void fileOps.uploadFilesTo(path, files, root);
     });
@@ -7185,7 +7186,8 @@ export const fileOps = {
   },
   /// Inspector Download action. In the browser the native download
   /// manager handles progress + the Downloads folder + reveal, so we
-  /// keep the `<a download>` path. chan-desktop's webview has no such
+  /// keep the `<a download>` path, which a phone app's WebView hands to
+  /// the app. chan-desktop's webview has no such
   /// manager, so on desktop we route through `runDesktopDownload`
   /// (api/desktop.ts): Rust streams the authenticated response to the
   /// Downloads folder while the SPA polls bounded native progress,
@@ -7193,7 +7195,7 @@ export const fileOps = {
   /// Fire-and-forget: the transfer model carries progress / error /
   /// savedPath so callers don't await.
   downloadPathWithProgress(path: string, isDir: boolean, root?: TransferRoot): void {
-    if (isTauriDesktop()) {
+    if (hostRunsTransfer("download_file_native")) {
       const url = new URL(
         api.downloadUrl(path, root),
         window.location.href,

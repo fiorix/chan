@@ -14,7 +14,7 @@
 //   build predating the advertisement it is the only mechanism there will
 //   ever be.
 
-import { isTauriDesktop, readNativeVocabulary } from "./desktop";
+import { isTauriDesktop, isTauriMobileApp, readNativeVocabulary } from "./desktop";
 
 /// Whether a rejected invoke was the app's ACL withholding the command rather
 /// than a command that ran and failed.
@@ -56,6 +56,25 @@ export async function hostVocabulary(): Promise<ReadonlySet<string> | null> {
 
 export function peekHostVocabulary(): ReadonlySet<string> | null {
   return cached;
+}
+
+/// A native file transfer the page can hand to the app.
+export type NativeTransfer = "download_file_native" | "upload_files_native";
+
+/// Whether the app runs `command` for the page: chan-desktop does, with its
+/// own picker and its own HTTP client. The phone apps carry the Tauri runtime
+/// without these commands, so a transfer there takes the browser's path: a
+/// file input the WebView answers with its own picker, and an `<a download>`
+/// the WebView hands to the app. A vocabulary the page has read decides on
+/// any host; before then, or from an app that cannot say, a phone app takes
+/// the browser's path and the desktop its native one, so a desktop older than
+/// the query keeps its transfers. Synchronous, so a tap's user activation
+/// still holds when the file input opens.
+export function hostRunsTransfer(command: NativeTransfer): boolean {
+  if (!isTauriDesktop()) return false;
+  const vocabulary = peekHostVocabulary();
+  if (vocabulary) return vocabulary.has(command);
+  return !isTauriMobileApp();
 }
 
 export function resetHostVocabularyForTests(): void {
