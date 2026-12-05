@@ -298,7 +298,7 @@ fn perform_metadata_import_with(
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(MetadataImportError::Busy);
     }
-    close_workspace_sessions(state, &workspace_strong, "import");
+    close_workspace_sessions(state, &workspace_strong, "import", false);
     let released = Arc::downgrade(&workspace_strong);
     let lock_dir = workspace_strong.paths().lock.clone();
     drop(workspace_strong);
@@ -709,16 +709,48 @@ pub(super) fn another_processes_lock(
     lock
 }
 
+/// Refuses every push to the document and drawing sessions while it lives,
+/// for a storage reset's span: with the cell's write guard, which keeps out
+/// every HTTP write and the flusher and reconciler, nothing changes a session
+/// between the reset's flush check and its close. A refused push closes its
+/// socket with the `resetting` reason, which a page takes as transient: it
+/// redials and sends the edit again once the reset has ended.
+pub(super) struct EditorFreeze<'a> {
+    state: &'a AppState,
+}
+
+impl<'a> EditorFreeze<'a> {
+    pub(super) fn new(state: &'a AppState) -> Self {
+        state.doc_sessions.set_frozen(true);
+        state.scene_sessions.set_frozen(true);
+        Self { state }
+    }
+}
+
+impl Drop for EditorFreeze<'_> {
+    fn drop(&mut self) {
+        self.state.doc_sessions.set_frozen(false);
+        self.state.scene_sessions.set_frozen(false);
+    }
+}
+
 /// Run only after the old workspace has drained, while its cell write guard
 /// still excludes new handlers. These callers run on the blocking pool; the
 /// flush futures use the retained workspace directly and never read the cell.
 /// The sessions stay closed when the caller then answers busy, whether
 /// [`held_past_release`] found the workspace still held or chan-workspace
 /// refused the operation over a lock still held.
+///
+/// With `keep_unwritten` (a reset that wipes the records), the closing
+/// flush runs with every session still open, and text it cannot write
+/// closes nothing: every session stays in its registry and every terminal
+/// open, and the paths of that text are returned for the caller to refuse
+/// on.
 pub(super) fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
+    keep_unwritten: bool,
 ) -> Vec<String> {
     #[cfg(all(test, unix))]
     {
@@ -731,6 +763,12 @@ pub(super) fn close_workspace_sessions(
             gate.release
                 .recv_timeout(TEST_SESSION_CLOSE_GATE_GUARD)
                 .expect("session-close test gate was not released");
+        }
+    }
+    if keep_unwritten {
+        let unwritten = flush_workspace_sessions(state, workspace);
+        if !unwritten.is_empty() {
+            return unwritten;
         }
     }
     let unwritten = futures::executor::block_on(async {
@@ -752,10 +790,7 @@ pub(super) fn close_workspace_sessions(
 
 /// Flush every document and drawing session of `workspace`, closing none,
 /// and return the paths whose text is still not on disk. Blocking.
-pub(super) fn flush_workspace_sessions(
-    state: &AppState,
-    workspace: &Arc<Workspace>,
-) -> Vec<String> {
+fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
     futures::executor::block_on(async {
         let mut unwritten = state
             .doc_sessions

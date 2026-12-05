@@ -23,8 +23,8 @@ use crate::routes::run_blocking;
 use crate::state::AppState;
 
 use super::metadata::{
-    close_workspace_sessions, flush_workspace_sessions, held_past_release, install_workspace_cell,
-    lock_still_held, reopen_released, restore_busy_workspace, workspace_search_aggression, Release,
+    close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
+    reopen_released, restore_busy_workspace, workspace_search_aggression, EditorFreeze, Release,
     WorkspaceCellInstallError,
 };
 
@@ -291,24 +291,18 @@ fn perform_reset_with(
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(ResetError::Busy);
     }
-    // An Everything reset wipes the recovery records. Every document and
-    // drawing is flushed first, and one whose text still did not reach its
-    // file (a failed write, an unresolved conflict) refuses the reset with
-    // nothing closed: no session, no terminal, the cell as it was.
-    let wipes_records = matches!(mode, ResetMode::Everything);
-    if wipes_records {
-        let unwritten = flush_workspace_sessions(state, &workspace_strong);
-        if !unwritten.is_empty() {
-            restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
-            return Err(ResetError::Unwritten(unwritten));
-        }
-    }
+    // From here to the end no push changes a document or a drawing: what the
+    // closing flush below finds written stays written through the close.
+    let _frozen = EditorFreeze::new(state);
     // Admission succeeded. Flush dirty authorities against the old workspace
-    // and close sessions before releasing its writer lock. A text an edit
-    // made after the flush above that the close could not write refuses the
-    // wipe too: its record stays, and the workspace is reinstalled, which
-    // loads it again.
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset");
+    // and close sessions before releasing its writer lock. An Everything
+    // reset wipes the recovery records, so its flush runs with every session
+    // open, and text it cannot write (a failed write, an unresolved
+    // conflict) refuses the reset with nothing closed: the sessions keep
+    // their text and their records, the terminals stay open, and the cell is
+    // restored.
+    let wipes_records = matches!(mode, ResetMode::Everything);
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", wipes_records);
     if wipes_records && !unwritten.is_empty() {
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(ResetError::Unwritten(unwritten));
@@ -1789,12 +1783,79 @@ mod tests {
         }));
     }
 
-    /// An edit that lands after the reset's first flush, and that the close
-    /// cannot write, refuses the wipe too: its record stays, and the
-    /// reinstalled workspace loads it again.
+    /// A page's push during an Everything reset, here as it reaches its
+    /// close, is refused, for a document and a drawing alike: nothing enters
+    /// the sessions the closing flush finds written, so the close loses
+    /// nothing, and the page keeps its edit to send again after the reset.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_everything_reset_whose_closing_flush_fails_keeps_the_record() {
+    async fn a_push_during_an_everything_reset_is_refused() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("live.excalidraw", board).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "live.excalidraw", "window")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        drop(workspace);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let resetting = {
+            let state = state.clone();
+            tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
+        };
+        at_close.await.unwrap();
+        let pushed = doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+            }],
+        );
+        let drawn = canvas.push(
+            vec![serde_json::json!({
+                "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                "index": "a1", "isDeleted": false,
+            })],
+            None,
+            None,
+        );
+        let held = (
+            doc.session().http_read_view().content,
+            canvas.session().http_read_view().authority_version,
+        );
+        release.send(()).unwrap();
+        let (status, body) = resetting.await.unwrap();
+        assert_eq!(
+            (pushed.is_err(), drawn.is_err(), held),
+            (true, true, ("one".to_string(), 0)),
+            "the pushes answered {pushed:?} and {drawn:?}"
+        );
+        // Nothing unwritten: the reset is not refused for text.
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+    }
+
+    /// Text a session holds unwritten when the reset closes (set on the
+    /// session here, past the freeze no page's push gets through), with a
+    /// closing flush that cannot write it, refuses the reset with nothing
+    /// changed: the same session in its registry, open, with its text; the
+    /// terminals open; its record on disk.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_whose_closing_flush_fails_changes_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let test = reset_test_state();
         let state = test.state.clone();
@@ -1809,7 +1870,12 @@ mod tests {
             let _ = doc.take_frames();
             doc
         };
+        let terminal = terminal(&state);
         let file = workspace.root().join("live.md");
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/live.md.json");
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -1819,26 +1885,31 @@ mod tests {
             tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
         };
         at_close.await.unwrap();
-        doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
-            }],
-        )
-        .unwrap();
+        doc.session().apply_replace("c1", "oneY").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
         release.send(()).unwrap();
         let (status, body) = resetting.await.unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["paths"], serde_json::json!(["live.md"]));
-        let recovered = state
+        let kept = state
             .doc_sessions
             .get("live.md")
-            .expect("the reinstalled workspace loaded the record");
-        assert_eq!(recovered.http_read_view().content, "oneY");
+            .expect("the session is still in its registry");
+        assert_eq!(
+            (
+                Arc::ptr_eq(&kept, doc.session()),
+                kept.http_read_view().content.as_str(),
+                state
+                    .terminal_sessions
+                    .roster()
+                    .iter()
+                    .any(|entry| entry.id == terminal.id()),
+                record.is_file(),
+            ),
+            (true, "oneY", true, true),
+            "(same session, its text, terminal open, record on disk)"
+        );
     }
 
     /// An open document socket does not hold the workspace past its attach,

@@ -424,6 +424,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Scene(SceneError::TooLarge { .. }) => "doc-too-large",
         PushError::Scene(SceneError::Invalid(_)) => "bad-scene",
         PushError::Closed => "session-closed",
+        PushError::Resetting => "resetting",
     }
 }
 
@@ -741,6 +742,7 @@ mod tests {
             "bad-scene"
         );
         assert_eq!(push_error_reason(&PushError::Closed), "session-closed");
+        assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
     }
 
     // ---- the socket's message limit, over a real route --------------------

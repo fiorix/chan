@@ -180,6 +180,8 @@ pub struct DocRegistry {
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
+    /// Set for a storage reset's span: every push is refused while it is.
+    frozen: AtomicBool,
     /// The tenant's per-path locks, shared with the drawing registry and
     /// the disk path of the files route.
     path_locks: Arc<PathLocks>,
@@ -486,6 +488,11 @@ pub enum PushError {
     /// is bound to: its base version was read from another object.
     #[error("the push names another session object")]
     WrongEpoch,
+    /// A storage reset is under way: the registry takes no edit until it
+    /// ends, so nothing enters between its flush check and its close. The
+    /// page keeps the edit and sends it again once it can attach.
+    #[error("the workspace is being reset; the edit was not applied and is sent again later")]
+    Resetting,
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -1804,6 +1811,8 @@ impl DocSession {
         st.write_budget = TEXT_WRITE_LIMIT;
         st.session_state = SessionState::Removed;
         st.flush_now = false;
+        // Nothing to write is left, so no write is failing.
+        st.clear_flush_failures();
         st.fan(&serialize(&ServerFrame::Removed));
     }
 
@@ -2142,6 +2151,9 @@ impl DocAttachHandle {
         if self.session.closed.load(Ordering::Relaxed) {
             return Err(PushError::Closed);
         }
+        if self.registry.frozen.load(Ordering::SeqCst) {
+            return Err(PushError::Resetting);
+        }
         if epoch.is_some_and(|named| named != self.session.epoch) {
             return Err(PushError::WrongEpoch);
         }
@@ -2357,6 +2369,7 @@ impl DocRegistry {
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
+            frozen: AtomicBool::new(false),
             path_locks,
             notices: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2389,6 +2402,13 @@ impl DocRegistry {
     /// The per-path locks this registry builds sessions under.
     pub(crate) fn path_locks(&self) -> &Arc<PathLocks> {
         &self.path_locks
+    }
+
+    /// Refuse every push from now on, or take pushes again. A push reads the
+    /// flag under its session's state lock, so once this returns, a flush
+    /// that takes that lock has seen every push that will land.
+    pub(crate) fn set_frozen(&self, frozen: bool) {
+        self.frozen.store(frozen, Ordering::SeqCst);
     }
 
     /// What the open-time loads recovered as a conflict or a draft, while
@@ -8326,6 +8346,25 @@ mod tests {
             Some(json!("removed")),
             "{resumed:?}"
         );
+    }
+
+    /// A session that turns removed holds no text the file lacks, so no
+    /// write of it can be failing: an attach hears `removed`, never a flush
+    /// error left from before. The clean state beside a kept error is set
+    /// here directly.
+    #[tokio::test]
+    async fn a_removed_session_keeps_no_flush_error() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        {
+            let mut st = handle.session().lock_state();
+            st.flush_failures = 1;
+            st.last_flush_error = Some("disk full".into());
+        }
+        handle.session().mark_removed();
+        let (_late, mut late_frames) = attach(&fx, "a.md", "w2", None).await;
+        assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
     }
 
     /// A first attach refuses a document whose recovery record could not be

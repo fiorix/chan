@@ -112,6 +112,8 @@ pub struct SceneRegistry {
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
+    /// Set for a storage reset's span: every push is refused while it is.
+    frozen: AtomicBool,
     /// The tenant's per-path locks, shared with the document registry and
     /// the disk path of the files route.
     path_locks: Arc<PathLocks>,
@@ -307,6 +309,9 @@ pub enum PushError {
     Scene(#[from] SceneError),
     #[error("session closed")]
     Closed,
+    /// A storage reset is under way (see the document registry's).
+    #[error("the workspace is being reset; the edit was not applied and is sent again later")]
+    Resetting,
 }
 
 fn now_unix_millis() -> i64 {
@@ -1185,6 +1190,8 @@ impl SceneSession {
         st.write_budget = TEXT_WRITE_LIMIT;
         st.session_state = SessionState::Removed;
         st.flush_now = false;
+        // Nothing to write is left, so no write is failing.
+        st.clear_flush_failures();
         st.fan(&serialize(&ServerFrame::Removed));
     }
 
@@ -1432,6 +1439,9 @@ impl SceneAttachHandle {
         if self.session.closed.load(Ordering::Relaxed) {
             return Err(PushError::Closed);
         }
+        if self.registry.frozen.load(Ordering::SeqCst) {
+            return Err(PushError::Resetting);
+        }
         let write_budget = st.write_budget;
         let applied = st
             .scene
@@ -1526,9 +1536,16 @@ impl SceneRegistry {
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
+            frozen: AtomicBool::new(false),
             path_locks,
             notices: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Refuse every push from now on, or take pushes again; as the document
+    /// registry's.
+    pub(crate) fn set_frozen(&self, frozen: bool) {
+        self.frozen.store(frozen, Ordering::SeqCst);
     }
 
     /// What the open-time loads recovered as a conflict or a draft, while
@@ -5050,6 +5067,194 @@ mod tests {
         handle.session().mark_removed();
         let (_late, mut late_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
+    }
+
+    /// As a removed document session, a removed drawing session keeps no
+    /// flush error from before.
+    #[tokio::test]
+    async fn a_removed_scene_keeps_no_flush_error() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let (handle, mut frames) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut frames);
+        {
+            let mut st = handle.session().lock_state();
+            st.flush_failures = 1;
+            st.last_flush_error = Some("disk full".into());
+        }
+        handle.session().mark_removed();
+        let (_late, mut late_frames) = attach(&fx, "b.excalidraw", "w2").await;
+        assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
+    }
+
+    // ---- what the document side pins, for drawings ------------------------
+
+    /// A storage reset or a shutdown flushes each drawing once, then closes
+    /// it; when that write fails the canvas hears it before `closed`.
+    #[tokio::test]
+    async fn a_close_whose_only_scene_flush_fails_tells_the_canvas_before_closed() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let (handle, mut frames) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut frames);
+        handle
+            .push(vec![elem("x", 1, 5, "a1")], None, None)
+            .unwrap();
+        drain(&mut frames);
+        handle.session().test_fail_after_preflight();
+        let unwritten = fx
+            .registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        let seen = drain(&mut frames);
+        let kinds: Vec<&str> = seen
+            .iter()
+            .map(|frame| {
+                if frame["error"].is_string() {
+                    "flush-error"
+                } else {
+                    frame["type"].as_str().unwrap_or("?")
+                }
+            })
+            .collect();
+        assert_eq!(kinds, vec!["flush-error", "closed"], "{seen:?}");
+        assert_ne!(
+            seen[0]["error"], CLOSED_UNWRITTEN_ERROR,
+            "the error is the flush's own"
+        );
+        assert_eq!(unwritten, vec!["b.excalidraw".to_string()]);
+    }
+
+    /// A shutdown that finds the workspace cell gone flushes nothing; a
+    /// drawing holding changes the file lacks says so before `closed`.
+    #[tokio::test]
+    async fn a_close_with_no_workspace_tells_of_an_unwritten_scene_before_closed() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("a.excalidraw", &seed), ("b.excalidraw", &seed)]);
+        let (dirty, mut dirty_frames) = attach(&fx, "a.excalidraw", "w1").await;
+        let (_clean, mut clean_frames) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut dirty_frames);
+        drain(&mut clean_frames);
+        dirty.push(vec![elem("x", 1, 5, "a1")], None, None).unwrap();
+        drain(&mut dirty_frames);
+        let unwritten = fx
+            .registry
+            .close_all("shutdown", None, &fx.self_writes)
+            .await;
+        assert_eq!(unwritten, vec!["a.excalidraw".to_string()]);
+        let seen = drain(&mut dirty_frames);
+        assert_eq!(types(&seen), vec!["flush", "closed"], "{seen:?}");
+        assert!(seen[0]["error"].is_string());
+        assert_eq!(types(&drain(&mut clean_frames)), vec!["closed"]);
+    }
+
+    #[tokio::test]
+    async fn scene_flush_all_names_the_paths_whose_scene_is_not_written() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("a.excalidraw", &seed), ("b.excalidraw", &seed)]);
+        let (dirty, _frames) = attach(&fx, "a.excalidraw", "w1").await;
+        dirty.push(vec![elem("y", 1, 5, "a2")], None, None).unwrap();
+        let (conflicted, _conflict_frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let disk = body(json!([elem("z", 1, 1, "a1")]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        conflicted.session().test_force_conflict(disk, &stat);
+        assert_eq!(
+            fx.registry.flush_all(&fx.workspace, &fx.self_writes).await,
+            vec!["b.excalidraw".to_string()],
+            "the dirty one is written; the conflict is not"
+        );
+        let written = Scene::parse(&fx.workspace.read_text("a.excalidraw").unwrap()).unwrap();
+        assert!(written.element("y").is_some());
+        assert_eq!(fx.registry.sessions_snapshot().len(), 2, "nothing closed");
+    }
+
+    #[tokio::test]
+    async fn the_open_sweeps_clean_removed_and_skipped_scene_records() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("clean.excalidraw", &seed), ("removed.excalidraw", &seed)]);
+        let store = fx.workspace.editor_sessions().unwrap();
+        let write = |path: &str, json: Value| {
+            store
+                .write_atomic_stream(
+                    &format!("v1/scenes/{path}.json"),
+                    chan_workspace::AtomicWriteKind::Bytes,
+                    |sink| sink.write_chunk(json.to_string().as_bytes()),
+                )
+                .unwrap();
+        };
+        let record = |path: &str, state: Value| {
+            json!({
+                "format": 1, "kind": "scene", "path": path,
+                "authority": seed, "authority_version": 0, "write_budget": 1024,
+                "flushed_mtime_ns": null,
+                "baseline": {"content": seed, "content_hash": content_hash(&seed),
+                              "mtime_ns": null, "authority_version": 0},
+                "lifecycle": state,
+            })
+        };
+        write(
+            "clean.excalidraw",
+            record("clean.excalidraw", json!({"state": "clean"})),
+        );
+        write(
+            "removed.excalidraw",
+            record("removed.excalidraw", json!({"state": "removed"})),
+        );
+        write(
+            "skipped.excalidraw",
+            json!({"format": 1, "kind": "scene", "path": "skipped.excalidraw", "skipped": true}),
+        );
+        write("corrupt.excalidraw", json!({"not": "a record"}));
+
+        let registry = Arc::new(SceneRegistry::new());
+        load_on_blocking(&registry, &fx.workspace).await;
+        assert!(registry.sessions_snapshot().is_empty());
+        assert_eq!(
+            recovery::list(&fx.workspace, RecoveryKind::Scene).unwrap(),
+            vec!["corrupt.excalidraw".to_string()],
+            "settled records are swept; one the reader cannot use is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_open_skips_a_drawing_that_already_has_a_session() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        handle
+            .push(vec![elem("x", 1, 5, "a1")], None, None)
+            .unwrap();
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        let live = Arc::clone(handle.session());
+        load_on_blocking(&fx.registry, &fx.workspace).await;
+        assert!(Arc::ptr_eq(
+            &live,
+            &fx.registry.get("b.excalidraw").unwrap()
+        ));
+    }
+
+    /// The open-time load holds each drawing's path lock, as an attach does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_open_loads_a_scene_record_under_its_paths_lock() {
+        let seed = body(json!([]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 1, 5, "a1")).await;
+        let restarted = Arc::new(SceneRegistry::new());
+        let held = restarted.path_locks.lock("b.excalidraw").await;
+        let loader = {
+            let restarted = Arc::clone(&restarted);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::task::spawn_blocking(move || restarted.load_recoveries(&workspace))
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            restarted.get("b.excalidraw").is_none(),
+            "nothing is loaded while the path's lock is held"
+        );
+        drop(held);
+        loader.await.unwrap();
+        assert!(restarted.get("b.excalidraw").is_some());
     }
 
     // ---- what the open-time load keeps ------------------------------------

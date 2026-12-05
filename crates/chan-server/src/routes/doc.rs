@@ -443,6 +443,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Apply(_) => "bad-changeset",
         PushError::Closed => "session-closed",
         PushError::WrongEpoch => "wrong-epoch",
+        PushError::Resetting => "resetting",
     }
 }
 
@@ -1009,6 +1010,7 @@ mod tests {
         assert_eq!(q.epoch, None, "a resume that names no object decodes");
         // The reason a refused push names on the wire.
         assert_eq!(push_error_reason(&PushError::WrongEpoch), "wrong-epoch");
+        assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
     }
 
     #[test]
