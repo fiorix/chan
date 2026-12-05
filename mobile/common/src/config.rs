@@ -387,7 +387,8 @@ fn tunnel_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    // Every port is kept, in order and once: the list never drops one.
+    // Every port in the launcher's range is kept, in order and once: the list
+    // never drops one. No other port can be the launcher's origin.
     let raw = serde_json::Value::deserialize(deserializer)?;
     let mut seen = std::collections::HashSet::new();
     Ok(raw
@@ -395,7 +396,7 @@ where
         .into_iter()
         .flatten()
         .filter_map(|item| item.as_u64().and_then(|port| u16::try_from(port).ok()))
-        .filter(|port| *port != 0 && seen.insert(*port))
+        .filter(|port| LAUNCHER_PORTS.contains(port) && seen.insert(*port))
         .collect())
 }
 
@@ -1857,6 +1858,8 @@ mod tests {
             serde_json::json!("bad"),
             serde_json::json!(70000),
             serde_json::json!(0),
+            // Below the launcher's range: never its origin, so not kept.
+            serde_json::json!(8080),
         ]);
         std::fs::write(
             &path,
