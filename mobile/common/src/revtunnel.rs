@@ -21,23 +21,29 @@
 //!   request that arrives while the app is suspended is refused.
 //! - Retiring a devserver's connection, which a Reconnect does too, closes
 //!   its tunnels ([`Tunnels::close_for`]), since each holds that
-//!   connection's credential; a tunnel still opening then is not kept.
-//! - The launcher never takes a port a tunnel held as its origin (the
-//!   config's tunnel ports): a tunnelled page may have left cache entries or
-//!   a service worker on that loopback origin. A port is recorded before
-//!   its tunnel is kept and never dropped, a tunnel whose port cannot be
-//!   recorded is closed, and past [`MAX_TUNNEL_PORTS`] ports a new one is
-//!   refused, so the launcher's choice of a fresh port keeps its odds. The
-//!   launcher's own ports, live, saved or retired, are refused to a tunnel:
-//!   a retired one keeps the launcher's commands until the app restarts.
+//!   connection's credential; a tunnel still opening then is not kept,
+//!   unless a direct devserver's Reconnect has put back the same address
+//!   and token, the same credential, by the time it opens.
+//! - The launcher never takes a port a tunnel held as its origin: a
+//!   tunnelled page may have left cache entries or a service worker on that
+//!   loopback origin. The launcher draws a fresh port itself from
+//!   [`LAUNCHER_PORTS`] and skips the config's tunnel ports, so the phone
+//!   binds a tunnel's listener and keeps its port there before the devserver
+//!   hears the tunnel is ready. A kept port is never dropped, and past
+//!   [`MAX_TUNNEL_PORTS`] a new one in that range is refused; a tunnel that
+//!   asks for port 0 draws from [`TUNNEL_PICK_PORTS`], below it, and keeps
+//!   none. The launcher's own ports (live, saved, retired, or holding its
+//!   grant, which lasts until the app restarts) are refused to a tunnel.
 //! - A tunnel's dial, handshakes included, is bounded, so a devserver that
 //!   never answers cannot hold a place under the cap.
 //!
-//! A refusal made once the devserver is known is sent over the tunnel's
-//! control socket, as a best effort, so `cs tunnel` prints it instead of
-//! waiting out its ready timeout: a socket that cannot be dialed, such as a
-//! WireGuard route while the app is suspended, leaves the command to its
-//! timeout. A refusal before that (an unsupported protocol, a page of no
+//! A refusal made once the devserver is known, up to the tunnel's
+//! announcement, is sent over the tunnel's control socket, as a best effort,
+//! so `cs tunnel` prints it instead of waiting out its ready timeout: a
+//! socket that cannot be dialed, such as a WireGuard route while the app is
+//! suspended, leaves the command to its timeout. A suspension or retirement
+//! in the moment between the announcement and keeping the tunnel closes it
+//! unreported, which `cs tunnel` reads as the app disconnecting. A refusal before that (an unsupported protocol, a page of no
 //! connected devserver) has no devserver to tell and reaches only the page;
 //! `cs` refuses those protocols and addresses itself.
 //!
@@ -60,7 +66,7 @@ use chan_revtunnel::client::{ClientConfig, ConnectFuture, Transport, TunnelHandl
 use chan_revtunnel::{Proto, TunnelOpen, TunnelSpec};
 use tokio_tungstenite::tungstenite::http::Uri;
 
-use crate::config::MAX_TUNNEL_PORTS;
+use crate::config::{LAUNCHER_PORTS, MAX_TUNNEL_PORTS, TUNNEL_PICK_PORTS};
 use crate::devserver::DevserverConn;
 use crate::AppState;
 
@@ -377,32 +383,125 @@ async fn client_config(
     })
 }
 
+/// How many ports a tunnel that asks for port 0 draws before its bind fails.
+const TUNNEL_PORT_DRAWS: usize = 64;
+
+/// The launcher's own ports: its live one, its saved one, the ones it
+/// retired, and every one it holds a grant on in this process.
+fn launcher_own_ports(state: &AppState, cfg: &crate::config::Config) -> Vec<u16> {
+    let mut ports = crate::runtime_capability::launcher_granted_ports();
+    ports.extend(state.embedded().map(|server| server.addr().port()));
+    ports.extend(cfg.embedded_port);
+    ports.extend(&cfg.embedded_retired_ports);
+    ports
+}
+
 /// Why the phone will not listen on `port`, if it will not: one of the
-/// launcher's own ports, live, saved or retired, or a new port past the cap
-/// of ports tunnels may use, each of which is kept from the launcher for
-/// good. Port 0, a port the OS picks, counts as a new one.
+/// launcher's own ports, or a new port in [`LAUNCHER_PORTS`] past the cap of
+/// those a tunnel may hold. Port 0 asks for neither.
 fn port_refusal(state: &AppState, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
     let cfg = match state.store.lock().unwrap().get() {
         Ok(cfg) => cfg,
         Err(error) => return Some(format!("reading the phone app's settings failed: {error}")),
     };
-    let launcher = state.embedded().map(|server| server.addr().port());
-    if port != 0
-        && (launcher == Some(port)
-            || cfg.embedded_port == Some(port)
-            || cfg.embedded_retired_ports.contains(&port))
-    {
+    if launcher_own_ports(state, &cfg).contains(&port) {
         return Some(format!(
             "port {port} is the phone app's own; ask for another"
         ));
     }
     if !cfg.tunnel_port_has_room(port) {
+        let from = LAUNCHER_PORTS.start();
         return Some(format!(
-            "the phone app keeps every port a tunnel used away from its own pages and has used \
-             {MAX_TUNNEL_PORTS}, its limit; reuse a port an earlier cs tunnel used"
+            "the phone app keeps every port from {from} up that a tunnel used away from its own \
+             pages and holds {MAX_TUNNEL_PORTS}, its limit; ask for a port below {from}, for 0, \
+             or for one an earlier cs tunnel used"
         ));
     }
     None
+}
+
+/// Bind the tunnel's listener on 127.0.0.1 and keep its port from the
+/// launcher, before the devserver hears the tunnel is ready: nothing is
+/// served on a port the launcher could take next, and a refusal here still
+/// reaches `cs tunnel`. Port 0 draws a port from [`TUNNEL_PICK_PORTS`].
+fn bind_tunnel_listener(state: &AppState, requested: u16) -> Result<std::net::TcpListener, String> {
+    let listener = if requested == 0 {
+        draw_tunnel_listener(state)?
+    } else {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, requested))
+            .map_err(|error| format!("cannot listen on 127.0.0.1:{requested}: {error}"))?
+    };
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("resolving the bound address: {error}"))?
+        .port();
+    if let Some(message) = port_refusal(state, port) {
+        return Err(message);
+    }
+    state
+        .store
+        .lock()
+        .unwrap()
+        .record_tunnel_port(port)
+        .map_err(|error| format!("recording the tunnel's port failed: {error}"))?;
+    Ok(listener)
+}
+
+/// A listener on a port drawn from [`TUNNEL_PICK_PORTS`] that is not one of
+/// the launcher's, for a tunnel that asks for port 0.
+fn draw_tunnel_listener(state: &AppState) -> Result<std::net::TcpListener, String> {
+    let cfg = state
+        .store
+        .lock()
+        .unwrap()
+        .get()
+        .map_err(|error| format!("reading the phone app's settings failed: {error}"))?;
+    let own = launcher_own_ports(state, &cfg);
+    for _ in 0..TUNNEL_PORT_DRAWS {
+        let port = draw_tunnel_port()?;
+        if own.contains(&port) {
+            continue;
+        }
+        match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(format!("cannot listen on 127.0.0.1:{port}: {error}")),
+        }
+    }
+    Err(format!(
+        "cannot listen on 127.0.0.1: no port from {} to {} was free in {TUNNEL_PORT_DRAWS} draws",
+        TUNNEL_PICK_PORTS.start(),
+        TUNNEL_PICK_PORTS.end()
+    ))
+}
+
+fn draw_tunnel_port() -> Result<u16, String> {
+    #[cfg(test)]
+    {
+        if let Some(port) = TEST_TUNNEL_DRAWS.with(|draws| draws.borrow_mut().pop_front()) {
+            return Ok(port);
+        }
+    }
+    crate::config::draw_port(&TUNNEL_PICK_PORTS)
+        .map_err(|error| format!("drawing a tunnel port: {error}"))
+}
+
+/// Send `message` as the tunnel's `Failed` frame, so `cs tunnel` prints why,
+/// as a best effort within the dial bound.
+async fn report_refusal(bound: Duration, cfg: ClientConfig, tunnel_id: &str, message: &str) {
+    if let Err(error) = within(bound, chan_revtunnel::client::refuse(cfg, message)).await {
+        tracing::warn!(tunnel = %tunnel_id, %error, "reporting a refused tunnel failed");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ports a port-0 tunnel draws before any random one, in tests.
+    static TEST_TUNNEL_DRAWS: std::cell::RefCell<std::collections::VecDeque<u16>> =
+        Default::default();
 }
 
 /// A tunnel dial, failed when it outlasts `bound`.
@@ -456,37 +555,39 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     let opening = match reserved {
         Ok(opening) => opening,
         Err(message) => {
-            let report = within(bound, chan_revtunnel::client::refuse(cfg, &message)).await;
-            if let Err(e) = report {
-                tracing::warn!(tunnel = %payload.tunnel_id, error = %e, "reporting a refused tunnel failed");
-            }
+            report_refusal(bound, cfg, &payload.tunnel_id, &message).await;
             return Err(message);
         }
     };
-    let handle = within(bound, chan_revtunnel::client::open(cfg))
-        .await
-        .inspect_err(|e| {
-            tracing::warn!(tunnel = %payload.tunnel_id, error = %e, "reverse tunnel failed to open");
-        })?;
-    tracing::info!(tunnel = %payload.tunnel_id, bound = %handle.bound, "reverse tunnel listening");
-    // The port is kept from the launcher before the tunnel is kept, and a
-    // tunnel whose port cannot be is closed, since the launcher could take
-    // that port next. A port the OS picked is checked here.
-    let port = handle.bound.port();
-    let recorded = match port_refusal(state, port) {
-        Some(message) => Err(message),
-        None => state
-            .store
-            .lock()
-            .unwrap()
-            .record_tunnel_port(port)
-            .map_err(|error| format!("recording the tunnel's port failed: {error}")),
+    let listener = match bind_tunnel_listener(state, spec.desktop_port) {
+        Ok(listener) => listener,
+        Err(message) => {
+            tracing::warn!(tunnel = %payload.tunnel_id, %message, "refused a tunnel at its bind");
+            report_refusal(bound, cfg, &payload.tunnel_id, &message).await;
+            return Err(message);
+        }
     };
-    if let Err(message) = recorded {
-        handle.stop();
-        tracing::warn!(tunnel = %payload.tunnel_id, port, %message, "closed a tunnel whose port cannot be kept");
-        return Err(message);
-    }
+    // A suspension or retirement while the control socket was dialed is
+    // refused before Ready, where `cs tunnel` still hears why; `keep` checks
+    // both again for one that lands after.
+    let still_current = || {
+        if state.mobile_suspended.load(Ordering::Acquire) {
+            Err(SUSPENDED.to_string())
+        } else if !state.devservers.is_same_conn(&devserver_id, &conn) {
+            Err(RETIRED.to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let handle = within(
+        bound,
+        chan_revtunnel::client::adopt(cfg, listener, still_current),
+    )
+    .await
+    .inspect_err(|e| {
+        tracing::warn!(tunnel = %payload.tunnel_id, error = %e, "reverse tunnel failed to open");
+    })?;
+    tracing::info!(tunnel = %payload.tunnel_id, bound = %handle.bound, "reverse tunnel listening");
     let kept = state.tunnels.keep(
         key(&devserver_id, &payload.tunnel_id),
         Tunnel {
@@ -941,22 +1042,84 @@ mod tests {
         assert_eq!(page.state.tunnels.inner.lock().unwrap().opening, 0);
     }
 
+    /// A free port in `range`, drawn as the app draws one.
+    fn free_port_in(range: &std::ops::RangeInclusive<u16>) -> u16 {
+        loop {
+            let port = crate::config::draw_port(range).unwrap();
+            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn a_tunnels_port_is_kept_from_the_launcher() {
+    async fn a_named_port_in_the_launchers_range_is_kept_from_the_launcher() {
         let mut page = page_on_a_devserver().await;
+        let port = free_port_in(&LAUNCHER_PORTS);
+        open_reverse_tunnel_impl(
+            &page.main,
+            &page.state,
+            TunnelOpen {
+                desktop_port: port,
+                ..payload("tun-1", "127.0.0.1")
+            },
+        )
+        .await
+        .unwrap();
+        let (_control, ControlFrame::Ready { bound }) = control(&mut page.devserver).await else {
+            panic!("the devserver hears Ready");
+        };
+        assert_eq!(bound, format!("127.0.0.1:{port}"));
+        let cfg = page.state.store.lock().unwrap().get().unwrap();
+        assert!(cfg.launcher_excluded_ports().contains(&port), "{port}");
+    }
+
+    #[tokio::test]
+    async fn a_port_0_tunnel_draws_below_the_launchers_range_and_keeps_no_port() {
+        let mut page = page_on_a_devserver().await;
+        let own = free_port_in(&TUNNEL_PICK_PORTS);
+        let free = loop {
+            let port = free_port_in(&TUNNEL_PICK_PORTS);
+            if port != own {
+                break port;
+            }
+        };
+        page.state
+            .store
+            .lock()
+            .unwrap()
+            .retire_embedded_port(own)
+            .unwrap();
+        TEST_TUNNEL_DRAWS.with(|draws| draws.borrow_mut().extend([own, free]));
         open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
             .await
             .unwrap();
         let (_control, ControlFrame::Ready { bound }) = control(&mut page.devserver).await else {
             panic!("the devserver hears Ready");
         };
-        let port = bound.parse::<std::net::SocketAddr>().unwrap().port();
+        assert_eq!(
+            bound,
+            format!("127.0.0.1:{free}"),
+            "the launcher's port was skipped"
+        );
         let cfg = page.state.store.lock().unwrap().get().unwrap();
-        assert!(cfg.launcher_excluded_ports().contains(&port), "{port}");
+        assert!(cfg.tunnel_ports.is_empty(), "{:?}", cfg.tunnel_ports);
+    }
+
+    #[test]
+    fn the_cs_tunnel_help_states_the_phones_limits() {
+        let help = include_str!("../../../crates/chan-shell/src/help.rs");
+        for phrase in [
+            format!("at most {MAX_TUNNELS} tunnels"),
+            format!("every port from {} up", LAUNCHER_PORTS.start()),
+            format!("past {MAX_TUNNEL_PORTS} of those"),
+        ] {
+            assert!(help.contains(&phrase), "{phrase}");
+        }
     }
 
     #[tokio::test]
-    async fn a_tunnel_still_opening_when_its_devserver_is_removed_is_not_kept() {
+    async fn a_tunnel_still_opening_when_its_devserver_is_removed_is_refused_and_reported() {
         let page = page_on_a_devserver().await;
         let (addr, mut accepted, release, mut devserver) = held_devserver().await;
         page.state.devservers.set("ds:2".into(), direct(addr));
@@ -981,16 +1144,40 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("closed while the tunnel opened"), "{err}");
         assert_eq!(page.state.tunnels.live_count(), 0);
-        let mut ws = devserver.recv().await.unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(frame) = ws.next().await {
-                if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
-                    return;
-                }
-            }
-        })
-        .await;
-        assert!(closed.is_ok(), "the devserver never saw the tunnel close");
+        assert_eq!(
+            control(&mut devserver).await.1,
+            ControlFrame::Failed { message: err },
+            "the devserver hears why, not Ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_whose_connection_retired_after_its_announcement_is_not_kept() {
+        let page = page_on_a_devserver().await;
+        let (addr, _devserver) = mock_devserver().await;
+        let cfg = client_config(
+            &direct(addr),
+            &payload("tun-1", "127.0.0.1"),
+            spec_from_payload(&payload("tun-1", "127.0.0.1")).unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = chan_revtunnel::client::open(cfg).await.unwrap();
+        let err = page
+            .state
+            .tunnels
+            .keep(
+                key("ds:1", "tun-1"),
+                Tunnel {
+                    devserver_port: 3000,
+                    handle,
+                },
+                &AtomicBool::new(false),
+                || false,
+            )
+            .unwrap_err();
+        assert!(err.contains("closed while the tunnel opened"), "{err}");
+        assert_eq!(page.state.tunnels.live_count(), 0);
     }
 
     #[tokio::test]
@@ -1003,7 +1190,15 @@ mod tests {
             store.retire_embedded_port(4568).unwrap();
             store.save_embedded_port_if_absent(4569).unwrap();
         }
-        for port in [4567, 4568, 4569] {
+        // A port the launcher held a grant on this run, though no longer in
+        // the config.
+        let granted = free_port_in(&LAUNCHER_PORTS);
+        crate::runtime_capability::mint_launcher_origin_grant(
+            page._app.handle(),
+            std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, granted)),
+        )
+        .unwrap();
+        for port in [4567, 4568, 4569, granted] {
             let err = open_reverse_tunnel_impl(
                 &page.main,
                 &page.state,
@@ -1024,25 +1219,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_port_past_the_tunnel_ports_cap_is_refused_and_reported() {
+    async fn a_new_port_in_the_launchers_range_past_the_cap_is_refused_and_reported() {
         let mut page = page_on_a_devserver().await;
-        let free = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let used = free_port_in(&LAUNCHER_PORTS);
+        let new = loop {
+            let port = free_port_in(&LAUNCHER_PORTS);
+            if port != used {
+                break port;
+            }
+        };
         {
             let mut store = page.state.store.lock().unwrap();
             let mut cfg = store.get().unwrap();
-            cfg.tunnel_ports = (20001..)
-                .filter(|port| *port != free)
-                .take(crate::config::MAX_TUNNEL_PORTS - 1)
+            cfg.tunnel_ports = LAUNCHER_PORTS
+                .filter(|port| *port != used && *port != new)
+                .take(MAX_TUNNEL_PORTS - 1)
                 .collect();
-            cfg.tunnel_ports.push(free);
+            cfg.tunnel_ports.push(used);
             store.save(&cfg).unwrap();
         }
-        for (id, port) in [("tun-picked", 0), ("tun-named", 30999)] {
-            let err = open_reverse_tunnel_impl(
+        let err = open_reverse_tunnel_impl(
+            &page.main,
+            &page.state,
+            TunnelOpen {
+                desktop_port: new,
+                ..payload("tun-new", "127.0.0.1")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("ask for a port below"), "{err}");
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err }
+        );
+        // Port 0, a port below the range and a port used before all open.
+        let mut sockets = Vec::new();
+        for (id, port) in [
+            ("tun-picked", 0),
+            ("tun-low", free_port_in(&TUNNEL_PICK_PORTS)),
+            ("tun-again", used),
+        ] {
+            open_reverse_tunnel_impl(
                 &page.main,
                 &page.state,
                 TunnelOpen {
@@ -1051,38 +1269,43 @@ mod tests {
                 },
             )
             .await
-            .unwrap_err();
-            assert!(err.contains("reuse a port"), "{err}");
-            assert_eq!(
-                control(&mut page.devserver).await.1,
-                ControlFrame::Failed { message: err }
-            );
+            .unwrap_or_else(|err| panic!("{id}: {err}"));
+            sockets.push(control(&mut page.devserver).await);
         }
-        open_reverse_tunnel_impl(
-            &page.main,
-            &page.state,
-            TunnelOpen {
-                desktop_port: free,
-                ..payload("tun-again", "127.0.0.1")
-            },
-        )
-        .await
-        .expect("a port a tunnel used before opens again");
+        let cfg = page.state.store.lock().unwrap().get().unwrap();
+        assert_eq!(cfg.tunnel_ports.len(), MAX_TUNNEL_PORTS);
     }
 
     #[tokio::test]
-    async fn a_tunnel_whose_port_cannot_be_recorded_is_closed() {
-        let page = page_on_a_devserver().await;
+    async fn a_tunnel_whose_port_cannot_be_recorded_is_refused_and_reported() {
+        let mut page = page_on_a_devserver().await;
+        let port = free_port_in(&LAUNCHER_PORTS);
         page.state
             .store
             .lock()
             .unwrap()
             .fail_saves_for_test(false, 0);
-        let err = open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
-            .await
-            .unwrap_err();
+        let err = open_reverse_tunnel_impl(
+            &page.main,
+            &page.state,
+            TunnelOpen {
+                desktop_port: port,
+                ..payload("tun-1", "127.0.0.1")
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("recording the tunnel's port failed"), "{err}");
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err },
+            "the devserver hears why, not Ready"
+        );
         assert_eq!(page.state.tunnels.live_count(), 0);
+        assert!(
+            std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err(),
+            "nothing listens on the port"
+        );
     }
 
     #[tokio::test]

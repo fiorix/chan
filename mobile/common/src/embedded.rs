@@ -105,13 +105,32 @@ pub struct RegistryDeps {
     pub server_config_hook: chan_server::ServerConfigHook,
 }
 
+/// How many ports the launcher draws for a fresh origin before its bind
+/// fails.
+const LAUNCHER_PORT_DRAWS: usize = 64;
+
+/// Bind the launcher's listener: on the saved port, when it is not excluded
+/// and binds, or else on a port drawn from [`crate::config::LAUNCHER_PORTS`]
+/// that is not excluded. The app draws the port rather than asking the OS
+/// for one, because the OS hands out neighbouring ports on Darwin, so tries
+/// in a row could all land in a block of excluded ports. An excluded port is
+/// never returned: past the draws the bind fails. The flag says a saved port
+/// was passed over.
 fn bind_embedded_port(
     saved_port: Option<u16>,
-    retired_ports: &[u16],
+    excluded_ports: &[u16],
 ) -> std::io::Result<(TcpListener, bool)> {
-    let mut excluded = retired_ports.to_vec();
+    bind_embedded_port_drawing(saved_port, excluded_ports, draw_launcher_port)
+}
+
+fn bind_embedded_port_drawing(
+    saved_port: Option<u16>,
+    excluded_ports: &[u16],
+    mut draw: impl FnMut() -> std::io::Result<u16>,
+) -> std::io::Result<(TcpListener, bool)> {
+    let mut excluded = excluded_ports.to_vec();
     if let Some(port) = saved_port.filter(|port| *port != 0) {
-        if !retired_ports.contains(&port) {
+        if !excluded_ports.contains(&port) {
             if let Ok(listener) =
                 bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             {
@@ -120,19 +139,37 @@ fn bind_embedded_port(
         }
         excluded.push(port);
     }
-    let mut last = None;
-    for _ in 0..16 {
-        let listener = bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-        if !excluded.contains(&listener.local_addr()?.port()) {
-            return Ok((listener, saved_port.is_some()));
+    for _ in 0..LAUNCHER_PORT_DRAWS {
+        let port = draw()?;
+        if excluded.contains(&port) {
+            continue;
         }
-        last = Some(listener);
+        match bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+            Ok(listener) => return Ok((listener, saved_port.is_some())),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error),
+        }
     }
-    tracing::warn!("embedded port allocation exhausted its retired-port retries");
-    Ok((
-        last.expect("at least one candidate was bound"),
-        saved_port.is_some(),
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!("no launcher port it may take was free in {LAUNCHER_PORT_DRAWS} draws"),
     ))
+}
+
+fn draw_launcher_port() -> std::io::Result<u16> {
+    #[cfg(test)]
+    {
+        if let Some(port) = test_launcher_draws().lock().unwrap().pop_front() {
+            return Ok(port);
+        }
+    }
+    crate::config::draw_port(&crate::config::LAUNCHER_PORTS)
+}
+
+#[cfg(test)]
+fn test_launcher_draws() -> &'static Mutex<std::collections::VecDeque<u16>> {
+    static DRAWS: OnceLock<Mutex<std::collections::VecDeque<u16>>> = OnceLock::new();
+    DRAWS.get_or_init(Default::default)
 }
 
 pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -2077,13 +2114,7 @@ mod tests {
             devserver_feed: Arc::new(crate::DevserverFeed::default()),
             server_config_hook: Arc::new(|_| {}),
         };
-        let free_port = || {
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        };
+        let free_port = free_launcher_port;
         // Control: a free saved launcher port is the next origin.
         let saved = free_port();
         store
@@ -2107,6 +2138,82 @@ mod tests {
         let second = EmbeddedServer::start(deps()).await.unwrap();
         assert_ne!(second.addr().port(), port);
         second.shutdown_all().await.unwrap();
+    }
+
+    /// A free port the launcher could draw.
+    fn free_launcher_port() -> u16 {
+        loop {
+            let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
+            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
+    #[test]
+    fn a_launcher_draw_skips_excluded_and_busy_ports_and_never_returns_one() {
+        let excluded = free_launcher_port();
+        let fresh = loop {
+            let port = free_launcher_port();
+            if port != excluded {
+                break port;
+            }
+        };
+        let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut draws = vec![excluded, busy.local_addr().unwrap().port(), fresh].into_iter();
+        let (listener, _) =
+            bind_embedded_port_drawing(None, &[excluded], || Ok(draws.next().unwrap())).unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), fresh);
+        drop(listener);
+        let err = bind_embedded_port_drawing(None, &[excluded], || Ok(excluded))
+            .expect_err("an excluded port is never the launcher's");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_launcher_port_skips_the_tunnel_ports() {
+        if !in_own_chan_home("embedded::tests::a_fresh_launcher_port_skips_the_tunnel_ports") {
+            return;
+        }
+        let store = Arc::new(Mutex::new(ConfigStore::new().unwrap()));
+        let server = EmbeddedServer::start(RegistryDeps {
+            config_store: Arc::clone(&store),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        })
+        .await
+        .unwrap();
+        let held = server.addr().port();
+        let tunnel = loop {
+            let port = free_launcher_port();
+            if port != held {
+                break port;
+            }
+        };
+        let fresh = loop {
+            let port = free_launcher_port();
+            if port != held && port != tunnel {
+                break port;
+            }
+        };
+        store.lock().unwrap().record_tunnel_port(tunnel).unwrap();
+        test_launcher_draws()
+            .lock()
+            .unwrap()
+            .extend([tunnel, fresh]);
+        server.restart_listener_on_fresh_port().await.unwrap();
+        assert_eq!(
+            server.addr().port(),
+            fresh,
+            "the rebind skipped the tunnel's port"
+        );
+        server.shutdown_all().await.unwrap();
     }
 
     #[cfg(unix)]

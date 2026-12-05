@@ -1845,10 +1845,11 @@ recognized but refused as not implemented yet.
 The phone app holds at most 8 tunnels, and only while it is in the
 foreground: sending it to the background closes every one, and so
 does disconnecting or reconnecting this computer in the app. It
-refuses its own ports, and after 1024 different tunnel ports it asks
-for one an earlier tunnel used. Its pane menu lists this devserver's
-tunnels under Tunnels; a row opens the page in the app's in-app
-browser view.
+refuses its own ports, and it keeps every port from 49152 up that a
+tunnel used away from its own pages: past 1024 of those it refuses a
+new one, so ask for a lower port, or 0. Its pane menu lists this
+devserver's tunnels under Tunnels; a row opens the page in the app's
+in-app browser view.
 "#;
 
 /// `cs tunnel` examples, side effects, and caveats.
