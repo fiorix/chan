@@ -323,7 +323,7 @@ fn perform_metadata_import_with(
     // text the closing flush cannot write closes nothing and refuses the
     // import, the sessions, their records and the terminals as they were.
     let _frozen = EditorFreeze::new(state);
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "import", true);
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten);
     if !unwritten.is_empty() {
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(MetadataImportError::Unwritten(unwritten));
@@ -764,6 +764,22 @@ impl Drop for EditorFreeze<'_> {
     }
 }
 
+/// What a route's close keeps open when text is not on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keep {
+    /// Nothing: every session closes, and a record keeps what a session
+    /// could not write for the next open (a workspace-mode reset).
+    Nothing,
+    /// Every session, while one holds text its closing flush cannot write
+    /// (an import).
+    Unwritten,
+    /// Every session, while one holds text its closing flush cannot write
+    /// or the record store holds text no session does or cannot be read (an
+    /// Everything reset, which wipes the store). What the store holds is
+    /// loaded first, so the flush writes what it can.
+    UnwrittenAndRecords,
+}
+
 /// Run only after the old workspace has drained, while its cell write guard
 /// still excludes new handlers. These callers run on the blocking pool; the
 /// flush futures use the retained workspace directly and never read the cell.
@@ -771,16 +787,15 @@ impl Drop for EditorFreeze<'_> {
 /// [`held_past_release`] found the workspace still held or chan-workspace
 /// refused the operation over a lock still held.
 ///
-/// With `keep_unwritten` (an Everything reset, which wipes the records, and
-/// an import), the closing flush runs with every session still open, and
-/// text it cannot write closes nothing: every session stays in its registry
-/// and every terminal open, and the paths of that text are returned for the
-/// caller to refuse on.
+/// Unless `keep` is [`Keep::Nothing`], the closing flush runs with every
+/// session still open, and text not on disk closes nothing: every session
+/// stays in its registry and every terminal open, and the paths of that text
+/// are returned for the caller to refuse on.
 pub(super) fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
-    keep_unwritten: bool,
+    keep: Keep,
 ) -> Vec<String> {
     #[cfg(all(test, unix))]
     {
@@ -795,8 +810,18 @@ pub(super) fn close_workspace_sessions(
                 .expect("session-close test gate was not released");
         }
     }
-    if keep_unwritten {
-        let unwritten = flush_workspace_sessions(state, workspace);
+    if keep == Keep::UnwrittenAndRecords {
+        // A record the opens left (a file they could not look at, one left
+        // since) becomes a session the flush below writes, if it can.
+        load_editor_recoveries(state, workspace);
+    }
+    if keep != Keep::Nothing {
+        let mut unwritten = flush_workspace_sessions(state, workspace);
+        if keep == Keep::UnwrittenAndRecords {
+            unwritten.extend(unsettled_records(workspace));
+            unwritten.sort();
+            unwritten.dedup();
+        }
         if !unwritten.is_empty() {
             return unwritten;
         }
@@ -816,6 +841,16 @@ pub(super) fn close_workspace_sessions(
     });
     state.terminal_sessions.close_all(CloseReason::Workspace);
     unwritten
+}
+
+/// The paths whose text the record store may hold and no file does, or
+/// whose records it cannot read, documents and drawings
+/// ([`recovery::unsettled`](crate::doc_sessions::recovery::unsettled)).
+fn unsettled_records(workspace: &Workspace) -> Vec<String> {
+    use crate::doc_sessions::recovery::{unsettled, RecoveryKind};
+    let mut paths = unsettled(workspace, RecoveryKind::Document);
+    paths.extend(unsettled(workspace, RecoveryKind::Scene));
+    paths
 }
 
 /// Flush every document and drawing session of `workspace`, closing none,

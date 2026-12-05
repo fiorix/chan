@@ -260,7 +260,14 @@ fn scene_seed_read(
     ),
     ChanError,
 > {
-    let (disk, unreadable_disk) = match ws.classify_workspace_path(path)? {
+    // As the document seed read: beside a record, a path through a file
+    // where a directory was names a gone file.
+    let classified = if recovery.is_some() {
+        recovery::classify_recorded_file(ws, path)?
+    } else {
+        ws.classify_workspace_path(path)?
+    };
+    let (disk, unreadable_disk) = match classified {
         WorkspacePath::Missing => (None, None),
         WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
             match ws.read_text_with_stat(path) {
@@ -1763,8 +1770,9 @@ impl SceneRegistry {
             return None;
         }
         let record = usable_scene_record(path, record)?;
-        // As the document loader: a draft only for a file confirmed missing.
-        match workspace.classify_workspace_path(path) {
+        // As the document loader: a draft only for a file confirmed missing
+        // or whose path runs through a file.
+        match recovery::classify_recorded_file(workspace, path) {
             Err(error) => {
                 tracing::warn!(
                     path,
@@ -5352,5 +5360,128 @@ mod tests {
             .join(&inspected.primary_path);
         let scene = Scene::parse(&std::fs::read_to_string(primary).unwrap()).unwrap();
         assert_eq!(scene.element("x").map(|x| x.version), Some(2));
+    }
+
+    /// A drawing record whose path now runs through a file where a
+    /// directory was is a drawing whose file is gone: it becomes a draft.
+    #[tokio::test]
+    async fn the_open_keeps_a_scene_record_under_a_parent_that_became_a_file_as_a_draft() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("d/b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "d/b.excalidraw", elem("x", 2, 2, "a1")).await;
+        std::fs::remove_dir_all(fx.root.path().join("d")).unwrap();
+        std::fs::write(fx.root.path().join("d"), "a file now").unwrap();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        assert_eq!(draft, "recovered-d-b");
+        assert!(!scene_record_exists(&fx, "d/b.excalidraw"));
+    }
+
+    /// The warning that a drawing's recovery became a conflict lasts while
+    /// the conflict does, as a document's.
+    #[tokio::test]
+    async fn a_recovered_scene_conflict_notice_ends_with_its_conflict() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 2, 2, "a1")).await;
+        // An outside edit no merge takes: the file is no drawing now.
+        fx.external_write("b.excalidraw", "not a drawing");
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert_eq!(restarted.recovery_notices().len(), 1, "a conflict notice");
+        let session = restarted.get("b.excalidraw").unwrap();
+        assert!(
+            session
+                .overwrite_conflict(&fx.workspace, &fx.self_writes)
+                .await
+        );
+        assert_eq!(
+            restarted.recovery_notices(),
+            Vec::new(),
+            "a resolved recovery is no longer a warning"
+        );
+    }
+
+    /// A drawing the load cannot look at, behind a directory it may not
+    /// search, is not a drawing that is gone: the record stays, no draft is
+    /// made, and a later open that can see the file loads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_open_keeps_a_scene_record_whose_file_it_cannot_look_at() {
+        use std::os::unix::fs::PermissionsExt;
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("sub/b.excalidraw", &seed)]);
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        leave_dirty_scene_record(&fx, "sub/b.excalidraw", local).await;
+        let sub = fx.root.path().join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&sub).is_ok();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            (
+                scene_record_exists(&fx, "sub/b.excalidraw"),
+                fx.workspace.list_drafts().unwrap().len(),
+                restarted.recovery_notices(),
+                restarted.get("sub/b.excalidraw").is_some(),
+            ),
+            (true, 0, Vec::new(), false),
+            "the record of a drawing the open could not look at"
+        );
+        let again = Arc::new(SceneRegistry::new());
+        load_on_blocking(&again, &fx.workspace).await;
+        assert!(again.get("sub/b.excalidraw").is_some());
+    }
+
+    /// A directory of the drawing records that cannot be read costs its own
+    /// records alone: the open loads every other one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_open_loads_the_scene_records_beside_a_directory_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("a.excalidraw", &seed), ("sub/b.excalidraw", &seed)]);
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        leave_dirty_scene_record(&fx, "a.excalidraw", local).await;
+        // The same unwritten drawing for sub/b.excalidraw, its record in a
+        // directory of its own.
+        let Ok(recovery::Stored::Record(a)) =
+            recovery::read(&fx.workspace, RecoveryKind::Scene, "a.excalidraw")
+        else {
+            panic!("the dirty record of a.excalidraw");
+        };
+        let b = RecoveryRecord::new(
+            RecoveryKind::Scene,
+            "sub/b.excalidraw".into(),
+            a.authority.clone(),
+            a.baseline.clone(),
+            RecoveryState::Dirty,
+        );
+        recovery::store(&fx.workspace, &b).unwrap();
+        let locked = fx.workspace.paths().editor_sessions.join("v1/scenes/sub");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert!(
+            restarted.get("a.excalidraw").is_some(),
+            "the record the open could list is loaded"
+        );
     }
 }

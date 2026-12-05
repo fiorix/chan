@@ -24,8 +24,8 @@ use crate::state::AppState;
 
 use super::metadata::{
     close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
-    reopen_released, restore_busy_workspace, workspace_search_aggression, EditorFreeze, Release,
-    UnwrittenPaths, WorkspaceCellInstallError,
+    reopen_released, restore_busy_workspace, workspace_search_aggression, EditorFreeze, Keep,
+    Release, UnwrittenPaths, WorkspaceCellInstallError,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -107,7 +107,7 @@ pub async fn api_storage_reset(
 enum ResetError {
     Busy,
     /// An Everything reset would wipe the recovery records of these paths,
-    /// whose text did not reach their files.
+    /// whose text did not reach their files, or which it cannot read.
     Unwritten(Vec<String>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
@@ -138,9 +138,9 @@ fn err_from_reset(e: &ResetError) -> Response {
         ResetError::Unwritten(paths) => err_code(
             StatusCode::CONFLICT,
             format!(
-                "unsaved text: {} not written to disk (a failed write or an unresolved \
-                 conflict); an Everything reset would wipe its recovery copy, so nothing \
-                 was reset",
+                "unsaved text: {} not written to disk (a failed write, an unresolved \
+                 conflict, or a recovery copy that cannot be read); an Everything reset \
+                 would wipe its recovery copy, so nothing was reset",
                 paths.join(", ")
             ),
             "unsaved_documents",
@@ -290,13 +290,19 @@ fn perform_reset_with(
     let _frozen = EditorFreeze::new(state);
     // Admission succeeded. Flush dirty authorities against the old workspace
     // and close sessions before releasing its writer lock. An Everything
-    // reset wipes the recovery records, so its flush runs with every session
-    // open, and text it cannot write (a failed write, an unresolved
-    // conflict) refuses the reset with nothing closed: the sessions keep
-    // their text and their records, the terminals stay open, and the cell is
-    // restored.
+    // reset wipes the recovery records, so it first loads the records the
+    // opens left, then flushes with every session open; text that is still
+    // not on disk (a failed write, an unresolved conflict, a record no
+    // session holds or that cannot be read) refuses the reset with nothing
+    // closed: the sessions keep their text and their records, the terminals
+    // stay open, and the cell is restored.
     let wipes_records = matches!(mode, ResetMode::Everything);
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", wipes_records);
+    let keep = if wipes_records {
+        Keep::UnwrittenAndRecords
+    } else {
+        Keep::Nothing
+    };
+    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep);
     if wipes_records && !unwritten.is_empty() {
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
         return Err(ResetError::Unwritten(unwritten));
@@ -320,6 +326,13 @@ fn perform_reset_with(
     // repaired before the operation error is returned. A failed reopen is
     // itself one of the states this route has to recover from.
     let reset_result = ops.reset_workspace(state, mode);
+    if wipes_records && reset_result.is_ok() {
+        // The records and drafts the notices name are gone, whatever the
+        // reopen finds: an Everything reset drops the workspace's row, so its
+        // reopen fails.
+        state.doc_sessions.clear_recovery_notices();
+        state.scene_sessions.clear_recovery_notices();
+    }
     let reopened = reopen_released(RESET_DRAIN_DEADLINE, &lock_dir, || {
         ops.open_workspace(state)
     })
@@ -341,14 +354,7 @@ fn perform_reset_with(
         // it reopened.
         (Err(error), _) if releasing && lock_still_held(&error) => Err(ResetError::Busy),
         (Err(error), _) | (Ok(_), Some(error)) => Err(ResetError::Core(error)),
-        (Ok(report), None) => {
-            if wipes_records {
-                // The records and drafts the notices name are gone.
-                state.doc_sessions.clear_recovery_notices();
-                state.scene_sessions.clear_recovery_notices();
-            }
-            Ok(report)
-        }
+        (Ok(report), None) => Ok(report),
     }
 }
 
@@ -1903,6 +1909,273 @@ mod tests {
             ),
             (true, "oneY", true, true),
             "(same session, its text, terminal open, record on disk)"
+        );
+    }
+
+    /// A workspace-mode reset closes every session too, so a push during it
+    /// is refused as during an Everything reset: nothing enters a session
+    /// between its closing flush and its close.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_during_a_workspace_reset_is_refused() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("live.excalidraw", board).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "live.excalidraw", "window")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        drop(workspace);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let resetting = {
+            let state = state.clone();
+            tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
+        };
+        at_close.await.unwrap();
+        let pushed = doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+            }],
+        );
+        let drawn = canvas.push(
+            vec![serde_json::json!({
+                "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                "index": "a1", "isDeleted": false,
+            })],
+            None,
+            None,
+        );
+        let held = (
+            doc.session().http_read_view().content,
+            canvas.session().http_read_view().authority_version,
+        );
+        release.send(()).unwrap();
+        let (status, body) = resetting.await.unwrap();
+        assert_eq!(
+            (pushed.is_err(), drawn.is_err(), held),
+            (true, true, ("one".to_string(), 0)),
+            "the pushes answered {pushed:?} and {drawn:?}"
+        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Leave `changes` to `path` confirmed and recorded but not written, as a
+    /// process that ended before its flush leaves them: a record no session
+    /// of `state` holds.
+    async fn leave_dirty_record(state: &AppState, path: &str, changes: serde_json::Value) {
+        let workspace = state.try_workspace().unwrap();
+        let before = Arc::new(crate::doc_sessions::DocRegistry::new());
+        let mut page = before
+            .attach(&workspace, path, "w-before", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(changes).unwrap(),
+            }],
+        )
+        .unwrap();
+        before
+            .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
+            .await;
+        assert!(record_of(state, path).is_file(), "the record was left");
+    }
+
+    fn record_of(state: &AppState, path: &str) -> std::path::PathBuf {
+        state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .join(format!("v1/documents/{path}.json"))
+    }
+
+    /// A record no session holds, whose file the reset can look at (one a
+    /// previous process left after this one opened the workspace), is loaded
+    /// by an Everything reset before it wipes the records, and its text is
+    /// written: the reset then goes ahead, and the text is on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_writes_a_record_it_can_load_before_it_wipes() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("a.md", "hello")
+            .unwrap();
+        leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
+        let file = state.workspace_root.join("a.md");
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "helloY");
+    }
+
+    /// A record whose file the reset cannot look at (behind a directory it
+    /// may not search), which no open could load, is text no session holds:
+    /// an Everything reset refuses while it is there, naming its path, and
+    /// wipes nothing. Once the file can be looked at, the reset loads the
+    /// record, writes its text and goes ahead.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_record_it_cannot_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("sub/a.md", "hello")
+            .unwrap();
+        leave_dirty_record(&state, "sub/a.md", serde_json::json!([5, [0, "Y"]])).await;
+        let record = record_of(&state, "sub/a.md");
+        let sub = state.workspace_root.join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&sub).is_ok();
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                record.is_file()
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["sub/a.md"]),
+                true
+            ),
+            "{body}"
+        );
+        assert!(state.try_workspace().is_ok(), "the cell is restored");
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert_eq!(std::fs::read_to_string(sub.join("a.md")).unwrap(), "helloY");
+    }
+
+    /// A directory of the record store the reset cannot list may hold text
+    /// no session does: an Everything reset refuses while it cannot read it,
+    /// naming the directory of the workspace its records are for.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_while_a_directory_of_records_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("sub/a.md", "hello")
+            .unwrap();
+        leave_dirty_record(&state, "sub/a.md", serde_json::json!([5, [0, "Y"]])).await;
+        let records = record_of(&state, "sub/a.md")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&records).is_ok();
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            (status, body["code"].clone(), body["paths"].clone()),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["sub/"])
+            ),
+            "{body}"
+        );
+        assert!(record_of(&state, "sub/a.md").is_file());
+    }
+
+    /// A record the reader cannot use may still be text no session holds:
+    /// an Everything reset refuses over it, naming its path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_record_it_cannot_use() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .editor_sessions()
+            .unwrap()
+            .write_atomic_stream(
+                "v1/documents/x.md.json",
+                chan_workspace::AtomicWriteKind::Bytes,
+                |sink| sink.write_chunk(br#"{"not": "a record"}"#),
+            )
+            .unwrap();
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(
+            (status, body["code"].clone(), body["paths"].clone()),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["x.md"])
+            ),
+            "{body}"
+        );
+        assert!(record_of(&state, "x.md").is_file());
+    }
+
+    /// An Everything reset that wiped the records and drafts forgets the
+    /// notices that name them, although its workspace, no longer registered
+    /// after such a reset, is not reopened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_forgets_the_recovery_notices() {
+        use crate::collab_sessions::RecoveryNotice;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .doc_sessions
+            .test_note_recovery(RecoveryNotice::Conflict {
+                path: "a.md".into(),
+            });
+        state
+            .scene_sessions
+            .test_note_recovery(RecoveryNotice::Conflict {
+                path: "b.excalidraw".into(),
+            });
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert_eq!(
+            (
+                state.doc_sessions.recovery_notices(),
+                state.scene_sessions.recovery_notices()
+            ),
+            (Vec::new(), Vec::new()),
+            "the reset answered {status}: {body}"
         );
     }
 

@@ -221,29 +221,134 @@ fn recovery_path(kind: RecoveryKind, path: &str) -> Result<String, ChanError> {
     Ok(format!("v1/{}/{}.json", kind.directory(), path))
 }
 
+/// The store directory of the records of `kind`.
+fn records_dir(kind: RecoveryKind) -> String {
+    format!("v1/{}", kind.directory())
+}
+
+/// The workspace path whose record the store entry `rel`, under `dir`, is,
+/// when its name spells a record's.
+fn recorded_path(dir: &str, rel: &str) -> Option<String> {
+    let path = rel
+        .strip_prefix(dir)?
+        .strip_prefix('/')?
+        .strip_suffix(".json")?;
+    chan_workspace::fs_ops::validate_rel(path)
+        .is_ok()
+        .then(|| path.to_string())
+}
+
+/// The workspace path the records under a part of the store under `dir`
+/// are for: the record's path for an entry that spells one, the directory
+/// with a trailing slash for anything else, and `./`, the whole workspace,
+/// for `dir` itself.
+fn covered_path(dir: &str, part: &str) -> String {
+    match part
+        .strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => recorded_path(dir, part).unwrap_or_else(|| format!("{rest}/")),
+        None => "./".to_string(),
+    }
+}
+
 /// The workspace path of every record of `kind` in the store, whatever the
 /// record holds. A store entry whose name does not spell a record's is left
-/// out.
+/// out, and so is what the store could not read.
 pub(crate) fn list(workspace: &Workspace, kind: RecoveryKind) -> Result<Vec<String>, ChanError> {
-    let dir = format!("v1/{}", kind.directory());
-    let prefix = format!("{dir}/");
+    let dir = records_dir(kind);
     let mut paths: Vec<String> = workspace
         .editor_sessions()?
         .list(&dir)?
         .records
-        .into_iter()
-        .filter_map(|rel| {
-            let path = rel
-                .strip_prefix(&prefix)?
-                .strip_suffix(".json")?
-                .to_string();
-            chan_workspace::fs_ops::validate_rel(&path)
-                .is_ok()
-                .then_some(path)
-        })
+        .iter()
+        .filter_map(|rel| recorded_path(&dir, rel))
         .collect();
     paths.sort();
     Ok(paths)
+}
+
+/// What the store may hold of `kind` that no file does: the path of every
+/// dirty or conflicted record, of every record that cannot be read or used
+/// (which may be either), and of every part of the store that cannot be read
+/// ([`covered_path`]). An Everything reset, which wipes the store, refuses
+/// while any is left.
+pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Vec<String> {
+    let dir = records_dir(kind);
+    let listing = match workspace
+        .editor_sessions()
+        .and_then(|store| store.list(&dir))
+    {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::warn!(?kind, %error, "the recovery records cannot be listed");
+            return vec![covered_path(&dir, &dir)];
+        }
+    };
+    let mut paths: Vec<String> = listing
+        .unreadable
+        .iter()
+        .map(|part| covered_path(&dir, part))
+        .collect();
+    for path in listing
+        .records
+        .iter()
+        .filter_map(|rel| recorded_path(&dir, rel))
+    {
+        match read(workspace, kind, &path) {
+            Ok(Stored::Missing | Stored::Skipped) => {}
+            Ok(Stored::Record(record))
+                if matches!(
+                    record.lifecycle,
+                    RecoveryState::Clean | RecoveryState::Removed
+                ) => {}
+            Ok(Stored::Record(_)) => paths.push(path),
+            Ok(Stored::Unusable(error)) | Err(error) => {
+                tracing::warn!(path, ?kind, %error, "a recovery record cannot be read");
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// Classify the file of a record's `path` as the loaders judge it: a path
+/// that runs through a file where a directory was can name no file, so it
+/// is missing, as surely as a path whose file is gone. Any other error is
+/// the error: a file that cannot be looked at is not missing.
+pub(crate) fn classify_recorded_file(
+    workspace: &Workspace,
+    path: &str,
+) -> Result<WorkspacePath, ChanError> {
+    match workspace.classify_workspace_path(path) {
+        Err(_) if parent_is_a_file(workspace, path) => Ok(WorkspacePath::Missing),
+        classified => classified,
+    }
+}
+
+/// Whether a directory `path` runs through is a file now (or another entry
+/// that is not a directory, a symlink aside).
+fn parent_is_a_file(workspace: &Workspace, path: &str) -> bool {
+    let mut parent = String::new();
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        if names.peek().is_none() {
+            break;
+        }
+        if !parent.is_empty() {
+            parent.push('/');
+        }
+        parent.push_str(name);
+        match workspace.classify_workspace_path(&parent) {
+            Ok(WorkspacePath::Directory(_)) => {}
+            Ok(WorkspacePath::Regular(_)) => return true,
+            Ok(WorkspacePath::Special(kind)) => {
+                return !matches!(kind, chan_workspace::PathKind::Symlink)
+            }
+            Ok(WorkspacePath::Missing) | Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Remove `path`'s record of `kind`; a record already gone is removed.
