@@ -58,8 +58,9 @@ export function peekHostVocabulary(): ReadonlySet<string> | null {
   return cached;
 }
 
-/// A native file transfer the page can hand to the app.
-export type NativeTransfer = "download_file_native" | "upload_files_native";
+/// A native file transfer the page can hand to the app: a file of the
+/// server, picked files, or bytes the page made (a PDF export).
+export type NativeTransfer = "download_file_native" | "upload_files_native" | "begin_generated_download";
 
 /// Whether the app runs `command` for the page: chan-desktop does, with its
 /// own picker and its own HTTP client. The phone apps carry the Tauri runtime

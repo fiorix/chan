@@ -8,6 +8,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 const h = vi.hoisted(() => ({
   statuses: [] as string[],
   read: null as null | (() => Promise<{ content: string }>),
+  app: false,
+  phone: false,
 }));
 
 vi.mock("./store.svelte", () => ({
@@ -18,9 +20,14 @@ vi.mock("./store.svelte", () => ({
 vi.mock("../api/client", () => ({
   api: { read: vi.fn(async () => h.read!()) },
 }));
+// A Tauri app runs the desktop's generated download only when it advertises
+// it: chan-desktop does, the phone apps do not.
 vi.mock("../api/desktop", () => ({
-  isTauriDesktop: () => false,
+  isTauriDesktop: () => h.app,
   saveBytesToDownloads: vi.fn(),
+}));
+vi.mock("../api/nativeVocabulary", () => ({
+  hostRunsTransfer: (command: string) => h.app && !h.phone && command === "begin_generated_download",
 }));
 vi.mock("../api/download", () => ({ downloadBytes: vi.fn() }));
 vi.mock("../editor/pdf_export", async (importOriginal) => ({
@@ -28,6 +35,7 @@ vi.mock("../editor/pdf_export", async (importOriginal) => ({
   exportMarkdownToPdf: vi.fn(async () => new Uint8Array([37, 80, 68, 70])),
 }));
 
+import { saveBytesToDownloads } from "../api/desktop";
 import { downloadBytes } from "../api/download";
 import { exportPathToPdf } from "./fileActionExecutors";
 import { ui } from "./store.svelte";
@@ -35,6 +43,8 @@ import { ui } from "./store.svelte";
 afterEach(() => {
   h.statuses = [];
   h.read = null;
+  h.app = false;
+  h.phone = false;
   vi.clearAllMocks();
 });
 
@@ -57,5 +67,29 @@ describe("exporting a document whose name holds a backslash", () => {
 
     expect(downloadBytes).toHaveBeenCalledWith(expect.any(Uint8Array), "a\\b.pdf", "application/pdf");
     expect(h.statuses.at(-1)).toBe("exported a\\b.pdf");
+  });
+});
+
+describe("where the PDF goes", () => {
+  test("chan-desktop saves it through its own Downloads pipeline", async () => {
+    h.app = true;
+    h.read = async () => ({ content: "# a" });
+
+    await exportPathToPdf("notes/a.md");
+
+    expect(saveBytesToDownloads).toHaveBeenCalledWith(expect.any(Uint8Array), "a.pdf");
+    expect(downloadBytes).not.toHaveBeenCalled();
+  });
+
+  test("a phone app hands it to the WebView's own download, as a browser does", async () => {
+    h.app = true;
+    h.phone = true;
+    h.read = async () => ({ content: "# a" });
+
+    await exportPathToPdf("notes/a.md");
+
+    expect(downloadBytes).toHaveBeenCalledWith(expect.any(Uint8Array), "a.pdf", "application/pdf");
+    expect(saveBytesToDownloads).not.toHaveBeenCalled();
+    expect(h.statuses.at(-1)).toBe("exported a.pdf");
   });
 });
