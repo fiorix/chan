@@ -1,6 +1,7 @@
-//! The desktop-dialed WebSocket legs of a reverse tunnel (`cs tunnel`).
+//! The devserver's side of a reverse tunnel (`cs tunnel`): the app-dialed
+//! WebSocket legs, and the plain request that reads a tunnel's state.
 //!
-//! Two GET WS routes on the launcher router, both addressed by the
+//! Three GET routes on the launcher router, each addressed by the
 //! server-minted unguessable tunnel id (see `chan_revtunnel::wire` for the
 //! full three-leg contract):
 //!
@@ -12,9 +13,12 @@
 //!   accepted TCP connection. Binary frames are raw bytes. On a negotiated
 //!   half-close leg, a Text `half_close` frame ends the sender's direction.
 //!   The devserver dials `127.0.0.1:{devserver_port}` and splices.
+//! - `STATE_PATH` (`?tunnel=<id>`): a plain request answered with where the
+//!   tunnel stands (waiting, held or ended), which a gateway relays as it is;
+//!   the phone apps ask it before they answer a trigger.
 //!
-//! Mounted from `routes::library` inside the launcher-bearer gate, so both
-//! paths accept the bearer as `?t=` (a WebSocket client cannot always set an
+//! Mounted from `routes::library` inside the launcher-bearer gate, so each
+//! path accepts the bearer as `?t=` (a WebSocket client cannot always set an
 //! `Authorization` header).
 
 use std::net::Ipv4Addr;

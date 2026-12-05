@@ -289,6 +289,9 @@ impl TunnelRegistry {
         match map.get(tunnel_id) {
             None => crate::wire::TunnelState::Ended,
             Some(entry) if entry.control_attached => crate::wire::TunnelState::Held,
+            // A control socket reported its first frame and has left: no app
+            // can answer any more, and the tunnel is on its way out.
+            Some(entry) if entry.ready_tx.is_none() => crate::wire::TunnelState::Ended,
             Some(_) => crate::wire::TunnelState::Waiting,
         }
     }
@@ -370,6 +373,19 @@ mod tests {
         assert_eq!(registry.state("tun-1"), TunnelState::Held);
         drop(registration);
         assert_eq!(registry.state("tun-1"), TunnelState::Ended);
+
+        // A control socket that leaves before its first frame leaves the
+        // tunnel to another app; one that has answered leaves it ended.
+        let _registration = registry.register("tun-2", &spec());
+        drop(registry.attach_control("tun-2").unwrap());
+        assert_eq!(registry.state("tun-2"), TunnelState::Waiting);
+        let attach = registry.attach_control("tun-2").unwrap();
+        assert!(attach.report(ReadyReport::Failed {
+            message: "no".into()
+        }));
+        assert_eq!(registry.state("tun-2"), TunnelState::Held);
+        drop(attach);
+        assert_eq!(registry.state("tun-2"), TunnelState::Ended);
     }
 
     #[tokio::test]

@@ -1425,9 +1425,10 @@ async fn handle_library_command_launch(
 }
 
 /// The desktop-dialed reverse-tunnel legs (`cs tunnel`), and the plain
-/// request that reads a tunnel's state, behind their own owner gate. They live under `/api/library/*` because `/api/devserver/*` is
-/// 404'd on the gateway's public wildcard; handlers and the three-leg contract
-/// are documented in `routes::tunnel`.
+/// request that reads a tunnel's state, behind their own owner gate. They
+/// live under `/api/library/*` because `/api/devserver/*` is 404'd on the
+/// gateway's public wildcard; handlers and the three-leg contract are
+/// documented in `routes::tunnel`.
 fn tunnel_legs() -> Router<LauncherHost> {
     Router::new()
         .route(
@@ -7949,31 +7950,6 @@ mod window_op_route_tests {
     /// before the upgrade; the owner's apps and a local caller reach the
     /// `WebSocketUpgrade` extractor, which rejects a plain GET. This test does
     /// not exercise the separate window-addressed trigger.
-    /// A tunnel's state answers the owner's apps and a local caller, and is
-    /// refused to every other caller as the legs are.
-    #[tokio::test]
-    async fn only_the_owners_apps_and_a_local_caller_read_a_tunnels_state() {
-        let host = Arc::new(WorkspaceHost::new(library(), crate::route_builder()));
-        let router = launcher_router(host, None, None);
-        let uri = "/api/library/tunnel/state?tunnel=tun-1";
-        for caller in Caller::ALL {
-            let (status, body) = send_as(&router, caller, "GET", uri, None).await;
-            if matches!(
-                caller,
-                Caller::Local | Caller::DesktopOwner | Caller::MobileOwner
-            ) {
-                assert_eq!(status, StatusCode::OK, "{caller:?}: {body}");
-                assert_eq!(body, r#"{"state":"ended"}"#, "{caller:?}");
-            } else {
-                assert_eq!(status, StatusCode::FORBIDDEN, "{caller:?}");
-                assert_eq!(
-                    body, r#"{"error":"reverse tunnels are not available for this gateway role"}"#,
-                    "{caller:?}"
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn only_the_owners_apps_and_a_local_caller_reach_the_reverse_tunnel_legs() {
         let host = Arc::new(WorkspaceHost::new(library(), crate::route_builder()));
@@ -7997,6 +7973,31 @@ mod window_op_route_tests {
                         "{caller:?} {uri}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A tunnel's state answers the owner's apps and a local caller, and is
+    /// refused to every other caller as the legs are.
+    #[tokio::test]
+    async fn only_the_owners_apps_and_a_local_caller_read_a_tunnels_state() {
+        let host = Arc::new(WorkspaceHost::new(library(), crate::route_builder()));
+        let router = launcher_router(host, None, None);
+        let uri = "/api/library/tunnel/state?tunnel=tun-1";
+        for caller in Caller::ALL {
+            let (status, body) = send_as(&router, caller, "GET", uri, None).await;
+            if matches!(
+                caller,
+                Caller::Local | Caller::DesktopOwner | Caller::MobileOwner
+            ) {
+                assert_eq!(status, StatusCode::OK, "{caller:?}: {body}");
+                assert_eq!(body, r#"{"state":"ended"}"#, "{caller:?}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{caller:?}");
+                assert_eq!(
+                    body, r#"{"error":"reverse tunnels are not available for this gateway role"}"#,
+                    "{caller:?}"
+                );
             }
         }
     }

@@ -33,7 +33,13 @@
 //!    direct leg. The devserver dials `127.0.0.1:{devserver_port}` when the
 //!    socket opens and splices.
 //!
-//! Both WebSocket paths live under `/api/library/*` deliberately:
+//! A plain GET of [`STATE_PATH`] reads where a tunnel stands
+//! ([`TunnelState`]). A gateway answers a WebSocket upgrade itself and closes
+//! on any devserver refusal, so the 409 and 404 above reach only a direct
+//! dial; the phone apps ask the state after their wait instead, and leave a
+//! tunnel another app holds, or one that has ended, before they bind.
+//!
+//! All three paths live under `/api/library/*` deliberately:
 //! `/api/devserver/*` is 404'd by the gateway on the public wildcard, so a
 //! control surface there could never work for a gateway-attached desktop.
 
@@ -54,7 +60,7 @@ pub const CONN_PATH: &str = "/api/library/tunnel/conn";
 /// holds the tunnel or that it has ended.
 pub const STATE_PATH: &str = "/api/library/tunnel/state";
 
-/// Query parameter naming the tunnel on both paths.
+/// Query parameter naming the tunnel on each path.
 pub const TUNNEL_PARAM: &str = "tunnel";
 
 /// Query parameter naming one accepted connection on [`CONN_PATH`].

@@ -4788,7 +4788,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let entry_hits = Arc::new(AtomicUsize::new(0));
-        let asked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let asked = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let entry_hits_route = Arc::clone(&entry_hits);
@@ -4815,7 +4815,11 @@ mod tests {
                                 .and_then(|value| value.to_str().ok())
                                 .unwrap_or_default()
                                 .to_string();
-                            asked.lock().unwrap().push((uri.to_string(), cookie));
+                            let bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
+                            asked
+                                .lock()
+                                .unwrap()
+                                .push((uri.to_string(), cookie, bearer));
                             axum::http::StatusCode::NOT_FOUND
                         }
                     },
@@ -4848,6 +4852,7 @@ mod tests {
             asked[0].1.contains("__Host-devserver_gate=opaque-once"),
             "{asked:?}"
         );
+        assert!(!asked[0].2, "the devserver's bearer went to the gateway");
 
         server.abort();
     }
