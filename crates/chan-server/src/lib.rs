@@ -1858,10 +1858,11 @@ impl TunnelOrigin {
         self.caller.is_owner()
     }
 
-    /// The owner, on a session minted for the desktop app. A client the
-    /// gateway did not state is never the desktop.
-    pub(crate) fn owner_desktop(&self) -> bool {
-        self.caller.is_owner_desktop()
+    /// The owner, on a session minted for one of the owner's apps: the
+    /// desktop app or a phone app. A client the gateway did not state is
+    /// neither.
+    pub(crate) fn owner_app(&self) -> bool {
+        self.caller.is_owner_app()
     }
 }
 

@@ -147,10 +147,10 @@ impl Claims {
         self.sub == self.owner_user_id
     }
 
-    /// True only for the owner calling through a session minted for the
-    /// desktop app.
-    pub fn is_owner_desktop(&self) -> bool {
-        self.is_owner() && self.client == ClientType::Desktop
+    /// True only for the owner calling through a session minted for one of
+    /// the owner's apps: the desktop app or a phone app.
+    pub fn is_owner_app(&self) -> bool {
+        self.is_owner() && matches!(self.client, ClientType::Desktop | ClientType::Mobile)
     }
 }
 
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(got.sub, c.sub);
         assert!(got.is_owner());
         assert_eq!(got.client, ClientType::Desktop);
-        assert!(got.is_owner_desktop());
+        assert!(got.is_owner_app());
     }
 
     // A signed span wider than an i64 (an `iat` near the minimum) is an
@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn each_client_type_round_trips_and_only_the_owner_on_the_desktop_is_the_owner_desktop() {
+    fn each_client_type_round_trips_and_only_the_owner_on_an_app_is_the_owner_app() {
         let key = derive_assertion_key("chan_pat_secret");
         for (client, wire) in [
             (ClientType::Desktop, "desktop"),
@@ -466,7 +466,10 @@ mod tests {
             let got = verify(&key, &sign(&key, &owner).unwrap(), "a.dev", "drv", "owner").unwrap();
             assert_eq!(got.client, client);
             assert!(got.is_owner());
-            assert_eq!(got.is_owner_desktop(), client == ClientType::Desktop);
+            assert_eq!(
+                got.is_owner_app(),
+                matches!(client, ClientType::Desktop | ClientType::Mobile)
+            );
 
             let grantee = claims("grantee", "owner", "a.dev", "drv", client);
             let got = verify(
@@ -478,7 +481,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(got.client, client);
-            assert!(!got.is_owner_desktop(), "{wire} grantee");
+            assert!(!got.is_owner_app(), "{wire} grantee");
         }
     }
 
@@ -522,7 +525,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{shape}: {e}"));
             assert_eq!(got.client, ClientType::Unknown, "{shape}");
             assert!(got.is_owner(), "{shape}");
-            assert!(!got.is_owner_desktop(), "{shape}");
+            assert!(!got.is_owner_app(), "{shape}");
         }
     }
 

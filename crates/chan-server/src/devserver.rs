@@ -3980,8 +3980,9 @@ fn build_devserver_app(
     // surface: the gateway admits only the owner and a grantee to a devserver
     // session, and a grant carries the owner's authority over the devserver.
     // The one launcher route a grantee does not share is the reverse-tunnel
-    // pair, whose legs `require_owner_desktop` admits only on the owner's
-    // desktop session. That gate does not govern the window-addressed trigger.
+    // pair, whose legs `require_owner_app` admits only on the owner's
+    // desktop or phone session. That gate does not govern the window-addressed
+    // trigger.
     // The cell is filled with the bound address after the listener binds
     // (unfilled on a tunnel-only devserver, where `require_mutable` answers
     // 503).
@@ -22382,7 +22383,7 @@ mod tests {
     /// with signed assertions, a grantee adds, stops, starts and forgets a
     /// library workspace and gets the full launcher surface, exactly as the
     /// owner and a local caller do, whichever client the owner is on. The
-    /// reverse-tunnel legs are the owner's desktop app's.
+    /// reverse-tunnel legs are the owner's desktop and phone apps' alone.
     /// An assertion whose subject names no user, the nil UUID or an empty
     /// subject, is refused with 401 at the tunnel layer on every one of those
     /// requests before the launcher sees it.
@@ -22554,16 +22555,17 @@ mod tests {
         }
     }
 
-    /// Only the owner's desktop app opens a reverse tunnel. Over the real
-    /// tunnel layer with signed assertions, the owner on a desktop session and
-    /// a local caller reach both legs (the `WebSocketUpgrade` extractor then
-    /// rejects the plain GET). The owner on a browser session, the owner on a
-    /// session whose client the gateway did not state, the owner through a
-    /// gateway whose assertion has no client claim at all, and a grantee on
-    /// either client are refused with 403 before the upgrade. Each of those
-    /// callers still reaches an ordinary launcher route.
+    /// Only the owner's desktop and phone apps open a reverse tunnel. Over the
+    /// real tunnel layer with signed assertions, the owner on a desktop or
+    /// phone session and a local caller reach both legs (the
+    /// `WebSocketUpgrade` extractor then rejects the plain GET). The owner on
+    /// a browser session, the owner on a session whose client the gateway did
+    /// not state, the owner through a gateway whose assertion has no client
+    /// claim at all, and a grantee on any client are refused with 403 before
+    /// the upgrade. Each of those callers still reaches an ordinary launcher
+    /// route.
     #[tokio::test]
-    async fn the_reverse_tunnel_legs_open_only_to_the_owners_desktop_through_the_tunnel() {
+    async fn the_reverse_tunnel_legs_open_only_to_the_owners_apps_through_the_tunnel() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
 
@@ -22639,7 +22641,7 @@ mod tests {
         for (caller, reaches) in [
             ("local", true),
             ("owner", true),
-            ("mobile owner", false),
+            ("mobile owner", true),
             ("browser owner", false),
             ("unknown-client owner", false),
             ("owner, pre-client gateway", false),
