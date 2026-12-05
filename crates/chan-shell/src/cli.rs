@@ -112,8 +112,9 @@ terminal. A workspace-only command's refusal IS the check.
 itself; a devserver terminal the desktop views refuses them, and so does a
 `chan-term` window started with a command, `--hold`, `--app-id` or
 `--title`, which runs in a process of its own. `window rm` also works
-headless. `tunnel` needs a devserver terminal viewed in the desktop app;
-the desktop's own terminals and a standalone `chan serve` refuse it.
+headless. `tunnel` needs a devserver terminal viewed in the desktop app or
+the phone app; the desktop's own terminals and a standalone `chan serve`
+refuse it.
 
 EXAMPLES:
 Confirm you are in a chan terminal, and find out which one:
@@ -475,7 +476,7 @@ pub enum ShellAction {
         #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: PathBuf,
     },
-    /// Forward ports of the desktop machine back to this host
+    /// Forward ports of the machine viewing this window back to this host
     #[command(long_about = help::CS_TUNNEL)]
     #[command(after_long_help = help::CS_TUNNEL_AFTER)]
     Tunnel {

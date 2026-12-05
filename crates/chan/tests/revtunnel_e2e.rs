@@ -2478,15 +2478,15 @@ async fn tunnel_status_retains_refusal_and_no_ack_timeout_until_seen() {
         // A refusal is the generic error; the elapsed ready window is the
         // timeout line, so the CLI exits 124 for it and 1 for the refusal.
         let error = if refused {
-            cs.expect_error("desktop refused the tunnel").await
+            cs.expect_error("the app refused the tunnel").await
         } else {
-            cs.expect_timeout("no desktop answered").await
+            cs.expect_timeout("no app answered").await
         };
         assert!(
             error.contains(if refused {
-                "desktop refused"
+                "the app refused"
             } else {
-                "no chan-desktop answered"
+                "no chan app answered"
             }),
             "readiness failure: {error}"
         );
@@ -2588,14 +2588,14 @@ async fn a_group_of_two_specs_opens_two_listeners_and_ends_together() {
     assert_eq!(
         lines[0],
         format!(
-            "tunnel open: desktop {} -> devserver 127.0.0.1:{} (tcp)",
+            "tunnel open: app {} -> devserver 127.0.0.1:{} (tcp)",
             first.bound, first_echo.port
         )
     );
     assert_eq!(
         lines[1],
         format!(
-            "tunnel open: desktop {} -> devserver 127.0.0.1:{} (tcp)",
+            "tunnel open: app {} -> devserver 127.0.0.1:{} (tcp)",
             second.bound, second_echo.port
         )
     );
@@ -2641,7 +2641,7 @@ async fn a_listener_the_desktop_cannot_bind_fails_the_group_and_closes_the_other
     assert!(failure.contains("cannot listen on"), "{failure}");
 
     let error = cs.expect_error("group refusal").await;
-    assert!(error.starts_with("desktop refused the tunnel"), "{error}");
+    assert!(error.starts_with("the app refused the tunnel"), "{error}");
     assert!(
         error.contains(&format!("desktop 127.0.0.1:{taken_port}")),
         "the refused spec is named: {error}"

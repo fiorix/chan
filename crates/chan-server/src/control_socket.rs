@@ -4235,8 +4235,9 @@ fn tunnel_ready_timeout_message(window_id: &str, unanswered: usize, total: usize
         String::new()
     };
     format!(
-        "no chan-desktop answered {which}within {}s: window {window_id:?} must be open in \
-         chan-desktop, which is the only client that can host a tunnel (a browser tab cannot)",
+        "no chan app answered {which}within {}s: window {window_id:?} must be open in the \
+         owner's chan-desktop or chan phone app, the only clients that can host a tunnel \
+         (a browser tab cannot)",
         chan_revtunnel::wire::READY_TIMEOUT_SECS
     )
 }
@@ -4385,7 +4386,7 @@ async fn handle_tunnel<R, W>(
                             write,
                             &ControlResponse::Error {
                                 message: format!(
-                                    "desktop refused the tunnel ({}): {message}",
+                                    "the app refused the tunnel ({}): {message}",
                                     specs[index]
                                 ),
                             },
@@ -4446,7 +4447,7 @@ async fn handle_tunnel<R, W>(
         .zip(&specs)
         .map(|(authority, spec)| {
             format!(
-                "tunnel open: desktop {authority} -> devserver 127.0.0.1:{} ({})",
+                "tunnel open: app {authority} -> devserver 127.0.0.1:{} ({})",
                 spec.devserver_port, spec.proto
             )
         })
@@ -15165,7 +15166,7 @@ position = { row = 0, col = 1 }
         match read_response(&mut reader).await {
             Some(ControlResponse::Timeout { message }) => {
                 assert!(
-                    message.starts_with("no chan-desktop answered within"),
+                    message.starts_with("no chan app answered within"),
                     "{message}"
                 );
                 assert!(message.contains("w-1"), "{message}");
@@ -15251,8 +15252,8 @@ position = { row = 0, col = 1 }
         match read_response(&mut reader).await {
             Some(ControlResponse::Ok { message }) => assert_eq!(
                 message,
-                "tunnel open: desktop 127.0.0.1:8080 -> devserver 127.0.0.1:3000 (tcp)\n\
-                 tunnel open: desktop [::1]:8081 -> devserver 127.0.0.1:3001 (tcp)"
+                "tunnel open: app 127.0.0.1:8080 -> devserver 127.0.0.1:3000 (tcp)\n\
+                 tunnel open: app [::1]:8081 -> devserver 127.0.0.1:3001 (tcp)"
             ),
             other => panic!("expected the group acknowledgement, got {other:?}"),
         }
@@ -15313,7 +15314,7 @@ position = { row = 0, col = 1 }
         match read_response(&mut reader).await {
             Some(ControlResponse::Error { message }) => {
                 assert!(
-                    message.starts_with("desktop refused the tunnel"),
+                    message.starts_with("the app refused the tunnel"),
                     "{message}"
                 );
                 assert!(message.contains("desktop 127.0.0.1:8081"), "{message}");
@@ -15365,7 +15366,7 @@ position = { row = 0, col = 1 }
         match read_response(&mut reader).await {
             Some(ControlResponse::Timeout { message }) => {
                 assert!(
-                    message.starts_with("no chan-desktop answered for 2 of 3 tunnels within"),
+                    message.starts_with("no chan app answered for 2 of 3 tunnels within"),
                     "{message}"
                 );
                 assert!(message.contains("w-1"), "{message}");

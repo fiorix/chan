@@ -2476,8 +2476,9 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
         half_close: frame.half_close === true,
       });
     } catch (err) {
-      // The desktop refused (udp, gateway attach, no live connection) or the
-      // ACL denied. Bind failures are reported to the devserver by the native
+      // The app refused (udp, gateway attach, no live connection, a phone's
+      // limits) or the ACL denied. Bind failures, and a phone's refusals once
+      // it knows the devserver, are reported to the devserver by the native
       // side; everything else only surfaces here.
       console.warn("openReverseTunnel: open_reverse_tunnel IPC failed", err);
       setTransientStatus(`tunnel failed: ${errorText(err)}`);
