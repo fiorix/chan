@@ -7023,4 +7023,205 @@ mod tests {
             said[0]
         );
     }
+
+    // ---- known defects ----------------------------------------------------
+    //
+    // Each test below states what should happen and fails because of the
+    // defect its name gives. A restart is a fresh registry over the same
+    // workspace with nothing of the old one flushed or closed, which is
+    // what a process that ends without its shutdown leaves.
+
+    /// Attach to `path` through a registry built after a restart, and the
+    /// first frame of the answer.
+    async fn attach_after_restart(
+        fx: &Fixture,
+        path: &str,
+        resume: Option<Resume<'_>>,
+    ) -> (DocAttachHandle, Value) {
+        let restarted = Arc::new(DocRegistry::new());
+        let mut handle = restarted
+            .attach(&fx.workspace, path, "w-after", resume)
+            .await
+            .expect("attach after the restart");
+        let mut frames = handle.take_frames();
+        let answer = drain(&mut frames)
+            .into_iter()
+            .next()
+            .expect("an answer to the attach");
+        (handle, answer)
+    }
+
+    /// The push path answers `push-ok` at once; the recovery record follows
+    /// on the next flusher tick, and the disk write after the debounce. A
+    /// process that ends in between leaves a record behind the version the
+    /// page was told is confirmed, and the next object is built from it.
+    #[tokio::test]
+    async fn known_defect_a_push_acknowledged_before_its_recovery_record_is_lost_by_a_crash() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        // X is acknowledged and reaches the record on a flusher tick.
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .unwrap();
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        // Y is acknowledged, and the process ends before the next tick.
+        handle
+            .push(1, None, vec![update("c1", json!([6, [0, "Y"]]))])
+            .unwrap();
+        let acked: Vec<Value> = drain(&mut frames)
+            .into_iter()
+            .filter(|frame| frame["type"] == "push-ok")
+            .collect();
+        assert_eq!(acked.last().map(|f| f["version"].clone()), Some(json!(2)));
+        let confirmed = handle.session().epoch().to_string();
+        drop(handle);
+
+        let (_after, answer) = attach_after_restart(
+            &fx,
+            "a.md",
+            Some(Resume {
+                version: 2,
+                epoch: Some(&confirmed),
+            }),
+        )
+        .await;
+        assert_eq!(
+            answer["doc"].as_str(),
+            Some("helloXY"),
+            "the page holds helloXY at version 2 as confirmed; the object built \
+             after the crash answers {answer}"
+        );
+    }
+
+    /// A record larger than the file's write budget is stored as a skipped
+    /// marker. A record holds the authority and the baseline, two copies of
+    /// the text, so a document past about half the 2 MiB limit has no
+    /// record at all: an acknowledged edit lives only in memory until the
+    /// debounced disk write.
+    #[tokio::test]
+    async fn known_defect_a_document_over_half_the_write_limit_keeps_no_recovery_record() {
+        let text = "a".repeat(1_100_000);
+        let fx = fixture(&[("big.md", text.as_str())]);
+        let (handle, mut frames) = attach(&fx, "big.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([1_100_000, [0, "Y"]]))])
+            .unwrap();
+        // The tick writes the record, as it does for a small document.
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(sidecar_record(&fx, "big.md")).unwrap()).unwrap();
+        drop(handle);
+
+        let (_after, answer) = attach_after_restart(&fx, "big.md", None).await;
+        let doc = answer["doc"].as_str().unwrap_or("");
+        assert_eq!(
+            (
+                record.get("skipped").is_some(),
+                doc.len(),
+                doc.ends_with('Y')
+            ),
+            (false, 1_100_001, true),
+            "the record kept {:?}; after the crash the document is {} bytes at version {}",
+            record
+                .as_object()
+                .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            doc.len(),
+            answer["version"]
+        );
+    }
+
+    /// The flusher fans a write error only from a session's second failure
+    /// in a row. An attached page waiting on its save hears nothing of the
+    /// first; it learns of the failure one flusher tick later, and only if
+    /// the next attempt fails as well.
+    #[tokio::test]
+    async fn known_defect_the_first_failed_disk_write_tells_no_attached_page() {
+        let fx = fixture(&[("a.md", "x")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .unwrap();
+        drain(&mut frames);
+
+        handle.session().test_fail_after_preflight();
+        let first = flush_session(handle.session(), &fx.workspace, &fx.self_writes).await;
+        let after_first = drain(&mut frames);
+        // The target is a directory now, so the next attempt fails too.
+        let second = flush_session(handle.session(), &fx.workspace, &fx.self_writes).await;
+        let after_second = drain(&mut frames);
+
+        let errors = |frames: &[Value]| {
+            frames
+                .iter()
+                .filter(|frame| frame["type"] == "flush" && frame["error"].is_string())
+                .count()
+        };
+        assert_eq!(
+            (first, errors(&after_first), second, errors(&after_second)),
+            (false, 1, false, 1),
+            "after the first failure: {after_first:?}; after the second: {after_second:?}"
+        );
+    }
+
+    /// A storage reset or a shutdown flushes each session once, then closes
+    /// it. When that write fails it is the session's first failure, which
+    /// fans nothing: the page hears `closed` and nothing tells it the file
+    /// lacks the text the session confirmed.
+    #[tokio::test]
+    async fn known_defect_a_close_whose_only_flush_fails_tells_the_page_nothing_of_it() {
+        let fx = fixture(&[("a.md", "x")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .unwrap();
+        drain(&mut frames);
+
+        handle.session().test_fail_after_preflight();
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        let seen = drain(&mut frames);
+        let kinds: Vec<&str> = seen
+            .iter()
+            .map(|frame| {
+                if frame["error"].is_string() {
+                    "flush-error"
+                } else {
+                    frame["type"].as_str().unwrap_or("?")
+                }
+            })
+            .collect();
+        assert_eq!(kinds, vec!["flush-error", "closed"], "{seen:?}");
+    }
+
+    /// A live session folds a disk edit that does not overlap its own in a
+    /// three-way merge
+    /// (`nonoverlapping_external_edit_merges_flushes_and_broadcasts_once`).
+    /// The same two edits, met by the object rebuilt from the recovery
+    /// record after a restart, are a conflict: `from_recovery` compares the
+    /// disk with the record's two texts and never merges.
+    #[tokio::test]
+    async fn known_defect_a_recovered_record_conflicts_with_a_disk_edit_a_live_session_merges() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\ngamma\n")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, " local"], 12]))])
+            .unwrap();
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        drop(handle);
+        // While the server is down another program edits another line.
+        fx.external_write("a.md", "alpha\nbeta\ngamma disk\n");
+
+        let (_after, answer) = attach_after_restart(&fx, "a.md", None).await;
+        assert_eq!(
+            (answer["doc"].as_str(), answer["conflicted"].as_bool()),
+            (Some("alpha local\nbeta\ngamma disk\n"), Some(false)),
+            "{answer}"
+        );
+    }
 }

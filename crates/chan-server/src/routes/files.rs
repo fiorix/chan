@@ -10990,3 +10990,411 @@ mod raw_body_tests {
         assert_eq!(result.unwrap(), 42);
     }
 }
+
+/// Text-safety defects of the files route beside live document sessions.
+/// Each test states what should happen and fails because of the defect its
+/// name gives.
+#[cfg(test)]
+mod known_defect_tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use axum::body::{Body, Bytes};
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+    use futures::SinkExt;
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::doc_divert_tests::{divert_app, http, raw_put_body};
+    use crate::doc_sessions::changes::UpdateJson;
+    use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry};
+    use crate::extract::Path as AxumPath;
+    use crate::state::AppState;
+
+    fn update(client: &str, changes: Value) -> UpdateJson {
+        UpdateJson {
+            client_id: client.into(),
+            changes: serde_json::from_value(changes).expect("valid change set"),
+        }
+    }
+
+    fn drain(frames: &mut UnboundedReceiver<String>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(raw) = frames.try_recv() {
+            out.push(serde_json::from_str(&raw).unwrap());
+        }
+        out
+    }
+
+    /// A page's first attach to `path`: the handle, its frames, and the
+    /// snapshot it was answered with.
+    async fn attach_page(
+        state: &Arc<AppState>,
+        path: &str,
+        window: &str,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>, Value) {
+        let workspace = state.try_workspace().unwrap();
+        let mut handle = state
+            .doc_sessions
+            .attach(&workspace, path, window, None)
+            .await
+            .expect("attach");
+        let mut frames = handle.take_frames();
+        let snapshot = drain(&mut frames).into_iter().next().expect("a snapshot");
+        (handle, frames, snapshot)
+    }
+
+    /// A classic write whose body has not arrived: its handler has run up
+    /// to the body, past the check for a live session, and waits there.
+    async fn stalled_put(
+        state: &Arc<AppState>,
+        path: &str,
+        expected_mtime_ns: Option<String>,
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        futures::channel::mpsc::Sender<Result<Bytes, Infallible>>,
+    ) {
+        let (body, rx) = futures::channel::mpsc::channel::<Result<Bytes, Infallible>>(1);
+        let put = tokio::spawn(raw_put_body(
+            State(state.clone()),
+            AxumPath(path.to_string()),
+            Body::from_stream(rx),
+            None,
+            expected_mtime_ns,
+            None,
+        ));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        (put, body)
+    }
+
+    async fn finish(
+        put: tokio::task::JoinHandle<axum::response::Response>,
+        mut body: futures::channel::mpsc::Sender<Result<Bytes, Infallible>>,
+        content: &'static str,
+    ) -> StatusCode {
+        body.send(Ok(Bytes::from_static(content.as_bytes())))
+            .await
+            .unwrap();
+        drop(body);
+        put.await.unwrap().status()
+    }
+
+    /// Move a file's time forward, so the session sees the write the test
+    /// made as a change whatever the filesystem clock's granularity.
+    fn advance_mtime(root: &std::path::Path, path: &str) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap();
+        let later =
+            file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(later))
+            .unwrap();
+    }
+
+    /// After a restart, a document's recovery record (text a live session
+    /// confirmed and had not written) is read only by the next attach over
+    /// the socket. Until then the files route treats the path as free: a
+    /// read serves the older disk text with no authority version, and a
+    /// classic write goes to the disk by its token and lands. The attach
+    /// that loads the record then finds the disk matching neither of the
+    /// record's texts and reports a conflict.
+    #[tokio::test]
+    async fn known_defect_a_classic_write_after_a_restart_lands_under_an_unloaded_recovery_record()
+    {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello\n").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        {
+            // Before the restart: a page's session takes Y, the flusher's
+            // tick records it, and the process ends before the disk write.
+            let before = Arc::new(DocRegistry::new());
+            let mut page = before
+                .attach(&workspace, "n.md", "w-page", None)
+                .await
+                .unwrap();
+            let _frames = page.take_frames();
+            page.push(0, None, vec![update("page", json!([5, [0, "Y"], 1]))])
+                .unwrap();
+            before.flush_pass(&workspace, &state.self_writes).await;
+        }
+        assert_eq!(workspace.read_text("n.md").unwrap(), "hello\n");
+
+        // After the restart and before any attach: a read, then the save of
+        // a tab that read the file before the restart and typed Z.
+        let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        let (written, _) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?expected_mtime_ns={token}"),
+            "hello\nZ",
+        )
+        .await;
+        let disk = std::fs::read_to_string(root.path().join("n.md")).unwrap();
+        let (_page, _frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+
+        assert_eq!(
+            (
+                read["content"].as_str(),
+                read["authority_version"].is_u64(),
+                written == StatusCode::OK,
+                disk.as_str(),
+                snapshot["doc"].as_str(),
+                snapshot["conflicted"].as_bool(),
+            ),
+            (
+                Some("helloY\n"),
+                true,
+                false,
+                "hello\n",
+                Some("helloY\n"),
+                Some(false)
+            ),
+            "(read text, read names a version, write landed, disk, snapshot text, \
+             snapshot conflicted); the write answered {written}"
+        );
+    }
+
+    /// A classic write that names a version, from a tab with no session of
+    /// its own (its read was served by another window's session), can land
+    /// after the same page's first attach to the file. The snapshot the page
+    /// judges was built before the write; the write is applied as a `$http`
+    /// update at the version the page holds; the page's first push, the
+    /// same edit found by comparing texts, is stale. `@codemirror/collab`
+    /// then rebases the page's unconfirmed edit over the `$http` update that
+    /// carried it and sends it again, which the last push here is.
+    #[tokio::test]
+    async fn known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
+        let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        let version = read["authority_version"].as_u64().expect("a version");
+        let epoch = read["authority_epoch"].as_str().expect("an id").to_string();
+        let token = read["mtime_ns"].as_str().expect("a token").to_string();
+
+        // The tab saves helloY. Its answer is lost; the request is still on
+        // its way when the page attaches the tab.
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        assert_eq!(snapshot["doc"], "hello");
+        let (written, _) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/n.md?expected_mtime_ns={token}&authority_version={version}&authority_epoch={epoch}"
+            ),
+            "helloY",
+        )
+        .await;
+        // The page judged its snapshot by text: Y is its unsent edit.
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let answered: Vec<Value> = drain(&mut frames);
+        page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
+            .unwrap();
+
+        let text = state
+            .doc_sessions
+            .get("n.md")
+            .unwrap()
+            .http_read_view()
+            .content;
+        assert_eq!(
+            text, "helloY",
+            "the write answered {written}; the first push was answered {answered:?}"
+        );
+    }
+
+    /// A classic write from a tab that holds no version is refused by a live
+    /// session (428) when it arrives after the attach. One whose handler
+    /// passed the check for a live session before the attach built it, and
+    /// whose body was still arriving, goes on to the disk path and lands
+    /// under the new session. The reconciler folds it in as a `$disk`
+    /// update, and the page's first push of the same edit meets it as in
+    /// the test above. The window is the write's upload, not one round trip.
+    #[tokio::test]
+    async fn known_defect_a_classic_write_in_flight_across_a_first_attach_doubles_the_edit() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+
+        let (put, body) = stalled_put(&state, "n.md", Some(token.to_string())).await;
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        assert_eq!(snapshot["doc"], "hello");
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let written = finish(put, body, "helloY").await;
+        advance_mtime(root.path(), "n.md");
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(WatchKind::Modified, "n.md", WorkspaceGeneration::default()),
+            )
+            .await;
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let answered: Vec<Value> = drain(&mut frames);
+        page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
+            .unwrap();
+
+        let text = state
+            .doc_sessions
+            .get("n.md")
+            .unwrap()
+            .http_read_view()
+            .content;
+        assert_eq!(
+            text, "helloY",
+            "the write answered {written}; then the page heard {answered:?}"
+        );
+    }
+
+    /// "Save here" on a missing file names neither a version nor a disk
+    /// token, so nothing can refuse it whenever it lands. Here the first
+    /// such request is still on its way when the page, which lost its
+    /// answer, sends it again; that one creates the file, the person types
+    /// Z and saves with the token it got, and then the first request lands
+    /// and puts the file back to the older text.
+    #[tokio::test]
+    async fn known_defect_a_late_write_naming_neither_version_nor_token_reverts_later_text() {
+        let (_cfg, root, state) = divert_app();
+        let (first, body) = stalled_put(&state, "n.md", None).await;
+        let (again, created) = http(&state, "PUT", "/api/fs/n.md", "helloY").await;
+        let token = created["mtime_ns"].as_str().expect("a token").to_string();
+        let (later, _) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?expected_mtime_ns={token}"),
+            "helloYZ",
+        )
+        .await;
+        let late = finish(first, body, "helloY").await;
+        let disk = std::fs::read_to_string(root.path().join("n.md")).unwrap();
+        assert_eq!(
+            (again, later, late == StatusCode::OK, disk.as_str()),
+            (StatusCode::OK, StatusCode::OK, false, "helloYZ"),
+            "the late write answered {late}"
+        );
+    }
+
+    /// A classic save whose answer was lost, sent again unchanged: the
+    /// first landed, so the token the retry names is stale, and the disk
+    /// path, which does not compare the body with the file, refuses the
+    /// person's own text as a change made on disk. A live session's divert
+    /// answers the same retry 200, since equal bytes cannot lose an update.
+    #[tokio::test]
+    async fn known_defect_a_retried_classic_write_that_landed_is_refused_as_a_disk_change() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        let uri = format!("/api/fs/n.md?expected_mtime_ns={token}");
+        let (first, _) = http(&state, "PUT", &uri, "helloY").await;
+        advance_mtime(root.path(), "n.md");
+        let (retry, refusal) = http(&state, "PUT", &uri, "helloY").await;
+        assert_eq!(
+            (first, retry),
+            (StatusCode::OK, StatusCode::OK),
+            "{refusal}"
+        );
+    }
+
+    /// The disk path judges a classic write by the file's time alone. A
+    /// document session's flush also checks that the disk still holds the
+    /// bytes it last wrote (`expected_disk`), because a writer can change a
+    /// file and keep its time (`rsync --times`, a restore from backup, a
+    /// filesystem with a coarse clock); the classic write does not, and
+    /// replaces such a change unseen.
+    #[tokio::test]
+    async fn known_defect_a_classic_write_replaces_a_disk_change_that_kept_the_file_time() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        workspace.write_text("n.md", "theirs").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("n.md"))
+            .unwrap();
+        let kept = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(token as u64);
+        file.set_times(std::fs::FileTimes::new().set_modified(kept))
+            .unwrap();
+        assert_eq!(workspace.stat("n.md").unwrap().mtime_ns, Some(token));
+
+        let (written, _) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?expected_mtime_ns={token}"),
+            "helloY",
+        )
+        .await;
+        let disk = std::fs::read_to_string(root.path().join("n.md")).unwrap();
+        assert_eq!(
+            (written == StatusCode::OK, disk.as_str()),
+            (false, "theirs"),
+            "the write answered {written}"
+        );
+    }
+
+    /// A move does not touch the document sessions under the moved path. A
+    /// session whose confirmed edit the flusher has not written yet stays
+    /// at the old path, and the page that follows the file attaches at the
+    /// new path as a first attach, to a session built from the disk, which
+    /// never had the edit.
+    #[tokio::test]
+    async fn known_defect_a_move_within_the_flush_delay_leaves_a_confirmed_edit_at_the_old_path() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
+        page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let confirmed = drain(&mut frames)
+            .iter()
+            .any(|frame| frame["type"] == "push-ok");
+        let (moved, _) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"b.md"}"#,
+        )
+        .await;
+        // The page rekeys its tab: it releases the old path.
+        drop(page);
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::rename(
+                    Some("a.md".into()),
+                    Some("b.md".into()),
+                    false,
+                    None,
+                    WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+        let old = state.doc_sessions.get("a.md");
+        let flushed_old = match &old {
+            Some(old) => flush_session(old, &workspace, &state.self_writes).await,
+            None => false,
+        };
+        let (_page, _frames, snapshot) = attach_page(&state, "b.md", "w-page").await;
+
+        assert_eq!(
+            (confirmed, moved, snapshot["doc"].as_str()),
+            (true, StatusCode::OK, Some("helloY")),
+            "the old path's session holds {:?} (its flush returned {flushed_old}); \
+             a.md on disk: {}",
+            old.map(|old| old.http_read_view().content),
+            root.path().join("a.md").exists()
+        );
+    }
+}
