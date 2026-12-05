@@ -104,7 +104,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [phones cannot refresh a page][phonerefresh] | not started | read |
 | [`cs tunnel` on the phones][phonetunnel] | part built | device reading |
 | [`cs tunnel` via a gateway][phonetunnelgw] | built | device reading |
-| [`cs upload` and `cs download` on the phones][phonetransfer] | not started | read |
+| [`cs upload` and `cs download` on the phones][phonetransfer] | built | device reading |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phones skip the tunnel refresh][phonerefreshcall] | not started | build |
 | [phone release-build hardening][phonehardening] | part built | credential, device reading |
