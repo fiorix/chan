@@ -143,6 +143,12 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn open_tunnel_view(&self, _url: &str) -> Result<(), String> {
         Err("this platform has no view to open a tunnel in".to_string())
     }
+
+    /// Offer `path`, a file the main WebView downloaded, through the
+    /// platform's share sheet over the WebView.
+    fn share_download(&self, _path: &Path) -> Result<(), String> {
+        Err("this platform has no share sheet for downloads".to_string())
+    }
 }
 
 #[cfg(test)]

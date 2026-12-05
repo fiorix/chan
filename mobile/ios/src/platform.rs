@@ -124,6 +124,10 @@ impl MobilePlatform for IosPlatform {
         crate::tunnel_view::open(&self.app, url)
     }
 
+    fn share_download(&self, path: &Path) -> Result<(), String> {
+        crate::share_sheet::open(&self.app, path)
+    }
+
     fn install_lifecycle_observer(&self) -> Result<(), String> {
         crate::mobile_auth_ios::ensure_mobile_lifecycle_observer(&self.app);
         Ok(())
