@@ -47,6 +47,13 @@ pub const CONTROL_PATH: &str = "/api/library/tunnel/control";
 /// Per-connection data socket. Query: `?tunnel=<id>&conn=<id>`.
 pub const CONN_PATH: &str = "/api/library/tunnel/conn";
 
+/// Where a tunnel stands, asked with a plain GET. Query: `?tunnel=<id>`.
+/// Answered `200` with a [`StateAnswer`]: a gateway relays a plain answer as
+/// it is, while it answers a WebSocket upgrade itself, so an app reached
+/// through one learns here, and not from a control dial, that another app
+/// holds the tunnel or that it has ended.
+pub const STATE_PATH: &str = "/api/library/tunnel/state";
+
 /// Query parameter naming the tunnel on both paths.
 pub const TUNNEL_PARAM: &str = "tunnel";
 
@@ -76,6 +83,24 @@ pub const READY_TIMEOUT_SECS: u64 = 10;
 /// doubles as the receive cap: anything larger means a peer that is not
 /// speaking this protocol.
 pub const MAX_DATA_FRAME_BYTES: usize = 64 * 1024;
+
+/// Where a tunnel stands, as [`STATE_PATH`] answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelState {
+    /// Registered, and no control socket is attached: an app may answer.
+    Waiting,
+    /// A control socket is attached: an app has answered.
+    Held,
+    /// Not registered: never was, or its `cs tunnel` has ended.
+    Ended,
+}
+
+/// The body of a [`STATE_PATH`] answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateAnswer {
+    pub state: TunnelState,
+}
 
 /// The `tunnel_open` window_command payload: the trigger the SPA hands to its
 /// native host. It carries everything the desktop needs to act without a

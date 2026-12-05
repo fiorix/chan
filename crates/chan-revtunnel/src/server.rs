@@ -283,6 +283,16 @@ impl TunnelRegistry {
         Ok(entry.devserver_port)
     }
 
+    /// Where `tunnel_id` stands, as [`crate::wire::STATE_PATH`] answers it.
+    pub fn state(&self, tunnel_id: &str) -> crate::wire::TunnelState {
+        let map = self.inner.lock().expect("tunnel registry poisoned");
+        match map.get(tunnel_id) {
+            None => crate::wire::TunnelState::Ended,
+            Some(entry) if entry.control_attached => crate::wire::TunnelState::Held,
+            Some(_) => crate::wire::TunnelState::Waiting,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().expect("tunnel registry poisoned").len()
     }
@@ -347,6 +357,19 @@ mod tests {
 
     fn spec() -> TunnelSpec {
         parse_spec("8080:3000", Proto::Tcp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tunnels_state_follows_its_registration_and_its_control_socket() {
+        use crate::wire::TunnelState;
+        let registry = TunnelRegistry::new();
+        assert_eq!(registry.state("tun-1"), TunnelState::Ended);
+        let registration = registry.register("tun-1", &spec());
+        assert_eq!(registry.state("tun-1"), TunnelState::Waiting);
+        let _attach = registry.attach_control("tun-1").unwrap();
+        assert_eq!(registry.state("tun-1"), TunnelState::Held);
+        drop(registration);
+        assert_eq!(registry.state("tun-1"), TunnelState::Ended);
     }
 
     #[tokio::test]

@@ -356,6 +356,7 @@ pub(crate) static LAUNCHER: RouteTable = &[
     // leg caller, not who sent the window-addressed trigger.
     (Get, "/api/library/tunnel/control", AppOwner),
     (Get, "/api/library/tunnel/conn", AppOwner),
+    (Get, "/api/library/tunnel/state", AppOwner),
     (Get, "/api/library/workspaces", NonOwner),
     (Post, "/api/library/workspaces", NonOwner),
     (Post, "/api/library/workspaces/{id}/on", NonOwner),

@@ -21,9 +21,9 @@ use std::net::Ipv4Addr;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use chan_revtunnel::server::{AttachError, ControlAttach, ReadyReport};
-use chan_revtunnel::wire::{HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES};
+use chan_revtunnel::wire::{StateAnswer, HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES};
 use chan_revtunnel::ControlFrame;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -77,6 +77,22 @@ pub(super) async fn handle_tunnel_control(
         Err(error) => return attach_refusal(error),
     };
     ws.on_upgrade(move |socket| serve_tunnel_control(socket, attach))
+}
+
+/// `GET STATE_PATH?tunnel=<id>`: where the tunnel stands. A plain request,
+/// which a gateway relays as it is while it answers a WebSocket upgrade
+/// itself, so an app reached through one learns here that another app holds
+/// the tunnel, or that it has ended, before it answers the trigger.
+pub(super) async fn handle_tunnel_state(
+    Host(host): Host,
+    Query(query): Query<TunnelControlQuery>,
+) -> Response {
+    let state = host.tunnel_registry().state(&query.tunnel);
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::Json(StateAnswer { state }),
+    )
+        .into_response()
 }
 
 /// Pump the control socket until one side ends it.
