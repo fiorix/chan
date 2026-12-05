@@ -1,6 +1,6 @@
 # devserver tunnel e2e (cross-container, sdme)
 
-An end-to-end test that drives authenticated desktop entry handoffs through a real `devserver-control-service`, `devserver-proxy-service`, and `chan devserver run --tunnel-url`, running in two separate sdme containers, over the gateway tunnel, into a mounted workspace. An authenticated `200` from the mounted workspace's `/api/health` is the data-path proof, so debug builds do not need a separately staged SPA bundle. The same owner and grantee sessions exercise both native-trust mutation routes, and both reach the desktop-bridge guard: a grant is all-or-nothing on the devserver.
+An end-to-end test that drives authenticated desktop entry handoffs through a real `devserver-control-service`, `devserver-proxy-service`, and `chan devserver run --tunnel-url`, running in two separate sdme containers (a third runs the phone app's stand-in for `cs tunnel`), over the gateway tunnel, into a mounted workspace. An authenticated `200` from the mounted workspace's `/api/health` is the data-path proof, so debug builds do not need a separately staged SPA bundle. The same owner and grantee sessions exercise both native-trust mutation routes, and both reach the desktop-bridge guard: a grant is all-or-nothing on the devserver.
 
 ## What it proves
 
@@ -53,7 +53,7 @@ The controller, proxy, and chan binaries (including the tunnel-client and tunnel
 - **credential helper** (`mint-signed-credential.py`): signs the current Ed25519 admission and entry wire formats with per-run keys; an entry credential takes the client (`--client desktop|mobile|browser`). The controller and proxy receive only verifying keys.
 - **TLS forwarders** (`tls-forward.py`): expose the proxy's loopback-only listeners through a per-run CA. Public HTTP negotiates only HTTP/1.1 and the tunnel negotiates only h2. No `protected-overlay` assertion is made for the ordinary sdme bridge.
 
-## Topology: why one zone, two containers
+## Topology: why one zone
 
 Two separate sdme zones are not reachable with sdme-only privileges, and `zone-isolation-probe.sh` demonstrates why:
 
@@ -72,7 +72,7 @@ The containers are still fully separate (own netns, filesystem, process tree); t
 ## Run
 
 ```sh
-# 1. Build the three release binaries inside the toolchain container (one-time,
+# 1. Build the four release binaries inside the toolchain container (one-time,
 #    slow cold; reuses the cargo cache after). No host rust toolchain needed.
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/build-bins.sh
 
@@ -85,6 +85,8 @@ packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/run.sh --clean
 # the network finding, standalone
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/zone-isolation-probe.sh
 ```
+
+On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`.
 
 `run.sh` leaves the containers up on PASS for inspection (`sudo sdme join gw-e2e-proxy`, `sudo sdme logs gw-e2e-ds`).
 
@@ -109,7 +111,7 @@ One thing the edge configures that a default nginx does not: the idle timeouts. 
 
 | file                        | role                                                  |
 |-----------------------------|-------------------------------------------------------|
-| `build-bins.sh`             | container build of the three release binaries         |
+| `build-bins.sh`             | container build of the four release binaries          |
 | `chan-e2e-run.sdme`         | runtime rootfs (ubuntu, iproute2, curl, python3)      |
 | `run.sh`                    | stand up containers, register, drive the requests     |
 | `stub-identity.py`          | tunnel validation, desktop entry, share landing       |

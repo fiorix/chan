@@ -75,7 +75,7 @@ $SDME cp "${SEED}/chan-src.tar" "${CONTAINER}:/root/chan.tar"
 $SDME exec "$CONTAINER" /bin/sh -c \
   'rm -rf /root/chan && mkdir -p /root/chan && tar -xf /root/chan.tar -C /root/chan'
 
-echo "==> [5/6] build web bundles + all three binaries"
+echo "==> [5/6] build web bundles + all four binaries"
 # - devserver-proxy is a GATEWAY-workspace crate -> build from gateway/.
 # - chan is the ROOT workspace; --no-default-features drops the ML/embeddings
 #   deps (the devserver serves workspaces without them). make web bakes both

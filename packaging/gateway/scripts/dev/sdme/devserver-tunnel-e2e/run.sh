@@ -2,7 +2,8 @@
 # devserver-tunnel-e2e -- cross-CONTAINER end-to-end for the chan devserver tunnel.
 #
 # Stands up the REAL devserver-proxy-service and a REAL `chan devserver run
-# --tunnel-url` in two SEPARATE sdme containers, then drives a request through
+# --tunnel-url` in two SEPARATE sdme containers (a third runs the phone app's
+# stand-in for `cs tunnel`), then drives a request through
 # the proxy's PUBLIC surface, over the tunnel, into the devserver's mounted
 # workspace. An authenticated 200 from the mounted workspace's `/api/health`
 # is the proof -- that request travelled host -> TLS edge -> proxy:7002 ->
@@ -138,6 +139,21 @@ sleep 2
 PROXY_IP="$(cip "$C_PROXY")"; DS_IP="$(cip "$C_DS")"
 info "$C_PROXY ip=$PROXY_IP   $C_DS ip=$DS_IP"
 [ -n "$PROXY_IP" ] && [ -n "$DS_IP" ] || die "could not read container IPs"
+# E2E_ZONE_HOST_ROUTES=1: on a host where other containers claim this zone's
+# addresses (zone bridges that all take one subnet, or 169.254.0.0/16 routed
+# over another container's link), route the addresses of the containers the
+# host talks to through this zone's own bridge. The routes go away with the
+# bridge when the zone's last container is removed. Needs passwordless sudo
+# for ip, beyond sdme's.
+if [ "${E2E_ZONE_HOST_ROUTES:-0}" = 1 ]; then
+  for c in "$C_PROXY" "$C_DS"; do
+    for ip in $($SDME exec "$c" -- /usr/bin/hostname -I 2>/dev/null); do
+      case "$ip" in *:*) continue ;; esac
+      sudo -n ip route replace "$ip/32" dev "vz-$ZONE" || die "could not route $ip through vz-$ZONE"
+    done
+  done
+  info "routed $C_PROXY and $C_DS through vz-$ZONE"
+fi
 
 TLS_DIR="$(mktemp -d "$REPO/target/devserver-e2e/tls.XXXXXX")"
 trap 'rm -rf -- "$TLS_DIR"' EXIT
@@ -282,6 +298,11 @@ done
 $SDME exec "$C_DS" -- /usr/bin/journalctl -u chands --no-pager 2>/dev/null | tail -12
 [ "$REG" = 1 ] || { $SDME exec "$C_PROXY" -- /usr/bin/journalctl -u dsp --no-pager | tail -20; die "tunnel did not connect"; }
 info "tunnel connected"
+
+# The devserver already holds a control socket for its shared terminal
+# tenant; the one the workspace adds is the one `cs` must name.
+control_sockets() { $SDME exec "$C_DS" -- /bin/sh -c 'ls /run/chan/chan-control-s*.sock 2>/dev/null' 2>/dev/null | sort || true; }
+SOCKETS_BEFORE="$(control_sockets)"
 
 say "mount workspace via chan serve (local devserver handoff)"
 $SDME exec "$C_DS" -- /bin/sh -c "HOME=/root XDG_RUNTIME_DIR=/run/chan /root/chan serve /root/$WS_NAME" 2>&1 | tail -6 || true
@@ -628,11 +649,13 @@ WINDOW_JSON="$(curl -fsS -H "Authorization: Bearer $TOKEN" -H 'content-type: app
   "http://$DS_IP:$DS_PORT/api/library/windows")" || die "could not mint a workspace window"
 WINDOW_ID="$(entry_field "$WINDOW_JSON" window_id)"
 WINDOW_PATH="$(entry_field "$WINDOW_JSON" prefix)/ws?w=$WINDOW_ID&t=$(entry_field "$WINDOW_JSON" token)"
-CONTROL_SOCKETS="$($SDME exec "$C_DS" -- /bin/sh -c 'ls /run/chan/chan-control-s*.sock' 2>/dev/null | tr -d '\r')"
-[ "$(printf '%s\n' "$CONTROL_SOCKETS" | grep -c .)" = 1 ] \
-  || die "expected one workspace control socket, found: $CONTROL_SOCKETS"
-# The devserver's port the tunnel reaches: an echo server that answers each
-# connection's bytes and closes once its peer has.
+SOCKETS_AFTER="$(control_sockets)"
+WORKSPACE_SOCKET="$(comm -13 <(printf '%s\n' "$SOCKETS_BEFORE") <(printf '%s\n' "$SOCKETS_AFTER") | grep . || true)"
+[ "$(printf '%s\n' "$WORKSPACE_SOCKET" | grep -c .)" = 1 ] \
+  || die "expected the workspace to add one control socket; before: $SOCKETS_BEFORE; after: $SOCKETS_AFTER"
+# The devserver's port the tunnel reaches: an echo server that reads each
+# connection to its end and only then sends the bytes back, so a tunnel that
+# closed both directions on the client's half-close returns nothing.
 $SDME exec "$C_DS" -- /usr/bin/systemd-run --unit=echo --collect /usr/bin/python3 -c '
 import socket, threading
 listener = socket.socket()
@@ -641,31 +664,38 @@ listener.bind(("127.0.0.1", 9000))
 listener.listen()
 def serve(conn):
     with conn:
-        while data := conn.recv(65536):
-            conn.sendall(data)
+        data = bytearray()
+        while chunk := conn.recv(65536):
+            data += chunk
+        conn.sendall(data)
 while True:
     conn, _ = listener.accept()
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 ' >/dev/null || die "systemd-run echo server"
 GO_FILE=/root/go
+seen="$(ds_client_count "$USER_ID" mobile)"
 $SDME exec "$C_APP" -- /usr/bin/systemd-run --unit=app --collect \
   --setenv=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
   /root/gateway-app "$PROXY_ORIGIN" "$PROXY_IP:$PROXY_TLS_PORT" \
   "__Host-devserver_gate=$MOBILE_OWNER_GATE" "$WINDOW_PATH" "$GO_FILE" >/dev/null \
   || die "systemd-run the phone stand-in"
 [ -n "$(wait_app '^window connected$')" ] || app_failed "the phone stand-in's window socket did not connect through the gateway"
+# The gateway answers the upgrade before it dials the devserver: wait for the
+# devserver's own word that the window's socket arrived.
+[ "$(wait_count ds_client_count "$USER_ID" mobile $((seen + 1)))" -ge $((seen + 1)) ] \
+  || app_failed "the devserver did not see the window's socket as the owner's phone session"
 info "the phone stand-in holds the window's socket through the gateway"
 $SDME exec "$C_DS" -- /usr/bin/systemd-run --unit=cstunnel --collect \
   --setenv=HOME=/root --setenv=XDG_RUNTIME_DIR=/run/chan \
-  --setenv=CHAN_WINDOW_ID="$WINDOW_ID" --setenv=CHAN_CONTROL_SOCKET="$CONTROL_SOCKETS" \
+  --setenv=CHAN_WINDOW_ID="$WINDOW_ID" --setenv=CHAN_CONTROL_SOCKET="$WORKSPACE_SOCKET" \
   --setenv=CHAN_WORKSPACE_PATH=/root/$WS_NAME \
   /root/cs tunnel 127.0.0.1:0:9000 >/dev/null || die "systemd-run cs tunnel"
 LIVE_TUNNEL="$(wait_app '^trigger ' | awk '{print $2}')"
 [ -n "$LIVE_TUNNEL" ] || app_failed "no tunnel_open trigger reached the phone stand-in through the gateway"
+accepted="$(ds_client_count "$USER_ID" mobile)"
 got="$(state_of "$LIVE_TUNNEL" "$MOBILE_OWNER_GATE")"
 [ "$got" = waiting ] || app_failed "before an app answers, the tunnel's state read '$got', expected 'waiting'"
 info "the trigger reached the phone stand-in; the tunnel's state reads waiting"
-accepted="$(ds_client_count "$USER_ID" mobile)"
 $SDME exec "$C_APP" -- /usr/bin/touch "$GO_FILE"
 BOUND="$(wait_app '^bound ' | awk '{print $2}')"
 [ -n "$BOUND" ] || app_failed "the phone stand-in did not open the tunnel through the gateway"
@@ -680,10 +710,10 @@ with socket.create_connection((host, int(port)), timeout=20) as conn:
     while chunk := conn.recv(65536):
         got += chunk
 print("ok" if bytes(got) == data else f"mismatch: {len(got)} of {len(data)} bytes")
-' "$BOUND" 2>&1 | tr -d '\r')"
+' "$BOUND" 2>&1)"
 [ "$ROUND_TRIP" = ok ] || app_failed "the round trip through the tunnel failed: $ROUND_TRIP"
-[ "$(wait_count ds_client_count "$USER_ID" mobile $((accepted + 2)))" -ge $((accepted + 2)) ] \
-  || app_failed "the devserver did not see the control and data legs as the owner's phone session"
+[ "$(wait_count ds_client_count "$USER_ID" mobile $((accepted + 3)))" -ge $((accepted + 3)) ] \
+  || app_failed "the devserver did not see the state request and the control and data legs as the owner's phone session"
 got="$(state_of "$LIVE_TUNNEL" "$MOBILE_OWNER_GATE")"
 [ "$got" = held ] || app_failed "with the phone serving it, the tunnel's state read '$got', expected 'held'"
 info "bound $BOUND; 256 KiB echoed and half-closed through the gateway; the legs ran as the phone session; the state reads held"
@@ -909,7 +939,7 @@ assert body["status"] == "ok"
 assert isinstance(body["instance"], str) and body["instance"]
 ' < "$RESP_B"; then
   printf '\n\033[1;32mPASS\033[0m: authenticated workspace health returned 200 through proxy+tunnel\n'
-  rm -f "$RESP_H" "$RESP_B" "$OWNER_ENTRY_H" "$GRANTEE_ENTRY_H" "$BROWSER_ENTRY_H" "$MUT_B" "$LEG_B"
+  rm -f "$RESP_H" "$RESP_B" "$OWNER_ENTRY_H" "$GRANTEE_ENTRY_H" "$BROWSER_ENTRY_H" "$MOBILE_ENTRY_H" "$MUT_B" "$LEG_B"
   info "leaving containers up; re-run with --clean to remove"
   exit 0
 fi
