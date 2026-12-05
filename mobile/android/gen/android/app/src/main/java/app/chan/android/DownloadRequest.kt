@@ -1,15 +1,20 @@
 package app.chan.android
 
 import java.io.File
+import java.net.URLDecoder
 
 /**
  * The request the app makes for a download the main WebView hands it: the
  * address, with the WebView's user agent and its cookies for that address,
  * so the server sees what the WebView would have sent. Only http(s)
  * addresses are taken: bytes the page made (a `blob:` address) live inside
- * the WebView, where the app cannot read them. Pure, for the JVM tests.
+ * the WebView, where the app cannot read them. Pure, for the JVM tests. It
+ * prints neither its address nor its headers: a loopback page's address
+ * carries its bearer token, and the headers carry the session cookie.
  */
-internal data class DownloadRequest(val url: String, val headers: Map<String, String>) {
+internal class DownloadRequest(val url: String, val headers: Map<String, String>) {
+    override fun toString(): String = "DownloadRequest(address and headers withheld)"
+
     companion object {
         private const val FALLBACK_NAME = "download"
 
@@ -21,6 +26,76 @@ internal data class DownloadRequest(val url: String, val headers: Map<String, St
             if (!userAgent.isNullOrBlank()) headers["User-Agent"] = userAgent
             if (!cookies.isNullOrBlank()) headers["Cookie"] = cookies
             return DownloadRequest(url, headers)
+        }
+
+        /**
+         * The name a download keeps: the server's `Content-Disposition` name
+         * (`filename*` in UTF-8 first), else the address's last path segment,
+         * then [safeName]. Never from the MIME type: Android's own guess swaps
+         * an extension for the one its type table gives the server's type, so
+         * `a.md` served as `text/plain` would become `a.txt`.
+         */
+        fun fileName(url: String, contentDisposition: String?): String {
+            val fromHeader = contentDisposition?.let(::dispositionName)?.takeIf { it.isNotBlank() }
+            return safeName(fromHeader ?: lastSegment(url))
+        }
+
+        /** The address's last path segment, decoded, with no query or fragment. */
+        private fun lastSegment(url: String): String {
+            val path = url.substringBefore('#').substringBefore('?').substringAfter("://", "")
+            if (!path.contains('/')) return ""
+            return decode(path.substringAfterLast('/')) ?: ""
+        }
+
+        private fun decode(text: String): String? =
+            try {
+                URLDecoder.decode(text.replace("+", "%2B"), "UTF-8")
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+
+        /** The `filename*` (UTF-8 only) or `filename` parameter of a disposition. */
+        fun dispositionName(header: String): String? {
+            var plain: String? = null
+            var extended: String? = null
+            var at = header.indexOf(';')
+            while (at >= 0 && at < header.length) {
+                var start = at + 1
+                while (start < header.length && header[start] == ' ') start++
+                val equals = header.indexOf('=', start)
+                if (equals < 0) break
+                val key = header.substring(start, equals).trim().lowercase()
+                var cursor = equals + 1
+                while (cursor < header.length && header[cursor] == ' ') cursor++
+                val value: String
+                if (cursor < header.length && header[cursor] == '"') {
+                    val out = StringBuilder()
+                    cursor++
+                    while (cursor < header.length && header[cursor] != '"') {
+                        if (header[cursor] == '\\' && cursor + 1 < header.length) cursor++
+                        out.append(header[cursor])
+                        cursor++
+                    }
+                    value = out.toString()
+                    at = header.indexOf(';', cursor)
+                } else {
+                    val end = header.indexOf(';', cursor).let { if (it < 0) header.length else it }
+                    value = header.substring(cursor, end).trim()
+                    at = end
+                }
+                when (key) {
+                    "filename" -> plain = value
+                    "filename*" -> extended = extendedValue(value)
+                }
+            }
+            return extended ?: plain
+        }
+
+        /** RFC 5987's `UTF-8''<percent-encoded>`; any other charset is ignored. */
+        private fun extendedValue(value: String): String? {
+            val charset = value.substringBefore('\'', "")
+            if (!charset.equals("UTF-8", ignoreCase = true)) return null
+            return decode(value.substringAfter('\'').substringAfter('\''))
         }
 
         /**

@@ -9,7 +9,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.webkit.CookieManager
-import android.webkit.URLUtil
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
@@ -28,7 +27,9 @@ import java.util.concurrent.Executors
  * the WebView's own loopback proxy, which carries a gateway's origins over
  * WireGuard (directly when the WebView has no proxy), with the WebView's user
  * agent and cookies. Android 10 and later save it in the shared Downloads
- * collection; Android 9 in the app's own Downloads directory. A toast names
+ * collection; Android 9 in the app's own Downloads directory. The name is the
+ * server's (see [DownloadRequest.fileName]). A redirect is not followed: the
+ * cookies the app sets by hand would go to the host it names. A toast names
  * the file and the outcome, never the address: a loopback page's carries its
  * bearer token. One download runs at a time, off the UI thread.
  */
@@ -47,23 +48,28 @@ internal object WebDownloads {
     /** Take `webView`'s downloads. Runs on the UI thread. */
     fun attach(context: Context, webView: WebView) {
         val app = context.applicationContext
-        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            start(app, url, userAgent, contentDisposition, mimeType)
+        webView.setDownloadListener { url, userAgent, contentDisposition, _, _ ->
+            start(app, url, userAgent, contentDisposition)
         }
     }
 
-    private fun start(app: Context, url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+    private fun start(app: Context, url: String, userAgent: String?, contentDisposition: String?) {
         val request = DownloadRequest.of(url, userAgent, CookieManager.getInstance().getCookie(url))
         if (request == null) {
             toast(app, "This download cannot be saved by the app")
             return
         }
-        val name = DownloadRequest.safeName(URLUtil.guessFileName(url, contentDisposition, mimeType))
+        val name = DownloadRequest.fileName(url, contentDisposition)
         val via = proxy
         toast(app, "Downloading $name")
         worker.execute {
             val message = try {
-                "Saved ${fetch(app, request, via, name)} to Downloads"
+                val saved = fetch(app, request, via, name)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "Saved $saved to Downloads"
+                } else {
+                    "Saved $saved in Chan's own files (Android 9 keeps app downloads there)"
+                }
             } catch (error: HttpStatus) {
                 "Could not download $name: the server answered ${error.status}"
             } catch (_: IOException) {
@@ -85,6 +91,7 @@ internal object WebDownloads {
         try {
             connection.connectTimeout = 30_000
             connection.readTimeout = 60_000
+            connection.instanceFollowRedirects = false
             for ((key, value) in request.headers) connection.setRequestProperty(key, value)
             val status = connection.responseCode
             if (status !in 200..299) throw HttpStatus(status)

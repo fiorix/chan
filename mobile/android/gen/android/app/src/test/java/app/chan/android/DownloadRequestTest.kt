@@ -3,6 +3,7 @@ package app.chan.android
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -64,5 +65,40 @@ class DownloadRequestTest {
         assertEquals(File(dir, "notes (1)"), DownloadRequest.freeFile(dir, "notes"))
         File(dir, ".env").writeText("taken")
         assertEquals(File(dir, ".env (1)"), DownloadRequest.freeFile(dir, ".env"))
+    }
+
+    @Test
+    fun theNameIsTheServersWhateverItsTypeSays() {
+        // chan-server types .md as text/plain and most else as
+        // application/octet-stream; the name never follows the type.
+        assertEquals("a.md", DownloadRequest.fileName(file, "attachment; filename=\"a.md\""))
+        assertEquals("report.pdf", DownloadRequest.fileName(file, "attachment; filename=\"report.pdf\""))
+        assertEquals("Makefile", DownloadRequest.fileName(file, "attachment; filename=\"Makefile\""))
+        assertEquals("backup.tar.gz", DownloadRequest.fileName(file, "attachment; filename=\"backup.tar.gz\""))
+        assertEquals("notes.tar", DownloadRequest.fileName("https://ws.example/api/fs/notes?download=1", "attachment; filename=\"notes.tar\""))
+    }
+
+    @Test
+    fun aDispositionIsReadAsTheServerWritesIt() {
+        assertEquals("a;b.md", DownloadRequest.dispositionName("attachment; filename=\"a;b.md\""))
+        assertEquals("a\"b.md", DownloadRequest.dispositionName("attachment; filename=\"a\\\"b.md\""))
+        assertEquals("plain.md", DownloadRequest.dispositionName("attachment;filename=plain.md"))
+        assertEquals("\u2713.md", DownloadRequest.dispositionName("attachment; filename=\"x.md\"; filename*=UTF-8''%E2%9C%93.md"))
+        assertEquals("x.md", DownloadRequest.dispositionName("attachment; filename=\"x.md\"; filename*=ISO-8859-1''y.md"))
+        assertNull(DownloadRequest.dispositionName("attachment"))
+    }
+
+    @Test
+    fun withoutADispositionTheAddressNamesTheFile() {
+        assertEquals("a.md", DownloadRequest.fileName(file, null))
+        assertEquals("caf\u00e9 notes.md", DownloadRequest.fileName("https://ws.example/api/fs/caf%C3%A9%20notes.md?download=1#x", null))
+        assertEquals("download", DownloadRequest.fileName("https://ws.example", ""))
+        assertEquals("download", DownloadRequest.fileName("https://ws.example/api/fs/%ZZ", null))
+    }
+
+    @Test
+    fun aRequestPrintsNeitherItsAddressNorItsCookie() {
+        val shown = DownloadRequest.of("http://127.0.0.1:8787/a.md?t=secret", "ua", "gate=cookie")!!.toString()
+        assertFalse(shown, shown.contains("secret") || shown.contains("cookie") || shown.contains("127.0.0.1"))
     }
 }
