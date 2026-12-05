@@ -1,6 +1,6 @@
 # An ordinary save while live saving is degraded can double an edit
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; not started.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-degradedsave`.
 
 ## What is there now
 

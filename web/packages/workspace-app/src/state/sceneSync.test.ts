@@ -49,6 +49,7 @@ import {
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
+import { confirmState } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout as harnessResetLayout } from "../__tests__/tabs";
 
 // ---- fake socket ------------------------------------------------------------
@@ -2637,6 +2638,32 @@ describe("the classic PUT during an outage", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  test("a save held by the outage says nothing on the save line and marks nothing, and a close is refused with no question", async () => {
+    // A document session's hold writes its reason and marks the tab
+    // unsaved; a drawing's outage pause is the silent one it has been.
+    vi.useFakeTimers();
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
+    const [tab] = installTabs([sceneTab()]);
+    const { sock } = attached(tab);
+    sock.drop();
+    vi.advanceTimersByTime(600);
+    lastSocket().drop();
+    vi.advanceTimersByTime(1200);
+    lastSocket().drop();
+    expect({ state: tab.doc?.state, paused: isDocSavePaused(tab) }).toEqual({ state: "degraded", paused: true });
+
+    tab.content = sceneBufferWith("drawn-during-outage");
+    await saveTab(tab);
+    await flushMicro();
+    const held = { line: tab.saveError ?? null, mark: tab.unresolvedLiveSave === true, push: tab.unresolvedLivePush === true };
+    await closeTab("pane-scene-test", tab.id);
+    await flushMicro();
+
+    expect({ writes: write.mock.calls.length, ...held, asked: confirmState.open, open: readTab(tab.id) !== undefined }).toEqual({
+      writes: 0, line: null, mark: false, push: false, asked: false, open: true,
+    });
+  });
+
   test("a degraded session whose socket is up PUTs the element", async () => {
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
     const [tab] = installTabs([sceneTab()]);
@@ -2650,5 +2677,16 @@ describe("the classic PUT during an outage", () => {
 
     expect(write).toHaveBeenCalledTimes(1);
     expect(String(write.mock.calls[0]![1])).toContain("drawn-during-outage");
+  });
+});
+
+describe("a drawing's save line when its live session confirms the scene written", () => {
+  test("a classic save's failure on the line stays: only a document tab's goes with the unsaved mark", () => {
+    const [tab] = installTabs([sceneTab({ unresolvedLiveSave: true, saveError: "the save request failed (Failed to fetch)" })]);
+    const { sock } = attached(tab!);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    expect({ mark: tab!.unresolvedLiveSave === true, line: tab!.saveError ?? null }).toEqual({
+      mark: false, line: "the save request failed (Failed to fetch)",
+    });
   });
 });

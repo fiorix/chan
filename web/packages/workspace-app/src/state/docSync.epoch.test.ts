@@ -409,38 +409,35 @@ describe("what a page that holds the object's id sends", () => {
 });
 
 describe("a socket counts as up when the server has answered the attach", () => {
-  test("a degraded tab with an edit meets another object at its own version: nothing is pushed before the answer", async () => {
+  test("a tab with an unsent edit meets another object at its own version: nothing is pushed before the answer, and the answer, whose text is not the shadow's, asks", async () => {
     const f = await setup();
-    f.session.degrade();
-    append(f.view, "Z"); await micro();
-    expect(f.socket.pushes()).toHaveLength(0);
     // Same number, same length, other text: a push at the held version would apply.
     await replaceObject(f, "jello", 0);
+    // Typed with no socket open: unsent.
+    append(f.view, "Z"); await micro();
+    expect(sockets.flatMap(socket => socket.pushes())).toHaveLength(0);
     f.authority.open(f.socket); await micro();
     expect(f.socket.pushes()).toHaveLength(0);
     await f.socket.drain();
-    expect({ pushes: f.socket.pushes().length, state: writer().doc?.state }).toEqual({ pushes: 0, state: "degraded" });
+    expect({ pushes: f.socket.pushes().length, state: writer().doc?.state }).toEqual({ pushes: 0, state: "reconnecting" });
     f.authority.answer(f.socket);
     expect(f.socket.inbound.map(frame => frame.type)).toEqual(["snapshot"]);
     await f.socket.drain();
-    // Judged by text: the other object's text is kept and the typed character goes on top of it.
-    expect(f.socket.pushes()).toHaveLength(1);
-    expect(f.socket.pushes()[0]).toMatchObject({ version: 0, epoch: f.authority.epoch });
-    expect(f.socket.pushes()[0]!.updates.map(u => u.changes)).toEqual([[5, [0, "Z"]]]);
-    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
-    await f.authority.settle();
-    converged(f, "jelloZ");
-    expect({ dialog: conflictDialog.open, dirty: isDirty(writer()), state: writer().doc?.state })
-      .toEqual({ dialog: false, dirty: false, state: "attached" });
+    // The other object's text is not the shadow's: the typed character is not
+    // mapped over the change, the tab keeps it and the session asks.
+    expect({ pushes: f.socket.pushes().length, editor: f.view.state.doc.toString(), choice: f.session.firstAttachChoicePending(),
+      dialog: conflictDialog.open }).toEqual({ pushes: 0, editor: "helloZ", choice: true, dialog: true });
   });
 
-  test("the same object: an edit typed while degraded waits for the opening frame and is sent once", async () => {
+  test("the same object: an edit typed while the socket is down waits for the opening frame and is sent once", async () => {
     const f = await setup();
-    f.session.degrade();
+    f.socket.drop();
     append(f.view, "Z"); await micro();
-    const replacement = await drop(f.socket);
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = last();
+    expect(replacement).not.toBe(f.observerSocket);
     f.authority.open(replacement); await replacement.drain();
-    expect({ pushes: replacement.pushes().length, state: writer().doc?.state }).toEqual({ pushes: 0, state: "degraded" });
+    expect({ pushes: replacement.pushes().length, state: writer().doc?.state }).toEqual({ pushes: 0, state: "reconnecting" });
     f.authority.answer(replacement);
     expect(replacement.inbound.map(frame => frame.type)).toEqual(["updates", "conflict", "flush"]);
     replacement.deliver(); await micro();
@@ -508,7 +505,7 @@ describe("a socket counts as up when the server has answered the attach", () => 
     expect(isDirty(writer())).toBe(false);
   });
 
-  test("the snapshot bound ends the hold on the classic save, as it does for a page with no id", async () => {
+  test("the snapshot bound closes a socket that asked for a snapshot and got none, and hands nothing to the classic save", async () => {
     const f = await setup();
     // A gap in the stream: the page asks for a snapshot on a new socket.
     f.socket.inbound.push({ type: "updates", version: 9, epoch: f.authority.epoch, updates: [] });
@@ -520,10 +517,17 @@ describe("a socket counts as up when the server has answered the attach", () => 
     await vi.advanceTimersByTimeAsync(4001); await saving;
     expect(api.write).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 4001);
-    expect({ socket: fresh.readyState, state: writer().doc?.state, pushes: fresh.pushes().length }).toEqual({ socket: 1, state: "degraded", pushes: 0 });
+    expect({ socket: fresh.readyState, state: writer().doc?.state, pushes: fresh.pushes().length }).toEqual({ socket: 3, state: "degraded", pushes: 0 });
     await saveTab(writer());
-    expect(vi.mocked(api.write).mock.calls.map(call => [call[1], call[4], call[6]])).toEqual([["helloX", 0, f.authority.epoch]]);
+    expect(api.write).not.toHaveBeenCalled();
     expect(text(f.view)).toBe("helloX");
+    // The dial after it is answered, and the edit goes once, live.
+    await vi.advanceTimersByTimeAsync(500);
+    const next = last();
+    expect(next).not.toBe(fresh);
+    f.authority.attach(next); await next.drain();
+    await f.authority.settle();
+    converged(f, "helloX");
   });
 
   test("a resume unanswered at the snapshot bound is closed: its late answer is not read, and the snapshot of the next dial counts the socket as up", async () => {
@@ -535,11 +539,14 @@ describe("a socket counts as up when the server has answered the attach", () => 
     // open beside a classic save: it is closed, and the outage goes on.
     expect({ socket: replacement.readyState, state: writer().doc?.state }).toEqual({ socket: 3, state: "degraded" });
     append(f.view, "L"); await micro();
-    expect(replacement.pushes()).toHaveLength(0);
     f.authority.answer(replacement); await replacement.drain();
-    expect({ state: writer().doc?.state, pushes: replacement.pushes().length }).toEqual({ state: "degraded", pushes: 0 });
+    expect({ state: writer().doc?.state, pushes: sockets.flatMap(socket => socket.pushes()).length }).toEqual({ state: "degraded", pushes: 0 });
+    f.authority.attachments.delete(replacement);
+    // The second loss in a row waits out the doubled backoff.
     const count = sockets.length;
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sockets).toHaveLength(count);
+    await vi.advanceTimersByTimeAsync(1);
     expect(sockets).toHaveLength(count + 1);
     const fresh = last();
     expect([fresh.query("version"), fresh.query("epoch")]).toEqual([null, null]);
@@ -590,35 +597,40 @@ describe("a socket counts as up when the server has answered the attach", () => 
     expect(f.authority.accepted).toHaveLength(1);
   });
 
-  test("a dial for a snapshot past the bound keeps its socket, and the answer it still awaits counts the socket as up", async () => {
+  test("a dial for a snapshot past the bound is closed too, and the next dial's snapshot counts the socket as up", async () => {
     const f = await setup();
     // A gap in the stream: the page asks for a snapshot on a new socket.
     f.socket.inbound.push({ type: "updates", version: 9, epoch: f.authority.epoch, updates: [] });
     await f.socket.drain();
     const fresh = last();
     f.authority.open(fresh); await fresh.drain();
+    const count = sockets.length;
     await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS);
-    expect({ socket: fresh.readyState, state: writer().doc?.state }).toEqual({ socket: 1, state: "degraded" });
+    // No socket stays open past the bound beside the tab's held save.
+    expect({ socket: fresh.readyState, state: writer().doc?.state }).toEqual({ socket: 3, state: "degraded" });
     f.view.dispatch({ selection: { anchor: 2 } });
     await vi.advanceTimersByTimeAsync(100);
     expect(cursors(fresh)).toEqual([]);
-    f.authority.answer(fresh); await fresh.drain();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(sockets).toHaveLength(count + 1);
+    const next = last();
+    expect([next.query("version"), next.query("epoch")]).toEqual([null, null]);
+    f.authority.attach(next); await next.drain();
     expect(writer().doc?.state).toBe("attached");
     f.view.dispatch({ selection: { anchor: 3 } });
     await vi.advanceTimersByTimeAsync(100);
-    expect(cursors(fresh)).toEqual([{ type: "cursor", anchor: 3, head: 3 }]);
+    expect({ closed: cursors(fresh), next: cursors(next) }).toEqual({ closed: [], next: [{ type: "cursor", anchor: 3, head: 3 }] });
   });
 
-  test("the bound passed on one dial for a snapshot does not carry to the next: a save on its unanswered socket writes nothing over HTTP", async () => {
+  test("the bound passed on one dial for a snapshot closes it, and the next dial's unanswered socket lets no classic save out either", async () => {
     const f = await setup();
     f.socket.inbound.push({ type: "updates", version: 9, epoch: f.authority.epoch, updates: [] });
     await f.socket.drain();
     const first = last();
     f.authority.open(first); await first.drain();
-    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS);
-    expect({ socket: first.readyState, state: writer().doc?.state }).toEqual({ socket: 1, state: "degraded" });
-    first.drop();
     const count = sockets.length;
+    await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS);
+    expect({ socket: first.readyState, state: writer().doc?.state }).toEqual({ socket: 3, state: "degraded" });
     await vi.advanceTimersByTimeAsync(500);
     expect(sockets).toHaveLength(count + 1);
     const second = last();
@@ -902,10 +914,11 @@ describe("another object at a number the page holds", () => {
     append(f.view, "A"); await micro();
     const first = f.socket.pushes()[0]!;
     await f.authority.settle();
-    f.session.degrade();
+    // The socket is lost, and Z is typed with no channel to send it on.
+    const count = sockets.length;
+    f.socket.drop();
     append(f.view, "Z"); await micro();
     expect(f.socket.pushes()).toHaveLength(1);
-    const count = sockets.length;
     f.authority = f.authority.replacedBy("helloA", 1);
     await vi.advanceTimersByTimeAsync(500);
     expect(sockets).toHaveLength(count + 2);
@@ -1086,6 +1099,22 @@ describe("one release apart", () => {
     expect(writer().doc?.state).toBe("attached");
   });
 
+  test("a page that holds an id meets a server that names none and has no file time to name: the pair's flush carries no time, and the answer drops the id all the same", async () => {
+    const f = await setup();
+    const count = sockets.length;
+    f.authority = f.authority.replacedBy("hello", 0, false);
+    await vi.advanceTimersByTimeAsync(500);
+    f.socket = sockets[count]!;
+    f.authority.open(f.socket); await f.socket.drain();
+    f.authority.answer(f.socket);
+    // chan-server leaves the time out of a flush frame where it holds none.
+    f.socket.inbound = f.socket.inbound.map(frame => frame.type === "flush" ? { type: "flush", dirty: false } : frame);
+    expect(f.socket.inbound).toEqual([{ type: "conflict", active: false }, { type: "flush", dirty: false }]);
+    await f.socket.drain();
+    expect({ state: writer().doc?.state, version: writer().authorityVersion, epoch: writer().authorityEpoch ?? null })
+      .toEqual({ state: "attached", version: 0, epoch: null });
+  });
+
   test("a page that holds an id and is behind meets a server that names none: the updates frame that answers drops the id", async () => {
     const f = await setup();
     const held = f.authority.epoch;
@@ -1147,7 +1176,8 @@ describe("one release apart", () => {
     await vi.advanceTimersByTimeAsync(500);
     f.socket = sockets[count]!;
     f.authority.attach(f.socket); await f.socket.drain();
-    f.session.degrade();
+    // The server closes the session: the tab's saves are the files route's.
+    f.socket.inbound.push({ type: "closed", reason: "reset" }); await f.socket.drain();
     append(f.view, "B"); await micro();
     expect(f.socket.pushes()).toHaveLength(0);
     await saveTab(writer());
@@ -1428,12 +1458,14 @@ describe("a push the server refuses", () => {
   });
 
   // A refusal answers the push: what it carried is unsent text, which the tab
-  // reads as unsaved by its content, and nothing is left unconfirmed.
+  // reads as unsaved by its content, and no push is left unanswered. It says
+  // nothing of the tab's text, so a save held while the push was out keeps
+  // the unsaved mark until the text is written: by the redial's flush, or by
+  // the files route's save once the session has stopped.
   const refusedPushState = () => ({ livePush: writer().unresolvedLivePush === true, liveSave: writer().unresolvedLiveSave === true,
     saveError: writer().saveError ?? null, dirty: isDirty(writer()), writer: writer().content });
-  const REFUSED = { livePush: false, liveSave: false, saveError: null, dirty: true, writer: "helloA" };
 
-  test.each(["wrong-epoch", "bad-changeset", "reserved-client-id", "doc-too-large"])("%s after a save held for a resume's answer leaves nothing unconfirmed", async reason => {
+  test.each(["wrong-epoch", "bad-changeset", "reserved-client-id", "doc-too-large"])("%s after a save held for a resume's answer leaves no push unanswered, and the save stays marked until the text is written", async reason => {
     const f = await setup();
     const resumed = await drop(f.socket);
     f.authority.open(resumed); await resumed.drain();
@@ -1446,21 +1478,41 @@ describe("a push the server refuses", () => {
     expect(resumed.pushes()).toHaveLength(1);
     resumed.inbound.push({ type: "error", reason, message: "the push was refused" });
     await resumed.drain();
-    expect(refusedPushState()).toEqual(REFUSED);
+    // The server applied none of it and reads nothing more from that socket.
+    resumed.outbound.length = 0;
+    f.authority.attachments.delete(resumed);
+    const stopped = reason === "doc-too-large";
+    expect(refusedPushState()).toEqual({ livePush: false, liveSave: true, dirty: true, writer: "helloA",
+      saveError: stopped ? DOC_SAVE_SENTENCES.stoppedUnsent : DOC_SAVE_SENTENCES.disconnected });
+    if (stopped) {
+      await saveTab(writer());
+      expect(vi.mocked(api.write).mock.calls.map(call => call[1])).toEqual(["helloA"]);
+    } else {
+      await vi.advanceTimersByTimeAsync(500);
+      const next = last();
+      f.authority.attach(next); await next.drain();
+      await f.authority.settle();
+      converged(f, "helloA");
+    }
+    expect(refusedPushState()).toEqual({ livePush: false, liveSave: false, saveError: null, dirty: false, writer: "helloA" });
   });
 
-  test.each(["wrong-epoch", "bad-changeset", "reserved-client-id", "doc-too-large"])("%s after a save held past its bound with the push in flight leaves nothing unconfirmed", async reason => {
+  test.each(["wrong-epoch", "bad-changeset", "reserved-client-id", "doc-too-large"])("%s after a save held past its quiet window with the push in flight: the silent socket was closed, so the refusal reaches nobody and the push stays unanswered", async reason => {
     const f = await setup();
     append(f.view, "A"); await micro();
     expect(f.socket.pushes()).toHaveLength(1);
-    // The flush's quiet window, then the bounded wait for the push's answer.
+    // The flush's quiet window passes with no frame while the push is owed
+    // an answer: the channel is dead, and the session closes it.
     const saving = saveTab(writer());
-    await vi.advanceTimersByTimeAsync(6001); await saving;
-    expect({ livePush: writer().unresolvedLivePush === true, liveSave: writer().unresolvedLiveSave === true, saveError: writer().saveError })
-      .toEqual({ livePush: true, liveSave: true, saveError: DOC_SAVE_SENTENCES.checking });
+    await vi.advanceTimersByTimeAsync(4001); await saving;
+    const held = { livePush: true, liveSave: true, saveError: DOC_SAVE_SENTENCES.timedOut };
+    expect({ socket: f.socket.readyState, livePush: writer().unresolvedLivePush === true,
+      liveSave: writer().unresolvedLiveSave === true, saveError: writer().saveError }).toEqual({ socket: 3, ...held });
     f.socket.inbound.push({ type: "error", reason, message: "the push was refused" });
     await f.socket.drain();
-    expect(refusedPushState()).toEqual(REFUSED);
+    expect({ livePush: writer().unresolvedLivePush === true, liveSave: writer().unresolvedLiveSave === true,
+      saveError: writer().saveError }).toEqual(held);
+    expect(api.write).not.toHaveBeenCalled();
   });
 
   test("a push refused for good while a discarded batch can still land keeps the hold of that batch", async () => {
@@ -1470,12 +1522,14 @@ describe("a push the server refuses", () => {
     append(f.view, "C"); await micro();
     expect(replacement.pushes()).toHaveLength(1);
     // The session stops, the server object does not: the discarded packet
-    // can still land there, so no classic save goes out beside it.
+    // can still land there, so no classic save goes out beside it. A stopped
+    // session sees no version move, so the line does not say one ends the
+    // wait.
     replacement.inbound.push({ type: "error", reason: "doc-too-large", message: "the push was refused" });
     await replacement.drain();
     expect({ livePush: writer().unresolvedLivePush === true, liveSave: writer().unresolvedLiveSave === true,
       guard: f.session.isHoldingDiscardedBatch(), saveError: writer().saveError })
-      .toEqual({ livePush: true, liveSave: true, guard: true, saveError: DOC_SAVE_SENTENCES.discardedWaiting });
+      .toEqual({ livePush: true, liveSave: true, guard: true, saveError: DOC_SAVE_SENTENCES.stopped });
     await saveTab(writer());
     expect(api.write).not.toHaveBeenCalled();
   });

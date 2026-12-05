@@ -241,13 +241,18 @@ export type SlidePreviewTabState = {
 ///   - `reconnecting`: transient socket loss inside the grace window;
 ///     autosave stays suppressed so a blip cannot race the authority's
 ///     flush with a CAS PUT.
-///   - `degraded`: the session does not own saves, as when the reconnect
-///     grace runs out, the post-hello snapshot bound expires, a save's
-///     flush fails or the server answers a permanent error. The classic
-///     autosave+CAS runs against the last
-///     authority-flushed mtime token, but for two waits: a push whose
-///     outcome is unknown, and a socket that is down and still being
-///     redialed (`isDocSavePaused`).
+///   - `degraded`: the session has no working channel past the reconnect
+///     grace or the post-hello snapshot bound, or the server answered a
+///     permanent error. A document session that is still dialing keeps the
+///     tab's saves, as it does in every state until it stops for good: a
+///     save is held and nothing is written by the classic path. One the
+///     server stopped for good leaves the tab to the classic autosave+CAS,
+///     which runs against the last authority-flushed mtime token unless a
+///     push of the session's is still unanswered. A drawing's session also
+///     reaches this state when a save's flush fails, and leaves the tab to
+///     the classic path in it but for two waits: a push whose outcome is
+///     unknown, and a socket that is down and still being redialed
+///     (`isDocSavePaused`).
 ///   - `off`: the session has stopped for good and the classic paths run.
 ///     The page's first dial of the session's kind closed with no frame,
 ///     which reads as a server without the route and turns that kind of
@@ -290,6 +295,10 @@ export const DOC_SAVE_SENTENCES = {
   disconnected: "Save unconfirmed: reconnecting. Your text is still in this tab.",
   timedOut: "Save unconfirmed: reconnecting after the server did not answer.",
   stopped: "Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab.",
+  stoppedUnwritten: "Save unconfirmed: live editing stopped before the server confirmed it wrote the document to disk. Your text is still in this tab.",
+  stoppedUnsent: "Save unconfirmed: the server did not take the last sent edits before live editing stopped. Your text is still in this tab.",
+  stoppedUnpushed: "Save unconfirmed: live editing stopped before the server confirmed the last edits. Your text is still in this tab.",
+  readOnlyUnsent: "Save unconfirmed: nothing was sent, because the tab or its file is read-only. Your text is still in this tab.",
   waitingForDisk: "Save unconfirmed: waiting for the server to write the document to disk.",
   diskConflict: "Not saved to disk: the live document conflicts with the disk file.",
   classicRefusal: "Not saved: the file changed before this save.",
@@ -3721,6 +3730,12 @@ async function loadTabContent(
   try {
     const start = live();
     if (start) {
+      // A document session that has the tab is released before the reset
+      // below, so what its end leaves on the tab (the marks of a push it
+      // sent, the text that push carried, its line) goes with the rest and
+      // nothing re-marks the text the load brings. A drawing's session is
+      // released by its mount, with the linger.
+      if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       start.content = "";
       start.saved = "";
       start.savedMtime = null;
@@ -3731,10 +3746,10 @@ async function loadTabContent(
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
       start.error = null;
-      start.saveError = null;
       start.refusedUnwritten = false;
       start.unresolvedLivePush = false;
-      start.unresolvedLiveSave = false;
+      start.lastLivePushText = undefined;
+      endUnsavedMark(start, "chosen");
       start.fileMissing = null;
     }
     // A stale answer to a draft's read is decided by the drafts list: a
@@ -5072,7 +5087,10 @@ export function enterPaneMode(): void {
 /// comes from a watcher frame too, and chmod moves no mtime, so nothing
 /// re-samples the bit until the next load. `doc`, `error` and `fileMissing`
 /// are facts about the tab and the path that the draft's clone cannot
-/// restore either.
+/// restore either. `lastLivePushText` goes with `unresolvedLivePush`: it is
+/// the text of the push that mark is about, and a later session judges that
+/// push by it, so an entry-time text beside a mark set during the mode would
+/// judge another push.
 ///
 /// Everything else stays the draft's, `content` first of all: the editors
 /// stay mounted on the draft's tabs while the mode is up, so a remote edit
@@ -5086,6 +5104,7 @@ const PANE_MODE_SESSION_FIELDS = [
   "fileMissing",
   "saveError",
   "unresolvedLivePush",
+  "lastLivePushText",
   "unresolvedLiveSave",
 ] as const;
 
@@ -6556,10 +6575,9 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse): void {
   tab.diskConflicted = response.disk_conflicted ?? false;
   tab.fsWritable = response.writable;
   tab.error = null;
-  tab.saveError = null;
   tab.refusedUnwritten = false;
   tab.unresolvedLivePush = false;
-  tab.unresolvedLiveSave = false;
+  endUnsavedMark(tab, "chosen");
   tab.fileMissing = null;
   tab.externalChange = false;
   mirrorToSiblings(tab.path, response.content, tab.id);
@@ -6567,8 +6585,9 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse): void {
 }
 
 /// Adopt a resolution that took the disk's content, the answer to a
-/// "reload". The sessions are told before the answer is adopted: the adopt
-/// heals a degraded session, whose next snapshot must find nothing of the
+/// "reload". The sessions are told before the answer is adopted: a
+/// document session lets go of the editor first, so the answer is not an
+/// edit of the tab's, and its next snapshot must find nothing of the
 /// buffer that went.
 function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
   for (const hook of docTookDiskHooks) hook(tab.id);
@@ -6633,12 +6652,19 @@ export async function overwriteConflictedTab(): Promise<void> {
     }
     return;
   }
-  found.tab.savedMtime = currentMtime;
-  found.tab.savedMtimeNs = currentMtimeNs;
-  found.tab.authorityVersion = currentAuthorityVersion;
-  found.tab.authorityEpoch = currentAuthorityEpoch;
-  found.tab.diskConflicted = diskConflicted;
-  overwritePending.add(tabId);
+  // Overwrite is a classic write of the tab's text and passes the gate
+  // every one passes. A document tab whose save is held adopts nothing of
+  // the refusal: the token and version are its session's to stamp, and no
+  // write is sent. The save is still asked for, so the hold says why on
+  // the save line. A drawing keeps the adoption it had.
+  if (isExcalidraw(found.tab.path) || !isDocSavePaused(found.tab)) {
+    found.tab.savedMtime = currentMtime;
+    found.tab.savedMtimeNs = currentMtimeNs;
+    found.tab.authorityVersion = currentAuthorityVersion;
+    found.tab.authorityEpoch = currentAuthorityEpoch;
+    found.tab.diskConflicted = diskConflicted;
+    overwritePending.add(tabId);
+  }
   try {
     await performSave(found.tab);
   } catch (e) {
@@ -6664,30 +6690,85 @@ export async function overwriteConflictedTab(): Promise<void> {
 /// the buffer without starting a competing PUT. "refused" writes nothing
 /// either: the buffer is not the tab's to write, in any state of its
 /// session, and a session that is still the tab's has written on the save
-/// line why the file was not saved.
+/// line why the file was not saved. "held" writes nothing: the session
+/// keeps the save and could not complete it, and has marked the tab
+/// unsaved with the reason on its save line (`withholdLiveSave`).
+///
+/// A document session answers "saved", "refused", "held" or "classic",
+/// and "classic" only once it has stopped for good or was released: it is
+/// the tab's one writer until then, so it never hands a save to the PUT
+/// path while it lives. A drawing's session answers "degraded" and
+/// "unresolved" for a save its flush could not complete.
 export type DocSaveDelegate = (
   t: FileTab,
-) => Promise<"saved" | "degraded" | "classic" | "unresolved" | "refused">;
+) => Promise<"saved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
 
-const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
+export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
 
 /// Preserve a save refusal on the tab object the layout holds now. A move
-/// can replace it while the flush and settle bounds are running.
+/// can replace it while the flush and settle bounds are running. With no
+/// session mirrored on the tab, a line its session's end settled about the
+/// push stays: it says more than the bare fallback.
 export function withholdUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = true;
   live.unresolvedLiveSave = true;
-  live.saveError = live.doc?.saveUnconfirmedReason ?? UNRESOLVED_LIVE_PUSH_REASON;
+  live.saveError = live.doc?.saveUnconfirmedReason ??
+    (live.saveError?.startsWith("Save unconfirmed:") ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON);
+}
+
+/// Mark a tab whose text the live session cannot say is written (a save it
+/// keeps and could not complete, a write error the server reported): the
+/// tab reads unsaved and its save line says why, until `endUnsavedMark`.
+/// No push is marked unanswered: that mark holds the classic save past the
+/// session's end and changes how the next first snapshot is judged, and a
+/// held save alone says nothing of any push.
+export function withholdLiveSave(t: FileTab, reason: string): void {
+  const live = liveFileTabById(t.id) ?? t;
+  live.unresolvedLiveSave = true;
+  live.saveError = reason;
+}
+
+/// What may end a tab's unsaved mark (`unresolvedLiveSave`). The mark says
+/// the tab's text is not known to be in the file, and it ends only where
+/// that stops being so:
+/// - "written": the text is known written, by a flush the live session
+///   confirms or a snapshot that says the server's text is written, with
+///   nothing typed since unconfirmed;
+/// - "chosen": the person chose a text through its own path (a reload, the
+///   disk's text or Overwrite through the resolve route, the server's text
+///   or the tab's own in a choice);
+/// - "classic-save": a save over the files route that was accepted, which
+///   only a tab whose session has ended sends.
+/// Nothing else ends it: not a closed frame, an error frame, a stop for
+/// good, a release, the snapshot bound, a refused push or a choice left
+/// open.
+export type UnsavedMarkEnd = "written" | "chosen" | "classic-save";
+
+/// The one place the unsaved mark ends, for one of the causes above. A
+/// write the live session confirmed ends what the save line said of the
+/// channel, and on a document tab a failure of an earlier classic save too:
+/// the text that save did not write is written now. A line about a state
+/// that still holds stays, and a drawing keeps its line as it is. A chosen
+/// text or an accepted save leaves nothing to say.
+export function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
+  t.unresolvedLiveSave = false;
+  if (cause !== "written") {
+    t.saveError = null;
+    return;
+  }
+  if (t.saveError === UNRESOLVED_LIVE_PUSH_REASON || t.saveError === DOC_SAVE_SENTENCES.diskConflict ||
+      t.saveError?.startsWith("Save unconfirmed:") ||
+      (!isExcalidraw(t.path) && t.saveError?.startsWith(CLASSIC_SAVE_FAILURE_PREFIX))) t.saveError = null;
 }
 
 /// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer.
 export function clearUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = false;
-  live.unresolvedLiveSave = false;
-  if (live.saveError === UNRESOLVED_LIVE_PUSH_REASON || live.saveError?.startsWith("Save unconfirmed:")) live.saveError = null;
+  endUnsavedMark(live, "written");
 }
 
 /// One live-session kind's whole integration with the classic save path.
@@ -6703,25 +6784,32 @@ export type LiveSessionKind = {
   /// the remount linger: tab close, rename rekey and file discard detach
   /// now, which also asks the server for a prompt flush.
   release: (tabId: string, immediate: boolean) => void;
-  /// Is `tabId`'s session degraded by a still-retrying CONNECTION outage
-  /// (dead server)? When true the classic autosave PUT is doomed, so the
-  /// save path stays quiet and leaves the buffer for the reattach diff-push.
+  /// Does `tabId`'s session hold the tab's classic save? A document
+  /// session answers true in every state until it has stopped for good,
+  /// whatever its socket's state: it is the tab's one writer, and a write
+  /// of the whole text beside it can double an edit. A drawing's session
+  /// answers true while it is degraded by a CONNECTION outage that is
+  /// still being retried (dead server), where the classic PUT is doomed
+  /// and the buffer is left for the reattach diff-push.
   savePaused: (tabId: string) => boolean;
   /// Does `tabId`'s session hold state the DISK does not (unconfirmed
   /// edits, an in-flight push, or a confirmed-but-unflushed authority)?
   /// The force-reload prompt keys on this; for an attached tab
   /// `content === saved` only means "confirmed", not "on disk".
   unflushed: (tabId: string) => boolean;
-  /// A classic PUT for `tabId` just landed on disk. A session degraded
-  /// with its channel still up uses this to resync and take ownership of
-  /// saves back, so there is one writer again instead of a session that
-  /// stays degraded-classic for the rest of its life.
+  /// A classic PUT for `tabId` just landed on disk. A drawing's session
+  /// degraded with its channel still up uses this to resync and take
+  /// ownership of saves back, so there is one writer again instead of a
+  /// session that stays degraded-classic for the rest of its life. A
+  /// document session has nothing to do here: no classic write of its
+  /// tab's text lands while it lives.
   fallbackSaved: (tabId: string) => void;
   /// `tabId` took the disk's content through a conflict's resolution, which
   /// runs no load: its buffer is the answer's, and the user discarded with
   /// it whatever of this window's the session still held for the buffer
-  /// that went. A load tells a session the same by releasing it while the
-  /// tab loads.
+  /// that went. A document session resets itself in every state and takes
+  /// a snapshot, judged from the text the tab then has. A load tells a
+  /// session the same by releasing it while the tab loads.
   tookDisk: (tabId: string) => void;
   /// Optional first-document-attach choice handler. Only the owning
   /// session kind answers; classic and scene conflicts use their paths.
@@ -6791,26 +6879,27 @@ export function releaseDocSessionForTab(tabId: string, immediate = false): void 
   for (const hook of docReleaseHooks) hook(tabId, immediate);
 }
 
-/// True while a live doc session owns this tab's saves: attached, or in
-/// a window (first connect / reconnect grace) where a classic CAS PUT
-/// could race the authority's own flush. Autosave, the sibling mirror,
-/// and the external-change banner stay quiet in these states; `degraded`
-/// and `off` defer to the outstanding-push and outage guards below.
+/// True while the tab's mirrored status says a live session has a channel
+/// or is inside its first connect or reconnect grace, or holds a choice
+/// open. The external-change banner and the missing-file probe stay quiet
+/// in these states. It is not the whole of who owns the tab's saves:
+/// `isDocSavePaused` is, and also asks the session itself, whose answer
+/// covers `degraded`.
 export function isDocAttached(t: FileTab): boolean {
   const s = t.doc?.state;
   return t.doc?.firstAttachChoice === true || s === "attached" || s === "connecting" || s === "reconnecting";
 }
 
-/// True when the classic autosave/PUT path must stay quiet: either the
-/// authority owns saves (`isDocAttached`), a previous push is unresolved,
-/// or the session is degraded by a still-retrying connection outage where
-/// another PUT would fail. The
+/// True when the classic autosave/PUT path must stay quiet for this tab:
+/// the mirrored status says a session has it (`isDocAttached`), a previous
+/// push is unresolved, or the tab's session says it holds the save. The
 /// tab carries the unresolved claim across session release and object
-/// replacement; the degraded outage query handles the remaining case.
+/// replacement. The session is asked whatever the mirrored status reads:
+/// a document session holds the save in every state until it has stopped
+/// for good, and a drawing's while a connection outage is being retried.
 export function isDocSavePaused(t: FileTab): boolean {
   if (isDocAttached(t)) return true;
   if (t.unresolvedLivePush) return true;
-  if (t.doc?.state !== "degraded") return false;
   return docSavePausedQueries.some((q) => q(t.id));
 }
 
@@ -6895,16 +6984,31 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // to disk", never a PUT (the ConflictModal is unreachable while
   // attached). Delegates run in registration order; "classic" means "not
   // mine to answer, ask the next one", which a session that has stopped
-  // owning saves also answers for a buffer the classic path may write. A
-  // flush failure degrades the owning session, stops its pump, waits a
-  // finite time for any in-flight push. An unresolved result retains the
-  // buffer and reason; a positive answer permits the classic path below
-  // with its latest flush token. A successful classic save then heals the
-  // session through the fallback-saved hook. A refusal holds a buffer
-  // that is not the tab's to write, whether or not the session owns
-  // saves: nothing is written, and a session that is still the tab's
-  // keeps its reason on the save line.
-  if (t.doc !== undefined) {
+  // owning saves also answers for a buffer the classic path may write.
+  //
+  // A document session owns the tab's saves until it has stopped for
+  // good. A save it cannot complete is "held": nothing is written, the
+  // session has marked the tab unsaved and said why on the save line,
+  // and its own redial is what saves the text. It answers "classic" for
+  // a save that was waiting when it stopped or was released, which the
+  // path below then writes in this same call.
+  //
+  // A drawing's flush failure degrades its session, stops its pump and
+  // waits a finite time for any in-flight push. An unresolved result
+  // retains the buffer and reason; a positive answer permits the classic
+  // path below with its latest flush token, and a successful classic
+  // save then heals the session through the fallback-saved hook.
+  //
+  // A refusal holds a buffer that is not the tab's to write, whether or
+  // not the session owns saves: nothing is written, and a session that
+  // is still the tab's keeps its reason on the save line.
+  //
+  // Whether a session holds the tab's save is the registry's to say, by
+  // the tab's id: the handed object can lack the mirror of one, as a
+  // Hybrid Nav draft's copy of a tab that got its session after the draft
+  // was entered does. A tab with neither a mirror nor a session that
+  // holds its save has no delegate to wait on.
+  if (t.doc !== undefined || docSavePausedQueries.some((q) => q(t.id))) {
     for (const delegate of docSaveDelegates) {
       const r = await delegate(t);
       if (r === "classic") continue;
@@ -6918,6 +7022,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         withholdUnresolvedLiveSave(t);
         return null;
       }
+      if (r === "held") return null;
       if (r === "refused") return "refused";
       break;
     }
@@ -6928,15 +7033,30 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // nothing updates any more, and the CAS token would be stamped where
   // the next save cannot find it.
   const live = liveFileTabById(t.id) ?? t;
-  // Connection-outage suppression: the session is degraded by a still-
-  // retrying dead-server drop, so a classic PUT would hit the same
-  // unreachable server and repeat the failed request. A failed request keeps
-  // the editor, but retrying on every quiet period cannot make progress.
-  // Stay quiet; the edits live in the buffer (and editorBuffer) for the
-  // reattach diff-push. A reachable degraded session may PUT only after
-  // its prior push has a known outcome.
+  // A load that started while the delegate waited is the person's choice of
+  // the file's text: the buffer is the load's, not the text the save was
+  // asked for, and nothing is written.
+  if (live.loading) return null;
+  // The gate every classic write of a tab's text passes. A document
+  // session that has not stopped for good holds the save whatever its
+  // socket's state, and its delegate has answered for it above, so the
+  // gate holds for a document only past its session's end: a push whose
+  // outcome is unknown, or a mirror that still reads a choice open on a
+  // session that stopped. A drawing's session holds it while a
+  // dead-server outage is still being retried: a classic PUT would hit
+  // the same unreachable server, and the edits live in the buffer (and
+  // editorBuffer) for the reattach diff-push; a reachable degraded
+  // drawing may PUT only after its prior push has a known outcome.
+  //
+  // A hold says why on the save line and leaves the tab unsaved. The
+  // sentence is the one the session mirrored onto the tab for a save it
+  // has not confirmed. A session that mirrors no sentence, as a
+  // drawing's does, pauses with nothing said here.
   if (isDocSavePaused(live)) {
     if (live.unresolvedLivePush) withholdUnresolvedLiveSave(live);
+    else if (live.doc?.saveUnconfirmedReason !== undefined) {
+      withholdLiveSave(live, live.doc.saveUnconfirmedReason);
+    }
     return "paused";
   }
   // A drawing's buffer must parse: a source-mode typo would otherwise
@@ -7003,10 +7123,9 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     done.authorityEpoch = r.authority_epoch ?? null;
     done.diskConflicted = r.disk_conflicted ?? false;
     done.error = null;
-    done.saveError = null;
     done.refusedUnwritten = false;
     done.unresolvedLivePush = false;
-    done.unresolvedLiveSave = false;
+    endUnsavedMark(done, "classic-save");
     done.fileMissing = null;
     // The saved text is the file's again, whichever write this is.
     overwritePending.delete(done.id);
@@ -7124,10 +7243,10 @@ export function scheduleAutosave(paneId: string, tabId: string): void {
     const t = found?.tab.kind === "file" ? found.tab : undefined;
     if (!t) return;
     if (t.loading || !isDirty(t)) return;
-    // Attached tabs save through the doc session, and a connection-outage
-    // degraded tab suppresses the doomed PUT; the autosave effect already
-    // skips both, this re-check covers a status flip in the debounce
-    // window between schedule and fire.
+    // A tab whose live session holds its save writes nothing here: the
+    // session saves it, by flush. The autosave effect already skips such
+    // a tab; this re-check covers a change in the debounce window between
+    // schedule and fire.
     if (isDocSavePaused(t)) return;
     try {
       await performSave(t);
@@ -7156,10 +7275,17 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.id === originId) continue;
       if (sib.path !== path) continue;
       // Honor an unsaved buffer in the sibling; don't clobber.
-      if (sib.content !== sib.saved) continue;
+      if (sib.content !== sib.saved || sib.unresolvedLiveSave === true) continue;
       // Attached siblings get their sync as authority updates; a mirror
       // write here would fork them from their confirmed shadow.
       if (isDocAttached(sib)) continue;
+      // A document tab whose session has not stopped for good gets the
+      // text from its authority in every state of that session, so the
+      // gate of the classic write decides for it: what the classic path
+      // may not write to the server it does not write into the editor,
+      // where it would be an edit of that tab's to send. A drawing keeps
+      // the rule above alone.
+      if (!isExcalidraw(sib.path) && isDocSavePaused(sib)) continue;
       sib.content = content;
       sib.saved = content;
       sib.error = null;
@@ -7211,7 +7337,7 @@ export function dirtyPaths(): Set<string> {
   for (const node of Object.values(layout.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {
-      if (t.kind === "file" && !t.loading && t.content !== t.saved) out.add(t.path);
+      if (t.kind === "file" && isDirty(t)) out.add(t.path);
     }
   }
   return out;
@@ -8802,7 +8928,7 @@ function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || (!t.loading && t.content !== t.saved))
+    (savingTabs.has(t.id) || isDirty(t))
   );
 }
 
@@ -9340,7 +9466,7 @@ async function resolveMissingFileCheck(
   const found = findFileTabById(tabId);
   if (!found) return;
   const tab = found.tab;
-  if (tab.content !== tab.saved) {
+  if (tab.content !== tab.saved || tab.unresolvedLiveSave === true) {
     // Buffer is dirty. Don't clobber the user's in-flight
     // typing; just probe existence and clear / set fileMissing.
     try {
@@ -9412,7 +9538,9 @@ export async function attemptInPlaceReopen(
 /// Save here. The write names no time on disk, so it creates the file and any
 /// folder above it that went with it. It writes only while a read finds the
 /// path empty: a file that is there again is another program's, and the
-/// tab's ordinary save meets it as an external edit.
+/// tab's ordinary save meets it as an external edit. A save the gate holds
+/// writes nothing, so it keeps the tokens a later session judges the held
+/// push by.
 export async function saveMissingTabHere(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found || !found.tab.fileMissing) return;
@@ -9430,14 +9558,14 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
   }
   const live = liveFileTabById(tabId);
   if (!live || live.path !== path || !live.fileMissing) return;
-  if (gone) {
+  if (!gone) {
+    live.fileMissing = null;
+  } else if (!isDocSavePaused(live)) {
     live.savedMtime = null;
     live.savedMtimeNs = null;
     live.authorityVersion = null;
     live.authorityEpoch = null;
     live.diskConflicted = false;
-  } else {
-    live.fileMissing = null;
   }
   try {
     await performSave(live);
@@ -9494,7 +9622,7 @@ export async function refreshTabFromDisk(tabId: string): Promise<void> {
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return;
-  if (found.tab.content !== found.tab.saved) return;
+  if (found.tab.content !== found.tab.saved || found.tab.unresolvedLiveSave === true) return;
   await loadTabContent(found.tab.id, found.tab.path);
 }
 
@@ -9551,7 +9679,7 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   const t = found.tab;
-  if (t.content !== t.saved || t.diskConflicted || isDocUnflushed(t.id)) {
+  if (t.content !== t.saved || t.unresolvedLiveSave === true || t.diskConflicted || isDocUnflushed(t.id)) {
     const ok = await uiConfirm({
       title: "Reload from disk?",
       message: isDocAttached(t) || t.diskConflicted

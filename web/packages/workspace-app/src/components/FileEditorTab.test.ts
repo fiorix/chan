@@ -1710,6 +1710,14 @@ describe("a recovery copy another window wrote", () => {
   test.each(["mounts", "types and undoes", "saves", "receives a peer update", "closes", "swaps to another path"] as const)(
     "a clean tab that %s while another window holds unsaved text for its file offers nothing and leaves the entry",
     async (action) => {
+      // The save below is the classic one, so the tab takes no live session:
+      // a document session keeps its tab's saves until it has stopped for
+      // good, and this harness's socket never answers one. The reset drops
+      // a session an earlier test's tab of the same id left registered.
+      if (action === "saves") {
+        resetDocSyncForTests();
+        localStorage.setItem("chan.docsync", "0");
+      }
       // Written before this tab's offer check, or after it, so an empty check
       // is no licence to clear.
       if (action === "mounts") await liveWriter("# Plan\n\nUnsaved in the other window.\n");

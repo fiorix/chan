@@ -578,8 +578,10 @@ export class SceneSession {
   }
 
   /// True when the session is degraded specifically by a CONNECTION-class
-  /// outage that is still retrying; the save path suppresses the doomed
-  /// classic PUT (same rationale and shape as DocSession.isOutagePaused).
+  /// outage that is still retrying: the socket is down and the redial is
+  /// live. The save path suppresses the classic PUT, which would hit the
+  /// same unreachable server. False once the socket is open again, and for
+  /// every stop for good.
   isOutagePaused(): boolean {
     if (this.retryStopped || this.closedByUs) return false;
     if (this.status !== "degraded") return false;

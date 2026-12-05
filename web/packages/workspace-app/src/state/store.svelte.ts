@@ -1780,7 +1780,7 @@ function paneTabTitle(tab: Tab): string {
 /// "local edits the authority has not confirmed yet" (tab.saved tracks the
 /// confirmed shadow), which is exactly what should block an unforced close.
 function paneCloseBlock(tab: Tab): string | null {
-  if (tab.kind === "file" && tab.content !== tab.saved) return "unsaved changes";
+  if (tab.kind === "file" && (tab.content !== tab.saved || tab.unresolvedLiveSave === true)) return "unsaved changes";
   if (tab.kind === "terminal" && tab.terminalSessionId) return "live terminal";
   return null;
 }
@@ -1808,7 +1808,7 @@ function paneQueryTab(
   // For attached tabs `saved` is the doc session's confirmed shadow, so
   // `dirty` reads as "unconfirmed local edits" (sub-second transient);
   // for classic tabs it stays "unsaved against disk".
-  if (tab.kind === "file") snap.dirty = tab.content !== tab.saved;
+  if (tab.kind === "file") snap.dirty = tab.content !== tab.saved || tab.unresolvedLiveSave === true;
   if (tab.kind === "terminal") snap.live = !!tab.terminalSessionId;
   return snap;
 }

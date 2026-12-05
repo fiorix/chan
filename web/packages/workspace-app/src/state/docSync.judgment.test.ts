@@ -902,7 +902,7 @@ describe("initial answer deadline", () => {
     await f.authority.settle(); converged(f, "helloABC");
   });
 
-  test("without an unresolved batch the snapshot bound keeps the socket open and permits classic PUT", async () => {
+  test("without an unresolved batch the snapshot bound closes the socket too, and the save stays the session's", async () => {
     const f = await setup();
     f.socket.inbound.push({ type: "updates", version: 9, updates: [] }); await f.socket.drain();
     const replacement = last();
@@ -912,11 +912,15 @@ describe("initial answer deadline", () => {
     await vi.advanceTimersByTimeAsync(4001); await saving;
     expect(api.write).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS - 4001);
-    expect(replacement.readyState).toBe(1);
+    expect(replacement.readyState).toBe(3);
     await saveTab(f.tab);
-    expect(api.write).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(api.write).mock.calls[0]?.[1]).toBe("helloX");
-    expect(text(f.view)).toBe("helloX");
+    held(f, "helloX");
+    expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    const next = last();
+    expect(next).not.toBe(replacement);
+    f.authority.attach(next, true); await next.drain();
+    await f.authority.settle(); converged(f, "helloX");
     expect(readTab(f.tab.id)!.doc?.answerTimedOut).toBeFalsy();
   });
 
@@ -1026,7 +1030,7 @@ describe("settlement recovery", () => {
       .toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB", disk: "PhelloAB", dialog: false });
   });
 
-  test("remount with a push in flight that a peer's edit made stale: the next keystroke keeps the peer's edit", async () => {
+  test("remount with a push in flight that a peer's edit made stale: the remounted text is not mapped over the peer's edit, so the session asks which text to keep and the next keystroke sends nothing", async () => {
     const f = await setup();
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     append(f.view, "A"); await micro();
@@ -1037,8 +1041,9 @@ describe("settlement recovery", () => {
     expect(f.authority.text.toString()).toBe("Phello");
     append(f.view, "B"); await micro();
     await f.authority.settle();
-    expect({ ...documents(f), disk: f.authority.disk, dialog: conflictDialog.open })
-      .toEqual({ writer: "PhelloAB", observer: "PhelloAB", authority: "PhelloAB", disk: "PhelloAB", dialog: false });
+    expect({ ...documents(f), disk: f.authority.disk, dialog: conflictDialog.open, choice: f.session.firstAttachChoicePending(),
+      pushes: f.socket.pushes().length }).toEqual({ writer: "helloAB", observer: "Phello", authority: "Phello", disk: "Phello",
+      dialog: true, choice: true, pushes: 1 });
   });
 
   test("remount with a push in flight, no peer: a save after the answer needs no classic PUT", async () => {
@@ -1242,18 +1247,6 @@ describe("settlement recovery controls", () => {
 });
 
 describe("settlement recovery boundaries", () => {
-  test("a completed resumed answer cannot promote a later degraded flush", async () => {
-    const f = await setup();
-    const replacement = await drop(f.socket);
-    f.authority.attach(replacement); await replacement.drain();
-    f.session.degrade();
-    append(f.view, "A"); await micro();
-    replacement.inbound.push({ type: "flush", dirty: false }); await replacement.drain();
-    expect(readTab(f.tab.id)!.doc?.state).toBe("degraded");
-    expect(replacement.pushes()).toHaveLength(0);
-    held(f, "helloA");
-  });
-
   test.each([undefined, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])("invalid snapshot version %s retries through the backoff", async version => {
     const f = await setup(); await pending(f);
     const replacement = await drop(f.socket);
@@ -1274,7 +1267,10 @@ describe("settlement recovery boundaries", () => {
 
   test("a throwing history mapping holds the original editor before reseeding", async () => {
     const f = await setup();
-    f.session.degrade();
+    // A gap in the stream: the page asks again from nothing, and what is
+    // typed meanwhile is held until that snapshot.
+    f.socket.inbound.push({ type: "updates", version: 9, updates: [] }); await f.socket.drain();
+    const replacement = last();
     append(f.view, "A"); await micro();
     const before = f.view.state;
     const update = EditorState.prototype.update;
@@ -1286,12 +1282,16 @@ describe("settlement recovery boundaries", () => {
       }
       return update.apply(this, specs);
     });
-    f.socket.inbound.push({ ...f.authority.snapshot(), doc: "Phello", version: 1 });
-    await expect(f.socket.drain()).resolves.toBeUndefined();
+    replacement.open();
+    // The snapshot holds the shadow's text at a later version, so the edit
+    // goes over it as the change set it is and the history mapping is what
+    // fails; a snapshot with other text would ask before any mapping.
+    replacement.inbound.push({ type: "hello" }, { ...f.authority.snapshot(), doc: "hello", version: 1 });
+    await expect(replacement.drain()).resolves.toBeUndefined();
     expect(threw).toBe(true);
     expect(f.session.firstAttachChoicePending()).toBe(true);
     held(f, "helloA");
-    expect(f.socket.pushes()).toHaveLength(0);
+    expect(sockets.flatMap(s => s.pushes())).toHaveLength(0);
   });
 
   test.each(["updates", "snapshot", "closed"] as const)("a discarded batch stays guarded until %s fences it", async ending => {
@@ -1299,10 +1299,10 @@ describe("settlement recovery boundaries", () => {
     const replacement = await holdAfterRemount(f);
     await reloadConflictedTab(); await micro();
     expect(f.session.isHoldingDiscardedBatch()).toBe(true);
-    expect(await f.session.awaitPushSettled()).toBe("unresolved");
+    expect(readTab(f.tab.id)!.unresolvedLivePush).toBe(true);
     const flushing = f.session.flush(1);
     await vi.advanceTimersByTimeAsync(1);
-    expect(await flushing).toBe(false);
+    expect(await flushing).toBe("syncing");
     expect(isDirty(readTab(f.tab.id)!)).toBe(true);
     expect(api.write).not.toHaveBeenCalled();
     if (ending === "closed") {
@@ -1316,7 +1316,7 @@ describe("settlement recovery boundaries", () => {
     }
     await replacement.drain(); await f.observerSocket.drain();
     expect(f.session.isHoldingDiscardedBatch()).toBe(false);
-    expect(await f.session.awaitPushSettled()).toBe("settled");
+    expect(readTab(f.tab.id)!.unresolvedLivePush).toBe(false);
     if (ending !== "closed") {
       await f.authority.settle();
       converged(f, "helloA");
@@ -1344,7 +1344,8 @@ describe("judgment proof boundaries", () => {
     expect(replacement.pushes()).toHaveLength(0);
     if (shape === "missing-conflict") {
       expect(sockets).toHaveLength(count);
-      expect(f.session.isAwaitingRedialSnapshot()).toBe(true);
+      // The verdict is still awaited: the socket has not counted as up.
+      expect(readTab(f.tab.id)!.doc?.state).toBe("reconnecting");
     } else {
       expect(sockets).toHaveLength(count + 1);
       expect(new URL(last().url).searchParams.has("version")).toBe(false);
@@ -1358,7 +1359,7 @@ describe("judgment proof boundaries", () => {
     f.authority.attach(replacement); await replacement.drain(); await f.observerSocket.drain();
     converged(f, "helloA");
     expect(isDirty(readTab(f.tab.id)!)).toBe(false);
-    expect(await f.session.awaitPushSettled()).toBe("settled");
+    expect(readTab(f.tab.id)!.unresolvedLivePush).toBe(false);
     append(f.view, "B"); await micro(); await f.authority.settle();
     converged(f, "helloAB");
   });
@@ -1406,19 +1407,18 @@ describe("remount settlement boundaries", () => {
     expect(f.session.firstAttachChoicePending()).toBe(false);
   });
 
-  test("a failed remount rebase holds its complete text and sends no tail", async () => {
+  test("a remount whose push the server took with nothing between attaches its tail as typed, mapping nothing, and sends it once", async () => {
     const f = await setup(); await pending(f);
     await remountView(f);
     f.authority.process(f.socket);
-    const map = ChangeSet.prototype.map;
-    const fail = vi.spyOn(ChangeSet.prototype, "map").mockImplementationOnce(() => { throw new Error("remount mapping refused"); });
-    f.socket.deliver(); await micro();
-    fail.mockImplementation(map);
+    const map = vi.spyOn(ChangeSet.prototype, "map");
     await f.socket.drain(); await f.observerSocket.drain();
-    expect(f.session.firstAttachChoicePending()).toBe(true);
-    held(f, "helloAB");
-    expect(f.socket.pushes()).toHaveLength(1);
-    expect(f.authority.text.toString()).toBe("helloA");
+    const mapped = map.mock.calls.length;
+    map.mockRestore();
+    await f.authority.settle();
+    expect({ choice: f.session.firstAttachChoicePending(), mapped, pushes: f.socket.pushes().length }).toEqual({
+      choice: false, mapped: 0, pushes: 2 });
+    converged(f, "helloAB");
   });
 });
 
@@ -1645,8 +1645,13 @@ describe("document refusal and choice settlement", () => {
     const saving = saveTab(readTab(f.tab.id)!);
     await vi.advanceTimersByTimeAsync(7000); await saving;
     const puts = vi.mocked(api.write).mock.calls.map(call => call[1]);
+    // The closed frame ends the wait on the given-up batch, which cannot land
+    // in a session that is gone, and not the unsaved mark: the tab's text is
+    // not known written until the classic save writes it, and the server took
+    // none of the edits it holds past the text it names.
     expect({ waiting, afterClosed, puts, writer: text(f.view), after: saveState(f) }).toEqual({ waiting: WAIT,
-      afterClosed: { choice: false, dialog: false, saveError: null, dirty: true, state: "off", livePush: false, liveSave: false },
+      afterClosed: { choice: false, dialog: false, saveError: DOC_SAVE_SENTENCES.stoppedUnpushed, dirty: true, state: "off",
+        livePush: false, liveSave: true },
       puts: ["helloAB"], writer: "helloAB", after: { saveError: null, dirty: false, state: "off", livePush: false, liveSave: false } });
   });
 
@@ -1693,17 +1698,42 @@ describe("document refusal and choice settlement", () => {
       flushed: { saveError: null, dirty: false, state: "attached", livePush: false, liveSave: false }, writer: "helloA" });
   });
 
-  test.each(["initial", "resumed"])("a conflict transition after a %s snapshot cannot promote a degraded session", async (answer) => {
-    const f = await setup();
-    if (answer === "resumed") {
-      f.socket = await drop(f.socket);
-      f.authority.attach(f.socket, true); await f.socket.drain();
+  test.each(["initial", "redial"])("a conflict transition after the %s snapshot cannot promote a session held behind a choice", async (answer) => {
+    // A choice opened by a snapshot leaves the session's status where the
+    // dial found it. The conflict and flush frames that end a resume's
+    // answer promote a session; the same two frames later in a socket's
+    // life answer no resume and promote nothing.
+    let socket: Socket;
+    let state: string;
+    if (answer === "initial") {
+      resetLayout([fileTab({ id: "writer", mode: "source", content: "local text", saved: "saved text" })]);
+      const tab = readTab("writer")!;
+      const session = acquireDocSession(tab)!;
+      socket = last();
+      mount(tab, session); await micro();
+      socket.open();
+      socket.inbound.push({ type: "hello" }, { type: "snapshot", path: "notes/a.md", version: 3, doc: "server text", dirty: false, mtime_ns: "1000000000", size: 11, cursors: [] });
+      await socket.drain();
+      expect(session.firstAttachChoicePending()).toBe(true);
+      state = "connecting";
+    } else {
+      // A sent batch unanswered, the socket lost past the reconnect grace,
+      // and the editor replaced: the redial's snapshot cannot place the batch.
+      const f = await setup(); await pending(f);
+      f.socket.drop();
+      await vi.advanceTimersByTimeAsync(500); last().drop();
+      await vi.advanceTimersByTimeAsync(1000); last().drop();
+      await remountView(f);
+      await vi.advanceTimersByTimeAsync(2000);
+      socket = last();
+      f.authority.attach(socket, true); await socket.drain();
+      expect(f.session.firstAttachChoicePending()).toBe(true);
+      state = "degraded";
     }
-    f.session.degrade();
-    append(f.view, "A"); await micro();
-    f.socket.inbound.push({ type: "conflict", active: false }); await f.socket.drain();
-    f.socket.inbound.push({ type: "flush", dirty: false }); await f.socket.drain();
-    expect({ state: readTab(f.tab.id)!.doc?.state, pushes: f.socket.pushes().length }).toEqual({ state: "degraded", pushes: 0 });
+    expect(readTab("writer")!.doc?.state).toBe(state);
+    socket.inbound.push({ type: "conflict", active: false }); await socket.drain();
+    socket.inbound.push({ type: "flush", dirty: false }); await socket.drain();
+    expect({ state: readTab("writer")!.doc?.state, pushes: socket.pushes().length }).toEqual({ state, pushes: 0 });
   });
 
   test("a socket loss keeps the discard sentence on the save line", async () => {

@@ -120,7 +120,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [Tauri init runs twice on Android][tauriinit] | not started | read |
 | [the handoff's account check][winhandoffsid] | reviewed | land |
 | [the document epoch][docepoch] | landed | closed |
-| [a degraded save can double][degradedsave] | not started | build |
+| [a degraded save can double][degradedsave] | built, in review (`v0138/docs-degradedsave`) | review |
 | [rename compares two versions][renameversions] | not started | build |
 | [cross-window recovery copies][crosswinrecovery] | landed | closed |
 | [a sleeping page's discard][sleepdiscard] | reviewed | phone reading |

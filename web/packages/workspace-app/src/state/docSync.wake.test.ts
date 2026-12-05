@@ -505,13 +505,14 @@ describe("docSync narrow post-wake reconnection", () => {
     releaseDocSession(t2.id);
   });
 
-  test("mobile replaced event does not close a doc socket while a prior push outcome is still unresolved", async () => {
+  test("mobile replaced event does not close a doc socket while a prior push is still in flight, even one a snapshot has settled", async () => {
     const { tab, s0, view, cleanup } = await openAttachedBoundDoc("mobile-unresolved.md");
 
     typeAtEnd(view, "A");
     await flushMicro();
     expect(s0.frames("push")).toHaveLength(1);
-    // Mid-session snapshot on the same socket leaves pushInFlight/pushOutcomeUnresolved live.
+    // A mid-session snapshot on the same socket past the push's base settles
+    // the push's outcome, and leaves it in flight until its stale answer.
     s0.frame(snap("Phello", 7, "mobile-unresolved.md"));
     await flushMicro();
 

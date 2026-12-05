@@ -129,6 +129,7 @@
     flushEditsToRecovery,
     focusColorForWindow,
     hasAnyTab,
+    isDirty,
     isDocSavePaused,
     isWindowFullyReadOnly,
     layout,
@@ -308,12 +309,14 @@
         void t.slidePreview?.open;
         void t.slidePreview?.index;
         void t.slidePreview?.mode;
-        // Attached tabs save through the doc session, and a
-        // connection-outage degraded tab suppresses the doomed PUT;
-        // reading t.doc here re-arms autosave the moment a session
-        // leaves those states (the status write re-runs this effect for
-        // a dirty tab).
-        if (bootstrapped && !t.loading && t.content !== t.saved && !isDocSavePaused(t)) {
+        // A tab whose live session holds its save is skipped: the
+        // session saves it. Reading t.doc here re-arms autosave the
+        // moment a session stops holding it (the mirror's write re-runs
+        // this effect for a dirty tab). Unsaved is `isDirty`, not the
+        // buffer against the saved text alone: a session that ended
+        // before the server confirmed its text was written leaves the
+        // tab marked unsaved with the two equal, and this save takes it.
+        if (bootstrapped && isDirty(t) && !isDocSavePaused(t)) {
           scheduleAutosave(node.id, t.id);
         }
       }

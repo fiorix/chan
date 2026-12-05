@@ -3,7 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
-  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy } from "../state/tabs.svelte";
+  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -138,6 +138,7 @@
   } from "../state/store.svelte";
   import {
     openInActivePane,
+    isDocSavePaused,
     isDocUnflushed,
     registerPendingEditFlush,
     openLinkTarget,
@@ -607,13 +608,17 @@
   /// extension per character). The cleanup release lingers briefly so a
   /// cross-pane move (a full remount) keeps the socket + shadow. Tab
   /// close and rename release immediately through the tabs hook instead.
+  /// So does a mounted tab that stops being eligible (a mode with no live
+  /// session, a load, a missing file): a session holds the tab's classic
+  /// save for as long as it lives, and one that is leaving must not hold
+  /// it through the linger, nor outlive a load whose text it never saw.
   let docSession: DocSession | null = $state(null);
   $effect(() => {
     const eligible = isDocSyncEligible(tab);
     const tabId = tab.id;
     untrack(() => {
       docSession = eligible ? acquireDocSession(tab) : null;
-      if (!eligible) releaseDocSession(tabId);
+      if (!eligible) releaseDocSession(tabId, { immediate: true });
     });
     return () =>
       untrack(() => {
@@ -621,10 +626,11 @@
         releaseDocSession(tabId);
       });
   });
-  /// Live scene-session lifecycle for canvas tabs, the exact shape of
-  /// the doc effect above: eligibility inputs tracked, the acquire
-  /// untracked (its size gate reads tab.content), release lingering so
-  /// a cross-pane move keeps the socket + shadow.
+  /// Live scene-session lifecycle for canvas tabs, the shape of the doc
+  /// effect above: eligibility inputs tracked, the acquire untracked (its
+  /// size gate reads tab.content), release lingering so a cross-pane move
+  /// keeps the socket + shadow. A drawing that stops being eligible
+  /// releases with the linger too.
   let sceneSession: SceneSession | null = $state(null);
   $effect(() => {
     const eligible = isSceneSyncEligible(tab);
@@ -1238,6 +1244,22 @@
   /// A missing file's tab that still holds unsaved edits offers only choices
   /// that keep them: both re-opens load another read over the buffer.
   const missingHoldsEdits = $derived(tab.fileMissing !== null && isDirty(tab));
+  /// Save here passes the gate every classic write passes, so where the gate
+  /// holds (a push of the tab's last session has no answer, and no session
+  /// takes a missing file to judge it) it writes nothing, and the state says
+  /// so with the hold's own sentence in place of the promise.
+  const missingSaveHeld = $derived(missingHoldsEdits && isDocSavePaused(tab));
+  /// The hold of a push the tab's last session left with no answer ends only
+  /// where a session takes the tab and judges that push, which first needs
+  /// the file back. The state says so with the push's sentence, and with any
+  /// other reason the save line keeps (a write error, a disk conflict) under
+  /// it, since that reason is not why Save here cannot write.
+  const missingPushHeld = $derived(missingSaveHeld && tab.unresolvedLivePush === true);
+  const missingStandingReason = $derived(
+    notSaved === null || notSaved.startsWith("Save unconfirmed:") || notSaved === UNRESOLVED_LIVE_PUSH_REASON
+      ? null
+      : saveLine,
+  );
 
   function doSaveMissingHere(): void {
     void saveMissingTabHere(tab.id);
@@ -1743,7 +1765,22 @@
     <div class="missing-file-state">
       <div class="missing-title">File moved or deleted</div>
       <div class="missing-path">{tab.fileMissing.path}</div>
-      {#if missingHoldsEdits}
+      {#if missingPushHeld}
+        <div class="missing-suggest">
+          The unsaved edits are still in this tab. Save here cannot write them until the file is back at this path and live editing has checked whether the last sent edits arrived.
+        </div>
+        <div class="missing-suggest missing-held">{DOC_SAVE_SENTENCES.stopped}</div>
+        {#if missingStandingReason}
+          <div class="missing-suggest missing-held">{missingStandingReason}</div>
+        {/if}
+      {:else if missingSaveHeld}
+        <div class="missing-suggest">
+          The unsaved edits are still in this tab. Save here cannot write them yet.
+        </div>
+        {#if saveLine}
+          <div class="missing-suggest missing-held">{saveLine}</div>
+        {/if}
+      {:else if missingHoldsEdits}
         <div class="missing-suggest">
           The unsaved edits are still in this tab. Save here writes them to this path again.
         </div>
@@ -2393,6 +2430,9 @@
     overflow-wrap: anywhere;
     font-size: 13px;
     color: var(--text-secondary);
+  }
+  .missing-held {
+    color: var(--danger-text, #d33);
   }
   .missing-suggest code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;

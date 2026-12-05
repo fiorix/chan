@@ -7,9 +7,12 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// the document and disk; local edits ride `@codemirror/collab` update logs
 /// (push at matching version, rebase on stale), remote edits arrive as
 /// `updates` frames, and saves become flush confirmations instead of PUTs.
-/// When the channel is unavailable the tab degrades to the classic
-/// autosave + CAS path with the last flush token, once no unresolved
-/// push can race that replacement.
+/// The session keeps the tab's saves in every state until it stops for
+/// good: a save it cannot complete is held with its reason on the save
+/// line, never sent by the classic path, and the session's own redial is
+/// what completes it. Only a session that has stopped for good, or was
+/// released, leaves the tab to the classic autosave + CAS path with the
+/// last flush token.
 ///
 /// One DocSession per TAB (not per path): two panes on the same file are two
 /// attaches with independent clientIDs, exactly like two windows. The
@@ -19,8 +22,12 @@ import { installResumeWakeListeners } from "../wakeGap";
 ///
 /// The CONFIRMED SHADOW `{doc, version}` is the client's copy of the
 /// authority state, advanced by validated updates (own echoes included)
-/// and mirrored to `tab.saved` on every advance. That single choice makes
-/// "dirty" mean "unconfirmed local edits", so every existing
+/// and mirrored to `tab.saved` only where an editor carries the tab's text
+/// through collab at it. Anywhere else (no editor, one remounted or still
+/// filling, a choice that holds the text) the tab names a base its text is
+/// proved to descend from, never a text it did not take: one gate writes
+/// what the tab names ("the base the tab names" below). That single choice
+/// makes "dirty" mean "unconfirmed local edits", so every existing
 /// `content !== saved` consumer (dots, close guards, `cs pane` flags) keeps
 /// working with the correct meaning while attached.
 ///
@@ -55,7 +62,7 @@ import {
   receiveUpdates,
   sendableUpdates,
 } from "@codemirror/collab";
-import { presentableDiff } from "@codemirror/merge";
+import { diff, presentableDiff } from "@codemirror/merge";
 import { historyField } from "@codemirror/commands";
 import {
   clearPeersEffect,
@@ -77,10 +84,12 @@ import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
+  conflictDialog,
+  dismissConflict,
   DOC_SAVE_SENTENCES,
   isClassicSaveRunning,
   flushTabEdits,
-  clearUnresolvedLiveSave,
+  endUnsavedMark,
   clearFirstAttachConflict,
   markTabFileMissing,
   noteSavedStat,
@@ -88,6 +97,7 @@ import {
   registerPaneModeSettledSink,
   setTabDocState,
   showFirstAttachConflict,
+  withholdLiveSave,
   withholdUnresolvedLiveSave,
   type DocSyncStatus,
   type DocChoiceReason,
@@ -118,43 +128,39 @@ const DOCSYNC_DEFAULT_ON = true;
 /// the swap so the move costs no resync.
 export const DOC_RELEASE_LINGER_MS = 250;
 
-/// Reconnect grace: a socket drop is shown as `reconnecting` (autosave
-/// stays suppressed so a blip cannot fire a CAS PUT racing the
-/// authority's flush) for at most this many attempts / this long,
-/// after which the session degrades. Classic autosave still waits for
-/// any unresolved push to be answered or reconciled.
-/// Retries continue in the background at capped backoff; a later
-/// successful reattach hard-resyncs and returns to `attached`.
+/// Reconnect grace: a socket drop is shown as `reconnecting` for at most
+/// this many attempts / this long, after which the session shows as
+/// `degraded`. The status is what a person reads; the session keeps the
+/// tab's saves in both. Retries continue in the background at capped
+/// backoff; a later successful reattach returns to `attached`.
 const DOC_RECONNECT_GRACE_ATTEMPTS = 2;
 const DOC_RECONNECT_GRACE_MS = 3000;
 
 /// A dial that produces no frame within this window counts as a failed
-/// attempt. Without it a hung upgrade would pin the tab in `connecting`
-/// with autosave suppressed indefinitely.
+/// attempt and is dialed again. Without it a hung upgrade would pin the
+/// tab in `connecting` on one socket indefinitely.
 export const DOC_ATTACH_TIMEOUT_MS = 5000;
 
-/// A socket awaiting its first snapshot has this long after the hello before
-/// classic saves resume. Thirty seconds carries about 2 MiB at 0.56 Mbit/s
-/// while bounding a stalled attach that would otherwise withhold saves.
+/// A socket that awaits the answer to its attach has this long after the
+/// hello. Past it the channel counts as dead: the session closes the
+/// socket and dials again. Thirty seconds carries about 2 MiB at
+/// 0.56 Mbit/s; a snapshot that takes longer on a slower link is never
+/// taken, and the tab's saves stay held.
 export const DOC_SNAPSHOT_TIMEOUT_MS = 30_000;
 
-/// Quiet-window ceiling on a save-funnel flush await: this long with NO
-/// frame on the session degrades the save to the classic path. Any
-/// progress frame (snapshot, updates, push-ok/-stale, flush) restarts
-/// the window, so the deadline is RTT-agnostic: a slow-but-live channel
-/// whose frames keep flowing never degrades mid-save, while a silent
-/// one still covers the authority's ~800ms flush debounce with margin.
+/// Quiet window of a save's wait on the session: this long with no frame
+/// at all from the server ends the wait. Any frame restarts the window,
+/// so the deadline is RTT-agnostic: a slow-but-live channel whose frames
+/// keep flowing is waited on, while the window still covers the
+/// authority's ~800ms flush debounce with margin. A socket the server
+/// had answered, that owes the session a frame and stays silent for the
+/// window, is a dead channel and is closed and dialed again.
 export const DOC_FLUSH_TIMEOUT_MS = 4000;
 
-/// Absolute ceiling on a save-funnel flush await. A session that keeps
-/// producing frames without ever confirming clean (peer edit storm,
-/// wedged authority) must still fall through to the classic path.
+/// Absolute ceiling on a save's wait. A session that keeps receiving
+/// frames without the flush landing (peer edit storm, a disk that takes
+/// its time) ends the wait here, attached, with the save held.
 export const DOC_FLUSH_CAP_MS = 30_000;
-
-/// Bound on waiting for a push before considering a classic fallback.
-/// Expiry leaves that fallback withheld until an ack/refusal or a fresh
-/// session snapshot reconciles the prior outcome.
-export const DOC_FALLBACK_SETTLE_MS = 2000;
 
 /// Outbound cursor cadence: trailing-edge throttle on selection moves.
 /// The presence field's freshness fade assumes roughly this rate.
@@ -163,7 +169,7 @@ const DOC_CURSOR_THROTTLE_MS = 100;
 /// Client-side mirror of the server's editable-text write limit
 /// (TEXT_WRITE_LIMIT, 2 MiB). Compared against UTF-16 length as a cheap
 /// lower bound; a doc that grows past the true byte limit mid-session is
-/// rejected loudly by the authority and the session degrades.
+/// rejected loudly by the authority and the session stops for good.
 const DOC_MAX_LEN = 2 * 1024 * 1024;
 
 const WAITING_FOR_EDITOR_REASON = DOC_SAVE_SENTENCES.waitingForEditor;
@@ -171,6 +177,8 @@ const FIRST_ATTACH_CHOICE_REASON = DOC_SAVE_SENTENCES.choosing;
 const FIRST_ATTACH_RECONNECT_REASON = DOC_SAVE_SENTENCES.overwriteOffline;
 const FIRST_ATTACH_WAIT_REASON = DOC_SAVE_SENTENCES.overwriteWaiting;
 const DISCARDED_PUSH_REASON = DOC_SAVE_SENTENCES.discardedWaiting;
+/// How a write error the server reported begins on the save line.
+const WRITE_ERROR_PREFIX = "the server could not write it (";
 
 /// Capability probe: the FIRST doc-ws connect that closes before any
 /// frame latches "unsupported" module-wide, so an old server costs one
@@ -273,9 +281,27 @@ function lf(s: string): string {
 
 type WireUpdate = { clientID: string; changes: unknown };
 
+/// A text the server held, with the version, the id of the server session
+/// object that counts it and the file's time that name it: what a classic
+/// write names as its precondition. A null version names none.
+type TextBase = { text: string; version: number | null; epoch: string | null; mtimeNs: string | null };
+
+/// The base a tab's text descends from while no editor carries it. Proved
+/// where the editor that unbound had taken that shadow in (its collab's
+/// synced version was the shadow's), where a push's answer left it current
+/// with no editor's collab carrying the text, or where a snapshot ruled out
+/// a push by a text the tab's descends from. An unproved one is the last
+/// base the tab named, and an editor that binds over it is asked which text
+/// to keep unless it shows the server's text already.
+type UnboundBase = TextBase & { proved: boolean };
+
 type SentBatch = {
   baseText: string;
   baseVersion: number;
+  /// The id of the server session object `baseVersion` counts in.
+  baseEpoch: string | null;
+  /// The file's time the session last heard when the batch was sent.
+  baseMtimeNs: string | null;
   sentText: string;
   updates: WireUpdate[];
   // Per-mount identity without retaining a destroyed view and its DOM.
@@ -283,16 +309,45 @@ type SentBatch = {
   echoed: boolean;
   // Confirmed peer edits already incorporated before unmount are not local edits.
   // Null means teardown could not prove that base, so the next mount must hold.
-  remountBaseText?: string | null;
+  remountBase?: TextBase | null;
 };
+
+/// The base an editor that did not send `batch` descends from: the shadow
+/// the sender's editor had taken in when it unmounted, else the batch's sent
+/// text once its echo came, else its base. Null where the unmount could not
+/// prove which text that was.
+function remountBase(batch: SentBatch): TextBase | null {
+  if (batch.remountBase !== undefined) return batch.remountBase;
+  return batch.echoed
+    ? { text: batch.sentText, version: batch.baseVersion + batch.updates.length, epoch: batch.baseEpoch, mtimeNs: batch.baseMtimeNs }
+    : batchBase(batch);
+}
+
+/// Whether a server's text `doc` is one the tab's text descends from while
+/// `batch` waits for its answer: the tab's own text, the base the unmount
+/// proved it took in, or, where the unmount recorded none, the batch's base
+/// or the text the batch made of it.
+function batchDescendsFrom(batch: SentBatch, doc: string, local: string): boolean {
+  if (doc === local) return true;
+  if (batch.remountBase !== undefined) return batch.remountBase !== null && doc === batch.remountBase.text;
+  return doc === batch.baseText || doc === batch.sentText;
+}
+
+/// The base `batch` was sent from.
+function batchBase(batch: SentBatch): TextBase {
+  return { text: batch.baseText, version: batch.baseVersion, epoch: batch.baseEpoch, mtimeNs: batch.baseMtimeNs };
+}
 
 function sameUpdates(a: readonly WireUpdate[], b: readonly WireUpdate[]): boolean {
   return a.length === b.length && a.every((u, i) => u.clientID === b[i]!.clientID &&
     JSON.stringify(u.changes) === JSON.stringify(b[i]!.changes));
 }
 
+/// The change from one text to another, as small as a diff of the two can
+/// make it, so history mapped through it keeps the person's own edits. It
+/// cannot say which characters anyone typed.
 function textChange(from: string, to: string): ChangeSet {
-  return ChangeSet.of(presentableDiff(from, to).map(c => ({
+  return ChangeSet.of(diff(from, to).map(c => ({
     from: c.fromA, to: c.toA, insert: to.slice(c.fromB, c.toB),
   })), from.length);
 }
@@ -369,10 +424,42 @@ export type PeerCursor = {
   version: number;
 };
 
-/// Save-funnel waiter: `quietTimer` is the restartable no-frame window,
-/// `capTimer` the absolute ceiling. Either firing resolves false.
+/// How a save's wait on the session ended. Only `flushed` saved the tab,
+/// and only `stopped` leaves the save to the classic path: after every
+/// other outcome the session still keeps the save, holds it and says why.
+///
+/// - `flushed`: every local edit is confirmed and the server wrote the
+///   document to disk: the tab's text is known written, by the session's
+///   one test of that.
+/// - `conflict`: the server holds a disk conflict and writes nothing until
+///   it is resolved. Answered at once: no flush frame is coming.
+/// - `write-error`: the server said it could not write the document.
+/// - `busy`: frames kept arriving, and the flush had not landed by the
+///   total cap. The channel is alive and the session stays attached.
+/// - `syncing`: the session has no answered socket to wait on. Either the
+///   quiet window passed with its socket down, dialing or not yet answered,
+///   or on a socket that owes it nothing; or the session is past its
+///   reconnect grace or the snapshot bound, where the wait ends at once.
+///   The dial's own timers bound that socket; the save's window closes
+///   nothing.
+/// - `silent`: the quiet window passed with no frame at all on a socket the
+///   server had answered and that owes the session a frame. The channel is
+///   dead: the session closed the socket and is dialing again.
+/// - `stopped`: the session stopped for good or was released while the
+///   save waited.
+export type FlushOutcome =
+  | "flushed"
+  | "conflict"
+  | "write-error"
+  | "busy"
+  | "syncing"
+  | "silent"
+  | "stopped";
+
+/// A save's wait: `quietTimer` is the restartable no-frame window,
+/// `capTimer` the absolute ceiling.
 type FlushWaiter = {
-  resolve: (ok: boolean) => void;
+  resolve: (outcome: FlushOutcome) => void;
   quietMs: number;
   quietTimer: ReturnType<typeof setTimeout>;
   capTimer: ReturnType<typeof setTimeout>;
@@ -458,36 +545,35 @@ export class DocSession {
   /// first-attach judgment, promotion, and flush waiter so edits cannot push
   /// before snapshot adoption and lose their collab clientID when the snapshot
   /// lands. Normal remounts (`firstAttachBase === null`) still bind collab
-  /// against the confirmed shadow so the snapshot can three-way rebase them.
+  /// against the confirmed shadow, so the snapshot carries their edits over
+  /// where its text is the shadow's and asks where it is not.
   private awaitingInitialSnapshot = false;
   /// True from a dial made while the session holds the object's id until
   /// the server has answered that attach: a snapshot adopted, the opening
   /// `updates` frame of a resume judged, or a resume's conflict-and-flush
   /// pair. Until then the socket does not count as up: nothing promotes the
   /// session, resets the backoff or the reconnect grace, or pushes (the
-  /// dial sets `awaitingInitialSnapshot` with it), and a degraded session
-  /// still reads as an outage to the classic save, an open choice does not
+  /// dial sets `awaitingInitialSnapshot` with it), an open choice does not
   /// take Overwrite, and the caret is not relayed. A session that holds no
   /// id never sets it, since a server that names no object sends a resume
-  /// no frame to wait for.
+  /// no frame to wait for. The snapshot bound closes a socket that is
+  /// still unanswered, so no answer is awaited past it.
   private awaitingAnswer = false;
-  /// The snapshot bound passed on this socket, a dial that asked for a
-  /// snapshot, with its attach unanswered. The socket stays open and its
-  /// answer is still what counts it as up, but it stops holding the
-  /// classic save, as the bound does for a first attach. A resume's socket
-  /// never reads so: the bound closes it.
-  private answerOverdue = false;
-  /// True when a save during `awaitingInitialSnapshot` withheld the tab's
-  /// classic fallback with no actual unresolved push on the wire, so degrading
-  /// at the snapshot timeout or permanent stop releases that hold-only gate.
-  private holdWithheldSave = false;
+  /// The tab's saved text is held as not known written, and nothing says
+  /// the server this session reaches holds it: the tab came to this
+  /// session with the unsaved mark an earlier one left. Until a snapshot
+  /// has been judged against it, or the person has chosen, the tab is not
+  /// clean, and a session that ends before then leaves the mark.
+  private savedTextInDoubt = false;
   /// Authority-side dirty flag, tracked from snapshot/updates/flush
   /// frames so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
   /// The save error this session wrote for a flush the server could not
-  /// make. A flush that lands clears it, and only it: an error the classic
-  /// save wrote stays until a save of that path clears it.
+  /// make, or the one a marked tab came to it with. A flush that lands or a
+  /// snapshot that says the server's text is written clears it, and only
+  /// it: an error the classic save wrote stays until a save of that path
+  /// clears it.
   private flushError: string | null = null;
 
   private view: EditorView | null = null;
@@ -496,6 +582,14 @@ export class DocSession {
   /// The attach readiness check failed (editor doc had not caught up to
   /// the buffer yet); retry on the next view update.
   private attachQueued = false;
+  /// The base the tab's text descends from while no editor carries it with
+  /// collab and no push waits for an answer: the shadow an editor had taken
+  /// in when it unbound, the one a push's answer left current, or a snapshot
+  /// that ruled out a push by a text the tab's descends from; where nothing
+  /// proved the text took the shadow in, the base the tab last named. The
+  /// tab names it, nothing stamps the shadow over it (an editor carries none),
+  /// and the next bind, a hold and the session's end judge from it.
+  private unboundBase: UnboundBase | null = null;
 
   private pushInFlight = false;
   /// The socket that sent the currently in-flight push, so an initial or
@@ -512,28 +606,36 @@ export class DocSession {
   private judgment: ServerFrame[] | null = null;
   /// A rejected incremental proof requires a snapshot across every retry.
   private needsSnapshot = false;
-  /// A resumed answer ends with conflict then flush; later flushes cannot heal a degrade.
+  /// A resumed answer ends with conflict then flush. The same two frames
+  /// later in the socket's life answer no resume and promote nothing.
   private initialConflict = false;
   private resumedAnswerOpen = false;
   /// A discarded packet can still land until the authority leaves its base version.
   private discardedVersion: number | null = null;
+  /// The session forgot a batch the server never took (answered stale, or
+  /// refused), and has sent no other since: its edits never reached the
+  /// server's document and are unsent text in the tab.
+  private endForgotUnsent = false;
 
   private cursors = new Map<number, PeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
   private flushWaiters: FlushWaiter[] = [];
 
-  /// Fallback-settle waiters receive a positive result only when the
-  /// authority has answered the push.
-  private pushSettleWaiters: {
-    resolve: (outcome: PushSettlement) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }[] = [];
-
   constructor(tab: FileTab) {
     this.tabId = tab.id;
     this.path = tab.path;
     this.boundTab = tab;
+    // The unsaved mark an earlier session left over text not known to be
+    // written (a held save, a write error the server reported) stays on the
+    // tab: this session's first snapshot is judged against it, and it ends
+    // as any mark does, where the text is known written. The write error it
+    // was held for comes with it, and ends the same way.
+    const t = this.tab;
+    if (t.unresolvedLiveSave === true && t.unresolvedLivePush !== true) {
+      this.savedTextInDoubt = true;
+      if (t.saveError?.startsWith(WRITE_ERROR_PREFIX)) this.flushError = t.saveError;
+    }
     this.mirror();
     this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
     this.disposeTransportReplaced = onMobileTransportReplaced(() =>
@@ -569,8 +671,9 @@ export class DocSession {
       return;
     }
     if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
-    // Any in-flight push also sets pushOutcomeUnresolved; never close until answered or dropped.
-    if (this.pushOutcomeUnresolved) return;
+    // Never close until answered or dropped: a push in doubt, and one still in
+    // flight whose outcome a snapshot settled, whose answer is on its way.
+    if (this.pushInFlight || this.pushOutcomeUnresolved) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial(false);
@@ -578,68 +681,43 @@ export class DocSession {
 
   // ---- public surface ------------------------------------------------------
 
-  /// True while this session owns saves: the classic autosave/PUT path
-  /// must stay quiet through the first snapshot's pending view bind too.
-  /// The mirrored status covers the normal attached/connecting states;
-  /// the delegate covers a degraded but still-unbound first attach.
+  /// True until this session stops for good: released by this page, or
+  /// stopped by a reason no redial changes (a CRLF document, an attach or
+  /// a document the server refuses for good, the server's `closed` frame,
+  /// a server without the route). While it is true the session is the
+  /// tab's one writer whatever its status and its socket's state, and no
+  /// classic write of the tab's text is dispatched: the save delegate
+  /// keeps every save, and this is the answer to the save-paused query. A
+  /// write of the whole text beside a session that still holds the tab's
+  /// edit as unconfirmed would come back to it as another writer's update
+  /// and be applied a second time.
   ownsSaves(): boolean {
-    if (this.closedByUs) return false;
-    return (
-      this.firstAttachChoice ||
-      (this.firstAttachBase !== null && !this.collabInstalled && !this.retryStopped) ||
-      this.status === "attached" ||
-      this.status === "connecting" ||
-      this.status === "reconnecting"
-    );
-  }
-
-  /// True when the session is degraded specifically by a CONNECTION-class
-  /// outage that is still retrying: the socket is down and background
-  /// reconnects are live (`retryStopped` false). In that state a classic
-  /// autosave PUT would hit the same unreachable server, fail, and its
-  /// `tab.error` would swap the editor for the error placeholder -
-  /// unmounting the collab view and losing the unconfirmed buffer. The
-  /// save path suppresses the PUT + error here; the buffer stays in the
-  /// live editor (and the localStorage editorBuffer) for the reattach
-  /// diff-push. Deliberately FALSE when the socket is still open (a
-  /// flush-timeout degrade can use classic CAS after its push is answered)
-  /// and for every permanent stop (CRLF, doc-too-large,
-  /// attach-failed, closed, capability-off - `retryStopped` true or a
-  /// self-close - where the server is alive and classic errors belong).
-  /// A session that holds the object's id counts an open socket only once
-  /// the server has answered the attach (`awaitingAnswer`), so the outage
-  /// lasts until then; on a dial that asked for a snapshot, until the
-  /// snapshot bound too, while a resume's socket is closed at the bound.
-  isOutagePaused(): boolean {
-    if (this.retryStopped || this.closedByUs) return false;
-    if (this.status !== "degraded") return false;
-    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return true;
-    // An open socket whose attach the server has not answered is not up
-    // yet: the outage that degraded the session has not ended, until the
-    // snapshot bound gives the classic save back on a dial that asked for
-    // a snapshot.
-    return this.awaitingAnswer && !this.answerOverdue;
+    return !this.closedByUs && !this.retryStopped;
   }
 
   /// True while the authority holds state the DISK does not:
   /// unconfirmed local edits, a push on the wire, or confirmed text
   /// awaiting the ~800ms flush debounce. The force-reload prompt keys
   /// on this: for an attached tab, `content === saved` only means
-  /// "confirmed by the authority", not "safe on disk".
+  /// "confirmed by the authority", not "safe on disk". Before a snapshot
+  /// has brought the server's text, the buffer is compared with the tab's
+  /// saved text, as `holdsUnsentText` does.
   hasUnflushedState(): boolean {
     if (this.firstAttachChoice) return true;
     if (this.serverDirty || this.pushOutcomeUnresolved) return true;
     if (this.view && this.collabInstalled) {
       return sendableUpdates(this.view.state).length > 0;
     }
-    return lf(this.tab.content) !== this.shadowText.toString();
+    return lf(this.tab.content) !== (this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? ""));
   }
 
   /// A first snapshot can arrive between editor mounts. Until collab is
-  /// installed, a dirty buffer cannot be pushed; a timed-out save must not
-  /// turn it into a classic PUT alongside the live authority.
+  /// installed, a dirty buffer cannot be pushed, so a save of it is
+  /// refused at once with that reason. While the snapshot that judges the
+  /// buffer is still awaited there is nothing to push against yet, and a
+  /// save waits for it as any save does.
   waitingForEditorAttach(): boolean {
-    return this.firstAttachBase !== null && !this.collabInstalled &&
+    return this.firstAttachBase !== null && !this.collabInstalled && !this.awaitingInitialSnapshot &&
       lf(this.tab.content) !== this.shadowText.toString();
   }
 
@@ -687,21 +765,21 @@ export class DocSession {
     ];
   }
 
-  /// Save-funnel entry: ensure every local edit is confirmed by the
-  /// authority and the authority has flushed to disk. Resolves false
-  /// when the channel goes quiet for `quietMs` (or DOC_FLUSH_CAP_MS in
-  /// total) or on a flush error; the caller degrades the session and
-  /// falls back to the classic PUT.
-  flush(quietMs: number = DOC_FLUSH_TIMEOUT_MS): Promise<boolean> {
-    if (!this.ownsSaves()) return Promise.resolve(false);
+  /// A save's wait on the session: every local edit confirmed by the
+  /// authority and the authority's text written to disk, or one of the
+  /// other outcomes of `FlushOutcome`. The wait never ends in a classic
+  /// write while the session owns saves: the caller holds the save on
+  /// every outcome but `flushed` and `stopped`.
+  flush(quietMs: number = DOC_FLUSH_TIMEOUT_MS): Promise<FlushOutcome> {
+    if (!this.ownsSaves()) return Promise.resolve("stopped");
     this.maybePush();
-    return new Promise<boolean>((resolve) => {
+    return new Promise<FlushOutcome>((resolve) => {
       const waiter: FlushWaiter = {
         resolve,
         quietMs,
-        quietTimer: setTimeout(() => this.expireFlushWaiter(waiter), quietMs),
+        quietTimer: setTimeout(() => this.expireFlushWaiter(waiter, false), quietMs),
         capTimer: setTimeout(
-          () => this.expireFlushWaiter(waiter),
+          () => this.expireFlushWaiter(waiter, true),
           DOC_FLUSH_CAP_MS,
         ),
       };
@@ -710,41 +788,70 @@ export class DocSession {
     });
   }
 
-  /// A waiter's quiet window or absolute cap ran out: resolve false so
-  /// the save degrades and evaluates the guarded fallback.
-  private expireFlushWaiter(w: FlushWaiter): void {
+  /// A waiter's quiet window (`capped` false) or absolute cap ran out.
+  ///
+  /// The cap ends a wait whose frames kept arriving: the channel is alive,
+  /// so the session stays as it is. The quiet window ends a wait that got
+  /// no frame at all, and only one reading of that closes anything: the
+  /// socket is open, the server has answered its attach, and the server
+  /// owes this session a frame (a push's answer, the broadcasts a stale
+  /// answer named, or the flush of text it holds unwritten). That socket
+  /// is dead, so it is closed and dialed again. A socket still dialing or
+  /// unanswered is bounded by the dial's own timers, and one that is owed
+  /// nothing has nothing to be silent about: a tab whose text the session
+  /// cannot send yet (no editor bound, a read-only tab) waits on the page.
+  private expireFlushWaiter(w: FlushWaiter, capped: boolean): void {
     const i = this.flushWaiters.indexOf(w);
     if (i === -1) return;
     this.flushWaiters.splice(i, 1);
     clearTimeout(w.quietTimer);
     clearTimeout(w.capTimer);
-    w.resolve(false);
+    if (!this.ownsSaves()) {
+      w.resolve("stopped");
+      return;
+    }
+    const answered = this.ws !== null && this.ws.readyState === WebSocket.OPEN &&
+      !this.awaitingInitialSnapshot;
+    if (!answered) {
+      w.resolve("syncing");
+      return;
+    }
+    if (capped) {
+      w.resolve("busy");
+      return;
+    }
+    const owed = this.pushInFlight || this.staleLatch !== null ||
+      (this.serverDirty && !this.shadowConflicted);
+    if (!owed) {
+      w.resolve("syncing");
+      return;
+    }
+    console.warn("[chan] doc session: no frame while a save waited, redialing", this.path);
+    this.answerTimedOut = true;
+    this.closeSocket();
+    this.onSocketClosed();
+    w.resolve("silent");
   }
 
-  /// A progress frame arrived: restart every waiter's quiet window.
-  /// This is what makes the funnel deadline RTT-agnostic (see
-  /// DOC_FLUSH_TIMEOUT_MS).
+  /// A frame arrived: the channel is alive, so every waiter's quiet window
+  /// starts over. This is what makes a save's deadline RTT-agnostic (see
+  /// DOC_FLUSH_TIMEOUT_MS). Presence frames count: a server that relays a
+  /// peer's caret is not a dead channel, and the total cap still ends a
+  /// wait whose flush never lands.
   private noteFlushProgress(): void {
     for (const w of this.flushWaiters) {
       clearTimeout(w.quietTimer);
-      w.quietTimer = setTimeout(() => this.expireFlushWaiter(w), w.quietMs);
+      w.quietTimer = setTimeout(() => this.expireFlushWaiter(w, false), w.quietMs);
     }
   }
 
-  /// Resolve and clear every pending funnel waiter.
-  private settleFlushWaiters(ok: boolean): void {
+  /// Resolve and clear every pending waiter.
+  private settleFlushWaiters(outcome: FlushOutcome): void {
     for (const w of this.flushWaiters.splice(0)) {
       clearTimeout(w.quietTimer);
       clearTimeout(w.capTimer);
-      w.resolve(ok);
+      w.resolve(outcome);
     }
-  }
-
-  /// True while an adopted document awaits its replacement snapshot or a
-  /// verdict on an unresolved batch. Before the first snapshot no collab
-  /// state exists for a classic PUT to duplicate.
-  isAwaitingRedialSnapshot(): boolean {
-    return this.awaitingInitialSnapshot && this.haveSnapshot;
   }
 
   isHoldingDiscardedBatch(): boolean {
@@ -755,72 +862,315 @@ export class DocSession {
     return this.pushOutcomeUnresolved || (!this.haveSnapshot && this.tab.unresolvedLivePush === true);
   }
 
-  /// Remember that the save hold during `awaitingInitialSnapshot` came from
-  /// the snapshot wait rather than an actual unresolved push on the wire.
-  noteHoldWithheldSave(): void {
-    if (!this.pushOutcomeUnresolved && !this.tab.unresolvedLivePush) {
-      this.holdWithheldSave = true;
+  /// Hold a save whose wait ended with the session still its owner. The
+  /// tab reads unsaved and its save line says why, until the text is known
+  /// written (`textKnownWritten`), so the dirty mark, the recovery copy and
+  /// a close's question stand even where the authority has already
+  /// confirmed every edit. The hold marks no push unanswered: that mark is
+  /// the socket's to set when a push it carried loses its answer, and it
+  /// changes how the next snapshot is judged. A wait the cap ended says
+  /// what is unconfirmed: the server's write, or the sent edits.
+  holdSave(outcome: Exclude<FlushOutcome, "flushed" | "stopped">): void {
+    const reason = outcome === "conflict"
+      ? DOC_SAVE_SENTENCES.diskConflict
+      : outcome === "write-error" && this.flushError !== null
+        ? this.flushError
+        : this.unconfirmedReason();
+    withholdLiveSave(this.tab, reason);
+  }
+
+  /// Whether the tab's text is known written, as far as this session has
+  /// heard. This is the one test by which the session ends the tab's
+  /// unsaved mark, at a flush, at a snapshot, at a choice and at its own
+  /// end: the server's last word says its text is written (nothing held
+  /// unwritten, no write error, no conflict with the disk, no silence
+  /// since) and that text is the text the tab shows, so nothing typed since
+  /// is unconfirmed; no push is in doubt, no choice is open, and the saved
+  /// text did not come to this session in doubt. The text shown is the
+  /// editor's where collab is installed on one, since a Hybrid Nav draft's
+  /// editor writes the draft's copy of the tab and not the layout's, and
+  /// the tab's otherwise. Before the session's first snapshot the server has
+  /// said nothing of its own, so nothing is known written: the tab's saved
+  /// text is what the files route or an earlier session left there, which
+  /// may be text the server took and has not written. A save is answered
+  /// `flushed` only where this holds.
+  private textKnownWritten(): boolean {
+    if (!this.haveSnapshot) return false;
+    if (this.savedTextInDoubt || this.firstAttachChoice) return false;
+    if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
+    if (this.serverDirty || this.flushError !== null || this.shadowConflicted || this.answerTimedOut) return false;
+    const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.tab.content);
+    return shown === this.shadowText.toString();
+  }
+
+  /// End the unsaved mark where the server's last word says the tab's text
+  /// is written: no edit of the tab's is left unsent either.
+  private endMarkWhereWritten(): void {
+    if (!this.textKnownWritten()) return;
+    this.endForgotUnsent = false;
+    endUnsavedMark(this.tab, "written");
+  }
+
+  /// The unsaved mark where this session ends: a stop for good or a
+  /// release. The end itself ends nothing. The mark ends here only where
+  /// the session's last word says the tab's text is written, and it is set
+  /// for a save that waits on the session: that save goes to the classic
+  /// path in the same call, which has not written it yet, so where the
+  /// text is not known written the tab reads unsaved until that path's
+  /// save is accepted. A reason on the save line (a write error, a disk
+  /// conflict) stands; `settleSaveLineAtEnd` says why for a line that
+  /// named the live channel or said nothing.
+  private settleMarkAtEnd(): void {
+    if (this.textKnownWritten()) {
+      if (this.tab.unresolvedLiveSave === true) endUnsavedMark(this.tab, "written");
+      return;
+    }
+    if (this.flushWaiters.length > 0) {
+      withholdLiveSave(this.tab, this.tab.saveError ?? DOC_SAVE_SENTENCES.stoppedUnwritten);
     }
   }
 
-  /// Release the save gate only when it was withheld for a redial snapshot
-  /// hold rather than an actual unresolved push on the wire. Called on
-  /// terminal transitions (`degrade`, `closed`, `destroy`) and deliberately
-  /// not in `onSocketClosed`: a transient socket drop redials incrementally,
-  /// where letting a classic PUT through would race catch-up.
-  private releaseHoldWithheldSave(): void {
-    if (this.holdWithheldSave && !this.pushOutcomeUnresolved) {
-      this.holdWithheldSave = false;
-      clearUnresolvedLiveSave(this.tab);
-    }
+  /// The save line of a tab whose session has ended, stopped or released.
+  /// A mark the tab keeps says why it reads unsaved: a push left with no
+  /// answer, or a save whose text is not known written, whichever session
+  /// left it, and even where a choice that ended with the session had the
+  /// line. A sentence about the live channel is never left on a tab with
+  /// no session, and a tab that keeps no mark keeps none. That includes
+  /// the wait on a batch given up for the server's text, which only a
+  /// session that still reads the server's versions sees end, and the wait
+  /// for an editor to push from. Another reason (a write error, a disk
+  /// conflict) stands.
+  private settleSaveLineAtEnd(): void {
+    const line = this.tab.saveError ?? null;
+    if (line !== null && !line.startsWith("Save unconfirmed:") && line !== DISCARDED_PUSH_REASON &&
+        line !== WAITING_FOR_EDITOR_REASON) return;
+    this.tab.saveError = this.pushOutcomeUnresolved || this.tab.unresolvedLivePush
+      ? DOC_SAVE_SENTENCES.stopped
+      : this.tab.unresolvedLiveSave === true
+        ? this.endedUnconfirmedReason()
+        : null;
   }
 
-  /// Stop the live push pump and consider the classic autosave + CAS
-  /// path once any old push is answered. The last flush token is stamped
-  /// on the tab. A socket-down degrade heals through background
-  /// reconnects; a socket-open degrade heals after a guarded classic save.
-  degrade(): void {
-    this.releaseHoldWithheldSave();
+  /// Why a session that has ended leaves a save unconfirmed where no push of
+  /// its is left unanswered. A tab that shows the text it names holds no
+  /// edit of its own past it: the server has not said it wrote that text.
+  /// Otherwise the tab holds edits past it that the server has not taken:
+  /// the server answered the last sent edits stale or refused them, or, as
+  /// far as the page knows, no push the server took carried them.
+  private endedUnconfirmedReason(): string {
+    if (lf(this.tab.content) === lf(this.tab.saved ?? "")) return DOC_SAVE_SENTENCES.stoppedUnwritten;
+    return this.endForgotUnsent ? DOC_SAVE_SENTENCES.stoppedUnsent : DOC_SAVE_SENTENCES.stoppedUnpushed;
+  }
+
+  /// Show the session as degraded: it has no working channel past the
+  /// reconnect grace or the snapshot bound, or it has stopped for good.
+  /// The status alone releases nothing: a degraded session that has not
+  /// stopped still owns the tab's saves and goes on dialing.
+  private degrade(): void {
     if (this.status === "degraded" || this.status === "off") return;
     this.setStatus("degraded");
   }
 
-  /// Silence and socket cleanup do not establish whether a push landed.
-  awaitPushSettled(timeoutMs: number = DOC_FALLBACK_SETTLE_MS): Promise<PushSettlement> {
-    if (!this.pushOutcomeUnresolved) return Promise.resolve("settled");
-    if (!this.pushInFlight) return Promise.resolve("unresolved");
-    return new Promise<PushSettlement>((resolve) => {
-      const waiter = {
-        resolve,
-        timer: setTimeout(() => {
-          this.pushSettleWaiters = this.pushSettleWaiters.filter(
-            (w) => w !== waiter,
-          );
-          resolve("unresolved");
-        }, timeoutMs),
-      };
-      this.pushSettleWaiters.push(waiter);
-    });
+  /// Stop for good with the status a person reads for it. Nothing dials
+  /// from here, a save that waits on the session is handed to the classic
+  /// path in the same call, and that path owns the tab's saves from now
+  /// on, except where a push of this session's is still unanswered: the
+  /// tab carries that mark and the classic save honours it. A tab whose
+  /// text is not known written stays unsaved for that path.
+  private stop(status: "degraded" | "off"): void {
+    this.retryStopped = true;
+    this.endSession();
+    if (status === "off") this.setStatus("off");
+    else this.degrade();
+    this.mirror();
+    this.settleSaveLineAtEnd();
+    this.settleFlushWaiters("stopped");
   }
 
-  /// Recheck after the wait's microtask: an ack, redial or new push can
-  /// change ownership between the timer firing and the delegate resuming.
-  fallbackSettlement(): PushSettlement {
-    return this.pushOutcomeUnresolved || this.ownsSaves() ? "unresolved" : "settled";
+  /// The one teardown of a session that ends, whatever ends it: a stop for
+  /// good (the server's `closed` frame, an attach or a document refused for
+  /// good, a CRLF document, a server without the route) or a release (a
+  /// `removed` frame ends the session through the release its missing file
+  /// makes). The unsaved mark is settled first, while the session still
+  /// knows of an open choice and of a push in doubt; then the choice ends
+  /// and the socket is closed, so nothing the server sends on it afterwards
+  /// reaches the editor, a push's answer included, and nothing more is sent
+  /// on it. A batch the shadow has already answered is not in doubt, and is
+  /// forgotten as `dial` forgets it once the tab's text follows the shadow
+  /// (`settleAnsweredBatchAtEnd`). A push still in doubt is left unanswered,
+  /// as a lost socket leaves it. The tab carries the unanswered mark from
+  /// there: its classic save stays held until a later session's first
+  /// snapshot judges the push by text. A reason on the save line that still
+  /// holds as the session ends stays over the sentence the push's mark
+  /// writes. A tab whose text no editor carried since an unbind names the
+  /// base that text descends from (`unboundBase`), once: a session that has
+  /// ended keeps no base, so a later end (a release after a stop) names
+  /// nothing over the classic save's tokens. Where that text is the server's
+  /// text already, it holds nothing of its own past the shadow, and the tab
+  /// names the shadow, as a bind over it would.
+  private endSession(): void {
+    const standing = this.standingReason();
+    this.settleMarkAtEnd();
+    this.endFirstAttachChoice();
+    this.closeSocket();
+    // An editor still bound takes nothing more from this session: a change
+    // of its text attaches nothing.
+    this.attachQueued = false;
+    this.settleAnsweredBatchAtEnd();
+    if (this.unboundBase !== null) {
+      const isShadow = this.haveSnapshot && lf(this.tab.content) === this.shadowText.toString();
+      this.nameBase(isShadow ? this.shadowBase() : this.unboundBase);
+      this.unboundBase = null;
+    }
+    this.clearPushInFlight("unresolved");
+    if (standing !== null) this.tab.saveError = standing;
   }
 
-  /// A classic fallback save for this tab landed while the session sat
-  /// degraded with the channel still up. Resync now: the fresh snapshot
-  /// re-adopts the authority (the PUT divert just updated it) and the
-  /// attach path promotes back to `attached`, restoring single-writer
-  /// ownership instead of leaving the tab degraded-classic for the rest
-  /// of its life. Socket-down degrades keep their background retry
-  /// loop; permanent stops stay stopped.
-  healAfterFallbackSave(): void {
-    if (this.retryStopped || this.closedByUs) return;
-    if (this.status !== "degraded") return;
-    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
-    this.hardResync();
+  /// A batch the shadow has already answered, at a session's end. Forgetting
+  /// it frees the classic save, which writes the tab's text naming the
+  /// version and file time the tab holds. An editor with collab installed
+  /// took the shadow's updates as they came, so its text is the shadow with
+  /// the tab's own edits on it and the tab already names the shadow. Any
+  /// other text (a remounted editor's, the tab's with no editor bound, one
+  /// whose base the unmount did not prove, one held for a choice) did not
+  /// follow the shadow, and is not mapped onto it: the tab names the base
+  /// it descends from (`nameDescentBase`), so a classic save meets another
+  /// writer's edit since as a conflict and a later first snapshot asks.
+  /// Nothing is changed in the editor, attached or sent.
+  private settleAnsweredBatchAtEnd(): void {
+    const batch = this.batch;
+    if (batch === null || !this.batchAnsweredByShadow()) return;
+    if (!this.collabInstalled) this.nameDescentBase(batch);
+    this.endForgotUnsent = !batch.echoed;
+    this.forgetBatch();
+  }
+
+  // ---- the base the tab names ---------------------------------------------
+  //
+  // The tab names the base its text descends from: the saved text, the
+  // version with the server object that counts it, and the file's time. A
+  // classic write names them as its precondition and a first snapshot judges
+  // the tab's text from them, so a base the text does not descend from lets a
+  // later write or bind replace another writer's edit with no question. This
+  // module writes them in `writeTabBase` alone, which two doors reach:
+  // `stampShadow` names the shadow, and only where an editor carries the
+  // tab's text through collab at it; `nameBase` names a base the caller has
+  // proved the text descends from (the base an unbind recorded, a sent batch's
+  // base, a snapshot that answers a push by a text the tab's descends from, a
+  // first attach's judgment, a choice the person made). Where neither holds
+  // nothing is written: the tab goes on naming the last base its text was
+  // proved to descend from, and the next bind, hold or end judges from that.
+
+  /// The base the tab names now.
+  private tabBase(): TextBase {
+    return { text: lf(this.tab.saved ?? ""), version: this.tab.authorityVersion ?? null,
+      epoch: this.tab.authorityEpoch ?? null, mtimeNs: this.tab.savedMtimeNs ?? null };
+  }
+
+  /// Whether an editor carries the tab's text through collab at the shadow:
+  /// collab is installed on the bound editor and has taken in every update up
+  /// to the shadow's version, so the editor's text is the shadow with the
+  /// tab's own edits on it.
+  private carriesShadow(): boolean {
+    return this.view !== null && this.collabInstalled && this.editorSyncedVersion() === this.shadowVersion;
+  }
+
+  /// Name the shadow on the tab where an editor carries the tab's text at it.
+  /// Anywhere else this names nothing.
+  private stampShadow(): void {
+    if (this.carriesShadow()) this.writeTabBase(this.shadowBase());
+  }
+
+  /// The shadow's file time or server object changed under text it already
+  /// had: the tab takes them where it names the shadow, as one an editor
+  /// carries at it does, or one a first attach's judgment proved descends
+  /// from the shadow before an editor took it in. A tab that names an older
+  /// base keeps it whole.
+  private renameShadow(): void {
+    if (this.carriesShadow()) {
+      this.stampShadow();
+      return;
+    }
+    const judged = this.haveSnapshot && this.firstAttachBase !== null && !this.firstAttachChoice && !this.collabInstalled;
+    if (judged && !this.shadowMovedPast(this.tabBase())) this.nameBase(this.shadowBase());
+  }
+
+  /// Name on the tab, as the text its own descends from, the base it took in
+  /// before `batch`'s answer (`remountBase`), or the batch's own base where
+  /// the unmount did not prove one.
+  private nameDescentBase(batch: SentBatch): void {
+    this.nameBase(remountBase(batch) ?? batchBase(batch));
+  }
+
+  /// Name `base`, which the caller has proved the tab's text descends from:
+  /// its text as the saved text, its version with the server object that
+  /// counts it, and the file's time then. Where that base is the shadow, the
+  /// shadow's version and object and the file's time last heard are named. A
+  /// base the shadow moved past, or one another server object now serves, is
+  /// named whole, never with the shadow's object. A classic save then names
+  /// that base, and the server refuses it as a conflict wherever another
+  /// writer moved the text since or another object holds it; a first snapshot
+  /// finds the server's text past it and asks which text to keep.
+  private nameBase(base: TextBase): void {
+    this.writeTabBase(this.shadowMovedPast(base) ? base : this.shadowBase());
+  }
+
+  /// The one writer of the base the tab names. A tab marked missing is named
+  /// nothing: the `removed` frame took its version and time with the file.
+  private writeTabBase(base: TextBase): void {
+    if (this.tab.fileMissing) return;
+    this.tab.saved = base.text;
+    this.tab.authorityVersion = base.version;
+    this.tab.authorityEpoch = base.version === null ? null : base.epoch;
+    this.tab.savedMtimeNs = base.mtimeNs;
+    const seconds = base.mtimeNs === null ? NaN : Number(base.mtimeNs) / 1e9;
+    this.tab.savedMtime = Number.isFinite(seconds) ? seconds : null;
+  }
+
+  /// The file went: its version and time go with it, and the tab keeps its
+  /// saved text for the classic recovery that takes it from here.
+  private forgetFileTokens(): void {
+    this.tab.savedMtimeNs = null;
+    this.tab.savedMtime = null;
+    this.tab.authorityVersion = null;
+    this.tab.authorityEpoch = null;
+  }
+
+  /// Whether the shadow moved past `base`, a text the tab's own descends
+  /// from, or another server object serves the shadow. One object at the same
+  /// version holds the same text; another object can repeat the number and
+  /// even the text, and its history is not the base's.
+  private shadowMovedPast(base: TextBase): boolean {
+    return versionLineage(base.epoch, this.shadowEpoch) === "other" ||
+      base.version !== this.shadowVersion || base.text !== this.shadowText.toString();
+  }
+
+  /// The shadow, as a base a tab's text can descend from.
+  private shadowBase(): TextBase {
+    return { text: this.shadowText.toString(), version: this.shadowVersion, epoch: this.shadowEpoch, mtimeNs: this.shadowMtimeNs };
+  }
+
+  /// Whether an editor that binds over `base`, showing `shown`, has nothing
+  /// of the tab's own to keep: the unbind proved the base, the editor shows
+  /// it with nothing typed since, the shadow moved past it within the same
+  /// server object (so the server's text took the base in), and the tab
+  /// carries no unsaved mark and no push in doubt. Another object, or one
+  /// not known to be the same, may lack the base's text.
+  private holdsNothingPast(base: UnboundBase, shown: string): boolean {
+    return base.proved && shown === base.text && versionLineage(base.epoch, this.shadowEpoch) === "same" &&
+      this.tab.unresolvedLiveSave !== true && this.tab.unresolvedLivePush !== true && !this.pushOutcomeUnresolved;
+  }
+
+  /// The save line's reason when it names a state that outlives the session:
+  /// a write error the server reported and has not taken back, or a disk
+  /// conflict the server still holds. Either says as truly on a tab with no
+  /// session why the file lacks the text.
+  private standingReason(): string | null {
+    const line = this.tab.saveError ?? null;
+    if (line === null) return null;
+    if (line === this.flushError) return line;
+    const conflicted = this.haveSnapshot ? this.shadowConflicted : this.tab.diskConflicted === true;
+    return line === DOC_SAVE_SENTENCES.diskConflict && conflicted ? line : null;
   }
 
   /// Re-apply the mirror onto whatever tab the layout holds now.
@@ -874,14 +1224,19 @@ export class DocSession {
 
   private unbindView(view: EditorView): void {
     if (this.view !== view) return;
-    if (this.batch && this.collabInstalled && this.shadowVersion > this.batch.baseVersion) {
-      this.batch.remountBaseText = null;
-      try {
-        if (getSyncedVersion(view.state) === this.shadowVersion) {
-          this.batch.remountBaseText = this.shadowText.toString();
-        }
-      } catch {
-        // A reconfiguration can remove collab before its plugin is destroyed.
+    // An editor whose collab took in every update up to the shadow holds the
+    // shadow with the tab's own edits on it; nothing else proves which text
+    // it descends from. A session that has ended records nothing: the classic
+    // save owns the tab's tokens from its end.
+    if (this.collabInstalled && this.ownsSaves()) {
+      const proved = this.editorSyncedVersion() === this.shadowVersion;
+      if (this.batch && this.shadowVersion > this.batch.baseVersion) {
+        this.batch.remountBase = proved ? this.shadowBase() : null;
+      } else if (!this.batch) {
+        // With no push waiting, no editor takes the server's updates in until
+        // one binds again. Unproved, the tab goes on naming the last base it
+        // named, which nothing newer is stamped over.
+        this.unboundBase = { ...(proved ? this.shadowBase() : this.tabBase()), proved };
       }
     }
     // Text survives in the tab, but a remount cannot reconstruct a sent
@@ -892,6 +1247,18 @@ export class DocSession {
     this.collabInstalled = false;
     this.attachQueued = false;
     this.clearCursorTimer();
+  }
+
+  /// The version the bound editor's collab has taken in, or null where none
+  /// is installed on it: a reconfiguration can remove collab before its
+  /// plugin is destroyed.
+  private editorSyncedVersion(): number | null {
+    if (!this.view) return null;
+    try {
+      return getSyncedVersion(this.view.state);
+    } catch {
+      return null;
+    }
   }
 
   /// Re-seed a freshly-mounted editor's presence field from the peer
@@ -972,40 +1339,63 @@ export class DocSession {
       return "hold";
     }
     this.firstAttachUnknownPush = false;
+    this.savedTextInDoubt = false;
     this.endFirstAttachChoice();
-    this.stampAuthority(this.shadowVersion);
-    this.stampMtime(this.shadowMtimeNs);
     this.tab.diskConflicted = false;
+    // The tab names the server's text from `tryAttach`, once it holds that
+    // text or an editor has taken it in.
     if (buffer === authority || buffer === base) {
       this.firstAttachBase = authority;
-      this.tab.saved = authority;
       if (!this.view || this.view.state.doc.toString() !== buffer) {
         this.tab.content = authority;
       }
       this.mirror();
       return "adopt";
     }
-    this.tab.saved = authority;
     this.mirror();
     return "pending";
   }
 
   /// The attach algorithm, run against the shadow: on snapshot receipt
-  /// and on view rebind. `pendingOverride` carries the hard-resync
-  /// rebased changeset (C' = C.map(B)); when absent, pending is the
-  /// content diff shadow -> view doc (degraded-window and pre-attach
-  /// edits merge instead of clobbering).
+  /// and on view rebind. `pendingOverride` carries the edits to send from
+  /// the shadow: the editor's unconfirmed change sets where a snapshot left
+  /// the shadow's text as it was, or a text's change from a base the shadow
+  /// is at; null sends none. When absent, pending is the content diff shadow
+  /// -> view doc, the tab's own edits on the text it descends from. That diff
+  /// maps over no server change: a tab whose text no editor carried since an
+  /// unbind (`unboundBase`) attaches so only where the unbind proved the base
+  /// and the shadow is still at it. Where another writer's update moved the
+  /// shadow past it, or another server object serves the shadow, the diff
+  /// would push the tab's older text back over what the server took, so the
+  /// tab names the base, and the session holds its text and asks which to
+  /// keep, sending nothing. A tab with nothing of its own to keep (the editor
+  /// shows the server's text already, or shows the base with the same object
+  /// moved past it and no mark) takes the server's text as a clean first
+  /// attach does. An unproved base asks.
+  ///
+  /// The tab names the shadow once collab is installed on the editor, so an
+  /// attach that holds instead (its history cannot be mapped) leaves it naming
+  /// the base it named before. A first attach's judgment, which proves the
+  /// tab's text is the server's or descends from it, names the shadow at once
+  /// where no editor is bound to take it in or the bound one is still filling.
   private tryAttach(pendingOverride?: ChangeSet | null, discardViewInput = false): void {
+    // A session that has ended attaches nothing, whatever editor is bound.
+    if (!this.ownsSaves()) return;
     if (!this.haveSnapshot) return;
     if (this.firstAttachChoice || this.judgment !== null) return;
     if (this.batch && this.batch.slot !== this.slot && !discardViewInput) return;
     if (this.awaitingInitialSnapshot && this.firstAttachBase !== null && !discardViewInput) return;
+    let judged = false;
     if (!this.collabInstalled && this.firstAttachBase !== null) {
       const decision = this.rejudgeFirstAttach(discardViewInput);
       if (decision === "hold") return;
       if (decision === "adopt") pendingOverride = null;
+      judged = true;
     }
-    if (!this.view || !this.slot) return;
+    if (!this.view || !this.slot) {
+      if (judged) this.nameBase(this.shadowBase());
+      return;
+    }
     if (this.collabInstalled && pendingOverride === undefined) return;
     const view = this.view;
     const before = view.state;
@@ -1015,10 +1405,21 @@ export class DocSession {
       // load); attach on the fill's update instead of pushing a bogus
       // whole-doc delete at the authority.
       this.attachQueued = true;
+      if (judged) this.nameBase(this.shadowBase());
       return;
     }
     this.attachQueued = false;
     const S = this.shadowText.toString();
+    if (this.unboundBase !== null) {
+      const base = this.unboundBase;
+      if (!base.proved || this.shadowMovedPast(base)) {
+        if (D !== S && !this.holdsNothingPast(base, D)) {
+          this.holdLocalText("combine");
+          return;
+        }
+        pendingOverride = null;
+      }
+    }
 
     let pending: ChangeSet | { from: number; to: number; insert: string }[] | null =
       null;
@@ -1078,14 +1479,19 @@ export class DocSession {
     const collaboration = collab({ startVersion: this.shadowVersion, clientID: freshClientId() });
     view.dispatch({ effects: this.slot.reconfigure(collaboration) });
     this.collabInstalled = true;
+    this.unboundBase = null;
     this.firstAttachBase = null;
     this.firstAttachMustHold = false;
-    if (this.tab.saveError === WAITING_FOR_EDITOR_REASON) this.tab.saveError = null;
+    // An editor carries the tab's text at the shadow from here.
+    this.stampShadow();
     this.tab.diskConflicted = this.shadowConflicted;
     // (4) re-dispatch pending as normal edits: they become unconfirmed
-    // local updates and push through the pump.
+    // local updates and push through the pump. With none, the editor holds
+    // the server's text: no edit of the tab's is left unsent.
     if (pending !== null) {
       view.dispatch({ changes: pending });
+    } else {
+      this.endForgotUnsent = false;
     }
     if (mappedHistory !== undefined && !discardViewInput) {
       // Only the net remote change maps history, not the temporary reset and replay.
@@ -1094,13 +1500,19 @@ export class DocSession {
     }
     this.promoteIfChannelUp();
     this.maybePush();
+    // The editor is attached and what it held has gone out, or is held for
+    // its own reason: a save held for an editor waits on what the channel
+    // owes it now, and a refusal for it has nothing left to say.
+    if (this.tab.saveError === WAITING_FOR_EDITOR_REASON) {
+      this.tab.saveError = this.tab.unresolvedLiveSave === true ? this.unconfirmedReason() : null;
+    }
   }
 
   /// Promote to `attached` whenever the shadow is synced and the
   /// channel is genuinely up. Deliberately not keyed on the CURRENT
   /// status: a degraded session whose background retry lands a
-  /// snapshot must heal even if the editor binds later (otherwise the
-  /// classic PUT path and the collab pump would run side by side).
+  /// snapshot must heal even if the editor binds later (the pump stays
+  /// shut while the status reads degraded).
   private promoteIfChannelUp(): void {
     if (this.retryStopped || this.awaitingInitialSnapshot) return;
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
@@ -1116,11 +1528,9 @@ export class DocSession {
   private maybePush(): void {
     if (!this.view || !this.collabInstalled) return;
     if (this.awaitingInitialSnapshot || this.firstAttachChoice) return;
-    // Single-writer discipline: a degraded tab's saves belong to the
-    // classic PUT path, so the pump must not keep pushing on a
-    // still-open socket (the same edit traveling both channels is the
-    // duplicated-text / stale-token-409 recipe). Healing back to
-    // `attached` re-opens the pump.
+    // A degraded or off session has no socket the server answered, or has
+    // stopped for good with its socket not yet closed by the server:
+    // nothing is sent on either. Promotion to `attached` re-opens the pump.
     if (this.status === "degraded" || this.status === "off") return;
     if (this.pushInFlight || this.staleLatch !== null) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
@@ -1135,8 +1545,9 @@ export class DocSession {
     if (!this.batch || this.batch.echoed) {
       let sent = this.shadowText;
       for (const u of updates) sent = u.changes.apply(sent);
-      this.batch = { baseText: this.shadowText.toString(), baseVersion: this.shadowVersion,
-        sentText: sent.toString(), updates: wire, slot: this.slot!, echoed: false };
+      this.batch = { baseText: this.shadowText.toString(), baseVersion: this.shadowVersion, baseEpoch: this.shadowEpoch,
+        baseMtimeNs: this.shadowMtimeNs, sentText: sent.toString(), updates: wire, slot: this.slot!, echoed: false };
+      this.endForgotUnsent = false;
     }
     this.pushInFlight = true;
     this.pushSocket = this.ws;
@@ -1152,24 +1563,37 @@ export class DocSession {
     });
   }
 
-  /// Only an authority answer settles the push. A socket loss releases
-  /// the bounded wait while leaving the fallback blocked.
+  /// Whether the shadow already answers the batch sent last: its own echo
+  /// came, so it landed, or the shadow moved past its base, which takes an
+  /// update the server applied before it, so the object it was sent to
+  /// answers it stale and it can never land.
+  private batchAnsweredByShadow(): boolean {
+    return this.batch !== null && (this.batch.echoed || this.shadowVersion > this.batch.baseVersion);
+  }
+
+  /// Forget a batch that is no longer in doubt, on the session and on the
+  /// tab. Only a discarded batch that can still land keeps a push in doubt.
+  private forgetBatch(): void {
+    this.batch = null;
+    this.pushOutcomeUnresolved = this.discardedVersion !== null;
+    this.tab.unresolvedLivePush = this.pushOutcomeUnresolved;
+    this.tab.lastLivePushText = undefined;
+  }
+
+  /// Only an authority answer settles the push. A socket loss leaves it
+  /// unanswered: the tab is marked, and the mark holds the classic save
+  /// past the session's end.
   private clearPushInFlight(outcome: PushSettlement): void {
     const settled = outcome === "settled" ? this.batch : null;
     this.pushInFlight = false;
     this.pushSocket = null;
     if (outcome === "settled") {
-      this.batch = null;
-      this.pushOutcomeUnresolved = this.discardedVersion !== null;
-      this.tab.unresolvedLivePush = this.pushOutcomeUnresolved;
-      this.tab.lastLivePushText = undefined;
+      this.forgetBatch();
     } else if (this.pushOutcomeUnresolved) {
       withholdUnresolvedLiveSave(this.tab);
-      if (this.discardedVersion !== null) this.tab.saveError = DISCARDED_PUSH_REASON;
-    }
-    for (const w of this.pushSettleWaiters.splice(0)) {
-      clearTimeout(w.timer);
-      w.resolve(outcome);
+      // A session that has stopped sees no version move, so the wait on a
+      // given-up batch is not said to end with one.
+      if (this.discardedVersion !== null && !this.retryStopped) this.tab.saveError = DISCARDED_PUSH_REASON;
     }
     this.attachAfterBatch(settled);
   }
@@ -1201,10 +1625,20 @@ export class DocSession {
 
   private holdLocalText(reason: DocChoiceReason = "unconfirmed"): void {
     this.choiceReason = reason;
-    if (this.view) this.tab.content = this.view.state.doc.toString();
+    // The editor's text is the tab's where collab carries it or the attach
+    // found it holding the tab's text. A bound editor still queued for its
+    // attach may not have filled with that text yet, and the tab's stands.
+    if (this.view && (this.collabInstalled || !this.attachQueued)) this.tab.content = this.view.state.doc.toString();
     if (this.collabInstalled && this.view && this.slot) {
       this.view.dispatch({ effects: this.slot.reconfigure([]) });
       this.collabInstalled = false;
+    }
+    // The choice holds the text from here, with the tokens it names now: a
+    // tab whose text no editor carried since an unbind names the base that
+    // text descends from first.
+    if (this.unboundBase !== null) {
+      this.nameBase(this.unboundBase);
+      this.unboundBase = null;
     }
     this.firstAttachBase ??= this.shadowText.toString();
     this.firstAttachMustHold = true;
@@ -1212,18 +1646,39 @@ export class DocSession {
     this.rejudgeFirstAttach();
   }
 
-  /// A new mount has text but no pending log. Rebase only its remaining edits
-  /// over the confirmed shadow so settlement cannot erase intervening peer text.
+  /// The text that waited for `batch`'s answer where collab did not carry
+  /// it: a remounted editor's, the tab's with no editor bound, or one held
+  /// for a choice. It has no pending log, only a base it descends from
+  /// (`remountBase`). Where the shadow is still at that base, the text is the
+  /// shadow with the tab's own edits on it, and a bound editor attaches them
+  /// as edits to push. Where another writer's update moved the shadow past
+  /// it, the text is not mapped over that update, since a diff of two texts
+  /// cannot tell which characters the person typed: the tab names the base
+  /// its text descends from and the session holds the text and asks which
+  /// to keep, unless a choice is open already. A base the unmount did not
+  /// prove is met the same way, with the batch's own base named. So is a
+  /// stale answer that names a version the shadow has not reached: the update
+  /// it was answered for is on its way, and moves the shadow past the base.
+  /// A choice open over the text names the base and goes on asking. Otherwise
+  /// the shadow is the base the text descends from, recorded and named as one
+  /// an unbind proves (`unboundBase`): a bound editor attaches over it, and
+  /// one still filling, or the next to bind, is judged against it.
   private attachAfterBatch(batch: SentBatch | null): void {
-    if (!batch || !this.view || this.collabInstalled || this.firstAttachChoice || batch.slot === this.slot) return;
-    if (batch.remountBaseText === null) { this.holdLocalText("combine"); return; }
-    const base = batch.remountBaseText ?? (batch.echoed ? batch.sentText : batch.baseText);
-    try {
-      this.tryAttach(textChange(base, this.view.state.doc.toString()).map(textChange(base, this.shadowText.toString())));
-    } catch (e) {
-      console.warn("[chan] doc remount: rebase failed, holding local edits", e);
-      this.holdLocalText("combine");
+    if (!batch || this.collabInstalled) return;
+    const base = remountBase(batch);
+    if (base !== null && base.version === this.shadowVersion && this.staleLatch === null) {
+      if (this.firstAttachChoice) {
+        this.nameDescentBase(batch);
+        return;
+      }
+      this.unboundBase = { ...this.shadowBase(), proved: true };
+      this.nameBase(this.unboundBase);
+      if (!this.view || batch.slot === this.slot) return;
+      this.tryAttach(textChange(this.shadowText.toString(), this.view.state.doc.toString()));
+      return;
     }
+    this.nameDescentBase(batch);
+    if (!this.firstAttachChoice) this.holdLocalText("combine");
   }
 
   private judgeFrame(f: ServerFrame): boolean {
@@ -1286,7 +1741,10 @@ export class DocSession {
     this.closeSocket();
     this.sawFrameOnSocket = false;
     this.needsSnapshot ||= fresh;
-    if (this.batch && (this.batch.echoed || this.shadowVersion > this.batch.baseVersion)) this.clearPushInFlight("settled");
+    if (this.batchAnsweredByShadow()) {
+      this.endForgotUnsent = !this.batch!.echoed;
+      this.clearPushInFlight("settled");
+    }
     if (this.batch && !this.hasBatchLineage()) this.needsSnapshot = true;
     const version = !this.needsSnapshot && this.haveSnapshot ? this.shadowVersion : undefined;
     this.judgment = version !== undefined && this.batch ? [] : null;
@@ -1296,7 +1754,6 @@ export class DocSession {
     // on every dial: an incremental resume too, whose socket may be
     // attached to another object than the one the held version counts in.
     this.awaitingAnswer = this.shadowEpoch !== null;
-    this.answerOverdue = false;
     this.awaitingInitialSnapshot =
       version === undefined || this.judgment !== null || this.awaitingAnswer;
     this.socketEpoch = undefined;
@@ -1325,9 +1782,8 @@ export class DocSession {
       // or at the answer for a session that holds the object's id.
       if (!this.awaitingAnswer) this.endOverwriteOffline();
       // An editor with collab installed is attached on open, including on
-      // a fresh redial (so single-writer ownership holds while awaiting the
-      // snapshot). `maybePush()` still holds every push until a fresh dial's
-      // initial snapshot has been adopted (`awaitingInitialSnapshot`).
+      // a fresh redial. `maybePush()` still holds every push until a fresh
+      // dial's initial snapshot has been adopted (`awaitingInitialSnapshot`).
       // Not so for a session that holds the object's id: its socket is up
       // when the server has answered the attach (`awaitingAnswer`).
       if (this.collabInstalled && !this.pushOutcomeUnresolved && !this.awaitingAnswer) {
@@ -1344,6 +1800,8 @@ export class DocSession {
       } catch {
         return;
       }
+      // Any frame says the channel is alive to a save that waits on it.
+      this.noteFlushProgress();
       if (!this.sawFrameOnSocket) {
         this.sawFrameOnSocket = true;
         serverSupportsDocSync = true;
@@ -1352,28 +1810,20 @@ export class DocSession {
         if (frame.type === "hello" && (version === undefined || this.status !== "attached")) {
           this.attachTimer = setTimeout(() => {
             if (this.ws !== ws) return;
-            console.warn("[chan] doc session: no snapshot after the hello, degrading", this.path);
+            console.warn("[chan] doc session: no snapshot after the hello, redialing", this.path);
+            // A server that greeted the socket and sent no answer by the
+            // bound is a dead channel: the socket is closed and dialed
+            // again, as a dropped one is, whatever the dial asked for, so
+            // no late answer on it promotes the session or pushes. The
+            // session keeps the tab's saves through it. A batch in doubt
+            // asks the next dial for a snapshot, and so does a resume left
+            // unanswered: the catch-up it asked for did not come.
             const doubtful = this.batchInDoubt();
-            // A resume that named the object is answered on this socket
-            // however late, and that answer promotes the session and pushes.
-            // Left open beside a classic save, the socket would send the
-            // edit the save is writing. It is a dead channel: it is closed,
-            // the session dials for a snapshot, and the classic save stays
-            // held as it does while any socket is down.
-            const deadResume = this.awaitingAnswer && version !== undefined;
-            if (doubtful) this.answerTimedOut = true;
-            if (doubtful || deadResume) {
-              this.needsSnapshot = true;
-              this.closeSocket();
-            } else {
-              // A dial that asked for a snapshot keeps its socket, which
-              // stops holding the classic save for an answer here. The
-              // answer is still awaited: pushes and promotion go on
-              // waiting for it.
-              this.answerOverdue = true;
-            }
+            this.answerTimedOut = true;
+            if (doubtful || (this.awaitingAnswer && version !== undefined)) this.needsSnapshot = true;
+            this.closeSocket();
             this.degrade();
-            if (doubtful || deadResume) this.onSocketClosed();
+            this.onSocketClosed();
             if (doubtful) this.tab.saveError = DOC_SAVE_SENTENCES.timedOut;
             this.mirror();
           }, DOC_SNAPSHOT_TIMEOUT_MS);
@@ -1410,6 +1860,7 @@ export class DocSession {
     this.awaitingInitialSnapshot = false;
     this.clearAttachTimer();
     this.onChannelUp();
+    this.endAnswerTimeout();
     this.endOverwriteOffline();
     // A first-attach judgment held with the pushes while the answer was
     // awaited runs now.
@@ -1419,18 +1870,24 @@ export class DocSession {
     this.checkFlushWaiters();
   }
 
+  /// The server answered after a silence this session had given up on:
+  /// the notice and the sentence that said so end here.
+  private endAnswerTimeout(): void {
+    if (!this.answerTimedOut) return;
+    this.answerTimedOut = false;
+    this.mirror();
+  }
+
   /// The conflict-and-flush pair alone answered a resume that named an
   /// object. A server that names its object answers such a resume with a
   /// versioned frame first, so this one names none: the socket names none
   /// from here, the session holds no id, and neither does the tab where
-  /// its pair is the shadow's. With a choice open the tab's pair stays
-  /// that of its saved text, whole, until the choice stamps it.
+  /// it names the shadow. A tab that names an older base, or one a choice
+  /// holds, keeps it whole until a bind, the choice or the end names it.
   private onAnswerNamedNoObject(): void {
     this.socketEpoch = null;
     this.shadowEpoch = null;
-    if (!this.firstAttachChoice && this.tab.authorityVersion != null) {
-      this.stampAuthority(this.shadowVersion);
-    }
+    this.renameShadow();
   }
 
   /// One socket is attached to one server session object, so every
@@ -1470,8 +1927,7 @@ export class DocSession {
       serverSupportsDocSync = false;
     }
     if (serverSupportsDocSync === false) {
-      this.setStatus("off");
-      this.retryStopped = true;
+      this.stop("off");
       return;
     }
     if (this.droppedAt === 0) this.droppedAt = Date.now();
@@ -1538,28 +1994,15 @@ export class DocSession {
         (!this.awaitingInitialSnapshot || this.awaitingAnswer)) {
       this.initialConflict = false;
       this.resumedAnswerOpen = false;
-      this.answerTimedOut = false;
       if (this.awaitingAnswer) {
         if (this.socketEpoch === undefined) this.onAnswerNamedNoObject();
         this.onAttachAnswered();
       } else {
         this.clearAttachTimer();
         this.onChannelUp();
+        this.endAnswerTimeout();
         this.promoteIfChannelUp();
       }
-    }
-    // Sync-progress frames restart the save funnel's quiet window;
-    // presence traffic (cursor frames) deliberately does not, so a
-    // session that only relays peer cursors cannot pin a save open past
-    // the quiet window.
-    if (
-      f.type === "snapshot" ||
-      f.type === "updates" ||
-      f.type === "push-ok" ||
-      f.type === "push-stale" ||
-      f.type === "flush"
-    ) {
-      this.noteFlushProgress();
     }
     switch (f.type) {
       case "snapshot":
@@ -1575,15 +2018,22 @@ export class DocSession {
         return;
       case "push-ok":
         if (this.ws === null || this.pushSocket !== this.ws) return;
-        this.stampAuthority(f.version);
+        // The server sends the sender's echo before this answer, so the
+        // shadow is at the version it names.
+        this.stampShadow();
         this.clearPushInFlight("settled");
         this.maybePush();
         this.checkFlushWaiters();
         return;
       case "push-stale":
         if (this.ws === null || this.pushSocket !== this.ws) return;
-        this.clearPushInFlight("settled");
+        // A batch a snapshot already settled leaves this answer nothing to
+        // say of the tab's text.
+        if (this.batch !== null) this.endForgotUnsent = true;
+        // The latch is set before the settle, so nothing the settle attaches
+        // pushes, or attaches against a shadow the named version passes.
         this.staleLatch = this.shadowVersion < f.version ? f.version : null;
+        this.clearPushInFlight("settled");
         this.maybePush();
         return;
       case "cursor":
@@ -1622,15 +2072,17 @@ export class DocSession {
         if (!this.firstAttachChoice && this.firstAttachBase === null) {
           this.tab.diskConflicted = f.active;
         }
+        // A save that waits for a flush gets its answer here: none comes
+        // while the conflict lasts.
+        this.checkFlushWaiters();
         return;
       case "removed":
         // The backing file vanished on disk. Route into the missing-file
         // machinery; the acquire/release effect releases this session on
-        // the fileMissing flip and the classic recovery UX takes over.
-        this.endFirstAttachChoice();
-        this.tab.savedMtimeNs = null;
-        this.tab.savedMtime = null;
-        this.stampAuthority(null);
+        // the fileMissing flip and the classic recovery UX takes over. That
+        // release is this session's end, and ends an open choice after it
+        // has settled the unsaved mark.
+        this.forgetFileTokens();
         markTabFileMissing(this.tabId);
         return;
       case "error": {
@@ -1640,29 +2092,30 @@ export class DocSession {
         // applied none of it, so the batch is refused, not unanswered.
         const refused = this.pushInFlight && this.ws !== null && this.pushSocket === this.ws &&
           f.reason !== undefined && PUSH_REFUSAL_REASONS.has(f.reason);
-        if (permanent) {
-          this.endFirstAttachChoice();
-          this.retryStopped = true;
-          this.degrade();
-        } else if (refused) {
-          // What this session sent does not fit the object it reached.
-          // It takes that object's text before it sends again, and drops
-          // the socket the server is closing so nothing more goes out on
-          // it.
-          this.needsSnapshot = true;
+        // The push is settled first, so that a stop for good below reads a
+        // session with no push in doubt and settles its line from that. The
+        // refusal answers the push and says nothing of the tab's text: its
+        // edits are unsent text, and a save held while it was out keeps the
+        // unsaved mark, as nothing has said the text is written. A discarded
+        // batch that can still land keeps its own hold. The socket the
+        // server is closing is dropped before the settle, which lets an
+        // editor remounted since the push attach its edits: nothing more
+        // goes out on it. A refusal the session outlives takes the object's
+        // text before it sends again. One it does not outlive ends save
+        // ownership before the settle, so nothing installs collab on the
+        // editor of a session that is stopping.
+        if (refused) {
+          if (!permanent) this.needsSnapshot = true;
+          else this.retryStopped = true;
           this.closeSocket();
+          this.endForgotUnsent = true;
+          this.clearPushInFlight("settled");
         }
-        if (refused) this.clearPushInFlight("settled");
-        // An answer leaves nothing unconfirmed: a save held while the push
-        // was out holds nothing now. Its edits are unsent text, which the
-        // tab reads as unsaved by its content. A discarded batch that can
-        // still land keeps its hold.
-        if (refused && !this.pushOutcomeUnresolved) {
-          this.holdWithheldSave = false;
-          clearUnresolvedLiveSave(this.tab);
+        if (permanent) {
+          this.stop("degraded");
+        } else if (refused) {
+          this.onSocketClosed();
         }
-        if (permanent) this.mirror();
-        else if (refused) this.onSocketClosed();
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
         return;
@@ -1670,21 +2123,19 @@ export class DocSession {
       case "closed":
         this.answerTimedOut = false;
         // Registry-initiated teardown (storage reset, shutdown): stop
-        // for good, classic behaviors resume.
+        // for good, classic behaviors resume. A batch given up for the
+        // server's text cannot land in a session that is gone, so that
+        // push is not in doubt any more. Whether the tab's text is written
+        // is not this frame's to say: the unsaved mark stays as it is.
         if (this.discardedVersion !== null) {
           this.discardedVersion = null;
           if (this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
           if (!this.batch && !this.pushInFlight) {
             this.pushOutcomeUnresolved = false;
-            clearUnresolvedLiveSave(this.tab);
+            this.tab.unresolvedLivePush = false;
           }
         }
-        this.releaseHoldWithheldSave();
-        this.endFirstAttachChoice();
-        this.retryStopped = true;
-        this.setStatus("off");
-        this.clearPushInFlight("unresolved");
-        this.closeSocket();
+        this.stop("off");
         return;
     }
   }
@@ -1711,10 +2162,7 @@ export class DocSession {
       // the classic path (which has always LF-converted such files on
       // first save) rather than corrupt.
       console.warn("[chan] doc session: CRLF document, degrading", this.path);
-      this.endFirstAttachChoice();
-      this.retryStopped = true;
-      this.closeSocket();
-      this.degrade();
+      this.stop("degraded");
       return;
     }
     if (!this.haveSnapshot) {
@@ -1747,7 +2195,16 @@ export class DocSession {
         if (sent !== undefined && f.doc === sent) this.firstAttachBase = sent;
         else if (f.doc !== this.firstAttachBase) this.firstAttachUnknownPush = true;
         this.tab.unresolvedLivePush = false;
-        this.tab.lastLivePushText = undefined;
+        // A push still in doubt at its own version is judged by its sent
+        // text again, by whichever session meets it next.
+        if (this.discardedVersion === null) this.tab.lastLivePushText = undefined;
+      } else if (this.savedTextInDoubt && f.doc !== this.firstAttachBase) {
+        // The saved text a held save left on the tab is judged as an
+        // unanswered push's sent text whose base is not known, with no
+        // packet left to wait for: the server holding that text says it
+        // is there, and any other text is not known, so a buffer that
+        // differs from the server's is kept and the person chooses.
+        this.firstAttachUnknownPush = true;
       }
     }
     const batch = this.batch;
@@ -1755,40 +2212,106 @@ export class DocSession {
     let hold = this.firstAttachChoice;
     let holdReason: DocChoiceReason = hold ? this.choiceReason : "unconfirmed";
     try { flushTabEdits([this.tab]); } catch { hold = true; holdReason = "commit"; }
-    const local = this.view?.state.doc.toString() ?? lf(this.tab.content);
+    // The editor's text is the tab's where collab carries it or the attach
+    // found it holding the tab's text, as for a hold: one still queued for
+    // its attach may not have filled yet, and its empty text is no edit.
+    const local = this.view && (this.collabInstalled || !this.attachQueued)
+      ? this.view.state.doc.toString()
+      : lf(this.tab.content);
     // With one authority, a changed base version or text rules out the old batch.
     // Another session object rules it out whatever its version and text:
     // the sent text there means the batch landed, its base text means it
     // did not and no longer can, and anything else is not known.
     const batchBaseChanged = batch !== null &&
       (otherObject || f.version !== batch.baseVersion || f.doc !== batch.baseText);
+    const onPushSocket = sameSocket || pushOwnedByThisSocket;
+    // Another server object whose text is not the one the first held
+    // unwritten may lack text the first took, the tab's own among it.
+    const unwrittenLost = this.haveSnapshot && otherObject && f.doc !== this.shadowText.toString() &&
+      (this.serverDirty || this.flushError !== null || this.shadowConflicted);
     let pendingOverride: ChangeSet | null | undefined;
-    if (batch && !batch.echoed && !sameSocket && !pushOwnedByThisSocket) {
+    // The snapshot leaves the tab's text descending from its own text: it
+    // rules out a batch by a text the tab's descends from.
+    let descendsFromSnapshot = false;
+    // An unanswered batch is judged by text against a snapshot from another
+    // socket, and against one on its own socket too where no editor's collab
+    // carries the text: nothing else tells which text the tab's descends from.
+    // On its own socket a snapshot at the batch's base leaves its answer to
+    // come there.
+    if (batch && !batch.echoed && (!onPushSocket || !this.collabInstalled)) {
       if (!batchBaseChanged) {
-        keepState = this.hasBatchLineage();
-        hold ||= !keepState;
-      } else if (f.doc === local || f.doc === batch.baseText || f.doc === batch.sentText) {
+        if (!onPushSocket) {
+          keepState = this.hasBatchLineage();
+          hold ||= !keepState;
+        }
+      } else if (batchDescendsFrom(batch, f.doc, local)) {
         pendingOverride = textChange(f.doc, local);
+        descendsFromSnapshot = true;
       } else {
         hold = true;
       }
+    } else if (this.haveSnapshot && otherObject && this.tab.unresolvedLiveSave === true &&
+        (this.serverDirty || this.flushError !== null || this.shadowConflicted ||
+          (this.tab.unresolvedLivePush !== true && !this.pushOutcomeUnresolved)) && f.doc !== lf(this.tab.saved)) {
+      // A redial of a session that holds a save over text not known written
+      // meets another server object, whose text is not that text: whether
+      // that object holds the edits is not known. As at a first attach, the
+      // tab keeps its text and the person chooses, and nothing is rebased
+      // onto the other object's text. Only a server that names its objects
+      // says this is another one. A session that ends with that question
+      // open leaves the mark: the question is open, and the tab's text is
+      // not that object's. A tab that gave its edits up for the server's
+      // text, over a batch that could still land, is held only for doubt
+      // about a push, which the other object ends: it takes that object's
+      // text, unless the text it gave its edits up for was itself not
+      // written (unwritten, a write error, a disk conflict).
+      hold = true;
     } else if (this.view && this.collabInstalled) {
-      keepState = !otherObject &&
-        f.doc === this.shadowText.toString() && f.version === this.shadowVersion &&
-        getSyncedVersion(this.view.state) === this.shadowVersion;
+      const synced = this.editorSyncedVersion();
+      const sameText = f.doc === this.shadowText.toString();
+      keepState = !otherObject && sameText && f.version === this.shadowVersion && synced === this.shadowVersion;
       if (!keepState) {
+        // The editor's unconfirmed edits, sent or not, go over the snapshot
+        // only as the change sets they are, where its text is the shadow's
+        // and the editor has taken the shadow in. A change learned as text is
+        // not mapped: where the text changed, or the editor is not at the
+        // shadow, the edits stay in the editor and the person chooses which
+        // text to keep. An editor whose text is the snapshot's already takes
+        // it, and so does one with no unconfirmed edit, unless the snapshot is
+        // of another object that may lack text the first had not written.
         try {
-          const changes = textChange(this.shadowText.toString(), f.doc);
+          if (synced === null) throw new Error("collab is not installed on the editor");
           const pending = sendableUpdates(this.view.state);
-          let combined = ChangeSet.empty(this.shadowText.length);
-          for (const u of pending) combined = combined.compose(u.changes);
-          pendingOverride = combined.map(changes);
+          if (local === f.doc || (pending.length === 0 && !unwrittenLost)) {
+            pendingOverride = null;
+          } else if (pending.length === 0) {
+            if (!hold) holdReason = "first_attach";
+            hold = true;
+          } else if (!sameText || synced !== this.shadowVersion) {
+            if (!hold) holdReason = "combine";
+            hold = true;
+          } else {
+            let combined = ChangeSet.empty(this.shadowText.length);
+            for (const u of pending) combined = combined.compose(u.changes);
+            pendingOverride = combined;
+          }
         } catch (e) {
-          console.warn("[chan] doc resync: rebase failed, holding local edits", e);
+          console.warn("[chan] doc resync: the editor's edits could not be read, holding them", e);
           hold = true;
           holdReason = "combine";
         }
       }
+    } else if (unwrittenLost && local !== f.doc) {
+      // No editor carries the tab's text (none is bound, or the bound one is
+      // still filling), and another object whose text differs from it may
+      // lack text the first held unwritten: as for an editor above, the tab
+      // keeps its text and the unsaved mark, and the person chooses. The
+      // question is about combining edits where the tab holds text past the
+      // base an unbind recorded, or that base was not proved, and a first
+      // attach's otherwise.
+      const base = this.unboundBase;
+      if (!hold) holdReason = base !== null && (!base.proved || local !== base.text) ? "combine" : "first_attach";
+      hold = true;
     }
     this.shadowText = Text.of(f.doc.split("\n"));
     this.shadowVersion = f.version;
@@ -1810,8 +2333,20 @@ export class DocSession {
       if (!this.batch && !this.pushInFlight) this.pushOutcomeUnresolved = false;
     }
     if (this.discardedVersion === null && this.tab.saveError === DISCARDED_PUSH_REASON) this.tab.saveError = null;
-    if (batchBaseChanged) this.batch = null;
-    this.holdWithheldSave = false;
+    if (batchBaseChanged) {
+      if (onPushSocket) {
+        // One socket is one server object, whose versions only move on. A
+        // snapshot past the batch's base, on the socket the batch went out on
+        // or on one that already sent a snapshot while the batch waited, says
+        // the batch cannot land at its version on that object: it is answered
+        // stale, if at all. Its outcome is settled, so no end leaves it
+        // unanswered and no later session waits on it.
+        this.endForgotUnsent = !batch.echoed;
+        this.forgetBatch();
+      } else {
+        this.batch = null;
+      }
+    }
     // A snapshot cannot acknowledge a request on its own socket. A retired
     // sender may still deliver at the old version, so its unresolved batch
     // also survives an unchanged-base snapshot.
@@ -1822,32 +2357,39 @@ export class DocSession {
     }
     this.staleLatch = null;
     this.serverDirty = f.dirty;
+    if (!f.dirty) this.endFlushError();
     this.cursors.clear();
     for (const c of f.cursors) {
       this.cursors.set(c.id, { w: c.w, anchor: c.anchor, head: c.head, version: c.version });
     }
     if (hold) {
+      // A batch whose text no editor's collab carries names the base that
+      // text descends from before the choice holds it.
+      if (batch && !this.collabInstalled) this.nameDescentBase(batch);
       this.holdLocalText(holdReason);
     } else if (keepState) {
-      this.stampAuthority(f.version);
-      this.stampMtime(f.mtime_ns ?? null);
+      this.stampShadow();
       this.tab.diskConflicted = this.shadowConflicted;
-      this.writeSaved();
       this.promoteIfChannelUp();
       this.maybePush();
     } else if (this.collabInstalled) {
-      this.stampAuthority(f.version);
-      this.stampMtime(f.mtime_ns ?? null);
-      this.tab.diskConflicted = this.shadowConflicted;
-      this.writeSaved();
+      // The tab names the snapshot once the editor has taken it in. An attach
+      // that holds the editor's text instead (its history cannot be mapped)
+      // leaves the tab naming the shadow that text descends from.
       this.tryAttach(pendingOverride);
     } else if (this.firstAttachBase !== null) {
       this.tryAttach();
     } else {
-      this.stampAuthority(f.version);
-      this.stampMtime(f.mtime_ns ?? null);
+      // No editor carries the tab's text: it keeps naming the base that text
+      // descends from, and the next bind judges from that base. Where this
+      // snapshot ruled out a batch by a text the tab's descends from, the
+      // snapshot is that base, proved. With neither a batch nor a recorded
+      // base, the tab's own is the last one proved, and the bind asks.
+      if (this.batch === null && this.unboundBase === null) {
+        this.unboundBase = { ...(descendsFromSnapshot ? this.shadowBase() : this.tabBase()), proved: descendsFromSnapshot };
+        if (descendsFromSnapshot) this.nameBase(this.unboundBase);
+      }
       this.tab.diskConflicted = this.shadowConflicted;
-      this.writeSaved();
       this.tryAttach();
     }
     this.mirror();
@@ -1866,10 +2408,7 @@ export class DocSession {
       this.promoteIfChannelUp();
     }
     // Snapshot replies stand alone; no later flush is promised to clear a settled save.
-    if (!this.serverDirty &&
-        this.allLocalConfirmed() && lf(this.tab.content) === this.shadowText.toString()) {
-      clearUnresolvedLiveSave(this.tab);
-    }
+    this.endMarkWhereWritten();
     this.checkFlushWaiters();
   }
 
@@ -1880,17 +2419,62 @@ export class DocSession {
     return this.firstAttachChoice;
   }
 
-  /// A menu/banner disk reload adopts its HTTP answer synchronously after
-  /// this hook returns. Redial in the next microtask so the new snapshot
-  /// sees that answer as the tab's current buffer.
-  discardFirstAttachChoice(): void {
-    if (!this.firstAttachChoice) return;
+  /// The tab is about to take the file's text through a conflict's
+  /// resolution, which runs no load: the answer of the resolve route
+  /// replaces the buffer right after this returns. Whatever this session
+  /// held for the text that goes is void, in every state: its shadow is
+  /// of a document the server has just replaced, a choice between two
+  /// texts has neither left, and what it kept of the old buffer (why a
+  /// choice was held, a batch sent from it or its fence, a hold or a
+  /// write error over it) must not be held against the text the tab takes. So the session
+  /// gives all of that up and lets go of the editor before the
+  /// replacement, which would otherwise be an edit of this tab's to push
+  /// over the text the server took from the disk, and takes a snapshot
+  /// afterwards, judged as a first attach from the text the tab then
+  /// has. Its last view of the server (the shadow, the dirty flag, the
+  /// conflict) is of the document that went, so it is dropped too: until
+  /// that snapshot the session knows the server's text as the session
+  /// before a first snapshot does, by the tab's saved text, which the
+  /// resolve route's answer sets. The redial runs in the next microtask,
+  /// after the caller has adopted the answer. A load resets a session the
+  /// other way: it releases the session before it resets the tab.
+  resetForDiskText(): void {
+    if (!this.ownsSaves()) return;
     this.endFirstAttachChoice();
+    // Nothing held for the buffer the person gave up takes part in the
+    // judgment of the next snapshot, or of the next session's: not the
+    // reasons a choice was held open for, not a batch sent from that
+    // buffer or the fence over one given up before, not doubt over its
+    // text (doubt that came with the tab included) or a write error. The
+    // reload moves the document's version only where the disk's text
+    // differs, so a batch still on its way can land afterwards: it then
+    // reaches this tab as the server's text, like any other writer's edit.
+    this.firstAttachMustHold = false;
+    this.firstAttachUnknownPush = false;
+    this.choiceReason = "first_attach";
+    this.discardedVersion = null;
+    this.batch = null;
+    this.clearPushInFlight("settled");
+    // The buffer that held edits no push carried goes, and so does the base
+    // it descended from.
+    this.endForgotUnsent = false;
+    this.unboundBase = null;
+    this.flushError = null;
+    this.answerTimedOut = false;
+    this.savedTextInDoubt = false;
+    this.serverDirty = false;
+    this.shadowConflicted = false;
+    this.shadowText = Text.empty;
+    this.haveSnapshot = false;
+    this.firstAttachBase = null;
+    if (this.view && this.slot && this.collabInstalled) {
+      this.view.dispatch({ effects: this.slot.reconfigure([]) });
+      this.collabInstalled = false;
+    }
     queueMicrotask(() => {
-      if (!this.closedByUs && registry.get(this.tabId) === this) {
-        this.firstAttachBase = lf(this.tab.saved);
-        this.hardResync();
-      }
+      if (!this.ownsSaves() || registry.get(this.tabId) !== this) return;
+      this.firstAttachBase = lf(this.tab.saved);
+      this.hardResync();
     });
   }
 
@@ -1924,13 +2508,16 @@ export class DocSession {
     if (action === "reload") {
       this.batch = null;
       this.clearPushInFlight("settled");
+      // The tab takes the server's text: no edit of its own is left unsent.
+      this.endForgotUnsent = false;
     }
     this.endFirstAttachChoice();
     this.firstAttachBase = authority;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
-    this.stampAuthority(this.shadowVersion);
-    this.stampMtime(this.shadowMtimeNs);
+    // The attach names the server's text, and only once it holds: an
+    // Overwrite whose editor commit or history fails leaves the question open
+    // over the base the tab named before it.
     if (action === "reload") {
       this.tab.content = authority;
       // Reload discards pending editor input, including a commit hook that
@@ -1939,10 +2526,13 @@ export class DocSession {
     } else {
       this.tryAttach();
     }
-    this.writeSaved();
-    if (action === "reload" && this.discardedVersion === null && !this.batch && !this.serverDirty) {
-      clearUnresolvedLiveSave(this.tab);
-    }
+    // Overwrite over a text equal to the server's leaves no edit unsent: the
+    // edits a stale or refused push left in the tab are the server's text.
+    if (action === "overwrite" && !this.holdsUnsentText()) this.endForgotUnsent = false;
+    // The text chosen, the server's or the tab's own, ends the mark where it
+    // is known written: Overwrite over a text equal to the server's sends
+    // nothing and gets no flush frame. Otherwise the server's flush ends it.
+    if (this.textKnownWritten()) endUnsavedMark(this.tab, "chosen");
     if (this.discardedVersion !== null) {
       withholdUnresolvedLiveSave(this.tab);
       this.tab.saveError = DISCARDED_PUSH_REASON;
@@ -2015,12 +2605,8 @@ export class DocSession {
     // is current: it changes nothing the server has to write.
     if (parsed.length > 0) this.serverDirty = true;
     const hadCollab = this.collabInstalled;
-    if (this.firstAttachBase !== null && !this.collabInstalled) {
-      this.tryAttach();
-    } else if (!this.firstAttachChoice) {
-      this.stampAuthority(this.shadowVersion);
-      this.writeSaved();
-    }
+    const judging = this.firstAttachBase !== null && !this.collabInstalled;
+    if (judging) this.tryAttach();
     if (this.view && hadCollab && this.collabInstalled && !this.firstAttachChoice) {
       try {
         // The ONLY writer of remote changes into the view. Own-clientID
@@ -2033,6 +2619,12 @@ export class DocSession {
         return false;
       }
     }
+    // The tab names the shadow as its saved text once the editor that
+    // carries its text has taken the update in, so an update the editor
+    // could not take leaves the tab naming the last text it did. A tab whose
+    // text no editor carries keeps naming the base that text descends from,
+    // as a choice's does.
+    this.stampShadow();
     if (this.staleLatch !== null && this.shadowVersion >= this.staleLatch) {
       this.staleLatch = null;
       this.maybePush();
@@ -2041,62 +2633,48 @@ export class DocSession {
     return true;
   }
 
-  private onFlush(f: Extract<ServerFrame, { type: "flush" }>): void {
-    if (f.error !== undefined) {
-      // Repeated flush failure server-side; the session stays alive
-      // (data safe in memory and on every client), so the editor stays
-      // and the save line says the file lacks it. Any pending save falls
-      // back through the degrade path.
-      this.flushError = `the server could not write it (${f.error})`;
-      this.tab.saveError = this.flushError;
-      this.settleFlushWaiters(false);
-      return;
-    }
+  /// The server says its text is written: a write error it reported, or
+  /// one a held save came to this session with, is over.
+  private endFlushError(): void {
     if (this.flushError !== null && this.tab.saveError === this.flushError) {
       this.tab.saveError = null;
     }
     this.flushError = null;
+  }
+
+  private onFlush(f: Extract<ServerFrame, { type: "flush" }>): void {
+    if (f.error !== undefined) {
+      // Repeated flush failure server-side; the session stays alive
+      // (data safe in memory and on every client), so the editor stays
+      // and the save line says the file lacks it. The server holds text
+      // it could not write, whatever the page last heard of its dirty
+      // flag, and the tab is marked unsaved whether or not a save waits:
+      // a session that ends from here leaves it unsaved, and only a write
+      // known to land, the person's choice or an accepted save over the
+      // files route ends the mark. A save that waits is held with this
+      // reason: the session stays attached and keeps it.
+      this.flushError = `${WRITE_ERROR_PREFIX}${f.error})`;
+      if (f.dirty) this.serverDirty = true;
+      withholdLiveSave(this.tab, this.flushError);
+      this.settleFlushWaiters("write-error");
+      return;
+    }
+    this.endFlushError();
     this.serverDirty = f.dirty;
     if (f.mtime_ns !== undefined) {
       this.shadowMtimeNs = f.mtime_ns;
-      if (!this.firstAttachChoice) this.stampMtime(f.mtime_ns);
+      // The time of the server's write is the file's time for the server's
+      // text, which a tab no editor carries, or one held for a choice, does
+      // not name: it goes on naming the time of the base its text descends
+      // from.
+      this.renameShadow();
       this.noteDiskStat(f.mtime_ns, f.size);
     }
-    if (!this.serverDirty && !this.pushOutcomeUnresolved && this.allLocalConfirmed() &&
-        lf(this.tab.content) === this.shadowText.toString()) {
-      this.holdWithheldSave = false;
-      clearUnresolvedLiveSave(this.tab);
-    }
+    this.endMarkWhereWritten();
     this.checkFlushWaiters();
   }
 
   // ---- state mirroring -----------------------------------------------------
-
-  /// Advance `tab.saved` to the confirmed shadow. Dirty then means
-  /// "unconfirmed local edits" for every existing consumer.
-  private writeSaved(): void {
-    this.tab.saved = this.shadowText.toString();
-  }
-
-  /// Stamp the authority version the tab's saved text has, with the id of
-  /// the session object that counts it. The two are one statement, which a
-  /// classic write echoes whole; a null version takes the id with it.
-  private stampAuthority(version: number | null): void {
-    this.tab.authorityVersion = version;
-    this.tab.authorityEpoch = version === null ? null : this.shadowEpoch;
-  }
-
-  /// Stamp the authority's flush mtime as the tab's CAS token; this is
-  /// what makes a later degradation CAS-correct.
-  private stampMtime(mtimeNs: string | null): void {
-    this.tab.savedMtimeNs = mtimeNs;
-    if (mtimeNs === null) {
-      this.tab.savedMtime = null;
-      return;
-    }
-    const n = Number(mtimeNs);
-    this.tab.savedMtime = Number.isFinite(n) ? n / 1e9 : null;
-  }
 
   /// Report the file as the authority last wrote or read it on disk, for the
   /// tree's entry, whatever the tab's own first-attach choice. A conflicted
@@ -2114,10 +2692,24 @@ export class DocSession {
     this.checkFlushWaiters();
   }
 
-  private mirror(): void {
-    if (this.closedByUs) return;
-    const saveUnconfirmedReason = this.retryStopped
-      ? DOC_SAVE_SENTENCES.stopped
+  /// The sentence for a save this session has not confirmed, from the
+  /// state of its channel now.
+  unconfirmedReason(): string {
+    return this.retryStopped
+      // A push of this session's that got no answer, or edits the server
+      // answered stale, or the write of text the server did take.
+      ? this.pushOutcomeUnresolved || this.tab.unresolvedLivePush
+        ? DOC_SAVE_SENTENCES.stopped
+        : this.endedUnconfirmedReason()
+      // Nothing of a read-only tab's text is sent, whatever the channel.
+      : this.isReadOnlyAttach() && !this.pushOutcomeUnresolved && this.holdsUnsentText()
+        ? DOC_SAVE_SENTENCES.readOnlyUnsent
+      // Text no push carries, on an open socket the server has answered,
+      // goes out only from an editor collab is installed on, and none is.
+      : !this.pushOutcomeUnresolved && !this.firstAttachChoice && this.haveSnapshot && !this.awaitingInitialSnapshot &&
+          this.ws !== null && this.ws.readyState === WebSocket.OPEN &&
+          !(this.view && this.collabInstalled) && this.holdsUnsentText()
+        ? DOC_SAVE_SENTENCES.waitingForEditor
       : this.answerTimedOut
         ? DOC_SAVE_SENTENCES.timedOut
         : this.ws === null
@@ -2127,6 +2719,11 @@ export class DocSession {
             : this.awaitingInitialSnapshot && !this.pushOutcomeUnresolved
               ? DOC_SAVE_SENTENCES.disconnected
               : DOC_SAVE_SENTENCES.checking;
+  }
+
+  private mirror(): void {
+    if (this.closedByUs) return;
+    const saveUnconfirmedReason = this.unconfirmedReason();
     setTabDocState(this.tab, {
       state: this.status,
       peers: this.peers(),
@@ -2135,7 +2732,24 @@ export class DocSession {
       answerTimedOut: this.answerTimedOut && !this.retryStopped,
       saveUnconfirmedReason,
     });
-    if (this.tab.saveError?.startsWith("Save unconfirmed:")) this.tab.saveError = saveUnconfirmedReason;
+    // A held save's line follows the channel: the wait for an editor too,
+    // which a lost socket turns into a wait for the redial.
+    const line = this.tab.saveError;
+    if (line?.startsWith("Save unconfirmed:") || (line === WAITING_FOR_EDITOR_REASON && this.tab.unresolvedLiveSave === true)) {
+      this.tab.saveError = saveUnconfirmedReason;
+    }
+  }
+
+  /// Text in the tab that no push carries yet. With no editor attached it
+  /// is the buffer against the server's text, and against the tab's saved
+  /// text until a first snapshot has brought the server's: the shadow is
+  /// empty before that, and a buffer equal to its saved text holds
+  /// nothing of its own.
+  private holdsUnsentText(): boolean {
+    if (this.pushInFlight) return false;
+    if (this.view && this.collabInstalled) return sendableUpdates(this.view.state).length > 0;
+    const base = this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved);
+    return lf(this.tab.content) !== base;
   }
 
   private allLocalConfirmed(): boolean {
@@ -2150,17 +2764,41 @@ export class DocSession {
   private checkFlushWaiters(): void {
     if (this.flushWaiters.length === 0) return;
     if (!this.ownsSaves()) {
-      // Degraded/off mid-wait: resolve false so the save falls back to
-      // the classic path instead of timing out.
-      this.settleFlushWaiters(false);
+      // Stopped for good mid-wait: the save is the classic path's now.
+      this.settleFlushWaiters("stopped");
+      return;
+    }
+    if (this.status === "degraded") {
+      // Past the reconnect grace or the snapshot bound there is no channel
+      // a save could expect an answer on within its window. The save is
+      // held now, and the redial that is still running completes it.
+      this.settleFlushWaiters("syncing");
       return;
     }
     if (this.status !== "attached" || this.awaitingInitialSnapshot) return;
+    if (this.shadowConflicted) {
+      // The server writes nothing while it holds a disk conflict, so no
+      // flush frame will answer this wait. What the tab has not sent
+      // still goes to the authority, which takes pushes through one.
+      this.maybePush();
+      this.settleFlushWaiters("conflict");
+      return;
+    }
     if (!this.allLocalConfirmed() || this.serverDirty) {
       this.maybePush();
       return;
     }
-    this.settleFlushWaiters(true);
+    // A write error the server reported answers the save, whatever its last
+    // dirty flag said.
+    if (this.flushError !== null) {
+      this.settleFlushWaiters("write-error");
+      return;
+    }
+    // Flushed ends the unsaved mark as a text known written, so it is
+    // answered only by the one test of that: a push still in doubt, with no
+    // editor bound to count it, waits for its answer.
+    if (!this.textKnownWritten()) return;
+    this.settleFlushWaiters("flushed");
   }
 
   // ---- teardown --------------------------------------------------------
@@ -2177,26 +2815,24 @@ export class DocSession {
     this.closedByUs = true;
     this.awaitingInitialSnapshot = false;
     this.awaitingAnswer = false;
-    this.releaseHoldWithheldSave();
     this.disposeWake?.();
     this.disposeWake = null;
     this.disposeTransportReplaced?.();
     this.disposeTransportReplaced = null;
-    this.endFirstAttachChoice();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
     this.clearReconnectTimer();
     this.clearAttachTimer();
     this.clearCursorTimer();
-    this.settleFlushWaiters(false);
-    this.clearPushInFlight("unresolved");
-    this.closeSocket();
+    this.endSession();
+    // A save that waits on a released session is the classic path's.
+    this.settleFlushWaiters("stopped");
     this.view = null;
     this.slot = null;
     this.collabInstalled = false;
     this.cursors.clear();
     registry.delete(this.tabId);
-    if (this.pushOutcomeUnresolved) this.tab.saveError = DOC_SAVE_SENTENCES.stopped;
+    this.settleSaveLineAtEnd();
     setTabDocState(this.tab, null);
   }
 
@@ -2233,6 +2869,14 @@ export function acquireDocSession(tab: FileTab): DocSession | null {
   if (tab.content.length > DOC_MAX_LEN) return null;
   if (existing) {
     existing.release({ immediate: true });
+  }
+  // A classic conflict's question is about a write the tab can no longer
+  // make: from here the session is the tab's one writer, and its first
+  // snapshot judges the tab's text against the server's. The dialog does
+  // not outlive the change, or its Overwrite would adopt a token for a
+  // write beside the session.
+  if (conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id) {
+    dismissConflict();
   }
   const session = new DocSession(tab);
   registry.set(tab.id, session);
@@ -2272,52 +2916,77 @@ export function resetDocSyncForTests(): void {
 // app); the classic save path runs unhooked until then, which is correct
 // because no session can exist before this module loads.
 
+/// Refuse a save the session cannot take to the server as things stand,
+/// with the reason on the save line: a choice between two texts is open, a
+/// first attach waits for an editor to push from, or a discarded batch can
+/// still land. True when the save was refused. A refused save is held as
+/// any save the session keeps is: the tab is marked unsaved until its text
+/// is known written, the person chooses, or a save over the files route
+/// lands, so undoing the edits that were to be saved does not make it read
+/// saved over a file that may lack its text.
+function refuseSave(session: DocSession, t: FileTab): boolean {
+  // The object handed in can be a copy the layout does not hold, as a
+  // Hybrid Nav draft's is: the reason goes where it is shown and kept.
+  const live = liveFileTabById(t.id) ?? t;
+  if (session.firstAttachChoicePending()) {
+    withholdLiveSave(live, FIRST_ATTACH_CHOICE_REASON);
+    showFirstAttachConflict(live);
+    return true;
+  }
+  if (session.waitingForEditorAttach()) {
+    // The session's own sentence for the wait: for an editor to push from
+    // on an open socket, for the redial on a lost one.
+    withholdLiveSave(live, session.unconfirmedReason());
+    return true;
+  }
+  if (session.isHoldingDiscardedBatch()) {
+    withholdUnresolvedLiveSave(live);
+    live.saveError = DISCARDED_PUSH_REASON;
+    return true;
+  }
+  return false;
+}
+
 registerLiveSessionKind({
   async save(t: FileTab) {
     const session = registry.get(t.id);
+    // No session, or one that has stopped for good: the classic path's.
     if (!session || !session.ownsSaves()) return "classic";
-    if (session.firstAttachChoicePending()) {
-      t.saveError = FIRST_ATTACH_CHOICE_REASON;
-      showFirstAttachConflict(t);
-      return "refused";
-    }
-    if (session.waitingForEditorAttach()) {
-      t.saveError = WAITING_FOR_EDITOR_REASON;
-      return "refused";
-    }
-    if (await session.flush()) return "saved";
-    if (session.ownsSaves() && session.isHoldingDiscardedBatch()) {
-      const live = liveFileTabById(t.id) ?? t;
-      withholdUnresolvedLiveSave(live);
-      live.saveError = DISCARDED_PUSH_REASON;
-      return "refused";
-    }
-    if (session.ownsSaves() && session.isAwaitingRedialSnapshot()) {
-      session.noteHoldWithheldSave();
-      return "unresolved";
-    }
-    session.degrade();
-    // Degrade stops new pushes. Only an answer to the pending push
-    // permits a classic PUT; silence leaves the buffer unsaved.
-    await session.awaitPushSettled();
-    return session.fallbackSettlement() === "settled" ? "degraded" : "unresolved";
+    if (refuseSave(session, t)) return "refused";
+    const outcome = await session.flush();
+    if (outcome === "flushed") return "saved";
+    // The session stopped for good or was released while the save waited:
+    // the classic path takes this save in the same call.
+    if (outcome === "stopped" || !session.ownsSaves()) return "classic";
+    // The wait can take seconds, and a move in it replaces the tab object.
+    const live = liveFileTabById(t.id) ?? t;
+    // What refuses a save before the wait refuses one that met it during
+    // the wait.
+    if (refuseSave(session, live)) return "refused";
+    // Every other outcome leaves the session the tab's one writer: the
+    // save is held, with its reason, and nothing is written another way.
+    session.holdSave(outcome);
+    return "held";
   },
   release(tabId: string, immediate: boolean) {
     releaseDocSession(tabId, { immediate });
   },
+  // True in every state of a session that has not stopped for good,
+  // whatever its socket's state.
   savePaused(tabId: string) {
-    return registry.get(tabId)?.isOutagePaused() ?? false;
+    return registry.get(tabId)?.ownsSaves() ?? false;
   },
   unflushed(tabId: string) {
     return registry.get(tabId)?.hasUnflushedState() ?? false;
   },
-  fallbackSaved(tabId: string) {
-    registry.get(tabId)?.healAfterFallbackSave();
-  },
+  // No classic write of the tab's text lands while a document session
+  // lives, so there is none for it to recover from.
+  fallbackSaved() {},
   // A document session holds nothing of the buffer outside the editor,
-  // whose text the resolution's answer replaces.
+  // whose text the resolution's answer replaces; what it holds of the
+  // document that went is reset.
   tookDisk(tabId: string) {
-    registry.get(tabId)?.discardFirstAttachChoice();
+    registry.get(tabId)?.resetForDiskText();
   },
   firstAttachChoice(tabId: string, action: "reload" | "overwrite") {
     return registry.get(tabId)?.chooseFirstAttach(action) ?? false;
