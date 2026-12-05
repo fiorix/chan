@@ -257,7 +257,9 @@ fn recorded_main_is_launcher(state: &AppState) -> Result<bool, String> {
 
 /// Navigate `"main"` from native code. The page it shows stops counting as
 /// current at once, before the next page's load starts, so a launcher that
-/// is being replaced is not taken for a listening one.
+/// is being replaced is not taken for a listening one. A navigation that left
+/// a listening launcher, or that follows one with no load started between,
+/// is watched for a failure before it commits.
 pub(crate) fn navigate_main<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
@@ -266,11 +268,15 @@ pub(crate) fn navigate_main<R: tauri::Runtime>(
     let leaving = state
         .main_page_generation
         .load(std::sync::atomic::Ordering::Acquire);
-    let left_launcher = *state.launcher_listening.lock().unwrap() == Some(leaving);
+    let left_launcher = *state.launcher_listening.lock().unwrap() == Some(leaving)
+        || *state.launcher_left_at.lock().unwrap() == Some(leaving);
     let generation = state
         .main_page_generation
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
         + 1;
+    if left_launcher {
+        *state.launcher_left_at.lock().unwrap() = Some(generation);
+    }
     window.navigate(url)?;
     // Only WebKit leaves a failed navigation unreported, and it reports the
     // URL being loaded while the navigation is pending.
@@ -282,11 +288,13 @@ pub(crate) fn navigate_main<R: tauri::Runtime>(
 
 /// How often, and how many times, a native navigation that left a listening
 /// launcher is checked for a failure before it committed: every 2 s for
-/// 90 s, past WebKit's 60 s load timeout. Tests check every few
-/// milliseconds, so they check more times.
+/// 150 s. WebKit's 60 s timeout counts idle time, so a CONNECT that answers
+/// near its own 30 s bound before a silent server fails at about 90 s; the
+/// watch outlasts that with room. Tests check every few milliseconds, so
+/// they check more times.
 #[cfg_attr(test, allow(dead_code))]
 const UNCOMMITTED_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-const UNCOMMITTED_CHECKS: u32 = if cfg!(test) { 2_000 } else { 45 };
+const UNCOMMITTED_CHECKS: u32 = if cfg!(test) { 2_000 } else { 75 };
 
 /// Watch a native navigation that left a listening launcher. On iOS a load
 /// that fails before it commits reports nothing to wry: the launcher stays
@@ -4335,8 +4343,8 @@ mod tests {
     /// it commits (WebKit tells wry nothing) leaves the launcher showing.
     /// Once the WebView reports the launcher's URL again and no load has
     /// started, the launcher is proved again and hears its events. Nothing
-    /// is proved while the navigation is pending, after a load starts, or
-    /// when the page left was no listening launcher.
+    /// is proved while a navigation to another page is pending, after a load
+    /// starts, or when the page left was no listening launcher.
     #[tokio::test]
     async fn a_launcher_a_failed_navigation_left_is_proved_again() {
         use std::sync::atomic::Ordering;
@@ -4405,6 +4413,41 @@ mod tests {
         navigate_main(&main, &state, home).unwrap();
         settle().await;
         assert_eq!(evals(), Vec::<u64>::new(), "the page left was no launcher");
+    }
+
+    /// A second native navigation dispatched while the first is still pending
+    /// (a repeat tap, a reconnect) has left the same launcher, so a failure
+    /// before it commits proves that launcher again too.
+    #[tokio::test]
+    async fn a_second_dispatch_before_the_first_commits_still_proves_the_launcher() {
+        use std::time::Duration;
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        *state.uncommitted_check_every_for_test.lock().unwrap() = Some(Duration::from_millis(5));
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let devserver: url::Url = "https://alice--aaaa.proxy.example/notes/index.html?w=w-1"
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        mobile_deliver_pending_show_card_impl(app.handle(), &main, &state, current_page(&state))
+            .unwrap();
+
+        navigate_main(&main, &state, devserver.clone()).unwrap();
+        navigate_main(&main, &state, devserver).unwrap();
+        let second = current_page(&state);
+        main.navigate(home).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while state.delivery_evals.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launcher the first dispatch left was not proved again"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*state.delivery_evals.lock().unwrap(), vec![second]);
     }
 
     #[tokio::test]

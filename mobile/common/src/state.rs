@@ -183,6 +183,10 @@ pub struct AppState {
     /// recovery commands working if the feed forgets the row before the user
     /// taps Reconnect, Abandon, or Show in Computers.
     pub(crate) last_remote_origin: Mutex<Option<(String, String)>>,
+    /// The page generation a native navigation that left a listening
+    /// launcher was dispatched at. Until a load starts and moves the
+    /// generation on, the next native navigation has left that launcher too.
+    pub(crate) launcher_left_at: Mutex<Option<u64>>,
     /// Immediate wake signal for connected rostered-devserver poll loops on
     /// foreground resume, so workspace, window, and tmux caches refresh as
     /// soon as mobile polling unpauses instead of waiting out the poll timer.
@@ -288,6 +292,7 @@ impl AppState {
             #[cfg(test)]
             recovery_event_tap: Mutex::new(None),
             last_remote_origin: Mutex::new(None),
+            launcher_left_at: Mutex::new(None),
             devserver_poll_resync: tokio::sync::Notify::new(),
             #[cfg(test)]
             devserver_poll_processed: tokio::sync::Notify::new(),
