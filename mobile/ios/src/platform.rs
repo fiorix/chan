@@ -1,6 +1,7 @@
 //! iOS native operations behind the shared mobile runtime's adapter.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use chan_mobile::{AccessGuard, GatewayAttempt, MobilePlatform, StoredPat};
@@ -87,6 +88,36 @@ impl MobilePlatform for IosPlatform {
 
     fn on_main_webview_ready(&self) {
         crate::ios::ensure_back_gesture();
+    }
+
+    fn exclude_from_backup(&self, dir: &Path) -> Result<(), String> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSNumber, NSString, NSURLIsExcludedFromBackupKey, NSURL};
+
+        let path = dir
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", dir.display()))?;
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
+        let excluded = NSNumber::numberWithBool(true);
+        let value: &AnyObject = &excluded;
+        // SAFETY: the key is Foundation's own constant, and its value is the
+        // NSNumber BOOL the key takes.
+        unsafe { url.setResourceValue_forKey_error(Some(value), NSURLIsExcludedFromBackupKey) }
+            .map_err(|error| {
+                format!(
+                    "excluding {} from backups: {}",
+                    dir.display(),
+                    error.localizedDescription()
+                )
+            })
+    }
+
+    fn clear_webview_cache(&self, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        crate::webview_cache::clear(done);
+    }
+
+    fn clears_webview_cache(&self) -> bool {
+        true
     }
 
     fn install_lifecycle_observer(&self) -> Result<(), String> {

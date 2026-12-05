@@ -52,7 +52,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
 use chan_server::GatewayStatus;
@@ -924,8 +923,10 @@ pub fn emit_notice<R: tauri::Runtime>(
     title: &str,
     message: &str,
 ) {
+    let state = tauri::Manager::try_state::<std::sync::Arc<AppState>>(app);
     emit_launcher_notice(
         app,
+        state.as_deref().map(std::sync::Arc::as_ref),
         &LauncherNotice::new(kind, source_type, source_id, source_label, title, message),
     );
 }
@@ -933,9 +934,10 @@ pub fn emit_notice<R: tauri::Runtime>(
 /// Emit a built launcher notice.
 pub(crate) fn emit_launcher_notice<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
+    state: Option<&AppState>,
     notice: &LauncherNotice,
 ) {
-    let _ = app.emit(LAUNCHER_NOTICE, notice);
+    let _ = crate::emit_to_launcher(app, state, LAUNCHER_NOTICE, notice);
 }
 
 /// Push the launcher a fresh devserver/gateway list (the feed re-lists
@@ -946,7 +948,7 @@ fn signal_rows_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &App
     if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
-    let _ = app.emit(crate::serve::SERVES_CHANGED, ());
+    let _ = crate::emit_to_launcher(app, Some(state), crate::serve::SERVES_CHANGED, ());
 }
 
 fn gateway_row(state: &AppState, gateway_id: &str) -> Result<Gateway, String> {
@@ -1811,7 +1813,7 @@ pub(super) async fn resume_gateway_signin<R: tauri::Runtime>(
         label: Some(pat.label.clone()),
         expires_at: (!pat.expires_at.is_empty()).then(|| pat.expires_at.clone()),
     };
-    let _ = app.emit(auth::AUTH_CHANGED, &status);
+    let _ = crate::emit_to_launcher(&app, Some(&state), auth::AUTH_CHANGED, &status);
     if let Err(error) =
         connect_with_pat(&app, &state, &gateway_id, &attempt, &discovery, pat, true).await
     {
@@ -1839,7 +1841,7 @@ pub(super) fn fail_gateway_signin<R: tauri::Runtime>(
         rt.last_error = Some(message.into());
     }
     drop(live);
-    let _ = app.emit(auth::AUTH_ERROR, message);
+    let _ = crate::emit_to_launcher(app, Some(state), auth::AUTH_ERROR, message);
     signal_rows_changed(app, state);
 }
 
@@ -2279,6 +2281,7 @@ pub fn autoconnect_enabled_gateways<R: tauri::Runtime>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use tauri::Emitter;
 
     struct SigninFixture {
         _dir: tempfile::TempDir,

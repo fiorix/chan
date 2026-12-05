@@ -513,6 +513,12 @@ impl ConfigStore {
         self.path.with_file_name("wireguard")
     }
 
+    /// The marker of the one-time WebView cache clean-up, beside this file
+    /// ([`crate::webview_cache`]).
+    pub fn webview_cache_marker(&self) -> PathBuf {
+        self.path.with_file_name("webview-cache-cleared")
+    }
+
     pub fn get(&self) -> io::Result<Config> {
         #[cfg(test)]
         if self.read_failure {
@@ -1489,6 +1495,7 @@ pub(crate) async fn generate_wireguard_key(
     let dir = guard.wireguard_dir();
     let previous = owned_gateway_keys(&dir, gw);
     let generated = crate::wireguard_keys::generate(&dir, id)?;
+    crate::wireguard_keys::exclude_from_backup(&dir);
     gw.wireguard_public_key = Some(generated.public_key.clone());
     gw.wireguard_key_file = Some(generated.path.clone());
     let gw = gw.clone();
@@ -3342,6 +3349,37 @@ mod tests {
         assert!(!selected.exists());
         assert!(conf.exists());
         server.abort();
+    }
+
+    /// A generated key's directory is kept out of device backups.
+    #[test]
+    fn generate_wireguard_key_excludes_the_key_directory_from_backups() {
+        let fake = std::sync::Arc::new(crate::platform::FakePlatform::default());
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::platform::with_test_platform(fake.clone(), || {
+            runtime.block_on(async {
+                let (origin, _server) = discovery_stub(Some(wireguard_entry())).await;
+                let id = "gw-1a2b3c4d";
+                let store = store_with_gateway(home.path(), id, &origin);
+                let manager = crate::gateway::GatewayManager::default();
+                let fabric = crate::wireguard::Fabric::bind().await.unwrap();
+                fabric.set_capability(Ok(()));
+                assert!(manager.fabric.set(fabric).is_ok());
+                assert!(matches!(
+                    generate_wireguard_key(&store, &manager, id).await.unwrap(),
+                    WireguardKeyOutcome::Generated(_)
+                ));
+            })
+        });
+        let dir = home.path().join("desktop").join("wireguard");
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            [format!("exclude-from-backup:{}", dir.display())]
+        );
     }
 
     #[tokio::test]

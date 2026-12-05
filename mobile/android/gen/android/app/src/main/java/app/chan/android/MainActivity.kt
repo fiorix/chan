@@ -19,6 +19,8 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Before super.onCreate, so no WebView exists yet.
+        WebViewCacheCleanup.runOnce(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         ChanAndroidBridge.attach(this)

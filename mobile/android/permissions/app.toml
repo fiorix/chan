@@ -1,5 +1,8 @@
 # The Android app's own commands. The single webview (label main) gets the
-# set in capabilities/android.json; no other capability exists on Android.
+# launcher's set on the launcher's exact loopback origin (the list in
+# capabilities/android.json, which names no remote origin, minted at run time
+# by chan-mobile), and the gateway-window set on an authenticated devserver
+# origin; no other capability exists on Android.
 
 [[permission]]
 identifier = "allow-terminal-background-opacity"

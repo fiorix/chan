@@ -180,6 +180,15 @@ fn emit_recovery_state<R: tauri::Runtime>(
         error,
         replaced,
     );
+    #[cfg(test)]
+    if let Some(tap) = &*state.recovery_event_tap.lock().unwrap() {
+        let _ = tap.send(payload.clone());
+    }
+    // The payload names a gateway and its error. A page it does not affect
+    // ignores it, and must not learn of other gateways from it.
+    if !affects_current_page {
+        return;
+    }
     let _ = tauri::Emitter::emit(app, "mobile-recovery-state", payload);
 }
 
@@ -1264,7 +1273,12 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
                 #[cfg(feature = "diagnostic-log")]
                 let _timing = crate::timing::Span::new("listeners.embedded_restart");
                 server.restart_listener_on_fresh_port().await
-            };
+            }
+            // The launcher's grant follows it to the new origin.
+            .and_then(|()| {
+                crate::runtime_capability::mint_launcher_origin_grant(app, server.addr())
+                    .map(|_| ())
+            });
             match restart {
                 Ok(()) => {
                     let reprobe = {
@@ -1879,8 +1893,21 @@ mod tests {
         }
     }
 
+    /// Every recovery state from now on, emitted or held back: what the
+    /// workers report, whatever page `"main"` shows.
+    fn tap_recovery_events(
+        state: &crate::AppState,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *state.recovery_event_tap.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// The recovery state names a gateway and its error, so it goes only to
+    /// a page it affects: the launcher hears its own listeners' recovery and
+    /// not another gateway's.
     #[tokio::test]
-    async fn concurrent_recovery_events_arrive_in_sequence_order() {
+    async fn recovery_state_reaches_only_a_page_it_affects() {
         use tauri::Listener;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1888,12 +1915,57 @@ mod tests {
             dir.path().join("config.json"),
         )));
         let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
         let app = crate::runtime_capability::tests::mock_mobile_app();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&heard);
         app.listen("mobile-recovery-state", move |event| {
-            let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
-            let _ = tx.send(value["sequence"].as_u64().unwrap());
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
         });
+        emit_recovery_state(
+            app.handle(),
+            &state,
+            RecoveryPhase::Retrying,
+            RecoveryImpact::Gateway("gw-other"),
+            Some("handshake to gw-other failed"),
+            false,
+        );
+        emit_recovery_state(
+            app.handle(),
+            &state,
+            RecoveryPhase::Connecting,
+            RecoveryImpact::CurrentPage,
+            None,
+            false,
+        );
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 1, "only what affects the launcher: {heard:?}");
+        assert_eq!(heard[0]["affectsCurrentPage"], true);
+        assert!(heard[0]["gatewayId"].is_null());
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_events_arrive_in_sequence_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let mut rx = tap_recovery_events(&state);
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let mut tasks = Vec::new();
         for _ in 0..2 {
@@ -1917,7 +1989,10 @@ mod tests {
             task.await.unwrap();
         }
         let received = tokio::time::timeout(Duration::from_secs(2), async {
-            [rx.recv().await.unwrap(), rx.recv().await.unwrap()]
+            [
+                rx.recv().await.unwrap()["sequence"].as_u64().unwrap(),
+                rx.recv().await.unwrap()["sequence"].as_u64().unwrap(),
+            ]
         })
         .await
         .expect("both recovery events arrive");
@@ -2413,8 +2488,6 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_embedded_listener_is_proved_without_replacement() {
-        use tauri::Listener;
-
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
@@ -2434,11 +2507,7 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.listen("mobile-recovery-state", move |event| {
-            let _ =
-                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
-        });
+        let mut events_rx = tap_recovery_events(&state);
         let (first, second) = tokio::join!(
             complete_foreground_resume(app.handle(), &state, None),
             complete_foreground_resume(app.handle(), &state, None),
@@ -2550,7 +2619,6 @@ mod tests {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::Ordering;
-        use tauri::Listener;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
@@ -2612,11 +2680,7 @@ mod tests {
         let home = mobile_launcher_url(&state).unwrap();
         let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
         app.manage(Arc::clone(&state));
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-        app.listen("mobile-recovery-state", move |event| {
-            let _ =
-                events_tx.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
-        });
+        let mut events_rx = tap_recovery_events(&state);
         suspend_mobile(app.handle()).unwrap();
         let ticket = foreground_resume_ticket(app.handle()).unwrap();
         assert_eq!(
@@ -3329,6 +3393,14 @@ mod tests {
         let new_home = mobile_launcher_url(&state).unwrap();
         assert_eq!(main.url().unwrap(), new_home);
         assert_ne!(new_home, home);
+        assert_eq!(
+            crate::runtime_capability::mint_launcher_origin_grant(
+                app.handle(),
+                state.embedded().unwrap().addr()
+            ),
+            Ok(false),
+            "the fresh port's origin was not granted the launcher's commands"
+        );
         assert!(state.embedded().unwrap().probe_listener().await.unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client

@@ -23,7 +23,8 @@ tauri-build = { workspace = true, features = ["config-json5"] }
 
 [dependencies]
 chan-mobile = { workspace = true }
-tauri = { workspace = true, features = ["devtools"] }
+# No `devtools`, as in chan-mobile: release builds are not inspectable.
+tauri = { workspace = true }
 # Tauri's ACL generator discovers plugin permission manifests only from
 # direct dependencies of each platform crate, even when chan-mobile owns use.
 tauri-plugin-opener = { workspace = true }
@@ -36,7 +37,7 @@ url = { workspace = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSHTTPCookie", "NSEnumerator", "NSError", "NSNotification", "NSProcessInfo", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSDictionary", "NSHTTPCookie", "NSEnumerator", "NSError", "NSNotification", "NSProcessInfo", "NSSet", "NSString", "NSURL", "NSValue"] }
 block2 = "0.6"
 
 [dev-dependencies]

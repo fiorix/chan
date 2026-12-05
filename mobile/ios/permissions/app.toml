@@ -1,5 +1,8 @@
 # The iOS app's own commands. The single webview (label main) gets the
-# set in capabilities/ios.json; no other capability exists on iOS.
+# launcher's set on the launcher's exact loopback origin (the list in
+# capabilities/ios.json, which names no remote origin, minted at run time
+# by chan-mobile), and the gateway-window set on an authenticated devserver
+# origin; no other capability exists on iOS.
 
 [[permission]]
 identifier = "allow-terminal-background-opacity"

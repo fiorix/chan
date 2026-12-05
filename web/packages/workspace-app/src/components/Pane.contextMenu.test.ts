@@ -173,6 +173,18 @@ describe("the pane menu's rows and chords", () => {
     expect(rows()[0]).toEqual(["Command launcher", "Cmd+Shift+K"]);
   });
 
+  test.each([
+    ["iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"],
+    ["Android", "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36"],
+  ])("the %s app lists no Open Inspector, which it cannot open", async (_phone, agent) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(agent);
+    tauri.__TAURI_INTERNALS__ = { invoke: vi.fn(async () => undefined) };
+    const target = await renderPane(emptyPane());
+    rightClick(target.querySelector(".placeholder")!);
+    await tick();
+    expect(rows().map(([label]) => label)).toEqual(["Command launcher", "Reload window"]);
+  });
+
   test("Open Inspector asks the desktop to open its inspector", async () => {
     const invoke = onPlatform("linux", true);
     const target = await renderPane(emptyPane());

@@ -783,15 +783,10 @@ export function validateCapabilitiesParity(androidCapJson, iosCapJson) {
         "capabilities/android.json must match capabilities/ios.json across every field except $schema, identifier, and description",
     );
     assert.deepEqual(androidCapJson.windows, ["main"], 'capabilities/android.json windows must be ["main"]');
-    const androidUrls = sortedCopy(androidCapJson.remote?.urls ?? []);
-    assert.deepEqual(
-        androidUrls,
-        ["http://127.0.0.1:*", "http://localhost:*"],
-        "capabilities/android.json remote.urls must permit loopback only",
-    );
-    assert.ok(
-        !androidUrls.some((u) => u.startsWith("https://") || u.includes("*://")),
-        "capabilities/android.json must not include wildcard remote URLs",
+    assert.equal(
+        androidCapJson.remote,
+        undefined,
+        "capabilities/android.json must name no remote origin: the launcher's exact origin is granted at run time",
     );
     assert.ok(
         !androidCapJson.permissions.includes("allow-gateway-csrf-token"),
@@ -1068,7 +1063,6 @@ export function writeFixtureRepo(destDir, { fault = null, iosSourceRepo = defaul
         $schema: "../gen/schemas/android-schema.json",
         identifier: "android",
         description: "Fixture Android single-webview capability.",
-        remote: { urls: [...iosCap.remote.urls] },
         windows: [...iosCap.windows],
         permissions: [...iosCap.permissions],
     };
@@ -1323,7 +1317,7 @@ dependencies {
             );
             break;
         case "cap-wildcard-remote":
-            androidCap.remote.urls.push("https://*");
+            androidCap.remote = { urls: ["https://*"] };
             break;
         case "cap-leaks-csrf":
             androidCap.permissions.push("allow-gateway-csrf-token");
@@ -1807,7 +1801,7 @@ export function runMatrix({ repoRoot = defaultRepoRoot, selectedTier = "all", pr
             const androidCap = JSON.parse(readTarget("mobile/android/capabilities/android.json"));
             const iosCap = JSON.parse(readTarget("mobile/ios/capabilities/ios.json"));
             validateCapabilitiesParity(androidCap, iosCap);
-            return "capabilities/ holds only android.json and excludes remote-only commands and wildcard remote URLs";
+            return "capabilities/ holds only android.json and excludes remote-only commands and any remote origin";
         });
 
         // Protocol & oracle negative checks (18)

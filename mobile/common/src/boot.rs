@@ -65,6 +65,8 @@ pub fn run(
                 .platform
                 .set(platform)
                 .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
+            let key_dir = state_for_setup.store.lock().unwrap().wireguard_dir();
+            crate::wireguard_keys::exclude_from_backup(&key_dir);
             let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind_for_mobile())
                 .map_err(std::io::Error::other)?;
             let prepared = {
@@ -116,6 +118,16 @@ pub fn run(
                     .map_err(std::io::Error::other)?;
             if state_for_setup.embedded.set(server).is_err() {
                 tracing::warn!("embedded local server initialized more than once");
+            }
+            // The launcher's commands go to its exact origin alone; no static
+            // capability names a loopback port.
+            if let Some(embedded) = state_for_setup.embedded() {
+                if let Err(error) = crate::runtime_capability::mint_launcher_origin_grant(
+                    app.handle(),
+                    embedded.addr(),
+                ) {
+                    tracing::error!(%error, "the launcher's origin was not granted its commands");
+                }
             }
             // Install the connected-devserver feed source so the launcher
             // merges remote windows + workspaces, mirroring desktop setup.
@@ -204,9 +216,20 @@ pub fn run(
                     tracing::warn!(%error, "mobile listeners are not proved at boot");
                 }
             }
-            let url = boot_page_url(&state_for_setup).map_err(std::io::Error::other)?;
+            // A pending WebView cache clean-up holds main on a native page:
+            // the launcher opens only once the clear is done.
+            let clear_cache = crate::webview_cache::clear_pending(
+                &state_for_setup,
+                state_for_setup.platform().map_err(std::io::Error::other)?,
+            );
+            let url = if clear_cache {
+                crate::webview_cache::starting_url()
+            } else {
+                boot_page_url(&state_for_setup).map_err(std::io::Error::other)?
+            };
+            let (build_url, native_page) = main_build_target(&url);
             let builder =
-                WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
+                WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
                     .title("Chan");
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
@@ -216,8 +239,11 @@ pub fn run(
             // height: build the webview with no accessory view at all.
             #[cfg(target_os = "ios")]
             let builder = builder.with_input_accessory_view_builder(|_| None);
-            builder.build()?;
-            let unavailable = url.scheme() == "data";
+            let main = builder.build()?;
+            if let Some(page) = native_page {
+                main.navigate(page)?;
+            }
+            let unavailable = !clear_cache && url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
             if unavailable {
                 crate::mobile_auth::schedule_listener_recovery(app.handle());
@@ -257,6 +283,13 @@ pub fn run(
                     rx,
                 ));
             }
+            if clear_cache {
+                crate::webview_cache::start_clear(
+                    app.handle(),
+                    state_for_setup.platform().map_err(std::io::Error::other)?,
+                    crate::webview_cache::CLEAR_TIMEOUT,
+                );
+            }
             Ok(())
         })
         .invoke_handler(crate::app_invoke_handler())
@@ -265,6 +298,40 @@ pub fn run(
     app.run(|_app, _event| {
         // The platform owns process lifecycle and foreground delivery.
     });
+}
+
+/// What `"main"` is built on, and the native page it then navigates to, for
+/// boot's first page `url`. Tauri builds no webview on a `data:` URL without
+/// its `webview-data-url` feature, and navigates to one, so a native page
+/// is opened by building `"main"` blank and navigating there.
+fn main_build_target(url: &url::Url) -> (url::Url, Option<url::Url>) {
+    if url.scheme() == "data" {
+        let blank = "about:blank".parse().expect("about:blank parses");
+        (blank, Some(url.clone()))
+    } else {
+        (url.clone(), None)
+    }
+}
+
+/// Open on `"main"` what boot opens once the WebView cache clean-up is done
+/// ([`crate::webview_cache`]): the launcher, or the native Computers page and
+/// the listener recovery while the listeners are not proved.
+pub(crate) fn open_main_after_clear<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    main: &tauri::WebviewWindow<R>,
+) {
+    match boot_page_url(state) {
+        Ok(url) if url.scheme() != "data" => {
+            if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(main, state) {
+                tracing::warn!(%error, "opening the launcher after the cache clean-up failed");
+            }
+        }
+        _ => {
+            crate::show_computers_unavailable(main, state);
+            crate::mobile_auth::schedule_listener_recovery(app);
+        }
+    }
 }
 
 fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
@@ -307,6 +374,125 @@ mod tests {
                 "\n            crate::on_main_page_load(webview, payload.event(), payload.url());\n        })\n        "
             ),
             "the hook ends by running the page hooks for every event: {hook}"
+        );
+    }
+
+    /// Boot grants the launcher's commands to the embedded server's origin
+    /// once it is bound and before the listeners are proved and the main
+    /// webview is built. The mock runtime cannot run boot, so the order is
+    /// pinned on the source.
+    #[test]
+    fn boot_grants_the_launchers_origin_before_any_page() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let start = setup
+            .find("EmbeddedServer::start(")
+            .expect("boot starts the server");
+        let grant = setup
+            .find("runtime_capability::mint_launcher_origin_grant(")
+            .expect("boot grants the launcher's origin");
+        let prove = setup
+            .find("restart_listeners(")
+            .expect("boot proves the listeners");
+        let main = setup
+            .find("WebviewWindowBuilder::new(")
+            .expect("boot builds main");
+        assert!(start < grant && grant < prove && prove < main);
+    }
+
+    /// Boot keeps the WireGuard key directory out of device backups at each
+    /// start, once the platform is installed, which also covers keys an
+    /// older build wrote. The mock runtime cannot run boot, so the call is
+    /// pinned on the source.
+    #[test]
+    fn boot_excludes_the_key_directory_from_backups_at_each_start() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let install = setup
+            .find("crate::platform::install_global(")
+            .expect("boot installs the platform");
+        let exclude = setup
+            .find("crate::wireguard_keys::exclude_from_backup(")
+            .expect("boot excludes the key directory from backups");
+        assert!(install < exclude);
+    }
+
+    /// Tauri builds no webview on a `data:` URL without its
+    /// `webview-data-url` feature: the build fails, and boot with it. So boot,
+    /// which opens the native Computers page while the listeners are not
+    /// proved, builds `"main"` blank and then navigates it there. The mock
+    /// runtime cannot run boot, so the order is pinned on the source.
+    #[test]
+    fn boot_builds_main_blank_for_a_native_page() {
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let refused = WebviewWindowBuilder::new(
+            &app,
+            "refused",
+            WebviewUrl::External(crate::computers_unavailable_url()),
+        )
+        .build();
+        assert!(
+            refused.is_err(),
+            "Tauri builds on a data: URL now; the blank build can go"
+        );
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let target = setup
+            .find("let (build_url, native_page) = main_build_target(&url);")
+            .expect("boot picks what main is built on");
+        let build = setup
+            .find("WebviewUrl::External(build_url)")
+            .expect("main is built on it");
+        let built = setup
+            .find("let main = builder.build()?;")
+            .expect("boot keeps the window it built");
+        let navigate = setup
+            .find("main.navigate(page)?;")
+            .expect("then navigates it to the native page");
+        assert!(target < build && build < built && built < navigate);
+    }
+
+    /// Only a native page is built blank, and the blank window then shows it.
+    #[test]
+    fn main_is_built_blank_only_for_a_native_page() {
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let page = crate::computers_unavailable_url();
+        let (build_url, native_page) = main_build_target(&page);
+        assert_eq!(build_url.as_str(), "about:blank");
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(build_url))
+            .build()
+            .expect("a blank main builds");
+        main.navigate(native_page.expect("then the native page"))
+            .unwrap();
+        assert_eq!(main.url().unwrap(), page);
+        let launcher: url::Url = "http://127.0.0.1:8471/?t=tok".parse().unwrap();
+        assert_eq!(main_build_target(&launcher), (launcher.clone(), None));
+    }
+
+    /// While the one-time WebView cache clean-up is pending, boot builds
+    /// main on the native starting page, leaves the listener recovery to the
+    /// clean-up's end, and starts the clear only after its setup is done.
+    /// The mock runtime cannot run boot, so the order is pinned on the source.
+    #[test]
+    fn boot_holds_the_launcher_until_the_cache_clean_up() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let pending = setup
+            .find("let clear_cache = crate::webview_cache::clear_pending(\n                &state_for_setup,")
+            .expect("boot asks whether the clean-up is pending");
+        let page = setup
+            .find("crate::webview_cache::starting_url()")
+            .expect("boot opens the starting page while it is");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let recovery = setup
+            .find("let unavailable = !clear_cache && url.scheme() == \"data\";")
+            .expect("the clean-up's end, not boot, schedules recovery");
+        let clear = setup
+            .find("if clear_cache {\n                crate::webview_cache::start_clear(")
+            .expect("boot starts the clear when it is pending");
+        let end = setup.rfind("Ok(())").unwrap();
+        assert!(
+            pending < page && page < main && main < recovery && recovery < clear && clear < end
         );
     }
 

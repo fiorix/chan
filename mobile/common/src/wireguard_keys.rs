@@ -5,8 +5,9 @@
 //! `wireguard` directory (base64 and a newline), the public half on
 //! the gateway row, where the launcher shows it and a sign-in sends
 //! it. The directory is owner-only (0700) and so is each file (0600)
-//! on Unix. The private key never reaches the config, a log, the
-//! projection, or a request.
+//! on Unix, and is kept out of device backups ([`exclude_from_backup`]).
+//! The private key never reaches the config, a log, the projection, or a
+//! request.
 //!
 //! This module owns key-file storage and ingress validation. The mobile
 //! fabric builds runtime tunnels from the separately persisted parameters.
@@ -33,6 +34,28 @@ pub fn key_path(dir: &Path, gateway_id: &str) -> PathBuf {
 #[cfg(test)]
 pub fn conf_path(dir: &Path, gateway_id: &str) -> PathBuf {
     dir.join(format!("{gateway_id}.conf"))
+}
+
+/// Keep the key directory, and every key in it, out of device backups:
+/// after each generated key and once at each start, which also covers keys
+/// an older build wrote. A failure is logged and changes nothing else: the
+/// keys stay owner-only files either way.
+pub(crate) fn exclude_from_backup(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let excluded = platform_exclude_from_backup(dir);
+    if let Err(error) = excluded {
+        tracing::warn!(%error, "the WireGuard key directory is not excluded from backups");
+    }
+}
+
+fn platform_exclude_from_backup(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.exclude_from_backup(dir);
+    }
+    crate::platform::global()?.exclude_from_backup(dir)
 }
 
 pub(crate) const FRESH_KEY_REQUIRED: &str =
@@ -207,11 +230,22 @@ pub(crate) fn remove_owned(dir: &Path, id: &str, owned: &GeneratedKey) -> Result
 pub(crate) fn read_key_file(
     path: &std::path::Path,
 ) -> Result<chan_wireguard::x25519::StaticSecret, String> {
+    // A backup leaves the key directory out, so a restored phone has the
+    // config and no key.
+    let read_error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!(
+                "WireGuard: no key at {} (a backup leaves the key out, so a restored phone has none); generate one again and sign in",
+                path.display()
+            )
+        } else {
+            format!("WireGuard: reading {}: {e}", path.display())
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)
-            .map_err(|e| format!("WireGuard: reading {}: {e}", path.display()))?;
+        let metadata = std::fs::metadata(path).map_err(read_error)?;
         if metadata.permissions().mode() & 0o077 != 0 {
             return Err(format!("WireGuard: {} must be owner-only", path.display()));
         }
@@ -222,8 +256,7 @@ pub(crate) fn read_key_file(
             path.display()
         )
     };
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("WireGuard: reading {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(read_error)?;
     let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(text.trim_end_matches('\n'))
         .ok()
@@ -515,6 +548,18 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backup leaves the key out, so a phone restored from one has the
+    /// config without it: the row names the fix, not a missing file.
+    #[test]
+    fn a_missing_key_file_names_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_key_file(&dir.path().join("gw-1.key"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.contains("generate one again and sign in"), "{error}");
+        assert!(error.contains("backup"), "{error}");
+    }
 
     fn offered() -> WireguardDiscovery {
         WireguardDiscovery {

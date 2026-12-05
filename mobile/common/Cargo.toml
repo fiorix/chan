@@ -26,7 +26,9 @@ chan-server = { workspace = true, default-features = false }
 # axum; matches the chan-server version set.
 axum = { workspace = true }
 # The app builder and IPC surface; platform crates generate their contexts.
-tauri = { workspace = true, features = ["devtools"] }
+# No `devtools`: a release build offers no WebView inspection, while a
+# debug build keeps it (pinned by lib.rs's no_phone_build_asks_tauri_for_devtools).
+tauri = { workspace = true }
 tauri-plugin-opener = { workspace = true }
 
 serde = { workspace = true }
