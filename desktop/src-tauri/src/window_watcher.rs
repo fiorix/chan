@@ -81,6 +81,24 @@ struct PendingDelete {
     phase: PendingDeletePhase,
 }
 
+impl PendingDelete {
+    fn new(devserver_id: &str, record: &WindowRecord, phase: PendingDeletePhase) -> Self {
+        let window_name = crate::serve::library_window_title(record);
+        Self {
+            devserver_id: devserver_id.to_string(),
+            label: native_label(record),
+            window_id: record.window_id.clone(),
+            window_name: if window_name.trim().is_empty() {
+                record.window_id.clone()
+            } else {
+                window_name
+            },
+            attempts: 0,
+            phase,
+        }
+    }
+}
+
 /// Process-local close intents whose remote registry DELETE has not yet been
 /// confirmed by an authoritative feed snapshot. Pending labels stay suppressed
 /// from the native surface in every phase, including after the retry budget is
@@ -98,24 +116,23 @@ impl PendingDeleteState {
     /// composed from the record's fields rather than read from its title,
     /// which a devserver of another release sends in another form.
     pub fn queue(&self, devserver_id: &str, record: &WindowRecord) {
-        let label = native_label(record);
-        let window_name = crate::serve::library_window_title(record);
-        let window_name = if window_name.trim().is_empty() {
-            record.window_id.clone()
-        } else {
-            window_name
-        };
         self.entries
             .lock()
             .unwrap()
-            .entry(label.clone())
-            .or_insert_with(|| PendingDelete {
-                devserver_id: devserver_id.to_string(),
-                label,
-                window_id: record.window_id.clone(),
-                window_name,
-                attempts: 0,
-                phase: PendingDeletePhase::Ready,
+            .entry(native_label(record))
+            .or_insert_with(|| PendingDelete::new(devserver_id, record, PendingDeletePhase::Ready));
+    }
+
+    /// Suppress an already accepted remote close until its feed omits the row.
+    /// Publish Landed directly so a reconnect cannot retry a successful close.
+    pub fn record_landed(&self, devserver_id: &str, record: &WindowRecord) {
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(native_label(record))
+            .and_modify(|entry| entry.phase = PendingDeletePhase::Landed)
+            .or_insert_with(|| {
+                PendingDelete::new(devserver_id, record, PendingDeletePhase::Landed)
             });
     }
 
@@ -992,6 +1009,196 @@ mod tests {
             &still_open,
         );
         assert_eq!(*still_open.closed.borrow(), vec!["lib-test::w-1"]);
+    }
+
+    async fn check_synchronous_remote_close(terminal_exit: bool, status: axum::http::StatusCode) {
+        use axum::http::{Method, StatusCode, Uri};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let router = axum::Router::new().fallback(axum::routing::any(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    sent.send((method, uri, body)).unwrap();
+                    status
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::with_store(Arc::new(Mutex::new(
+            crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+        )));
+        let devserver_id = "devserver-1";
+        state.devservers.set(
+            devserver_id.into(),
+            crate::devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port,
+                token: "test-token".into(),
+                name: "test".into(),
+                gateway: None,
+            },
+        );
+        let pending = &state.pending_window_deletes;
+        let view = Arc::new(WatcherViewState::with_pending_deletes(Arc::clone(pending)));
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(devserver_id.into(), Arc::clone(&view));
+        let kind = if terminal_exit {
+            WindowKind::Terminal
+        } else {
+            WindowKind::Workspace
+        };
+        let record = rec("lib-remote", "w-closed", kind);
+        let label = native_label(&record);
+        let snapshot = std::slice::from_ref(&record);
+        let claim = chan_server::NativeTerminalClaim {
+            native_window: "native-surface".into(),
+            active: None,
+            pending: Some(chan_server::NativeTerminalExit {
+                session: "exited-shell".into(),
+                generation: 7,
+            }),
+            kept: false,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::native_close::close_remote_window(
+                &state,
+                devserver_id,
+                &record,
+                terminal_exit.then_some(&claim),
+            ),
+        )
+        .await
+        .expect("remote close response");
+        server.abort();
+        let (method, uri, body) = requests.try_recv().expect("owning request was sent");
+        assert!(requests.try_recv().is_err(), "one owning request only");
+        if terminal_exit {
+            assert_eq!(method, Method::POST);
+            assert_eq!(uri.path(), "/api/library/windows/w-closed/terminal-exit");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"library_id": record.library_id, "claim": claim, "keep": false})
+            );
+        } else {
+            assert_eq!(method, Method::DELETE);
+            assert_eq!(uri.path(), "/api/library/windows/w-closed");
+        }
+        if !status.is_success() {
+            if status == StatusCode::CONFLICT && terminal_exit {
+                assert!(!result.unwrap(), "an old exit answer must be stale");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "failed closes must remain retryable by the user"
+                );
+            }
+            assert!(!pending.contains(&label));
+            assert!(!view.is_buried(&label));
+            let surface = FakeSurface::with(&[]);
+            reconcile(
+                &record.library_id,
+                snapshot,
+                &view.suppressed_snapshot(),
+                &surface,
+            );
+            assert_eq!(*surface.opened.borrow(), vec![label]);
+            return;
+        }
+        assert!(result.unwrap());
+        pending.settle_snapshot(devserver_id, snapshot);
+        // A watcher replacement loses its old burial but shares the pending close.
+        let replacement = WatcherViewState::with_pending_deletes(Arc::clone(pending));
+        let surface = FakeSurface::with(&[]);
+        reconcile(
+            &record.library_id,
+            snapshot,
+            &replacement.suppressed_snapshot(),
+            &surface,
+        );
+        assert!(
+            surface.opened.borrow().is_empty(),
+            "a replacement watcher must not reopen the closed row"
+        );
+        assert!(
+            pending.contains(&label),
+            "stale full frames cannot settle a close"
+        );
+        assert!(
+            pending.begin(&label).is_none(),
+            "accepted closes must not DELETE again"
+        );
+        assert!(
+            pending.begin_for_devserver(devserver_id).is_empty(),
+            "reconnect must not retry an accepted close"
+        );
+
+        // Feed wiring settles absence before publishing the new snapshot. A
+        // reconcile holding the previous snapshot must still see view burial.
+        pending.settle_snapshot(devserver_id, &[]);
+        assert!(
+            !pending.contains(&label),
+            "authoritative absence settles the close"
+        );
+        reconcile(
+            &record.library_id,
+            snapshot,
+            &view.suppressed_snapshot(),
+            &surface,
+        );
+        assert!(
+            surface.opened.borrow().is_empty(),
+            "the old watcher snapshot must stay suppressed after settlement"
+        );
+        let still_open = FakeSurface::with(&[&label]);
+        reconcile(
+            &record.library_id,
+            snapshot,
+            &view.suppressed_snapshot(),
+            &still_open,
+        );
+        assert_eq!(*still_open.closed.borrow(), vec![label]);
+        assert!(pending.begin_for_devserver(devserver_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn synchronous_remote_terminal_exit_close_stays_closed_until_feed_settlement() {
+        check_synchronous_remote_close(true, axum::http::StatusCode::NO_CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn synchronous_remote_last_workspace_close_stays_closed_until_feed_settlement() {
+        check_synchronous_remote_close(false, axum::http::StatusCode::NO_CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn synchronous_remote_refused_closes_do_not_suppress_the_window() {
+        check_synchronous_remote_close(true, axum::http::StatusCode::CONFLICT).await;
+        check_synchronous_remote_close(true, axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+        check_synchronous_remote_close(false, axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[test]
+    fn a_landed_close_cannot_be_retried_by_an_older_pending_attempt() {
+        for in_flight in [false, true] {
+            let pending = PendingDeleteState::default();
+            let record = rec("lib-remote", "w-closed", WindowKind::Workspace);
+            let label = native_label(&record);
+            pending.queue("devserver-1", &record);
+            if in_flight {
+                assert!(pending.begin(&label).is_some());
+            }
+            pending.record_landed("devserver-1", &record);
+            assert!(pending.finish(&label, false).is_none());
+            assert!(pending.begin_for_devserver("devserver-1").is_empty());
+        }
     }
 
     #[test]

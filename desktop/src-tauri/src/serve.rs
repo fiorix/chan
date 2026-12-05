@@ -1308,19 +1308,10 @@ pub(crate) fn requested_initial_focus(state: &AppState, library_id: &str, window
         .is_none_or(|embedded| embedded.requests_initial_focus(window_id))
 }
 
-/// The OS close (red) button on a live SPA
-/// window PROMPTS before acting: hold the close and eval an
-/// `app.window.confirmClose` into the still-alive webview,
-/// where the SPA shows a Hide / Close / Cancel overlay and
-/// calls back (`hide_window_from_close_confirm` for Hide,
-/// `request_close_window` for Close). No bury happens here
-/// until the SPA decides. With no live SPA to ask, a control
-/// terminal still connecting REAL-closes with no prompt, and a
-/// devserver window still on the pre-SPA connecting screen is
-/// hidden with no prompt, as `request_close_window` hides it.
-/// Programmatic closes (the SPA's empty-window cascade,
-/// workspace-off teardown) call `destroy()`
-/// and never reach this handler.
+/// Hold the OS close request while a live SPA asks its close question. A page
+/// without the SPA uses the native last-window decision before closing or
+/// hiding. The separate default-terminal window retains its process-owned close.
+/// Confirmed closes and owner teardown call `destroy()` and bypass this handler.
 fn on_close_requested(
     app: &AppHandle,
     label: &str,
@@ -1411,9 +1402,9 @@ fn on_close_requested(
     let _ = window.eval(CONFIRM_CLOSE_DISPATCH_JS);
 }
 
-/// Single cleanup point for EVERY destroy path: the
-/// real-close branch in `on_close_requested`, the SPA cascade destroy,
-/// workspace teardown, and app exit. Forgets the window's privacy title,
+/// Cleanup for every destroy path: the separate default-terminal window,
+/// confirmed native-window closes, owner teardown, and app exit. Forgets the
+/// window's privacy title,
 /// drops the zoom entry and the title bar mode, and clears a buried registry
 /// entry only when no watcher burial or pending hide keeps it in the hidden
 /// windows.

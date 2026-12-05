@@ -243,24 +243,28 @@ pub(crate) async fn answer(
                 .devserver_feed
                 .record_for_native_label(&label)
                 .ok_or("window owner changed")?;
-            let conn = state
-                .devservers
-                .get(&devserver_id)
-                .ok_or("window owner disconnected")?;
             let snapshot = state.devserver_feed.native_terminal_snapshot(&record)?;
-            let applied =
-                crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, !close)
-                    .await?;
-            if applied && !close {
-                let mut kept = exit.clone();
-                kept.kept = true;
-                // The server accepted Keep for this exact exit. A new feed
-                // incarnation still wins if it arrived while HTTP answered.
-                state
-                    .devserver_feed
-                    .set_native_terminal(&snapshot, &record, Some(kept))?;
+            if close {
+                close_remote_window(&state, &devserver_id, &record, Some(&exit)).await?
+            } else {
+                let conn = state
+                    .devservers
+                    .get(&devserver_id)
+                    .ok_or("window owner disconnected")?;
+                let applied =
+                    crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, true)
+                        .await?;
+                if applied {
+                    let mut kept = exit.clone();
+                    kept.kept = true;
+                    // The server accepted Keep for this exact exit. A new feed
+                    // incarnation still wins if it arrived while HTTP answered.
+                    state
+                        .devserver_feed
+                        .set_native_terminal(&snapshot, &record, Some(kept))?;
+                }
+                applied
             }
-            applied
         };
         if !applied {
             return Ok(Answer::Stale);
@@ -307,11 +311,7 @@ pub(crate) async fn answer(
             .devserver_feed
             .record_for_native_label(&label)
             .ok_or("window owner changed")?;
-        let conn = state
-            .devservers
-            .get(&devserver_id)
-            .ok_or("window owner disconnected")?;
-        crate::devserver::discard_library_window(&conn, &record.window_id).await?;
+        close_remote_window(&state, &devserver_id, &record, None).await?;
         window.destroy().map_err(|error| error.to_string())?;
         quit_after_close(&app);
         return Ok(Answer::Closed);
@@ -323,6 +323,40 @@ pub(crate) async fn answer(
         quit_after_close(&app);
     }
     Ok(Answer::Closed)
+}
+
+pub(super) async fn close_remote_window(
+    state: &AppState,
+    devserver_id: &str,
+    record: &chan_server::WindowRecord,
+    exit: Option<&chan_server::NativeTerminalClaim>,
+) -> Result<bool, String> {
+    let conn = state
+        .devservers
+        .get(devserver_id)
+        .ok_or("window owner disconnected")?;
+    if let Some(exit) = exit {
+        if !crate::devserver::answer_native_terminal_exit(&conn, record, exit, false).await? {
+            return Ok(false);
+        }
+    } else {
+        crate::devserver::discard_library_window(&conn, &record.window_id).await?;
+    }
+    // Bury before recording the landed close: feed settlement removes pending
+    // deletes before publishing its new snapshot. The current view must still
+    // suppress its old snapshot after that removal, including during shutdown.
+    if let Some(view) = state
+        .devserver_watcher_views
+        .lock()
+        .unwrap()
+        .get(devserver_id)
+    {
+        view.bury(&crate::window_watcher::native_label(record));
+    }
+    state
+        .pending_window_deletes
+        .record_landed(devserver_id, record);
+    Ok(true)
 }
 
 fn quit_after_close(app: &AppHandle) {
