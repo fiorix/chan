@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chan_revtunnel::client::{ClientConfig, TunnelHandle};
+use chan_revtunnel::client::{ClientConfig, ControlError, TunnelHandle};
 use chan_revtunnel::wire::{
     ControlFrame, CONN_PATH, CONTROL_PATH, HALF_CLOSE_MARKER, MAX_DATA_FRAME_BYTES,
 };
@@ -781,6 +781,34 @@ impl TunnelRig {
         .await
     }
 
+    /// A second app's refusal of the tunnel, as the phone apps send one.
+    async fn refuse_as_a_second_app(&self, trigger: &TriggerFrame) -> Result<(), ControlError> {
+        let spec = TunnelSpec {
+            proto: Proto::Tcp,
+            bind_addr: trigger.bind_addr.parse().unwrap(),
+            desktop_port: trigger.desktop_port,
+            devserver_port: trigger.devserver_port,
+        };
+        within(
+            "second app refusal",
+            chan_revtunnel::client::refuse(
+                ClientConfig {
+                    base_ws_url: format!("ws://{}", self.addr),
+                    bearer: Some(self.token.clone()),
+                    cookie: None,
+                    origin: None,
+                    tunnel_id: trigger.tunnel_id.clone(),
+                    spec,
+                    half_close: false,
+                    connector: None,
+                    transport: None,
+                },
+                "a second app's refusal",
+            ),
+        )
+        .await
+    }
+
     async fn open_raw_desktop(
         &self,
         trigger: &TriggerFrame,
@@ -1393,6 +1421,42 @@ async fn tunnel_round_trips_tcp_both_ways_for_concurrent_connections() {
     // client task winds down without being told anything else.
     drop(cs);
     within("desktop client teardown on cs exit", handle.wait()).await;
+}
+
+/// The devserver's answers a phone app reads to leave a tunnel alone: a
+/// second app's dial of a held tunnel is taken, and one after the tunnel
+/// ended is ended. Neither reaches `cs`, which still reports the first app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_apps_dial_reads_the_tunnel_as_taken_then_ended() {
+    let rig = TunnelRig::new().await;
+    let mut spa = rig.connect_window_ws().await;
+    let echo = EchoServer::bind(0).await.expect("bind echo server");
+    let mut cs = rig
+        .open_cs_tunnel(Proto::Tcp, "127.0.0.1", 0, echo.port)
+        .await;
+    let trigger = next_tunnel_open(&mut spa).await;
+    let handle = rig.open_desktop(&trigger).await;
+    let ack = cs.expect_ok("tunnel ready ack").await;
+    assert!(ack.contains(&handle.bound.to_string()), "{ack:?}");
+    assert_eq!(
+        rig.refuse_as_a_second_app(&trigger).await,
+        Err(ControlError::Taken)
+    );
+    let mut conn = connect_and_echo(handle.bound, b"still served").await;
+    echo_round(&mut conn, b"after the refusal").await;
+    drop(conn);
+    drop(cs);
+    within("desktop client teardown on cs exit", handle.wait()).await;
+    within("the tunnel's registration ends", async {
+        loop {
+            match rig.refuse_as_a_second_app(&trigger).await {
+                Err(ControlError::Ended) => break,
+                Err(ControlError::Taken) => tokio::time::sleep(Duration::from_millis(20)).await,
+                other => panic!("after cs exits: {other:?}"),
+            }
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

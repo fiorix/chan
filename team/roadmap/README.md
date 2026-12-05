@@ -61,6 +61,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [resume7577]: v0.138.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
 [phonerefresh]: v0.138.0/a-page-on-the-phone-apps-cannot-be-refreshed.md
 [phonetunnel]: v0.138.0/cs-tunnel-does-not-reach-the-phone-apps.md
+[phonetunnelgw]: v0.138.0/cs-tunnel-through-a-gateway-on-the-phones.md
 [phonerefreshcall]: v0.138.0/the-phone-apps-do-not-call-the-tunnel-refresh-after-a-wake.md
 [phonehardening]: v0.138.0/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md
 [portalwebview]: v0.138.0/the-portals-older-android-webview-cannot-run-workspace-pages.md
@@ -108,7 +109,8 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [phones cannot refresh a page][phonerefresh] | built | simulator reading |
-| [`cs tunnel` on the phones][phonetunnel] | part built | decision 25, device reading |
+| [`cs tunnel` on the phones][phonetunnel] | part built | device reading |
+| [`cs tunnel` via a gateway][phonetunnelgw] | not started | design |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phones skip the tunnel refresh][phonerefreshcall] | built, unmeasured | measure |
 | [phone release-build hardening][phonehardening] | part built | credential, device reading |

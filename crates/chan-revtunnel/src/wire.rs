@@ -8,9 +8,12 @@
 //!
 //! 1. TRIGGER (fire-and-forget). The control-socket handler pushes a
 //!    `tunnel_open` window_command to the terminal's own window over the
-//!    tenant `/ws`. Addressing the window is also how the desktop is chosen:
-//!    the window's webview belongs to exactly one desktop process, so no
-//!    separate desktop-selection rule is needed.
+//!    tenant `/ws`. Addressing the window is also how the app is chosen:
+//!    every app showing the window (the one desktop process whose webview it
+//!    is, and any phone app showing it) gets the trigger, and the first to
+//!    dial the control socket back takes the tunnel; a later dial is answered
+//!    409, and one after the tunnel has ended 404. The phone apps wait before
+//!    they answer, so a desktop showing the window normally answers first.
 //! 2. CONTROL (one WebSocket per tunnel, desktop-dialed). Its first frame is
 //!    the acknowledgement `cs` is blocked on: [`ControlFrame::Ready`] with the
 //!    bound address, or [`ControlFrame::Failed`] with the reason. Afterwards

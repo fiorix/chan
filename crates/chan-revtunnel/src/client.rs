@@ -88,7 +88,9 @@ pub struct ClientConfig {
     pub base_ws_url: String,
     /// `Authorization: Bearer` value for a directly attached devserver.
     pub bearer: Option<String>,
-    /// `Cookie` value for a gateway-attached devserver.
+    /// `Cookie` value for a gateway-attached devserver, and set only for one:
+    /// a dial with no cookie is a direct one, the only kind whose 409 or 404
+    /// [`refuse`] and [`adopt`] read as the devserver's own answer.
     pub cookie: Option<String>,
     /// `Origin`, required by the gateway on cookie-authenticated upgrades.
     pub origin: Option<String>,
@@ -133,11 +135,58 @@ impl TunnelHandle {
     }
 }
 
+/// Why a dial of a tunnel's control socket, or what follows it, failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// A directly attached devserver answered the dial with 409: the tunnel's
+    /// control socket is already attached, by another app or by an earlier
+    /// answer of this one.
+    Taken,
+    /// A directly attached devserver answered the dial with 404: the tunnel
+    /// has ended, because the app that held it refused it or `cs tunnel`
+    /// stopped waiting.
+    Ended,
+    /// Any other failure, as text.
+    Failed(String),
+}
+
+impl ControlError {
+    /// Whether the tunnel no longer waits for this app, which then has
+    /// nothing to report: it is already held, or it has ended.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Self::Taken | Self::Ended)
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Taken => {
+                f.write_str("connect tunnel control socket: the tunnel is already held (HTTP 409)")
+            }
+            Self::Ended => {
+                f.write_str("connect tunnel control socket: the tunnel has ended (HTTP 404)")
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<String> for ControlError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
 /// Refuse a tunnel without binding anything: dial the control socket and send
 /// `message` as its `Failed` frame, so the blocked `cs tunnel` prints the
 /// reason instead of waiting out its ready timeout. An unreachable devserver
-/// is an error, as it is for [`open`].
-pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), String> {
+/// is an error, as it is for [`open`], and a directly attached devserver
+/// that answers that another app holds the tunnel or that it has ended is
+/// [`ControlError::Taken`] or [`ControlError::Ended`].
+pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), ControlError> {
     let mut control = dial_control(&cfg).await?;
     let sent = send_frame(
         &mut control,
@@ -147,11 +196,11 @@ pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), String> {
     )
     .await;
     let _ = control.close(None).await;
-    sent
+    sent.map_err(ControlError::Failed)
 }
 
 /// Dial the tunnel's control socket.
-async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
+async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, ControlError> {
     let control_url = format!(
         "{}{}?{}={}",
         cfg.base_ws_url.trim_end_matches('/'),
@@ -160,9 +209,24 @@ async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
         cfg.tunnel_id
     );
     let request = build_request(cfg, &control_url)?;
-    let (control, _) = dial(cfg, request)
-        .await
-        .map_err(|e| format!("connect tunnel control socket: {e}"))?;
+    // A directly attached devserver's 409 and 404 are its tunnel registry's
+    // answers. A gateway answers the upgrade itself and closes on any
+    // devserver refusal, and a status it answers is its own (an expired
+    // session's 404), so a dial through one reads every status as a failure.
+    let direct = cfg.cookie.is_none();
+    let (control, _) = dial(cfg, request).await.map_err(|e| {
+        let status = match &e {
+            tokio_tungstenite::tungstenite::Error::Http(response) if direct => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        };
+        match status {
+            Some(409) => ControlError::Taken,
+            Some(404) => ControlError::Ended,
+            _ => ControlError::Failed(format!("connect tunnel control socket: {e}")),
+        }
+    })?;
     Ok(control)
 }
 
@@ -173,7 +237,7 @@ async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
 /// collision, a privileged port) instead of timing out. Only an unreachable
 /// devserver returns without reporting: there is nothing to report to.
 pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
-    let mut control = dial_control(&cfg).await?;
+    let mut control = dial_control(&cfg).await.map_err(|e| e.to_string())?;
 
     let listener = match TcpListener::bind((cfg.spec.bind_addr, cfg.spec.desktop_port)).await {
         Ok(listener) => listener,
@@ -202,12 +266,13 @@ pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
 /// and reports a refusal there with [`refuse`]. `check` runs once the control
 /// socket is up, just before `Ready`: an error is sent as the `Failed` frame
 /// instead, and returned. An unreachable devserver is an error, as it is for
-/// [`open`].
+/// [`open`], and a taken or ended tunnel is one too, as it is for
+/// [`refuse`].
 pub async fn adopt(
     cfg: ClientConfig,
     listener: std::net::TcpListener,
     check: impl FnOnce() -> Result<(), String>,
-) -> Result<TunnelHandle, String> {
+) -> Result<TunnelHandle, ControlError> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("adopting the listener: {e}"))?;
@@ -223,9 +288,9 @@ pub async fn adopt(
         )
         .await;
         let _ = control.close(None).await;
-        return Err(message);
+        return Err(ControlError::Failed(message));
     }
-    announce(cfg, listener, control).await
+    Ok(announce(cfg, listener, control).await?)
 }
 
 /// Send `Ready` with the listener's address and start serving.
@@ -862,7 +927,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert_eq!(err, "the app went away");
+        assert_eq!(err, ControlError::Failed("the app went away".into()));
         assert_eq!(
             first_frame(server).await,
             ControlFrame::Failed {
@@ -878,7 +943,92 @@ mod tests {
         let err = refuse(cfg("ws://127.0.0.1:1", spec), "no")
             .await
             .unwrap_err();
-        assert!(err.contains("connect tunnel control socket"), "{err}");
+        assert!(
+            err.to_string().contains("connect tunnel control socket"),
+            "{err}"
+        );
+    }
+
+    /// A devserver that answers every control dial with `status`, as one does
+    /// when another app holds the tunnel or the tunnel has ended.
+    async fn answering(status: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_taken_or_ended_tunnel_is_told_apart_from_a_failure() {
+        for (status, settled, text) in [
+            (
+                "409 Conflict",
+                ControlError::Taken,
+                "the tunnel is already held (HTTP 409)",
+            ),
+            (
+                "404 Not Found",
+                ControlError::Ended,
+                "the tunnel has ended (HTTP 404)",
+            ),
+        ] {
+            let base = answering(status).await;
+            let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+            assert_eq!(
+                refuse(cfg(&base, spec.clone()), "no").await,
+                Err(settled.clone())
+            );
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let err = adopt(cfg(&base, spec.clone()), listener, || Ok(()))
+                .await
+                .unwrap_err();
+            assert_eq!(err, settled);
+            std::net::TcpListener::bind(addr).expect("the listener is closed");
+            let err = open(cfg(&base, spec.clone())).await.unwrap_err();
+            assert!(err.ends_with(text), "{err}");
+            // A gateway answers the upgrade itself and closes on any
+            // devserver refusal; a status it answers is its own, such as an
+            // expired session's 404, and a failure.
+            let through_a_gateway = || ClientConfig {
+                cookie: Some("chan_session=s".into()),
+                ..cfg(&base, spec.clone())
+            };
+            match refuse(through_a_gateway(), "no").await {
+                Err(ControlError::Failed(message)) => {
+                    assert!(message.contains(&status[..3]), "{message}")
+                }
+                other => panic!("{status} through a gateway: {other:?}"),
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            match adopt(through_a_gateway(), listener, || Ok(())).await {
+                Err(ControlError::Failed(message)) => {
+                    assert!(message.contains(&status[..3]), "{message}")
+                }
+                other => panic!(
+                    "{status} adopted through a gateway: {:?}",
+                    other.map(|handle| handle.bound)
+                ),
+            }
+        }
     }
 
     #[tokio::test]
