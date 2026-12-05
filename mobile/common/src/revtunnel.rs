@@ -1043,10 +1043,15 @@ mod tests {
     }
 
     /// A free port in `range`, drawn as the app draws one.
+    /// Skips ports a launcher grant holds: other tests in this process mint
+    /// them on drawn ports, and the phone refuses those as its own.
     fn free_port_in(range: &std::ops::RangeInclusive<u16>) -> u16 {
+        let granted = crate::runtime_capability::launcher_granted_ports();
         loop {
             let port = crate::config::draw_port(range).unwrap();
-            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            if !granted.contains(&port)
+                && std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            {
                 return port;
             }
         }
