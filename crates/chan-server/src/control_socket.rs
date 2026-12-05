@@ -15137,6 +15137,54 @@ position = { row = 0, col = 1 }
     }
 
     #[tokio::test]
+    async fn a_control_socket_that_leaves_before_answering_leaves_the_tunnel_to_the_next_app() {
+        let fake = Arc::new(FakeHost::new(0));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let ctx = tunnel_ctx(&host);
+        let mut frames = ctx.events_tx.subscribe();
+        let (task, mut client) =
+            spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
+        let frame: Value =
+            serde_json::from_str(&frames.recv().await.expect("trigger frame")).expect("frame json");
+        let tunnel_id = frame["tunnel_id"].as_str().expect("tunnel id").to_string();
+
+        // The first app's socket leaves before its first frame; the next app
+        // to dial takes the tunnel and serves it until it leaves.
+        drop(fake.tunnels.attach_control(&tunnel_id).expect("attach"));
+        let attach = fake.tunnels.attach_control(&tunnel_id).expect("reattach");
+        assert!(attach.report(chan_revtunnel::server::ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into(),
+        }));
+        let mut reader = tokio::io::BufReader::new(&mut client);
+        match read_response(&mut reader).await {
+            Some(ControlResponse::Ok { message }) => {
+                assert!(message.contains("app 127.0.0.1:8080"), "{message}");
+            }
+            other => panic!("expected the ready acknowledgement, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                read_response(&mut reader)
+            )
+            .await
+            .is_err(),
+            "the tunnel closed while the app serving it was still there"
+        );
+        drop(attach);
+        match read_response(&mut reader).await {
+            Some(ControlResponse::Error { message }) => {
+                assert!(
+                    message.contains("desktop or phone app disconnected"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the desktop-gone line, got {other:?}"),
+        }
+        task.await.expect("handler");
+    }
+
+    #[tokio::test]
     async fn a_client_that_exits_first_takes_its_tunnel_with_it() {
         let fake = Arc::new(FakeHost::new(0));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();

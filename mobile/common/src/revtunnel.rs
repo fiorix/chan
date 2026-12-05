@@ -1673,11 +1673,13 @@ mod tests {
             "pat".into(),
         );
         gw.seed_fresh_session_for_test("csrf");
+        // The connection's own address reaches nothing: only the proxy
+        // origin answers.
         page.state.devservers.set(
             "ds:1".into(),
             DevserverConn {
-                host: host.into(),
-                port: addr.port(),
+                host: "direct.invalid".into(),
+                port: 9,
                 https: false,
                 token: "devserver-bearer".into(),
                 name: "box".into(),

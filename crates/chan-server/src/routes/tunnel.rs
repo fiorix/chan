@@ -17,9 +17,10 @@
 //!   tunnel stands (waiting, held or ended), which a gateway relays as it is;
 //!   the phone apps ask it before they answer a trigger.
 //!
-//! Mounted from `routes::library` inside the launcher-bearer gate, so each
-//! path accepts the bearer as `?t=` (a WebSocket client cannot always set an
-//! `Authorization` header).
+//! Mounted from `routes::library` inside the launcher-bearer gate. The two
+//! WebSocket paths accept the bearer as `?t=` (a WebSocket client cannot
+//! always set an `Authorization` header); the state request takes it in the
+//! header only.
 
 use std::net::Ipv4Addr;
 

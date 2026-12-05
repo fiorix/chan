@@ -12,8 +12,11 @@
 //!    every app showing the window (the one desktop process whose webview it
 //!    is, and any phone app showing it) gets the trigger, and the first to
 //!    dial the control socket back takes the tunnel; a later dial is answered
-//!    409, and one after the tunnel has ended 404. The phone apps wait before
-//!    they answer, so a desktop showing the window normally answers first.
+//!    409, and one after the tunnel has ended 404. A socket that leaves before
+//!    its first frame leaves the tunnel to the next app that dials; once an
+//!    app has answered, its leaving ends the tunnel. The phone apps wait
+//!    before they answer, so a desktop showing the window normally answers
+//!    first.
 //! 2. CONTROL (one WebSocket per tunnel, desktop-dialed). Its first frame is
 //!    the acknowledgement `cs` is blocked on: [`ControlFrame::Ready`] with the
 //!    bound address, or [`ControlFrame::Failed`] with the reason. Afterwards
@@ -94,11 +97,13 @@ pub const MAX_DATA_FRAME_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelState {
-    /// Registered, and no control socket is attached: an app may answer.
+    /// Registered, no control socket is attached and no app has answered:
+    /// an app may answer.
     Waiting,
-    /// A control socket is attached: an app has answered.
+    /// A control socket is attached: an app has dialed back and holds it.
     Held,
-    /// Not registered: never was, or its `cs tunnel` has ended.
+    /// Not registered (never was, or its `cs tunnel` has ended), or the app
+    /// that answered has left.
     Ended,
 }
 
