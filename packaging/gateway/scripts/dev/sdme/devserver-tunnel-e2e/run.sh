@@ -12,6 +12,7 @@
 #   zone gw-e2e
 #     gw-e2e-proxy : devserver-proxy-service (real) + stub-identity (loopback)
 #     gw-e2e-ds    : chan devserver run --tunnel-url + a mounted workspace
+#     gw-e2e-app   : gateway-app, the phone app's stand-in for `cs tunnel`
 #   The tunnel is gw-e2e-ds -> gw-e2e-proxy:7100 (same-zone container IP). On
 #   this host the kernel firewall drops container->host and cross-zone TCP
 #   (ICMP only), and `-p` does not bridge zones, so same-zone is the only path
@@ -30,6 +31,7 @@ BIN_DIR="${BIN_DIR:-$REPO/target/devserver-e2e/bin}"
 PROXY_BIN="$(readlink -f "$BIN_DIR/devserver-proxy-service")"
 CONTROL_BIN="$(readlink -f "$BIN_DIR/devserver-control-service")"
 CHAN_BIN="$(readlink -f "$BIN_DIR/chan")"
+APP_BIN="$(readlink -f "$BIN_DIR/gateway-app")"
 STUB_PY="$HERE/stub-identity.py"
 MINT_PY="$HERE/mint-signed-credential.py"
 TLS_FORWARD_PY="$HERE/tls-forward.py"
@@ -42,6 +44,7 @@ RFS="${RFS:-chan-e2e-run-v2}"
 ZONE="${ZONE:-gw-e2e}"
 C_PROXY="${C_PROXY:-gw-e2e-proxy}"
 C_DS="${C_DS:-gw-e2e-ds}"
+C_APP="${C_APP:-gw-e2e-app}"
 
 PROXY_ID="p1"
 APEX="proxy.localtest.me"
@@ -55,6 +58,7 @@ PAT="chan_pat_e2e_dummy_token"
 DEVSERVER_ID="$(printf '%s' "$PAT" | sha256sum | awk '{print $1}')"
 DESKTOP_OWNER_PAT="chan_pat_e2e_desktop_owner"
 DESKTOP_GRANTEE_PAT="chan_pat_e2e_desktop_grantee"
+MOBILE_OWNER_PAT="chan_pat_e2e_mobile_owner"
 BROWSER_OWNER_SESSION="e2e-stub-identity-browser-owner"
 CONTROL_OPERATOR_TOKEN="e2e-control-operator-00000000000001"
 CONTROL_IDENTITY_TOKEN="e2e-control-identity-00000000000001"
@@ -88,8 +92,8 @@ refusal_error_matches() {
 }
 
 cleanup() {
-  $SDME rm -f "$C_PROXY" "$C_DS" >/dev/null 2>&1 || true
-  info "removed containers $C_PROXY $C_DS"
+  $SDME rm -f "$C_PROXY" "$C_DS" "$C_APP" >/dev/null 2>&1 || true
+  info "removed containers $C_PROXY $C_DS $C_APP"
 }
 [ "${1:-}" = "--clean" ] && { say "cleanup"; cleanup; exit 0; }
 
@@ -97,6 +101,7 @@ say "preflight"
 [ -x "$PROXY_BIN" ] || die "missing proxy binary $PROXY_BIN (build first)"
 [ -x "$CONTROL_BIN" ] || die "missing controller binary $CONTROL_BIN (build first)"
 [ -x "$CHAN_BIN" ]  || die "missing chan binary $CHAN_BIN (build first)"
+[ -x "$APP_BIN" ]  || die "missing phone stand-in $APP_BIN (build first)"
 [ -f "$STUB_PY" ] && [ -x "$MINT_PY" ] && [ -f "$TLS_FORWARD_PY" ] && [ -f "$EXTENSION_PY" ] \
   && [ -x "$KEYGEN_PY" ] \
   || die "missing helper scripts in $HERE"
@@ -124,10 +129,11 @@ mk() {  # name
   cat /tmp/e2e-mk.log; return 1
 }
 
-say "create two containers in zone $ZONE"
-$SDME rm -f "$C_PROXY" "$C_DS" >/dev/null 2>&1 || true
+say "create three containers in zone $ZONE"
+$SDME rm -f "$C_PROXY" "$C_DS" "$C_APP" >/dev/null 2>&1 || true
 mk "$C_PROXY" || die "create $C_PROXY"
 mk "$C_DS"    || die "create $C_DS"
+mk "$C_APP"   || die "create $C_APP"
 sleep 2
 PROXY_IP="$(cip "$C_PROXY")"; DS_IP="$(cip "$C_DS")"
 info "$C_PROXY ip=$PROXY_IP   $C_DS ip=$DS_IP"
@@ -162,6 +168,12 @@ $SDME cp "$CHAN_BIN"  "$C_DS:/root/chan"
 $SDME cp "$TLS_DIR/ca.crt" "$C_DS:/usr/local/share/ca-certificates/chan-e2e.crt"
 $SDME exec "$C_DS" -- /usr/sbin/update-ca-certificates >/dev/null
 $SDME exec "$C_DS" -- /bin/chmod +x /root/chan
+# `cs` is the chan binary run by that name.
+$SDME exec "$C_DS" -- /bin/ln -sf /root/chan /root/cs
+$SDME cp "$APP_BIN" "$C_APP:/root/gateway-app"
+$SDME cp "$TLS_DIR/ca.crt" "$C_APP:/usr/local/share/ca-certificates/chan-e2e.crt"
+$SDME exec "$C_APP" -- /usr/sbin/update-ca-certificates >/dev/null
+$SDME exec "$C_APP" -- /bin/chmod +x /root/gateway-app
 $SDME exec "$C_DS" -- /bin/sh -c \
   "mkdir -p /root/$WS_NAME /run/chan && chmod 700 /run/chan && printf '# e2e notes\nhello-through-the-tunnel\n' > /root/$WS_NAME/README.md"
 # A declared local extension: chan starts it when the devserver starts.
@@ -179,6 +191,7 @@ $SDME exec "$C_PROXY" -- /usr/bin/systemd-run --unit=stub --collect \
   --setenv=STUB_TUNNEL_PAT=$PAT --setenv=STUB_IDENTITY_INTERNAL_TOKEN=$IDENTITY_TOKEN \
   --setenv=STUB_DESKTOP_OWNER_PAT=$DESKTOP_OWNER_PAT \
   --setenv=STUB_DESKTOP_GRANTEE_PAT=$DESKTOP_GRANTEE_PAT \
+  --setenv=STUB_MOBILE_OWNER_PAT=$MOBILE_OWNER_PAT \
   --setenv=STUB_BROWSER_OWNER_SESSION=$BROWSER_OWNER_SESSION \
   "--setenv=STUB_ADMISSION_SIGNING_KEY=$ADMISSION_SIGNING_KEY" \
   "--setenv=STUB_ENTRY_SIGNING_KEY=$ENTRY_SIGNING_KEY" \
@@ -436,6 +449,31 @@ code="$(proxy_curl -sS -o "$LEG_B" -w '%{http_code}' \
 [ "$code" = 200 ] || die "the owner's browser session did not reach the workspace ($code)"
 info "the owner's share landing minted a browser credential; its session reaches the workspace (200)"
 
+# The owner's phone session, through the stub's mobile entry: the same
+# exchange, with a credential that names the mobile client.
+MOBILE_ENTRY_JSON="$($SDME exec "$C_PROXY" -- /usr/bin/curl -fsS \
+  -H "Authorization: Bearer $MOBILE_OWNER_PAT" -H 'content-type: application/json' \
+  --data "$ENTRY_BODY" "http://127.0.0.1:$STUB_PORT/mobile/v1/devserver/entry")" \
+  || die "owner mobile entry response"
+MOBILE_ENTRY_URL="$(entry_field "$MOBILE_ENTRY_JSON" entry_exchange_url)"
+MOBILE_ENTRY_CREDENTIAL="$(entry_field "$MOBILE_ENTRY_JSON" entry_credential)"
+printf '%s' "$MOBILE_ENTRY_CREDENTIAL" | python3 -c '
+import base64, json, sys
+payload = sys.stdin.read().split(".")[1]
+claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+assert claims["client"] == "mobile", claims
+assert claims["sub"] == sys.argv[1] and claims["owner_user_id"] == sys.argv[1], claims
+' "$USER_ID" || die "the owner's mobile entry did not name the mobile client"
+MOBILE_ENTRY_H="$(mktemp)"
+MOBILE_ENTRY_CODE="$(proxy_curl -sS -o /dev/null -D "$MOBILE_ENTRY_H" -w '%{http_code}' \
+  -X POST -H "Origin: $IDENTITY_ORIGIN" \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode "credential=$MOBILE_ENTRY_CREDENTIAL" "$MOBILE_ENTRY_URL" || echo 000)"
+[ "$MOBILE_ENTRY_CODE" = 303 ] || die "the owner's mobile credential did not mint a session ($MOBILE_ENTRY_CODE)"
+MOBILE_OWNER_GATE="$(sed -n 's/^set-cookie: __Host-devserver_gate=\([^;]*\).*/\1/ip' "$MOBILE_ENTRY_H" | head -1 | tr -d '\r')"
+[ -n "$MOBILE_OWNER_GATE" ] || die "the mobile exchange set no session cookie"
+info "the owner's mobile entry minted a phone session"
+
 ds_journal() { # the devserver's journal with the log formatter's ANSI colour codes removed
   { $SDME exec "$C_DS" -- /usr/bin/journalctl -u chands --no-pager -o cat 2>/dev/null || true; } \
     | sed 's/\x1b\[[0-9;]*m//g'
@@ -540,8 +578,121 @@ tunnel_leg_case() { # tunnel_leg_case <label> <gate> <subject uuid> <client> <re
   fi
 }
 tunnel_leg_case "owner, desktop session" "$OWNER_GATE" "$USER_ID" desktop reach
+tunnel_leg_case "owner, phone session" "$MOBILE_OWNER_GATE" "$USER_ID" mobile reach
 tunnel_leg_case "owner, browser session" "$BROWSER_OWNER_GATE" "$USER_ID" browser refuse
 tunnel_leg_case "grantee, desktop session" "$GRANTEE_GATE" "$GRANTEE_USER_ID" desktop refuse
+
+say "a tunnel's state through the gateway: the owner's apps read it, others are refused"
+state_of() { # state_of <tunnel id> <gate>: the state the devserver answers through the proxy, or the HTTP status
+  local body code
+  body="$(mktemp)"
+  code="$(proxy_curl -sS -o "$body" -w '%{http_code}' -H "Cookie: __Host-devserver_gate=$2" \
+    "$PROXY_ORIGIN/api/library/tunnel/state?tunnel=$1" || echo 000)"
+  if [ "$code" = 200 ]; then
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$body" 2>/dev/null \
+      || printf 'unparsed 200\n'
+  else
+    printf '%s\n' "$code"
+  fi
+  rm -f -- "$body"
+}
+for row in "owner, phone session|$MOBILE_OWNER_GATE|ended" "owner, desktop session|$OWNER_GATE|ended" \
+  "owner, browser session|$BROWSER_OWNER_GATE|403" "grantee, desktop session|$GRANTEE_GATE|403"; do
+  IFS='|' read -r label gate want <<<"$row"
+  got="$(state_of "$TUNNEL_ID" "$gate")"
+  [ "$got" = "$want" ] || die "$label: the state of an unknown tunnel read '$got', expected '$want'"
+  info "$label: the state of an unknown tunnel reads $got"
+done
+
+say "cs tunnel through the gateway: a phone session serves it end to end"
+app_log() { # the phone stand-in's output
+  { $SDME exec "$C_APP" -- /usr/bin/journalctl -u app --no-pager -o cat 2>/dev/null || true; } \
+    | sed 's/\x1b\[[0-9;]*m//g'
+}
+wait_app() { # wait_app <regex>: the stand-in's first line matching regex, within 20 s, or nothing
+  local line=""
+  for _ in $(seq 1 40); do
+    line="$(app_log | grep -m1 -E "$1" || true)"
+    [ -n "$line" ] && break
+    sleep 0.5
+  done
+  printf '%s' "$line"
+}
+app_failed() { # app_failed <message>: die with the stand-in's and cs's output
+  app_log | tail -20
+  $SDME exec "$C_DS" -- /usr/bin/journalctl -u cstunnel --no-pager -o cat 2>/dev/null | tail -10 || true
+  die "$1"
+}
+WINDOW_JSON="$(curl -fsS -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  --data "{\"kind\":\"workspace\",\"workspace_path\":\"/root/$WS_NAME\"}" \
+  "http://$DS_IP:$DS_PORT/api/library/windows")" || die "could not mint a workspace window"
+WINDOW_ID="$(entry_field "$WINDOW_JSON" window_id)"
+WINDOW_PATH="$(entry_field "$WINDOW_JSON" prefix)/ws?w=$WINDOW_ID&t=$(entry_field "$WINDOW_JSON" token)"
+CONTROL_SOCKETS="$($SDME exec "$C_DS" -- /bin/sh -c 'ls /run/chan/chan-control-s*.sock' 2>/dev/null | tr -d '\r')"
+[ "$(printf '%s\n' "$CONTROL_SOCKETS" | grep -c .)" = 1 ] \
+  || die "expected one workspace control socket, found: $CONTROL_SOCKETS"
+# The devserver's port the tunnel reaches: an echo server that answers each
+# connection's bytes and closes once its peer has.
+$SDME exec "$C_DS" -- /usr/bin/systemd-run --unit=echo --collect /usr/bin/python3 -c '
+import socket, threading
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", 9000))
+listener.listen()
+def serve(conn):
+    with conn:
+        while data := conn.recv(65536):
+            conn.sendall(data)
+while True:
+    conn, _ = listener.accept()
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+' >/dev/null || die "systemd-run echo server"
+GO_FILE=/root/go
+$SDME exec "$C_APP" -- /usr/bin/systemd-run --unit=app --collect \
+  --setenv=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+  /root/gateway-app "$PROXY_ORIGIN" "$PROXY_IP:$PROXY_TLS_PORT" \
+  "__Host-devserver_gate=$MOBILE_OWNER_GATE" "$WINDOW_PATH" "$GO_FILE" >/dev/null \
+  || die "systemd-run the phone stand-in"
+[ -n "$(wait_app '^window connected$')" ] || app_failed "the phone stand-in's window socket did not connect through the gateway"
+info "the phone stand-in holds the window's socket through the gateway"
+$SDME exec "$C_DS" -- /usr/bin/systemd-run --unit=cstunnel --collect \
+  --setenv=HOME=/root --setenv=XDG_RUNTIME_DIR=/run/chan \
+  --setenv=CHAN_WINDOW_ID="$WINDOW_ID" --setenv=CHAN_CONTROL_SOCKET="$CONTROL_SOCKETS" \
+  --setenv=CHAN_WORKSPACE_PATH=/root/$WS_NAME \
+  /root/cs tunnel 127.0.0.1:0:9000 >/dev/null || die "systemd-run cs tunnel"
+LIVE_TUNNEL="$(wait_app '^trigger ' | awk '{print $2}')"
+[ -n "$LIVE_TUNNEL" ] || app_failed "no tunnel_open trigger reached the phone stand-in through the gateway"
+got="$(state_of "$LIVE_TUNNEL" "$MOBILE_OWNER_GATE")"
+[ "$got" = waiting ] || app_failed "before an app answers, the tunnel's state read '$got', expected 'waiting'"
+info "the trigger reached the phone stand-in; the tunnel's state reads waiting"
+accepted="$(ds_client_count "$USER_ID" mobile)"
+$SDME exec "$C_APP" -- /usr/bin/touch "$GO_FILE"
+BOUND="$(wait_app '^bound ' | awk '{print $2}')"
+[ -n "$BOUND" ] || app_failed "the phone stand-in did not open the tunnel through the gateway"
+ROUND_TRIP="$($SDME exec "$C_APP" -- /usr/bin/python3 -c '
+import os, socket, sys
+host, port = sys.argv[1].rsplit(":", 1)
+data = os.urandom(256 * 1024)
+with socket.create_connection((host, int(port)), timeout=20) as conn:
+    conn.sendall(data)
+    conn.shutdown(socket.SHUT_WR)
+    got = bytearray()
+    while chunk := conn.recv(65536):
+        got += chunk
+print("ok" if bytes(got) == data else f"mismatch: {len(got)} of {len(data)} bytes")
+' "$BOUND" 2>&1 | tr -d '\r')"
+[ "$ROUND_TRIP" = ok ] || app_failed "the round trip through the tunnel failed: $ROUND_TRIP"
+[ "$(wait_count ds_client_count "$USER_ID" mobile $((accepted + 2)))" -ge $((accepted + 2)) ] \
+  || app_failed "the devserver did not see the control and data legs as the owner's phone session"
+got="$(state_of "$LIVE_TUNNEL" "$MOBILE_OWNER_GATE")"
+[ "$got" = held ] || app_failed "with the phone serving it, the tunnel's state read '$got', expected 'held'"
+info "bound $BOUND; 256 KiB echoed and half-closed through the gateway; the legs ran as the phone session; the state reads held"
+$SDME exec "$C_DS" -- /usr/bin/systemctl stop cstunnel
+[ -n "$(wait_app '^closed$')" ] || app_failed "the tunnel did not close on the phone when cs exited"
+got="$(state_of "$LIVE_TUNNEL" "$MOBILE_OWNER_GATE")"
+[ "$got" = ended ] || app_failed "after cs exited, the tunnel's state read '$got', expected 'ended'"
+$SDME exec "$C_DS" -- /usr/bin/systemctl stop echo >/dev/null 2>&1 || true
+info "cs exiting closed the tunnel on the phone; the state reads ended"
 
 say "extension links: no anonymous caller, each link bound to the signed-in user"
 EXT_JSON=""; ENTRY_PATH=""

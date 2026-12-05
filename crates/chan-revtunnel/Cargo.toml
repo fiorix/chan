@@ -29,3 +29,9 @@ tokio-tungstenite = { workspace = true, optional = true }
 [dev-dependencies]
 chan-tls = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
+
+# The phone app's stand-in the gateway rig runs
+# (packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/).
+[[example]]
+name = "gateway_app"
+required-features = ["client"]

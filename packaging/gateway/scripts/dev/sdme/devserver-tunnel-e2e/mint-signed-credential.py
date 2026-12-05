@@ -91,7 +91,8 @@ def entry(args: argparse.Namespace) -> str:
         "sub": str(uuid.UUID(args.sub)),
         "owner_user_id": str(uuid.UUID(args.owner_user_id)),
         # The client the credential is for: identity's desktop entry route
-        # mints "desktop", its browser share landings mint "browser".
+        # mints "desktop", its mobile entry route "mobile", and its browser
+        # share landings "browser".
         "client": args.client,
         "drv": args.devserver_id,
         "aud": args.audience.lower(),
@@ -140,7 +141,7 @@ def main() -> None:
     entry_parser.add_argument("--secret", required=True)
     entry_parser.add_argument("--sub", required=True)
     entry_parser.add_argument("--owner-user-id", required=True)
-    entry_parser.add_argument("--client", required=True, choices=["desktop", "browser"])
+    entry_parser.add_argument("--client", required=True, choices=["desktop", "mobile", "browser"])
     entry_parser.add_argument("--devserver-id", required=True)
     entry_parser.add_argument("--audience", required=True)
     entry_parser.add_argument("--proxy-id", required=True)
