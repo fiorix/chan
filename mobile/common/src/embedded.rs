@@ -254,6 +254,9 @@ impl EmbeddedServer {
                 cfg.embedded_port.filter(|port| *port != 0),
                 cfg.launcher_excluded_ports(),
             ),
+            // Starting matters more than the exclusions here. With none, the
+            // draw may land on a port a tunnel held; the next start that
+            // reads them passes over a saved port a tunnel held.
             Err(e) => {
                 tracing::warn!(error = %e, "reading saved embedded port failed");
                 (None, Vec::new())
@@ -1011,23 +1014,30 @@ impl EmbeddedServer {
         tokio::spawn(async move {
             let _guard = restart_lock.lock().await;
             let old_addr = *addr.lock().unwrap();
-            let mut retired_ports = vec![old_addr.port()];
-            if let Some(store) = port_store {
-                let mut store = store.lock().unwrap();
+            if let Some(store) = &port_store {
                 store
+                    .lock()
+                    .unwrap()
                     .retire_embedded_port(old_addr.port())
                     .map_err(|error| format!("retiring unproved launcher port: {error}"))?;
-                retired_ports = store
-                    .get()
-                    .map_err(|error| format!("reading retired launcher ports: {error}"))?
-                    .launcher_excluded_ports();
             }
             let old = serve_task.lock().unwrap().take();
             if let Some(old) = old {
                 old.abort();
                 let _ = old.await;
             }
-            let (listener, _) = bind_embedded_port(None, &retired_ports)
+            // Read the exclusions after the await, just before the bind, so a
+            // port a tunnel kept meanwhile is among them.
+            let mut excluded_ports = vec![old_addr.port()];
+            if let Some(store) = &port_store {
+                excluded_ports = store
+                    .lock()
+                    .unwrap()
+                    .get()
+                    .map_err(|error| format!("reading retired launcher ports: {error}"))?
+                    .launcher_excluded_ports();
+            }
+            let (listener, _) = bind_embedded_port(None, &excluded_ports)
                 .map_err(|error| format!("binding a fresh embedded listener: {error}"))?;
             let listener = tokio::net::TcpListener::from_std(listener)
                 .map_err(|error| format!("adopting a fresh embedded listener: {error}"))?;
