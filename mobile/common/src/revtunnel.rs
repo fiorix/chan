@@ -1,0 +1,776 @@
+//! Phone side of `cs tunnel`: the reverse-tunnel trigger command, the list of
+//! a page's tunnels, and the native view a tunnel opens in.
+//!
+//! A devserver terminal's `cs tunnel` sends `tunnel_open` to the page of the
+//! terminal's window, which forwards the payload here as it does to
+//! chan-desktop. The devserver to answer is the connection whose pages are
+//! served at the invoking page's exact origin, never one the payload names, so
+//! a page can only ask its own devserver for what that devserver could
+//! already ask itself.
+//!
+//! The phone's rules, beyond the desktop's:
+//! - The listener binds the phone's loopback only. A request for any other
+//!   address is refused, so a devserver port is never offered to the network
+//!   the phone is on.
+//! - At most [`MAX_TUNNELS`] are open at once.
+//! - Tunnels live in the foreground only. Suspending the app closes every one
+//!   ([`Tunnels::close_all`]), which ends each blocked `cs tunnel`, and a
+//!   request that arrives while the app is suspended is refused.
+//!
+//! A refusal made once the devserver is known is sent over the tunnel's
+//! control socket, so `cs tunnel` prints it instead of waiting out its ready
+//! timeout. A refusal before that (an unsupported protocol, a page of no
+//! connected devserver) has no devserver to tell and reaches only the page.
+//!
+//! Tunnel sockets are dialed as the window feed's are: a gateway's proxy
+//! origin with the session cookie and the exact `Origin`, a direct
+//! devserver's own address with its bearer, TLS by the app's connector, and a
+//! CONNECT through the WireGuard fabric's proxy for a host that is not
+//! loopback.
+//!
+//! A page lists its own devserver's tunnels and opens one in a native view
+//! that carries no IPC ([`crate::MobilePlatform::open_tunnel_view`]).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chan_revtunnel::client::{ClientConfig, ConnectFuture, Transport, TunnelHandle};
+use chan_revtunnel::{Proto, TunnelOpen, TunnelSpec};
+use tokio_tungstenite::tungstenite::http::Uri;
+
+use crate::devserver::DevserverConn;
+use crate::AppState;
+
+/// The most tunnels the app holds open at once. Phones are not servers.
+pub(crate) const MAX_TUNNELS: usize = 8;
+
+/// What a request refused because the app is suspended says.
+const SUSPENDED: &str = "the phone app is not in the foreground; open it and run cs tunnel again";
+
+struct Tunnel {
+    devserver_id: String,
+    devserver_port: u16,
+    handle: TunnelHandle,
+}
+
+#[derive(Default)]
+struct Inner {
+    live: HashMap<String, Tunnel>,
+    /// Requests past the cap and not yet listening.
+    opening: usize,
+}
+
+/// The app's open tunnels, keyed by tunnel id.
+#[derive(Default)]
+pub struct Tunnels {
+    inner: Mutex<Inner>,
+}
+
+/// One tunnel as a page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TunnelRow {
+    pub(crate) id: String,
+    /// The phone's address for the tunnel, e.g. `http://127.0.0.1:8080/`.
+    pub(crate) url: String,
+    pub(crate) devserver_port: u16,
+}
+
+/// A place under the cap, held while one tunnel opens.
+struct Opening<'a>(&'a Tunnels);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().opening -= 1;
+    }
+}
+
+fn tunnel_url(tunnel: &Tunnel) -> String {
+    format!("http://{}/", tunnel.handle.bound)
+}
+
+impl Tunnels {
+    /// Hold a place under the cap for `tunnel_id`, or refuse with the reason.
+    /// A tunnel that has ended frees its place, and a replayed request for a
+    /// live id takes the place of the tunnel it replaces.
+    fn reserve(&self, tunnel_id: &str) -> Result<Opening<'_>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.live.retain(|_, t| !t.handle.is_finished());
+        let others = inner.live.len() - usize::from(inner.live.contains_key(tunnel_id));
+        if others + inner.opening >= MAX_TUNNELS {
+            return Err(format!(
+                "the phone app holds at most {MAX_TUNNELS} tunnels; end one and run cs tunnel again"
+            ));
+        }
+        inner.opening += 1;
+        Ok(Opening(self))
+    }
+
+    /// Keep a tunnel that is listening, unless the app was suspended while it
+    /// opened. `suspended` is read under the lock [`Tunnels::close_all`]
+    /// takes, and the suspension sets it before the close, so a tunnel is
+    /// either kept before the close ends it or refused after.
+    fn keep(&self, id: String, tunnel: Tunnel, suspended: &AtomicBool) -> Result<(), String> {
+        let previous = {
+            let mut inner = self.inner.lock().unwrap();
+            if suspended.load(Ordering::Acquire) {
+                tunnel.handle.stop();
+                return Err(SUSPENDED.to_string());
+            }
+            inner.live.insert(id, tunnel)
+        };
+        // A replayed trigger for the same id: the newer listener wins.
+        if let Some(previous) = previous {
+            previous.handle.stop();
+        }
+        Ok(())
+    }
+
+    /// End every tunnel: the app is leaving the foreground. Each blocked
+    /// `cs tunnel` sees its control socket close and exits.
+    pub(crate) fn close_all(&self) {
+        let ended: Vec<Tunnel> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.live.drain().map(|(_, tunnel)| tunnel).collect()
+        };
+        for tunnel in ended {
+            tunnel.handle.stop();
+        }
+    }
+
+    /// The live tunnels of one devserver, by the phone port they listen on.
+    fn rows_for(&self, devserver_id: &str) -> Vec<TunnelRow> {
+        let inner = self.inner.lock().unwrap();
+        let mut rows: Vec<(u16, TunnelRow)> = inner
+            .live
+            .iter()
+            .filter(|(_, t)| t.devserver_id == devserver_id && !t.handle.is_finished())
+            .map(|(id, t)| {
+                (
+                    t.handle.bound.port(),
+                    TunnelRow {
+                        id: id.clone(),
+                        url: tunnel_url(t),
+                        devserver_port: t.devserver_port,
+                    },
+                )
+            })
+            .collect();
+        rows.sort_by_key(|(port, _)| *port);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// The address of one of a devserver's live tunnels.
+    fn url_for(&self, devserver_id: &str, tunnel_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .live
+            .get(tunnel_id)
+            .filter(|t| t.devserver_id == devserver_id && !t.handle.is_finished())
+            .map(tunnel_url)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .live
+            .values()
+            .filter(|t| !t.handle.is_finished())
+            .count()
+    }
+}
+
+/// Validate the trigger payload into the spec the client binds. UDP parses on
+/// the wire but no end relays datagrams, so it is refused with the reason.
+fn spec_from_payload(payload: &TunnelOpen) -> Result<TunnelSpec, String> {
+    if payload.proto == Proto::Udp {
+        return Err("udp tunnels are not implemented yet; only tcp is supported".to_string());
+    }
+    let bind_addr = payload
+        .bind_addr
+        .parse()
+        .map_err(|e| format!("invalid bind address {:?}: {e}", payload.bind_addr))?;
+    Ok(TunnelSpec {
+        proto: payload.proto,
+        bind_addr,
+        desktop_port: payload.desktop_port,
+        devserver_port: payload.devserver_port,
+    })
+}
+
+/// The connection whose pages are served at the page's exact origin.
+fn devserver_of_page<R: tauri::Runtime>(
+    state: &AppState,
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(String, DevserverConn), String> {
+    let current = window
+        .url()
+        .map_err(|e| format!("reading the page's URL: {e}"))?;
+    state
+        .devservers
+        .entry_for_origin(&current.origin().ascii_serialization())
+        .ok_or_else(|| "this page does not belong to a connected devserver".to_string())
+}
+
+/// The route of every tunnel socket, control and data: the dial the window
+/// feed takes. A host that is not loopback is reached by a CONNECT through the
+/// WireGuard fabric's proxy, which fails closed when the fabric is not up; a
+/// loopback host is dialed directly.
+struct FabricTransport;
+
+impl Transport for FabricTransport {
+    fn connect<'a>(&'a self, uri: &'a Uri) -> ConnectFuture<'a> {
+        Box::pin(async move {
+            let override_proxy = {
+                #[cfg(test)]
+                {
+                    crate::devserver::current_test_http_proxy()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            };
+            let route = crate::wireguard::ws_route(uri, override_proxy.as_ref())
+                .map_err(std::io::Error::other)?;
+            match route {
+                None => Ok(None),
+                Some(route) => {
+                    crate::wireguard::connect_through(route.proxy, &route.host, route.port)
+                        .await
+                        .map(Some)
+                }
+            }
+        })
+    }
+}
+
+/// Dial target and credentials for whichever way the devserver is attached,
+/// built from the pieces the window feed's socket uses.
+async fn client_config(
+    conn: &DevserverConn,
+    payload: &TunnelOpen,
+    spec: TunnelSpec,
+) -> Result<ClientConfig, String> {
+    let (base_ws_url, bearer, cookie, origin, tls) = match &conn.gateway {
+        Some(gateway) => (
+            // Each socket appends its own path and query.
+            crate::devserver::gateway_ws_url(conn, "")?,
+            // The gateway hop authenticates the session; the devserver-level
+            // bearer is not part of it.
+            None,
+            Some(crate::devserver::gateway_cookie_header(conn).await?),
+            Some(gateway.proxy_origin.clone()),
+            true,
+        ),
+        None => {
+            let origin = crate::devserver::conn_base_origin(conn);
+            let ws = match origin.split_once("://") {
+                Some(("https", rest)) => format!("wss://{rest}"),
+                Some(("http", rest)) => format!("ws://{rest}"),
+                _ => return Err(format!("devserver origin {origin:?} has no web scheme")),
+            };
+            (ws, Some(conn.token.clone()), None, None, conn.https)
+        }
+    };
+    Ok(ClientConfig {
+        base_ws_url,
+        bearer,
+        cookie,
+        origin,
+        tunnel_id: payload.tunnel_id.clone(),
+        spec,
+        half_close: payload.half_close,
+        connector: if tls {
+            Some(crate::devserver::ws_connector()?)
+        } else {
+            None
+        },
+        transport: Some(Arc::new(FabricTransport)),
+    })
+}
+
+/// Open the reverse tunnel a devserver's `cs tunnel` asked for, on the phone's
+/// loopback.
+#[tauri::command]
+pub(crate) async fn open_reverse_tunnel<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: tauri::State<'_, Arc<AppState>>,
+    payload: TunnelOpen,
+) -> Result<(), String> {
+    open_reverse_tunnel_impl(&window, state.inner(), payload).await
+}
+
+pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &Arc<AppState>,
+    payload: TunnelOpen,
+) -> Result<(), String> {
+    let spec = spec_from_payload(&payload)?;
+    let (devserver_id, conn) = devserver_of_page(state, window)?;
+    let devserver_port = spec.devserver_port;
+    let cfg = client_config(&conn, &payload, spec.clone()).await?;
+    let refusal = if state.mobile_suspended.load(Ordering::Acquire) {
+        Some(SUSPENDED.to_string())
+    } else if !spec.is_loopback_bind() {
+        Some(format!(
+            "the phone app listens on its own loopback only; ask for 127.0.0.1, not {}",
+            spec.bind_addr
+        ))
+    } else {
+        None
+    };
+    let reserved = match refusal {
+        Some(message) => Err(message),
+        None => state.tunnels.reserve(&payload.tunnel_id),
+    };
+    let opening = match reserved {
+        Ok(opening) => opening,
+        Err(message) => {
+            if let Err(e) = chan_revtunnel::client::refuse(cfg, &message).await {
+                tracing::warn!(tunnel = %payload.tunnel_id, error = %e, "reporting a refused tunnel failed");
+            }
+            return Err(message);
+        }
+    };
+    let handle = chan_revtunnel::client::open(cfg).await.inspect_err(|e| {
+        tracing::warn!(tunnel = %payload.tunnel_id, error = %e, "reverse tunnel failed to open");
+    })?;
+    tracing::info!(tunnel = %payload.tunnel_id, bound = %handle.bound, "reverse tunnel listening");
+    let kept = state.tunnels.keep(
+        payload.tunnel_id,
+        Tunnel {
+            devserver_id,
+            devserver_port,
+            handle,
+        },
+        &state.mobile_suspended,
+    );
+    drop(opening);
+    kept
+}
+
+/// The page's own devserver's open tunnels.
+#[tauri::command]
+pub(crate) fn list_reverse_tunnels<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<TunnelRow>, String> {
+    list_reverse_tunnels_impl(&window, state.inner())
+}
+
+pub(crate) fn list_reverse_tunnels_impl<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) -> Result<Vec<TunnelRow>, String> {
+    let (devserver_id, _) = devserver_of_page(state, window)?;
+    Ok(state.tunnels.rows_for(&devserver_id))
+}
+
+/// Open one of the page's own devserver's tunnels in the platform's native
+/// view, which carries no IPC and keeps the app in the foreground.
+#[tauri::command]
+pub(crate) fn open_reverse_tunnel_view<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    state: tauri::State<'_, Arc<AppState>>,
+    tunnel_id: String,
+) -> Result<(), String> {
+    open_reverse_tunnel_view_impl(&window, state.inner(), &tunnel_id)
+}
+
+pub(crate) fn open_reverse_tunnel_view_impl<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+    tunnel_id: &str,
+) -> Result<(), String> {
+    let (devserver_id, _) = devserver_of_page(state, window)?;
+    let url = state
+        .tunnels
+        .url_for(&devserver_id, tunnel_id)
+        .ok_or_else(|| "that tunnel is not open".to_string())?;
+    state.platform()?.open_tunnel_view(&url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::FakePlatform;
+    use chan_revtunnel::ControlFrame;
+    use futures::StreamExt;
+    use tauri::Manager;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    type WsServer = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        (dir, Arc::new(AppState::with_store(store)))
+    }
+
+    /// A devserver that accepts every control socket and hands each over.
+    async fn mock_devserver() -> (std::net::SocketAddr, tokio::sync::mpsc::Receiver<WsServer>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let Ok(ws) = tokio_tungstenite::accept_async(sock).await else {
+                    continue;
+                };
+                if tx.send(ws).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    fn direct(addr: std::net::SocketAddr) -> DevserverConn {
+        DevserverConn {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            https: false,
+            token: "tok".into(),
+            name: "box".into(),
+            gateway: None,
+        }
+    }
+
+    fn payload(id: &str, bind_addr: &str) -> TunnelOpen {
+        TunnelOpen {
+            tunnel_id: id.into(),
+            proto: Proto::Tcp,
+            bind_addr: bind_addr.into(),
+            desktop_port: 0,
+            devserver_port: 3000,
+            half_close: true,
+        }
+    }
+
+    struct Page {
+        _dir: tempfile::TempDir,
+        state: Arc<AppState>,
+        platform: Arc<FakePlatform>,
+        _app: tauri::App<tauri::test::MockRuntime>,
+        main: tauri::WebviewWindow<tauri::test::MockRuntime>,
+        devserver: tokio::sync::mpsc::Receiver<WsServer>,
+    }
+
+    /// The app's page open on a directly connected devserver, `ds:1`.
+    async fn page_on_a_devserver() -> Page {
+        let (dir, state) = test_state();
+        let platform = Arc::new(FakePlatform::default());
+        state
+            .platform
+            .set(platform.clone())
+            .map_err(|_| "already installed")
+            .unwrap();
+        let (addr, devserver) = mock_devserver().await;
+        state.devservers.set("ds:1".into(), direct(addr));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            &format!("http://{addr}/notes/index.html"),
+        );
+        Page {
+            _dir: dir,
+            state,
+            platform,
+            _app: app,
+            main,
+            devserver,
+        }
+    }
+
+    /// The next control socket the phone dials and its first frame. The
+    /// socket is handed back: dropping it ends the tunnel.
+    async fn control(
+        devserver: &mut tokio::sync::mpsc::Receiver<WsServer>,
+    ) -> (WsServer, ControlFrame) {
+        let mut ws = tokio::time::timeout(std::time::Duration::from_secs(5), devserver.recv())
+            .await
+            .expect("the phone dials the control socket")
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("the phone sends a first frame")
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = frame else {
+            panic!("the first frame is text: {frame:?}");
+        };
+        (ws, serde_json::from_str(&text).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_page_opens_a_loopback_listener_for_its_own_devserver() {
+        let mut page = page_on_a_devserver().await;
+        open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .expect("the tunnel opens");
+        let (_control, ControlFrame::Ready { bound }) = control(&mut page.devserver).await else {
+            panic!("the devserver hears Ready");
+        };
+        let bound: std::net::SocketAddr = bound.parse().unwrap();
+        assert!(bound.ip().is_loopback(), "{bound}");
+        tokio::net::TcpStream::connect(bound)
+            .await
+            .expect("the phone listens where it said");
+        assert_eq!(
+            list_reverse_tunnels_impl(&page.main, &page.state).unwrap(),
+            vec![TunnelRow {
+                id: "tun-1".into(),
+                url: format!("http://{bound}/"),
+                devserver_port: 3000,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bind_beyond_loopback_is_refused_and_reported() {
+        let mut page = page_on_a_devserver().await;
+        let err = open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "0.0.0.0"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("loopback only"), "{err}");
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err }
+        );
+        assert_eq!(page.state.tunnels.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_is_refused_with_the_reason() {
+        let page = page_on_a_devserver().await;
+        let mut udp = payload("tun-1", "127.0.0.1");
+        udp.proto = Proto::Udp;
+        let err = open_reverse_tunnel_impl(&page.main, &page.state, udp)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_page_of_no_connected_devserver_opens_nothing() {
+        let page = page_on_a_devserver().await;
+        page.main
+            .navigate("http://127.0.0.1:9/elsewhere".parse().unwrap())
+            .unwrap();
+        let err = open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not belong"), "{err}");
+        assert_eq!(page.state.tunnels.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_past_the_cap_is_refused_and_reported() {
+        let mut page = page_on_a_devserver().await;
+        let mut sockets = Vec::new();
+        for n in 0..MAX_TUNNELS {
+            open_reverse_tunnel_impl(
+                &page.main,
+                &page.state,
+                payload(&format!("tun-{n}"), "127.0.0.1"),
+            )
+            .await
+            .expect("a tunnel under the cap opens");
+            sockets.push(page.devserver.recv().await.unwrap());
+        }
+        let err =
+            open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-over", "127.0.0.1"))
+                .await
+                .unwrap_err();
+        assert!(err.contains(&format!("at most {MAX_TUNNELS}")), "{err}");
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err }
+        );
+        assert_eq!(page.state.tunnels.live_count(), MAX_TUNNELS);
+
+        // A tunnel the devserver ended frees its place.
+        drop(sockets.pop());
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while page.state.tunnels.live_count() == MAX_TUNNELS {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "an ended tunnel never freed its place");
+        open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-again", "127.0.0.1"))
+            .await
+            .expect("a freed place takes a tunnel");
+    }
+
+    #[tokio::test]
+    async fn suspending_the_app_closes_every_tunnel() {
+        let mut page = page_on_a_devserver().await;
+        page._app.manage(Arc::clone(&page.state));
+        open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .unwrap();
+        let mut ws = page.devserver.recv().await.unwrap();
+        let _ready = ws.next().await;
+
+        crate::mobile_auth::suspend_mobile(page._app.handle()).unwrap();
+
+        assert_eq!(page.state.tunnels.live_count(), 0);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the devserver never saw the tunnel close");
+    }
+
+    #[tokio::test]
+    async fn a_request_while_suspended_is_refused_and_reported() {
+        let mut page = page_on_a_devserver().await;
+        page.state.mobile_suspended.store(true, Ordering::Release);
+        let err = open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not in the foreground"), "{err}");
+        assert_eq!(
+            control(&mut page.devserver).await.1,
+            ControlFrame::Failed { message: err }
+        );
+        assert_eq!(page.state.tunnels.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_opened_across_a_suspension_is_not_kept() {
+        let page = page_on_a_devserver().await;
+        let (addr, _devserver) = mock_devserver().await;
+        let cfg = client_config(
+            &direct(addr),
+            &payload("tun-1", "127.0.0.1"),
+            spec_from_payload(&payload("tun-1", "127.0.0.1")).unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = chan_revtunnel::client::open(cfg).await.unwrap();
+        let suspended = AtomicBool::new(true);
+        let err = page
+            .state
+            .tunnels
+            .keep(
+                "tun-1".into(),
+                Tunnel {
+                    devserver_id: "ds:1".into(),
+                    devserver_port: 3000,
+                    handle,
+                },
+                &suspended,
+            )
+            .unwrap_err();
+        assert!(err.contains("not in the foreground"), "{err}");
+        assert_eq!(page.state.tunnels.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_page_lists_and_opens_only_its_own_devservers_tunnels() {
+        let mut page = page_on_a_devserver().await;
+        open_reverse_tunnel_impl(&page.main, &page.state, payload("tun-1", "127.0.0.1"))
+            .await
+            .unwrap();
+        let (_control, ControlFrame::Ready { bound }) = control(&mut page.devserver).await else {
+            panic!("the devserver hears Ready");
+        };
+
+        open_reverse_tunnel_view_impl(&page.main, &page.state, "tun-1").unwrap();
+        assert_eq!(
+            page.platform.calls.lock().unwrap().as_slice(),
+            [format!("open-tunnel-view:http://{bound}/")]
+        );
+        assert!(open_reverse_tunnel_view_impl(&page.main, &page.state, "tun-2").is_err());
+
+        // Another devserver's page sees none of them.
+        let (other, _other_devserver) = mock_devserver().await;
+        page.state.devservers.set("ds:2".into(), direct(other));
+        page.main
+            .navigate(format!("http://{other}/notes/").parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            list_reverse_tunnels_impl(&page.main, &page.state).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            open_reverse_tunnel_view_impl(&page.main, &page.state, "tun-1").unwrap_err(),
+            "that tunnel is not open"
+        );
+        assert_eq!(page.platform.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_tunnel_dials_the_proxy_origin_with_the_session() {
+        let origin = "https://owner--box.p1.proxy.example".to_string();
+        let gw = crate::devserver::GatewayConn::new(
+            origin.clone(),
+            format!("{origin}/mobile/v1/devserver/entry"),
+            origin.clone(),
+            "pat".into(),
+        );
+        gw.seed_fresh_session_for_test("csrf");
+        let conn = DevserverConn {
+            host: "owner--box.p1.proxy.example".into(),
+            port: 443,
+            https: false,
+            token: "devserver-bearer".into(),
+            name: "box".into(),
+            gateway: Some(Box::new(gw)),
+        };
+        let cfg = client_config(
+            &conn,
+            &payload("tun-1", "127.0.0.1"),
+            spec_from_payload(&payload("tun-1", "127.0.0.1")).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cfg.base_ws_url, "wss://owner--box.p1.proxy.example/");
+        assert_eq!(
+            cfg.bearer, None,
+            "the devserver bearer never leaves the phone"
+        );
+        assert!(cfg.cookie.is_some());
+        assert_eq!(cfg.origin.as_deref(), Some(origin.as_str()));
+        assert!(cfg.connector.is_some());
+        assert!(cfg.transport.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_direct_tunnel_dials_the_devservers_address_with_its_bearer() {
+        let mut conn = direct("127.0.0.1:8787".parse().unwrap());
+        let p = payload("tun-1", "127.0.0.1");
+        let cfg = client_config(&conn, &p, spec_from_payload(&p).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cfg.base_ws_url, "ws://127.0.0.1:8787");
+        assert_eq!(cfg.bearer.as_deref(), Some("tok"));
+        assert!(cfg.cookie.is_none() && cfg.origin.is_none());
+        assert!(cfg.connector.is_none(), "a ws:// origin runs no TLS");
+
+        conn.https = true;
+        conn.port = 443;
+        conn.host = "box.example".into();
+        let cfg = client_config(&conn, &p, spec_from_payload(&p).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cfg.base_ws_url, "wss://box.example");
+        assert!(
+            cfg.connector.is_some(),
+            "a wss:// origin runs the app's TLS"
+        );
+    }
+}

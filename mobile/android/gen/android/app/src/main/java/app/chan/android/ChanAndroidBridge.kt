@@ -190,6 +190,14 @@ object ChanAndroidBridge {
         ).start()
     }
 
+    /** Shows a `cs tunnel` listener; returns a credential-free error. */
+    @JvmStatic
+    fun openTunnelView(url: String): String? {
+        requireMainThread()
+        val current = activity.get() ?: return "Android activity is unavailable"
+        return TunnelView.show(current, url)
+    }
+
     @JvmStatic
     fun stopLoading() {
         requireMainThread()

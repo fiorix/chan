@@ -1207,6 +1207,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chan-library",
+ "chan-revtunnel",
  "chan-server",
  "chan-tls",
  "chan-wireguard",

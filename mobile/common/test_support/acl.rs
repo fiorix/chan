@@ -44,7 +44,6 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "hide_window_from_close_confirm",
     "native_transfer_status",
     "open_devtools",
-    "open_reverse_tunnel",
     "read_clipboard_html",
     "read_clipboard_image",
     "read_clipboard_text",
@@ -360,6 +359,9 @@ pub fn assert_generated_context_acl(
         "show_computers_for_window",
         "reconnect_devserver_for_window",
         "abandon_devserver_for_window",
+        "open_reverse_tunnel",
+        "list_reverse_tunnels",
+        "open_reverse_tunnel_view",
     ] {
         assert!(
             !invoke_allowed(&main, LOOPBACK_PAGE, denied),

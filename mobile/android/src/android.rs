@@ -256,6 +256,25 @@ impl MobilePlatform for AndroidPlatform {
         });
     }
 
+    fn open_tunnel_view(&self, url: &str) -> Result<(), String> {
+        let url = url.to_string();
+        self.native.on_ui(move |native, env, call| {
+            call.check()?;
+            let url = env
+                .new_string(url)
+                .map_err(|_| "Cannot encode the tunnel's address")?;
+            match native.bridge(
+                env,
+                "openTunnelView",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&url).into()],
+            )? {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+    }
+
     fn install_lifecycle_observer(&self) -> Result<(), String> {
         let native = Arc::clone(&self.native);
         // First WebView creation can occupy the Java looper. Setup must not wait on it.

@@ -120,6 +120,10 @@ impl MobilePlatform for IosPlatform {
         true
     }
 
+    fn open_tunnel_view(&self, url: &str) -> Result<(), String> {
+        crate::tunnel_view::open(&self.app, url)
+    }
+
     fn install_lifecycle_observer(&self) -> Result<(), String> {
         crate::mobile_auth_ios::ensure_mobile_lifecycle_observer(&self.app);
         Ok(())

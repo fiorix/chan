@@ -49,6 +49,9 @@ stub_command!(mobile_recover_connection);
 stub_command!(reload_window);
 stub_command!(abandon_devserver_for_window);
 stub_command!(mobile_deliver_pending_show_card);
+stub_command!(open_reverse_tunnel);
+stub_command!(list_reverse_tunnels);
+stub_command!(open_reverse_tunnel_view);
 
 fn mock_android_app() -> tauri::App<tauri::test::MockRuntime> {
     mock_builder()
@@ -72,6 +75,9 @@ fn mock_android_app() -> tauri::App<tauri::test::MockRuntime> {
             reload_window,
             abandon_devserver_for_window,
             mobile_deliver_pending_show_card,
+            open_reverse_tunnel,
+            list_reverse_tunnels,
+            open_reverse_tunnel_view,
         ])
         .build(chan_android::context::<tauri::test::MockRuntime>())
         .expect("Android generated context builds with MockRuntime")

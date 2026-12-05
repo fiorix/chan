@@ -928,6 +928,9 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
     }
     state.recovery_now.lock().unwrap().clear();
     state.cancel_recovery_jobs();
+    // Tunnels live in the foreground only; `mobile_suspended` is already set,
+    // so a tunnel still opening is refused rather than kept.
+    state.tunnels.close_all();
     if let Some(fabric) = state.gateway_manager.fabric.get() {
         fabric.suspend();
     }
