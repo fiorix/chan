@@ -217,8 +217,9 @@ pub fn run(
                 }
             }
             let url = boot_page_url(&state_for_setup).map_err(std::io::Error::other)?;
+            let (build_url, native_page) = main_build_target(&url);
             let builder =
-                WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(url.clone()))
+                WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
                     .title("Chan");
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
@@ -228,7 +229,10 @@ pub fn run(
             // height: build the webview with no accessory view at all.
             #[cfg(target_os = "ios")]
             let builder = builder.with_input_accessory_view_builder(|_| None);
-            builder.build()?;
+            let main = builder.build()?;
+            if let Some(page) = native_page {
+                main.navigate(page)?;
+            }
             let unavailable = url.scheme() == "data";
             *state_for_setup.main_url.lock().unwrap() = Some(url);
             if unavailable {
@@ -277,6 +281,19 @@ pub fn run(
     app.run(|_app, _event| {
         // The platform owns process lifecycle and foreground delivery.
     });
+}
+
+/// What `"main"` is built on, and the native page it then navigates to, for
+/// boot's first page `url`. Tauri builds no webview on a `data:` URL without
+/// its `webview-data-url` feature, and navigates to one, so a native page
+/// is opened by building `"main"` blank and navigating there.
+fn main_build_target(url: &url::Url) -> (url::Url, Option<url::Url>) {
+    if url.scheme() == "data" {
+        let blank = "about:blank".parse().expect("about:blank parses");
+        (blank, Some(url.clone()))
+    } else {
+        (url.clone(), None)
+    }
 }
 
 fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
@@ -360,6 +377,58 @@ mod tests {
             .find("crate::wireguard_keys::exclude_from_backup(")
             .expect("boot excludes the key directory from backups");
         assert!(install < exclude);
+    }
+
+    /// Tauri builds no webview on a `data:` URL without its
+    /// `webview-data-url` feature: the build fails, and boot with it. So boot,
+    /// which opens the native Computers page while the listeners are not
+    /// proved, builds `"main"` blank and then navigates it there. The mock
+    /// runtime cannot run boot, so the order is pinned on the source.
+    #[test]
+    fn boot_builds_main_blank_for_a_native_page() {
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let refused = WebviewWindowBuilder::new(
+            &app,
+            "refused",
+            WebviewUrl::External(crate::computers_unavailable_url()),
+        )
+        .build();
+        assert!(
+            refused.is_err(),
+            "Tauri builds on a data: URL now; the blank build can go"
+        );
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let target = setup
+            .find("let (build_url, native_page) = main_build_target(&url);")
+            .expect("boot picks what main is built on");
+        let build = setup
+            .find("WebviewUrl::External(build_url)")
+            .expect("main is built on it");
+        let built = setup
+            .find("let main = builder.build()?;")
+            .expect("boot keeps the window it built");
+        let navigate = setup
+            .find("main.navigate(page)?;")
+            .expect("then navigates it to the native page");
+        assert!(target < build && build < built && built < navigate);
+    }
+
+    /// Only a native page is built blank, and the blank window then shows it.
+    #[test]
+    fn main_is_built_blank_only_for_a_native_page() {
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let page = crate::computers_unavailable_url();
+        let (build_url, native_page) = main_build_target(&page);
+        assert_eq!(build_url.as_str(), "about:blank");
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(build_url))
+            .build()
+            .expect("a blank main builds");
+        main.navigate(native_page.expect("then the native page"))
+            .unwrap();
+        assert_eq!(main.url().unwrap(), page);
+        let launcher: url::Url = "http://127.0.0.1:8471/?t=tok".parse().unwrap();
+        assert_eq!(main_build_target(&launcher), (launcher.clone(), None));
     }
 
     #[tokio::test]
