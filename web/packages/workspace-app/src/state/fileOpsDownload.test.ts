@@ -18,6 +18,9 @@ const runDesktopDownload = vi.fn<(url: string, name: string, source?: unknown) =
 
 vi.mock("../api/desktop", () => ({
   isTauriDesktop: () => isTauriDesktop(),
+  // A Tauri webview here is chan-desktop; a phone app's branch is in
+  // store.test.ts.
+  isTauriMobileApp: () => false,
   runDesktopDownload: (url: string, name: string, source?: unknown) =>
     runDesktopDownload(url, name, source),
 }));
