@@ -1839,9 +1839,8 @@ window closes). The group is all or nothing: a listener the app
 cannot bind fails the command and closes the others. A devserver
 admits at most 32 live tunnels across every terminal
 (server.tunnel.max_live in server.toml); a command that would exceed
-it is refused whole. Today the tunnels
-carry TCP only; --proto udp is recognized but refused as not
-implemented yet.
+it is refused whole. Today the tunnels carry TCP only; --proto udp is
+recognized but refused as not implemented yet.
 
 The phone app holds at most 8 tunnels, and only while it is in the
 foreground: sending it to the background closes every one, and so
