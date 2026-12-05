@@ -52,6 +52,7 @@ class MainActivity : TauriActivity() {
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         ChanAndroidBridge.attachWebView(webView)
+        WebDownloads.attach(this, webView)
         this.webView = webView
         focusWebView(webView)
         prioritizeChanBack()
