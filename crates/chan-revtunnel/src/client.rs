@@ -88,7 +88,9 @@ pub struct ClientConfig {
     pub base_ws_url: String,
     /// `Authorization: Bearer` value for a directly attached devserver.
     pub bearer: Option<String>,
-    /// `Cookie` value for a gateway-attached devserver.
+    /// `Cookie` value for a gateway-attached devserver, and set only for one:
+    /// a dial with no cookie is a direct one, the only kind whose 409 or 404
+    /// [`refuse`] and [`adopt`] read as the devserver's own answer.
     pub cookie: Option<String>,
     /// `Origin`, required by the gateway on cookie-authenticated upgrades.
     pub origin: Option<String>,
@@ -136,8 +138,9 @@ impl TunnelHandle {
 /// Why a dial of a tunnel's control socket, or what follows it, failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
-    /// A directly attached devserver answered the dial with 409: another app
-    /// holds the tunnel.
+    /// A directly attached devserver answered the dial with 409: the tunnel's
+    /// control socket is already attached, by another app or by an earlier
+    /// answer of this one.
     Taken,
     /// A directly attached devserver answered the dial with 404: the tunnel
     /// has ended, because the app that held it refused it or `cs tunnel`
@@ -149,7 +152,7 @@ pub enum ControlError {
 
 impl ControlError {
     /// Whether the tunnel no longer waits for this app, which then has
-    /// nothing to report: another app holds it, or it has ended.
+    /// nothing to report: it is already held, or it has ended.
     pub fn is_settled(&self) -> bool {
         matches!(self, Self::Taken | Self::Ended)
     }
@@ -158,9 +161,9 @@ impl ControlError {
 impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Taken => f.write_str(
-                "connect tunnel control socket: another app holds the tunnel (HTTP 409)",
-            ),
+            Self::Taken => {
+                f.write_str("connect tunnel control socket: the tunnel is already held (HTTP 409)")
+            }
             Self::Ended => {
                 f.write_str("connect tunnel control socket: the tunnel has ended (HTTP 404)")
             }
@@ -979,7 +982,7 @@ mod tests {
             (
                 "409 Conflict",
                 ControlError::Taken,
-                "another app holds the tunnel (HTTP 409)",
+                "the tunnel is already held (HTTP 409)",
             ),
             (
                 "404 Not Found",
@@ -1005,15 +1008,25 @@ mod tests {
             // A gateway answers the upgrade itself and closes on any
             // devserver refusal; a status it answers is its own, such as an
             // expired session's 404, and a failure.
-            let through_a_gateway = ClientConfig {
+            let through_a_gateway = || ClientConfig {
                 cookie: Some("chan_session=s".into()),
-                ..cfg(&base, spec)
+                ..cfg(&base, spec.clone())
             };
-            match refuse(through_a_gateway, "no").await {
+            match refuse(through_a_gateway(), "no").await {
                 Err(ControlError::Failed(message)) => {
                     assert!(message.contains(&status[..3]), "{message}")
                 }
                 other => panic!("{status} through a gateway: {other:?}"),
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            match adopt(through_a_gateway(), listener, || Ok(())).await {
+                Err(ControlError::Failed(message)) => {
+                    assert!(message.contains(&status[..3]), "{message}")
+                }
+                other => panic!(
+                    "{status} adopted through a gateway: {:?}",
+                    other.map(|handle| handle.bound)
+                ),
             }
         }
     }

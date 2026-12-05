@@ -99,7 +99,7 @@ const RETIRED: &str =
 const DIAL_BOUND: Duration = Duration::from_secs(chan_revtunnel::wire::READY_TIMEOUT_SECS + 5);
 
 /// How long the phone waits before it answers a trigger, so a desktop that
-/// shows the same window answers first.
+/// shows the same window normally answers first.
 pub(crate) const YIELD_DELAY: Duration = Duration::from_millis(1500);
 
 struct Tunnel {
@@ -572,7 +572,8 @@ pub(crate) async fn open_reverse_tunnel_impl<R: tauri::Runtime>(
     let (devserver_id, conn) = devserver_of_page(state, window)?;
     let devserver_port = spec.devserver_port;
     let cfg = client_config(&conn, &payload, spec.clone()).await?;
-    // A desktop showing the same window answers first; see the module doc.
+    // A desktop showing the same window normally answers first; see the
+    // module doc.
     tokio::time::sleep(state.tunnels.yield_delay()).await;
     let refusal = if state.mobile_suspended.load(Ordering::Acquire) {
         Some(SUSPENDED.to_string())
@@ -1419,12 +1420,17 @@ mod tests {
                 .unwrap();
             open_reverse_tunnel_impl(&page.main, &page.state, payload(id, "127.0.0.1"))
                 .await
-                .unwrap_or_else(|err| panic!("{status}: an open another app answered: {err}"));
-            // A refusal another app made moot is not reported, nor an error.
+                .unwrap_or_else(|err| {
+                    panic!("{status}: an open of a taken or ended tunnel: {err}")
+                });
+            // A refusal the tunnel's state made moot is not reported, nor an
+            // error.
             page.state.mobile_suspended.store(true, Ordering::Release);
             open_reverse_tunnel_impl(&page.main, &page.state, payload(id, "127.0.0.1"))
                 .await
-                .unwrap_or_else(|err| panic!("{status}: a refusal another app answered: {err}"));
+                .unwrap_or_else(|err| {
+                    panic!("{status}: a refusal of a taken or ended tunnel: {err}")
+                });
             page.state.mobile_suspended.store(false, Ordering::Release);
         }
         assert_eq!(page.state.tunnels.live_count(), 0);
