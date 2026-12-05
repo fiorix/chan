@@ -74,7 +74,7 @@ impl Registry {
 
 impl ChanStatusLease {
     /// Publish every acknowledged listener with its destination, in the
-    /// command's order, as `desktop <bound> -> devserver 127.0.0.1:<port>`
+    /// command's order, as `app <bound> -> devserver 127.0.0.1:<port>`
     /// pairs separated by `; `, clipped to the message bound. A full own set
     /// disables this lease, including any later failure mark.
     pub fn tunnel_ready<'a>(&mut self, tunnels: impl IntoIterator<Item = (&'a str, u16)>) {

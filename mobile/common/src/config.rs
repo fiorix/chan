@@ -322,10 +322,39 @@ fn gateway_enabled_default() -> bool {
 
 const MAX_RETIRED_EMBEDDED_PORTS: usize = 16;
 
-/// The most ports `cs tunnel` listeners may ever use. Each is kept from the
-/// launcher for good, so the cap keeps the launcher's draw of a fresh port
-/// from an OS range of thousands clear of them.
+/// The ports the launcher draws a fresh origin from. The app draws them
+/// itself (`bind_embedded_port`), since the OS hands out neighbouring ports
+/// on Darwin, and only a tunnel port in this range is kept from the
+/// launcher: no other can be its origin.
+pub(crate) const LAUNCHER_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+
+/// The ports a tunnel that asks for port 0 draws from: below the launcher's,
+/// so such a tunnel never takes a place among the kept tunnel ports.
+pub(crate) const TUNNEL_PICK_PORTS: std::ops::RangeInclusive<u16> = 32768..=49151;
+
+/// A port drawn at random from `range`.
+pub(crate) fn draw_port(range: &std::ops::RangeInclusive<u16>) -> io::Result<u16> {
+    let mut bytes = [0u8; 4];
+    getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
+    let span = u32::from(*range.end() - *range.start()) + 1;
+    Ok(*range.start() + (u32::from_le_bytes(bytes) % span) as u16)
+}
+
+/// The most ports in [`LAUNCHER_PORTS`] `cs tunnel` listeners may ever hold.
+/// Each is kept from the launcher for good, so the cap leaves the launcher
+/// thousands of ports to draw from.
 pub(crate) const MAX_TUNNEL_PORTS: usize = 1024;
+
+/// The refusal of a new tunnel port in [`LAUNCHER_PORTS`] past
+/// [`MAX_TUNNEL_PORTS`], with what to ask for instead.
+pub(crate) fn tunnel_ports_full() -> String {
+    let from = LAUNCHER_PORTS.start();
+    format!(
+        "the phone app keeps every port from {from} up that a tunnel used away from its own \
+         pages and holds {MAX_TUNNEL_PORTS}, its limit; ask for a port below {from}, for 0, \
+         or for one an earlier cs tunnel used"
+    )
+}
 
 /// Move `port` to the newest end of a bounded port list, dropping the oldest
 /// past `bound`.
@@ -369,8 +398,17 @@ fn tunnel_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
+    // Every port in the launcher's range is kept, in order and once: the list
+    // never drops one. No other port can be the launcher's origin.
     let raw = serde_json::Value::deserialize(deserializer)?;
-    Ok(ports_from_json(raw, MAX_TUNNEL_PORTS))
+    let mut seen = std::collections::HashSet::new();
+    Ok(raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_u64().and_then(|port| u16::try_from(port).ok()))
+        .filter(|port| LAUNCHER_PORTS.contains(port) && seen.insert(*port))
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,10 +426,11 @@ pub struct Config {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) embedded_retired_ports: Vec<u16>,
-    /// Loopback ports a `cs tunnel` listener has held, never dropped and at
-    /// most [`MAX_TUNNEL_PORTS`]. The launcher never takes one as its origin:
-    /// a tunnelled page may have left cache entries or a service worker on
-    /// it. Private transport state, like the retired ports.
+    /// Loopback ports in [`LAUNCHER_PORTS`] a `cs tunnel` listener has held,
+    /// never dropped and at most [`MAX_TUNNEL_PORTS`]. The launcher never
+    /// takes one as its origin: a tunnelled page may have left cache entries
+    /// or a service worker on it. Private transport state, like the retired
+    /// ports.
     #[serde(
         default,
         deserialize_with = "tunnel_ports",
@@ -430,19 +469,11 @@ pub struct Config {
 
 impl Config {
     /// The ports the launcher never takes as its origin: its own retired
-    /// ones and every port a tunnel held.
+    /// ones and every port in its range a tunnel held.
     pub(crate) fn launcher_excluded_ports(&self) -> Vec<u16> {
         let mut ports = self.embedded_retired_ports.clone();
         ports.extend(&self.tunnel_ports);
         ports
-    }
-
-    /// Whether a tunnel may listen on `port` without passing the cap: a port
-    /// a tunnel used before takes no new place, and 0, which the OS answers
-    /// with a port, counts as a new one.
-    pub(crate) fn tunnel_port_has_room(&self, port: u16) -> bool {
-        (port != 0 && self.tunnel_ports.contains(&port))
-            || self.tunnel_ports.len() < MAX_TUNNEL_PORTS
     }
 }
 
@@ -520,6 +551,11 @@ impl ConfigStore {
             repeat: false,
             readback_error: false,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_reads_for_test(&mut self) {
+        self.read_failure = true;
     }
 
     #[cfg(test)]
@@ -614,20 +650,28 @@ impl ConfigStore {
     }
 
     /// Keep a port a tunnel listened on from ever being the launcher's
-    /// origin. A port is never dropped; past [`MAX_TUNNEL_PORTS`] a new one
-    /// is an error.
+    /// origin. Only a port in [`LAUNCHER_PORTS`] can be one, so no other is
+    /// kept. A kept port is never dropped; past [`MAX_TUNNEL_PORTS`] a new
+    /// one is an error.
     pub(crate) fn record_tunnel_port(&mut self, port: u16) -> io::Result<()> {
-        let mut cfg = self.get()?;
-        if port == 0 || cfg.tunnel_ports.contains(&port) {
+        if !LAUNCHER_PORTS.contains(&port) {
+            return Ok(());
+        }
+        let context = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!("recording the tunnel's port failed: {error}"),
+            )
+        };
+        let mut cfg = self.get().map_err(context)?;
+        if cfg.tunnel_ports.contains(&port) {
             return Ok(());
         }
         if cfg.tunnel_ports.len() >= MAX_TUNNEL_PORTS {
-            return Err(io::Error::other(format!(
-                "the phone app has used {MAX_TUNNEL_PORTS} tunnel ports, its limit"
-            )));
+            return Err(io::Error::other(tunnel_ports_full()));
         }
         cfg.tunnel_ports.push(port);
-        self.save(&cfg)
+        self.save(&cfg).map_err(context)
     }
 
     /// Forget the current launcher origin after its listener fails identity proof.
@@ -1815,16 +1859,32 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_ports_are_never_dropped_and_a_new_one_past_the_cap_is_refused() {
+    fn port_draws_stay_in_their_range_and_the_ranges_are_apart() {
+        assert!(TUNNEL_PICK_PORTS.end() < LAUNCHER_PORTS.start());
+        let small = 10..=11;
+        let drawn: std::collections::HashSet<u16> =
+            (0..200).map(|_| draw_port(&small).unwrap()).collect();
+        assert_eq!(drawn, [10, 11].into_iter().collect());
+        for range in [TUNNEL_PICK_PORTS, LAUNCHER_PORTS] {
+            for _ in 0..1000 {
+                assert!(range.contains(&draw_port(&range).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_ports_in_the_launchers_range_are_kept_for_good_and_capped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut seeded: Vec<u16> = (1000..).take(MAX_TUNNEL_PORTS - 1).collect();
+        let mut seeded: Vec<u16> = (50000..).take(MAX_TUNNEL_PORTS - 1).collect();
         let mut listed: Vec<serde_json::Value> =
             seeded.iter().map(|port| serde_json::json!(port)).collect();
         listed.extend([
             serde_json::json!("bad"),
             serde_json::json!(70000),
             serde_json::json!(0),
+            // Below the launcher's range: never its origin, so not kept.
+            serde_json::json!(8080),
         ]);
         std::fs::write(
             &path,
@@ -1838,25 +1898,24 @@ mod tests {
             seeded,
             "bad entries are dropped"
         );
-        store.record_tunnel_port(8080).unwrap();
+        store.record_tunnel_port(60000).unwrap();
         // A port already held takes no new place and keeps its own.
-        store.record_tunnel_port(1000).unwrap();
-        let err = store.record_tunnel_port(8081).unwrap_err();
+        store.record_tunnel_port(50000).unwrap();
+        // A port the launcher never draws is not kept, and takes no place.
+        store.record_tunnel_port(8081).unwrap();
+        let err = store.record_tunnel_port(60001).unwrap_err();
+        assert!(err.to_string().contains("ask for a port below"), "{err}");
         assert!(
             err.to_string().contains(&MAX_TUNNEL_PORTS.to_string()),
             "{err}"
         );
         let cfg = store.get().unwrap();
-        seeded.push(8080);
+        seeded.push(60000);
         assert_eq!(cfg.tunnel_ports, seeded, "no port is ever dropped");
-        assert!(cfg.tunnel_port_has_room(1000));
-        assert!(!cfg.tunnel_port_has_room(8081));
-        assert!(
-            !cfg.tunnel_port_has_room(0),
-            "an OS-picked port is a new one"
-        );
         let excluded = cfg.launcher_excluded_ports();
-        assert!(excluded.contains(&40000) && excluded.contains(&1000) && excluded.contains(&8080));
+        assert!(
+            excluded.contains(&40000) && excluded.contains(&50000) && excluded.contains(&60000)
+        );
     }
 
     #[test]

@@ -1821,15 +1821,16 @@ SPEC is [bind-address:]desktop:devserver, or one side for both ends:
 3000 reads as 3000:3000. Each side is a port or an inclusive range
 first-last: 8000-8010 pairs each desktop port with the same devserver
 port, 8000-8010:3000-3010 pairs the two ranges in order (they must
-have the same length), and 0:3000-3010 lets the OS pick a desktop
+have the same length), and 0:3000-3010 lets the app pick a desktop
 port for each devserver port. The desktop side is the port on the
 app's machine: the phone's, in the phone app. Several SPECs open as
 one group. The bind address defaults to loopback and applies to
 every tunnel of its SPEC. chan-desktop accepts an explicit
 non-loopback address with a warning, because it exposes the
 forwarded ports to that machine's network; the phone app listens on
-127.0.0.1 only and refuses any other address. Desktop port 0 asks
-the OS there for a free port; the acknowledgement names the port
+127.0.0.1 only and refuses any other address. Desktop port 0 picks
+a free port: chan-desktop asks its OS for one, and the phone app
+draws one from 32768 to 49151. The acknowledgement names the port
 that was bound.
 
 The command IS the tunnels: it stays in the foreground for their
@@ -1839,17 +1840,17 @@ window closes). The group is all or nothing: a listener the app
 cannot bind fails the command and closes the others. A devserver
 admits at most 32 live tunnels across every terminal
 (server.tunnel.max_live in server.toml); a command that would exceed
-it is refused whole. Today the tunnels
-carry TCP only; --proto udp is recognized but refused as not
-implemented yet.
+it is refused whole. Today the tunnels carry TCP only; --proto udp is
+recognized but refused as not implemented yet.
 
 The phone app holds at most 8 tunnels, and only while it is in the
 foreground: sending it to the background closes every one, and so
 does disconnecting or reconnecting this computer in the app. It
-refuses its own ports, and after 1024 different tunnel ports it asks
-for one an earlier tunnel used. Its pane menu lists this devserver's
-tunnels under Tunnels; a row opens the page in the app's in-app
-browser view.
+refuses its own ports, and it keeps every port from 49152 up that a
+tunnel used away from its own pages: past 1024 of those it refuses a
+new one, so ask for a lower port, or 0. Its pane menu lists this
+devserver's tunnels under Tunnels; a row opens the page in the app's
+in-app browser view.
 "#;
 
 /// `cs tunnel` examples, side effects, and caveats.
@@ -1872,9 +1873,8 @@ pub(crate) const CS_TUNNEL_AFTER: &str = r#"EXAMPLES:
     the same port on this host.
 
   cs tunnel 0:3000-3002
-    Three tunnels to ports 3000, 3001 and 3002 on this host; the OS
-    on the app's machine picks a free port for each, read them from
-    the ack on stderr.
+    Three tunnels to ports 3000, 3001 and 3002 on this host; the app
+    picks a free port for each, read them from the ack on stderr.
 
   cs tunnel 0.0.0.0:8080:3000
     Listens on every interface of the desktop machine. Warns:

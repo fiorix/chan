@@ -245,6 +245,19 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     Ok(true)
 }
 
+/// The ports of every launcher origin this process granted: the live one and
+/// each the listener left. Tauri cannot take a grant back, so each keeps the
+/// launcher's commands until the app restarts.
+pub(crate) fn launcher_granted_ports() -> Vec<u16> {
+    let minted = minted_origins().lock().unwrap_or_else(|e| e.into_inner());
+    minted
+        .iter()
+        .filter_map(|key| key.strip_prefix("launcher http://"))
+        .filter_map(|addr| addr.parse::<std::net::SocketAddr>().ok())
+        .map(|addr| addr.port())
+        .collect()
+}
+
 /// Grant `"main"` the launcher's commands on the embedded server's exact
 /// loopback origin, once per origin and process. A port the listener has
 /// left keeps its grant until the app restarts, as Tauri has no
