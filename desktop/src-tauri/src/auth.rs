@@ -66,6 +66,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+#[cfg(not(test))]
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -119,6 +120,7 @@ pub const AUTH_CHANGED: &str = "auth-changed";
 /// string suitable for a banner.
 pub const AUTH_ERROR: &str = "auth-error";
 
+#[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "chan-desktop";
 /// Path the loopback listener answers and the `redirect_uri` names.
 const LOOPBACK_CALLBACK_PATH: &str = "/auth/callback";
@@ -191,15 +193,36 @@ pub struct AuthStatus {
     pub expires_at: Option<String>,
 }
 
+#[cfg(not(test))]
 fn entry_for(account: &str) -> Result<Entry, String> {
     Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| format!("keychain entry: {e}"))
 }
 
+/// The host tests' credential service: one process-wide map in place of the
+/// OS keychain, which on a developer's Mac is the login keychain holding the
+/// installed app's own gateway PATs under the same account names.
+#[cfg(test)]
+fn host_test_credentials() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    static CREDENTIALS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CREDENTIALS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
     let json = serde_json::to_string(pat).map_err(|e| format!("encoding PAT: {e}"))?;
-    entry_for(account)?
-        .set_password(&json)
-        .map_err(|e| format!("writing keychain: {e}"))
+    #[cfg(test)]
+    {
+        host_test_credentials().insert(account.to_string(), json);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        entry_for(account)?
+            .set_password(&json)
+            .map_err(|e| format!("writing keychain: {e}"))
+    }
 }
 
 /// Best-effort hostname for the PAT label. Fall back to a generic
@@ -349,10 +372,9 @@ pub fn gateway_account(identity_origin: &str) -> String {
     format!("gateway:{identity_origin}")
 }
 
-/// Test-only gateway PAT source, consulted before the OS keyring:
-/// entry-scoped keyring mocks don't share state across `Entry`
-/// instances, and a headless test host has no real credential service,
-/// so flow tests seed credentials here.
+/// Test-only gateway PAT source keyed by identity origin, consulted before
+/// the host-test credentials, so flow tests seed a credential without going
+/// through an account name.
 #[cfg(test)]
 pub(crate) fn test_gateway_pats() -> &'static Mutex<std::collections::HashMap<String, StoredPat>> {
     static PATS: OnceLock<Mutex<std::collections::HashMap<String, StoredPat>>> = OnceLock::new();
@@ -410,8 +432,8 @@ impl Drop for GatewayPatAbsence {
 }
 
 /// Answer the PAT load with no stored PAT until the returned guard drops,
-/// including on panic, whatever the host keychain holds: a headless test
-/// host may have no credential service to report an absent entry from.
+/// including on panic, whatever the seeded PATs or the host-test credentials
+/// hold for the origin.
 #[cfg(test)]
 pub(crate) fn absent_gateway_pat_for_test(identity_origin: &str) -> GatewayPatAbsence {
     test_gateway_pat_absences()
@@ -443,6 +465,16 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
         return Ok(Some(pat.clone()));
     }
     let account = gateway_account(identity_origin);
+    #[cfg(test)]
+    {
+        let stored = host_test_credentials().get(&account).cloned();
+        stored
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|e| format!("decoding stored gateway PAT: {e}"))
+            })
+            .transpose()
+    }
+    #[cfg(not(test))]
     match entry_for(&account)?.get_password() {
         Ok(s) => serde_json::from_str(&s)
             .map(Some)
@@ -475,6 +507,12 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
         return Ok(());
     }
     let account = gateway_account(identity_origin);
+    #[cfg(test)]
+    {
+        host_test_credentials().remove(&account);
+        Ok(())
+    }
+    #[cfg(not(test))]
     match entry_for(&account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("clearing gateway keychain: {e}")),
@@ -1268,8 +1306,8 @@ fn read_stored_pat(identity_origin: &str) -> Result<Option<StoredPat>, String> {
     load_gateway_pat(identity_origin)
 }
 
-/// Tests answer from the in-process store alone: a headless test host has
-/// no credential service to read.
+/// Tests answer from the seeded PATs and the injected load errors alone,
+/// the seams flow tests set a stored token up through.
 #[cfg(test)]
 fn read_stored_pat(identity_origin: &str) -> Result<Option<StoredPat>, String> {
     if let Some(error) = test_gateway_pat_load_errors()
@@ -1627,6 +1665,44 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(crate) static SLOT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A PAT stored under its account lands in the host-test credentials,
+    /// and is loaded and cleared from there.
+    #[test]
+    fn a_stored_pat_round_trips_through_the_host_test_credentials() {
+        let origin = "https://round-trip.keychain.example.test";
+        let pat = StoredPat {
+            id: "pat-1".into(),
+            secret: "secret-1".into(),
+            label: "chan-desktop @ test".into(),
+            expires_at: String::new(),
+        };
+        assert_eq!(load_gateway_pat(origin).unwrap().map(|p| p.id), None);
+        store_for(&gateway_account(origin), &pat).unwrap();
+        assert!(
+            host_test_credentials().contains_key(&gateway_account(origin)),
+            "the PAT is held in the host-test credentials"
+        );
+        let loaded = load_gateway_pat(origin).unwrap().expect("the stored PAT");
+        assert_eq!(
+            (loaded.id, loaded.secret),
+            ("pat-1".into(), "secret-1".into())
+        );
+        clear_gateway_pat(origin).unwrap();
+        assert_eq!(load_gateway_pat(origin).unwrap().map(|p| p.id), None);
+    }
+
+    /// A stored value that is not a PAT fails the load with the decoding
+    /// error, as an unreadable keychain entry does.
+    #[test]
+    fn a_malformed_stored_pat_fails_to_load() {
+        let origin = "https://malformed.keychain.example.test";
+        host_test_credentials().insert(gateway_account(origin), "not a PAT".into());
+        let err = load_gateway_pat(origin).unwrap_err();
+        assert!(err.contains("decoding stored gateway PAT"), "{err}");
+        clear_gateway_pat(origin).unwrap();
+        assert_eq!(load_gateway_pat(origin).unwrap().map(|p| p.id), None);
+    }
 
     pub(crate) fn install_pending_for_test(
         id: &str,
