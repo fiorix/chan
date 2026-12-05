@@ -2500,41 +2500,160 @@ impl BodyDigest {
         self.len = self.len.saturating_add(chunk.len() as u64);
     }
 
-    /// Whether `current`, a file of `current_size` bytes, holds exactly
-    /// the body. Reads the file only when the sizes agree.
-    fn equals(self, current_size: u64, current: impl FnOnce() -> Option<String>) -> bool {
+    /// The stat of the file `file` reads, which was `size` bytes at the last
+    /// look, when it holds exactly the body. Read only when the sizes agree.
+    fn equals<'a>(
+        self,
+        size: u64,
+        file: impl FnOnce() -> Option<&'a FileDigest>,
+    ) -> Option<FileStat> {
         use sha2::Digest;
-        if current_size != self.len {
-            return false;
+        let len = self.len;
+        if size != len {
+            return None;
         }
         let body: [u8; 32] = self.hasher.finalize().into();
-        current().is_some_and(|text| chan_workspace::loaded_text_sha256(&text) == body)
+        file()
+            .filter(|file| file.stat.size == len && file.verbatim == body)
+            .map(|file| file.stat.clone())
     }
+}
+
+/// How much of a file a judged read takes at a time.
+const JUDGED_READ_CHUNK: usize = chan_workspace::BINARY_STREAM_CHUNK_SIZE;
+
+/// The file a disk-path write is judged against, as one read of it found
+/// it: the stat of the handle it read through, and the SHA-256 of its bytes,
+/// verbatim and with line ends normalized. The read hashes the file a chunk
+/// at a time and never holds it whole, so a file of any size is judged: a
+/// legacy text file past the text write limit stays rewritable at its own
+/// size, and its saves are judged as any other's.
+struct FileDigest {
+    stat: FileStat,
+    verbatim: [u8; 32],
+    normalized: [u8; 32],
+}
+
+/// A [`FileDigest`] taken from the events of a chunked text read.
+struct FileDigesting {
+    stat: Option<FileStat>,
+    verbatim: sha2::Sha256,
+    normalized: crate::self_writes::NormalizedSha256,
+    done: bool,
+}
+
+impl FileDigesting {
+    fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            stat: None,
+            verbatim: sha2::Sha256::new(),
+            normalized: crate::self_writes::NormalizedSha256::new(),
+            done: false,
+        }
+    }
+
+    /// Take one event of the read, which always goes on.
+    fn take(&mut self, event: chan_workspace::TextReadEvent<'_>) -> bool {
+        use sha2::Digest;
+        match event {
+            chan_workspace::TextReadEvent::Meta(stat) => self.stat = Some(stat.clone()),
+            chan_workspace::TextReadEvent::Chunk(text) => {
+                #[cfg(test)]
+                judged_reads::note(text.len());
+                self.verbatim.update(text.as_bytes());
+                self.normalized.update(text.as_bytes());
+            }
+            chan_workspace::TextReadEvent::Done => self.done = true,
+        }
+        true
+    }
+
+    /// The digest of a read that reached the file's end.
+    fn finish(self) -> Option<FileDigest> {
+        use sha2::Digest;
+        let stat = self.stat.filter(|_| self.done)?;
+        Some(FileDigest {
+            stat,
+            verbatim: self.verbatim.finalize().into(),
+            normalized: self.normalized.finalize(),
+        })
+    }
+}
+
+/// The digest of the file `read` streams through the chunked text read it
+/// is handed, or `None` when the read fails: the file is gone, or is not
+/// editable text, or not UTF-8.
+fn digest_file(
+    read: impl FnOnce(
+        &mut dyn FnMut(chan_workspace::TextReadEvent<'_>) -> bool,
+    ) -> chan_workspace::Result<()>,
+) -> Option<FileDigest> {
+    let mut digesting = FileDigesting::new();
+    read(&mut |event| digesting.take(event)).ok()?;
+    digesting.finish()
+}
+
+/// Whether the file holds `chunk` where `range`, a read of the file's bytes
+/// under it, was opened: compared a block at a time, so no more of the file
+/// than the chunk is read. A file that is gone or shorter does not.
+fn file_holds(range: chan_workspace::Result<BoundedFileReader>, chunk: &[u8]) -> bool {
+    let Ok(range) = range else {
+        return false;
+    };
+    if range.slice().1 != chunk.len() as u64 {
+        return false;
+    }
+    let mut at = 0;
+    for block in range {
+        let Ok(block) = block else {
+            return false;
+        };
+        #[cfg(test)]
+        judged_reads::note(block.len());
+        let end = at + block.len();
+        if chunk.get(at..end) != Some(block.as_slice()) {
+            return false;
+        }
+        at = end;
+    }
+    at == chunk.len()
+}
+
+/// What the disk path's judgment of a whole body decided.
+enum Judged {
+    /// Write the body over the file.
+    Write,
+    /// The file holds the body already: nothing is written, and the answer
+    /// names the file as the read that compared the two found it.
+    Unchanged(FileStat),
 }
 
 /// Judge a write once its whole body is in hand, in the disk path's order:
 /// an equal body succeeds as it is, then create-only, then the base hash,
-/// then the token. `current` reads the file's text. The answer is `Ok(true)`
-/// to write, `Ok(false)` for the equal body.
+/// then the token. `digest` reads the file, once at most.
 fn judge_disk_write(
     stat: Option<&FileStat>,
-    digest: BodyDigest,
-    current: impl Fn() -> Option<String>,
+    body: BodyDigest,
+    digest: impl Fn() -> Option<FileDigest>,
     preconditions: &WritePreconditions,
-) -> chan_workspace::Result<bool> {
+) -> chan_workspace::Result<Judged> {
+    let file = std::cell::OnceCell::new();
+    let look = || file.get_or_init(&digest).as_ref();
     if let Some(stat) = stat {
-        if digest.equals(stat.size, &current) {
-            return Ok(false);
+        if let Some(read) = body.equals(stat.size, look) {
+            return Ok(Judged::Unchanged(read));
         }
     }
-    judge_changed_write(stat, current, preconditions).map(|()| true)
+    judge_changed_write(stat, look, preconditions).map(|()| Judged::Write)
 }
 
 /// The disk path's judgment of a body that is not the file's own text:
-/// create-only, then the base hash, then the token.
-fn judge_changed_write(
+/// create-only, then the base hash, then the token. `file` is the file's
+/// digest, read only for a base hash.
+fn judge_changed_write<'a>(
     stat: Option<&FileStat>,
-    current: impl Fn() -> Option<String>,
+    file: impl Fn() -> Option<&'a FileDigest>,
     preconditions: &WritePreconditions,
 ) -> chan_workspace::Result<()> {
     let current_mtime_ns = stat.and_then(|stat| stat.mtime_ns);
@@ -2542,11 +2661,9 @@ fn judge_changed_write(
         return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
     }
     // A gone or unreadable file holds no text a base can name.
-    let base_matches = preconditions.base_sha256.map(|base| {
-        stat.is_some()
-            && current()
-                .is_some_and(|text| crate::self_writes::normalized_text_sha256(&text) == base)
-    });
+    let base_matches = preconditions
+        .base_sha256
+        .map(|base| stat.is_some() && file().is_some_and(|file| file.normalized == base));
     // No live authority takes this write, so the id it may name is
     // compared with nothing: the base hash or the disk token decides.
     match check_write_preconditions_based(
@@ -2566,97 +2683,67 @@ fn judge_changed_write(
     }
 }
 
-/// The text the disk path judges a write against: the file's, when it is
-/// editable text within the text write limit. A larger file is never read
-/// to judge a write, since the editor cannot have loaded it: no body is
-/// taken as equal to it and no base hash names it.
-fn judged_text(read: chan_workspace::Result<(String, FileStat)>) -> Option<String> {
-    match read {
-        Ok((text, stat)) if stat.size <= chan_workspace::TEXT_WRITE_LIMIT => Some(text),
-        _ => None,
-    }
-}
-
-/// How far a judged read of a file goes: the text write limit.
-const JUDGED_READ_LIMIT: usize = chan_workspace::TEXT_WRITE_LIMIT as usize;
-
-/// Whether `file` holds `chunk` at `at`.
-fn holds_at(file: &Option<Vec<u8>>, at: usize, chunk: &[u8]) -> bool {
-    file.as_ref()
-        .and_then(|file| file.get(at..at.saturating_add(chunk.len())))
-        == Some(chunk)
-}
-
 /// A write the file's state at its start already refuses unless its body is
 /// the file's own text. The body is compared with the file as it streams,
-/// and the refusal is answered the moment the two differ, without waiting
-/// for the rest of a body that can no longer succeed; the file is looked at
-/// again first, so a file that became the body meanwhile, or that lets a
-/// changed body through now, does not refuse it, and a refusal names the
-/// file as it is. A body that matches to its end is judged whole, with
-/// everything else, once it is in.
+/// each chunk with the file's bytes under it read as the chunk arrives, so
+/// the file is never held, and the refusal is answered the moment the two
+/// differ, without waiting for the rest of a body that can no longer
+/// succeed. The file is judged again first, so a file that became the body
+/// meanwhile, or that lets a changed body through now, does not refuse it,
+/// and a refusal names the file as it is. A body that matches to its end is
+/// judged whole, with everything else, once it is in; one whose earlier
+/// chunks met an earlier file is judged whole there too.
 struct EarlyRefusal {
-    /// The file's bytes at the write's start, or `None` when there is no
-    /// file the body could equal.
-    file: Option<Vec<u8>>,
-    seen: usize,
+    /// How much of the body has met the file so far.
+    seen: u64,
     current_mtime_ns: Option<i64>,
 }
 
 impl EarlyRefusal {
     /// The refusal a write would meet if its body differs from the file, or
-    /// `None` when the file's state lets a changed body through. Reads the
-    /// file once.
+    /// `None` when the file's state lets a changed body through. `digest`
+    /// reads the file, only for a base hash.
     fn at_start(
         stat: Option<&FileStat>,
-        current: impl Fn() -> Option<String>,
+        digest: impl Fn() -> Option<FileDigest>,
         preconditions: &WritePreconditions,
     ) -> chan_workspace::Result<Option<Self>> {
-        let read = std::cell::OnceCell::new();
-        let text = || read.get_or_init(|| stat.and_then(|_| current())).clone();
-        match judge_changed_write(stat, text, preconditions) {
+        let file = std::cell::OnceCell::new();
+        let look = || file.get_or_init(&digest).as_ref();
+        match judge_changed_write(stat, look, preconditions) {
             Ok(()) => Ok(None),
-            Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => {
-                let file = read
-                    .into_inner()
-                    .unwrap_or_else(|| stat.and_then(|_| current()));
-                Ok(Some(Self {
-                    file: file.map(String::into_bytes),
-                    seen: 0,
-                    current_mtime_ns,
-                }))
-            }
+            Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => Ok(Some(Self {
+                seen: 0,
+                current_mtime_ns,
+            })),
             Err(error) => Err(error),
         }
     }
 
-    /// The early judgment past the body's next `chunk`. While the body is
-    /// the file's text it goes on. Once the two differ, `now` judges the
-    /// file as it is: a file that lets a changed body through ends the early
-    /// judgment, one whose text still starts with the body so far takes over
-    /// (the first attempt of a retried save landed meanwhile), and any other
-    /// refuses the write, naming the file it judged.
+    /// The early judgment past the body's next `chunk`; `holds` says
+    /// whether the file holds a chunk at a byte offset. While the file holds
+    /// the body it goes on. Once the two differ, `now` judges the file as it
+    /// is: a file that lets a changed body through ends the early judgment,
+    /// one that holds the chunk by now takes over (the first attempt of a
+    /// retried save landed meanwhile), and any other refuses the write,
+    /// naming the file it judged.
     fn advance(
         mut self,
         chunk: &[u8],
+        holds: impl Fn(u64, &[u8]) -> bool,
         now: impl FnOnce() -> chan_workspace::Result<Option<Self>>,
     ) -> chan_workspace::Result<Option<Self>> {
-        if holds_at(&self.file, self.seen, chunk) {
-            self.seen += chunk.len();
+        let at = self.seen;
+        let past = at + chunk.len() as u64;
+        if holds(at, chunk) {
+            self.seen = past;
             return Ok(Some(self));
         }
         let Some(mut now) = now()? else {
             return Ok(None);
         };
-        // The body so far is the earlier file's first `seen` bytes.
-        let seen = self.seen;
-        let same_start = seen == 0
-            || matches!(
-                (&self.file, &now.file),
-                (Some(before), Some(after)) if before.get(..seen) == after.get(..seen)
-            );
-        if same_start && holds_at(&now.file, seen, chunk) {
-            now.seen = seen + chunk.len();
+        if holds(at, chunk) {
+            now.seen = past;
             Ok(Some(now))
         } else {
             Err(now.refusal())
@@ -2668,6 +2755,14 @@ impl EarlyRefusal {
             current_mtime_ns: self.current_mtime_ns,
         }
     }
+}
+
+/// The key a test hook of a disk-path write is registered under: the
+/// workspace root, canonical as the write sees it, and the path in it.
+#[cfg(test)]
+fn hold_key(root: &std::path::Path, rel: &str) -> (std::path::PathBuf, String) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    (root, rel.to_string())
 }
 
 /// Tells a test when a disk-path write has judged the file it found at its
@@ -2684,11 +2779,6 @@ pub(super) mod early_judgment_hold {
     static WATCHERS: LazyLock<Mutex<HashMap<Key, tokio::sync::oneshot::Sender<()>>>> =
         LazyLock::new(Default::default);
 
-    fn key(root: &Path, rel: &str) -> Key {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        (root, rel.to_string())
-    }
-
     /// Be told once the next disk-path write of `rel` under `root` has
     /// judged the file at its start.
     pub(crate) fn watch(root: &Path, rel: &str) -> tokio::sync::oneshot::Receiver<()> {
@@ -2696,7 +2786,7 @@ pub(super) mod early_judgment_hold {
         WATCHERS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(key(root, rel), tx);
+            .insert(super::hold_key(root, rel), tx);
         rx
     }
 
@@ -2704,9 +2794,115 @@ pub(super) mod early_judgment_hold {
         let watcher = WATCHERS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&key(root, rel));
+            .remove(&super::hold_key(root, rel));
         if let Some(watcher) = watcher {
             let _ = watcher.send(());
+        }
+    }
+}
+
+/// Tells a test how much of a file a disk-path write had in hand at once
+/// while it judged the write: the largest piece of the file, and the bytes
+/// of all the pieces, that the write's readers of the file
+/// ([`FileDigesting::take`] and [`file_holds`]) were handed on the thread
+/// that judged it.
+#[cfg(test)]
+pub(super) mod judged_reads {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+
+    /// What a judgment read of its file.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Reads {
+        pub(crate) largest: usize,
+        pub(crate) bytes: u64,
+    }
+
+    thread_local! {
+        /// The reads of the judgment this thread runs, while a test
+        /// watches it.
+        static READS: Cell<Option<Reads>> = const { Cell::new(None) };
+    }
+
+    static WATCHERS: LazyLock<Mutex<HashMap<Key, Sender<Reads>>>> = LazyLock::new(Default::default);
+
+    /// Be told what the next disk-path write of `rel` under `root` reads.
+    pub(crate) fn watch(root: &Path, rel: &str) -> Receiver<Reads> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), tx);
+        rx
+    }
+
+    /// Count the reads of the write of `rel` under `root` on this thread,
+    /// when a test watches it, until the guard drops.
+    pub(super) fn measure(root: &Path, rel: &str) -> Option<Measured> {
+        let tx = WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel))?;
+        READS.with(|reads| reads.set(Some(Reads::default())));
+        Some(Measured { tx })
+    }
+
+    pub(super) struct Measured {
+        tx: Sender<Reads>,
+    }
+
+    impl Drop for Measured {
+        fn drop(&mut self) {
+            let reads = READS.with(Cell::take).unwrap_or_default();
+            let _ = self.tx.send(reads);
+        }
+    }
+
+    pub(super) fn note(len: usize) {
+        READS.with(|reads| {
+            if let Some(mut seen) = reads.get() {
+                seen.largest = seen.largest.max(len);
+                seen.bytes += len as u64;
+                reads.set(Some(seen));
+            }
+        });
+    }
+}
+
+/// Runs a test's step inside a disk-path write whose body is whole, between
+/// its last look at the file's stat and the read that judges the body, so
+/// the test can change the file in between.
+#[cfg(test)]
+pub(super) mod after_preflight_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next disk-path write of `rel` under `root`.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
         }
     }
 }
@@ -2719,8 +2915,8 @@ pub(super) mod early_judgment_hold {
 /// attach holds from before its disk read through its insert, so a document
 /// or drawing session built while the body was arriving either saw this
 /// write's file or refuses it here. A session in the removed state takes no
-/// write and does not refuse one. The file is read to judge the write only
-/// within the text write limit ([`judged_text`]).
+/// write and does not refuse one. The file is judged by streamed reads
+/// ([`FileDigest`], [`file_holds`]), whatever its size.
 async fn write_streamed_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
@@ -2732,10 +2928,12 @@ async fn write_streamed_text(
     let state = Arc::clone(state);
     let cancel = state.bulk_transfer.stall_signal();
     let consumer = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _measured = judged_reads::measure(workspace.root(), &path);
         let mut ended = None;
         let mut path_lock = None;
         let mut reservation = None;
-        let mut digest = BodyDigest::new();
+        let mut body_digest = BodyDigest::new();
         let session_took = || {
             state
                 .doc_sessions
@@ -2746,11 +2944,20 @@ async fn write_streamed_text(
                     .get(&path)
                     .is_some_and(|session| session.diverts_http_write())
         };
-        let current =
-            || judged_text(workspace.read_text_with_stat_bounded(&path, JUDGED_READ_LIMIT));
+        let digest = || {
+            digest_file(|take| {
+                workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
+            })
+        };
+        let holds = |at: u64, chunk: &[u8]| {
+            file_holds(
+                workspace.read_bytes_bounded_slice(&path, at, chunk.len() as u64),
+                chunk,
+            )
+        };
         let judge_now = || {
             let writable = workspace.ensure_writable(&path)?;
-            EarlyRefusal::at_start(writable.stat.as_ref(), current, &preconditions)
+            EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
         };
         let mut early = judge_now()?;
         #[cfg(test)]
@@ -2758,7 +2965,7 @@ async fn write_streamed_text(
         let result = workspace.write_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
             consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
                 if let Some(judgment) = early.take() {
-                    match judgment.advance(chunk, judge_now) {
+                    match judgment.advance(chunk, holds, judge_now) {
                         Ok(next) => early = next,
                         Err(refusal) => {
                             // Refused whatever the rest holds; a session that
@@ -2770,7 +2977,7 @@ async fn write_streamed_text(
                         }
                     }
                 }
-                digest.update(chunk);
+                body_digest.update(chunk);
                 sink.write_chunk(chunk)
             })?;
             path_lock = Some(state.doc_sessions.path_locks().lock_blocking(&path));
@@ -2781,9 +2988,12 @@ async fn write_streamed_text(
                 ));
             }
             let writable = workspace.ensure_writable(&path)?;
-            let digest = std::mem::replace(&mut digest, BodyDigest::new());
-            if !judge_disk_write(writable.stat.as_ref(), digest, current, &preconditions)? {
-                let stat = writable.stat.expect("an equal body met a file");
+            #[cfg(test)]
+            after_preflight_hold::run(workspace.root(), &path);
+            let body = std::mem::replace(&mut body_digest, BodyDigest::new());
+            if let Judged::Unchanged(stat) =
+                judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
+            {
                 ended = Some(DiskWrite::Unchanged(stat));
                 return Err(chan_workspace::ChanError::Io(
                     "the file holds the body".into(),
@@ -3004,31 +3214,44 @@ async fn write_draft_file(
     let source_w = window_from_query(source_w).map(str::to_string);
     let cancel = state.bulk_transfer.stall_signal();
     let consumer = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _measured = judged_reads::measure(pin.workspace().root(), &write_path);
         let files = pin.workspace().draft_files()?;
         let mut unchanged = None;
-        let mut digest = BodyDigest::new();
-        let read_current = || {
-            judged_text(files.read_text_with_stat_bounded(&write_path, pin.id(), JUDGED_READ_LIMIT))
+        let mut body_digest = BodyDigest::new();
+        let digest = || {
+            digest_file(|take| {
+                files.read_text_with_stat_chunked(&write_path, pin.id(), JUDGED_READ_CHUNK, take)
+            })
+        };
+        let holds = |at: u64, chunk: &[u8]| {
+            file_holds(
+                files.read_bytes_bounded_slice(&write_path, pin.id(), at, chunk.len() as u64),
+                chunk,
+            )
         };
         let judge_now = || {
             let writable = files.ensure_writable(&write_path, pin.id())?;
-            EarlyRefusal::at_start(writable.stat.as_ref(), read_current, &preconditions)
+            EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
         };
         let mut early = judge_now()?;
         let written =
             files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, |sink| {
                 consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
                     if let Some(judgment) = early.take() {
-                        early = judgment.advance(chunk, judge_now)?;
+                        early = judgment.advance(chunk, holds, judge_now)?;
                     }
-                    digest.update(chunk);
+                    body_digest.update(chunk);
                     sink.write_chunk(chunk)
                 })?;
                 let writable = files.ensure_writable(&write_path, pin.id())?;
-                let digest = std::mem::replace(&mut digest, BodyDigest::new());
-                if !judge_disk_write(writable.stat.as_ref(), digest, read_current, &preconditions)?
+                #[cfg(test)]
+                after_preflight_hold::run(pin.workspace().root(), &write_path);
+                let body = std::mem::replace(&mut body_digest, BodyDigest::new());
+                if let Judged::Unchanged(stat) =
+                    judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
                 {
-                    unchanged = writable.stat;
+                    unchanged = Some(stat);
                     return Err(chan_workspace::ChanError::Io(
                         "the file holds the body".into(),
                     ));
@@ -12485,31 +12708,215 @@ mod text_safety_tests {
         answered(put.await.unwrap()).await
     }
 
-    /// The disk path never reads a file past the text write limit to judge a
-    /// write: no body is taken as equal to it, and a write with a stale token
-    /// is refused naming the file's token.
-    #[tokio::test]
-    async fn a_file_past_the_text_write_limit_is_not_read_to_judge_a_write() {
-        let (_cfg, root, state) = divert_app();
-        let big = "a".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1);
-        std::fs::write(root.path().join("big.md"), &big).unwrap();
-        let current = mtime_ns(root.path(), "big.md");
-        let response = super::api_write_file(
-            State(state.clone()),
-            AxumPath("big.md".to_string()),
-            crate::extract::Query(WriteFileQuery {
-                expected_mtime_ns: Some("1".into()),
-                ..WriteFileQuery::default()
-            }),
-            Body::from(big),
+    /// A legacy text file just past the text write limit, its last line end
+    /// a CRLF, and a body of its size with other text: the file stays
+    /// rewritable at its own size, so a save of it is judged as any other.
+    fn past_the_text_write_limit() -> (String, String) {
+        let limit = chan_workspace::TEXT_WRITE_LIMIT as usize;
+        let file = format!("{}\r\nb", "a".repeat(limit - 2));
+        let other = format!("{}\r\nc", "a".repeat(limit - 2));
+        (file, other)
+    }
+
+    /// Saves of a file past the text write limit, at `uri` (the file's
+    /// write route with a query to add to), judged as any save is: an equal
+    /// retry whose first attempt landed succeeds and names the file's token,
+    /// a save naming a base the file does not hold (here the hash of its
+    /// first `TEXT_WRITE_LIMIT` bytes alone) is refused, and a save naming
+    /// the base the whole file holds is taken. `file` is the file on disk.
+    async fn judge_saves_of_a_file_past_the_limit(
+        state: &Arc<AppState>,
+        uri: &str,
+        file: &std::path::Path,
+    ) {
+        let (text, other) = past_the_text_write_limit();
+        std::fs::write(file, &text).unwrap();
+        let current = std::fs::metadata(file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        let (retried, answer) =
+            http(state, "PUT", &format!("{uri}expected_mtime_ns=1"), &text).await;
+        assert_eq!(
+            (retried, answer["mtime_ns"].as_str()),
+            (StatusCode::OK, Some(current.as_str())),
+            "an equal retry: {answer}"
+        );
+        let limit = chan_workspace::TEXT_WRITE_LIMIT as usize;
+        let prefix = hex(&crate::self_writes::normalized_text_sha256(&text[..limit]));
+        let (refused, answer) = http(
+            state,
+            "PUT",
+            &format!("{uri}expected_mtime_ns=1&base_sha256={prefix}"),
+            &other,
         )
         .await;
-        let (written, answer) = answered(response).await;
         assert_eq!(
-            (written, answer["current_mtime_ns"].as_str()),
-            (StatusCode::CONFLICT, Some(current.to_string().as_str())),
-            "{answer}"
+            refused,
+            StatusCode::CONFLICT,
+            "a base of the first bytes: {answer}"
         );
+        let base = hex(&crate::self_writes::normalized_text_sha256(&text));
+        let (saved, answer) = http(
+            state,
+            "PUT",
+            &format!("{uri}expected_mtime_ns=1&base_sha256={base}"),
+            &other,
+        )
+        .await;
+        assert_eq!(saved, StatusCode::OK, "a base of the whole file: {answer}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), other);
+    }
+
+    /// A workspace file past the text write limit is judged whole.
+    #[tokio::test]
+    async fn a_file_past_the_text_write_limit_is_judged_whole() {
+        let (_cfg, root, state) = divert_app();
+        judge_saves_of_a_file_past_the_limit(
+            &state,
+            "/api/fs/big.md?",
+            &root.path().join("big.md"),
+        )
+        .await;
+    }
+
+    /// A draft's file past the text write limit is judged whole too.
+    #[tokio::test]
+    async fn a_draft_past_the_text_write_limit_is_judged_whole() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let id = workspace.create_draft("big", "draft.md", "seed").unwrap();
+        judge_saves_of_a_file_past_the_limit(
+            &state,
+            &format!("/api/fs/big/draft.md?root=draft&draft_id={id}&"),
+            &workspace.drafts_dir().join("big/draft.md"),
+        )
+        .await;
+    }
+
+    /// PUT `body` to `uri` streamed in chunks of `chunk` bytes, as a page's
+    /// upload arrives.
+    async fn put_in_chunks(
+        state: &Arc<AppState>,
+        uri: &str,
+        body: &str,
+        chunk: usize,
+    ) -> (StatusCode, Value) {
+        let chunks: Vec<Result<Bytes, Infallible>> = body
+            .as_bytes()
+            .chunks(chunk)
+            .map(|piece| Ok(Bytes::copy_from_slice(piece)))
+            .collect();
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )
+            .body(Body::from_stream(futures::stream::iter(chunks)))
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(crate::router(state.clone()), request)
+            .await
+            .unwrap();
+        answered(response).await
+    }
+
+    /// Judging a save of a file several times the text write limit never
+    /// has more of the file in hand at once than a chunk of a read: through
+    /// an equal retry, which the file's bytes under each arriving chunk of
+    /// the body judge early and the file's hash judges at the end, and a save
+    /// naming its base, whose hash is the file's read at the start and at
+    /// the end. Each read goes through the whole file, a chunk at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn judging_a_save_holds_no_more_of_the_file_than_a_chunk() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let limit = 4 * chan_workspace::TEXT_WRITE_LIMIT as usize;
+        let text = format!("{}\r\nb", "a".repeat(limit));
+        let other = format!("{}\r\nc", "a".repeat(limit));
+        let size = text.len() as u64;
+        let base = hex(&crate::self_writes::normalized_text_sha256(&text));
+        std::fs::write(root.path().join("big.md"), &text).unwrap();
+        let id = workspace.create_draft("big", "draft.md", "seed").unwrap();
+        std::fs::write(workspace.drafts_dir().join("big/draft.md"), &text).unwrap();
+        let chunk = super::JUDGED_READ_CHUNK;
+        for (rel, uri) in [
+            ("big.md", "/api/fs/big.md?".to_string()),
+            (
+                "big/draft.md",
+                format!("/api/fs/big/draft.md?root=draft&draft_id={id}&"),
+            ),
+        ] {
+            for (save, query, body) in [
+                ("an equal retry", "expected_mtime_ns=1".to_string(), &text),
+                (
+                    "a save naming its base",
+                    format!("expected_mtime_ns=1&base_sha256={base}"),
+                    &other,
+                ),
+            ] {
+                let watched = super::judged_reads::watch(workspace.root(), rel);
+                let (status, answer) =
+                    put_in_chunks(&state, &format!("{uri}{query}"), body, chunk).await;
+                let reads = watched
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("the judgment was watched");
+                assert_eq!(status, StatusCode::OK, "{rel}, {save}: {answer}");
+                assert!(
+                    reads.largest <= chunk + 3 && reads.bytes >= 2 * size,
+                    "{rel}, {save}: the largest piece of the file in hand was {} bytes, \
+                     and {} bytes were read in all, of a file of {size}",
+                    reads.largest,
+                    reads.bytes
+                );
+            }
+        }
+    }
+
+    /// An equal body answers the token of the file it was compared with, on
+    /// the workspace and the draft disk paths alike: a writer that stored the
+    /// same text after the write's last look at the file's stat leaves a
+    /// token the next save must name.
+    #[tokio::test]
+    async fn an_equal_disk_body_answers_the_token_of_the_file_it_read() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let id = workspace.create_draft("d", "draft.md", "hello").unwrap();
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for (rel, file, uri) in [
+            ("n.md", root.path().join("n.md"), "/api/fs/n.md".to_string()),
+            (
+                "d/draft.md",
+                workspace.drafts_dir().join("d/draft.md"),
+                format!("/api/fs/d/draft.md?root=draft&draft_id={id}"),
+            ),
+        ] {
+            super::after_preflight_hold::set(
+                workspace.root(),
+                rel,
+                Box::new(move || {
+                    std::fs::write(&file, "hello").unwrap();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&file)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(past))
+                        .unwrap();
+                }),
+            );
+            let (status, answer) = http(&state, "PUT", &uri, "hello").await;
+            assert_eq!(
+                (status, answer["mtime_ns"].as_str()),
+                (StatusCode::OK, Some("1000000000000000000")),
+                "{rel}: {answer}"
+            );
+        }
     }
 
     /// A save sent again after its answer was lost, whose first attempt

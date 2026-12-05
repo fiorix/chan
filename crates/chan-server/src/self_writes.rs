@@ -107,12 +107,60 @@ pub(crate) struct LiveAuthority<'a> {
 }
 
 /// The SHA-256 of `text` with its line ends normalized to LF (CRLF and a
-/// lone CR each become LF), as a write's base hash names it.
+/// lone CR each become LF), as a write's base hash names it: the base a
+/// test's write names.
+#[cfg(test)]
 pub(crate) fn normalized_text_sha256(text: &str) -> [u8; 32] {
-    if text.contains('\r') {
-        chan_workspace::loaded_text_sha256(&text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        chan_workspace::loaded_text_sha256(text)
+    let mut hasher = NormalizedSha256::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize()
+}
+
+/// [`normalized_text_sha256`] of a text fed in pieces, so a file is hashed
+/// as it is read and never held whole. However the pieces cut a CRLF, the
+/// hash is the whole text's.
+pub(crate) struct NormalizedSha256 {
+    hasher: sha2::Sha256,
+    /// The last piece ended in a CR: an LF that starts the next piece is
+    /// the rest of its line end.
+    after_cr: bool,
+}
+
+impl NormalizedSha256 {
+    pub(crate) fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            hasher: sha2::Sha256::new(),
+            after_cr: false,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut piece: &[u8]) {
+        use sha2::Digest;
+        if self.after_cr {
+            if let Some(rest) = piece.strip_prefix(b"\n") {
+                piece = rest;
+                self.after_cr = false;
+            } else if !piece.is_empty() {
+                self.after_cr = false;
+            }
+        }
+        while let Some(cr) = piece.iter().position(|&byte| byte == b'\r') {
+            self.hasher.update(&piece[..cr]);
+            self.hasher.update(b"\n");
+            piece = &piece[cr + 1..];
+            if piece.is_empty() {
+                self.after_cr = true;
+            } else if let Some(rest) = piece.strip_prefix(b"\n") {
+                piece = rest;
+            }
+        }
+        self.hasher.update(piece);
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.hasher.finalize().into()
     }
 }
 
@@ -397,6 +445,46 @@ mod tests {
         sw.note_at("notes/foo.md", base);
         sw.note_at("notes/foo.md", base + Duration::from_millis(40));
         assert!(sw.should_suppress_at("notes/foo.md", base + Duration::from_millis(45)));
+    }
+
+    /// The base hash of a text fed in pieces is the whole text's with its
+    /// line ends normalized, wherever the pieces cut it, a CRLF included.
+    #[test]
+    fn a_text_hashed_in_pieces_has_its_normalized_hash_wherever_it_is_cut() {
+        let normalized = |text: &str| {
+            chan_workspace::loaded_text_sha256(&text.replace("\r\n", "\n").replace('\r', "\n"))
+        };
+        for text in [
+            "",
+            "plain",
+            "a\r\nb",
+            "a\rb",
+            "a\r\r\nb\n\r",
+            "\r\n\r\n",
+            "\r",
+            "x\r",
+            "\n\r\r\n\n",
+        ] {
+            assert_eq!(
+                normalized_text_sha256(text),
+                normalized(text),
+                "{text:?} whole"
+            );
+            let bytes = text.as_bytes();
+            for first in 0..=bytes.len() {
+                for second in first..=bytes.len() {
+                    let mut hasher = NormalizedSha256::new();
+                    hasher.update(&bytes[..first]);
+                    hasher.update(&bytes[first..second]);
+                    hasher.update(&bytes[second..]);
+                    assert_eq!(
+                        hasher.finalize(),
+                        normalized(text),
+                        "{text:?} cut at {first} and {second}"
+                    );
+                }
+            }
+        }
     }
 
     /// A live authority at `version` that names no session object.
