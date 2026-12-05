@@ -78,3 +78,44 @@ test("a menu whose rows arrive after it opened is clamped into the viewport agai
     unmount(menu);
   }
 });
+
+test("the first frame's clamp measures the layout box, not the opening animation's", () => {
+  // No observer: only the first frame's clamp places the menu, and the
+  // frame runs once the menu is in the DOM.
+  vi.stubGlobal("ResizeObserver", undefined);
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    frames.push(run);
+    return frames.length;
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const menu = mount(HamburgerMenu, { target: host, props: { height: 100 } });
+  flushSync();
+  const trigger = host.querySelector<HTMLButtonElement>(".hamburger-trigger")!;
+  // 260 px under a 506 px anchor ends past the 8 px margin of a 768 px
+  // viewport; the animation's 234 px box would still seem to fit.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    if (this === trigger) return rect(480, 20, 30);
+    if (this.classList.contains("hamburger-menu")) return rect(0, 234, 240);
+    return rect(0, 0, 0);
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("hamburger-menu") ? 260 : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("hamburger-menu") ? 240 : 0;
+  });
+  try {
+    trigger.click();
+    flushSync();
+    const box = document.querySelector<HTMLElement>(".hamburger-menu")!;
+    expect(parseFloat(box.style.top), "placed by the estimate first").toBe(506);
+    expect(frames).toHaveLength(1);
+    frames[0](0);
+    flushSync();
+    expect(parseFloat(box.style.top) + 260).toBeLessThanOrEqual(window.innerHeight - 8);
+  } finally {
+    unmount(menu);
+  }
+});

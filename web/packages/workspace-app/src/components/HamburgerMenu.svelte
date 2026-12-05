@@ -61,18 +61,16 @@
   // once the menu is up, change its box after the first frame's clamp; clamp
   // again whenever the size changes. The observer's first report clamps too,
   // since rows can land between that frame and the report; the clamp gives
-  // the same place for a box that did not change. It measures the layout
-  // box: the menu opens with a scale animation, and the transformed box the
-  // first frame measures reads smaller than the room the menu takes. The
-  // move waits for the next frame, since moving the menu while the observer
-  // delivers trips the browser's resize-loop error.
+  // the same place for a box that did not change. Both measure the layout
+  // box (layoutSize). The move waits for the next frame, since moving the
+  // menu while the observer delivers trips the browser's resize-loop error.
   $effect(() => {
     const el = menuEl;
     if (!open || !el || typeof ResizeObserver === "undefined") return;
     let seen: { width: number; height: number } | null = null;
     let frame = 0;
     const observer = new ResizeObserver(() => {
-      const size = { width: el.offsetWidth, height: el.offsetHeight };
+      const size = layoutSize(el);
       if (seen && seen.width === size.width && seen.height === size.height) return;
       seen = size;
       if (frame) cancelAnimationFrame(frame);
@@ -123,6 +121,18 @@
   /// its box can clamp it again.
   let placedAnchor: (() => { x: number; y: number }) | null = null;
 
+  /// The room the menu takes: its layout box, since the open animation's
+  /// scale makes the transformed box read smaller. An element with no
+  /// layout box (display: none, or a DOM without layout) falls back to the
+  /// transformed one.
+  function layoutSize(el: HTMLElement): { width: number; height: number } {
+    if (el.offsetWidth || el.offsetHeight) {
+      return { width: el.offsetWidth, height: el.offsetHeight };
+    }
+    const r = el.getBoundingClientRect();
+    return { width: r.width, height: r.height };
+  }
+
   /// After the bubble renders, swap the estimated size for the real one
   /// and re-clamp against a freshly resolved anchor. Runs at next-frame
   /// to catch the painted box and any settled trigger transform.
@@ -130,8 +140,8 @@
     placedAnchor = anchor;
     requestAnimationFrame(() => {
       if (!menuEl) return;
-      const r = menuEl.getBoundingClientRect();
-      pos = clampToViewport(r.width, r.height, anchor());
+      const size = layoutSize(menuEl);
+      pos = clampToViewport(size.width, size.height, anchor());
     });
   }
 
