@@ -82,7 +82,19 @@ IDENTITY_ORIGIN="https://gw.localtest.me"
 say()  { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
-cip()  { $SDME exec "$1" -- /usr/bin/hostname -I 2>/dev/null | awk '{print $1}'; }
+# A container holds a link-local address until its DHCP lease arrives and
+# then drops it, so wait for an address outside 169.254.0.0/16; one that only
+# ever has a link-local address is answered with that after 15 seconds.
+cip() {
+  local addrs="" leased=""
+  for _ in $(seq 1 15); do
+    addrs="$($SDME exec "$1" -- /usr/bin/hostname -I 2>/dev/null || true)"
+    leased="$(printf '%s\n' "$addrs" | tr -s ' ' '\n' | grep -v ':' | grep -v '^169\.254\.' | head -1 || true)"
+    [ -n "$leased" ] && { echo "$leased"; return; }
+    sleep 1
+  done
+  printf '%s\n' "$addrs" | tr -s ' ' '\n' | grep -v ':' | grep . | head -1 || true
+}
 proxy_curl() {
   curl --noproxy '*' --cacert "$TLS_DIR/ca.crt" \
     --resolve "$HOST_NAME:$PROXY_TLS_PORT:$PROXY_IP" "$@"
@@ -146,13 +158,10 @@ info "$C_PROXY ip=$PROXY_IP   $C_DS ip=$DS_IP"
 # bridge when the zone's last container is removed. Needs passwordless sudo
 # for ip, beyond sdme's.
 if [ "${E2E_ZONE_HOST_ROUTES:-0}" = 1 ]; then
-  for c in "$C_PROXY" "$C_DS"; do
-    for ip in $($SDME exec "$c" -- /usr/bin/hostname -I 2>/dev/null); do
-      case "$ip" in *:*) continue ;; esac
-      sudo -n ip route replace "$ip/32" dev "vz-$ZONE" || die "could not route $ip through vz-$ZONE"
-    done
+  for ip in "$PROXY_IP" "$DS_IP"; do
+    sudo -n ip route replace "$ip/32" dev "vz-$ZONE" || die "could not route $ip through vz-$ZONE"
   done
-  info "routed $C_PROXY and $C_DS through vz-$ZONE"
+  info "routed $PROXY_IP and $DS_IP through vz-$ZONE"
 fi
 
 TLS_DIR="$(mktemp -d "$REPO/target/devserver-e2e/tls.XXXXXX")"

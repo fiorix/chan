@@ -86,7 +86,7 @@ packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/run.sh --clean
 packaging/gateway/scripts/dev/sdme/devserver-tunnel-e2e/zone-isolation-probe.sh
 ```
 
-On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`.
+On a host where other containers claim the zone's addresses (sdme zone bridges that all take one subnet, or `169.254.0.0/16` routed over another container's link), the host cannot reach the rig's containers; `E2E_ZONE_HOST_ROUTES=1 run.sh` routes the proxy's and the devserver's addresses through the rig's own zone bridge, with passwordless `sudo ip`, and the routes go away with the bridge at `--clean`. Either way the rig waits for each container's leased address: the link-local address a container starts with goes away once its lease arrives.
 
 `run.sh` leaves the containers up on PASS for inspection (`sudo sdme join gw-e2e-proxy`, `sudo sdme logs gw-e2e-ds`).
 
