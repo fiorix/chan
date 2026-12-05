@@ -661,8 +661,12 @@ impl Sockets {
             tracing::debug!(error = %e, "tunnel socket send buffer left at the default");
         }
         let v4 = socket.local_addr()?.is_ipv4();
-        let kernel = kernel_socket.try_clone()?.into();
-        let socket = BoundSocket { io: socket, kernel };
+        let kernel = kernel_socket.try_clone()?;
+        kernel.set_nonblocking(true)?;
+        let socket = BoundSocket {
+            io: socket,
+            kernel: kernel.into(),
+        };
         if v4 {
             self.v4 = Some(socket)
         } else {
@@ -4777,9 +4781,28 @@ mod refresh_edge_tests {
     /// An answer already queued on the old port is read before the swap.
     #[tokio::test]
     async fn buffered_old_port_answer_installs_a_session_before_swap() {
+        use crate::testing::{config, A_ADDR, B_ADDR};
+        use crate::x25519::{PublicKey, StaticSecret};
+
         let _clock = clock::test_offset_guard();
         for trial in 0..3 {
-            let mut peer = RefreshPeer::new().await;
+            let a_key = StaticSecret::random_from_rng(OsRng);
+            let b_key = StaticSecret::random_from_rng(OsRng);
+            let a_pub = PublicKey::from(&a_key);
+            let b_pub = PublicKey::from(&b_key);
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b_at = socket.local_addr().unwrap();
+            let a_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let kernel: std::net::UdpSocket =
+                socket2::SockRef::from(&a_udp).try_clone().unwrap().into();
+            kernel.set_nonblocking(true).unwrap();
+            let a =
+                Tunnel::start_on(config(a_key, b_pub, A_ADDR, B_ADDR, b_at), a_udp, b_at).unwrap();
+            let mut peer = RefreshPeer {
+                a,
+                socket,
+                responder: Tunn::new(b_key, a_pub, None, None, 0x123456, None),
+            };
             let dial = {
                 let a = peer.a.clone();
                 tokio::spawn(async move { a.connect(b_port(80)).await })
@@ -4790,6 +4813,26 @@ mod refresh_edge_tests {
             clock::advance(Duration::from_millis(1200));
             driver_tick(&peer.a).await;
             peer.socket.try_send_to(&answer, old_port).unwrap();
+            assert_eq!(kernel.local_addr().unwrap(), old_port);
+            // Keep the driver parked until refresh can be queued with the answer buffered.
+            let mut bytes = [0u8; 2048];
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let (len, from) = loop {
+                match kernel.peek_from(&mut bytes) {
+                    Ok(packet) => break packet,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "trial {trial}: answer did not reach the old kernel socket"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("trial {trial}: kernel peek failed: {error}"),
+                }
+            };
+            assert_eq!(from, b_at);
+            assert_eq!(&bytes[..len], answer.as_slice());
+            drop(kernel);
             let (reply, wait) = oneshot::channel();
             peer.a
                 .inner
@@ -4858,7 +4901,7 @@ mod refresh_edge_tests {
                     assert_eq!(
                         kernel.peek_from(&mut bytes).unwrap_err().kind(),
                         io::ErrorKind::WouldBlock,
-                        "probe requires an initially empty old socket"
+                        "the old socket must initially be empty"
                     );
                     assert_eq!(
                         socket.try_recv_from(&mut bytes).unwrap_err().kind(),
@@ -4872,11 +4915,11 @@ mod refresh_edge_tests {
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                                 assert!(
                                     std::time::Instant::now() < deadline,
-                                    "probe answer did not reach the old kernel socket"
+                                    "answer did not reach the old kernel socket"
                                 );
                                 std::thread::yield_now();
                             }
-                            Err(error) => panic!("probe kernel peek failed: {error}"),
+                            Err(error) => panic!("kernel peek failed: {error}"),
                         }
                     };
                     assert_eq!(from, peer_address);
@@ -4884,15 +4927,12 @@ mod refresh_edge_tests {
                     assert_eq!(
                         socket.try_recv_from(&mut bytes).unwrap_err().kind(),
                         io::ErrorKind::WouldBlock,
-                        "probe requires stale Tokio readiness"
+                        "Tokio readiness must remain stale while the answer is queued"
                     );
                     let (len, from) = kernel.peek_from(&mut bytes).unwrap();
                     assert_eq!(from, peer_address);
                     assert_eq!(&bytes[..len], answer.as_slice());
                     observation.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "probe: exact_kernel_answer=true tokio_would_block=true still_queued=true"
-                    );
                 }),
             ));
         });
@@ -4916,10 +4956,9 @@ mod refresh_edge_tests {
         let _ = dial.await;
         assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
         BEFORE_REFRESH_DRAIN.with(|slot| assert!(slot.borrow().is_none()));
-        eprintln!("probe: refresh_started=true initiator_handshakes={handshakes} live={live}");
         assert!(
             handshakes >= 1 && live,
-            "the exact kernel-queued answer was lost before the old socket swap"
+            "the exact kernel-queued answer was lost before the old socket swap: handshakes={handshakes}, live={live}"
         );
         assert!(refresh_pending, "the old-port answer completed the refresh");
     }
