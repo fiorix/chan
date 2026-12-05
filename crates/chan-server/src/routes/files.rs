@@ -2801,11 +2801,10 @@ pub(super) mod early_judgment_hold {
     }
 }
 
-/// Tells a test how much of a file a disk-path write had in hand at once
-/// while it judged the write: the largest piece of the file, and the bytes
-/// of all the pieces, that the write's readers of the file
+/// Tells a test what a disk-path write's readers of its file
 /// ([`FileDigesting::take`] and [`file_holds`]) were handed on the thread
-/// that judged it.
+/// that judged the write: the largest piece of the file, and the bytes of
+/// all the pieces. It sees the pieces, not what a reader keeps of them.
 #[cfg(test)]
 pub(super) mod judged_reads {
     use std::cell::Cell;
@@ -12708,14 +12707,27 @@ mod text_safety_tests {
         answered(put.await.unwrap()).await
     }
 
-    /// A legacy text file just past the text write limit, its last line end
-    /// a CRLF, and a body of its size with other text: the file stays
-    /// rewritable at its own size, so a save of it is judged as any other.
+    /// A legacy text file just past the text write limit, and a body of its
+    /// size with other text: the file stays rewritable at its own size, so a
+    /// save of it is judged as any other. Its line ends are CRLFs, the first
+    /// cut by the end of the first piece a judgment reads, the last at the
+    /// file's end.
     fn past_the_text_write_limit() -> (String, String) {
         let limit = chan_workspace::TEXT_WRITE_LIMIT as usize;
-        let file = format!("{}\r\nb", "a".repeat(limit - 2));
-        let other = format!("{}\r\nc", "a".repeat(limit - 2));
-        (file, other)
+        let piece = chan_workspace::BINARY_STREAM_CHUNK_SIZE;
+        let body = |last: char| {
+            let text = format!(
+                "{}\r\n{}\r\n{last}",
+                "a".repeat(piece - 1),
+                "a".repeat(limit - piece - 3)
+            );
+            assert_eq!(
+                (text.len(), &text.as_bytes()[piece - 1..=piece]),
+                (limit + 1, &b"\r\n"[..])
+            );
+            text
+        };
+        (body('b'), body('c'))
     }
 
     /// Saves of a file past the text write limit, at `uri` (the file's
@@ -12826,14 +12838,17 @@ mod text_safety_tests {
         answered(response).await
     }
 
-    /// Judging a save of a file several times the text write limit never
-    /// has more of the file in hand at once than a chunk of a read: through
-    /// an equal retry, which the file's bytes under each arriving chunk of
-    /// the body judge early and the file's hash judges at the end, and a save
-    /// naming its base, whose hash is the file's read at the start and at
-    /// the end. Each read goes through the whole file, a chunk at a time.
+    /// Judging a save of a file several times the text write limit reads the
+    /// file through its readers a chunk at a time: through an equal retry,
+    /// which the file's bytes under each arriving chunk of the body judge
+    /// early and the file's hash judges at the end, and a save naming its
+    /// base, whose hash is the file's read at the start and at the end, no
+    /// piece the readers are handed is larger than a chunk of the core's
+    /// read, and the whole file passes through them. It checks the size of
+    /// the pieces and that the readers are used, not what the write keeps:
+    /// a reader that kept every piece it was handed would pass it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn judging_a_save_holds_no_more_of_the_file_than_a_chunk() {
+    async fn judging_a_save_reads_the_file_a_chunk_at_a_time() {
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         let limit = 4 * chan_workspace::TEXT_WRITE_LIMIT as usize;
