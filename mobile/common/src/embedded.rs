@@ -868,7 +868,7 @@ impl EmbeddedServer {
         let mut store = store.lock().unwrap();
         match store.get() {
             Ok(cfg) if cfg.launcher_excluded_ports().contains(&port) => {
-                tracing::warn!(port, "proved launcher port is in the retired set; next start will choose a new origin");
+                tracing::warn!(port, "proved launcher port is one the launcher never takes (retired, or a tunnel's); next start will choose a new origin");
             }
             Ok(_) => {
                 if let Err(error) = store.save_embedded_port_if_absent(port) {
@@ -2106,13 +2106,42 @@ mod tests {
         }
         let second = EmbeddedServer::start(deps()).await.unwrap();
         assert_ne!(second.addr().port(), port);
-        assert!(second.probe_listener().await.unwrap());
-        second.save_proved_port();
-        assert_ne!(
-            store.lock().unwrap().get().unwrap().embedded_port,
-            Some(port)
-        );
         second.shutdown_all().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_proved_port_a_tunnel_held_is_not_saved() {
+        if !in_own_chan_home("embedded::tests::a_proved_port_a_tunnel_held_is_not_saved") {
+            return;
+        }
+        let store = Arc::new(Mutex::new(ConfigStore::new().unwrap()));
+        let server = EmbeddedServer::start(RegistryDeps {
+            config_store: Arc::clone(&store),
+            devserver_remove_hook: Arc::new(OnceLock::new()),
+            gateway_remove_hook: Arc::new(OnceLock::new()),
+            gateway_manager: Arc::new(crate::gateway::GatewayManager::default()),
+            devserver_conns: Arc::new(DevserverConns::default()),
+            devserver_connecting: Arc::new(Mutex::new(HashSet::new())),
+            devserver_feed: Arc::new(crate::DevserverFeed::default()),
+            server_config_hook: Arc::new(|_| {}),
+        })
+        .await
+        .unwrap();
+        let port = server.addr().port();
+        {
+            let mut store = store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            assert_eq!(cfg.embedded_port, Some(port));
+            cfg.embedded_port = None;
+            store.save(&cfg).unwrap();
+            // As if a tunnel had held the port before the launcher took it.
+            store.record_tunnel_port(port).unwrap();
+        }
+        assert!(server.probe_listener().await.unwrap());
+        server.save_proved_port();
+        assert_eq!(store.lock().unwrap().get().unwrap().embedded_port, None);
+        server.shutdown_all().await.unwrap();
     }
 
     #[cfg(unix)]

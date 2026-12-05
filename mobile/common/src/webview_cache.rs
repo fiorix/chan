@@ -8,9 +8,7 @@
 //! opens `"main"` on a native page, the platform clears the HTTP caches
 //! (local storage and cookies stay), and only then does `"main"` open the
 //! launcher. The marker is written only after a clear succeeds, so a failed
-//! or timed-out clear runs again at the next start. A port that leaves the
-//! bounded list of ports `cs tunnel` listeners held removes the marker, so
-//! the clear runs again before the launcher could take that port.
+//! or timed-out clear runs again at the next start.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
