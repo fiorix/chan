@@ -133,11 +133,49 @@ impl TunnelHandle {
     }
 }
 
+/// Why a dial of a tunnel's control socket, or what follows it, failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// The devserver answered the dial with 409, another app holds the
+    /// tunnel, or with 404, the tunnel has ended. Another app answered, so
+    /// there is nothing left to report.
+    AnsweredElsewhere(u16),
+    /// Any other failure, as text.
+    Failed(String),
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AnsweredElsewhere(status) => write!(
+                f,
+                "connect tunnel control socket: another app holds the tunnel or it has ended \
+                 (HTTP {status})"
+            ),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ControlError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<ControlError> for String {
+    fn from(error: ControlError) -> Self {
+        error.to_string()
+    }
+}
+
 /// Refuse a tunnel without binding anything: dial the control socket and send
 /// `message` as its `Failed` frame, so the blocked `cs tunnel` prints the
 /// reason instead of waiting out its ready timeout. An unreachable devserver
-/// is an error, as it is for [`open`].
-pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), String> {
+/// is an error, as it is for [`open`], and a devserver that answers that
+/// another app holds the tunnel or that it has ended is
+/// [`ControlError::AnsweredElsewhere`].
+pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), ControlError> {
     let mut control = dial_control(&cfg).await?;
     let sent = send_frame(
         &mut control,
@@ -147,11 +185,11 @@ pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), String> {
     )
     .await;
     let _ = control.close(None).await;
-    sent
+    sent.map_err(ControlError::Failed)
 }
 
 /// Dial the tunnel's control socket.
-async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
+async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, ControlError> {
     let control_url = format!(
         "{}{}?{}={}",
         cfg.base_ws_url.trim_end_matches('/'),
@@ -160,9 +198,14 @@ async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
         cfg.tunnel_id
     );
     let request = build_request(cfg, &control_url)?;
-    let (control, _) = dial(cfg, request)
-        .await
-        .map_err(|e| format!("connect tunnel control socket: {e}"))?;
+    let (control, _) = dial(cfg, request).await.map_err(|e| match &e {
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(response.status().as_u16(), 404 | 409) =>
+        {
+            ControlError::AnsweredElsewhere(response.status().as_u16())
+        }
+        _ => ControlError::Failed(format!("connect tunnel control socket: {e}")),
+    })?;
     Ok(control)
 }
 
@@ -207,7 +250,7 @@ pub async fn adopt(
     cfg: ClientConfig,
     listener: std::net::TcpListener,
     check: impl FnOnce() -> Result<(), String>,
-) -> Result<TunnelHandle, String> {
+) -> Result<TunnelHandle, ControlError> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("adopting the listener: {e}"))?;
@@ -223,9 +266,9 @@ pub async fn adopt(
         )
         .await;
         let _ = control.close(None).await;
-        return Err(message);
+        return Err(ControlError::Failed(message));
     }
-    announce(cfg, listener, control).await
+    Ok(announce(cfg, listener, control).await?)
 }
 
 /// Send `Ready` with the listener's address and start serving.
@@ -862,7 +905,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert_eq!(err, "the app went away");
+        assert_eq!(err, ControlError::Failed("the app went away".into()));
         assert_eq!(
             first_frame(server).await,
             ControlFrame::Failed {
@@ -878,7 +921,58 @@ mod tests {
         let err = refuse(cfg("ws://127.0.0.1:1", spec), "no")
             .await
             .unwrap_err();
-        assert!(err.contains("connect tunnel control socket"), "{err}");
+        assert!(
+            err.to_string().contains("connect tunnel control socket"),
+            "{err}"
+        );
+    }
+
+    /// A devserver that answers every control dial with `status`, as one does
+    /// when another app holds the tunnel or the tunnel has ended.
+    async fn answering(status: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_another_app_answered_is_told_apart_from_a_failure() {
+        for (status, code) in [("409 Conflict", 409), ("404 Not Found", 404)] {
+            let base = answering(status).await;
+            let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+            assert_eq!(
+                refuse(cfg(&base, spec.clone()), "no").await,
+                Err(ControlError::AnsweredElsewhere(code))
+            );
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let err = adopt(cfg(&base, spec.clone()), listener, || Ok(()))
+                .await
+                .unwrap_err();
+            assert_eq!(err, ControlError::AnsweredElsewhere(code));
+            std::net::TcpListener::bind(addr).expect("the listener is closed");
+            let err = open(cfg(&base, spec)).await.unwrap_err();
+            assert!(err.contains("another app holds the tunnel"), "{err}");
+        }
     }
 
     #[tokio::test]
