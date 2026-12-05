@@ -596,6 +596,9 @@ impl DeferredInitiation {
 }
 
 #[cfg(test)]
+type RefreshDrainHook = (usize, Box<dyn FnOnce(&Driver)>);
+
+#[cfg(test)]
 thread_local! {
     /// Makes `Sockets::ensure` fail on this thread, since no real bind of
     /// an ephemeral wildcard port fails on demand.
@@ -619,16 +622,29 @@ thread_local! {
     static FORCE_TICK_ONCE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static DRAIN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs one owned test action after the refresh yield and before its old-socket drain.
+    static BEFORE_REFRESH_DRAIN: std::cell::RefCell<Option<RefreshDrainHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct BoundSocket {
+    io: UdpSocket,
+    /// Shares the nonblocking socket without relying on the reactor's cached readiness.
+    kernel: std::net::UdpSocket,
 }
 
 #[derive(Default)]
 struct Sockets {
-    v4: Option<UdpSocket>,
-    v6: Option<UdpSocket>,
+    v4: Option<BoundSocket>,
+    v6: Option<BoundSocket>,
 }
 
 impl Sockets {
     fn get(&self, v4: bool) -> Option<&UdpSocket> {
+        self.bound(v4).map(|socket| &socket.io)
+    }
+
+    fn bound(&self, v4: bool) -> Option<&BoundSocket> {
         if v4 {
             self.v4.as_ref()
         } else {
@@ -644,7 +660,10 @@ impl Sockets {
         if let Err(e) = kernel_socket.set_send_buffer_size(SOCKET_BUFFER_HINT) {
             tracing::debug!(error = %e, "tunnel socket send buffer left at the default");
         }
-        if socket.local_addr()?.is_ipv4() {
+        let v4 = socket.local_addr()?.is_ipv4();
+        let kernel = kernel_socket.try_clone()?.into();
+        let socket = BoundSocket { io: socket, kernel };
+        if v4 {
             self.v4 = Some(socket)
         } else {
             self.v6 = Some(socket)
@@ -700,11 +719,11 @@ impl Sockets {
     }
 
     async fn receive(
-        socket: &Option<UdpSocket>,
+        socket: &Option<BoundSocket>,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr)> {
         match socket {
-            Some(socket) => socket.recv_from(buf).await,
+            Some(socket) => socket.io.recv_from(buf).await,
             None => std::future::pending().await,
         }
     }
@@ -980,6 +999,18 @@ impl Driver {
             }
         }
         tokio::task::yield_now().await;
+        #[cfg(test)]
+        BEFORE_REFRESH_DRAIN.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(stack, _)| *stack == Arc::as_ptr(&self.shared) as usize)
+            {
+                let (_, before_drain) = slot.take().unwrap();
+                drop(slot);
+                before_drain(self);
+            }
+        });
         self.drain_before_tick(&mut v4, &mut v6, work).await;
         if request.reply.is_closed() {
             return;
@@ -1300,9 +1331,10 @@ impl Driver {
     async fn drain_before_tick(&mut self, v4: &mut [u8], v6: &mut [u8], work: &mut [u8]) {
         // A buffered handshake answer can rescue an attempt that this overdue
         // tick would expire. Split the burst so neither socket can starve the other.
+        // Read the kernel queue even when its readiness event has not been polled yet.
         for (family_v4, buf) in [(true, v4), (false, v6)] {
             for _ in 0..RECEIVE_BURST / 2 {
-                let Some(socket) = self.sockets.get(family_v4) else {
+                let Some(socket) = self.sockets.bound(family_v4) else {
                     break;
                 };
                 #[cfg(test)]
@@ -1315,10 +1347,10 @@ impl Driver {
                 let received = if injected {
                     Err(io::Error::other("one-shot drain receive error"))
                 } else {
-                    socket.try_recv_from(buf)
+                    socket.kernel.recv_from(buf)
                 };
                 #[cfg(not(test))]
-                let received = socket.try_recv_from(buf);
+                let received = socket.kernel.recv_from(buf);
                 match received {
                     Ok((len, from)) => {
                         #[cfg(test)]
@@ -4790,6 +4822,106 @@ mod refresh_edge_tests {
             refresh.abort();
             dial.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_old_port_answer_with_kernel_queue_and_stale_readiness() {
+        let _clock = clock::test_offset_guard();
+        let mut peer = RefreshPeer::new().await;
+        let dial = {
+            let a = peer.a.clone();
+            tokio::spawn(async move { a.connect(b_port(80)).await })
+        };
+        let (first, old_port) = peer.initiation().await;
+        let answer = answer_of(&mut peer, &first, old_port);
+        driver_tick(&peer.a).await;
+        clock::advance(Duration::from_millis(1200));
+        driver_tick(&peer.a).await;
+
+        let sender: std::net::UdpSocket = socket2::SockRef::from(&peer.socket)
+            .try_clone()
+            .unwrap()
+            .into();
+        let peer_address = sender.local_addr().unwrap();
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observation = observed.clone();
+        BEFORE_REFRESH_DRAIN.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some((
+                Arc::as_ptr(&peer.a.inner.shared) as usize,
+                Box::new(move |driver| {
+                    let socket = driver.sockets.get(true).unwrap();
+                    assert_eq!(socket.local_addr().unwrap(), old_port);
+                    let kernel: std::net::UdpSocket =
+                        socket2::SockRef::from(socket).try_clone().unwrap().into();
+                    let mut bytes = [0u8; 2048];
+                    assert_eq!(
+                        kernel.peek_from(&mut bytes).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock,
+                        "probe requires an initially empty old socket"
+                    );
+                    assert_eq!(
+                        socket.try_recv_from(&mut bytes).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert_eq!(sender.send_to(&answer, old_port).unwrap(), answer.len());
+                    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    let (len, from) = loop {
+                        match kernel.peek_from(&mut bytes) {
+                            Ok(packet) => break packet,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "probe answer did not reach the old kernel socket"
+                                );
+                                std::thread::yield_now();
+                            }
+                            Err(error) => panic!("probe kernel peek failed: {error}"),
+                        }
+                    };
+                    assert_eq!(from, peer_address);
+                    assert_eq!(&bytes[..len], answer.as_slice());
+                    assert_eq!(
+                        socket.try_recv_from(&mut bytes).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock,
+                        "probe requires stale Tokio readiness"
+                    );
+                    let (len, from) = kernel.peek_from(&mut bytes).unwrap();
+                    assert_eq!(from, peer_address);
+                    assert_eq!(&bytes[..len], answer.as_slice());
+                    observation.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "probe: exact_kernel_answer=true tokio_would_block=true still_queued=true"
+                    );
+                }),
+            ));
+        });
+        let mut refresh = call(&peer.a);
+        let mut progress = peer.a.progress_rx();
+        timeout(WAIT, async {
+            while progress.borrow_and_update().refreshes_started == 0 {
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let handshakes = peer.a.progress_rx().borrow().initiator_handshakes;
+        let live = matches!(peer.a.status().handshake, HandshakeState::Live(_));
+        let refresh_pending = timeout(Duration::from_millis(100), &mut refresh)
+            .await
+            .is_err();
+        refresh.abort();
+        dial.abort();
+        let _ = refresh.await;
+        let _ = dial.await;
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        BEFORE_REFRESH_DRAIN.with(|slot| assert!(slot.borrow().is_none()));
+        eprintln!("probe: refresh_started=true initiator_handshakes={handshakes} live={live}");
+        assert!(
+            handshakes >= 1 && live,
+            "the exact kernel-queued answer was lost before the old socket swap"
+        );
+        assert!(refresh_pending, "the old-port answer completed the refresh");
     }
 
     /// The first tick must not redate a gap after the call's initiation.
