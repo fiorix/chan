@@ -2505,14 +2505,24 @@ fn judge_disk_write(
     current: impl Fn() -> Option<String>,
     preconditions: &WritePreconditions,
 ) -> chan_workspace::Result<bool> {
-    let current_mtime_ns = stat.and_then(|stat| stat.mtime_ns);
     if let Some(stat) = stat {
         if digest.equals(stat.size, &current) {
             return Ok(false);
         }
-        if preconditions.if_absent {
-            return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
-        }
+    }
+    judge_changed_write(stat, current, preconditions).map(|()| true)
+}
+
+/// The disk path's judgment of a body that is not the file's own text:
+/// create-only, then the base hash, then the token.
+fn judge_changed_write(
+    stat: Option<&FileStat>,
+    current: impl Fn() -> Option<String>,
+    preconditions: &WritePreconditions,
+) -> chan_workspace::Result<()> {
+    let current_mtime_ns = stat.and_then(|stat| stat.mtime_ns);
+    if stat.is_some() && preconditions.if_absent {
+        return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
     }
     // A gone or unreadable file holds no text a base can name.
     let base_matches = preconditions.base_sha256.map(|base| {
@@ -2529,13 +2539,63 @@ fn judge_disk_write(
         base_matches,
         preconditions,
     ) {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(()),
         Err(WritePreconditionError::Conflict) => {
             Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })
         }
         Err(WritePreconditionError::Required) => Err(chan_workspace::ChanError::Io(
             "disk write unexpectedly required an authority precondition".into(),
         )),
+    }
+}
+
+/// A write the file's state at its start already refuses unless its body is
+/// the file's own text. The body is compared with the file as it streams,
+/// and the refusal is answered the moment the two differ, without waiting
+/// for the rest of a body that can no longer succeed. A body that matches to
+/// its end is judged whole, with everything else, once it is in.
+struct EarlyRefusal {
+    /// The file's bytes at the write's start, or `None` when there is no
+    /// file the body could equal.
+    file: Option<Vec<u8>>,
+    seen: usize,
+    current_mtime_ns: Option<i64>,
+}
+
+impl EarlyRefusal {
+    /// The refusal a write would meet if its body differs from the file, or
+    /// `None` when the file's state at the start lets a changed body through.
+    fn at_start(
+        stat: Option<&FileStat>,
+        current: impl Fn() -> Option<String>,
+        preconditions: &WritePreconditions,
+    ) -> chan_workspace::Result<Option<Self>> {
+        match judge_changed_write(stat, &current, preconditions) {
+            Ok(()) => Ok(None),
+            Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => Ok(Some(Self {
+                file: stat.and_then(|_| current()).map(String::into_bytes),
+                seen: 0,
+                current_mtime_ns,
+            })),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the body, with `chunk` added, can still be the file's text.
+    fn still_equal(&mut self, chunk: &[u8]) -> bool {
+        let Some(file) = &self.file else {
+            return false;
+        };
+        let end = self.seen.saturating_add(chunk.len());
+        let equal = file.get(self.seen..end) == Some(chunk);
+        self.seen = end;
+        equal
+    }
+
+    fn refusal(&self) -> chan_workspace::ChanError {
+        chan_workspace::ChanError::WriteConflict {
+            current_mtime_ns: self.current_mtime_ns,
+        }
     }
 }
 
@@ -2561,21 +2621,41 @@ async fn write_streamed_text(
         let mut path_lock = None;
         let mut reservation = None;
         let mut digest = BodyDigest::new();
-        let result = workspace.write_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
-            consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
-                digest.update(chunk);
-                sink.write_chunk(chunk)
-            })?;
-            path_lock = Some(state.doc_sessions.path_locks().lock_blocking(&path));
-            let session_took = state
+        let session_took = || {
+            state
                 .doc_sessions
                 .get(&path)
                 .is_some_and(|session| session.diverts_http_write())
                 || state
                     .scene_sessions
                     .get(&path)
-                    .is_some_and(|session| session.diverts_http_write());
-            if session_took {
+                    .is_some_and(|session| session.diverts_http_write())
+        };
+        let mut early = {
+            let writable = workspace.ensure_writable(&path)?;
+            EarlyRefusal::at_start(
+                writable.stat.as_ref(),
+                || workspace.read_text(&path).ok(),
+                &preconditions,
+            )?
+        };
+        let result = workspace.write_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
+            consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
+                if let Some(early) = early.as_mut() {
+                    if !early.still_equal(chunk) {
+                        // Refused whatever the rest holds; a session that
+                        // took the path meanwhile answers first.
+                        if session_took() {
+                            ended = Some(DiskWrite::SessionTook);
+                        }
+                        return Err(early.refusal());
+                    }
+                }
+                digest.update(chunk);
+                sink.write_chunk(chunk)
+            })?;
+            path_lock = Some(state.doc_sessions.path_locks().lock_blocking(&path));
+            if session_took() {
                 ended = Some(DiskWrite::SessionTook);
                 return Err(chan_workspace::ChanError::Io(
                     "a session took the path".into(),
@@ -2803,21 +2883,31 @@ async fn write_draft_file(
         let files = pin.workspace().draft_files()?;
         let mut unchanged = None;
         let mut digest = BodyDigest::new();
+        let read_current = || {
+            files
+                .read_text_with_stat(&write_path, pin.id())
+                .ok()
+                .map(|(text, _)| text)
+        };
+        let mut early = {
+            let writable = files.ensure_writable(&write_path, pin.id())?;
+            EarlyRefusal::at_start(writable.stat.as_ref(), read_current, &preconditions)?
+        };
         let written =
             files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, |sink| {
                 consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
+                    if let Some(early) = early.as_mut() {
+                        if !early.still_equal(chunk) {
+                            return Err(early.refusal());
+                        }
+                    }
                     digest.update(chunk);
                     sink.write_chunk(chunk)
                 })?;
                 let writable = files.ensure_writable(&write_path, pin.id())?;
                 let digest = std::mem::replace(&mut digest, BodyDigest::new());
-                let current = || {
-                    files
-                        .read_text_with_stat(&write_path, pin.id())
-                        .ok()
-                        .map(|(text, _)| text)
-                };
-                if !judge_disk_write(writable.stat.as_ref(), digest, current, &preconditions)? {
+                if !judge_disk_write(writable.stat.as_ref(), digest, read_current, &preconditions)?
+                {
                     unchanged = writable.stat;
                     return Err(chan_workspace::ChanError::Io(
                         "the file holds the body".into(),
