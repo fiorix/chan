@@ -2458,12 +2458,12 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     typeof frame.desktop_port === "number" &&
     typeof frame.devserver_port === "number"
   ) {
-    // `cs tunnel`: only a native desktop can bind the listener and answer the
-    // devserver over its own control socket. A browser tab has no way to
-    // answer, so say so visibly instead of letting the blocked CLI time out
-    // in silence.
+    // `cs tunnel`: only a native app, the desktop or a phone, can bind the
+    // listener and answer the devserver over its own control socket. A
+    // browser tab has no way to answer, so say so visibly instead of letting
+    // the blocked CLI time out in silence.
     if (!isTauriDesktop()) {
-      setTransientStatus("cs tunnel needs this window open in chan-desktop");
+      setTransientStatus("cs tunnel needs this window open in the desktop or phone app");
       return;
     }
     try {

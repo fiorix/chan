@@ -99,6 +99,7 @@
   import FileBrowserSurface from "./FileBrowserSurface.svelte";
   import GraphPanel from "./GraphPanel.svelte";
   import HamburgerMenu from "./HamburgerMenu.svelte";
+  import TunnelMenuRows from "./TunnelMenuRows.svelte";
   import {
     appInputBlocked,
     browserSidePanes,
@@ -1942,6 +1943,9 @@
             {@render terminalProfileRows()}
           {/if}
         {/each}
+        <!-- In the phone apps, the `cs tunnel` listeners the app holds for
+             this devserver, read as the menu opens; none elsewhere. -->
+        <TunnelMenuRows open={paneMenuOpen} onPicked={closePaneHamburgerMenu} />
         <li class="sep" role="separator"></li>
         <li class="menu-label">
           <Palette size={16} strokeWidth={1.75} aria-hidden="true" />

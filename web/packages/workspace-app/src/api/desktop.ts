@@ -704,6 +704,30 @@ export async function openReverseTunnel(payload: TunnelOpenPayload): Promise<voi
   await tauriInvoke("open_reverse_tunnel", { payload });
 }
 
+/// One `cs tunnel` listener the phone app holds for this page's devserver:
+/// its id, the phone's address for it, and the devserver port it reaches.
+export interface PhoneTunnel {
+  id: string;
+  url: string;
+  devserverPort: number;
+}
+
+/// The `cs tunnel` listeners the phone app holds for this page's devserver.
+/// Empty where the host offers no tunnel list: the desktop app, a browser,
+/// and a phone build that predates tunnels.
+export async function listPhoneTunnels(): Promise<PhoneTunnel[]> {
+  const vocab = await hostVocabulary();
+  if (!vocab?.has("list_reverse_tunnels")) return [];
+  return await tauriInvoke<PhoneTunnel[]>("list_reverse_tunnels");
+}
+
+/// Open one of this page's devserver's tunnels in the phone app's native
+/// view, which keeps the app in the foreground and has no access to the
+/// app's commands.
+export async function openPhoneTunnel(tunnelId: string): Promise<void> {
+  await tauriInvoke("open_reverse_tunnel_view", { tunnelId });
+}
+
 /// Drive the chan-desktop native window in or out of fullscreen. WKWebView
 /// on macOS disables the HTML element Fullscreen API (`element.requestFullscreen()`
 /// rejects), so the slide player's "play" mode cannot go fullscreen through the
