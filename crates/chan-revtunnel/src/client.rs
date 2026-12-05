@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_adopted_listener_is_announced_and_served() {
+    async fn an_adopted_listener_is_announced_with_its_address() {
         let (base, server) = mock_control().await;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
