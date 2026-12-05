@@ -15263,6 +15263,42 @@ position = { row = 0, col = 1 }
         assert!(fake.tunnels.is_empty(), "the group kept a registration");
     }
 
+    /// An app closes right after it refuses, so the refusal and the leaving
+    /// can both be waiting when the command wakes; the refusal's reason is
+    /// what `cs` prints. In rounds, because a wake that picked its arm at
+    /// random would read the leaving first in one round of four.
+    #[tokio::test]
+    async fn a_refusal_is_read_before_its_apps_leaving() {
+        for round in 0..32 {
+            let fake = Arc::new(FakeHost::new(0));
+            let host: Arc<dyn chan_library::HostControl> = fake.clone();
+            let ctx = group_ctx(&host);
+            let mut frames = ctx.events_tx.subscribe();
+            let (task, mut client) =
+                spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
+            let ids = tunnel_triggers(&mut frames, 1).await;
+            let attach = fake.tunnels.attach_control(&ids[&8080]).expect("attach");
+            assert!(attach.report(chan_revtunnel::server::ReadyReport::Failed {
+                message: "cannot listen on 127.0.0.1:8080: address in use".into(),
+            }));
+            drop(attach);
+            let mut reader = tokio::io::BufReader::new(&mut client);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_response(&mut reader),
+            )
+            .await
+            {
+                Ok(Some(ControlResponse::Error { message })) => assert!(
+                    message.starts_with("the app refused the tunnel"),
+                    "round {round}: {message}"
+                ),
+                other => panic!("round {round}: expected the refusal, got {other:?}"),
+            }
+            task.await.expect("handler");
+        }
+    }
+
     #[tokio::test]
     async fn a_client_that_exits_first_takes_its_tunnel_with_it() {
         let fake = Arc::new(FakeHost::new(0));

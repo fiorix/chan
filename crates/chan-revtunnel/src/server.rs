@@ -36,12 +36,12 @@
 //!
 //! Losing the control socket of the app that answered fails the blocked
 //! `cs tunnel` immediately (one that leaves before it answers leaves the
-//! tunnel to the next app that dials). That
-//! matches a directly attached desktop, where the socket drops only if the
-//! desktop really went away. It does not match a gateway-attached one: those
-//! browser sessions expire absolutely (an hour at most) and are revocable, and
-//! the proxy force-closes bridged WebSockets on both, so a long-lived gateway
-//! tunnel dies mid-flight through no fault of either end.
+//! tunnel to the next app that dials). That matches a directly attached
+//! desktop, where the socket drops only if the desktop really went away. It
+//! does not match a gateway-attached one: those browser sessions expire
+//! absolutely (an hour at most) and are revocable, and the proxy force-closes
+//! bridged WebSockets on both, so a long-lived gateway tunnel dies mid-flight
+//! through no fault of either end.
 //!
 //! TODO: hold a registration through a grace window instead of failing at
 //! once, and let the desktop redial by tunnel id to resume it. That makes the
