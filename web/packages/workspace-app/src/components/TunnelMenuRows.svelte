@@ -1,25 +1,21 @@
 <script lang="ts">
   // The phone apps' `cs tunnel` rows in the pane menu: one per listener the
-  // app holds on the phone for this page's devserver, read each time the
-  // menu opens. A row opens its tunnel in the app's native view, which keeps
-  // the app in the foreground and has no access to the app's commands.
-  // Nothing renders where the host offers no tunnel list (the desktop, a
-  // browser) or while no tunnel is open.
+  // app holds on the phone for this page's devserver. The menu mounts its
+  // rows each time it opens, so the list is read then. A row opens its tunnel
+  // in the app's native view, which keeps the app in the foreground and has
+  // no access to the app's commands. Nothing renders where the host offers
+  // no tunnel list (the desktop, a browser) or while no tunnel is open.
 
+  import { onMount } from "svelte";
   import { Cable } from "@lucide/svelte";
   import { listPhoneTunnels, openPhoneTunnel, type PhoneTunnel } from "../api/desktop";
   import { setTransientStatus } from "../state/store.svelte";
 
-  let { open, onPicked }: { open: boolean; onPicked: () => void } = $props();
+  let { onPicked }: { onPicked: () => void } = $props();
   let rows: PhoneTunnel[] = $state([]);
 
-  $effect(() => {
-    // A closed menu forgets its rows, so a reopened one never shows a tunnel
-    // that ended while it was closed.
-    if (!open) {
-      rows = [];
-      return;
-    }
+  onMount(() => {
+    // A reply that lands after the menu closed is dropped.
     let current = true;
     void listPhoneTunnels().then(
       (next) => {

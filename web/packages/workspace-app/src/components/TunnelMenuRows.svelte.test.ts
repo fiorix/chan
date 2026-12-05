@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 //
-// The phone apps' Tunnels rows in the pane menu: read when the menu opens,
-// one row per tunnel the app holds for this page's devserver, and a row
-// opens its tunnel in the native view. Nothing shows with no tunnel.
+// The phone apps' Tunnels rows in the pane menu: read as the menu mounts
+// them (each time it opens), one row per tunnel the app holds for this
+// page's devserver, and a row opens its tunnel in the native view. Nothing
+// shows with no tunnel.
 
-import { flushSync, mount, tick, unmount } from "svelte";
+import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../api/desktop", async (importOriginal) => ({
@@ -24,18 +25,19 @@ const TUNNELS = [
 
 let view: Record<string, unknown> | null = null;
 let target: HTMLElement;
-let props: { open: boolean; onPicked: () => void };
 const picked = vi.fn();
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 4; i += 1) await tick();
 }
 
-function mountRows(open: boolean): void {
-  const state = $state({ open, onPicked: picked });
-  props = state;
-  view = mount(TunnelMenuRows, { target, props });
-  flushSync();
+function mountRows(): void {
+  view = mount(TunnelMenuRows, { target, props: { onPicked: picked } });
+}
+
+function unmountRows(): void {
+  if (view) unmount(view);
+  view = null;
 }
 
 beforeEach(() => {
@@ -47,22 +49,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (view) unmount(view);
-  view = null;
+  unmountRows();
   document.body.innerHTML = "";
   ui.status = "";
 });
 
 describe("TunnelMenuRows", () => {
-  test("lists the page's tunnels when the menu opens", async () => {
+  test("lists the page's tunnels as the menu opens", async () => {
     vi.mocked(listPhoneTunnels).mockResolvedValue(TUNNELS);
-    mountRows(false);
-    await settle();
-    expect(listPhoneTunnels).not.toHaveBeenCalled();
-    expect(target.querySelector("li")).toBeNull();
-
-    props.open = true;
-    flushSync();
+    mountRows();
     await settle();
     expect(listPhoneTunnels).toHaveBeenCalledTimes(1);
     expect(target.querySelector(".menu-label")?.textContent?.trim()).toBe("Tunnels");
@@ -74,14 +69,11 @@ describe("TunnelMenuRows", () => {
 
   test("reads the list again each time the menu opens", async () => {
     vi.mocked(listPhoneTunnels).mockResolvedValueOnce(TUNNELS).mockResolvedValueOnce([]);
-    mountRows(true);
+    mountRows();
     await settle();
     expect(target.querySelectorAll("button")).toHaveLength(2);
-    props.open = false;
-    flushSync();
-    expect(target.querySelector("li"), "a closed menu keeps no rows").toBeNull();
-    props.open = true;
-    flushSync();
+    unmountRows();
+    mountRows();
     await settle();
     expect(listPhoneTunnels).toHaveBeenCalledTimes(2);
     expect(target.querySelector("li"), "no tunnel, no rows").toBeNull();
@@ -89,7 +81,7 @@ describe("TunnelMenuRows", () => {
 
   test("a row closes the menu and opens its tunnel in the native view", async () => {
     vi.mocked(listPhoneTunnels).mockResolvedValue(TUNNELS);
-    mountRows(true);
+    mountRows();
     await settle();
     target.querySelectorAll("button")[1].click();
     await settle();
@@ -100,7 +92,7 @@ describe("TunnelMenuRows", () => {
   test("a view the app refuses says why on the status line", async () => {
     vi.mocked(listPhoneTunnels).mockResolvedValue(TUNNELS);
     vi.mocked(openPhoneTunnel).mockRejectedValue(new Error("that tunnel is not open"));
-    mountRows(true);
+    mountRows();
     await settle();
     target.querySelectorAll("button")[0].click();
     await settle();
@@ -109,7 +101,7 @@ describe("TunnelMenuRows", () => {
 
   test("a list the host refuses shows nothing", async () => {
     vi.mocked(listPhoneTunnels).mockRejectedValue(new Error("not allowed"));
-    mountRows(true);
+    mountRows();
     await settle();
     expect(target.querySelector("li")).toBeNull();
   });
