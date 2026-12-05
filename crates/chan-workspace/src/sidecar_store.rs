@@ -11,7 +11,10 @@
 //!
 //! The store also lists its records and removes them, so a layer that keeps
 //! one record per unsaved state can drop a record once the state is saved
-//! and find, at the next open, every record a previous process left.
+//! and find, at the next open, every record a previous process left. A
+//! listing says which parts of the store it could not read, so that layer
+//! can tell a store it saw whole from one that may hold records it did not
+//! see.
 
 use std::path::PathBuf;
 
@@ -24,6 +27,18 @@ use crate::workspace::{BoundedFileReader, FileStat, WorkspacePath};
 /// to that directory.
 pub struct SidecarStore {
     fs: RootedFs,
+}
+
+/// What a listing of a directory of the store found.
+#[derive(Debug, Default)]
+pub struct SidecarListing {
+    /// Every record found, as a store-relative path, in no set order.
+    pub records: Vec<String>,
+    /// Every directory under the listed one that could not be listed, and
+    /// every entry that could not be looked at, as store-relative paths, in
+    /// no set order: records under them, or that they are, are not in
+    /// `records`.
+    pub unreadable: Vec<String>,
 }
 
 impl SidecarStore {
@@ -69,20 +84,21 @@ impl SidecarStore {
         self.fs.read_bytes_bounded(rel)
     }
 
-    /// Every record under the store-relative directory `dir`, at any depth,
-    /// as store-relative paths in no set order. A missing `dir` lists
-    /// nothing, and one that cannot be listed is the error.
+    /// Every record under the store-relative directory `dir`, at any depth.
+    /// A missing `dir` lists nothing, and one that cannot be listed is the
+    /// error.
     ///
     /// Only regular files are records: a symlink, a FIFO or another special
     /// file in the store is skipped, never followed, and so is a name that
     /// is not UTF-8 or an atomic writer's temporary. Each directory is held
     /// to the facade's one-level listing cap. A directory under `dir` that
     /// cannot be listed, and an entry that cannot be looked at, is logged
-    /// and skipped: it costs the records under it, never the rest.
-    pub fn list(&self, dir: &str) -> Result<Vec<String>> {
-        let mut records = Vec::new();
+    /// and named in [`SidecarListing::unreadable`]: it costs the records
+    /// under it, never the rest.
+    pub fn list(&self, dir: &str) -> Result<SidecarListing> {
+        let mut listing = SidecarListing::default();
         match self.fs.classify_workspace_path(dir)? {
-            WorkspacePath::Directory(_) => self.list_into(dir, &mut records)?,
+            WorkspacePath::Directory(_) => self.list_into(dir, &mut listing)?,
             WorkspacePath::Missing => {}
             WorkspacePath::Regular(_) | WorkspacePath::Special(_) => {
                 return Err(ChanError::Io(format!(
@@ -90,12 +106,12 @@ impl SidecarStore {
                 )));
             }
         }
-        Ok(records)
+        Ok(listing)
     }
 
-    /// The records under `dir`, which must list; what is under it is
-    /// skipped where it cannot be read.
-    fn list_into(&self, dir: &str, records: &mut Vec<String>) -> Result<()> {
+    /// The records under `dir`, which must list; what is under it and
+    /// cannot be read is named as unreadable.
+    fn list_into(&self, dir: &str, listing: &mut SidecarListing) -> Result<()> {
         let entries = self.fs.list_with(
             dir,
             ListPolicy {
@@ -106,16 +122,18 @@ impl SidecarStore {
         for entry in entries {
             let rel = format!("{dir}/{}", entry.name);
             match self.fs.classify_workspace_path(&rel) {
-                Ok(WorkspacePath::Regular(_)) => records.push(rel),
+                Ok(WorkspacePath::Regular(_)) => listing.records.push(rel),
                 Ok(WorkspacePath::Directory(_)) => {
-                    if let Err(error) = self.list_into(&rel, records) {
+                    if let Err(error) = self.list_into(&rel, listing) {
                         tracing::warn!(dir = rel, %error, "skipping a sidecar record directory");
+                        listing.unreadable.push(rel);
                     }
                 }
                 // Gone since the listing, or not a record.
                 Ok(WorkspacePath::Missing | WorkspacePath::Special(_)) => {}
                 Err(error) => {
                     tracing::warn!(entry = rel, %error, "skipping a sidecar record entry");
+                    listing.unreadable.push(rel);
                 }
             }
         }
@@ -195,20 +213,22 @@ mod tests {
         )
         .unwrap();
 
+        let listing = store.list("v1/documents").unwrap();
         assert_eq!(
-            sorted(store.list("v1/documents").unwrap()),
+            sorted(listing.records),
             vec![
                 "v1/documents/a.md.json".to_string(),
                 "v1/documents/notes/deep/b.md.json".to_string(),
             ]
         );
-        assert!(store.list("v1/missing").unwrap().is_empty());
+        assert!(listing.unreadable.is_empty());
+        assert!(store.list("v1/missing").unwrap().records.is_empty());
         assert!(store.list("v1/documents/a.md.json").is_err());
     }
 
     /// A directory of the store that cannot be listed, or whose entries
     /// cannot be looked at, costs its own records alone: every other record
-    /// is still listed.
+    /// is still listed, and the listing names what it could not read.
     #[cfg(unix)]
     #[test]
     fn list_skips_what_it_cannot_read_and_lists_the_rest() {
@@ -234,12 +254,25 @@ mod tests {
             eprintln!("SKIPPED: this process reads a 0o000 directory");
             return;
         }
+        let listed = listed.expect("a listing despite the unreadable directories");
         assert_eq!(
-            sorted(listed.expect("a listing despite the unreadable directories")),
+            sorted(listed.records),
             vec![
                 "v1/documents/a.md.json".to_string(),
                 "v1/documents/z/d.md.json".to_string(),
             ]
+        );
+        // The directory that cannot be searched is named whole, or by the
+        // entry in it that cannot be looked at, as the platform's listing
+        // fails.
+        let unreadable = sorted(listed.unreadable);
+        assert!(
+            matches!(
+                unreadable.as_slice(),
+                [locked, unsearchable] if locked == "v1/documents/locked"
+                    && unsearchable.starts_with("v1/documents/unsearchable")
+            ),
+            "{unreadable:?}"
         );
     }
 
@@ -253,7 +286,7 @@ mod tests {
             WorkspacePath::Missing
         ));
         store.remove("v1/documents/notes/a.md.json").unwrap();
-        assert!(store.list("v1/documents").unwrap().is_empty());
+        assert!(store.list("v1/documents").unwrap().records.is_empty());
     }
 
     #[test]

@@ -230,6 +230,7 @@ pub(crate) fn list(workspace: &Workspace, kind: RecoveryKind) -> Result<Vec<Stri
     let mut paths: Vec<String> = workspace
         .editor_sessions()?
         .list(&dir)?
+        .records
         .into_iter()
         .filter_map(|rel| {
             let path = rel
