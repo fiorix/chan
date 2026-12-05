@@ -1,6 +1,6 @@
 # chan-revtunnel design
 
-chan-revtunnel is reverse port forwarding from a chan devserver to the chan-desktop connected to it: `cs tunnel [bind:]desktop:devserver ...`, run in a devserver terminal, asks the desktop that owns the terminal's window to listen on ports of the desktop machine and forward every connection back to ports on the devserver host. It is `ssh -R` with the roles the chan topology already has. It exists because a devserver can never dial a desktop: only the desktop opens connections, so the devserver asks over a channel the desktop already holds open and the desktop dials back. The name is deliberate: the `chan-tunnel-*` crates are the dial-out gateway tunnel, and this crate is the desktop-facing reverse forward, which works over a direct connection and through a gateway alike.
+chan-revtunnel is reverse port forwarding from a chan devserver to the chan-desktop or phone app connected to it: `cs tunnel [bind:]desktop:devserver ...`, run in a devserver terminal, asks the app that holds the terminal's window to listen on ports of its own machine and forward every connection back to ports on the devserver host. The phone apps follow the desktop with the limits a phone needs (see On a phone). It is `ssh -R` with the roles the chan topology already has. It exists because a devserver can never dial a desktop: only the desktop opens connections, so the devserver asks over a channel the desktop already holds open and the desktop dials back. The name is deliberate: the `chan-tunnel-*` crates are the dial-out gateway tunnel, and this crate is the desktop-facing reverse forward, which works over a direct connection and through a gateway alike.
 
 ## Where it sits
 
@@ -47,6 +47,10 @@ A command's tunnels are one group that lives and dies together. The registry adm
 A data socket may attach only after the desktop reported `Ready`, and a stale or forged tunnel id never causes a dial. A refused devserver-side dial closes that one data socket and leaves the tunnel up. An accept error on the desktop listener never ends a tunnel, since only the command, the devserver or the control socket may; a resource-exhaustion failure pauses before the next accept.
 
 What is not bounded: the connections one tunnel carries and the bytes it moves. On a gateway-attached devserver every data socket is one more substream on the same session that carries the terminal's own WebSocket, so bulk traffic through a tunnel contends directly with the terminal; the code records the cap and the accounting as a TODO.
+
+## On a phone
+
+The phone apps (chan-mobile) answer `tunnel_open` the way the desktop does, from the connection whose pages are served at the invoking page's exact origin, with a phone's limits. The listener binds the phone's loopback only, so a devserver port is never offered to the network the phone is on; at most eight tunnels are open at once; and they live in the foreground only: suspending the app closes every one, and a request while it is suspended is refused. A refusal made once the devserver is known (a bind beyond loopback, the cap, a suspended app) is sent as the control socket's `Failed` frame through `client::refuse`, so `cs tunnel` prints the reason. A dropped control socket reads `desktop or phone app disconnected` to `cs tunnel`, which is also what a phone leaving the foreground looks like from the devserver. A phone has no second WebView, so a tunnel opens in a native view with no IPC: Apple's in-app Safari view on iOS, which keeps the app in the foreground, and a WebView with no JavaScript bridge in a full-screen dialog on Android. The page lists its own devserver's tunnels in the pane menu and opens one by id; the native side builds the address from the listener it holds.
 
 ## Boundaries
 
