@@ -312,6 +312,17 @@ impl DraftFiles {
         self.fs.read_text_with_stat(&rel)
     }
 
+    /// [`Workspace::read_text_with_stat_bounded`] for a draft's file.
+    pub fn read_text_with_stat_bounded(
+        &self,
+        rel: &str,
+        draft_id: &str,
+        max_bytes: usize,
+    ) -> Result<(String, FileStat)> {
+        let rel = self.check_file(rel, draft_id)?;
+        self.fs.read_text_with_stat_bounded(&rel, max_bytes)
+    }
+
     pub fn read_text_with_stat_chunked<F>(
         &self,
         rel: &str,

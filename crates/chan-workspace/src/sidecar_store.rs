@@ -71,12 +71,14 @@ impl SidecarStore {
 
     /// Every record under the store-relative directory `dir`, at any depth,
     /// as store-relative paths in no set order. A missing `dir` lists
-    /// nothing.
+    /// nothing, and one that cannot be listed is the error.
     ///
     /// Only regular files are records: a symlink, a FIFO or another special
     /// file in the store is skipped, never followed, and so is a name that
     /// is not UTF-8 or an atomic writer's temporary. Each directory is held
-    /// to the facade's one-level listing cap.
+    /// to the facade's one-level listing cap. A directory under `dir` that
+    /// cannot be listed, and an entry that cannot be looked at, is logged
+    /// and skipped: it costs the records under it, never the rest.
     pub fn list(&self, dir: &str) -> Result<Vec<String>> {
         let mut records = Vec::new();
         match self.fs.classify_workspace_path(dir)? {
@@ -91,6 +93,8 @@ impl SidecarStore {
         Ok(records)
     }
 
+    /// The records under `dir`, which must list; what is under it is
+    /// skipped where it cannot be read.
     fn list_into(&self, dir: &str, records: &mut Vec<String>) -> Result<()> {
         let entries = self.fs.list_with(
             dir,
@@ -101,11 +105,18 @@ impl SidecarStore {
         )?;
         for entry in entries {
             let rel = format!("{dir}/{}", entry.name);
-            match self.fs.classify_workspace_path(&rel)? {
-                WorkspacePath::Regular(_) => records.push(rel),
-                WorkspacePath::Directory(_) => self.list_into(&rel, records)?,
+            match self.fs.classify_workspace_path(&rel) {
+                Ok(WorkspacePath::Regular(_)) => records.push(rel),
+                Ok(WorkspacePath::Directory(_)) => {
+                    if let Err(error) = self.list_into(&rel, records) {
+                        tracing::warn!(dir = rel, %error, "skipping a sidecar record directory");
+                    }
+                }
                 // Gone since the listing, or not a record.
-                WorkspacePath::Missing | WorkspacePath::Special(_) => {}
+                Ok(WorkspacePath::Missing | WorkspacePath::Special(_)) => {}
+                Err(error) => {
+                    tracing::warn!(entry = rel, %error, "skipping a sidecar record entry");
+                }
             }
         }
         Ok(())
@@ -193,6 +204,43 @@ mod tests {
         );
         assert!(store.list("v1/missing").unwrap().is_empty());
         assert!(store.list("v1/documents/a.md.json").is_err());
+    }
+
+    /// A directory of the store that cannot be listed, or whose entries
+    /// cannot be looked at, costs its own records alone: every other record
+    /// is still listed.
+    #[cfg(unix)]
+    #[test]
+    fn list_skips_what_it_cannot_read_and_lists_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"{}");
+        write(&store, "v1/documents/locked/b.md.json", b"{}");
+        write(&store, "v1/documents/unsearchable/c.md.json", b"{}");
+        write(&store, "v1/documents/z/d.md.json", b"{}");
+        let records = dir.path().join("records/v1/documents");
+        let mode = |name: &str, mode| {
+            std::fs::set_permissions(records.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        // Not listable, and listable but its entries cannot be looked at.
+        mode("locked", 0o000);
+        mode("unsearchable", 0o400);
+        let privileged = std::fs::read_dir(records.join("locked")).is_ok();
+        let listed = store.list("v1/documents");
+        mode("locked", 0o700);
+        mode("unsearchable", 0o700);
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            sorted(listed.expect("a listing despite the unreadable directories")),
+            vec![
+                "v1/documents/a.md.json".to_string(),
+                "v1/documents/z/d.md.json".to_string(),
+            ]
+        );
     }
 
     #[test]
