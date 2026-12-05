@@ -15121,7 +15121,10 @@ position = { row = 0, col = 1 }
         drop(attach);
         match read_response(&mut reader).await {
             Some(ControlResponse::Error { message }) => {
-                assert!(message.contains("desktop disconnected"), "{message}");
+                assert!(
+                    message.contains("desktop or phone app disconnected"),
+                    "{message}"
+                );
             }
             other => panic!("expected the desktop-gone line, got {other:?}"),
         }
@@ -15259,7 +15262,10 @@ position = { row = 0, col = 1 }
         drop(second);
         match read_response(&mut reader).await {
             Some(ControlResponse::Error { message }) => {
-                assert!(message.contains("desktop disconnected"), "{message}");
+                assert!(
+                    message.contains("desktop or phone app disconnected"),
+                    "{message}"
+                );
             }
             other => panic!("expected the desktop-gone line, got {other:?}"),
         }

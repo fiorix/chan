@@ -133,7 +133,9 @@ pub enum TunnelEnd {
     /// The `cs` client went away (Ctrl-C, or its process died). The normal
     /// exit: the command's lifetime IS the tunnel's lifetime.
     ClientGone,
-    /// The desktop's control socket dropped while the tunnel was live.
+    /// The control socket of the app holding the tunnel, the desktop or a
+    /// phone app, dropped while the tunnel was live: the app quit or lost
+    /// its connection, or a phone app left the foreground.
     DesktopGone,
 }
 
@@ -141,7 +143,7 @@ impl TunnelEnd {
     pub fn close_reason(&self) -> &'static str {
         match self {
             TunnelEnd::ClientGone => "cs tunnel exited",
-            TunnelEnd::DesktopGone => "desktop disconnected",
+            TunnelEnd::DesktopGone => "desktop or phone app disconnected",
         }
     }
 }

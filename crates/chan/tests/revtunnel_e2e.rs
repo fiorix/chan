@@ -2286,7 +2286,7 @@ async fn a_desktop_that_disconnects_writes_a_second_error_line() {
     handle.stop();
     let second = cs.expect_error("desktop-gone second line").await;
     assert!(
-        second.contains("desktop disconnected"),
+        second.contains("desktop or phone app disconnected"),
         "the second line must name the desktop's death: {second:?}"
     );
     cs.expect_eof("connection close after desktop-gone").await;

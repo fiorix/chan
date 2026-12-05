@@ -1249,7 +1249,7 @@ mod tests {
                 .unwrap();
             write
                 .write_all(
-                    b"{\"status\":\"error\",\"message\":\"tunnel closed: desktop disconnected\"}\n",
+                    b"{\"status\":\"error\",\"message\":\"tunnel closed: desktop or phone app disconnected\"}\n",
                 )
                 .await
                 .unwrap();
@@ -1260,7 +1260,10 @@ mod tests {
             .unwrap();
         assert_eq!(session.ack, "tunnel up");
         let err = session.wait().await.unwrap_err();
-        assert_eq!(err.to_string(), "tunnel closed: desktop disconnected");
+        assert_eq!(
+            err.to_string(),
+            "tunnel closed: desktop or phone app disconnected"
+        );
         server.await.unwrap();
         let _ = std::fs::remove_file(&socket);
     }
