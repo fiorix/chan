@@ -148,6 +148,10 @@ pub(crate) fn check_write_preconditions(
 /// version or token it names; unequal, the text moved since. A changed
 /// write to a live authority must still name a version, so a write from a
 /// tab that never saw a session keeps today's answer there.
+///
+/// A create-only write that a live authority takes is the conflict whatever
+/// else it names: an authority holds the path, so the file is not absent.
+/// The disk path judges create-only by the file itself.
 pub(crate) fn check_write_preconditions_based(
     current_mtime_ns: Option<i64>,
     authority: Option<LiveAuthority<'_>>,
@@ -157,6 +161,9 @@ pub(crate) fn check_write_preconditions_based(
 ) -> Result<(), WritePreconditionError> {
     if content_equal {
         return Ok(());
+    }
+    if authority.is_some() && requested.if_absent {
+        return Err(WritePreconditionError::Conflict);
     }
     if let Some(base_matches) = base_matches {
         if authority.is_some() && requested.authority_version.is_none() {

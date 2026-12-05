@@ -240,18 +240,22 @@ mod tests {
     use super::{recovery_warnings, workspace_warnings, FileRoot};
     use crate::collab_sessions::RecoveryNotice;
 
+    /// The warnings a page reads from `GET /api/workspace` include what the
+    /// open-time loads of both registries recovered as a conflict or a
+    /// draft.
     #[tokio::test]
     async fn recoveries_that_became_a_conflict_or_a_draft_are_warnings() {
+        use tower::ServiceExt;
         let cfg = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        let state = crate::state::test_support::workspace_app_state(
+        let state = std::sync::Arc::new(crate::state::test_support::workspace_app_state(
             lib,
             root.path().to_path_buf(),
             workspace,
-        );
+        ));
         state
             .doc_sessions
             .test_note_recovery(RecoveryNotice::Conflict {
@@ -264,31 +268,65 @@ mod tests {
                 draft: "recovered-gone-b.md".into(),
                 draft_id: "id-1".into(),
             });
-        let warnings = recovery_warnings(&state);
-        let shapes: Vec<_> = warnings
+        state
+            .scene_sessions
+            .test_note_recovery(RecoveryNotice::Draft {
+                path: "gone/c.excalidraw".into(),
+                draft: "recovered-gone-c".into(),
+                draft_id: "id-2".into(),
+            });
+        let response = crate::router(state.clone())
+            .oneshot(
+                axum::http::Request::get("/api/workspace")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let shapes: Vec<_> = info["warnings"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|warning| {
-                let source = warning.source.as_ref().unwrap();
                 (
-                    warning.kind,
-                    warning.path.as_str(),
-                    source.root,
-                    source.path.as_str(),
+                    warning["kind"].as_str().unwrap().to_string(),
+                    warning["path"].as_str().unwrap().to_string(),
+                    warning["source"]["root"].clone(),
+                    warning["source"]["path"].as_str().unwrap().to_string(),
                 )
             })
             .collect();
+        let root_of = |root: FileRoot| serde_json::to_value(root).unwrap();
         assert_eq!(
             shapes,
             vec![
-                ("recovered_conflict", "a.md", FileRoot::Workspace, "a.md"),
                 (
-                    "recovered_draft",
-                    "gone/b.md",
-                    FileRoot::Draft,
-                    "recovered-gone-b.md"
+                    "recovered_conflict".to_string(),
+                    "a.md".to_string(),
+                    root_of(FileRoot::Workspace),
+                    "a.md".to_string()
                 ),
-            ]
+                (
+                    "recovered_draft".to_string(),
+                    "gone/b.md".to_string(),
+                    root_of(FileRoot::Draft),
+                    "recovered-gone-b.md".to_string()
+                ),
+                (
+                    "recovered_draft".to_string(),
+                    "gone/c.excalidraw".to_string(),
+                    root_of(FileRoot::Draft),
+                    "recovered-gone-c".to_string()
+                ),
+            ],
+            "{info}"
         );
+        let warnings = recovery_warnings(&state);
         assert!(warnings[1].message.contains("gone/b.md"));
     }
 

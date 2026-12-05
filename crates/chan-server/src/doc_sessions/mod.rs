@@ -83,7 +83,8 @@ pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    DurableBaseline, HttpReadView, HttpWriteView, RecoveryNotice, SessionConflict, SessionState,
+    keep_notices, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice,
+    SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -184,7 +185,9 @@ pub struct DocRegistry {
     path_locks: Arc<PathLocks>,
     /// What the open-time loads of recovery records recovered as a
     /// conflict or a draft, for the person to be told.
-    notices: Mutex<Vec<RecoveryNotice>>,
+    notices: Mutex<Vec<KeptNotice>>,
+    #[cfg(test)]
+    build_gate: Mutex<Option<RecordGate>>,
 }
 
 /// One live document: the authority text plus everything needed to
@@ -233,8 +236,9 @@ pub struct DocSession {
     record_gate: Mutex<Option<RecordGate>>,
 }
 
-/// A test's hold on the next record write or removal, between the capture
-/// that decides it and its IO: the session says it is there, then waits.
+/// A test's hold on one step: the next record write or removal, between the
+/// capture that decides it and its IO, or the next first attach, between its
+/// disk read and its insert. The step says it is there, then waits.
 #[cfg(test)]
 pub(crate) struct RecordGate {
     pub(crate) entered: tokio::sync::oneshot::Sender<()>,
@@ -425,10 +429,9 @@ struct DocState {
     /// a re-stamped mtime, never an external edit.
     disk_echo: DiskEchoRing,
     /// When the last attach that was answered with a snapshot was
-    /// registered, and the version that snapshot held. A classic write
-    /// that arrived before that instant and names that version was sent
-    /// before the page judged the snapshot; see `apply_http_replace`.
-    snapshot_fence: Option<(Instant, u64)>,
+    /// registered. A changed classic write that arrived before that instant
+    /// is refused; see `apply_http_replace`.
+    snapshot_fence: Option<Instant>,
 }
 
 impl DocState {
@@ -800,7 +803,27 @@ impl DocSession {
         }
     }
 
+    /// The session `record` and the disk settle on. Its record is due for a
+    /// write or a removal at the flusher's next tick whatever state it
+    /// settled in: the record on disk is the previous process's, and a
+    /// session that settled clean, merged or in conflict must not leave it
+    /// as it is.
     fn from_recovery(
+        path: &str,
+        disk: Option<(String, FileStat)>,
+        unreadable_disk: Option<(u64, Option<i64>)>,
+        record: RecoveryRecord,
+    ) -> Result<Self, String> {
+        let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
+        session
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .recovery_pending = true;
+        Ok(session)
+    }
+
+    fn settle_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
@@ -1347,14 +1370,20 @@ impl DocSession {
     /// again under the lock before it commits. A write names the version it
     /// read, so an update that lands while it diffs makes it stale.
     ///
-    /// The attach fence: a changed write that names the version of the
-    /// last snapshot an attach was answered with, and reached the server
-    /// before that attach, is refused as stale. It was sent before a page
+    /// The attach fence: a changed write that reached the server before the
+    /// last attach answered with a snapshot is refused as stale, whatever
+    /// object, version or base hash it names. It was sent before a page
     /// judged that snapshot, which may hold the same edit as unsent text:
-    /// applied, the page's push of it would land a second time. The write
+    /// applied, the page's push of it would land a second time. A version
+    /// does not tell such a write apart, since a new object counts from
+    /// zero and one object's text can return to an earlier state, and a
+    /// matching base hash says only that the snapshot's text is what the
+    /// write was based on, which is exactly the doubling case. The write
     /// either is in the snapshot or never lands; a save made after the
-    /// attach, from a tab that left live editing at that version, arrived
-    /// after it and is judged as any other.
+    /// attach, from a tab that left live editing, arrived after it and is
+    /// judged as any other. An arrival in the same clock tick as the attach
+    /// counts as before it: a refusal costs a retry, a doubled edit does
+    /// not undo itself.
     pub(crate) async fn apply_http_replace(
         &self,
         client_id: &str,
@@ -1407,10 +1436,9 @@ impl DocSession {
             return Ok(Some(HttpReplaceOutcome::Conflicted { disk_mtime_ns }));
         }
         let content_equal = new_text == st.text;
-        let fenced = st.snapshot_fence.is_some_and(|(at, version)| {
-            preconditions.authority_version == Some(version)
-                && preconditions.arrived.is_some_and(|arrived| arrived < at)
-        });
+        let fenced = st
+            .snapshot_fence
+            .is_some_and(|at| preconditions.arrived.is_some_and(|arrived| arrived <= at));
         if fenced && !content_equal {
             return Ok(Some(HttpReplaceOutcome::Stale {
                 current_version: st.version,
@@ -2028,6 +2056,14 @@ impl DocSession {
     pub(crate) fn is_removed(&self) -> bool {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
+
+    /// The baseline hash of the conflict the session holds, if it holds one.
+    fn conflict_baseline(&self) -> Option<u64> {
+        match &self.lock_state().session_state {
+            SessionState::Conflicted(conflict) => Some(conflict.baseline_version),
+            _ => None,
+        }
+    }
 }
 
 /// The flush frame that reports a write that did not reach the disk.
@@ -2323,6 +2359,30 @@ impl DocRegistry {
             next_attach_id: AtomicU64::new(1),
             path_locks,
             notices: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            build_gate: Mutex::new(None),
+        }
+    }
+
+    /// Hold the next first attach between its disk read and its insert.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_build(&self, gate: RecordGate) {
+        *self
+            .build_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_build_gate(&self) {
+        let gate = self
+            .build_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
         }
     }
 
@@ -2331,12 +2391,20 @@ impl DocRegistry {
         &self.path_locks
     }
 
-    /// What the open-time loads recovered as a conflict or a draft.
+    /// What the open-time loads recovered as a conflict or a draft, while
+    /// it holds: a conflict's notice ends with the conflict it tells of.
     pub(crate) fn recovery_notices(&self) -> Vec<RecoveryNotice> {
-        self.notices
+        let mut kept = self
+            .notices
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+            .unwrap_or_else(|error| error.into_inner());
+        kept.retain(|kept| {
+            kept.holds(|path| {
+                self.get(path)
+                    .and_then(|session| session.conflict_baseline())
+            })
+        });
+        kept.iter().map(|kept| kept.notice.clone()).collect()
     }
 
     #[cfg(test)]
@@ -2344,7 +2412,7 @@ impl DocRegistry {
         self.notices
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(notice);
+            .push(KeptNotice::of(notice));
     }
 
     /// Forget the notices: their records and drafts were wiped.
@@ -2389,7 +2457,10 @@ impl DocRegistry {
         window_id: &str,
         resume: Option<Resume<'_>>,
     ) -> Result<DocAttachHandle, AttachError> {
-        chan_workspace::fs_ops::validate_rel(path)?;
+        // The registry and the path locks key on one spelling of a path, the
+        // one every route and the loader use.
+        let path =
+            &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         loop {
             // Fast path: live session.
             {
@@ -2456,6 +2527,8 @@ impl DocRegistry {
                     ))));
                 }
             };
+            #[cfg(test)]
+            self.wait_at_build_gate().await;
 
             let mut sessions = self.lock_sessions();
             match sessions.get(path) {
@@ -2491,10 +2564,15 @@ impl DocRegistry {
     /// removes its record for that state; one that settles clean is not
     /// kept. A dirty or conflicted record whose file is confirmed gone
     /// becomes a draft and is removed, so the text is kept where the person
-    /// sees it and a new file at the path starts clean. A record the reader
-    /// cannot use, or whose file the mount cannot answer for, is left for a
-    /// later open. Recoveries that became a conflict or a draft are added to
-    /// [`Self::recovery_notices`].
+    /// sees it and a new file at the path starts clean; a directory or a
+    /// special file at the path is not a file that is gone, and the record
+    /// loads in conflict with it. A record the reader cannot use, one whose
+    /// file cannot be looked at (a mount that does not answer, a directory
+    /// the process may not search), and one in a directory of the store that
+    /// cannot be listed, is left for a later open. Recoveries that became a
+    /// conflict or a draft are added to [`Self::recovery_notices`].
+    ///
+    /// Takes each path's lock blocking, so it never runs on a runtime worker.
     pub(crate) fn load_recoveries(&self, workspace: &Arc<Workspace>) {
         let paths = match recovery::list(workspace, RecoveryKind::Document) {
             Ok(paths) => paths,
@@ -2516,19 +2594,17 @@ impl DocRegistry {
                 notices.push(notice);
             }
         }
-        let mut kept = self
-            .notices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for notice in notices {
-            if !kept.contains(&notice) {
-                kept.push(notice);
-            }
-        }
+        keep_notices(
+            &mut self
+                .notices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            notices,
+        );
     }
 
     /// [`Self::load_recoveries`] for one path, under its lock.
-    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<RecoveryNotice> {
+    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<KeptNotice> {
         let record = match recovery::read(workspace, RecoveryKind::Document, path) {
             Ok(recovery::Stored::Record(record)) => record,
             Ok(recovery::Stored::Skipped) => {
@@ -2552,8 +2628,11 @@ impl DocRegistry {
             sweep_record(workspace, RecoveryKind::Document, path);
             return None;
         }
-        let mut notice = None;
-        match workspace.try_exists(path) {
+        // Only a file the workspace confirms missing frees its path into a
+        // draft. One that cannot be looked at keeps its record for a later
+        // open; a directory or a special file at the path loads in conflict
+        // with it, as an attach would build it.
+        match workspace.classify_workspace_path(path) {
             Err(error) => {
                 tracing::warn!(
                     path,
@@ -2562,8 +2641,8 @@ impl DocRegistry {
                 );
                 return None;
             }
-            Ok(false) => match recovery::keep_as_draft(workspace, &record) {
-                Ok(draft) => return Some(draft),
+            Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
+                Ok(draft) => return Some(KeptNotice::of(draft)),
                 // No draft to hold the text: the session holds it, in
                 // conflict with the missing file, as an attach would build it.
                 Err(error) => tracing::warn!(
@@ -2572,7 +2651,7 @@ impl DocRegistry {
                     "keeping a recovered document as a draft failed; loading it in conflict"
                 ),
             },
-            Ok(true) => {}
+            Ok(_) => {}
         }
         let seed = match seed_read(workspace, path, Some(record)) {
             Ok(seed) => seed,
@@ -2590,29 +2669,26 @@ impl DocRegistry {
                 return None;
             }
         };
-        {
-            let mut st = session.lock_state();
-            match &st.session_state {
-                SessionState::Clean => {
-                    drop(st);
-                    sweep_record(workspace, RecoveryKind::Document, path);
-                    return None;
-                }
-                SessionState::Conflicted(_) => {
-                    notice = Some(RecoveryNotice::Conflict {
-                        path: path.to_string(),
-                    });
-                }
-                _ => {}
-            }
-            st.recovery_pending = true;
-        }
+        let settled = match &session.lock_state().session_state {
+            SessionState::Clean => None,
+            SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
+            _ => Some(None),
+        };
+        let Some(conflict_baseline) = settled else {
+            sweep_record(workspace, RecoveryKind::Document, path);
+            return None;
+        };
         session
             .detached_at
             .store(now_unix_millis(), Ordering::Relaxed);
         self.lock_sessions()
             .insert(path.to_string(), Arc::new(session));
-        notice
+        conflict_baseline.map(|baseline| KeptNotice {
+            notice: RecoveryNotice::Conflict {
+                path: path.to_string(),
+            },
+            conflict_baseline: Some(baseline),
+        })
     }
 
     /// Register an attachment on `session` and enqueue its catch-up.
@@ -2677,7 +2753,7 @@ impl DocRegistry {
             }
             None => {
                 let _ = tx.send(snapshot_frame(&session, &st));
-                st.snapshot_fence = Some((Instant::now(), st.version));
+                st.snapshot_fence = Some(Instant::now());
             }
         }
         // A failed write and a removal are states, not events: a page that
@@ -2872,8 +2948,9 @@ impl DocRegistry {
 /// outside it, commit the token. A CAS conflict means the disk changed
 /// under us: reconcile and retry once if authority and disk converge.
 /// Other failures keep the session dirty; the content stays safe in
-/// memory and in every client, and the error fan starts on the second
-/// consecutive failure.
+/// memory and in every client, every attachment hears the error from the
+/// first failure on, and an attach hears the last one again while failures
+/// persist. A conflicted session's flush writes nothing and says so.
 ///
 /// Returns whether the state captured by this call settled durably:
 /// true when the write committed, when there was nothing unflushed, or
@@ -7611,7 +7688,7 @@ mod tests {
         resume: Option<Resume<'_>>,
     ) -> (DocAttachHandle, Value) {
         let restarted = Arc::new(DocRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let mut handle = restarted
             .attach(&fx.workspace, path, "w-after", resume)
             .await
@@ -7629,8 +7706,8 @@ mod tests {
     /// process that ends in between leaves a record behind the version the
     /// page was told is confirmed, and the next object is built from it.
     #[tokio::test]
-    #[ignore = "known defect, row R-ack: a push is acknowledged before its recovery record \
-                is written"]
+    #[ignore = "known defect: a push is acknowledged before its recovery record is written, \
+                so a crash between the two loses the acknowledged edit"]
     async fn known_defect_a_push_acknowledged_before_its_recovery_record_is_lost_by_a_crash() {
         let fx = fixture(&[("a.md", "hello")]);
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
@@ -7891,7 +7968,7 @@ mod tests {
         leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
 
         let restarted = Arc::new(DocRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let session = restarted.get("a.md").expect("a loaded session");
         assert_eq!(session.http_read_view().content, "helloY");
         assert!(session.holds_unwritten_text());
@@ -7940,7 +8017,7 @@ mod tests {
         write("corrupt.md", json!({"not": "a record"}));
 
         let registry = Arc::new(DocRegistry::new());
-        registry.load_recoveries(&fx.workspace);
+        load_on_blocking(&registry, &fx.workspace).await;
         assert!(registry.sessions_snapshot().is_empty());
         assert_eq!(
             recovery::list(&fx.workspace, RecoveryKind::Document).unwrap(),
@@ -7960,14 +8037,14 @@ mod tests {
             .unwrap();
 
         let restarted = Arc::new(DocRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let notices = restarted.recovery_notices();
         let [RecoveryNotice::Draft { path, draft, .. }] = notices.as_slice() else {
             panic!("one draft notice: {notices:?}");
         };
         assert_eq!(path, "notes/a.md");
         assert_eq!(draft, "recovered-notes-a.md-2");
-        let primary = fx.workspace.drafts_dir().join(draft).join("a.md");
+        let primary = fx.workspace.drafts_dir().join(draft).join("draft.md");
         assert_eq!(std::fs::read_to_string(primary).unwrap(), "helloY");
         assert!(restarted.get("notes/a.md").is_none());
         assert!(!sidecar_record(&fx, "notes/a.md").exists());
@@ -7992,7 +8069,7 @@ mod tests {
         fx.external_write("a.md", "one disk\n");
 
         let restarted = Arc::new(DocRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         assert_eq!(
             restarted.recovery_notices(),
             vec![RecoveryNotice::Conflict {
@@ -8002,7 +8079,7 @@ mod tests {
         let session = restarted.get("a.md").unwrap();
         assert!(session.http_write_view().conflict_mtime_ns.is_some());
         // Loading again adds nothing new.
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         assert_eq!(restarted.recovery_notices().len(), 1);
     }
 
@@ -8017,7 +8094,7 @@ mod tests {
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let live = Arc::clone(handle.session());
 
-        fx.registry.load_recoveries(&fx.workspace);
+        load_on_blocking(&fx.registry, &fx.workspace).await;
         assert!(Arc::ptr_eq(&live, &fx.registry.get("a.md").unwrap()));
     }
 
@@ -8079,12 +8156,59 @@ mod tests {
         leave_dirty_record(&fx, "a.md", json!([5, [0, " local"], 12])).await;
         fx.external_write("a.md", "alpha\nbeta\ngamma disk\n");
         let restarted = Arc::new(DocRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let session = restarted.get("a.md").unwrap();
         assert!(flush_session(&session, &fx.workspace, &fx.self_writes).await);
         assert_eq!(
             fx.workspace.read_text("a.md").unwrap(),
             "alpha local\nbeta\ngamma disk\n"
+        );
+    }
+
+    /// After a merge at load, an outside edit that keeps the file's time is
+    /// caught by the flush's check of the bytes the merge read, which is the
+    /// session's baseline: the flush does not write over it.
+    #[tokio::test]
+    async fn a_recovered_merge_does_not_overwrite_an_edit_that_kept_the_file_time() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\ngamma\n")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, " local"], 12])).await;
+        fx.external_write("a.md", "alpha\nbeta\ngamma disk\n");
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let session = restarted.get("a.md").unwrap();
+        let kept = fx.workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+        fx.external_write_keeping_mtime("a.md", "alpha\nbeta\ngamma DISK\n", kept);
+        let flushed = flush_session(&session, &fx.workspace, &fx.self_writes).await;
+        assert_eq!(
+            (flushed, fx.workspace.read_text("a.md").unwrap().as_str()),
+            (false, "alpha\nbeta\ngamma DISK\n")
+        );
+    }
+
+    /// A dirty record whose text went back to its baseline (an edit typed
+    /// and taken back) over a file emptied while the server was down: the
+    /// merge would adopt the empty file, and an empty read that is not the
+    /// baseline is never merged, so the text is kept in conflict.
+    #[tokio::test]
+    async fn a_recovered_record_back_at_its_baseline_keeps_its_text_over_an_emptied_file() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w-before", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        handle
+            .push(1, None, vec![update("c1", json!([5, [1]]))])
+            .unwrap();
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        assert_eq!(record_state(&fx, "a.md").as_deref(), Some("dirty"));
+        drop(handle);
+        fx.external_write("a.md", "");
+        let (_after, answer) = attach_after_restart(&fx, "a.md", None).await;
+        assert_eq!(
+            (answer["doc"].as_str(), answer["conflicted"].as_bool()),
+            (Some("hello"), Some(true)),
+            "{answer}"
         );
     }
 
@@ -8219,5 +8343,231 @@ mod tests {
             .await;
         assert!(matches!(refused, Err(AttachError::RecordTooLarge)));
         assert!(fx.registry.get("big.md").is_none());
+    }
+
+    // ---- what the open-time load keeps ------------------------------------
+
+    /// Run the open-time load as the open runs it, on a thread that may
+    /// block.
+    async fn load_on_blocking(registry: &Arc<DocRegistry>, workspace: &Arc<Workspace>) {
+        let registry = Arc::clone(registry);
+        let workspace = Arc::clone(workspace);
+        tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
+            .await
+            .unwrap();
+    }
+
+    fn draft_names(fx: &Fixture) -> Vec<String> {
+        fx.workspace
+            .list_drafts()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.name)
+            .collect()
+    }
+
+    /// A file the load cannot look at, behind a directory it may not search,
+    /// is not a file that is gone: the record stays, no draft is made, and a
+    /// later open that can see the file loads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_open_keeps_a_record_whose_file_it_cannot_look_at() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("sub/a.md", "hello")]);
+        leave_dirty_record(&fx, "sub/a.md", json!([5, [0, "Y"]])).await;
+        let sub = fx.root.path().join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&sub).is_ok();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            (
+                record_state(&fx, "sub/a.md").as_deref(),
+                draft_names(&fx),
+                restarted.recovery_notices(),
+            ),
+            (Some("dirty"), Vec::<String>::new(), Vec::new()),
+            "the record of a file the open could not look at"
+        );
+        let again = Arc::new(DocRegistry::new());
+        load_on_blocking(&again, &fx.workspace).await;
+        assert_eq!(
+            again.get("sub/a.md").map(|s| s.http_read_view().content),
+            Some("helloY".to_string())
+        );
+    }
+
+    /// A directory at a record's path is not a file that is gone either: the
+    /// record's text is not moved to a draft, and the path keeps it.
+    #[tokio::test]
+    async fn the_open_keeps_a_record_whose_path_is_a_directory_now() {
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        std::fs::create_dir(fx.root.path().join("a.md")).unwrap();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert_eq!(draft_names(&fx), Vec::<String>::new());
+        assert!(
+            sidecar_record(&fx, "a.md").exists(),
+            "the record of a path that is a directory now"
+        );
+        assert_eq!(
+            restarted.get("a.md").map(|s| s.http_read_view().content),
+            Some("helloY".to_string())
+        );
+    }
+
+    /// A directory of the record store that cannot be read costs its own
+    /// records alone: the open loads every other one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_open_loads_the_records_beside_a_directory_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello"), ("sub/b.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        // The same unwritten text for sub/b.md, its record in a directory of
+        // its own.
+        let Ok(recovery::Stored::Record(a)) =
+            recovery::read(&fx.workspace, RecoveryKind::Document, "a.md")
+        else {
+            panic!("the dirty record of a.md");
+        };
+        let b = RecoveryRecord::new(
+            RecoveryKind::Document,
+            "sub/b.md".into(),
+            a.authority.clone(),
+            a.baseline.clone(),
+            RecoveryState::Dirty,
+        );
+        recovery::store(&fx.workspace, &b).unwrap();
+        let locked = sidecar_record(&fx, "sub/b.md")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert_eq!(
+            restarted.get("a.md").map(|s| s.http_read_view().content),
+            Some("helloY".to_string()),
+            "the record the open could list is loaded"
+        );
+    }
+
+    /// A session built from a record at an attach writes or removes that
+    /// record as any loaded session does: one that settles clean, because
+    /// the file holds the recovered text, leaves no record behind.
+    #[tokio::test]
+    async fn a_session_an_attach_builds_from_a_record_updates_the_record() {
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        // The file got the text before the process ended; the record did not
+        // hear of it.
+        fx.external_write("a.md", "helloY");
+        let restarted = Arc::new(DocRegistry::new());
+        let mut handle = restarted
+            .attach(&fx.workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        drain(&mut handle.take_frames());
+        assert!(!handle.session().holds_unwritten_text());
+        restarted.flush_pass(&fx.workspace, &fx.self_writes).await;
+        assert_eq!(record_state(&fx, "a.md"), None, "a clean session's record");
+    }
+
+    /// A recovered draft is a draft as the drafts module knows one: adding an
+    /// image beside its text keeps it listed, with its text as the primary.
+    #[tokio::test]
+    async fn a_recovered_draft_keeps_its_text_as_primary_beside_an_attachment() {
+        let fx = fixture(&[("notes/a.md", "hello")]);
+        leave_dirty_record(&fx, "notes/a.md", json!([5, [0, "Y"]])).await;
+        std::fs::remove_file(fx.root.path().join("notes/a.md")).unwrap();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        std::fs::write(
+            fx.workspace.drafts_dir().join(draft).join("image.png"),
+            b"png",
+        )
+        .unwrap();
+        let inspected = fx
+            .workspace
+            .inspect_draft(draft)
+            .expect("a recovered draft with an attachment");
+        let primary = fx
+            .workspace
+            .drafts_dir()
+            .join(draft)
+            .join(&inspected.primary_path);
+        assert_eq!(std::fs::read_to_string(primary).unwrap(), "helloY");
+        assert!(draft_names(&fx).contains(draft));
+    }
+
+    /// An open that made the draft and ended before it removed the record
+    /// leaves both; the next open finds its own draft holding the text and
+    /// does not make a second one.
+    #[tokio::test]
+    async fn an_open_that_ended_after_its_draft_finds_that_draft_again() {
+        let fx = fixture(&[("notes/a.md", "hello")]);
+        leave_dirty_record(&fx, "notes/a.md", json!([5, [0, "Y"]])).await;
+        std::fs::remove_file(fx.root.path().join("notes/a.md")).unwrap();
+        let record = match recovery::read(&fx.workspace, RecoveryKind::Document, "notes/a.md") {
+            Ok(recovery::Stored::Record(record)) => record,
+            _ => panic!("the dirty record"),
+        };
+        // The first open's draft, as `keep_as_draft` made it, with the record
+        // still in place.
+        let first = recovery::keep_as_draft(&fx.workspace, &record).unwrap();
+        recovery::store(&fx.workspace, &record).unwrap();
+        let RecoveryNotice::Draft { draft: made, .. } = first else {
+            panic!("a draft notice");
+        };
+
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        assert_eq!(
+            (draft, draft_names(&fx)),
+            (&made, vec![made.clone()]),
+            "one draft for one recovered text"
+        );
+        assert_eq!(record_state(&fx, "notes/a.md"), None);
+    }
+
+    /// The warning that a recovery became a conflict lasts while the conflict
+    /// does: once the person resolves it, it is not a warning any more.
+    #[tokio::test]
+    async fn a_recovered_conflict_notice_ends_with_its_conflict() {
+        let fx = fixture(&[("a.md", "one\n")]);
+        leave_dirty_record(&fx, "a.md", json!([3, [0, " local"], 1])).await;
+        fx.external_write("a.md", "one disk\n");
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert_eq!(restarted.recovery_notices().len(), 1);
+        let session = restarted.get("a.md").unwrap();
+        assert!(session.reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            restarted.recovery_notices(),
+            Vec::new(),
+            "a resolved recovery is no longer a warning"
+        );
     }
 }

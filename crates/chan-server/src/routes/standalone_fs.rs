@@ -722,6 +722,29 @@ pub async fn api_standalone_write_file(
     .into_response()
 }
 
+/// Runs a test's step on the writing thread between a standalone write's
+/// stat of the file and its read of it.
+#[cfg(test)]
+mod write_hold {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AFTER_STAT: RefCell<Option<Step>> = RefCell::new(None);
+    }
+
+    pub(super) fn set_after_stat(step: Step) {
+        AFTER_STAT.with(|slot| *slot.borrow_mut() = Some(step));
+    }
+
+    pub(super) fn after_stat() {
+        if let Some(step) = AFTER_STAT.with(|slot| slot.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+
 /// How a standalone write ended without an error.
 enum StandaloneWrite {
     Written(FileStat),
@@ -737,6 +760,8 @@ fn standalone_write_sync(
     content: &str,
 ) -> chan_workspace::Result<StandaloneWrite> {
     let writable = fs.ensure_writable(path)?;
+    #[cfg(test)]
+    write_hold::after_stat();
     let current_mtime_ns = writable.stat.as_ref().and_then(|stat| stat.mtime_ns);
     let conditional = preconditions.expected_mtime.is_some()
         || preconditions.expected_mtime_ns.is_some()
@@ -748,15 +773,18 @@ fn standalone_write_sync(
     // read as a change on disk), the hash of what the writer loaded is held
     // against this text's, and the captured observation is what the write
     // below re-verifies.
-    let current_disk = match writable.stat.as_ref() {
+    let read = match writable.stat.as_ref() {
         Some(stat) if conditional || stat.size == content.len() as u64 => {
-            fs.read_text_with_stat(path).ok().map(|(text, _)| text)
+            fs.read_text_with_stat(path).ok()
         }
         _ => None,
     };
+    let (current_disk, read_stat) = read.unzip();
     let content_equal = current_disk.as_deref() == Some(content);
     if content_equal {
-        let stat = writable.stat.expect("an equal body met a file");
+        // The token of the bytes compared, which a writer that stored the
+        // same text since the first look has moved.
+        let stat = read_stat.expect("an equal body met a file");
         return Ok(StandaloneWrite::Unchanged(stat));
     }
     if preconditions.if_absent && writable.stat.is_some() {
@@ -2632,5 +2660,45 @@ mod tests {
         let refused = raw_put(&fx, "/api/fs/new.md?if_absent=1", "second").await;
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         assert_eq!(std::fs::read(fx.root.join("new.md")).unwrap(), b"first");
+    }
+
+    /// An equal body answers the token of the file it was compared with: a
+    /// writer that stored the same text after the write's first look leaves
+    /// a token the next save must name.
+    #[test]
+    fn an_equal_body_answers_the_token_of_the_file_it_read() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("home/user")).unwrap();
+        let note = root.path().join("home/user/note.md");
+        std::fs::write(&note, "loaded").unwrap();
+        let fs = chan_workspace::MiniWorkspace::open(
+            root.path(),
+            &root.path().join("home/user"),
+            10 * 1024 * 1024,
+        )
+        .unwrap();
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let rewritten = note.clone();
+        super::write_hold::set_after_stat(Box::new(move || {
+            std::fs::write(&rewritten, "loaded").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&rewritten)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(past))
+                .unwrap();
+        }));
+        let written = super::standalone_write_sync(
+            &fs,
+            "home/user/note.md",
+            crate::self_writes::WritePreconditions::default(),
+            None,
+            "loaded",
+        )
+        .unwrap();
+        let super::StandaloneWrite::Unchanged(stat) = written else {
+            panic!("an equal body writes nothing");
+        };
+        assert_eq!(stat.mtime_ns, Some(1_000_000_000 * 1_000_000_000));
     }
 }

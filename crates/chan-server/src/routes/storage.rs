@@ -1883,4 +1883,53 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         server.abort();
     }
+
+    /// An open drawing socket does not hold the workspace past its attach
+    /// either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_drawing_socket_does_not_hold_a_reset_at_its_drain() {
+        use futures::StreamExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text(
+                "live.excalidraw",
+                r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
+            )
+            .unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/api/scene/ws",
+                axum::routing::get(crate::routes::api_scene_ws),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/api/scene/ws?path=live.excalidraw&w=win-1"
+        ))
+        .await
+        .unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let message = tokio::time::timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("the attach is answered")
+                .unwrap()
+                .unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                frames.push(text.to_string());
+            }
+        }
+        assert!(frames[1].contains("\"snapshot\""), "{frames:?}");
+
+        let (status, body) = reset(&state, ResetModeView::Workspace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        server.abort();
+    }
 }

@@ -359,10 +359,15 @@ const DRAFT_NAME_MAX: usize = 200;
 
 /// The first draft name for the recovered text of `path`: the path with its
 /// separators turned into dashes, under a prefix that keeps it from starting
-/// with a dot and says what it is.
-fn draft_name(path: &str) -> String {
+/// with a dot and says what it is. A drawing's name leaves out the
+/// `.excalidraw` its primary file adds back.
+fn draft_name(kind: RecoveryKind, path: &str) -> String {
+    let stem = match kind {
+        RecoveryKind::Document => path,
+        RecoveryKind::Scene => path.strip_suffix(".excalidraw").unwrap_or(path),
+    };
     let mut name = String::from("recovered-");
-    for c in path.chars() {
+    for c in stem.chars() {
         let c = if c == '/' || c == '\\' { '-' } else { c };
         if name.len() + c.len_utf8() > DRAFT_NAME_MAX {
             break;
@@ -372,26 +377,61 @@ fn draft_name(path: &str) -> String {
     name
 }
 
-/// Keep the text of `record`, whose file is gone, as a new draft named after
-/// its path, and remove the record. The draft's primary file takes the
-/// path's file name; a name another draft holds is tried again with a
-/// number. Returns the notice that names the draft.
+/// The primary file of the draft `name` that holds a recovered record of
+/// `kind`, named as the drafts module finds a draft's primary beside its
+/// attachments: a note's `draft.md`, a drawing's `<name>.excalidraw`.
+fn draft_primary(kind: RecoveryKind, name: &str) -> String {
+    match kind {
+        RecoveryKind::Document => "draft.md".to_string(),
+        RecoveryKind::Scene => format!("{name}.excalidraw"),
+    }
+}
+
+/// The lifetime id of the draft `name` when its primary file `primary` holds
+/// exactly `content`: a draft an earlier open made of this record before it
+/// ended without removing the record. Read only when the sizes agree.
+fn draft_holding(
+    workspace: &Workspace,
+    name: &str,
+    primary: &str,
+    content: &str,
+) -> Option<String> {
+    let id = workspace.draft_id(name).ok()?;
+    let files = workspace.draft_files().ok()?;
+    let rel = format!("{name}/{primary}");
+    if files.stat(&rel, &id).ok()?.size != content.len() as u64 {
+        return None;
+    }
+    let (text, _) = files.read_text_with_stat(&rel, &id).ok()?;
+    (text == content).then_some(id)
+}
+
+/// Keep the text of `record`, whose file is gone, as a draft named after its
+/// path, and remove the record. A name another draft holds is tried again
+/// with a number, unless that draft already holds this text: an open that
+/// made it and ended before it removed the record left it, and it is kept
+/// instead of a second copy. Returns the notice that names the draft.
 pub(crate) fn keep_as_draft(
     workspace: &Workspace,
     record: &RecoveryRecord,
 ) -> Result<RecoveryNotice, ChanError> {
     let path = record.path.as_str();
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    let base = draft_name(path);
+    let content = record.authority.content.as_str();
+    let base = draft_name(record.kind, path);
     let mut tries = std::iter::once(base.clone())
         .chain((2..=DRAFT_NAME_TRIES + 1).map(|n| format!("{base}-{n}")));
     let (draft, draft_id) = loop {
         let Some(name) = tries.next() else {
             return Err(ChanError::PathAlreadyExists(base));
         };
-        match workspace.create_draft(&name, leaf, &record.authority.content) {
+        let primary = draft_primary(record.kind, &name);
+        match workspace.create_draft(&name, &primary, content) {
             Ok(id) => break (name, id),
-            Err(ChanError::PathAlreadyExists(_)) => continue,
+            Err(ChanError::PathAlreadyExists(_)) => {
+                if let Some(id) = draft_holding(workspace, &name, &primary, content) {
+                    break (name, id);
+                }
+            }
             Err(error) => return Err(error),
         }
     };

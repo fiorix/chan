@@ -57,8 +57,8 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 use crate::collab_sessions::{
-    DurableBaseline, HttpReadView, HttpWriteView, MergeOutcome, RecoveryNotice, SessionConflict,
-    SessionState,
+    keep_notices, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome,
+    RecoveryNotice, SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -117,7 +117,7 @@ pub struct SceneRegistry {
     path_locks: Arc<PathLocks>,
     /// What the open-time loads of recovery records recovered as a
     /// conflict or a draft, for the person to be told.
-    notices: Mutex<Vec<RecoveryNotice>>,
+    notices: Mutex<Vec<KeptNotice>>,
 }
 
 /// One live scene: the authority element state plus everything needed
@@ -449,7 +449,25 @@ impl SceneSession {
         }
     }
 
+    /// The session `record` and the disk settle on, its record due for a
+    /// write or a removal at the flusher's next tick whatever state it
+    /// settled in (see the document session's).
     fn from_recovery(
+        path: &str,
+        disk: Option<(String, FileStat)>,
+        unreadable_disk: Option<(u64, Option<i64>)>,
+        record: RecoveryRecord,
+    ) -> Result<Self, String> {
+        let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
+        session
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .recovery_pending = true;
+        Ok(session)
+    }
+
+    fn settle_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
@@ -1343,6 +1361,14 @@ impl SceneSession {
     pub(crate) fn is_removed(&self) -> bool {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
+
+    /// The baseline hash of the conflict the session holds, if it holds one.
+    fn conflict_baseline(&self) -> Option<u64> {
+        match &self.lock_state().session_state {
+            SessionState::Conflicted(conflict) => Some(conflict.baseline_version),
+            _ => None,
+        }
+    }
 }
 
 /// The flush frame that reports a write that did not reach the disk.
@@ -1505,12 +1531,28 @@ impl SceneRegistry {
         }
     }
 
-    /// What the open-time loads recovered as a conflict or a draft.
+    /// What the open-time loads recovered as a conflict or a draft, while
+    /// it holds: a conflict's notice ends with the conflict it tells of.
     pub(crate) fn recovery_notices(&self) -> Vec<RecoveryNotice> {
+        let mut kept = self
+            .notices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        kept.retain(|kept| {
+            kept.holds(|path| {
+                self.get(path)
+                    .and_then(|session| session.conflict_baseline())
+            })
+        });
+        kept.iter().map(|kept| kept.notice.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_note_recovery(&self, notice: RecoveryNotice) {
         self.notices
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone()
+            .push(KeptNotice::of(notice));
     }
 
     /// Forget the notices: their records and drafts were wiped.
@@ -1552,7 +1594,9 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
     ) -> Result<SceneAttachHandle, AttachError> {
-        chan_workspace::fs_ops::validate_rel(path)?;
+        // One spelling of a path, as the document registry keys on.
+        let path =
+            &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         loop {
             // Fast path: live session.
             {
@@ -1667,19 +1711,17 @@ impl SceneRegistry {
                 notices.push(notice);
             }
         }
-        let mut kept = self
-            .notices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for notice in notices {
-            if !kept.contains(&notice) {
-                kept.push(notice);
-            }
-        }
+        keep_notices(
+            &mut self
+                .notices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            notices,
+        );
     }
 
     /// [`Self::load_recoveries`] for one path, under its lock.
-    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<RecoveryNotice> {
+    fn load_recovery(&self, workspace: &Arc<Workspace>, path: &str) -> Option<KeptNotice> {
         let record = match recovery::read(workspace, RecoveryKind::Scene, path) {
             Ok(recovery::Stored::Record(record)) => record,
             Ok(recovery::Stored::Skipped) => {
@@ -1704,7 +1746,8 @@ impl SceneRegistry {
             return None;
         }
         let record = usable_scene_record(path, record)?;
-        match workspace.try_exists(path) {
+        // As the document loader: a draft only for a file confirmed missing.
+        match workspace.classify_workspace_path(path) {
             Err(error) => {
                 tracing::warn!(
                     path,
@@ -1713,15 +1756,15 @@ impl SceneRegistry {
                 );
                 return None;
             }
-            Ok(false) => match recovery::keep_as_draft(workspace, &record) {
-                Ok(draft) => return Some(draft),
+            Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
+                Ok(draft) => return Some(KeptNotice::of(draft)),
                 Err(error) => tracing::warn!(
                     path,
                     %error,
                     "keeping a recovered drawing as a draft failed; loading it in conflict"
                 ),
             },
-            Ok(true) => {}
+            Ok(_) => {}
         }
         let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
             Ok(seed) => seed,
@@ -1738,30 +1781,26 @@ impl SceneRegistry {
                 return None;
             }
         };
-        let mut notice = None;
-        {
-            let mut st = session.lock_state();
-            match &st.session_state {
-                SessionState::Clean => {
-                    drop(st);
-                    sweep_record(workspace, RecoveryKind::Scene, path);
-                    return None;
-                }
-                SessionState::Conflicted(_) => {
-                    notice = Some(RecoveryNotice::Conflict {
-                        path: path.to_string(),
-                    });
-                }
-                _ => {}
-            }
-            st.recovery_pending = true;
-        }
+        let settled = match &session.lock_state().session_state {
+            SessionState::Clean => None,
+            SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
+            _ => Some(None),
+        };
+        let Some(conflict_baseline) = settled else {
+            sweep_record(workspace, RecoveryKind::Scene, path);
+            return None;
+        };
         session
             .detached_at
             .store(now_unix_millis(), Ordering::Relaxed);
         self.lock_sessions()
             .insert(path.to_string(), Arc::new(session));
-        notice
+        conflict_baseline.map(|baseline| KeptNotice {
+            notice: RecoveryNotice::Conflict {
+                path: path.to_string(),
+            },
+            conflict_baseline: Some(baseline),
+        })
     }
 
     /// Register an attachment on `session` and enqueue its snapshot.
@@ -1964,8 +2003,10 @@ impl SceneRegistry {
 /// outside it, commit the token. A CAS conflict means the disk changed
 /// under us: reconcile and retry once if authority and disk converge.
 /// Other failures keep the session
-/// dirty; the content stays safe in memory and in every client, and
-/// the error fan starts on the second consecutive failure.
+/// dirty; the content stays safe in memory and in every client, every
+/// attachment hears the error from the first failure on, and an attach
+/// hears the last one again while failures persist. A conflicted session's
+/// flush writes nothing and says so.
 ///
 /// Returns whether the state captured by this call settled durably:
 /// true when the write committed, when there was nothing unflushed, or
@@ -4906,7 +4947,7 @@ mod tests {
         );
 
         let restarted = Arc::new(SceneRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let session = restarted.get("b.excalidraw").expect("a loaded session");
         assert!(!session.http_read_view().disk_conflicted);
         assert!(session.detached_at.load(Ordering::Relaxed) > 0);
@@ -4920,6 +4961,41 @@ mod tests {
         assert!(xs.contains(&(json!("y"), json!(30))), "{xs:?}");
     }
 
+    /// After a merge at load, an outside edit that keeps the file's time is
+    /// caught by the flush's check of the bytes the merge read: the edit
+    /// survives the flush.
+    #[tokio::test]
+    async fn a_recovered_scene_merge_does_not_overwrite_an_edit_that_kept_the_file_time() {
+        let canonical = |elements: Value| Scene::parse(&body(elements)).unwrap().serialize_file();
+        let seed = canonical(json!([elem("x", 1, 1, "a1"), elem("y", 1, 1, "a2")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        leave_dirty_scene_record(&fx, "b.excalidraw", local).await;
+        let mut outside = elem("y", 2, 3, "a2");
+        outside["x"] = json!(30);
+        fx.external_write(
+            "b.excalidraw",
+            &canonical(json!([elem("x", 1, 1, "a1"), outside])),
+        );
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let session = restarted.get("b.excalidraw").expect("a loaded session");
+        assert!(!session.http_read_view().disk_conflicted, "the load merged");
+        let kept = fx.workspace.stat("b.excalidraw").unwrap().mtime_ns.unwrap();
+        let mut later = elem("y", 3, 4, "a2");
+        later["x"] = json!(40);
+        let edit = canonical(json!([elem("x", 1, 1, "a1"), later]));
+        fx.external_write_keeping_mtime("b.excalidraw", &edit, kept);
+        flush_session(&session, &fx.workspace, &fx.self_writes).await;
+        let disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap()).unwrap();
+        assert_eq!(
+            disk.element("y").map(|y| y.value["x"].clone()),
+            Some(json!(40)),
+            "the outside edit is on disk"
+        );
+    }
+
     #[tokio::test]
     async fn the_open_keeps_a_scene_record_whose_file_is_gone_as_a_draft() {
         let seed = body(json!([elem("x", 1, 1, "a1")]));
@@ -4928,13 +5004,17 @@ mod tests {
         std::fs::remove_file(fx.root.path().join("d/b.excalidraw")).unwrap();
 
         let restarted = Arc::new(SceneRegistry::new());
-        restarted.load_recoveries(&fx.workspace);
+        load_on_blocking(&restarted, &fx.workspace).await;
         let notices = restarted.recovery_notices();
         let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
             panic!("one draft notice: {notices:?}");
         };
-        assert_eq!(draft, "recovered-d-b.excalidraw");
-        let primary = fx.workspace.drafts_dir().join(draft).join("b.excalidraw");
+        assert_eq!(draft, "recovered-d-b");
+        let primary = fx
+            .workspace
+            .drafts_dir()
+            .join(draft)
+            .join("recovered-d-b.excalidraw");
         assert!(Scene::parse(&std::fs::read_to_string(primary).unwrap()).is_ok());
         assert!(restarted.get("d/b.excalidraw").is_none());
     }
@@ -4970,5 +5050,102 @@ mod tests {
         handle.session().mark_removed();
         let (_late, mut late_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
+    }
+
+    // ---- what the open-time load keeps ------------------------------------
+
+    async fn load_on_blocking(registry: &Arc<SceneRegistry>, workspace: &Arc<Workspace>) {
+        let registry = Arc::clone(registry);
+        let workspace = Arc::clone(workspace);
+        tokio::task::spawn_blocking(move || registry.load_recoveries(&workspace))
+            .await
+            .unwrap();
+    }
+
+    fn scene_record_exists(fx: &Fixture, path: &str) -> bool {
+        fx.workspace
+            .paths()
+            .editor_sessions
+            .join(format!("v1/scenes/{path}.json"))
+            .exists()
+    }
+
+    /// A directory at a drawing record's path is not a file that is gone:
+    /// the record's scene is not moved to a draft, and the path keeps it.
+    #[tokio::test]
+    async fn the_open_keeps_a_scene_record_whose_path_is_a_directory_now() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 2, 2, "a1")).await;
+        std::fs::remove_file(fx.root.path().join("b.excalidraw")).unwrap();
+        std::fs::create_dir(fx.root.path().join("b.excalidraw")).unwrap();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert!(fx.workspace.list_drafts().unwrap().is_empty());
+        assert!(scene_record_exists(&fx, "b.excalidraw"));
+        assert!(restarted.get("b.excalidraw").is_some());
+    }
+
+    /// A session an attach builds from a record that settles clean, because
+    /// the file holds the recovered scene, leaves no record behind.
+    #[tokio::test]
+    async fn a_scene_session_an_attach_builds_from_a_record_updates_the_record() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 2, 2, "a1")).await;
+        let recorded = {
+            let raw = std::fs::read(
+                fx.workspace
+                    .paths()
+                    .editor_sessions
+                    .join("v1/scenes/b.excalidraw.json"),
+            )
+            .unwrap();
+            let record: Value = serde_json::from_slice(&raw).unwrap();
+            record["authority"].as_str().unwrap().to_string()
+        };
+        // The file got the scene before the process ended.
+        fx.external_write("b.excalidraw", &recorded);
+        let restarted = Arc::new(SceneRegistry::new());
+        let mut handle = restarted
+            .attach(&fx.workspace, "b.excalidraw", "w1")
+            .await
+            .unwrap();
+        drain(&mut handle.take_frames());
+        assert!(!handle.session().holds_unwritten_text());
+        restarted.flush_pass(&fx.workspace, &fx.self_writes).await;
+        assert!(!scene_record_exists(&fx, "b.excalidraw"));
+    }
+
+    /// A recovered drawing's draft keeps its drawing as primary beside an
+    /// image.
+    #[tokio::test]
+    async fn a_recovered_drawing_draft_keeps_its_drawing_as_primary_beside_an_attachment() {
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("d/b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "d/b.excalidraw", elem("x", 2, 2, "a1")).await;
+        std::fs::remove_file(fx.root.path().join("d/b.excalidraw")).unwrap();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        std::fs::write(
+            fx.workspace.drafts_dir().join(draft).join("image.png"),
+            b"png",
+        )
+        .unwrap();
+        let inspected = fx
+            .workspace
+            .inspect_draft(draft)
+            .expect("a recovered drawing draft with an attachment");
+        let primary = fx
+            .workspace
+            .drafts_dir()
+            .join(draft)
+            .join(&inspected.primary_path);
+        let scene = Scene::parse(&std::fs::read_to_string(primary).unwrap()).unwrap();
+        assert_eq!(scene.element("x").map(|x| x.version), Some(2));
     }
 }

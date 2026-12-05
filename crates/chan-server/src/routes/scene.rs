@@ -33,7 +33,7 @@ use crate::extract::Query;
 use crate::routes::doc::names_another_root;
 use crate::routes::files::FileRoot;
 use crate::scene_sessions::scene::SceneError;
-use crate::scene_sessions::PushError;
+use crate::scene_sessions::{AttachError, PushError};
 use crate::signal::now_unix_secs;
 use crate::state::AppState;
 
@@ -282,8 +282,13 @@ async fn scene_ws(
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
-            // attach.
-            error_close(&mut socket, &e.to_string(), "attach-failed").await;
+            // attach, and names a drawing whose record cannot fit as the
+            // doc route names such a document.
+            let reason = match e {
+                AttachError::RecordTooLarge => "doc-too-large",
+                _ => "attach-failed",
+            };
+            error_close(&mut socket, &e.to_string(), reason).await;
             return;
         }
     };
@@ -993,6 +998,29 @@ mod tests {
         let (address, server) = serve(state).await;
         let (texts, close) = whole_exchange(address, "missing.excalidraw").await;
         assert_hello_then_refusal(&texts, close, "attach-failed");
+        server.abort();
+    }
+
+    /// A drawing whose recovery record could not be written is refused live
+    /// editing with the reason a page stops for good on, as a document is:
+    /// seven million backslashes in a text element take two bytes each in
+    /// the file and four in each of the record's two copies, past the
+    /// reader's 50 MiB limit.
+    #[tokio::test]
+    async fn a_drawing_whose_record_cannot_fit_hears_doc_too_large() {
+        let (_cfg, root, state) = board_state();
+        let text = "\\".repeat(7 * 1024 * 1024);
+        let big = serde_json::json!({
+            "type": "excalidraw", "version": 2, "source": "t",
+            "elements": [{"id": "t", "type": "text", "version": 1, "versionNonce": 1,
+                          "index": "a1", "isDeleted": false, "text": text}],
+            "appState": {}, "files": {},
+        })
+        .to_string();
+        std::fs::write(root.path().join("big.excalidraw"), big).unwrap();
+        let (address, server) = serve(state).await;
+        let (texts, close) = whole_exchange(address, "big.excalidraw").await;
+        assert_hello_then_refusal(&texts, close, "doc-too-large");
         server.abort();
     }
 

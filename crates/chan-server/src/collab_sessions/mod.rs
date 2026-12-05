@@ -85,6 +85,47 @@ pub(crate) enum RecoveryNotice {
     },
 }
 
+/// A recovery notice as a registry keeps it. A conflict's notice lasts while
+/// the session at its path holds the conflict it was loaded in, whose
+/// baseline does not move until the conflict is resolved: a session that is
+/// resolved, turns clean or is removed ends it.
+#[derive(Clone, Debug)]
+pub(crate) struct KeptNotice {
+    pub(crate) notice: RecoveryNotice,
+    /// The baseline hash of the conflict a `Conflict` notice tells of.
+    pub(crate) conflict_baseline: Option<u64>,
+}
+
+impl KeptNotice {
+    /// A notice that lasts as long as the registry keeps it.
+    pub(crate) fn of(notice: RecoveryNotice) -> Self {
+        Self {
+            notice,
+            conflict_baseline: None,
+        }
+    }
+
+    /// Whether the notice still holds, given `conflict_now`: the baseline of
+    /// the conflict the session at a path holds now, if it holds one.
+    pub(crate) fn holds(&self, conflict_now: impl Fn(&str) -> Option<u64>) -> bool {
+        match (&self.notice, self.conflict_baseline) {
+            (RecoveryNotice::Conflict { path }, Some(baseline)) => {
+                conflict_now(path) == Some(baseline)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Add the notices of an open to those `kept`: one that tells what a kept
+/// notice tells replaces it, since its session is the one at the path now.
+pub(crate) fn keep_notices(kept: &mut Vec<KeptNotice>, fresh: Vec<KeptNotice>) {
+    for notice in fresh {
+        kept.retain(|old| old.notice != notice.notice);
+        kept.push(notice);
+    }
+}
+
 /// Three-way merge result consumed by the session state transition.
 pub(crate) enum MergeOutcome {
     Merged(String),

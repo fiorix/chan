@@ -1533,6 +1533,17 @@ pub(crate) fn query_flag(value: &Option<String>) -> bool {
     )
 }
 
+/// The one spelling of a workspace path that the document and drawing
+/// registries and the path locks key on: the path as the workspace resolves
+/// it, with no leading slash and no empty or `.` segment. A route turns the
+/// path it was given into this once, before it consults any of them, so
+/// `./a.md`, `/a.md` and `notes//a.md` meet the session the file has.
+pub(crate) fn session_path(raw: &str) -> chan_workspace::Result<String> {
+    Ok(chan_workspace::fs_ops::rel_path_text(
+        &chan_workspace::fs_ops::validate_rel(raw)?,
+    ))
+}
+
 pub async fn api_read_file(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
@@ -1561,6 +1572,10 @@ pub async fn api_read_file(
             "draft_id requires root=draft".into(),
         );
     }
+    let path = match session_path(&path) {
+        Ok(path) => path,
+        Err(error) => return err_from(&error),
+    };
     // Editable-text files (.md / .txt) come back as FileResponse
     // JSON since the frontend's editor wants the content as a
     // string. Anything else (images, attachments) comes back as
@@ -1829,8 +1844,10 @@ pub async fn api_resolve_session_conflict(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
+    // A path the workspace refuses has no session either: the 404 below.
+    let path = session_path(&body.path).unwrap_or_else(|_| body.path.clone());
 
-    if let Some(session) = state.doc_sessions.get(&body.path) {
+    if let Some(session) = state.doc_sessions.get(&path) {
         let resolved = match body.action {
             // Reload deliberately works in EVERY session state, not
             // just conflicts: it is the editor's "force reload from
@@ -1853,13 +1870,13 @@ pub async fn api_resolve_session_conflict(
         return read_via_session(
             &workspace,
             session.http_read_view(),
-            &body.path,
+            &path,
             &ReadFileQuery::default(),
         )
         .await;
     }
 
-    if let Some(session) = state.scene_sessions.get(&body.path) {
+    if let Some(session) = state.scene_sessions.get(&path) {
         let resolved = match body.action {
             ConflictResolutionAction::Reload => session.reload_conflict(),
             ConflictResolutionAction::Overwrite => {
@@ -1878,7 +1895,7 @@ pub async fn api_resolve_session_conflict(
         return read_via_session(
             &workspace,
             session.http_read_view(),
-            &body.path,
+            &path,
             &ReadFileQuery::default(),
         )
         .await;
@@ -2549,11 +2566,35 @@ fn judge_changed_write(
     }
 }
 
+/// The text the disk path judges a write against: the file's, when it is
+/// editable text within the text write limit. A larger file is never read
+/// to judge a write, since the editor cannot have loaded it: no body is
+/// taken as equal to it and no base hash names it.
+fn judged_text(read: chan_workspace::Result<(String, FileStat)>) -> Option<String> {
+    match read {
+        Ok((text, stat)) if stat.size <= chan_workspace::TEXT_WRITE_LIMIT => Some(text),
+        _ => None,
+    }
+}
+
+/// How far a judged read of a file goes: the text write limit.
+const JUDGED_READ_LIMIT: usize = chan_workspace::TEXT_WRITE_LIMIT as usize;
+
+/// Whether `file` holds `chunk` at `at`.
+fn holds_at(file: &Option<Vec<u8>>, at: usize, chunk: &[u8]) -> bool {
+    file.as_ref()
+        .and_then(|file| file.get(at..at.saturating_add(chunk.len())))
+        == Some(chunk)
+}
+
 /// A write the file's state at its start already refuses unless its body is
 /// the file's own text. The body is compared with the file as it streams,
 /// and the refusal is answered the moment the two differ, without waiting
-/// for the rest of a body that can no longer succeed. A body that matches to
-/// its end is judged whole, with everything else, once it is in.
+/// for the rest of a body that can no longer succeed; the file is looked at
+/// again first, so a file that became the body meanwhile, or that lets a
+/// changed body through now, does not refuse it, and a refusal names the
+/// file as it is. A body that matches to its end is judged whole, with
+/// everything else, once it is in.
 struct EarlyRefusal {
     /// The file's bytes at the write's start, or `None` when there is no
     /// file the body could equal.
@@ -2564,32 +2605,62 @@ struct EarlyRefusal {
 
 impl EarlyRefusal {
     /// The refusal a write would meet if its body differs from the file, or
-    /// `None` when the file's state at the start lets a changed body through.
+    /// `None` when the file's state lets a changed body through. Reads the
+    /// file once.
     fn at_start(
         stat: Option<&FileStat>,
         current: impl Fn() -> Option<String>,
         preconditions: &WritePreconditions,
     ) -> chan_workspace::Result<Option<Self>> {
-        match judge_changed_write(stat, &current, preconditions) {
+        let read = std::cell::OnceCell::new();
+        let text = || read.get_or_init(|| stat.and_then(|_| current())).clone();
+        match judge_changed_write(stat, text, preconditions) {
             Ok(()) => Ok(None),
-            Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => Ok(Some(Self {
-                file: stat.and_then(|_| current()).map(String::into_bytes),
-                seen: 0,
-                current_mtime_ns,
-            })),
+            Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => {
+                let file = read
+                    .into_inner()
+                    .unwrap_or_else(|| stat.and_then(|_| current()));
+                Ok(Some(Self {
+                    file: file.map(String::into_bytes),
+                    seen: 0,
+                    current_mtime_ns,
+                }))
+            }
             Err(error) => Err(error),
         }
     }
 
-    /// Whether the body, with `chunk` added, can still be the file's text.
-    fn still_equal(&mut self, chunk: &[u8]) -> bool {
-        let Some(file) = &self.file else {
-            return false;
+    /// The early judgment past the body's next `chunk`. While the body is
+    /// the file's text it goes on. Once the two differ, `now` judges the
+    /// file as it is: a file that lets a changed body through ends the early
+    /// judgment, one whose text still starts with the body so far takes over
+    /// (the first attempt of a retried save landed meanwhile), and any other
+    /// refuses the write, naming the file it judged.
+    fn advance(
+        mut self,
+        chunk: &[u8],
+        now: impl FnOnce() -> chan_workspace::Result<Option<Self>>,
+    ) -> chan_workspace::Result<Option<Self>> {
+        if holds_at(&self.file, self.seen, chunk) {
+            self.seen += chunk.len();
+            return Ok(Some(self));
+        }
+        let Some(mut now) = now()? else {
+            return Ok(None);
         };
-        let end = self.seen.saturating_add(chunk.len());
-        let equal = file.get(self.seen..end) == Some(chunk);
-        self.seen = end;
-        equal
+        // The body so far is the earlier file's first `seen` bytes.
+        let seen = self.seen;
+        let same_start = seen == 0
+            || matches!(
+                (&self.file, &now.file),
+                (Some(before), Some(after)) if before.get(..seen) == after.get(..seen)
+            );
+        if same_start && holds_at(&now.file, seen, chunk) {
+            now.seen = seen + chunk.len();
+            Ok(Some(now))
+        } else {
+            Err(now.refusal())
+        }
     }
 
     fn refusal(&self) -> chan_workspace::ChanError {
@@ -2599,13 +2670,57 @@ impl EarlyRefusal {
     }
 }
 
+/// Tells a test when a disk-path write has judged the file it found at its
+/// start, so the test can change the file after that judgment and before the
+/// body arrives.
+#[cfg(test)]
+pub(super) mod early_judgment_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+
+    static WATCHERS: LazyLock<Mutex<HashMap<Key, tokio::sync::oneshot::Sender<()>>>> =
+        LazyLock::new(Default::default);
+
+    fn key(root: &Path, rel: &str) -> Key {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        (root, rel.to_string())
+    }
+
+    /// Be told once the next disk-path write of `rel` under `root` has
+    /// judged the file at its start.
+    pub(crate) fn watch(root: &Path, rel: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key(root, rel), tx);
+        rx
+    }
+
+    pub(super) fn judged(root: &Path, rel: &str) {
+        let watcher = WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&key(root, rel));
+        if let Some(watcher) = watcher {
+            let _ = watcher.send(());
+        }
+    }
+}
+
 /// The disk path of a workspace write: the body streams into the atomic
-/// writer's temporary, and only once it is whole is the write judged and
-/// renamed over the file. From that judgment through the rename the write
-/// holds the path's lock, which an attach holds from before its disk read
-/// through its insert, so a document or drawing session built while the body
-/// was arriving either saw this write's file or refuses it here. A session in
-/// the removed state takes no write and does not refuse one.
+/// writer's temporary, a write the file already refuses is answered as soon
+/// as its body differs from the file ([`EarlyRefusal`]), and once the body
+/// is whole the write is judged and renamed over the file. From that
+/// judgment through the rename the write holds the path's lock, which an
+/// attach holds from before its disk read through its insert, so a document
+/// or drawing session built while the body was arriving either saw this
+/// write's file or refuses it here. A session in the removed state takes no
+/// write and does not refuse one. The file is read to judge the write only
+/// within the text write limit ([`judged_text`]).
 async fn write_streamed_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
@@ -2631,24 +2746,28 @@ async fn write_streamed_text(
                     .get(&path)
                     .is_some_and(|session| session.diverts_http_write())
         };
-        let mut early = {
+        let current =
+            || judged_text(workspace.read_text_with_stat_bounded(&path, JUDGED_READ_LIMIT));
+        let judge_now = || {
             let writable = workspace.ensure_writable(&path)?;
-            EarlyRefusal::at_start(
-                writable.stat.as_ref(),
-                || workspace.read_text(&path).ok(),
-                &preconditions,
-            )?
+            EarlyRefusal::at_start(writable.stat.as_ref(), current, &preconditions)
         };
+        let mut early = judge_now()?;
+        #[cfg(test)]
+        early_judgment_hold::judged(workspace.root(), &path);
         let result = workspace.write_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
             consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
-                if let Some(early) = early.as_mut() {
-                    if !early.still_equal(chunk) {
-                        // Refused whatever the rest holds; a session that
-                        // took the path meanwhile answers first.
-                        if session_took() {
-                            ended = Some(DiskWrite::SessionTook);
+                if let Some(judgment) = early.take() {
+                    match judgment.advance(chunk, judge_now) {
+                        Ok(next) => early = next,
+                        Err(refusal) => {
+                            // Refused whatever the rest holds; a session that
+                            // took the path meanwhile answers first.
+                            if session_took() {
+                                ended = Some(DiskWrite::SessionTook);
+                            }
+                            return Err(refusal);
                         }
-                        return Err(early.refusal());
                     }
                 }
                 digest.update(chunk);
@@ -2663,7 +2782,6 @@ async fn write_streamed_text(
             }
             let writable = workspace.ensure_writable(&path)?;
             let digest = std::mem::replace(&mut digest, BodyDigest::new());
-            let current = || workspace.read_text(&path).ok();
             if !judge_disk_write(writable.stat.as_ref(), digest, current, &preconditions)? {
                 let stat = writable.stat.expect("an equal body met a file");
                 ended = Some(DiskWrite::Unchanged(stat));
@@ -2741,6 +2859,12 @@ pub async fn api_write_file(
             "invalid root or draft_id for workspace write".into(),
         );
     }
+    // One spelling from here on: the registries and the path's lock below
+    // key on it.
+    let path = match session_path(&path) {
+        Ok(path) => path,
+        Err(error) => return err_from(&error),
+    };
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
@@ -2760,9 +2884,9 @@ pub async fn api_write_file(
     // recreates) and let the reconciler fold the new file back into
     // the session. Conflicted sessions always stay on the divert,
     // including a delete conflict whose disk token is None. The write
-    // that takes the disk path is judged there by its disk token alone,
-    // as its version already is: the session's id is compared only by
-    // the session that takes a write.
+    // that takes the disk path is judged there as any write the disk path
+    // takes: the session's id and version are compared only by the session
+    // that takes a write.
     if let Some(session) = state.doc_sessions.get(&path) {
         if session.diverts_http_write() {
             let view = session.http_write_view();
@@ -2884,22 +3008,18 @@ async fn write_draft_file(
         let mut unchanged = None;
         let mut digest = BodyDigest::new();
         let read_current = || {
-            files
-                .read_text_with_stat(&write_path, pin.id())
-                .ok()
-                .map(|(text, _)| text)
+            judged_text(files.read_text_with_stat_bounded(&write_path, pin.id(), JUDGED_READ_LIMIT))
         };
-        let mut early = {
+        let judge_now = || {
             let writable = files.ensure_writable(&write_path, pin.id())?;
-            EarlyRefusal::at_start(writable.stat.as_ref(), read_current, &preconditions)?
+            EarlyRefusal::at_start(writable.stat.as_ref(), read_current, &preconditions)
         };
+        let mut early = judge_now()?;
         let written =
             files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, |sink| {
                 consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
-                    if let Some(early) = early.as_mut() {
-                        if !early.still_equal(chunk) {
-                            return Err(early.refusal());
-                        }
+                    if let Some(judgment) = early.take() {
+                        early = judgment.advance(chunk, judge_now)?;
                     }
                     digest.update(chunk);
                     sink.write_chunk(chunk)
@@ -11243,8 +11363,8 @@ mod raw_body_tests {
 
 /// Text safety of the files route beside live document sessions: a classic
 /// write is safe to repeat and cannot land behind the live path. A test
-/// named `known_defect_...` states what should happen and is ignored, naming
-/// the row that closes it.
+/// named `known_defect_...` states what should happen and is ignored, saying
+/// what happens instead.
 #[cfg(test)]
 mod text_safety_tests {
     use std::convert::Infallible;
@@ -11398,7 +11518,14 @@ mod text_safety_tests {
         assert_eq!(workspace.read_text("n.md").unwrap(), "hello\n");
         // The restarted process opens the workspace, which loads the record
         // before any request is served.
-        crate::routes::load_editor_recoveries(&state, &workspace);
+        {
+            let (state, workspace) = (state.clone(), workspace.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::routes::load_editor_recoveries(&state, &workspace)
+            })
+            .await
+            .unwrap();
+        }
 
         // After the restart and before any attach: a read, then the save of
         // a tab that read the file before the restart and typed Z.
@@ -11444,9 +11571,10 @@ mod text_safety_tests {
     /// then rebases the page's unconfirmed edit over the `$http` update that
     /// carried it and sends it again, which the last push here is.
     #[tokio::test]
-    #[ignore = "known defect, row R-cli: a classic write that reaches the server only after \
-                the tab's first attach is indistinguishable there from a new save; the \
-                attach fence refuses only the write that arrived before the attach"]
+    #[ignore = "known defect: a classic write sent before the tab's first attach that reaches \
+                the server after it is applied as a new save, and the page's push of the \
+                same edit lands a second time; the attach fence refuses only a write that \
+                arrived before the attach"]
     async fn known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit() {
         let (_cfg, _root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
@@ -11722,8 +11850,8 @@ mod text_safety_tests {
     /// new path as a first attach, to a session built from the disk, which
     /// never had the edit.
     #[tokio::test]
-    #[ignore = "known defect, row R-ren: a move does not flush or close the sessions under \
-                its source"]
+    #[ignore = "known defect: a move does not flush or close the sessions under its source, \
+                so a confirmed edit not yet written stays at the old path"]
     async fn known_defect_a_move_within_the_flush_delay_leaves_a_confirmed_edit_at_the_old_path() {
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
@@ -11845,19 +11973,43 @@ mod text_safety_tests {
             .create_draft("untitled", "draft.md", "seed")
             .unwrap();
         let draft_path = workspace.drafts_dir().join("untitled/draft.md");
+        let seed = stamp_past_mtime(&workspace.drafts_dir().join("untitled"), "draft.md");
         let uri = format!("/api/fs/untitled/draft.md?root=draft&draft_id={id}");
-        let (first, answer) = http(&state, "PUT", &uri, "hello").await;
+        let named = format!("{uri}&expected_mtime_ns={seed}");
+        let (first, answer) = http(&state, "PUT", &named, "hello").await;
         assert_eq!(first, StatusCode::OK, "{answer}");
         let token = answer["mtime_ns"].as_str().unwrap().to_string();
         let mut events = state.events_tx.subscribe();
         // The answer was lost; the same body again, naming the old token.
-        let (retry, answer) = http(&state, "PUT", &uri, "hello").await;
+        let (retry, answer) = http(&state, "PUT", &named, "hello").await;
         assert_eq!(retry, StatusCode::OK, "{answer}");
         assert_eq!(answer["mtime_ns"], token, "nothing was rewritten");
         assert!(events.try_recv().is_err(), "nothing was announced");
+        let (create_only_equal, answer) =
+            http(&state, "PUT", &format!("{uri}&if_absent=1"), "hello").await;
+        assert_eq!(create_only_equal, StatusCode::OK, "{answer}");
         let (create_only, _) = http(&state, "PUT", &format!("{uri}&if_absent=1"), "other").await;
         assert_eq!(create_only, StatusCode::CONFLICT);
-        assert_eq!(std::fs::read_to_string(draft_path).unwrap(), "hello");
+        // A stale token with the base the file holds is taken; one with a
+        // base the file does not hold is not.
+        let base = hex(&crate::self_writes::normalized_text_sha256("hello"));
+        let (based, answer) = http(
+            &state,
+            "PUT",
+            &format!("{named}&base_sha256={base}"),
+            "hello2",
+        )
+        .await;
+        assert_eq!(based, StatusCode::OK, "{answer}");
+        let (stale_base, _) = http(
+            &state,
+            "PUT",
+            &format!("{named}&base_sha256={base}"),
+            "hello3",
+        )
+        .await;
+        assert_eq!(stale_base, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(draft_path).unwrap(), "hello2");
     }
 
     #[tokio::test]
@@ -11974,6 +12126,627 @@ mod text_safety_tests {
         let (back, read) = http(&state, "GET", "/api/fs/n.md", "").await;
         assert_eq!(back, StatusCode::OK);
         assert_eq!(read["content"], "two\n");
+        assert!(read["authority_version"].is_null(), "{read}");
+    }
+
+    // ---- the attach fence, whatever the write names ----------------------
+
+    /// The page pushes Y, the edit it holds as unsent, and `@codemirror/collab`
+    /// sends it again rebased only when the first push is stale. Returns what
+    /// the page heard.
+    fn push_y_as_collab_does(
+        page: &DocAttachHandle,
+        frames: &mut UnboundedReceiver<String>,
+        epoch: &str,
+        version: u64,
+    ) -> Vec<Value> {
+        page.push(
+            version,
+            Some(epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .unwrap();
+        let answered = drain(frames);
+        if answered.iter().any(|frame| frame["type"] == "push-stale") {
+            page.push(
+                version + 1,
+                Some(epoch),
+                vec![update("page", json!([6, [0, "Y"]]))],
+            )
+            .unwrap();
+        }
+        answered
+    }
+
+    fn session_text(state: &Arc<AppState>, path: &str) -> String {
+        state
+            .doc_sessions
+            .get(path)
+            .unwrap()
+            .http_read_view()
+            .content
+    }
+
+    /// A write that reached the route before a page's first attach, naming
+    /// the object a restart or a reap replaced and the base hash of the text
+    /// the snapshot holds: the snapshot is final for it, so the page's push
+    /// of the same edit lands once.
+    #[tokio::test]
+    async fn a_write_that_arrived_before_an_attach_is_fenced_whatever_object_it_names() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        // The object at the path now, at version 0 with an id of its own.
+        let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
+        let (put, body) = stalled_put_query(
+            &state,
+            "n.md",
+            WriteFileQuery {
+                expected_mtime_ns: Some(token.to_string()),
+                authority_version: Some(7),
+                authority_epoch: Some("0000000000000000000000000000000a".into()),
+                base_sha256: Some(hex(&crate::self_writes::normalized_text_sha256("hello"))),
+                ..WriteFileQuery::default()
+            },
+        )
+        .await;
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let written = finish(put, body, "helloY").await;
+        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 0);
+        assert_eq!(
+            (written, session_text(&state, "n.md").as_str()),
+            (StatusCode::CONFLICT, "helloY"),
+            "the page heard {answered:?}"
+        );
+    }
+
+    /// The same write naming a version the session has since moved past and
+    /// back to the same text (a peer typed and undid): its base hash matches
+    /// the snapshot's text, its version does not, and the fence still holds.
+    #[tokio::test]
+    async fn a_write_that_arrived_before_an_attach_is_fenced_at_a_version_the_text_returned_to() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (other, mut other_frames, opened) = attach_page(&state, "n.md", "w-other").await;
+        let epoch = opened["epoch"].as_str().unwrap().to_string();
+        let token = opened["mtime_ns"].as_str().unwrap().to_string();
+        let (put, body) = stalled_put_query(
+            &state,
+            "n.md",
+            WriteFileQuery {
+                expected_mtime_ns: Some(token),
+                authority_version: Some(0),
+                authority_epoch: Some(epoch.clone()),
+                base_sha256: Some(hex(&crate::self_writes::normalized_text_sha256("hello"))),
+                ..WriteFileQuery::default()
+            },
+        )
+        .await;
+        // A peer types X and takes it back: version 2, text hello.
+        other
+            .push(0, Some(&epoch), vec![update("peer", json!([5, [0, "X"]]))])
+            .unwrap();
+        other
+            .push(1, Some(&epoch), vec![update("peer", json!([5, [1]]))])
+            .unwrap();
+        drain(&mut other_frames);
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        assert_eq!(
+            (snapshot["doc"].as_str(), snapshot["version"].as_u64()),
+            (Some("hello"), Some(2))
+        );
+        let written = finish(put, body, "helloY").await;
+        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 2);
+        assert_eq!(
+            (written, session_text(&state, "n.md").as_str()),
+            (StatusCode::CONFLICT, "helloY"),
+            "the page heard {answered:?}"
+        );
+    }
+
+    // ---- one path, however it is spelled ---------------------------------
+
+    /// Spellings the workspace takes for `notes/n.md`.
+    const SPELLINGS: [&str; 4] = ["notes/./n.md", "notes//n.md", "/notes/n.md", "./notes/n.md"];
+
+    async fn read_query(state: &Arc<AppState>, path: &str) -> (StatusCode, Value) {
+        let response = super::api_read_file(
+            State(state.clone()),
+            AxumPath(path.to_string()),
+            crate::extract::Query(super::ReadFileQuery::default()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A read, a classic write and a conflict's resolution that spell the
+    /// path of a live session another way meet that session: the read serves
+    /// its unwritten text, the write is judged by it and does not reach the
+    /// file under it, and the resolution finds it.
+    #[tokio::test]
+    async fn every_spelling_of_a_path_meets_its_session() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/n.md", "hello").unwrap();
+        let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "notes/n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
+            .unwrap();
+        drain(&mut frames);
+        for spelling in SPELLINGS {
+            let (read, answer) = read_query(&state, spelling).await;
+            assert_eq!(
+                (
+                    read,
+                    answer["content"].as_str(),
+                    answer["authority_version"].as_u64()
+                ),
+                (StatusCode::OK, Some("helloY"), Some(1)),
+                "a read of `{spelling}`: {answer}"
+            );
+            let (put, body) = stalled_put(&state, spelling, Some(token.to_string())).await;
+            let written = finish(put, body, "replaced").await;
+            assert_ne!(written, StatusCode::OK, "a write to `{spelling}`");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("notes/n.md")).unwrap(),
+            "hello",
+            "no spelling wrote the file under the session"
+        );
+        assert_eq!(session_text(&state, "notes/n.md"), "helloY");
+        // Reload from disk resolves in every session state; a path with no
+        // session is answered 404.
+        for spelling in SPELLINGS {
+            let resolved = super::api_resolve_session_conflict(
+                State(state.clone()),
+                crate::extract::Json(
+                    serde_json::from_value(json!({"path": spelling, "action": "reload"})).unwrap(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                resolved.status(),
+                StatusCode::OK,
+                "a resolution of `{spelling}`"
+            );
+        }
+    }
+
+    /// An attach that spells a path another way joins the session the path
+    /// has, for documents and drawings.
+    #[tokio::test]
+    async fn every_spelling_of_a_path_attaches_to_its_one_session() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/n.md", "hello").unwrap();
+        workspace
+            .write_text(
+                "notes/b.excalidraw",
+                r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
+            )
+            .unwrap();
+        let (page, _frames, _) = attach_page(&state, "notes/n.md", "w-page").await;
+        let canvas = state
+            .scene_sessions
+            .attach(&workspace, "notes/b.excalidraw", "w-page")
+            .await
+            .unwrap();
+        for spelling in SPELLINGS {
+            let other = state
+                .doc_sessions
+                .attach(&workspace, spelling, "w-other", None)
+                .await
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(page.session(), other.session()),
+                "an attach to `{spelling}`"
+            );
+            let drawing = spelling.replace("n.md", "b.excalidraw");
+            let other = state
+                .scene_sessions
+                .attach(&workspace, &drawing, "w-other")
+                .await
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(canvas.session(), other.session()),
+                "an attach to `{drawing}`"
+            );
+        }
+    }
+
+    // ---- create-only on the session path ---------------------------------
+
+    /// A Save here (create-only) to a path a live document session holds is
+    /// the write conflict, naming the session's tokens, whatever else it
+    /// names; an equal body still succeeds.
+    #[tokio::test]
+    async fn create_only_is_refused_by_a_live_document_session() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (_page, _frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let token = snapshot["mtime_ns"].as_str().unwrap().to_string();
+        let (bare, refusal) = http(&state, "PUT", "/api/fs/n.md?if_absent=1", "other").await;
+        assert_eq!(bare, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(refusal["code"], "write_conflict", "{refusal}");
+        assert_eq!(refusal["current_authority_version"], 0, "{refusal}");
+        assert_eq!(refusal["current_mtime_ns"], token, "{refusal}");
+        let (named, _) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/n.md?if_absent=1&authority_version=0&authority_epoch={epoch}&expected_mtime_ns={token}"
+            ),
+            "OVERWRITTEN",
+        )
+        .await;
+        assert_eq!(named, StatusCode::CONFLICT);
+        let (equal, _) = http(&state, "PUT", "/api/fs/n.md?if_absent=1", "hello").await;
+        assert_eq!(equal, StatusCode::OK);
+        assert_eq!(session_text(&state, "n.md"), "hello");
+    }
+
+    #[tokio::test]
+    async fn create_only_is_refused_by_a_live_drawing_session() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("b.excalidraw", board).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w-page")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        let token = canvas.session().token().unwrap();
+        let other = json!({
+            "type": "excalidraw", "version": 2, "source": "t",
+            "elements": [{"id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                          "index": "a1", "isDeleted": false}],
+            "appState": {}, "files": {},
+        })
+        .to_string();
+        let (bare, refusal) = http(&state, "PUT", "/api/fs/b.excalidraw?if_absent=1", &other).await;
+        assert_eq!(bare, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(refusal["current_authority_version"], 0, "{refusal}");
+        let (named, _) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/b.excalidraw?if_absent=1&authority_version=0&expected_mtime_ns={token}"
+            ),
+            &other,
+        )
+        .await;
+        assert_eq!(named, StatusCode::CONFLICT);
+        let (equal, _) = http(&state, "PUT", "/api/fs/b.excalidraw?if_absent=1", board).await;
+        assert_eq!(equal, StatusCode::OK);
+        assert_eq!(
+            canvas.session().http_read_view().authority_version,
+            0,
+            "nothing was applied"
+        );
+    }
+
+    // ---- the early refusal reads what it may and looks again -------------
+
+    async fn answered(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A classic write of `n.md` naming the token `stale`, held with no body
+    /// until the disk path has judged the file it found at its start.
+    async fn put_judged_at_start(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+        stale: i64,
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        futures::channel::mpsc::Sender<Result<Bytes, Infallible>>,
+    ) {
+        let judged = super::early_judgment_hold::watch(root, "n.md");
+        let put = stalled_put(state, "n.md", Some(stale.to_string())).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), judged)
+            .await
+            .expect("the write judged the file at its start")
+            .unwrap();
+        put
+    }
+
+    async fn finish_answered(
+        put: tokio::task::JoinHandle<axum::response::Response>,
+        mut body: futures::channel::mpsc::Sender<Result<Bytes, Infallible>>,
+        content: &'static str,
+    ) -> (StatusCode, Value) {
+        body.send(Ok(Bytes::from_static(content.as_bytes())))
+            .await
+            .unwrap();
+        drop(body);
+        answered(put.await.unwrap()).await
+    }
+
+    /// The disk path never reads a file past the text write limit to judge a
+    /// write: no body is taken as equal to it, and a write with a stale token
+    /// is refused naming the file's token.
+    #[tokio::test]
+    async fn a_file_past_the_text_write_limit_is_not_read_to_judge_a_write() {
+        let (_cfg, root, state) = divert_app();
+        let big = "a".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1);
+        std::fs::write(root.path().join("big.md"), &big).unwrap();
+        let current = mtime_ns(root.path(), "big.md");
+        let response = super::api_write_file(
+            State(state.clone()),
+            AxumPath("big.md".to_string()),
+            crate::extract::Query(WriteFileQuery {
+                expected_mtime_ns: Some("1".into()),
+                ..WriteFileQuery::default()
+            }),
+            Body::from(big),
+        )
+        .await;
+        let (written, answer) = answered(response).await;
+        assert_eq!(
+            (written, answer["current_mtime_ns"].as_str()),
+            (StatusCode::CONFLICT, Some(current.to_string().as_str())),
+            "{answer}"
+        );
+    }
+
+    /// A save sent again after its answer was lost, whose first attempt
+    /// lands while the retry's body is arriving: the retry's stale token was
+    /// refused at its start, but the file holds its body by the time the
+    /// body differs from what the start saw, so it succeeds as an equal body
+    /// and names the file's token.
+    #[tokio::test]
+    async fn a_retry_whose_first_attempt_lands_while_its_body_arrives_succeeds() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let stale = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        advance_mtime(root.path(), "n.md");
+        let (retry, body) = put_judged_at_start(&state, root.path(), stale).await;
+        // The first attempt lands.
+        workspace.write_text("n.md", "helloY").unwrap();
+        advance_mtime(root.path(), "n.md");
+        let landed = mtime_ns(root.path(), "n.md");
+        let (status, answer) = finish_answered(retry, body, "helloY").await;
+        assert_eq!(
+            (status, answer["mtime_ns"].as_str()),
+            (StatusCode::OK, Some(landed.to_string().as_str())),
+            "{answer}"
+        );
+    }
+
+    /// The same retry when the file changed to other text meanwhile is
+    /// refused, naming the token of the file as it is at the refusal.
+    #[tokio::test]
+    async fn an_early_refusal_names_the_file_as_it_is_when_the_body_differs() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let stale = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        advance_mtime(root.path(), "n.md");
+        let (retry, body) = put_judged_at_start(&state, root.path(), stale).await;
+        workspace.write_text("n.md", "theirs").unwrap();
+        advance_mtime(root.path(), "n.md");
+        let now = mtime_ns(root.path(), "n.md");
+        let (status, answer) = finish_answered(retry, body, "helloY").await;
+        assert_eq!(
+            (status, answer["current_mtime_ns"].as_str()),
+            (StatusCode::CONFLICT, Some(now.to_string().as_str())),
+            "{answer}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "theirs"
+        );
+    }
+
+    // ---- rules a deletion would leave green otherwise --------------------
+
+    /// The late write of the fence test naming the base hash of the text the
+    /// snapshot holds, as a page sends it: the fence holds before the base
+    /// hash is looked at.
+    #[tokio::test]
+    async fn a_write_naming_its_base_that_arrived_before_a_first_attach_is_fenced() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
+        let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        let version = read["authority_version"].as_u64().expect("a version");
+        let epoch = read["authority_epoch"].as_str().expect("an id").to_string();
+        let token = read["mtime_ns"].as_str().expect("a token").to_string();
+        let (put, body) = stalled_put_query(
+            &state,
+            "n.md",
+            WriteFileQuery {
+                expected_mtime_ns: Some(token),
+                authority_version: Some(version),
+                authority_epoch: Some(epoch.clone()),
+                base_sha256: Some(hex(&crate::self_writes::normalized_text_sha256("hello"))),
+                ..WriteFileQuery::default()
+            },
+        )
+        .await;
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        assert_eq!(snapshot["doc"], "hello");
+        let written = finish(put, body, "helloY").await;
+        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, version);
+        assert_eq!(
+            (written, session_text(&state, "n.md").as_str()),
+            (StatusCode::CONFLICT, "helloY"),
+            "the page heard {answered:?}"
+        );
+    }
+
+    /// The tenant's own build loads a workspace's recovery records before it
+    /// serves: right after it is built, before any attach, a read serves the
+    /// text the record kept, with a version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_built_tenant_serves_a_recovered_record_before_any_attach() {
+        let config = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(config.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        workspace.stop_open_recovery();
+        {
+            // A process that recorded Y and ended before its disk write.
+            let before = Arc::new(DocRegistry::new());
+            let mut page = before
+                .attach(&workspace, "n.md", "w-page", None)
+                .await
+                .unwrap();
+            let _frames = page.take_frames();
+            page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
+                .unwrap();
+            before
+                .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
+                .await;
+        }
+        let serve = crate::ServeConfig {
+            addr: ([127, 0, 0, 1], 0).into(),
+            prefix: String::new(),
+            no_token: true,
+            idle_timeout: None,
+            open_browser: false,
+            search_aggression: None,
+            settings_disabled: false,
+            verbose: false,
+        };
+        let mut artifacts = crate::build_app(
+            library,
+            workspace,
+            &serve,
+            Default::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+        )
+        .await
+        .unwrap();
+        let state = artifacts.state.clone();
+        let (status, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        artifacts.tasks.shutdown().await;
+        drop(artifacts.mcp_bridge.take());
+        assert_eq!(
+            (
+                status,
+                read["content"].as_str(),
+                read["authority_version"].is_u64()
+            ),
+            (StatusCode::OK, Some("helloY"), true),
+            "{read}"
+        );
+    }
+
+    /// The path's lock spans a first attach from its disk read to its
+    /// insert: a classic write whose body is whole waits there, then meets
+    /// the session and is refused, so no session holds a read the file has
+    /// moved past.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disk_write_waits_for_an_attach_between_its_read_and_its_insert() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        let (entered, at_insert) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        state
+            .doc_sessions
+            .test_hold_next_build(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        let attach = {
+            let (state, workspace) = (state.clone(), workspace.clone());
+            tokio::spawn(async move {
+                state
+                    .doc_sessions
+                    .attach(&workspace, "n.md", "w-page", None)
+                    .await
+                    .map(|mut handle| (handle.take_frames(), handle))
+            })
+        };
+        at_insert.await.unwrap();
+        let put = {
+            let state = state.clone();
+            let uri = format!("/api/fs/n.md?expected_mtime_ns={token}");
+            tokio::spawn(async move { http(&state, "PUT", &uri, "helloW").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let waited = !put.is_finished();
+        release.send(()).unwrap();
+        let (written, answer) = put.await.unwrap();
+        let (_frames, _handle) = attach.await.unwrap().unwrap();
+        assert_eq!(
+            (
+                waited,
+                written,
+                session_text(&state, "n.md").as_str(),
+                std::fs::read_to_string(root.path().join("n.md"))
+                    .unwrap()
+                    .as_str(),
+            ),
+            (true, StatusCode::CONFLICT, "hello", "hello"),
+            "the write answered {answer}"
+        );
+    }
+
+    /// A drawing session in the removed state serves no read either.
+    #[tokio::test]
+    async fn a_read_of_a_removed_drawing_session_goes_to_the_disk() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("b.excalidraw", board).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w-page")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        std::fs::remove_file(root.path().join("b.excalidraw")).unwrap();
+        let removed = WatchEvent::file(
+            WatchKind::Removed,
+            "b.excalidraw",
+            WorkspaceGeneration::default(),
+        );
+        state
+            .scene_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        canvas.session().test_backdate_pending_removal();
+        state.scene_sessions.reconcile_pending(&workspace).await;
+        assert!(canvas.session().is_removed());
+
+        let (gone, _) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
+        assert_eq!(gone, StatusCode::NOT_FOUND);
+        std::fs::write(root.path().join("b.excalidraw"), board).unwrap();
+        let (back, read) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
+        assert_eq!(back, StatusCode::OK);
+        assert_eq!(read["content"], board);
         assert!(read["authority_version"].is_null(), "{read}");
     }
 }
