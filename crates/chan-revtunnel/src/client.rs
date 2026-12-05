@@ -143,8 +143,8 @@ pub enum ControlError {
     /// answer of this one.
     Taken,
     /// A directly attached devserver answered the dial with 404: the tunnel
-    /// has ended, because the app that held it refused it or `cs tunnel`
-    /// stopped waiting.
+    /// has ended, because the app that held it refused it or left, or `cs
+    /// tunnel` stopped waiting.
     Ended,
     /// Any other failure, as text.
     Failed(String),

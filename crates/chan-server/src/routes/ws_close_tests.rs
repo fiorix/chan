@@ -234,7 +234,7 @@ async fn tunnel_control_client_close_is_echoed() {
             }
         })
         .await
-        .unwrap();
+        .expect("the closed control socket never freed its tunnel");
         assert!(registration.desktop_gone.try_recv().is_err());
     }
 }

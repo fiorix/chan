@@ -145,7 +145,8 @@ impl Drop for ControlAttach {
 /// route turns into HTTP statuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachError {
-    /// No such tunnel: never registered, or its `cs tunnel` already ended.
+    /// No such tunnel: never registered, its `cs tunnel` already ended, or
+    /// the app that answered it has left.
     Unknown,
     /// A control socket is already attached to this tunnel.
     AlreadyAttached,
@@ -381,9 +382,23 @@ mod tests {
 
         // A control socket that leaves before its first frame leaves the
         // tunnel to the next app; one that has answered leaves it ended.
-        let mut registration = registry.register("tun-2", &spec());
+        let _registration = registry.register("tun-2", &spec());
         drop(registry.attach_control("tun-2").unwrap());
         assert_eq!(registry.state("tun-2"), TunnelState::Waiting);
+        let attach = registry.attach_control("tun-2").unwrap();
+        assert!(attach.report(ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into()
+        }));
+        assert_eq!(registry.state("tun-2"), TunnelState::Held);
+        drop(attach);
+        assert_eq!(registry.state("tun-2"), TunnelState::Ended);
+    }
+
+    #[tokio::test]
+    async fn only_the_app_that_answered_ends_a_tunnel_by_leaving() {
+        let registry = TunnelRegistry::new();
+        let mut registration = registry.register("tun-2", &spec());
+        drop(registry.attach_control("tun-2").unwrap());
         assert!(
             registration.desktop_gone.try_recv().is_err(),
             "a socket that never answered ended the tunnel"
@@ -392,9 +407,7 @@ mod tests {
         assert!(attach.report(ReadyReport::Ready {
             bound: "127.0.0.1:8080".into()
         }));
-        assert_eq!(registry.state("tun-2"), TunnelState::Held);
         drop(attach);
-        assert_eq!(registry.state("tun-2"), TunnelState::Ended);
         assert!(registration.desktop_gone.try_recv().is_ok());
         assert!(matches!(
             registry.attach_control("tun-2"),
@@ -465,7 +478,7 @@ mod tests {
         drop(attach);
 
         reg.desktop_gone.try_recv().expect("desktop-gone fired");
-        // The data path closes with it: a reconnecting desktop must re-report.
+        // The data path closes with it, and no app can dial back in.
         assert_eq!(registry.dial_port("tun-4"), Err(AttachError::NotLive));
     }
 
@@ -474,6 +487,10 @@ mod tests {
         let registry = TunnelRegistry::new();
         let mut reg = registry.register("tun-5", &spec());
         let attach = registry.attach_control("tun-5").unwrap();
+        // Answered first, so a plain drop would report the app as gone.
+        assert!(attach.report(ReadyReport::Ready {
+            bound: "127.0.0.1:8080".into()
+        }));
         attach.detach_quietly();
         assert!(reg.desktop_gone.try_recv().is_err());
     }
@@ -499,6 +516,8 @@ mod tests {
         assert_eq!(registry.dial_port("tun-nope"), Err(AttachError::Unknown));
     }
 
+    /// Only a socket that never answered frees the slot; once an app has
+    /// answered, its leaving ends the tunnel.
     #[test]
     fn a_detached_control_socket_frees_the_slot_for_a_reconnect() {
         let registry = TunnelRegistry::new();

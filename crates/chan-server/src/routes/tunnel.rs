@@ -107,8 +107,9 @@ pub(super) async fn handle_tunnel_state(
 /// compatibility. When the registration drops (the `cs tunnel` ended), the
 /// watched close reason is forwarded as a `close` frame and the attach
 /// detaches quietly -- the command is already gone, so no desktop-gone report.
-/// A socket close or error instead drops the attach plainly, which is what
-/// tells a still-blocked `cs tunnel` its desktop died.
+/// A socket close or error instead drops the attach plainly: after the first
+/// frame that tells `cs tunnel` its app died, and before it the tunnel is left
+/// to the next app that dials.
 async fn serve_tunnel_control(mut socket: WebSocket, attach: ControlAttach) {
     // A clone sidesteps borrowing `attach` mutably in the select while the
     // handler consumes it; a fresh receiver still sees the close value.
@@ -138,8 +139,8 @@ async fn serve_tunnel_control(mut socket: WebSocket, attach: ControlAttach) {
                     // frame is a newer peer speaking additively. Ignore both.
                     Ok(ControlFrame::Close { .. }) | Err(_) => {}
                 },
-                // The desktop hung up: the plain `attach` drop below reports
-                // desktop-gone to the blocked command.
+                // The app hung up: the plain `attach` drop below reports
+                // desktop-gone to the command if the app had answered.
                 Some(Ok(Message::Close(_))) => {
                     super::flush_client_close(&mut socket).await;
                     return;
