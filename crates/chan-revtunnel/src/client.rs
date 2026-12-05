@@ -120,11 +120,50 @@ impl TunnelHandle {
         let _ = self.stop_tx.send(true);
     }
 
+    /// Whether the tunnel has ended: stopped, closed by the devserver, or
+    /// dropped with its control socket.
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
     /// Wait for the tunnel to end on its own (the devserver closed it, or the
     /// control socket dropped).
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+/// Refuse a tunnel without binding anything: dial the control socket and send
+/// `message` as its `Failed` frame, so the blocked `cs tunnel` prints the
+/// reason instead of waiting out its ready timeout. An unreachable devserver
+/// is an error, as it is for [`open`].
+pub async fn refuse(cfg: ClientConfig, message: &str) -> Result<(), String> {
+    let mut control = dial_control(&cfg).await?;
+    let sent = send_frame(
+        &mut control,
+        &ControlFrame::Failed {
+            message: message.to_string(),
+        },
+    )
+    .await;
+    let _ = control.close(None).await;
+    sent
+}
+
+/// Dial the tunnel's control socket.
+async fn dial_control(cfg: &ClientConfig) -> Result<WsStream, String> {
+    let control_url = format!(
+        "{}{}?{}={}",
+        cfg.base_ws_url.trim_end_matches('/'),
+        CONTROL_PATH,
+        TUNNEL_PARAM,
+        cfg.tunnel_id
+    );
+    let request = build_request(cfg, &control_url)?;
+    let (control, _) = dial(cfg, request)
+        .await
+        .map_err(|e| format!("connect tunnel control socket: {e}"))?;
+    Ok(control)
 }
 
 /// Bind, announce, and start serving.
@@ -134,17 +173,7 @@ impl TunnelHandle {
 /// collision, a privileged port) instead of timing out. Only an unreachable
 /// devserver returns without reporting: there is nothing to report to.
 pub async fn open(cfg: ClientConfig) -> Result<TunnelHandle, String> {
-    let control_url = format!(
-        "{}{}?{}={}",
-        cfg.base_ws_url.trim_end_matches('/'),
-        CONTROL_PATH,
-        TUNNEL_PARAM,
-        cfg.tunnel_id
-    );
-    let request = build_request(&cfg, &control_url)?;
-    let (mut control, _) = dial(&cfg, request)
-        .await
-        .map_err(|e| format!("connect tunnel control socket: {e}"))?;
+    let mut control = dial_control(&cfg).await?;
 
     let listener = match TcpListener::bind((cfg.spec.bind_addr, cfg.spec.desktop_port)).await {
         Ok(listener) => listener,
@@ -724,6 +753,58 @@ mod tests {
         assert!(err.contains("connect tunnel control socket"), "{err}");
         assert_eq!(handshakes.server_names(), ["127.0.0.1"]);
         assert_eq!(sink.alpn_offers(), [Vec::<String>::new()]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_devserver_as_its_first_frame() {
+        let (base, server) = mock_control().await;
+        let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+        refuse(cfg(&base, spec), "a phone holds at most 8 tunnels")
+            .await
+            .expect("the refusal is reported");
+        let mut ws = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the refusal dials the control socket")
+            .unwrap();
+        let first = ws.next().await.unwrap().unwrap();
+        let Message::Text(text) = first else {
+            panic!("the first frame is text: {first:?}");
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlFrame>(&text).unwrap(),
+            ControlFrame::Failed {
+                message: "a phone holds at most 8 tunnels".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_devserver_fails_the_refusal() {
+        let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+        let err = refuse(cfg("ws://127.0.0.1:1", spec), "no")
+            .await
+            .unwrap_err();
+        assert!(err.contains("connect tunnel control socket"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_handle_says_when_its_tunnel_has_ended() {
+        let (base, server) = mock_control().await;
+        let spec = parse_spec("0:3000", Proto::Tcp).unwrap();
+        let handle = open(cfg(&base, spec)).await.expect("tunnel opens");
+        let ws = server.await.unwrap();
+        assert!(!handle.is_finished(), "a live tunnel is not finished");
+        drop(ws);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !handle.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "a dropped control socket never ended the tunnel"
+        );
     }
 
     #[tokio::test]
