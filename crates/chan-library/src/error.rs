@@ -19,4 +19,14 @@ pub enum Error {
     /// The message names what was not mounted.
     #[error("{0}")]
     ShuttingDown(String),
+    /// A removal of a mounted workspace refused before it closed anything:
+    /// the text of `paths` reached neither its file nor its editor recovery
+    /// record, and every session that holds it is still open.
+    #[error(
+        "unsaved text: {} reached neither its file nor a recovery copy, whose writes \
+         failed; the workspace was not closed and nothing was removed: fix what stops the \
+         writes (the permissions of the folder or of the chan home, a full disk) and try again",
+        .paths.join(", ")
+    )]
+    UnwrittenText { paths: Vec<String> },
 }

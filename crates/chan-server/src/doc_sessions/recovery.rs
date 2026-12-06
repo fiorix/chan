@@ -22,7 +22,7 @@
 //! aside, under `unusable/` in the same store ([`set_aside`]), where it stays
 //! until the person removes it, and until then every wipe of the store
 //! refuses ([`unsettled`], and the store's own guard,
-//! [`refuse_over_recovery_records`](chan_workspace::sidecar_store::refuse_over_recovery_records)).
+//! [`refuse_over_unsaved_text`](chan_workspace::sidecar_store::refuse_over_unsaved_text)).
 //! A record a read fails on for an I/O error is not judged: it stays where it
 //! is for a later read ([`Stored::Unreadable`]).
 
@@ -212,7 +212,17 @@ impl RecoveryRecord {
                 "editor-session recovery authority exceeds its write budget".into(),
             ));
         }
-        if crate::disk_echo::content_hash(&self.baseline.content) != self.baseline.content_hash {
+        // A document's baseline is judged with its line ends normalized, as
+        // the loader settles it: chan writes none with a carriage return, and
+        // one whose hash is of the raw bytes holds a carriage return the
+        // loader's hash would not match.
+        let baseline_hash = match kind {
+            RecoveryKind::Document => {
+                crate::disk_echo::content_hash(&super::normalize_lf(self.baseline.content.clone()))
+            }
+            RecoveryKind::Scene => crate::disk_echo::content_hash(&self.baseline.content),
+        };
+        if baseline_hash != self.baseline.content_hash {
             return Err(ChanError::Io(
                 "editor-session recovery baseline hash mismatch".into(),
             ));
@@ -290,8 +300,8 @@ pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<Strin
         })
         .chain(unreadable.iter().map(|part| {
             dirs.iter()
-                .find(|(dir, _)| part.starts_with(dir.as_str()))
-                .map(|(dir, _)| covered_path(dir, part))
+                .find(|(dir, _)| under(dir, part))
+                .map(|(dir, aside)| covered_path(dir, part, *aside))
                 .unwrap_or_else(|| {
                     if part.ends_with('/') && part.matches('/').count() == 1 {
                         "./".to_string()
@@ -331,18 +341,32 @@ fn aside_path(dir: &str, rel: &str) -> Option<String> {
         .then(|| path.to_string())
 }
 
+/// Whether `part` is the store directory `dir` or under it: `dir` itself,
+/// with or without its trailing slash, or a path that goes on from it at a
+/// `/`, so `v1/documents_extra` is not under `v1/documents`.
+fn under(dir: &str, part: &str) -> bool {
+    part.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The workspace path the records under a part of the store under `dir`
 /// are for: `./`, the whole workspace, for `dir` itself; the directory, with
 /// its trailing slash, for a directory; the record's path for an entry that
-/// spells one, and the entry as a directory for anything else.
-fn covered_path(dir: &str, part: &str) -> String {
+/// spells one (a set-aside one's, numbered or not, when `aside`), and the
+/// entry as a directory for anything else.
+fn covered_path(dir: &str, part: &str, aside: bool) -> String {
+    let spelled = if aside {
+        aside_path(dir, part)
+    } else {
+        recorded_path(dir, part)
+    };
     match part
         .strip_prefix(dir)
         .map(|rest| rest.trim_start_matches('/'))
     {
         None | Some("") => "./".to_string(),
         Some(rest) if rest.ends_with('/') => rest.to_string(),
-        Some(rest) => recorded_path(dir, part).unwrap_or_else(|| format!("{rest}/")),
+        Some(rest) => spelled.unwrap_or_else(|| format!("{rest}/")),
     }
 }
 
@@ -360,6 +384,50 @@ pub(crate) fn list(workspace: &Workspace, kind: RecoveryKind) -> Result<Vec<Stri
         .collect();
     paths.sort();
     Ok(paths)
+}
+
+/// Remove from `store` the records that hold no text a file lacks, documents
+/// and drawings, as every open sweeps them: a clean or removed record, and
+/// an older release's skipped marker, which that release left behind. What
+/// cannot be read or used, and every dirty or conflicted record, stays.
+///
+/// The step a forget's guard runs under the workspace's writer lock before
+/// it looks at the store
+/// ([`SettleRecords`](chan_workspace::SettleRecords)), so records an older
+/// release left settled do not refuse a forget of a workspace no open has
+/// swept since.
+pub fn settle_recovery_records(store: &SidecarStore) {
+    for kind in [RecoveryKind::Document, RecoveryKind::Scene] {
+        let dir = records_dir(kind);
+        let listing = match store.list(&dir) {
+            Ok(listing) => listing,
+            Err(error) => {
+                tracing::warn!(?kind, %error, "the recovery records cannot be listed to settle");
+                continue;
+            }
+        };
+        for path in listing
+            .records
+            .iter()
+            .filter_map(|rel| recorded_path(&dir, rel))
+        {
+            let settled = match read_in(store, kind, &path) {
+                Ok(Stored::Skipped) => true,
+                Ok(Stored::Record(record)) => matches!(
+                    record.lifecycle,
+                    RecoveryState::Clean | RecoveryState::Removed
+                ),
+                _ => false,
+            };
+            if !settled {
+                continue;
+            }
+            let removed = recovery_path(kind, &path).and_then(|rel| store.remove(&rel));
+            if let Err(error) = removed {
+                tracing::warn!(path, ?kind, %error, "a settled recovery record could not be removed");
+            }
+        }
+    }
 }
 
 /// A record this reader cannot use, set aside in its store.
@@ -384,18 +452,31 @@ impl UnusableRecord {
     }
 }
 
+/// A record a read failed on for an I/O error: it stays where it is, and a
+/// wipe's refusal names where that is, for the person to fix what keeps it
+/// from being read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableRecord {
+    /// The workspace path it is a record of.
+    pub path: String,
+    /// Where it is: the store's directory joined with its place there.
+    pub record: PathBuf,
+}
+
 /// What the record store holds that no file does, which a wipe of the store
-/// would lose: the paths of that text, and the records among them that this
-/// reader cannot use, with where they are and why.
+/// would lose: the paths of that text, the records among them that this
+/// reader cannot use, with where they are and why, and those it could not
+/// read, with where they are.
 #[derive(Debug, Default)]
 pub(crate) struct Unsettled {
     pub paths: Vec<String>,
     pub unusable: Vec<UnusableRecord>,
+    pub unreadable: Vec<UnreadableRecord>,
 }
 
 impl Unsettled {
     pub(crate) fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.unusable.is_empty()
+        self.paths.is_empty() && self.unusable.is_empty() && self.unreadable.is_empty()
     }
 
     /// Add `other` to this, each path and each record named once.
@@ -407,6 +488,10 @@ impl Unsettled {
         self.unusable
             .sort_by(|a, b| (&a.path, &a.record).cmp(&(&b.path, &b.record)));
         self.unusable.dedup();
+        self.unreadable.extend(other.unreadable);
+        self.unreadable
+            .sort_by(|a, b| (&a.path, &a.record).cmp(&(&b.path, &b.record)));
+        self.unreadable.dedup();
     }
 }
 
@@ -425,7 +510,7 @@ pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled 
             tracing::warn!(?kind, %error, "the recovery records cannot be opened");
             Unsettled {
                 paths: vec!["./".to_string()],
-                unusable: Vec::new(),
+                ..Unsettled::default()
             }
         }
     }
@@ -438,14 +523,14 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
     match store.list(&dir) {
         Err(error) => {
             tracing::warn!(?kind, %error, "the recovery records cannot be listed");
-            found.paths.push(covered_path(&dir, &dir));
+            found.paths.push(covered_path(&dir, &dir, false));
         }
         Ok(listing) => {
             found.paths.extend(
                 listing
                     .unreadable
                     .iter()
-                    .map(|part| covered_path(&dir, part)),
+                    .map(|part| covered_path(&dir, part, false)),
             );
             for path in listing
                 .records
@@ -472,6 +557,10 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
                     Ok(Stored::Unusable(error)) => Some(error.to_string()),
                     Ok(Stored::Unreadable(error)) | Err(error) => {
                         tracing::warn!(path, ?kind, %error, "a recovery record cannot be read");
+                        found.unreadable.push(UnreadableRecord {
+                            path: path.clone(),
+                            record: store.root().join(format!("{dir}/{path}.json")),
+                        });
                         None
                     }
                 };
@@ -493,7 +582,7 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
         aside
             .unreadable
             .iter()
-            .map(|part| covered_path(&aside_dir(kind), part)),
+            .map(|part| covered_path(&aside_dir(kind), part, true)),
     );
     found.extend(Unsettled {
         paths: aside
@@ -502,6 +591,7 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
             .map(|record| record.path.clone())
             .collect(),
         unusable: aside.records,
+        unreadable: Vec::new(),
     });
     found
 }
@@ -1240,6 +1330,54 @@ mod tests {
         );
         remove(&workspace, RecoveryKind::Document, "a.md").unwrap();
         assert!(list(&workspace, RecoveryKind::Document).unwrap().is_empty());
+    }
+
+    /// A document record whose baseline holds a carriage return, its hash of
+    /// those raw bytes, is one the loader cannot use (it hashes the baseline
+    /// with its line ends normalized, as every baseline chan writes is): it
+    /// is set aside at first sight, so no attach fails on it and a wipe's
+    /// refusal names where it is.
+    #[test]
+    fn a_record_whose_baseline_holds_a_carriage_return_is_set_aside() {
+        let (_config, _root, workspace) = fixture();
+        let crlf = "line one\r\nline two\r\n".to_string();
+        let mut raw = record(
+            "line one\nline two\nmore\n".into(),
+            crlf.clone(),
+            1024,
+            RecoveryState::Dirty,
+        );
+        raw.baseline.content_hash = crate::disk_echo::content_hash(&crlf);
+        write_raw(&workspace, &serde_json::to_vec(&raw).unwrap());
+        let (loaded, aside) = load(&workspace, RecoveryKind::Document, "a.md").unwrap();
+        assert!(
+            loaded.is_none(),
+            "an attach would build its session from a record the loader refuses"
+        );
+        let aside = aside.expect("set aside");
+        assert!(aside.reason.contains("hash"), "{aside:?}");
+        assert!(aside.record.is_file());
+    }
+
+    /// The workspace paths a guard's refusal names: a record set aside
+    /// under a numbered name is its path's, and a part of the store is
+    /// matched to a record directory only at a `/`.
+    #[test]
+    fn held_paths_reads_numbered_set_aside_names_and_matches_directories_at_a_slash() {
+        assert_eq!(
+            held_paths(
+                &["unusable/documents/a.md.json~2".to_string()],
+                &[
+                    "unusable/documents/b.md.json~3".to_string(),
+                    "v1/documents_extra/c.md.json".to_string(),
+                ],
+            ),
+            vec![
+                "a.md".to_string(),
+                "b.md".to_string(),
+                "v1/documents_extra/c.md.json".to_string(),
+            ]
+        );
     }
 
     #[test]

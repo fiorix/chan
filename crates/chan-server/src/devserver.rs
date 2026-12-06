@@ -4496,8 +4496,9 @@ async fn handle_forget(
         }
         Err(Error::Core(error @ chan_workspace::ChanError::UnsavedRecoveryText { .. })) => {
             let root = state.forgettable_at(&prefix).map(|(root, _, _)| root);
-            crate::routes::held_records_refusal(&error, root.as_deref())
+            crate::routes::held_records_refusal(&error, &[], root.as_deref())
         }
+        Err(error @ Error::UnwrittenText { .. }) => crate::routes::unwritten_text_refusal(&error),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6204,6 +6205,251 @@ mod tests {
             "helloY"
         );
         assert!(library.list_workspaces().is_empty());
+    }
+
+    /// A host over `root`'s registered workspace mounted at `prefix`, with
+    /// the tenant's app state.
+    async fn mounted_with_state(
+        config: &Path,
+        root: &Path,
+        prefix: &str,
+    ) -> (Arc<WorkspaceHost>, Arc<crate::state::AppState>) {
+        let library = Library::open_at(config.join("config.toml")).expect("library");
+        library
+            .register_workspace(root)
+            .expect("register workspace");
+        let (state_tx, state_rx) = tokio::sync::oneshot::channel();
+        let host = Arc::new(WorkspaceHost::new(
+            library,
+            Arc::new(ShutdownProbeBuilder {
+                state_tx: Mutex::new(Some(state_tx)),
+            }),
+        ));
+        host.open_registered_workspace(root, tenant_config("127.0.0.1:0".parse().unwrap(), prefix))
+            .await
+            .expect("mount workspace");
+        (host, state_rx.await.expect("built app state"))
+    }
+
+    fn doc_edit(at: u64, text: &str) -> Vec<crate::doc_sessions::changes::UpdateJson> {
+        vec![crate::doc_sessions::changes::UpdateJson {
+            client_id: "c1".into(),
+            changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
+        }]
+    }
+
+    // Read only by the unix tests that make a folder read-only.
+    #[cfg(unix)]
+    fn heard_closed(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> bool {
+        std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
+        })
+    }
+
+    /// A removal of a mounted workspace refuses before it closes anything
+    /// while a document's text has reached neither its file nor its record:
+    /// an earlier edit is recorded, the latest reaches neither (a read-only
+    /// folder and a read-only record directory). The workspace stays
+    /// mounted, the session holds the latest edit, its attachment hears no
+    /// `closed`, and it takes the next edit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mounted_removal_keeps_a_document_live_while_its_text_is_in_neither_file_nor_record()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/neither").await;
+        let workspace = state.try_workspace().expect("live workspace");
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        let mut attachment = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach document");
+        let mut frames = attachment.take_frames();
+        attachment
+            .push(0, None, doc_edit(5, " first"))
+            .expect("first edit");
+        attachment.session().persist_recovery(&workspace).await;
+        assert!(
+            records.join("note.md.json").is_file(),
+            "fixture: the first edit is recorded"
+        );
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode")
+        };
+        mode(root.path(), 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        attachment
+            .push(1, None, doc_edit(11, " latest"))
+            .expect("latest edit");
+        drop(workspace);
+
+        let removed = host.remove_workspace_for_root(root.path(), false).await;
+        let held = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
+        let mounted = host.is_root_mounted(root.path());
+        let closed = heard_closed(&mut frames);
+        let pushed = attachment.push(2, None, doc_edit(18, "!"));
+        mode(root.path(), 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            matches!(&removed, Err(Error::UnwrittenText { paths }) if paths == &["note.md"]),
+            "the removal answered {removed:?}"
+        );
+        assert_eq!(
+            (held.as_deref(), mounted, closed, pushed.is_ok()),
+            (Some("hello first latest"), true, false, true),
+            "(the held text, mounted, closed, the next edit taken) after {removed:?}"
+        );
+    }
+
+    /// The drawing twin: a removal of a mounted workspace refuses before it
+    /// closes anything while a drawing's change has reached neither its file
+    /// nor its record, and the drawing stays live and takes the next change.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mounted_removal_keeps_a_drawing_live_while_its_change_is_in_neither_file_nor_record()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/neither-board").await;
+        let workspace = state.try_workspace().expect("live workspace");
+        let records = workspace.paths().editor_sessions.join("v1/scenes");
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "board.excalidraw", "window-1")
+            .await
+            .expect("attach drawing");
+        let mut frames = canvas.take_frames();
+        let element = |id: &str, index: &str| {
+            serde_json::json!({
+                "id": id, "type": "rectangle", "version": 1, "versionNonce": 1,
+                "index": index, "isDeleted": false,
+            })
+        };
+        canvas
+            .push(vec![element("first", "a1")], None, None)
+            .expect("first change");
+        canvas.session().persist_recovery(&workspace).await;
+        assert!(
+            records.join("board.excalidraw.json").is_file(),
+            "fixture: the first change is recorded"
+        );
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode")
+        };
+        mode(root.path(), 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        canvas
+            .push(vec![element("latest", "a2")], None, None)
+            .expect("latest change");
+        drop(workspace);
+
+        let removed = host.remove_workspace_for_root(root.path(), false).await;
+        let held = state
+            .scene_sessions
+            .get("board.excalidraw")
+            .is_some_and(|session| session.http_read_view().content.contains("\"latest\""));
+        let mounted = host.is_root_mounted(root.path());
+        let closed = heard_closed(&mut frames);
+        let pushed = canvas.push(vec![element("next", "a3")], None, None);
+        mode(root.path(), 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            matches!(&removed, Err(Error::UnwrittenText { paths }) if paths == &["board.excalidraw"]),
+            "the removal answered {removed:?}"
+        );
+        assert_eq!(
+            (held, mounted, closed, pushed.is_ok()),
+            (true, true, false, true),
+            "(the latest change held, mounted, closed, the next change taken) after {removed:?}"
+        );
+    }
+
+    /// A removal of a mounted workspace lets no edit in between its last
+    /// look at a session's text and its close: the editors are frozen from
+    /// before that look, so an edit pushed while the removal writes or
+    /// removes the session's record (held here at its gate) is refused as
+    /// during a reset, and the removal goes ahead over the text it wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_pushed_during_a_mounted_removal_is_refused_or_kept() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/mid-close").await;
+        let workspace = state.try_workspace().expect("live workspace");
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/note.md.json");
+        let mut attachment = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach document");
+        let _frames = attachment.take_frames();
+        attachment.push(0, None, doc_edit(5, "X")).expect("push");
+        attachment.session().persist_recovery(&workspace).await;
+        assert!(record.is_file(), "fixture: the text is recorded");
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        attachment
+            .session()
+            .test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        drop(workspace);
+        let removing = {
+            let host = Arc::clone(&host);
+            let root = root.path().to_path_buf();
+            tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
+        };
+        at_record.await.expect("the removal reached the record");
+        let pushed = attachment.push(1, None, doc_edit(6, "Y"));
+        release.send(()).expect("release the record");
+        let removed = removing.await.expect("removal task");
+        let on_disk = std::fs::read_to_string(root.path().join("note.md")).expect("read note");
+        let recorded = std::fs::read(&record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|record| record["authority"].as_str().map(str::to_string));
+        assert!(
+            pushed.is_err() || on_disk == "helloXY" || recorded.as_deref() == Some("helloXY"),
+            "the edit was taken ({pushed:?}) and let go by the removal ({removed:?}): the file \
+             holds {on_disk:?}, the record {recorded:?}"
+        );
+        assert!(
+            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            "the push during the removal answered {pushed:?}"
+        );
+        assert_eq!(
+            (removed.ok(), on_disk.as_str()),
+            (Some(WorkspaceLifecycleOutcome::Completed), "helloX")
+        );
     }
 
     async fn completed_serve_arm(listener: bool) -> DevserverServeArm {
@@ -9930,7 +10176,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
 
         assert!(
@@ -9973,7 +10223,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
         drop(stall);
         assert!(
@@ -10009,7 +10263,11 @@ mod tests {
         let other_process =
             Library::open_at(state.host.library().config_path()).expect("another handle");
         assert!(other_process
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("another process's removal"));
         let stall = root_stall::stall_matching(root.path(), &[chan_library::ROOT_CHECK_STEP]);
         let mounting = Arc::clone(&state);
@@ -10082,7 +10340,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
         assert!(
             !task.is_finished(),
@@ -10120,7 +10382,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
 
         // The stop is signalled before the restore admits its one attempt.
@@ -10210,7 +10476,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
 
         shutdown.send(true).expect("the restore listens for a stop");
@@ -10242,7 +10512,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
         let library = state.host.library().clone();
         let added = root.path().to_path_buf();
@@ -10295,7 +10569,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("a removal through the library alone"));
         let library = state.host.library().clone();
         let added = root.path().to_path_buf();
@@ -11737,7 +12015,11 @@ mod tests {
             assert!(state
                 .host
                 .library()
-                .unregister_workspace(roots[5].path(), chan_workspace::UnsavedText::Refuse)
+                .unregister_workspace(
+                    roots[5].path(),
+                    chan_workspace::UnsavedText::Refuse,
+                    &crate::settle_recovery_records
+                )
                 .expect("a removal through the library alone"));
 
             tokio::time::advance(STARTUP_RESTORE_TIMEOUT).await;
@@ -14177,7 +14459,11 @@ mod tests {
         let external =
             Library::open_at(state.host.library().config_path()).expect("second library");
         assert!(external
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("external removal"));
 
         let stall = root_stall::stall_matching(root.path(), &[chan_library::ROOT_CHECK_STEP]);
@@ -14253,7 +14539,11 @@ mod tests {
         let external =
             Library::open_at(state.host.library().config_path()).expect("second library");
         assert!(external
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("external removal"));
 
         let stall = root_stall::stall_matching(root.path(), &[chan_library::ROOT_CHECK_STEP]);
@@ -21571,6 +21861,180 @@ mod tests {
         );
     }
 
+    /// A forget refused over a record set aside, which no open loads or
+    /// saves, says what clears it: remove that file once nothing in it is
+    /// needed, or discard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forget_refused_over_a_record_set_aside_says_what_clears_it() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let library = state.host.library();
+        let stored = library.register_workspace(root.path()).unwrap().root_path;
+        let aside = library
+            .workspace_paths_for(root.path())
+            .unwrap()
+            .editor_sessions
+            .join("unusable/documents/a.md.json");
+        std::fs::create_dir_all(aside.parent().unwrap()).unwrap();
+        std::fs::write(&aside, b"{not a record").unwrap();
+        let prefix = registered_workspace_prefix(&stored).unwrap();
+        let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+
+        let (status, _, body) = forget_over_the_router(app, prefix).await;
+        let sentence = body["error"].as_str().unwrap_or_default();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            sentence.contains(aside.to_str().unwrap())
+                && sentence.contains("once nothing in it is needed"),
+            "the refusal does not say what clears a record set aside: {sentence}"
+        );
+        assert!(aside.is_file());
+    }
+
+    /// A forget refuses while the workspace's drafts hold a draft, text that
+    /// is in no file: the 409 names the drafts directory and the draft, and
+    /// says to save it as a file or delete it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forget_refused_over_a_draft_names_it() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let library = state.host.library();
+        let stored = library.register_workspace(root.path()).unwrap().root_path;
+        let drafts = library.workspace_paths_for(root.path()).unwrap().drafts;
+        std::fs::create_dir_all(drafts.join("untitled-1")).unwrap();
+        std::fs::write(drafts.join("untitled-1/draft.md"), b"kept nowhere else").unwrap();
+        let prefix = registered_workspace_prefix(&stored).unwrap();
+        let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+
+        let (status, _, body) = forget_over_the_router(app, prefix).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["drafts"].clone(),
+                body["drafts_dir"].clone()
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!([{ "draft": "untitled-1" }]),
+                serde_json::json!(drafts.to_str().unwrap())
+            ),
+            "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|sentence| sentence.contains("save each draft as a file or delete it")),
+            "{body}"
+        );
+        assert!(drafts.join("untitled-1/draft.md").is_file());
+        assert_eq!(library.list_workspaces().len(), 1);
+    }
+
+    /// Records an older release left settled (a clean record, a removed one,
+    /// a skipped marker) hold no text a file lacks: they do not refuse a
+    /// forget, which sweeps them before its guard looks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn records_an_older_release_left_settled_do_not_refuse_a_forget() {
+        use crate::doc_sessions::recovery::{
+            RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
+        };
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "hello").unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let stored = state
+            .host
+            .library()
+            .register_workspace(root.path())
+            .unwrap()
+            .root_path;
+        let store = state
+            .host
+            .library()
+            .workspace_paths_for(root.path())
+            .unwrap()
+            .editor_sessions;
+        for (path, lifecycle) in [
+            ("a.md", RecoveryState::Clean),
+            ("b.md", RecoveryState::Removed),
+        ] {
+            let record = RecoveryRecord::new(
+                RecoveryKind::Document,
+                path.into(),
+                RecoveryAuthority {
+                    content: "hello".into(),
+                    version: 1,
+                    write_budget: 1024,
+                    flushed_mtime_ns: None,
+                },
+                RecoveryBaseline {
+                    content: "hello".into(),
+                    content_hash: crate::disk_echo::content_hash("hello"),
+                    mtime_ns: None,
+                    authority_version: 1,
+                },
+                lifecycle,
+            );
+            let at = store.join(format!("v1/documents/{path}.json"));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        std::fs::write(
+            store.join("v1/documents/c.md.json"),
+            br#"{"format":1,"kind":"document","path":"c.md","skipped":true}"#,
+        )
+        .unwrap();
+        let prefix = registered_workspace_prefix(&stored).unwrap();
+        let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+
+        let (status, _, body) = forget_over_the_router(app, prefix).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(state.host.library().list_workspaces().is_empty());
+    }
+
+    /// A forget whose unregister does not answer (the root's filesystem
+    /// stops answering as the unregister asks it) answers at the removal's
+    /// bound, as the control socket's does: still releasing, with the
+    /// workspace still registered and its row reading the same words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_devserver_forget_whose_unregister_hangs_answers_at_its_bound() {
+        const STILL_RELEASING: &str = "workspace is still releasing; retry";
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let stored = state
+            .host
+            .library()
+            .register_workspace(root.path())
+            .unwrap()
+            .root_path;
+        let prefix = registered_workspace_prefix(&stored).unwrap();
+        let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+        let stall = root_stall::stall_matching(root.path(), &[root_stall::UNREGISTER_WORKSPACE]);
+        let (status, retry_after, body) =
+            completes_beside(&stall, "a forget whose unregister hangs", async move {
+                forget_over_the_router(app, prefix).await
+            })
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "forget: {body}");
+        assert_eq!(retry_after.as_deref(), Some("1"), "forget: {body}");
+        assert_eq!(body, serde_json::json!({ "error": STILL_RELEASING }));
+        assert_eq!(
+            state.host.canonical_root_status(&stored).1.as_deref(),
+            Some(STILL_RELEASING),
+            "the answer is not the row's words"
+        );
+        assert_eq!(state.host.library().list_workspaces().len(), 1);
+    }
+
     #[tokio::test]
     async fn off_state_persists_to_overlay() {
         let _env = chan_home_env_read();
@@ -22016,7 +22480,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("remove registration"));
         let replacement = state
             .host
@@ -22088,7 +22556,11 @@ mod tests {
         assert!(state
             .host
             .library()
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("remove registration"));
         state
             .host
@@ -22176,7 +22648,11 @@ mod tests {
         let external =
             Library::open_at(state.host.library().config_path()).expect("external library");
         assert!(external
-            .unregister_workspace(root.path(), chan_workspace::UnsavedText::Refuse)
+            .unregister_workspace(
+                root.path(),
+                chan_workspace::UnsavedText::Refuse,
+                &crate::settle_recovery_records
+            )
             .expect("external removal"));
         state
             .host

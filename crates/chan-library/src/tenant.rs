@@ -56,7 +56,25 @@ pub trait WorkspaceCellHandle: Send + Sync {
     /// directory so the host can wait for the per-workspace flock to release
     /// before an immediate reopen. `None` when the cell was already cleared.
     fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)>;
+
+    /// Before a removal closes the tenant, keep the person's text: freeze
+    /// the tenant's editors, so no edit lands from here on, and flush every
+    /// document and drawing with every session open, each session's record
+    /// written first. `Err` with the paths whose text reached neither its
+    /// file nor its recovery record, the editors thawed and every session
+    /// open, for the removal to refuse on before it closes anything; `Ok`
+    /// with a hold that keeps the editors frozen until it drops, which the
+    /// removal keeps through its close. Blocking: the host calls it on its
+    /// blocking pool, within a bound. A tenant with no editors holds
+    /// nothing.
+    fn hold_editors_for_removal(&self) -> Result<EditorHold, Vec<String>> {
+        Ok(Box::new(()))
+    }
 }
+
+/// What [`WorkspaceCellHandle::hold_editors_for_removal`] keeps of a
+/// tenant's editors until it drops.
+pub type EditorHold = Box<dyn Any + Send>;
 
 /// A tenant's standalone filesystem surface, as the host reaches it.
 ///
@@ -495,6 +513,14 @@ pub trait TenantBuilder: Send + Sync {
         options: TerminalTenantOptions,
         control_identity: Option<String>,
     ) -> Result<TenantArtifacts, Error>;
+
+    /// The step a removal's unregister runs on the workspace's editor
+    /// recovery store under its writer lock, before the guard looks: it
+    /// removes the records that hold no text a file lacks, which the route
+    /// layer, owning the records' format, can tell
+    /// ([`SettleRecords`](chan_workspace::SettleRecords)). Removes nothing
+    /// by default.
+    fn settle_recovery_records(&self, _store: &chan_workspace::SidecarStore) {}
 }
 
 /// What a terminal tenant's PTYs run and where, and its durable stores.

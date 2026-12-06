@@ -152,6 +152,16 @@ impl RecoveryNotice {
     }
 }
 
+/// What a registry's `close_all` left of its sessions, by path: those
+/// whose text did not reach its file, closed with their records keeping
+/// it, and those whose text reached neither its file nor its record, kept
+/// open.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClosedSessions {
+    pub unwritten: Vec<String>,
+    pub kept: Vec<String>,
+}
+
 /// Three-way merge result consumed by the session state transition.
 pub(crate) enum MergeOutcome {
     Merged(String),

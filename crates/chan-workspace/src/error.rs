@@ -119,17 +119,21 @@ pub enum ChanError {
     BodyStalled { destination: String, detail: String },
     #[error("operation cancelled")]
     Cancelled,
-    /// A forget, or an Everything reset, would wipe the workspace's editor
-    /// recovery store while it holds records: text that may be in no file.
-    /// `store` is the store's directory; `records` are the records found and
-    /// `unreadable` the parts of the store that could not be read (a
-    /// directory, with a trailing `/`, or an entry), both relative to it.
-    /// Nothing was removed.
-    #[error("{}", unsaved_recovery_text(.store, .records, .unreadable))]
+    /// A forget, or an Everything reset, would wipe text that may be in no
+    /// file: the workspace's editor recovery store holds records, or, for a
+    /// forget, its drafts directory holds drafts. `store` is the store's
+    /// directory; `records` are the records found and `unreadable` the parts
+    /// of the store that could not be read (a directory, with a trailing
+    /// `/`, or an entry), both relative to it. `drafts` are the drafts
+    /// found, by name, `./` for a drafts directory that could not be read,
+    /// in the drafts directory beside the store
+    /// ([`held_drafts_dir`](Self::held_drafts_dir)). Nothing was removed.
+    #[error("{}", unsaved_recovery_text(.store, .records, .unreadable, .drafts))]
     UnsavedRecoveryText {
         store: PathBuf,
         records: Vec<String>,
         unreadable: Vec<String>,
+        drafts: Vec<String>,
     },
 }
 
@@ -141,6 +145,7 @@ fn unsaved_recovery_text(
     store: &std::path::Path,
     records: &[String],
     unreadable: &[String],
+    drafts: &[String],
 ) -> String {
     let named = |entries: &[String]| {
         let mut list = entries
@@ -154,25 +159,56 @@ fn unsaved_recovery_text(
         }
         list
     };
-    let mut sentence = format!(
-        "the editor's recovery store {} may hold unsaved text",
-        store.display()
-    );
-    if !records.is_empty() {
-        sentence.push_str(&format!(" in {}", named(records)));
+    let mut parts = Vec::new();
+    if !records.is_empty() || !unreadable.is_empty() {
+        let mut part = format!(
+            "the editor's recovery store {} may hold unsaved text",
+            store.display()
+        );
+        if !records.is_empty() {
+            part.push_str(&format!(" in {}", named(records)));
+        }
+        if !unreadable.is_empty() {
+            part.push_str(&format!(
+                "{} cannot read {} (fix its permissions so chan can read it)",
+                if records.is_empty() { " and" } else { ", and" },
+                named(unreadable)
+            ));
+        }
+        parts.push(part);
     }
-    if !unreadable.is_empty() {
-        sentence.push_str(&format!(
-            "{} cannot read {} (fix its permissions so chan can read it)",
-            if records.is_empty() { " and" } else { ", and" },
-            named(unreadable)
+    let dir = format!(" {}", crate::paths::drafts_beside(store).display());
+    let (unlisted, named_drafts): (Vec<String>, Vec<String>) =
+        drafts.iter().cloned().partition(|draft| draft == "./");
+    if !named_drafts.is_empty() {
+        parts.push(format!(
+            "the drafts{dir} hold text that is in no file: {}",
+            named(&named_drafts)
         ));
     }
+    if !unlisted.is_empty() {
+        parts.push(format!(
+            "chan cannot read the drafts{dir}, which may hold text that is in no file (fix \
+             their permissions so chan can read them)"
+        ));
+    }
+    let mut sentence = parts.join("; ");
     sentence.push_str("; nothing was removed");
     sentence
 }
 
 impl ChanError {
+    /// The drafts directory the drafts an
+    /// [`UnsavedRecoveryText`](Self::UnsavedRecoveryText) names are in: the
+    /// one beside its recovery store, in the workspace's metadata directory.
+    /// `None` for another error.
+    pub fn held_drafts_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::UnsavedRecoveryText { store, .. } => Some(crate::paths::drafts_beside(store)),
+            _ => None,
+        }
+    }
+
     /// Add operation/resource context without losing a missing-path kind.
     pub fn io_with_context(error: std::io::Error, context: impl std::fmt::Display) -> Self {
         let kind = error.kind();

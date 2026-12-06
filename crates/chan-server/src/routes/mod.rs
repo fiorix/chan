@@ -174,8 +174,12 @@ pub(crate) use library::{
 pub use mentions::api_get_mentions;
 #[cfg(all(test, unix))]
 pub(crate) use metadata::install_test_session_close_gate;
+pub use metadata::{answers_unsaved_text, removal_refusal_sentence};
 pub use metadata::{api_metadata_export, api_metadata_import};
-pub(crate) use metadata::{held_records_refusal, held_records_sentence, load_editor_recoveries};
+pub(crate) use metadata::{
+    held_records_refusal, held_records_sentence, hold_editors_for_removal, load_editor_recoveries,
+    unwritten_text_refusal,
+};
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;
 pub use preferences::{api_get_config, api_patch_config};

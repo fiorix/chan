@@ -83,8 +83,8 @@ pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    keep_notices, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice,
-    SessionConflict, SessionState,
+    keep_notices, ClosedSessions, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice,
+    RecoveryNotice, SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -1177,7 +1177,9 @@ impl DocSession {
 
     /// Write or remove this session's record for its state now, under
     /// `record_lock` from the capture through the IO. The only place a
-    /// session's record is written or removed.
+    /// session's record is written or removed. A write or removal that fails
+    /// leaves `recovery_pending` set: the record does not hold the state, and
+    /// the flusher's next tick tries again.
     async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
         let _record = self.record_lock.lock().await;
         let record = self.record_capture();
@@ -1185,13 +1187,17 @@ impl DocSession {
         self.wait_at_record_gate().await;
         let workspace = Arc::clone(workspace);
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || match record {
+        let persisted = tokio::task::spawn_blocking(move || match record {
             Some(record) => recovery::store(&workspace, &record),
             None => recovery::remove(&workspace, RecoveryKind::Document, &path),
         })
         .await
-        .map_err(|error| format!("document recovery write task failed: {error}"))?
-        .map_err(|error| error.to_string())
+        .map_err(|error| format!("document recovery write task failed: {error}"))
+        .and_then(|written| written.map_err(|error| error.to_string()));
+        if persisted.is_err() {
+            self.lock_state().recovery_pending = true;
+        }
+        persisted
     }
 
     #[cfg(test)]
@@ -1363,6 +1369,9 @@ impl DocSession {
             let changes = synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock);
             self.replace_locked(&mut st, client_id, new_text.to_string(), changes);
             st.mark_dirty();
+            // No record holds this text until the write that follows records
+            // it: a close in between keeps the session rather than let it go.
+            st.recovery_pending = true;
         }
         Ok(())
     }
@@ -1426,6 +1435,9 @@ impl DocSession {
         };
         self.replace_locked(&mut st, client_id, new_text.to_owned(), changes);
         st.mark_dirty();
+        // No record holds this text until the write that follows records
+        // it: a close in between keeps the session rather than let it go.
+        st.recovery_pending = true;
         Ok(HttpReplaceOutcome::Applied)
     }
 
@@ -2093,6 +2105,11 @@ const CONFLICT_FLUSH_ERROR: &str =
 /// What `close_all` says of a session whose text it could not write.
 const CLOSED_UNWRITTEN_ERROR: &str =
     "the document session closed before its text was written to the file";
+
+/// What `close_all` says of a session it keeps open, its text in neither
+/// its file nor its record.
+const KEPT_UNWRITTEN_ERROR: &str =
+    "the text is not written to the file and no recovery copy holds it; the session stays open";
 
 struct FlushJob {
     text: String,
@@ -2946,49 +2963,104 @@ impl DocRegistry {
         });
     }
 
-    /// Registry-initiated teardown (storage reset, shutdown): flush
-    /// what can be flushed, tell every attachment `closed`, and drop
-    /// all sessions. Pass the pre-swap workspace on reset so dirty
-    /// sessions land on disk first.
+    /// Registry-initiated teardown (storage reset, removal, shutdown): write
+    /// every session's record, then flush what can be flushed, tell every
+    /// attachment `closed`, and drop the sessions. Pass the pre-swap
+    /// workspace on reset so dirty sessions land on disk first.
     ///
-    /// A session whose text did not reach the file tells its attachments
-    /// so before `closed`, with the flush's error or, when there was no
-    /// workspace to flush to, with a sentence of its own; its record (when
-    /// one could be written) stays for the next open. Returns the paths of
-    /// those sessions.
+    /// The records come first, every session's before any file is written,
+    /// so a write to the workspace that stalls or fails keeps no session's
+    /// text from its record. A session whose text did not reach the file
+    /// tells its attachments so before `closed`, with the flush's error or,
+    /// when there was no workspace to flush to, with a sentence of its own,
+    /// and its record stays for the next open. A session whose text reached
+    /// neither its file nor its record (both writes failed, no workspace to
+    /// write a record to, or an edit came after the record was written) is
+    /// kept open in the registry, with its attachments, and told so: a
+    /// close never lets go of text it could not keep. The answer names
+    /// both.
     pub async fn close_all(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
-    ) -> Vec<String> {
-        let sessions: Vec<Arc<DocSession>> = {
-            let mut map = self.lock_sessions();
-            map.drain().map(|(_, s)| s).collect()
-        };
-        let mut unwritten = Vec::new();
+    ) -> ClosedSessions {
+        let sessions = self.sessions_snapshot();
+        if let Some(ws) = workspace {
+            record_each(&sessions, ws).await;
+        }
+        let mut closed = ClosedSessions::default();
         for session in sessions {
             let failures_before = session.lock_state().flush_failures;
-            if let Some(ws) = workspace {
-                session.lock_state().flush_now = true;
-                flush_session(&session, ws, self_writes).await;
-            }
+            let _io = session.io_lock.lock().await;
+            let recorded = flush_and_record(&session, workspace, self_writes).await;
             let mut st = session.lock_state();
-            if st.session_state.is_dirty() {
-                // A flush that failed has said why; one that stopped short
-                // of the disk without a failure, or never ran, says it here.
-                if st.flush_failures == failures_before {
-                    st.fan(&flush_error_frame(CLOSED_UNWRITTEN_ERROR));
-                }
-                unwritten.push(session.path.clone());
+            let unwritten = st.session_state.is_dirty();
+            let kept = unwritten && (!recorded || st.recovery_pending);
+            // A flush that failed has said why; one that stopped short of
+            // the disk without a failure, or never ran, says it here.
+            if unwritten && st.flush_failures == failures_before {
+                let error = if kept {
+                    KEPT_UNWRITTEN_ERROR
+                } else {
+                    CLOSED_UNWRITTEN_ERROR
+                };
+                st.fan(&flush_error_frame(error));
+            }
+            if kept {
+                closed.kept.push(session.path.clone());
+                continue;
+            }
+            if unwritten {
+                closed.unwritten.push(session.path.clone());
             }
             session.closed.store(true, Ordering::Relaxed);
             st.fan(&serialize(&ServerFrame::Closed { reason }));
             st.attaches.clear();
             st.cursors.clear();
+            drop(st);
+            let mut map = self.lock_sessions();
+            if map
+                .get(&session.path)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            {
+                map.remove(&session.path);
+            }
         }
-        unwritten.sort();
-        unwritten
+        closed.unwritten.sort();
+        closed.kept.sort();
+        closed
+    }
+
+    /// Write every session's record, then flush every session and write or
+    /// remove its record for the state the flush leaves, closing none, and
+    /// return the paths whose text reached neither its file nor its record.
+    /// What a removal of the workspace asks before it closes anything, with
+    /// every push refused and the workspace's cell held, so the answer
+    /// stands until the close: text the close would let go refuses the
+    /// removal while every session is still open. With no workspace, a
+    /// session holding unwritten text reached its record only if the last
+    /// record write held its state.
+    pub(crate) async fn flush_and_record_all(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+    ) -> Vec<String> {
+        let sessions = self.sessions_snapshot();
+        if let Some(ws) = workspace {
+            record_each(&sessions, ws).await;
+        }
+        let mut unrecorded = Vec::new();
+        for session in sessions {
+            let _io = session.io_lock.lock().await;
+            let recorded = flush_and_record(&session, workspace, self_writes).await;
+            let st = session.lock_state();
+            if st.session_state.is_dirty() && (!recorded || st.recovery_pending) {
+                unrecorded.push(session.path.clone());
+            }
+        }
+        unrecorded.sort();
+        unrecorded
     }
 
     /// Flush every session now, closing none: what a reset that wipes the
@@ -3092,6 +3164,41 @@ pub(crate) async fn flush_session(
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
     durable
+}
+
+/// Write or remove each session's record for its state now, before any file
+/// is written, so a write to the workspace that stalls keeps no text from
+/// its record. A failure is logged and leaves the record pending.
+async fn record_each(sessions: &[Arc<DocSession>], workspace: &Arc<Workspace>) {
+    for session in sessions {
+        if let Err(error) = session.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+        }
+    }
+}
+
+/// With `session.io_lock` held by the caller: flush the session to
+/// `workspace` now, then write or remove its record for the state that
+/// leaves, and answer whether that record write held. With no workspace
+/// nothing is written, and the record holds the state only as far as the
+/// last write left it, which `recovery_pending` tells.
+async fn flush_and_record(
+    session: &Arc<DocSession>,
+    workspace: Option<&Arc<Workspace>>,
+    self_writes: &SelfWrites,
+) -> bool {
+    let Some(workspace) = workspace else {
+        return true;
+    };
+    session.lock_state().flush_now = true;
+    flush_session_locked(session, workspace, self_writes).await;
+    match session.persist_record(workspace).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+            false
+        }
+    }
 }
 
 async fn flush_session_locked(
@@ -8434,10 +8541,12 @@ mod tests {
         );
     }
 
-    /// A shutdown that finds the workspace cell gone flushes nothing; a
-    /// session holding text the file lacks says so before `closed`.
+    /// A shutdown that finds the workspace cell gone flushes nothing and
+    /// writes no record: a session whose last edit reached neither its file
+    /// nor its record says so and is kept, not closed, so its text is not
+    /// let go; a clean session closes.
     #[tokio::test]
-    async fn a_close_with_no_workspace_tells_of_unwritten_text_before_closed() {
+    async fn a_close_with_no_workspace_keeps_text_that_reached_no_record() {
         let fx = fixture(&[("a.md", "x"), ("b.md", "clean")]);
         let (dirty, mut dirty_frames) = attach(&fx, "a.md", "w1", None).await;
         let (_clean, mut clean_frames) = attach(&fx, "b.md", "w1", None).await;
@@ -8447,14 +8556,20 @@ mod tests {
             .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
             .unwrap();
         drain(&mut dirty_frames);
-        let unwritten = fx
+        let _closed = fx
             .registry
             .close_all("shutdown", None, &fx.self_writes)
             .await;
-        assert_eq!(unwritten, vec!["a.md".to_string()]);
         let seen = drain(&mut dirty_frames);
-        assert_eq!(types(&seen), vec!["flush", "closed"], "{seen:?}");
+        assert_eq!(types(&seen), vec!["flush"], "{seen:?}");
         assert!(seen[0]["error"].is_string());
+        assert_eq!(
+            fx.registry
+                .get("a.md")
+                .map(|session| session.http_read_view().content),
+            Some("xy".to_string()),
+            "the close let go of text no record holds"
+        );
         assert_eq!(types(&drain(&mut clean_frames)), vec!["closed"]);
     }
 
@@ -8590,7 +8705,8 @@ mod tests {
             eprintln!("SKIPPED: this process writes into a 0o555 directory");
             return;
         }
-        assert_eq!(unwritten, vec!["a.md".to_string()]);
+        assert_eq!(unwritten.unwritten, vec!["a.md".to_string()]);
+        assert!(unwritten.kept.is_empty());
         assert!(
             record.is_file(),
             "the close recorded the text it could not write"
@@ -8603,7 +8719,11 @@ mod tests {
         } = fx;
         drop(registry);
         drop(workspace);
-        let refused = lib.unregister_workspace(&root, chan_workspace::UnsavedText::Refuse);
+        let refused = lib.unregister_workspace(
+            &root,
+            chan_workspace::UnsavedText::Refuse,
+            &crate::settle_recovery_records,
+        );
         assert!(
             matches!(
                 &refused,
@@ -8614,6 +8734,258 @@ mod tests {
         );
         assert!(record.is_file(), "the refused forget wiped the record");
         assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
+    /// A close writes every session's record before it writes any file, so a
+    /// write to the workspace that stalls cannot keep the text from its
+    /// record: the record write, held here at its gate, comes while the
+    /// file still holds what it held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_records_the_text_before_it_writes_the_file() {
+        let fx = Arc::new(fixture(&[("a.md", "hello")]));
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        handle.session().test_hold_next_record(RecordGate {
+            entered,
+            release: released,
+        });
+        let closing = {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move {
+                let _closed = fx
+                    .registry
+                    .close_all("shutdown", Some(&fx.workspace), &fx.self_writes)
+                    .await;
+            })
+        };
+        at_record.await.unwrap();
+        let on_disk = std::fs::read_to_string(fx.root.path().join("a.md")).unwrap();
+        release.send(()).unwrap();
+        closing.await.unwrap();
+        assert_eq!(
+            on_disk, "hello",
+            "the close wrote the file before it recorded the text"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.root.path().join("a.md")).unwrap(),
+            "helloY"
+        );
+    }
+
+    /// An edit pushed while a close writes or removes the session's record
+    /// (held here at its gate) is not let go by the close: the close writes
+    /// it to the file, records it, or keeps the session open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_pushed_during_a_close_is_written_recorded_or_kept() {
+        let fx = Arc::new(fixture(&[("a.md", "hello")]));
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .unwrap();
+        handle.session().persist_recovery(&fx.workspace).await;
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        handle.session().test_hold_next_record(RecordGate {
+            entered,
+            release: released,
+        });
+        let closing = {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move {
+                let _closed = fx
+                    .registry
+                    .close_all("shutdown", Some(&fx.workspace), &fx.self_writes)
+                    .await;
+            })
+        };
+        at_record.await.unwrap();
+        let pushed = handle.push(1, None, vec![update("c1", json!([6, [0, "Y"]]))]);
+        release.send(()).unwrap();
+        closing.await.unwrap();
+        let on_disk = std::fs::read_to_string(fx.root.path().join("a.md")).unwrap();
+        let recorded = std::fs::read(sidecar_record(&fx, "a.md"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|record| record["authority"].as_str().map(str::to_string));
+        let kept = fx
+            .registry
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        assert!(
+            pushed.is_err()
+                || on_disk == "helloXY"
+                || recorded.as_deref() == Some("helloXY")
+                || kept.as_deref() == Some("helloXY"),
+            "the edit was taken ({pushed:?}) and let go: the file holds {on_disk:?}, \
+             the record {recorded:?}, the registry {kept:?}"
+        );
+    }
+
+    /// A close keeps open a session whose text reached neither its file nor
+    /// its record (a read-only folder and a read-only record directory): the
+    /// session stays in its registry with its text and its attachment, hears
+    /// that the text is not written and no `closed`, and takes the next edit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&records).unwrap();
+        let root = fx.root.path().to_path_buf();
+        let mode = |dir: &std::path::Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        let _closed = fx
+            .registry
+            .close_all("shutdown", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        let kept = fx
+            .registry
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        let seen: Vec<String> = drain(&mut frames)
+            .iter()
+            .map(|frame| frame["type"].as_str().unwrap_or("?").to_string())
+            .collect();
+        let pushed = handle.push(1, None, vec![update("c1", json!([6, [0, "Z"]]))]);
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert_eq!(
+            kept.as_deref(),
+            Some("helloY"),
+            "the close let go of text it could neither write nor record"
+        );
+        assert!(!seen.iter().any(|kind| kind == "closed"), "{seen:?}");
+        assert!(
+            pushed.is_ok(),
+            "the kept session refused an edit: {pushed:?}"
+        );
+    }
+
+    /// A record write that fails leaves the record pending: the flusher's
+    /// next tick tries it again, and a close with no workspace to write a
+    /// record to keeps the session, whose text no record holds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_write_that_fails_leaves_the_record_pending() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let privileged = std::fs::write(records.join("probe"), b"").is_ok();
+        handle.session().persist_recovery(&fx.workspace).await;
+        let pending = handle.session().lock_state().recovery_pending;
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(pending, "a failed record write left the record settled");
+        let _closed = fx
+            .registry
+            .close_all("shutdown", None, &fx.self_writes)
+            .await;
+        assert!(
+            fx.registry.get("a.md").is_some(),
+            "the close let go of text no record holds"
+        );
+    }
+
+    /// A classic write's text is held by no record until the write that
+    /// follows records it: a close with no workspace to write a record to
+    /// keeps the session.
+    #[tokio::test]
+    async fn a_replaced_text_is_kept_by_a_close_until_a_record_holds_it() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle.session().apply_replace("$http", "replaced").unwrap();
+        let _closed = fx
+            .registry
+            .close_all("shutdown", None, &fx.self_writes)
+            .await;
+        assert_eq!(
+            fx.registry
+                .get("a.md")
+                .map(|session| session.http_read_view().content),
+            Some("replaced".to_string()),
+            "the close let go of text no record holds"
+        );
+    }
+
+    /// A forget refuses over the draft an open made of a gone file's record:
+    /// the draft holds text that is in no file, and a forget wipes the
+    /// drafts. With the text discarded the forget goes ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forget_refuses_over_the_draft_an_open_made_of_a_gone_files_record() {
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        assert_eq!(draft_names(&fx), vec!["recovered-a.md".to_string()]);
+        assert!(
+            !sidecar_record(&fx, "a.md").exists(),
+            "the open kept the record"
+        );
+        let lib = chan_workspace::Library::open_at(fx._cfg.path().join("config.toml")).unwrap();
+        let root = fx.root.path().to_path_buf();
+        let draft = fx.workspace.drafts_dir().join("recovered-a.md");
+        drop(restarted);
+        let Fixture {
+            workspace,
+            registry,
+            ..
+        } = fx;
+        drop(registry);
+        drop(workspace);
+        let refused = lib.unregister_workspace(
+            &root,
+            chan_workspace::UnsavedText::Refuse,
+            &crate::settle_recovery_records,
+        );
+        assert!(
+            refused.is_err() && draft.is_dir(),
+            "the forget over the draft answered {refused:?}"
+        );
+        assert!(
+            refused.unwrap_err().to_string().contains("recovered-a.md"),
+            "the refusal does not name the draft"
+        );
+        assert_eq!(lib.list_workspaces().len(), 1);
+        lib.unregister_workspace(
+            &root,
+            chan_workspace::UnsavedText::Discard,
+            &crate::settle_recovery_records,
+        )
+        .unwrap();
+        assert!(lib.list_workspaces().is_empty());
     }
 
     /// A record that fails one read for an I/O error (here, a mode that

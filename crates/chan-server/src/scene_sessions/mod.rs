@@ -57,8 +57,8 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 use crate::collab_sessions::{
-    keep_notices, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome,
-    RecoveryNotice, SessionConflict, SessionState,
+    keep_notices, ClosedSessions, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice,
+    MergeOutcome, RecoveryNotice, SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -806,19 +806,25 @@ impl SceneSession {
 
     /// Write or remove this session's record for its state now, under
     /// `record_lock` from the capture through the IO. The only place a
-    /// session's record is written or removed.
+    /// session's record is written or removed. A write or removal that fails
+    /// leaves `recovery_pending` set: the record does not hold the state, and
+    /// the flusher's next tick tries again.
     async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
         let _record = self.record_lock.lock().await;
         let record = self.record_capture();
         let workspace = Arc::clone(workspace);
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || match record {
+        let persisted = tokio::task::spawn_blocking(move || match record {
             Some(record) => recovery::store(&workspace, &record),
             None => recovery::remove(&workspace, RecoveryKind::Scene, &path),
         })
         .await
-        .map_err(|error| format!("scene recovery write task failed: {error}"))?
-        .map_err(|error| error.to_string())
+        .map_err(|error| format!("scene recovery write task failed: {error}"))
+        .and_then(|written| written.map_err(|error| error.to_string()));
+        if persisted.is_err() {
+            self.lock_state().recovery_pending = true;
+        }
+        persisted
     }
 
     /// The flusher tick's record write, under `record_lock` alone.
@@ -1006,6 +1012,9 @@ impl SceneSession {
             let frame = update_frame(st.version, applied);
             st.fan(&frame);
             st.mark_dirty();
+            // No record holds this scene until the write that follows
+            // records it: a close in between keeps the session.
+            st.recovery_pending = true;
         }
         Ok(())
     }
@@ -1405,6 +1414,11 @@ const CONFLICT_FLUSH_ERROR: &str =
 /// What `close_all` says of a session whose scene it could not write.
 const CLOSED_UNWRITTEN_ERROR: &str =
     "the drawing session closed before its scene was written to the file";
+
+/// What `close_all` says of a session it keeps open, its scene in neither
+/// its file nor its record.
+const KEPT_UNWRITTEN_ERROR: &str =
+    "the drawing is not written to the file and no recovery copy holds it; the session stays open";
 
 struct FlushJob {
     text: String,
@@ -1989,44 +2003,94 @@ impl SceneRegistry {
         });
     }
 
-    /// Registry-initiated teardown (storage reset, metadata import,
-    /// shutdown): flush what can be flushed, tell every attachment
-    /// `closed`, and drop all sessions. Pass the pre-swap workspace on
-    /// reset so dirty sessions land on disk first.
+    /// Registry-initiated teardown (storage reset, metadata import, removal,
+    /// shutdown): write every session's record, then flush what can be
+    /// flushed, tell every attachment `closed`, and drop the sessions. Pass
+    /// the pre-swap workspace on reset so dirty sessions land on disk first.
     ///
-    /// A session whose scene did not reach the file tells its attachments
-    /// so before `closed`; returns the paths of those sessions.
+    /// The records come first, every session's before any file is written,
+    /// so a write to the workspace that stalls or fails keeps no scene from
+    /// its record. A session whose scene did not reach the file tells its
+    /// attachments so before `closed`, and its record stays for the next
+    /// open. A session whose scene reached neither its file nor its record is
+    /// kept open in the registry, with its attachments, and told so. The
+    /// answer names both.
     pub async fn close_all(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
-    ) -> Vec<String> {
-        let sessions: Vec<Arc<SceneSession>> = {
-            let mut map = self.lock_sessions();
-            map.drain().map(|(_, s)| s).collect()
-        };
-        let mut unwritten = Vec::new();
+    ) -> ClosedSessions {
+        let sessions = self.sessions_snapshot();
+        if let Some(ws) = workspace {
+            record_each(&sessions, ws).await;
+        }
+        let mut closed = ClosedSessions::default();
         for session in sessions {
             let failures_before = session.lock_state().flush_failures;
-            if let Some(ws) = workspace {
-                session.lock_state().flush_now = true;
-                flush_session(&session, ws, self_writes).await;
-            }
+            let _io = session.io_lock.lock().await;
+            let recorded = flush_and_record(&session, workspace, self_writes).await;
             let mut st = session.lock_state();
-            if st.session_state.is_dirty() {
-                if st.flush_failures == failures_before {
-                    st.fan(&flush_error_frame(CLOSED_UNWRITTEN_ERROR));
-                }
-                unwritten.push(session.path.clone());
+            let unwritten = st.session_state.is_dirty();
+            let kept = unwritten && (!recorded || st.recovery_pending);
+            if unwritten && st.flush_failures == failures_before {
+                let error = if kept {
+                    KEPT_UNWRITTEN_ERROR
+                } else {
+                    CLOSED_UNWRITTEN_ERROR
+                };
+                st.fan(&flush_error_frame(error));
+            }
+            if kept {
+                closed.kept.push(session.path.clone());
+                continue;
+            }
+            if unwritten {
+                closed.unwritten.push(session.path.clone());
             }
             session.closed.store(true, Ordering::Relaxed);
             st.fan(&serialize(&ServerFrame::Closed { reason }));
             st.attaches.clear();
             st.cursors.clear();
+            drop(st);
+            let mut map = self.lock_sessions();
+            if map
+                .get(&session.path)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            {
+                map.remove(&session.path);
+            }
         }
-        unwritten.sort();
-        unwritten
+        closed.unwritten.sort();
+        closed.kept.sort();
+        closed
+    }
+
+    /// Write every session's record, then flush every session and write or
+    /// remove its record for the state the flush leaves, closing none, and
+    /// return the paths whose scene reached neither its file nor its record:
+    /// what a removal asks before it closes anything, as the document
+    /// registry's does.
+    pub(crate) async fn flush_and_record_all(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+    ) -> Vec<String> {
+        let sessions = self.sessions_snapshot();
+        if let Some(ws) = workspace {
+            record_each(&sessions, ws).await;
+        }
+        let mut unrecorded = Vec::new();
+        for session in sessions {
+            let _io = session.io_lock.lock().await;
+            let recorded = flush_and_record(&session, workspace, self_writes).await;
+            let st = session.lock_state();
+            if st.session_state.is_dirty() && (!recorded || st.recovery_pending) {
+                unrecorded.push(session.path.clone());
+            }
+        }
+        unrecorded.sort();
+        unrecorded
     }
 
     /// Flush every session now, closing none. Returns the paths whose scene
@@ -2126,6 +2190,40 @@ pub(crate) async fn flush_session(
         tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
     }
     durable
+}
+
+/// Write or remove each session's record for its state now, before any file
+/// is written. A failure is logged and leaves the record pending.
+async fn record_each(sessions: &[Arc<SceneSession>], workspace: &Arc<Workspace>) {
+    for session in sessions {
+        if let Err(error) = session.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
+        }
+    }
+}
+
+/// With `session.io_lock` held by the caller: flush the session to
+/// `workspace` now, then write or remove its record for the state that
+/// leaves, and answer whether that record write held. With no workspace
+/// nothing is written, and `recovery_pending` tells whether the last record
+/// write held the state.
+async fn flush_and_record(
+    session: &Arc<SceneSession>,
+    workspace: Option<&Arc<Workspace>>,
+    self_writes: &SelfWrites,
+) -> bool {
+    let Some(workspace) = workspace else {
+        return true;
+    };
+    session.lock_state().flush_now = true;
+    flush_session_locked(session, workspace, self_writes).await;
+    match session.persist_record(workspace).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
+            false
+        }
+    }
 }
 
 async fn flush_session_locked(
@@ -5205,13 +5303,15 @@ mod tests {
             seen[0]["error"], CLOSED_UNWRITTEN_ERROR,
             "the error is the flush's own"
         );
-        assert_eq!(unwritten, vec!["b.excalidraw".to_string()]);
+        assert_eq!(unwritten.unwritten, vec!["b.excalidraw".to_string()]);
     }
 
-    /// A shutdown that finds the workspace cell gone flushes nothing; a
-    /// drawing holding changes the file lacks says so before `closed`.
+    /// A shutdown that finds the workspace cell gone flushes nothing and
+    /// writes no record: a drawing whose last change reached neither its
+    /// file nor its record says so and is kept, not closed; a clean one
+    /// closes.
     #[tokio::test]
-    async fn a_close_with_no_workspace_tells_of_an_unwritten_scene_before_closed() {
+    async fn a_close_with_no_workspace_keeps_a_scene_that_reached_no_record() {
         let seed = body(json!([]));
         let fx = fixture(&[("a.excalidraw", &seed), ("b.excalidraw", &seed)]);
         let (dirty, mut dirty_frames) = attach(&fx, "a.excalidraw", "w1").await;
@@ -5220,15 +5320,80 @@ mod tests {
         drain(&mut clean_frames);
         dirty.push(vec![elem("x", 1, 5, "a1")], None, None).unwrap();
         drain(&mut dirty_frames);
-        let unwritten = fx
+        let _closed = fx
             .registry
             .close_all("shutdown", None, &fx.self_writes)
             .await;
-        assert_eq!(unwritten, vec!["a.excalidraw".to_string()]);
         let seen = drain(&mut dirty_frames);
-        assert_eq!(types(&seen), vec!["flush", "closed"], "{seen:?}");
+        assert_eq!(types(&seen), vec!["flush"], "{seen:?}");
         assert!(seen[0]["error"].is_string());
+        assert!(
+            fx.registry
+                .get("a.excalidraw")
+                .is_some_and(|session| Scene::parse(&session.authority_view().0)
+                    .unwrap()
+                    .element("x")
+                    .is_some()),
+            "the close let go of a drawing no record holds"
+        );
         assert_eq!(types(&drain(&mut clean_frames)), vec!["closed"]);
+    }
+
+    /// A close keeps open a drawing whose change reached neither its file
+    /// nor its record (a read-only folder and a read-only record
+    /// directory): the session stays in its registry with the change and its
+    /// attachment, hears no `closed`, and takes the next change.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_keeps_a_drawing_that_reached_neither_its_file_nor_its_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let seed = body(json!([]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let (handle, mut frames) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut frames);
+        handle
+            .push(vec![elem("x", 1, 5, "a1")], None, None)
+            .unwrap();
+        let records = fx.workspace.paths().editor_sessions.join("v1/scenes");
+        std::fs::create_dir_all(&records).unwrap();
+        let root = fx.root.path().to_path_buf();
+        let mode = |dir: &std::path::Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        let _closed = fx
+            .registry
+            .close_all("shutdown", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        let kept = fx.registry.get("b.excalidraw").is_some_and(|session| {
+            Scene::parse(&session.authority_view().0)
+                .unwrap()
+                .element("x")
+                .is_some()
+        });
+        let seen: Vec<String> = drain(&mut frames)
+            .iter()
+            .map(|frame| frame["type"].as_str().unwrap_or("?").to_string())
+            .collect();
+        let pushed = handle.push(vec![elem("y", 1, 6, "a2")], None, None);
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            kept,
+            "the close let go of a drawing it could neither write nor record"
+        );
+        assert!(!seen.iter().any(|kind| kind == "closed"), "{seen:?}");
+        assert!(
+            pushed.is_ok(),
+            "the kept drawing refused a change: {pushed:?}"
+        );
     }
 
     #[tokio::test]

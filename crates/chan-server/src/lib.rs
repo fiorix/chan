@@ -136,6 +136,7 @@ pub use devserver::{
     WORKSPACE_MOUNT_TIMEOUT,
 };
 pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
+pub use doc_sessions::recovery::settle_recovery_records;
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};
 pub use extensions::{ExtensionRuntime, EXTENSION_HANDSHAKE_MARKER};
 pub use mcp_bridge::run_stdio_proxy as run_mcp_stdio_proxy;
@@ -145,6 +146,7 @@ pub use preferences::{
     TerminalColorMode, TerminalColorPrefs, TerminalContrast, TerminalCustomColors, ThemeChoice,
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
 };
+pub use routes::{answers_unsaved_text, removal_refusal_sentence};
 pub use routes::{build_fs_graph, FsGraphResponse, FsGraphScope};
 /// Build identity for the process. chan-server is a library, so the id belongs
 /// to the binary that links it: that binary's build script stamps it and
@@ -1747,6 +1749,10 @@ impl chan_library::TenantBuilder for PhoneRouteBuilder {
             "local terminals are unavailable on mobile".into(),
         ))
     }
+
+    fn settle_recovery_records(&self, store: &chan_workspace::SidecarStore) {
+        settle_recovery_records(store);
+    }
 }
 
 /// Build workspace tenants over one process-owned extension runtime. The
@@ -1958,6 +1964,10 @@ impl chan_library::TenantBuilder for RouteLayer {
         self.config_watch.add(&artifacts.state);
         Ok(into_tenant_artifacts(artifacts))
     }
+
+    fn settle_recovery_records(&self, store: &chan_workspace::SidecarStore) {
+        settle_recovery_records(store);
+    }
 }
 
 /// Reduce a route-layer `AppArtifacts` to the host-facing `TenantArtifacts`:
@@ -1990,7 +2000,10 @@ fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
     // The SAME broadcast channel the `/ws` pump forwards, so the host can send a
     // targeted window_command teardown frame to a window's socket.
     let events_tx = state.events_tx.clone();
-    let cell: Arc<dyn chan_library::WorkspaceCellHandle> = Arc::new(CellHandle(workspace_cell));
+    let cell: Arc<dyn chan_library::WorkspaceCellHandle> = Arc::new(CellHandle {
+        cell: workspace_cell,
+        state: Arc::downgrade(&state),
+    });
     chan_library::TenantArtifacts {
         app,
         token,
@@ -2033,12 +2046,18 @@ fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
 /// long as its drain, its operation and its reopen take. The host calls
 /// `workspace` and `cancel_reindex` from runtime workers and under its
 /// routing map's read guard, so neither waits for the cell.
-struct CellHandle(Arc<RwLock<Option<WorkspaceCell>>>);
+///
+/// It reaches the tenant's editors through `state`, weakly: the host keeps
+/// the app state alive through the tenant's keepalive, not through this.
+struct CellHandle {
+    cell: Arc<RwLock<Option<WorkspaceCell>>>,
+    state: Weak<AppState>,
+}
 
 impl chan_library::WorkspaceCellHandle for CellHandle {
     /// None beside a held cell, as for a cell that holds no workspace.
     fn workspace(&self) -> Option<Arc<Workspace>> {
-        let cell = self.0.try_read().ok()?;
+        let cell = self.cell.try_read().ok()?;
         Some(cell.as_ref()?.workspace.clone())
     }
 
@@ -2046,15 +2065,24 @@ impl chan_library::WorkspaceCellHandle for CellHandle {
     /// `clear`, which waits for the cell and cancels the indexer it then
     /// holds.
     fn cancel_reindex(&self) {
-        if let Ok(cell) = self.0.try_read() {
+        if let Ok(cell) = self.cell.try_read() {
             if let Some(cell) = cell.as_ref() {
                 cell.indexer.cancel();
             }
         }
     }
 
+    /// Waits for a cell a reset or an import holds, within the host's bound.
+    fn hold_editors_for_removal(&self) -> Result<chan_library::EditorHold, Vec<String>> {
+        match self.state.upgrade() {
+            Some(state) => crate::routes::hold_editors_for_removal(state)
+                .map(|freeze| Box::new(freeze) as chan_library::EditorHold),
+            None => Ok(Box::new(())),
+        }
+    }
+
     fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
-        let cell = self.0.write().ok()?.take()?;
+        let cell = self.cell.write().ok()?.take()?;
         let WorkspaceCell {
             workspace,
             watch_handle,
@@ -2743,7 +2771,10 @@ mod reindex_cancel_at_shutdown_tests {
         use crate::doc_sessions::held_cell;
         use chan_library::WorkspaceCellHandle;
         let (_dirs, cell, _indexer) = bound_cell();
-        let handle = Arc::new(CellHandle(Arc::clone(&cell)));
+        let handle = Arc::new(CellHandle {
+            cell: Arc::clone(&cell),
+            state: Weak::new(),
+        });
         let look = || {
             let looking = Arc::clone(&handle);
             answered_on_a_thread(move || looking.workspace().is_some())
@@ -2792,8 +2823,14 @@ mod reindex_cancel_at_shutdown_tests {
         use chan_library::WorkspaceCellHandle;
         let (_dirs, cell, indexer) = bound_cell();
         let (_control_dirs, free_cell, _free_indexer) = bound_cell();
-        let handle = Arc::new(CellHandle(Arc::clone(&cell)));
-        let free_handle = Arc::new(CellHandle(free_cell));
+        let handle = Arc::new(CellHandle {
+            cell: Arc::clone(&cell),
+            state: Weak::new(),
+        });
+        let free_handle = Arc::new(CellHandle {
+            cell: free_cell,
+            state: Weak::new(),
+        });
         let cancel = |handle: &Arc<CellHandle>| {
             let cancelling = Arc::clone(handle);
             answered_on_a_thread(move || cancelling.cancel_reindex())

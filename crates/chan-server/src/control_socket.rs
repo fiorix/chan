@@ -2181,14 +2181,15 @@ async fn handle_unserve(
                             chan_library::WORKSPACE_STILL_RELEASING
                         ),
                     },
-                    // The removal's wipe refused over the recovery store.
+                    // The removal's wipe refused over the recovery store or
+                    // the drafts.
                     Ok(Err(chan_library::Error::Core(
                         error @ chan_workspace::ChanError::UnsavedRecoveryText { .. },
                     ))) => ControlResponse::Error {
                         message: format!(
                             "{doing} {}: {}",
                             path.display(),
-                            crate::routes::held_records_sentence(&error, Some(path))
+                            crate::routes::held_records_sentence(&error, &[], Some(path))
                         ),
                     },
                     Ok(Err(e)) => ControlResponse::Error {

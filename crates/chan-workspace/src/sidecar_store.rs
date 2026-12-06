@@ -35,17 +35,19 @@ pub const RECOVERY_RECORDS: &str = "v1";
 pub const RECOVERY_SET_ASIDE: &str = "unusable";
 
 /// Refuse a wipe of the editor recovery store at `dir` while it holds any
-/// record, in use or set aside, or any part of it cannot be read:
-/// [`ChanError::UnsavedRecoveryText`], naming what was found, relative to
-/// `dir`. A record holds text that may be in no file, and this looks only at
-/// where records are, never at what one holds, so whatever the editor can or
-/// cannot read of a record keeps it. A store that does not exist holds
+/// record, in use or set aside, or any part of it cannot be read, and, with
+/// `drafts`, while that drafts directory holds a draft or cannot be read:
+/// [`ChanError::UnsavedRecoveryText`], naming what was found, the records
+/// relative to `dir` and the drafts by name. A record and a draft hold text
+/// that may be in no file, and this looks only at where they are, never at
+/// what one holds, so whatever the editor can or cannot read of a record
+/// keeps it. A store or a drafts directory that does not exist holds
 /// nothing.
-pub fn refuse_over_recovery_records(dir: &Path) -> Result<()> {
+pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
     match SidecarStore::open_existing(dir.to_path_buf()) {
-        Ok(None) => return Ok(()),
+        Ok(None) => {}
         Ok(Some(store)) => {
             for held in [RECOVERY_RECORDS, RECOVERY_SET_ASIDE] {
                 match store.list(held) {
@@ -65,7 +67,8 @@ pub fn refuse_over_recovery_records(dir: &Path) -> Result<()> {
             unreadable.push("./".to_string());
         }
     }
-    if records.is_empty() && unreadable.is_empty() {
+    let held_drafts = drafts.map(list_drafts).unwrap_or_default();
+    if records.is_empty() && unreadable.is_empty() && held_drafts.is_empty() {
         return Ok(());
     }
     records.sort();
@@ -74,7 +77,47 @@ pub fn refuse_over_recovery_records(dir: &Path) -> Result<()> {
         store: dir.to_path_buf(),
         records,
         unreadable,
+        drafts: held_drafts,
     })
+}
+
+/// The drafts in the drafts directory `dir`, by name, sorted: every
+/// directory in it, and every entry whose type cannot be read. A directory
+/// that cannot be listed, or whose listing skipped an entry it could not
+/// read, is named `./` among them. A file beside the drafts is no draft, and
+/// neither is a symlink, which no draft is.
+fn list_drafts(dir: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "a drafts directory cannot be listed");
+            return vec!["./".to_string()];
+        }
+    };
+    let mut drafts = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "a drafts directory entry cannot be read");
+                drafts.push("./".to_string());
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => drafts.push(name),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(draft = name, %error, "a drafts directory entry cannot be looked at");
+                drafts.push(name);
+            }
+        }
+    }
+    drafts.sort();
+    drafts.dedup();
+    drafts
 }
 
 /// Records under one directory of a workspace's sidecar. Paths are relative

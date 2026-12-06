@@ -60,6 +60,14 @@ pub const WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// chan home, and a teardown held on a root that stopped answering looks
 /// for as long as the root does not answer.
 const WORKSPACE_LATE_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a removal waits for each of its blocking hops that may ask the
+/// workspace's own filesystem: the hold of a mounted workspace's editors,
+/// whose flush writes the workspace's files, and the unregister, which
+/// resolves the root the writer lock names. Past it the removal answers that
+/// the workspace is still releasing and leaves the hop to end by itself, so
+/// a root that stopped answering never holds a caller, an HTTP one
+/// included. Far above either hop's cost on a root that answers.
+const REMOVAL_HOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one health probe tick waits for the mounted roots to answer.
 /// The roots are checked at once, each on a thread of its own, so a root
 /// that has not answered by then holds up only its own row: the tick
@@ -1324,6 +1332,13 @@ impl PreparedWorkspaceRemoval<'_> {
 
         match &self.selected {
             Some(selected) => {
+                // Before anything closes, the mounted workspace's editors
+                // stop taking edits and write what they hold. Text that
+                // reached neither its file nor its record refuses the
+                // removal here, with every session open. The hold keeps the
+                // editors frozen through the close, so no edit enters a
+                // session between this look and its close.
+                let _editors = host.hold_editors_for_removal(selected).await?;
                 let named = CloseOf::Named(&selected.identity);
                 let runtime = match host.detach_runtime(&selected.prefix, force, named)? {
                     Detached::NotFound => {
@@ -1427,64 +1442,71 @@ impl PreparedWorkspaceRemoval<'_> {
             let mount_state = Arc::clone(&host.mount_state);
             let changed = Arc::clone(&host.library_change_notify);
             let unregistered = Arc::clone(&removing.unregistered);
+            let builder = Arc::clone(&host.builder);
             #[cfg(test)]
             let probe = host.removal_hop_probe.lock().unwrap().clone();
-            match host
-                .off_runtime(move || {
-                    let _permit = permit;
-                    // Let go before the claim on every path: here it is a
-                    // local of the body, which an early return drops ahead
-                    // of the captured claim, and the end of the body drops
-                    // it by name first.
-                    let outstanding = outstanding;
-                    #[cfg(test)]
-                    if let Some(probe) = probe {
-                        probe(RemovalHop::Unregister);
+            let hop = host.off_runtime(move || {
+                let _permit = permit;
+                // Let go before the claim on every path: here it is a
+                // local of the body, which an early return drops ahead
+                // of the captured claim, and the end of the body drops
+                // it by name first.
+                let outstanding = outstanding;
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe(RemovalHop::Unregister);
+                }
+                // The row the removal claimed, by what the claim
+                // captured of it: named again by a path, a root that
+                // resolves elsewhere since the registry was loaded
+                // finds another row or none.
+                let removed = unregister_claimed_row(&claim, &holder, unsaved, builder.as_ref())?;
+                // Found or not, the removal answers as if the workspace
+                // is gone, and an off recorded before this point, by the
+                // removal's close, by a removal refused at its permit or
+                // by another close, would name a path a devserver's start
+                // registers again. A failed unregister returns above and
+                // keeps the rows and the windows of a workspace still
+                // registered.
+                if let Some(overlay) = &overlay {
+                    overlay.forget_each(&spellings);
+                }
+                {
+                    let mut state = mount_state.lock().unwrap_or_else(|e| e.into_inner());
+                    for key in &keys {
+                        state.remove(key);
                     }
-                    // The row the removal claimed, by what the claim
-                    // captured of it: named again by a path, a root that
-                    // resolves elsewhere since the registry was loaded
-                    // finds another row or none.
-                    let removed = unregister_claimed_row(&claim, &holder, unsaved)?;
-                    // Found or not, the removal answers as if the workspace
-                    // is gone, and an off recorded before this point, by the
-                    // removal's close, by a removal refused at its permit or
-                    // by another close, would name a path a devserver's start
-                    // registers again. A failed unregister returns above and
-                    // keeps the rows and the windows of a workspace still
-                    // registered.
-                    if let Some(overlay) = &overlay {
-                        overlay.forget_each(&spellings);
+                    unregistered.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                changed.notify_waiters();
+                // FORGET is the only path that purges the window
+                // records: the workspace is gone for good, so its layout
+                // goes too. (OFF unmounts and leaves the records,
+                // filtered from the live feed until ON restores them.)
+                // The host is reached through its own handle, so the
+                // purge runs here whether or not the caller still
+                // waits; with no handle the caller purges once this has
+                // answered.
+                let purged = match weak_host.as_ref().and_then(Weak::upgrade) {
+                    Some(host) => {
+                        host.discard_windows_at(&window_keys);
+                        true
                     }
-                    {
-                        let mut state = mount_state.lock().unwrap_or_else(|e| e.into_inner());
-                        for key in &keys {
-                            state.remove(key);
-                        }
-                        unregistered.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    changed.notify_waiters();
-                    // FORGET is the only path that purges the window
-                    // records: the workspace is gone for good, so its layout
-                    // goes too. (OFF unmounts and leaves the records,
-                    // filtered from the live feed until ON restores them.)
-                    // The host is reached through its own handle, so the
-                    // purge runs here whether or not the caller still
-                    // waits; with no handle the caller purges once this has
-                    // answered.
-                    let purged = match weak_host.as_ref().and_then(Weak::upgrade) {
-                        Some(host) => {
-                            host.discard_windows_at(&window_keys);
-                            true
-                        }
-                        None => false,
-                    };
-                    drop(outstanding);
-                    drop(claim);
-                    Ok::<_, ChanError>((removed, purged))
-                })
-                .await
-            {
+                    None => false,
+                };
+                drop(outstanding);
+                drop(claim);
+                Ok::<_, ChanError>((removed, purged))
+            });
+            // An unregister that does not answer, its root's filesystem
+            // holding a call it makes, is left to end by itself: the
+            // removal answers that the workspace is still releasing, as a
+            // caller that left does, and the row reads those words until the
+            // hop ends.
+            let Ok(hop) = tokio::time::timeout(host.removal_hop_budget(), hop).await else {
+                return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
+            };
+            match hop {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(error)) => {
                     let error = Error::from(error);
@@ -5955,6 +5977,55 @@ impl WorkspaceHost {
         WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
     }
 
+    /// How long a removal waits for each of its blocking hops that may ask
+    /// the workspace's filesystem (`REMOVAL_HOP_TIMEOUT`).
+    fn removal_hop_budget(&self) -> Duration {
+        REMOVAL_HOP_TIMEOUT
+    }
+
+    /// The hold a removal keeps on the editors of the workspace it named
+    /// mounted, before it closes it
+    /// ([`WorkspaceCellHandle::hold_editors_for_removal`]), taken on the
+    /// blocking pool within the removal's hop budget. The text it found in
+    /// neither its file nor its record is [`Error::UnwrittenText`], with
+    /// nothing closed. A mount gone from its prefix, or a hold that does not
+    /// answer within the budget, as on a root that stopped answering, is
+    /// [`ChanError::WorkspaceAlreadyOpen`], also with nothing closed; a hold
+    /// that answers later thaws the editors as it ends.
+    async fn hold_editors_for_removal(
+        &self,
+        selected: &SelectedRuntime,
+    ) -> Result<crate::tenant::EditorHold, Error> {
+        let prefix = sanitize_prefix(&selected.prefix).map_err(Error::Config)?;
+        let cell = {
+            let workspaces = self
+                .workspaces
+                .read()
+                .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
+            workspaces
+                .get(&prefix)
+                .filter(|runtime| {
+                    runtime.holds_workspace
+                        && Arc::ptr_eq(&runtime.mount_identity, &selected.identity)
+                })
+                .map(|runtime| Arc::clone(&runtime.artifacts.cell))
+        };
+        let Some(cell) = cell else {
+            return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
+        };
+        let held = tokio::time::timeout(
+            self.removal_hop_budget(),
+            self.off_runtime(move || cell.hold_editors_for_removal()),
+        )
+        .await;
+        match held {
+            Err(_) => Err(Error::Core(ChanError::WorkspaceAlreadyOpen)),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(Err(paths))) => Err(Error::UnwrittenText { paths }),
+            Ok(Ok(Ok(hold))) => Ok(hold),
+        }
+    }
+
     /// Set the time a teardown's blocking hop is awaited, for a test that
     /// holds a teardown past it. Dispatched teardowns keep their captured
     /// budget, so restoring the production budget affects only later ones.
@@ -7318,15 +7389,19 @@ fn registered_workspace_paths(
 
 /// The unregister of the row a removal claimed, which must run off the
 /// runtime thread: it canonicalizes `holder`, the key the removal goes by,
-/// as the writer lock's holder, and resets the row's metadata on disk.
+/// as the writer lock's holder, and resets the row's metadata on disk. The
+/// route layer's `builder` settles the row's recovery records first.
 fn unregister_claimed_row(
     claim: &WorkspaceClaim,
     holder: &Path,
     unsaved: UnsavedText,
+    builder: &dyn TenantBuilder,
 ) -> chan_workspace::Result<bool> {
     #[cfg(test)]
     observe_canonicalization("unregister_workspace_row");
-    claim.unregister(holder, unsaved)
+    claim.unregister(holder, unsaved, &|store| {
+        builder.settle_recovery_records(store)
+    })
 }
 
 /// Window records rooted at the workspace a removal holds, matched by the

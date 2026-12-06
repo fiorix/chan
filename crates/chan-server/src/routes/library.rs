@@ -2919,7 +2919,10 @@ async fn handle_remove_workspace(
             workspace_still_releasing()
         }
         Err(crate::Error::Core(error @ chan_workspace::ChanError::UnsavedRecoveryText { .. })) => {
-            crate::routes::held_records_refusal(&error, Some(&root))
+            crate::routes::held_records_refusal(&error, &[], Some(&root))
+        }
+        Err(error @ crate::Error::UnwrittenText { .. }) => {
+            crate::routes::unwritten_text_refusal(&error)
         }
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -8737,7 +8740,11 @@ mod refusal_envelopes {
             assert!(futures::poll!(&mut request).is_pending());
             assert!(host
                 .library()
-                .unregister_workspace(dir.path(), chan_workspace::UnsavedText::Refuse)
+                .unregister_workspace(
+                    dir.path(),
+                    chan_workspace::UnsavedText::Refuse,
+                    &crate::settle_recovery_records
+                )
                 .unwrap());
             release.send(()).unwrap();
             blocker.await.unwrap();

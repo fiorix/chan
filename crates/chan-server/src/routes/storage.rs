@@ -113,6 +113,10 @@ enum ResetError {
     /// beside them, the drafts the refusal's reopen keeps the text of a gone
     /// file in.
     Unwritten(Unsettled, Vec<KeptDraft>),
+    /// The guard at the wipe refused over records that reached the store
+    /// after the scan, or that the scan could not see; beside it, the drafts
+    /// the refusal's reopen keeps the text of a gone file in.
+    Held(Box<chan_workspace::ChanError>, Vec<KeptDraft>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
@@ -145,6 +149,9 @@ fn err_from_reset(e: &ResetError) -> Response {
             UNSETTLED_WHY,
             "an Everything reset would wipe its recovery copy, so nothing was reset",
         ),
+        ResetError::Held(error, drafts) => {
+            super::metadata::held_records_refusal(error, drafts, None)
+        }
         ResetError::Core(c) => err_from(c),
         ResetError::Poisoned(what) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -355,9 +362,26 @@ fn perform_reset_with(
         // answer: a reset that was done answers success over the workspace
         // it reopened.
         (Err(error), _) if releasing && lock_still_held(&error) => Err(ResetError::Busy),
-        (Err(error), _) | (Ok(_), Some(error)) => Err(ResetError::Core(error)),
+        (Err(error), _) => Err(refused_at_wipe(state, error)),
+        (Ok(_), Some(error)) => Err(ResetError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
+}
+
+/// The error of a reset chan-workspace refused. A refusal of the guard at
+/// the wipe names, as the scan's refusal does, the drafts the reopen that
+/// followed it keeps the text of a refused record whose file is gone in.
+fn refused_at_wipe(state: &AppState, error: chan_workspace::ChanError) -> ResetError {
+    let paths = match &error {
+        chan_workspace::ChanError::UnsavedRecoveryText {
+            records,
+            unreadable,
+            ..
+        } => crate::doc_sessions::recovery::held_paths(records, unreadable),
+        _ => return ResetError::Core(error),
+    };
+    let drafts = kept_drafts(state, &paths);
+    ResetError::Held(Box::new(error), drafts)
 }
 
 /// The drafts the registries' notices say hold the text of `paths`, whose
@@ -1994,6 +2018,143 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// A workspace-mode reset closes every session, and keeps open one whose
+    /// text reached neither its file nor its record (a read-only folder and a
+    /// read-only record directory): that session stays in its registry with
+    /// its text, hears no `closed`, and takes the next edit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_reset_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let mut frames = doc.take_frames();
+        let update = |at: u64, text: &str| crate::doc_sessions::changes::UpdateJson {
+            client_id: "c1".into(),
+            changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
+        };
+        doc.push(0, None, vec![update(3, "Y")]).unwrap();
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        drop(workspace);
+        let root = state.workspace_root.clone();
+        let mode = |dir: &std::path::Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        let (status, body) = reset(&state, ResetModeView::Workspace).await;
+        let kept = state
+            .doc_sessions
+            .get("live.md")
+            .map(|session| session.http_read_view().content);
+        let closed = std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
+        });
+        let pushed = doc.push(1, None, vec![update(4, "Z")]);
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert_eq!(
+            (kept.as_deref(), closed, pushed.is_ok()),
+            (Some("oneY"), false, true),
+            "(the kept text, closed, the next edit taken) after {status}: {body}"
+        );
+    }
+
+    /// A reset whose guard at the wipe refuses over a record that reached
+    /// the store after its scan, for a file that is gone, names the draft its
+    /// reopen keeps that text in, as its scan's refusal does: the 409 says
+    /// where the text is now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_refused_at_its_wipe_names_the_draft_its_reopen_made() {
+        struct BesideALateRecord;
+        impl ResetWorkspaceOps for BesideALateRecord {
+            fn reset_workspace(
+                &self,
+                state: &AppState,
+                mode: ResetMode,
+            ) -> chan_workspace::Result<ResetReport> {
+                use crate::doc_sessions::recovery::{
+                    RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord,
+                    RecoveryState,
+                };
+                let store = state
+                    .library
+                    .workspace_paths_for(&state.workspace_root)
+                    .unwrap()
+                    .editor_sessions;
+                let record = RecoveryRecord::new(
+                    RecoveryKind::Document,
+                    "gone.md".into(),
+                    RecoveryAuthority {
+                        content: "late text".into(),
+                        version: 1,
+                        write_budget: 1024,
+                        flushed_mtime_ns: None,
+                    },
+                    RecoveryBaseline {
+                        content: String::new(),
+                        content_hash: crate::disk_echo::content_hash(""),
+                        mtime_ns: None,
+                        authority_version: 0,
+                    },
+                    RecoveryState::Dirty,
+                );
+                let at = store.join("v1/documents/gone.md.json");
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
+                state.library.reset_workspace(&state.workspace_root, mode)
+            }
+
+            fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+                state.library.open_workspace(&state.workspace_root)
+            }
+        }
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let refused = {
+            let state = state.clone();
+            run_blocking("reset", move || {
+                perform_reset_with(&state, ResetMode::Everything, &BesideALateRecord)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the reset task did not return"))
+        };
+        let error = refused.expect_err("the guard at the wipe refuses over the late record");
+        let response = err_from_reset(&error);
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["drafts"],
+            serde_json::json!([{ "path": "gone.md", "draft": "recovered-gone.md" }]),
+            "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|sentence| sentence.contains("recovered-gone.md")),
+            "{body}"
+        );
+    }
+
     /// Leave `changes` to `path` confirmed and recorded but not written, as a
     /// process that ended before its flush leaves them: a record no session
     /// of `state` holds.
@@ -2121,8 +2282,11 @@ mod tests {
 
     /// A record the reset cannot read for an I/O error (a mode that refuses
     /// the read) may hold text no file does: an Everything reset refuses,
-    /// naming its path, sets nothing aside and wipes nothing. Once the record
-    /// can be read, the reset loads it, writes its text and goes ahead.
+    /// naming its path, where the record is and that its permissions need
+    /// fixing, sets nothing aside and wipes nothing, and its own scan
+    /// refuses before it closes anything: a session open on another file and
+    /// a terminal are still open. Once the record can be read, the reset
+    /// loads it, writes its text and goes ahead.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_everything_reset_refuses_over_a_record_it_cannot_read() {
@@ -2136,6 +2300,18 @@ mod tests {
             .unwrap();
         leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
         let record = record_of(&state, "a.md");
+        let open = {
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("b.md", "other").unwrap();
+            let mut tab = state
+                .doc_sessions
+                .attach(&workspace, "b.md", "window", None)
+                .await
+                .unwrap();
+            let _frames = tab.take_frames();
+            Arc::clone(tab.session())
+        };
+        let terminal = terminal(&state);
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
         let privileged = std::fs::read(&record).is_ok();
         let (status, body) = reset(&state, ResetModeView::Everything).await;
@@ -2163,6 +2339,26 @@ mod tests {
                 true
             ),
             "{body}"
+        );
+        let sentence = body["error"].as_str().unwrap_or_default();
+        assert!(
+            sentence.contains(record.to_str().unwrap()) && sentence.contains("permissions"),
+            "the refusal does not say where the record is or what clears it: {sentence}"
+        );
+        assert!(
+            state
+                .doc_sessions
+                .get("b.md")
+                .is_some_and(|session| Arc::ptr_eq(&session, &open)),
+            "the refusal closed the session open on another file: {body}"
+        );
+        assert!(
+            state
+                .terminal_sessions
+                .roster()
+                .iter()
+                .any(|entry| entry.id == terminal.id()),
+            "the refusal closed the terminal: {body}"
         );
 
         let (status, body) = reset(&state, ResetModeView::Everything).await;

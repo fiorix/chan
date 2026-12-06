@@ -78,13 +78,17 @@ fn remove_from_registry(
     let metadata = row
         .map(|row| lib.workspace_paths_for_row(row))
         .or_else(|| lib.workspace_paths_for(path));
+    // chan-server owns the records' format: it sweeps, under the writer
+    // lock, the records an older release left that hold nothing a file
+    // lacks, before the guard looks.
+    let settle = &chan_server::settle_recovery_records;
     let removed = match row {
-        Some(row) => lib.unregister_workspace_row(&row.root_path, &row.root_path, unsaved),
-        None => lib.unregister_workspace(path, unsaved),
+        Some(row) => lib.unregister_workspace_row(&row.root_path, &row.root_path, unsaved, settle),
+        None => lib.unregister_workspace(path, unsaved, settle),
     };
     let removed = match removed {
         Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
-            anyhow::bail!("{}", unsaved_refusal(path, &error))
+            anyhow::bail!("{}", unsaved_refusal(path, error))
         }
         removed => removed.with_context(|| format!("unregistering {}", path.display()))?,
     };
@@ -168,17 +172,14 @@ fn before_metadata_removal() {
     }
 }
 
-/// What a forget the editor recovery store's guard refused prints: the
-/// guard's words (the store, what it holds or could not read) and the two
-/// ways on.
-fn unsaved_refusal(path: &Path, error: &ChanError) -> String {
-    format!(
-        "refusing to forget {}: {error}. Open the workspace to save or resolve that text, or, \
-         if it is not needed, run `chan workspace forget --discard-unsaved {}` to forget the \
-         workspace and discard it",
-        path.display(),
-        path.display()
-    )
+/// What a forget the guard over the editor recovery store and the drafts
+/// refused prints: the guard's words (the store and the drafts, what they
+/// hold or could not read), what keeps or clears each, and the discard, as
+/// a host that refused the forget words them.
+fn unsaved_refusal(path: &Path, error: ChanError) -> String {
+    let words = chan_server::removal_refusal_sentence(&chan_server::Error::Core(error), path)
+        .unwrap_or_default();
+    format!("refusing to forget {}: {words}", path.display())
 }
 
 /// A typed path names its exact stored row when every `..` pops a plain directory.
@@ -826,6 +827,57 @@ mod tests {
             !paths.root.exists(),
             "the forget that discards kept the metadata"
         );
+    }
+
+    /// Records an older release left settled hold no text a file lacks: a
+    /// clean record and a skipped marker do not refuse the CLI's own forget,
+    /// which sweeps them before its guard looks.
+    #[test]
+    fn an_offline_forget_goes_ahead_over_records_an_older_release_left_settled() {
+        // The editor's 64-bit FNV-1a, the hash a record's baseline carries.
+        fn content_hash(text: &str) -> u64 {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        }
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let paths = lib.workspace_paths_for(root.path()).unwrap();
+        let documents = paths.editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&documents).unwrap();
+        let clean = serde_json::json!({
+            "format": 1,
+            "kind": "document",
+            "path": "a.md",
+            "authority": "hello",
+            "authority_version": 1,
+            "write_budget": 1024,
+            "flushed_mtime_ns": null,
+            "baseline": {
+                "content": "hello",
+                "content_hash": content_hash("hello"),
+                "mtime_ns": null,
+                "authority_version": 1
+            },
+            "lifecycle": { "state": "clean" }
+        });
+        std::fs::write(
+            documents.join("a.md.json"),
+            serde_json::to_vec(&clean).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            documents.join("b.md.json"),
+            br#"{"format":1,"kind":"document","path":"b.md","skipped":true}"#,
+        )
+        .unwrap();
+
+        let forgot = remove_from_registry(&lib, root.path(), None, UnsavedText::Refuse);
+        assert!(forgot.is_ok(), "{forgot:?}");
+        assert!(lib.list_workspaces().is_empty());
+        assert!(!paths.root.exists(), "the forget kept the metadata");
     }
 
     /// A record that reaches the recovery store after the forget's

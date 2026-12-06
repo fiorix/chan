@@ -1192,6 +1192,20 @@ pub fn workspace_paths_for_metadata_key(metadata_key: &str) -> WorkspacePaths {
     workspace_paths_for_metadata_key_in(&config_dir(), metadata_key)
 }
 
+/// A workspace metadata directory's editor recovery store.
+const EDITOR_SESSIONS: &str = "editor-sessions";
+/// A workspace metadata directory's drafts.
+const DRAFTS: &str = "Drafts";
+
+/// The drafts directory beside the editor recovery store `editor_sessions`,
+/// in the same workspace metadata directory.
+pub(crate) fn drafts_beside(editor_sessions: &Path) -> PathBuf {
+    editor_sessions
+        .parent()
+        .unwrap_or(editor_sessions)
+        .join(DRAFTS)
+}
+
 pub(crate) fn workspace_paths_for_metadata_key_in(
     chan_home: &Path,
     metadata_key: &str,
@@ -1201,8 +1215,8 @@ pub(crate) fn workspace_paths_for_metadata_key_in(
     WorkspacePaths {
         root: root.clone(),
         sessions: root.join("sessions"),
-        editor_sessions: root.join("editor-sessions"),
-        drafts: root.join("Drafts"),
+        editor_sessions: root.join(EDITOR_SESSIONS),
+        drafts: root.join(DRAFTS),
         drafts_trash: root.join("drafts-trash"),
         drafts_staging: root.join("drafts-staging"),
         index: root.join("index"),
