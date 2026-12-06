@@ -1000,10 +1000,12 @@ impl DocSession {
     }
 
     /// Commit `new_text` as a synthetic update under an already-held
-    /// state lock: log, fan, bump version. Leaves dirty/token handling
-    /// to the caller (the `$disk` and `$http` paths differ there).
+    /// state lock: log, fan, bump version. The update is one span per
+    /// changed line hunk, so a client's unconfirmed edit outside every
+    /// hunk maps exactly. Leaves dirty/token handling to the caller (the
+    /// `$disk` and `$http` paths differ there).
     fn replace_locked(&self, st: &mut DocState, client_id: &str, new_text: String) {
-        let cs = changes::replace_diff(&st.text, &new_text);
+        let cs = changes::line_hunk_diff(&st.text, &new_text);
         let cost = changeset_cost(&cs) + client_id.len();
         let entry = Arc::new(LoggedUpdate {
             client_id: client_id.to_string(),
@@ -3069,6 +3071,47 @@ mod tests {
         assert_eq!(st.baseline.content_hash, content_hash("local"));
         assert_eq!(st.baseline.mtime_ns, st.flushed_mtime_ns);
         assert_eq!(st.baseline.authority_version, st.version);
+    }
+
+    /// A whole-text replacement reaches the clients as one replaced span per
+    /// changed line hunk. The line between two changed lines is retained, so
+    /// a client's unconfirmed edit there maps exactly instead of being
+    /// consumed by one span over everything between the first and the last
+    /// difference. Both authors that replace whole text log it this way.
+    #[tokio::test]
+    async fn whole_text_replacements_log_one_span_per_line_hunk() {
+        let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+
+        ha.session()
+            .apply_replace("$http", "ONE\ntwo\nthreE\n")
+            .unwrap();
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1, "one update frame: {frames:?}");
+        assert_eq!(frames[0]["type"], "updates");
+        assert_eq!(frames[0]["version"], 0);
+        assert_eq!(frames[0]["updates"][0]["clientID"], "$http");
+        assert_eq!(
+            frames[0]["updates"][0]["changes"],
+            json!([[3, "ONE"], 9, [1, "E"], 1])
+        );
+        assert_eq!(ha.session().lock_state().version, 1);
+
+        assert!(flush_session(ha.session(), &fx.workspace, &fx.self_writes).await);
+        drain(&mut rx);
+        fx.external_write("a.md", "ONE\ntwo!\nthreE\nfour\n");
+        reconcile_session(ha.session(), &fx.workspace).await;
+        assert_eq!(ha.session().authority_view().0, "ONE\ntwo!\nthreE\nfour\n");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1, "one update frame: {frames:?}");
+        assert_eq!(frames[0]["version"], 1);
+        assert_eq!(frames[0]["updates"][0]["clientID"], "$disk");
+        assert_eq!(
+            frames[0]["updates"][0]["changes"],
+            json!([7, [0, "!"], 7, [0, "four", ""]])
+        );
+        assert_eq!(ha.session().lock_state().version, 2);
     }
 
     #[tokio::test]

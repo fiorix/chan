@@ -2792,7 +2792,7 @@ async fn write_via_session(
         Ok(outcome) => outcome,
         Err(e) => {
             // DocTooLarge is the only reachable variant here:
-            // replace_diff trims on char boundaries and spans the
+            // line_hunk_diff cuts on char boundaries and spans the
             // document exactly.
             return err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string());
         }
