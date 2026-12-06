@@ -26,13 +26,20 @@ tear down is reported on stderr and treated as closed. If the host
 answers that the workspace is still releasing, close prints that
 answer, leaves the workspace registered and exits 75.
 
+A host, or a dedicated `chan serve`, refuses to close a workspace whose
+open editors hold text that reached neither its file nor chan's
+recovery copy (a read-only folder and chan home, a full disk): nothing
+is closed, the editors stay open, and the command prints the refusal
+and exits 1. Fix what stops the writes and close again.
+
 Closing keeps the workspace registered, so `chan serve` brings it back
 with its metadata intact. When you are done with a workspace on this
 machine, `chan workspace forget` runs this same teardown and then also
 drops the registry entry and chan's metadata for it.
 
 `chan close --forget PATH` is the short spelling of `chan workspace
-forget PATH`, including --on and the live-terminal refusal.
+forget PATH`, including --on, the live-terminal refusal and the refusal
+over recovery copies and drafts, which --discard-unsaved overrides.
 
 With --on TARGET the same verb reaches a workspace on a REGISTERED
 remote devserver through the desktop app: TARGET is the devserver's
@@ -99,15 +106,22 @@ or desktop host the removal is also pushed into that host's own
 library, so the workspace stops coming back on the Computers screen
 after a restart.
 
-A forget refuses while chan's recovery copies of unsaved editor text
-remain for the workspace, wherever it runs: the host's removal, after
-it has closed the workspace, and the CLI's own. The refusal names the
-recovery store and what it holds, and the workspace stays registered
-and closed. Open the workspace to save or resolve that text, then
-forget it again. When it cannot be opened (its folder gone or out of
-reach) and that text is not needed, --discard-unsaved forgets it
-anyway and discards that text, on the desktop handoff and a host's
-control socket too. --on does not take it.
+A forget refuses while chan's recovery copies of unsaved editor text,
+or drafts that hold text, remain for the workspace, wherever it runs:
+the host's removal, after it has closed the workspace, and the CLI's
+own. A draft holds text that is in no file, so a forget would lose it.
+The refusal names the recovery store, the drafts and what clears each,
+and the workspace stays registered and closed. Open the workspace to
+save or resolve that text, and save each draft as a file or delete it,
+then forget it again. When it cannot be opened (its folder gone or out
+of reach) and that text is not needed, --discard-unsaved forgets it
+anyway and deletes those recovery copies and drafts, on the desktop
+handoff and a host's control socket too. --on does not take it.
+
+A host also refuses, before it closes anything, while the workspace's
+open editors hold text that reached neither its file nor a recovery
+copy (a read-only folder and chan home, a full disk). --discard-unsaved
+goes ahead over that text too, and it is lost.
 
 A holder that refuses teardown because live terminals would die also
 stops the registry removal: close the terminals first. So does a host
@@ -167,7 +181,7 @@ Forget a workspace on a registered remote devserver (label `lab`):
   # forgot: /srv/notes on lab. The files on that machine are untouched.
 
 Forget a workspace whose folder is gone, discarding chan's recovery
-copies of text that was never saved:
+copies and drafts of text that was never saved:
   chan workspace forget --discard-unsaved ~/old-notes
   # unregistered: /home/you/old-notes
 
@@ -182,13 +196,14 @@ Forgetting is not reversible. It deletes chan's metadata for the
 workspace -- search index, graph database, trash, saved layouts -- and
 a later `chan serve` on the same path starts from empty metadata. Your
 files are untouched either way. With --discard-unsaved it also deletes
-chan's recovery copies of editor text that never reached its file.
+chan's recovery copies of editor text that never reached its file, and
+the workspace's drafts, whose text is in no file.
 
 CAVEATS:
 The live-terminal refusal stops the registry removal too: a host that
 refuses teardown leaves the workspace registered, and the command exits
 nonzero. So does the refusal over unsaved text, which names the
-recovery store's directory and the records in it.
+recovery store's directory, the records in it and the drafts.
 
 A host that answers "workspace is still releasing; retry" has forgotten
 nothing, so the workspace stays registered here as well. That exit is

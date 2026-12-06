@@ -253,11 +253,19 @@ async fn cmd_close(
             return Err(CloseStillReleasing(answer).into());
         }
         Ok(UnserveOutcome::DevserverFailure { reason }) => anyhow::bail!("{reason}"),
-        // The host refused the removal over unsaved text, and its own words
-        // say what keeps or clears that text: the forget stops here, with
-        // nothing of its own to remove.
+        // The host refused over unsaved text, and its own words say what
+        // keeps or clears that text: the close or the forget stops here,
+        // with nothing of its own to remove.
         Ok(UnserveOutcome::UnsavedText { answer }) => {
-            anyhow::bail!("refusing to forget {}: {answer}", path.display())
+            anyhow::bail!("{}", unsaved_text_refusal(&path, remove, &answer))
+        }
+        Ok(UnserveOutcome::DesktopUnanswered) => {
+            anyhow::bail!(
+                "chan-desktop took the {} of {} and did not answer: it may still be closing \
+                 it; look at the desktop, then try again",
+                if remove { "forget" } else { "close" },
+                path.display()
+            )
         }
         Ok(UnserveOutcome::Unreachable { pid }) => {
             anyhow::bail!(
@@ -304,10 +312,13 @@ enum UnserveOutcome {
     /// A discovered devserver for this library could not complete removal,
     /// or a reached holder answered an error and kept the writer lock.
     DevserverFailure { reason: String },
-    /// A host asked to remove the workspace refused over unsaved text: its
-    /// editors hold text no file or record does, or its recovery store or
-    /// drafts hold text the removal would wipe. Carries its answer.
+    /// A host asked to close or remove the workspace refused over unsaved
+    /// text: its editors hold text no file or record does, or its recovery
+    /// store or drafts hold text the removal would wipe. Carries its answer.
     UnsavedText { answer: String },
+    /// The desktop took the close and gave no answer: it may still be
+    /// closing or removing the workspace, so nothing else is asked.
+    DesktopUnanswered,
     /// The writer lock stayed held through [`LOCK_HOLDER_BOUND`] with no
     /// control socket of its recorded holder answering, or with no holder
     /// record to read: the workspace is held, and nothing was asked to let go.
@@ -321,6 +332,18 @@ enum UnserveOutcome {
 /// How a close failure names the writer lock's holder.
 fn lock_holder_name(pid: Option<u32>) -> String {
     pid.map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"))
+}
+
+/// What a close or a forget of `path` says when a host refused it over
+/// unsaved text, its `answer` naming what the host was doing to which path:
+/// the path once, then the host's words.
+fn unsaved_text_refusal(path: &Path, remove: bool, answer: &str) -> String {
+    format!(
+        "refusing to {} {}: {}",
+        if remove { "forget" } else { "close" },
+        path.display(),
+        chan_server::unsaved_text_words(answer)
+    )
 }
 
 /// How long a close waits for a held writer lock's holder to answer on a
@@ -589,11 +612,10 @@ async fn unserve_running(
                     UnserveOutcome::CloseStillReleasing { answer: message }
                 });
             }
-            Outcome::DesktopError { message }
-                if remove && chan_server::answers_unsaved_text(&message) =>
-            {
+            Outcome::DesktopError { message } if chan_server::answers_unsaved_text(&message) => {
                 return Ok(UnserveOutcome::UnsavedText { answer: message });
             }
+            Outcome::CloseUnanswered => return Ok(UnserveOutcome::DesktopUnanswered),
             // No desktop closed this workspace, so whoever holds its writer
             // lock, a standalone `chan serve` among them, is asked below.
             Outcome::NotServed
@@ -646,7 +668,7 @@ async fn unserve_running(
                     UnserveOutcome::CloseStillReleasing { answer: message }
                 });
             }
-            if remove && chan_server::answers_unsaved_text(&message) {
+            if chan_server::answers_unsaved_text(&message) {
                 return Ok(UnserveOutcome::UnsavedText { answer: message });
             }
             // A holder that answered an error and still holds the workspace
@@ -728,6 +750,28 @@ pub(super) async fn cmd_close_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host's refusal over unsaved text names what it was doing to which
+    /// path; the CLI's words name the path once, then the host's, for a
+    /// forget and a close alike.
+    #[test]
+    fn a_refusal_over_unsaved_text_names_the_path_once() {
+        let path = Path::new("/srv/notes");
+        let answer = "removing /srv/notes: unsaved text: a.md reached neither its file nor \
+             a recovery copy";
+        assert_eq!(
+            unsaved_text_refusal(path, true, answer),
+            "refusing to forget /srv/notes: unsaved text: a.md reached neither its file nor \
+             a recovery copy"
+        );
+        let answer = "closing embedded workspace /srv/notes: unsaved text: a.md reached \
+             neither its file nor a recovery copy";
+        assert_eq!(
+            unsaved_text_refusal(path, false, answer),
+            "refusing to close /srv/notes: unsaved text: a.md reached neither its file nor a \
+             recovery copy"
+        );
+    }
 
     #[test]
     fn forget_selects_exactly_one_devserver_for_its_library() {

@@ -156,7 +156,8 @@ pub(super) enum Command {
         #[arg(long)]
         forget: bool,
         /// With --forget, forget even while chan's recovery copies of
-        /// unsaved editor text remain, discarding that text.
+        /// unsaved editor text or drafts that hold text remain,
+        /// deleting them.
         #[arg(long, requires = "forget", conflicts_with = "on", verbatim_doc_comment)]
         discard_unsaved: bool,
     },
@@ -829,8 +830,8 @@ pub(super) struct ForgetCliArgs {
     #[arg(long, value_name = "TARGET", value_parser = parse_on_target, verbatim_doc_comment)]
     pub(super) on: Option<String>,
     /// Forget even while chan's recovery copies of unsaved editor text
-    /// remain, discarding that text. Without it the forget refuses while
-    /// any remains and names where it is.
+    /// or drafts that hold text remain, deleting them. Without it the
+    /// forget refuses while any remains and names where it is.
     #[arg(long, conflicts_with = "on", verbatim_doc_comment)]
     pub(super) discard_unsaved: bool,
 }
@@ -1857,6 +1858,41 @@ mod tests {
                     assert_eq!(matches.subcommand_name(), Some(expected), "prefix {prefix}");
                 }
             }
+        }
+    }
+
+    /// A forget refuses over drafts as over recovery copies, and
+    /// --discard-unsaved deletes both: the help of `chan workspace forget`
+    /// and of `chan close --forget` says so, flag and page alike.
+    #[test]
+    fn forget_help_names_drafts_beside_recovery_copies() {
+        let cmd = Cli::command();
+        let forget = cmd
+            .find_subcommand("workspace")
+            .and_then(|workspace| workspace.find_subcommand("forget"))
+            .expect("chan workspace forget");
+        let close = cmd.find_subcommand("close").expect("chan close");
+        for (name, sub) in [("forget", forget), ("close", close)] {
+            let discard = sub
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some("discard-unsaved"))
+                .and_then(|arg| arg.get_help())
+                .map(|help| help.to_string())
+                .unwrap_or_default();
+            assert!(
+                discard.contains("draft"),
+                "{name} --discard-unsaved: {discard}"
+            );
+            let page = format!(
+                "{}\n{}",
+                sub.get_long_about()
+                    .map(|text| text.to_string())
+                    .unwrap_or_default(),
+                sub.get_after_long_help()
+                    .map(|text| text.to_string())
+                    .unwrap_or_default()
+            );
+            assert!(page.contains("draft"), "{name}'s help names no draft");
         }
     }
 

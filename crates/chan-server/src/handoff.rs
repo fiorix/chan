@@ -333,9 +333,14 @@ impl Request {
     #[cfg(any(unix, windows))]
     pub fn reply_budget(&self) -> Duration {
         match self {
-            Request::CloseWorkspace { .. } => {
+            // The close's teardown, beside the hops that may ask the
+            // workspace's filesystem, each bounded by the host: the hold on
+            // the editors, and for a removal its unregister too.
+            Request::CloseWorkspace { remove, .. } => {
+                let hops = if *remove { 2 } else { 1 };
                 chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE
                     + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
+                    + chan_library::host::REMOVAL_HOP_TIMEOUT * hops
                     + Duration::from_secs(3)
             }
             Request::ServeRemoteWorkspace { .. } => Duration::from_secs(75),
@@ -1550,6 +1555,11 @@ pub enum Outcome {
     /// The desktop does not serve the workspace a close named. The close
     /// goes on to the writer lock's holder, as it does with no desktop.
     NotServed,
+    /// The desktop took a close and gave no answer: none within the close's
+    /// budget, or it closed the connection without one. It may still be
+    /// closing or removing the workspace, so the caller stops and says so
+    /// rather than going on as with no desktop.
+    CloseUnanswered,
 }
 
 /// How long a client waits to connect: on Windows, how long it retries a busy
@@ -1922,11 +1932,11 @@ async fn try_close_workspace_at(
         remove,
         discard_unsaved,
     };
-    let Ok(line) = request_endpoint(socket_path, &req, req.reply_budget()).await else {
-        return Outcome::NoDesktop;
-    };
-
-    map_close_response(&line)
+    match request_endpoint(socket_path, &req, req.reply_budget()).await {
+        Ok(line) => map_close_response(&line),
+        Err(EndpointError::NoDesktop) => Outcome::NoDesktop,
+        Err(EndpointError::NoReply | EndpointError::Closed) => Outcome::CloseUnanswered,
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -4995,6 +5005,61 @@ mod tests {
             }
             .reply_budget(),
             Duration::from_secs(30)
+        );
+    }
+
+    /// A forget handed to the desktop waits for the removal's two hops that
+    /// may ask the workspace's filesystem, the editors' hold and the
+    /// unregister, beside the teardown, so the desktop's answer, not the
+    /// CLI's deadline, is what the person sees.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_forgets_reply_budget_covers_the_removals_hops() {
+        let forget = Request::CloseWorkspace {
+            protocol: PROTOCOL_VERSION,
+            cli_version: "9.9.9".into(),
+            workspace_path: "/srv/notes".into(),
+            remove: true,
+            discard_unsaved: false,
+        };
+        let removal_hop = chan_library::host::REMOVAL_HOP_TIMEOUT;
+        assert!(
+            forget.reply_budget()
+                >= chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE
+                    + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
+                    + removal_hop * 2,
+            "a forget's reply budget {:?} leaves no room for the removal's hops",
+            forget.reply_budget()
+        );
+    }
+
+    /// A desktop that took a close and gave no answer is not "no desktop":
+    /// it may be closing or removing the workspace, so the CLI must not go
+    /// on as if none ran. A listener that reads the request and closes
+    /// without a line answers so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_the_desktop_took_without_an_answer_is_not_no_desktop() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, _write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            try_close_workspace_at(&sock, Path::new("/srv/notes"), true, false),
+        )
+        .await
+        .expect("the close answered within the test's bound");
+        assert!(
+            !matches!(outcome, Outcome::NoDesktop),
+            "a desktop that took the close and did not answer read as none: {outcome:?}"
         );
     }
 

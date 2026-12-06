@@ -154,7 +154,8 @@ pub(super) async fn maybe_handoff_to_desktop(
             None
         }
         chan_server::handoff::Outcome::CloseRefused { .. }
-        | chan_server::handoff::Outcome::NotServed => {
+        | chan_server::handoff::Outcome::NotServed
+        | chan_server::handoff::Outcome::CloseUnanswered => {
             eprintln!(
                 "chan: chan-desktop returned a close answer while opening the workspace; \
                  starting a standalone server."
@@ -244,7 +245,8 @@ async fn launch_desktop_and_handoff(root: &Path) -> Result<()> {
                 anyhow::bail!("chan-desktop could not open the workspace: {message}");
             }
             chan_server::handoff::Outcome::CloseRefused { .. }
-            | chan_server::handoff::Outcome::NotServed => {
+            | chan_server::handoff::Outcome::NotServed
+            | chan_server::handoff::Outcome::CloseUnanswered => {
                 anyhow::bail!("chan-desktop returned a close answer while opening the workspace");
             }
         }

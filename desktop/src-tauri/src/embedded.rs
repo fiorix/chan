@@ -566,6 +566,9 @@ impl EmbeddedServer {
                         chan_server::WORKSPACE_STILL_RELEASING
                     )
                 }
+                error @ chan_server::Error::EditorsStillWriting => {
+                    format!("removing {}: {error}", root.display())
+                }
                 other => match chan_server::removal_refusal_sentence(&other, root) {
                     Some(words) => format!("removing {}: {words}", root.display()),
                     None => format!("removing embedded workspace {}: {other}", root.display()),
@@ -1127,6 +1130,12 @@ fn close_root_error(root: &Path, error: chan_server::Error) -> String {
             root.display(),
             chan_server::WORKSPACE_STILL_RELEASING
         ),
+        // A hold on the editors that refused over unsaved text, or that has
+        // not answered: words the CLI reads as that refusal and as a retry.
+        error @ (chan_server::Error::UnwrittenText { .. }
+        | chan_server::Error::EditorsStillWriting) => {
+            format!("closing {}: {error}", root.display())
+        }
         other => format!("closing embedded workspace {}: {other}", root.display()),
     }
 }
