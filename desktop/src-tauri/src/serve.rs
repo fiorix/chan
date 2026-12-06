@@ -662,13 +662,15 @@ pub async fn spawn_control_terminal_window(
     } else {
         format!("Control Terminal - {}", display_name.trim())
     };
-    build_control_terminal(embedded, script, |url| async move {
+    let app_for_build = app.clone();
+    let label_for_build = label.clone();
+    let control = build_control_terminal(embedded, script, |url| async move {
         let (built_tx, built_rx) = tokio::sync::oneshot::channel();
         build_workspace_window_with_completion(
-            &app,
+            &app_for_build,
             WindowSpec {
-                label: &label,
-                session_id: &label,
+                label: &label_for_build,
+                session_id: &label_for_build,
                 // The control terminal runs on the local embedded library's shared
                 // terminal tenant, so it belongs to the `local` library.
                 library_id: "local",
@@ -693,7 +695,46 @@ pub async fn spawn_control_terminal_window(
             .map_err(|_| "control window build was cancelled".to_string())??;
         Ok(())
     })
-    .await
+    .await?;
+    raise_new_control_terminal_window(&app, &state, &label);
+    Ok(control)
+}
+
+/// Raise a newly built control terminal on the main thread through the shared
+/// raise path, so an explicit devserver connect (including a Windows CLI
+/// handoff that granted foreground permission) brings the window forward
+/// instead of leaving it behind the caller.
+fn raise_new_control_terminal_window(app: &AppHandle, state: &Arc<AppState>, label: &str) {
+    let app_for_raise = app.clone();
+    let state_for_raise = Arc::clone(state);
+    let label_for_raise = label.to_string();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if !control_terminal_raise_allowed(&state_for_raise, &label_for_raise) {
+            return;
+        }
+        if let Some(window) = app_for_raise.get_webview_window(&label_for_raise) {
+            if let Err(error) = crate::raise::raise_window(&window) {
+                tracing::warn!(
+                    label = %label_for_raise,
+                    %error,
+                    "raising the control terminal failed"
+                );
+            }
+        }
+    }) {
+        tracing::warn!(
+            label = %label,
+            %error,
+            "scheduling the control terminal raise failed"
+        );
+    }
+}
+
+fn control_terminal_raise_allowed(state: &AppState, label: &str) -> bool {
+    !state
+        .shutdown_started
+        .load(std::sync::atomic::Ordering::SeqCst)
+        && !crate::last_window::put_away(state).contains(label)
 }
 
 /// Keep ownership of the tenant until its native window has been built.
@@ -1415,6 +1456,7 @@ fn on_destroyed(app: &AppHandle, label: &str) {
     let state = app.state::<Arc<AppState>>();
     state.retarget_tickets.cancel(label);
     state.native_closes.forget(label);
+    state.take_silent_hide(label);
     crate::clear_gateway_404_counts_for_window(&state.gateway_404_counts, label);
     crate::privacy::forget_window_title(&state, label);
     // Drop the registered OS title so `GET /api/windows`
@@ -2076,6 +2118,8 @@ pub fn close_window_by_label(app: &AppHandle, label: &str) {
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_owned.get_webview_window(&label) {
             let _ = w.destroy();
+        } else {
+            app_owned.state::<Arc<AppState>>().take_silent_hide(&label);
         }
     });
 }
@@ -3954,6 +3998,33 @@ mod tests {
             destroyed.contains("\n    crate::rebuild_window_menu(app);\n"),
             "every destroy rebuilds, not only one that drops a hidden entry"
         );
+    }
+
+    #[test]
+    fn control_terminal_raise_skips_shutdown_buried_and_silent_hide() {
+        let state = empty_state();
+        let label = control_terminal_label("dev-1");
+        let other = control_terminal_label("dev-2");
+        assert!(control_terminal_raise_allowed(&state, &label));
+
+        state.bury_window(&other, "Control Terminal - dev-2");
+        state.mark_silent_hide(&other);
+        assert!(control_terminal_raise_allowed(&state, &label));
+
+        state.bury_window(&label, "Control Terminal - dev-1");
+        assert!(!control_terminal_raise_allowed(&state, &label));
+        assert!(state.remove_buried(&label));
+        assert!(control_terminal_raise_allowed(&state, &label));
+
+        state.mark_silent_hide(&label);
+        assert!(!control_terminal_raise_allowed(&state, &label));
+        assert!(state.take_silent_hide(&label));
+        assert!(control_terminal_raise_allowed(&state, &label));
+
+        state
+            .shutdown_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!control_terminal_raise_allowed(&state, &label));
     }
 
     #[test]

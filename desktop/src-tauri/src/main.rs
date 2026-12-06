@@ -2872,11 +2872,14 @@ async fn connect_devserver_impl_inner(
     // close button); the close handler buries it + flips its launcher dot hidden.
     if auto_hide_control && control.is_some() {
         let label = serve::control_terminal_label(&id);
-        state.mark_silent_hide(&label);
         let app_for_hide = app.clone();
+        let state_for_hide = Arc::clone(&state);
         let _ = app.run_on_main_thread(move || {
             if let Some(w) = app_for_hide.get_webview_window(&label) {
-                let _ = w.close();
+                state_for_hide.mark_silent_hide(&label);
+                if w.close().is_err() {
+                    state_for_hide.take_silent_hide(&label);
+                }
             }
         });
     }

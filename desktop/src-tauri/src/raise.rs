@@ -3,9 +3,10 @@
 //! confirmation (`serve::on_close_requested`), an open Window menu row
 //! (`show_window` in `main.rs`), a window list or `cs window open` request or
 //! hidden Window menu row (`unbury_window` in `main.rs`), the About item
-//! for an existing window (`open_about_window` in `main.rs`), and a requested
-//! terminal once its watcher builds it (`raise_new_terminal_window` in
-//! `main.rs`). Only these explicit requests call [`raise_window`] or
+//! for an existing window (`open_about_window` in `main.rs`), a newly built
+//! devserver control terminal (`serve::spawn_control_terminal_window`), and a
+//! requested terminal once its watcher builds it (`raise_new_terminal_window`
+//! in `main.rs`). Only these explicit requests call [`raise_window`] or
 //! [`raise_window_from_launch`]; startup restores call neither.
 //!
 //! Without an X11 launch id, the raise restores the window, shows it and
@@ -1008,6 +1009,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spawned_control_terminal_raises_through_the_shared_raise() {
+        let serve = production(include_str!("serve.rs"));
+        let spawn = body(serve, "\npub async fn spawn_control_terminal_window(");
+        in_order(
+            spawn,
+            &[
+                "build_control_terminal(",
+                "built_rx",
+                ".await?",
+                "raise_new_control_terminal_window(&app, &state, &label);",
+            ],
+        );
+        let raise = body(serve, "\nfn raise_new_control_terminal_window(");
+        in_order(
+            raise,
+            &[
+                "app.run_on_main_thread(move || {",
+                "if !control_terminal_raise_allowed(&state_for_raise, &label_for_raise) {",
+                "return;",
+                "if let Some(window) = app_for_raise.get_webview_window(&label_for_raise)",
+                "crate::raise::raise_window(&window)",
+            ],
+        );
+        assert_eq!(
+            raise.matches("crate::raise::raise_window(&window)").count(),
+            1
+        );
+        for own in [".show()", ".set_focus()", ".unminimize()"] {
+            assert!(
+                !raise.contains(own),
+                "control terminal raise must leave {own} to the shared raise"
+            );
+        }
+        let allowed = body(serve, "\nfn control_terminal_raise_allowed(");
+        assert!(allowed.contains("shutdown_started"));
+        assert!(allowed.contains("crate::last_window::put_away(state).contains(label)"));
+        let destroyed = body(serve, "\nfn on_destroyed(");
+        assert!(destroyed.contains("state.take_silent_hide(label);"));
+        let close_by_label = body(serve, "\npub fn close_window_by_label(");
+        in_order(
+            close_by_label,
+            &[
+                "app.run_on_main_thread(move || {",
+                "if let Some(w) = app_owned.get_webview_window(&label)",
+                "w.destroy()",
+                "} else {",
+                ".take_silent_hide(&label);",
+            ],
+        );
+        let main = production(include_str!("main.rs"));
+        let reap = body(main, "\nasync fn reap_devserver_control_terminal(");
+        assert!(
+            !reap.contains("take_silent_hide"),
+            "reap must not strip a queued silent hide off the main thread"
+        );
+        let connect = body(main, "\nasync fn connect_devserver_impl_inner(");
+        let auto_hide = connect
+            .split_once("if auto_hide_control && control.is_some() {")
+            .unwrap()
+            .1;
+        in_order(
+            auto_hide,
+            &[
+                "app.run_on_main_thread(move || {",
+                "if let Some(w) = app_for_hide.get_webview_window(&label) {",
+                "state_for_hide.mark_silent_hide(&label);",
+                "if w.close().is_err() {",
+                "state_for_hide.take_silent_hide(&label);",
+            ],
+        );
+    }
+
     /// Every direct caller is an explicit request to bring a window forward.
     /// Count all mentions so an import cannot bypass the module-path pin.
     #[test]
@@ -1062,7 +1136,7 @@ mod tests {
             calls,
             BTreeMap::from([
                 ("main.rs".to_string(), 6),
-                ("serve.rs".to_string(), 1),
+                ("serve.rs".to_string(), 2),
                 ("single_instance.rs".to_string(), 1),
             ])
         );
