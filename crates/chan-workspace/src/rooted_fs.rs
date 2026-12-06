@@ -943,18 +943,17 @@ impl RootedFs {
     pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
-        let (read, listed) = if at_root {
-            let read = self.dir().read_dir(".").map_err(ChanError::from)?;
-            (read, self.root_path.clone())
-        } else {
-            let rel_path = self.rel(rel)?;
-            let read = self.dir().read_dir(&rel_path).map_err(ChanError::from)?;
-            (read, self.root_path.join(rel_path))
-        };
+        let rel_path = if at_root { None } else { Some(self.rel(rel)?) };
+        let read = match &rel_path {
+            None => self.dir().read_dir("."),
+            Some(rel_path) => self.dir().read_dir(rel_path),
+        }
+        .map_err(ChanError::from)?;
         #[cfg(any(test, feature = "test-hooks"))]
-        let failing = list_entry_faults::failing(&listed);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let _ = listed;
+        let failing = list_entry_faults::failing(&match &rel_path {
+            None => self.root_path.clone(),
+            Some(rel_path) => self.root_path.join(rel_path),
+        });
         let mut out = Vec::new();
         let mut skipped = 0usize;
         let mut unread = 0usize;
