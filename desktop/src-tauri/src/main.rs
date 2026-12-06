@@ -3459,7 +3459,8 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
     let (stored, outcome) = if let Some(stored) = exact {
         let outcome = embedded
             .remove_workspace_root(&stored, false, unsaved)
-            .await?;
+            .await
+            .inspect_err(|_| drop_closed_serve(&app, &state, embedded, &stored))?;
         (stored, outcome)
     } else {
         let key = canonical_key(&path);
@@ -3484,7 +3485,8 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
             };
             embedded
                 .remove_workspace_root(&named, false, unsaved)
-                .await?
+                .await
+                .inspect_err(|_| drop_closed_serve(&app, &state, embedded, &stored))?
         } else {
             embedded
                 .close_workspace_root(Path::new(&key), false)
@@ -3506,6 +3508,31 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
         chan_server::WorkspaceLifecycleOutcome::Refused { .. } => {}
     }
     Ok(outcome)
+}
+
+/// After a removal that failed, drop the serve of `stored` from the
+/// desktop's state when the host no longer has the workspace mounted: a
+/// removal refused once it had closed the workspace leaves it registered and
+/// off, and the desktop must not count it among its serves. One refused
+/// before it closed anything leaves the serve as it was.
+fn drop_closed_serve<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    embedded: &embedded::EmbeddedServer,
+    stored: &Path,
+) {
+    if embedded.is_workspace_mounted_by_key(stored) {
+        return;
+    }
+    let removed = state
+        .serves
+        .lock()
+        .unwrap()
+        .remove(stored.to_string_lossy().as_ref());
+    if removed {
+        persist_workspaces(state);
+        let _ = app.emit(serve::SERVES_CHANGED, ());
+    }
 }
 
 /// The reason this desktop cannot drive `tauri-plugin-updater` for itself,
@@ -15357,6 +15384,55 @@ mod tests {
             );
             assert!(desktop.row(&stored).is_none());
             assert!(!record.exists(), "the forget that discards kept the record");
+        }
+
+        /// A forget handed to the desktop that the host refuses once it has
+        /// closed the workspace leaves the workspace closed, so the desktop
+        /// no longer counts it among its serves.
+        #[cfg(unix)]
+        #[test]
+        fn a_handoff_forget_refused_after_its_close_drops_the_serve() {
+            if !own_home("a_handoff_forget_refused_after_its_close_drops_the_serve") {
+                return;
+            }
+            let desktop = Desktop::new();
+            let root = tempfile::tempdir().expect("root");
+            let stored = desktop.register(root.path());
+            desktop.restore(&stored);
+            let key = stored.to_string_lossy().into_owned();
+            assert!(
+                desktop.served_keys().contains(&key),
+                "fixture: the restore serves the workspace"
+            );
+            let record = desktop
+                .library
+                .workspace_paths_for(&stored)
+                .expect("registered")
+                .editor_sessions
+                .join("v1/documents/a.md.json");
+            std::fs::create_dir_all(record.parent().unwrap()).expect("record dir");
+            std::fs::write(&record, b"recovery record").expect("record");
+
+            let refused = desktop.runtime.block_on(close_workspace_from_handoff(
+                desktop.app.handle().clone(),
+                Arc::clone(&desktop.state),
+                stored.clone(),
+                true,
+                chan_workspace::UnsavedText::Refuse,
+            ));
+            assert!(
+                matches!(&refused, Err(message) if chan_server::answers_unsaved_text(message)),
+                "the CLI would not read the refusal as one over unsaved text: {refused:?}"
+            );
+            assert!(record.is_file(), "the refused forget wiped the record");
+            assert!(
+                !desktop.embedded().is_workspace_mounted_by_key(&stored),
+                "fixture: the host closed the workspace before it refused"
+            );
+            assert!(
+                !desktop.served_keys().contains(&key),
+                "the desktop still counts a closed workspace among its serves"
+            );
         }
 
         #[cfg(unix)]

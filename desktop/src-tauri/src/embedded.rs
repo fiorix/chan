@@ -541,10 +541,14 @@ impl EmbeddedServer {
             .map_err(|e| close_root_error(root, e))
     }
 
-    /// Remove the workspace at `root`, as the host's removal does: it closes
-    /// the workspace and, unless `unsaved` discards that text, refuses while
-    /// the workspace's editor recovery store holds a record, keeping the
-    /// workspace registered.
+    /// Remove the workspace at `root`, as the host's removal does: a mounted
+    /// workspace's editors write what they hold first, and text that reached
+    /// neither its file nor its record refuses the removal with nothing
+    /// closed; then it closes the workspace and, unless `unsaved` discards
+    /// that text, refuses while the workspace's editor recovery store holds a
+    /// record or its drafts a draft, keeping the workspace registered. A
+    /// refusal over unsaved text answers in the words a control socket
+    /// answers with, which the CLI reads as that refusal.
     pub async fn remove_workspace_root(
         &self,
         root: &Path,
@@ -562,7 +566,10 @@ impl EmbeddedServer {
                         chan_server::WORKSPACE_STILL_RELEASING
                     )
                 }
-                other => format!("removing embedded workspace {}: {other}", root.display()),
+                other => match chan_server::removal_refusal_sentence(&other, root) {
+                    Some(words) => format!("removing {}: {words}", root.display()),
+                    None => format!("removing embedded workspace {}: {other}", root.display()),
+                },
             })
     }
 

@@ -253,6 +253,12 @@ async fn cmd_close(
             return Err(CloseStillReleasing(answer).into());
         }
         Ok(UnserveOutcome::DevserverFailure { reason }) => anyhow::bail!("{reason}"),
+        // The host refused the removal over unsaved text, and its own words
+        // say what keeps or clears that text: the forget stops here, with
+        // nothing of its own to remove.
+        Ok(UnserveOutcome::UnsavedText { answer }) => {
+            anyhow::bail!("refusing to forget {}: {answer}", path.display())
+        }
         Ok(UnserveOutcome::Unreachable { pid }) => {
             anyhow::bail!(
                 "refusing to report {} closed: {} holds its writer lock and answered on no control socket",
@@ -298,6 +304,10 @@ enum UnserveOutcome {
     /// A discovered devserver for this library could not complete removal,
     /// or a reached holder answered an error and kept the writer lock.
     DevserverFailure { reason: String },
+    /// A host asked to remove the workspace refused over unsaved text: its
+    /// editors hold text no file or record does, or its recovery store or
+    /// drafts hold text the removal would wipe. Carries its answer.
+    UnsavedText { answer: String },
     /// The writer lock stayed held through [`LOCK_HOLDER_BOUND`] with no
     /// control socket of its recorded holder answering, or with no holder
     /// record to read: the workspace is held, and nothing was asked to let go.
@@ -462,6 +472,9 @@ async fn forget_on_library_devserver(
             if answers_still_releasing(&message) {
                 return UnserveOutcome::RemovalStillReleasing { answer: message };
             }
+            if chan_server::answers_unsaved_text(&message) {
+                return UnserveOutcome::UnsavedText { answer: message };
+            }
             UnserveOutcome::DevserverFailure {
                 reason: format!(
                     "could not confirm forgetting {}: {host}: {error:#}; run the command again to see whether the workspace is still registered",
@@ -576,6 +589,11 @@ async fn unserve_running(
                     UnserveOutcome::CloseStillReleasing { answer: message }
                 });
             }
+            Outcome::DesktopError { message }
+                if remove && chan_server::answers_unsaved_text(&message) =>
+            {
+                return Ok(UnserveOutcome::UnsavedText { answer: message });
+            }
             // No desktop closed this workspace, so whoever holds its writer
             // lock, a standalone `chan serve` among them, is asked below.
             Outcome::NotServed
@@ -627,6 +645,9 @@ async fn unserve_running(
                 } else {
                     UnserveOutcome::CloseStillReleasing { answer: message }
                 });
+            }
+            if remove && chan_server::answers_unsaved_text(&message) {
+                return Ok(UnserveOutcome::UnsavedText { answer: message });
             }
             // A holder that answered an error and still holds the workspace
             // has not let it go, so the close is not reported done.
