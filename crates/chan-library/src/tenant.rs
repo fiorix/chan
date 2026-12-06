@@ -57,26 +57,140 @@ pub trait WorkspaceCellHandle: Send + Sync {
     /// before an immediate reopen. `None` when the cell was already cleared.
     fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)>;
 
-    /// Before a removal or a turn-off closes the tenant, keep the person's
-    /// text: freeze the tenant's editors, so no edit lands from here on,
-    /// write every document's and drawing's record, then flush every session
-    /// with every session open. Answers a hold that keeps the editors frozen
-    /// until it drops, beside the paths whose text reached neither its file
-    /// nor its recovery record. A close that refuses over those paths drops
-    /// the hold, which thaws the editors with every session open; one that
-    /// goes ahead keeps it through its close. One hold's end lets go of its
-    /// own share of the freeze only. Blocking: the host calls it on its
-    /// blocking pool, within a bound, and a hold that runs past the bound
-    /// keeps the editors frozen until it ends. A tenant with no editors
-    /// holds nothing.
-    fn hold_editors(&self) -> (EditorHold, Vec<String>) {
-        (Box::new(()), Vec::new())
+    /// Claim the tenant's hold on its editors, without waiting, for a removal
+    /// or a turn-off that keeps the person's text before it closes anything.
+    /// `None` while another hold of the tenant is in flight: one runs at a
+    /// time, so a close that comes meanwhile is answered at once and takes no
+    /// thread of the blocking pool to wait for it.
+    ///
+    /// The claimed hold is blocking work for the blocking pool: it freezes
+    /// the tenant's editors, so no edit lands from here on, takes the
+    /// workspace's cell within a bound, writes every document's and
+    /// drawing's record, then flushes every session with every session open.
+    /// It answers a hold that keeps the editors frozen until it drops,
+    /// beside the paths whose text reached neither its file nor its recovery
+    /// record; a cell another operation holds past the bound answers
+    /// [`Error::EditorsStillWriting`], with the freeze let go. A close that
+    /// refuses over those paths drops the hold, which thaws the editors with
+    /// every session open; one that goes ahead keeps it through its close.
+    /// One hold's end lets go of its own share of the freeze only. A hold
+    /// whose writes run past the caller's bound keeps the editors frozen
+    /// until they end, and the tenant's claim with them. A tenant with no
+    /// editors holds nothing.
+    fn hold_editors(&self) -> Option<PendingHold> {
+        Some(Box::new(|| Ok((Box::new(()) as EditorHold, Vec::new()))))
     }
 }
 
 /// What [`WorkspaceCellHandle::hold_editors`] keeps of a tenant's editors
 /// until it drops.
 pub type EditorHold = Box<dyn Any + Send>;
+
+/// A claimed hold on a tenant's editors ([`WorkspaceCellHandle::hold_editors`]):
+/// blocking work that answers the hold and the paths whose text reached
+/// neither its file nor its record.
+pub type PendingHold = Box<dyn FnOnce() -> Result<(EditorHold, Vec<String>), Error> + Send>;
+
+/// How long an exit waits for the editor sockets of the tenants it stops to
+/// finish telling their pages what became of their text
+/// ([`TenantStop::pages_told_by`]).
+pub const EDITOR_PAGES_EXIT_BOUND: Duration = Duration::from_secs(2);
+
+/// What a tenant's stop is to the pages editing in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// The process stops (a restart, an upgrade, a quit, a signal): the
+    /// pages dial again once it is back, and their live editing goes on.
+    Exit,
+    /// The workspace is closed here for good (a turn-off, a removal, a
+    /// standalone serve's close): the pages' live editing ends.
+    Close,
+}
+
+/// A tenant's stop as the pages editing in it hear of it, shared by what
+/// stops the tenant, which says what kind of stop it is, by its task owner,
+/// which says when its tasks have ended, and by the route layer's editor
+/// sockets, which tell their pages and are counted until they have.
+///
+/// A stop is the process's exit unless a closer marks it a close
+/// ([`close`](Self::close)) before the tenant is told to stop. Once the
+/// tenant's tasks have ended ([`tasks_ended`](Self::tasks_ended)), whether
+/// they finished or were aborted at the end of their grace, no session's
+/// close will reach a socket still waiting for one, so the socket tells its
+/// page at once. An exit waits a short bound for those sockets
+/// ([`pages_told_by`](Self::pages_told_by)), so the process does not end
+/// before they have spoken.
+#[derive(Debug)]
+pub struct TenantStop {
+    closing: std::sync::atomic::AtomicBool,
+    tasks_ended: watch::Sender<bool>,
+    telling: watch::Sender<usize>,
+}
+
+impl Default for TenantStop {
+    fn default() -> Self {
+        Self {
+            closing: std::sync::atomic::AtomicBool::new(false),
+            tasks_ended: watch::Sender::new(false),
+            telling: watch::Sender::new(0),
+        }
+    }
+}
+
+impl TenantStop {
+    /// Mark the stop a close, before the tenant is told to stop.
+    pub fn close(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the stop is: an exit unless it was marked a close.
+    pub fn kind(&self) -> StopKind {
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            StopKind::Close
+        } else {
+            StopKind::Exit
+        }
+    }
+
+    /// Whether the tenant's tasks have ended, to wait on.
+    pub fn tasks_ended(&self) -> watch::Receiver<bool> {
+        self.tasks_ended.subscribe()
+    }
+
+    fn end_tasks(&self) {
+        self.tasks_ended.send_replace(true);
+    }
+
+    /// Count a socket that tells its page of this stop, until the returned
+    /// guard drops.
+    pub fn telling(self: &Arc<Self>) -> PageTelling {
+        self.telling.send_modify(|telling| *telling += 1);
+        PageTelling(Arc::clone(self))
+    }
+
+    /// Wait until no socket is still telling its page, or until
+    /// `deadline`. Answers whether none is.
+    pub async fn pages_told_by(&self, deadline: tokio::time::Instant) -> bool {
+        let mut telling = self.telling.subscribe();
+        let told = tokio::time::timeout_at(deadline, telling.wait_for(|telling| *telling == 0))
+            .await
+            .is_ok();
+        told
+    }
+}
+
+/// A socket counted as telling its page of its tenant's stop
+/// ([`TenantStop::telling`]); dropping it counts the socket out.
+#[derive(Debug)]
+#[must_use = "the socket is counted only while this is held"]
+pub struct PageTelling(Arc<TenantStop>);
+
+impl Drop for PageTelling {
+    fn drop(&mut self) {
+        self.0.telling.send_modify(|telling| *telling -= 1);
+    }
+}
 
 /// A tenant's standalone filesystem surface, as the host reaches it.
 ///
@@ -283,16 +397,32 @@ pub enum UnserveScope {
 
 /// How a standalone serve's close reaches its tenant's editors: the
 /// tenant's cell, installed once the tenant is built, whose
-/// [`hold_editors`](WorkspaceCellHandle::hold_editors) the close takes, and
-/// the hold of a close that went ahead, kept until the process exits so the
-/// editors stay frozen through its shutdown.
+/// [`hold_editors`](WorkspaceCellHandle::hold_editors) the close takes, the
+/// hold of a close that went ahead, kept until the process exits so the
+/// editors stay frozen through its shutdown, and the tenant's stop, which
+/// such a close marks a close before it signals the process to exit.
 #[derive(Default)]
 pub struct StandaloneEditors {
     cell: std::sync::OnceLock<Arc<dyn WorkspaceCellHandle>>,
     kept: std::sync::Mutex<Option<EditorHold>>,
+    stop: Arc<TenantStop>,
 }
 
 impl StandaloneEditors {
+    /// Editors whose close marks `stop`, the tenant's.
+    pub fn with_stop(stop: Arc<TenantStop>) -> Self {
+        Self {
+            cell: std::sync::OnceLock::new(),
+            kept: std::sync::Mutex::new(None),
+            stop,
+        }
+    }
+
+    /// The tenant's stop.
+    pub fn stop(&self) -> &TenantStop {
+        &self.stop
+    }
+
     /// Install the tenant's cell; a second install is ignored.
     pub fn install(&self, cell: Arc<dyn WorkspaceCellHandle>) {
         let _ = self.cell.set(cell);
@@ -329,21 +459,41 @@ pub const TENANT_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// scene task handles (four for a terminal-only tenant) plus a clone of their
 /// existing shutdown watch sender. Socket guards, the indexer, router state, and
 /// domain session state retain their existing owners.
+///
+/// It also owns the tenant's [`TenantStop`], which it ends once its tasks are
+/// joined, whether they finished within their grace or were aborted.
 pub struct TenantTaskOwner {
     shutdown_tx: Arc<watch::Sender<bool>>,
     handles: Vec<JoinHandle<()>>,
     cancelled: bool,
+    stop: Arc<TenantStop>,
 }
 
 impl TenantTaskOwner {
     /// Bind the existing tenant tasks to their existing cooperative shutdown
     /// signal.
     pub fn new(shutdown_tx: Arc<watch::Sender<bool>>, handles: Vec<JoinHandle<()>>) -> Self {
+        Self::with_stop(shutdown_tx, handles, Arc::default())
+    }
+
+    /// [`new`](Self::new), with the tenant's `stop`, which its route layer
+    /// shares with its editor sockets.
+    pub fn with_stop(
+        shutdown_tx: Arc<watch::Sender<bool>>,
+        handles: Vec<JoinHandle<()>>,
+        stop: Arc<TenantStop>,
+    ) -> Self {
         Self {
             shutdown_tx,
             handles,
             cancelled: false,
+            stop,
         }
+    }
+
+    /// The tenant's stop.
+    pub fn stop(&self) -> &Arc<TenantStop> {
+        &self.stop
     }
 
     /// Cancel cooperatively, then join every task against one common deadline.
@@ -384,6 +534,9 @@ impl TenantTaskOwner {
                 drop(shutdown.owner.handles.swap_remove(0));
             }
         }
+        // No task of the tenant runs from here on, so no session's close
+        // will reach a socket still waiting for one.
+        shutdown.owner.stop.end_tasks();
         shutdown.disarm();
     }
 
@@ -396,6 +549,7 @@ impl TenantTaskOwner {
         for handle in &self.handles {
             handle.abort();
         }
+        self.stop.end_tasks();
     }
 
     fn cancel(&mut self) {
@@ -665,6 +819,37 @@ mod tests {
         );
         assert_eq!(dropped.load(Ordering::SeqCst), 4);
         assert!(owner.handles.is_empty());
+    }
+
+    /// A tenant's stop is an exit until a closer marks it a close; its
+    /// tasks' end is told once the owner has joined them, here after it
+    /// aborted one at the end of its grace, and not before; and it counts
+    /// the sockets still telling their pages until each lets go.
+    #[tokio::test]
+    async fn a_tenant_stop_says_its_kind_its_tasks_end_and_the_pages_still_told() {
+        let (shutdown_tx, _) = watch::channel(false);
+        let stuck = tokio::spawn(pending::<()>());
+        let stop = Arc::new(TenantStop::default());
+        let mut owner =
+            TenantTaskOwner::with_stop(Arc::new(shutdown_tx), vec![stuck], Arc::clone(&stop));
+        assert_eq!(stop.kind(), StopKind::Exit);
+        stop.close();
+        assert_eq!(stop.kind(), StopKind::Close);
+
+        let mut ended = stop.tasks_ended();
+        assert!(!*ended.borrow_and_update(), "ended before the shutdown");
+        owner.shutdown_with_grace(Duration::from_millis(50)).await;
+        assert!(
+            *ended.borrow(),
+            "the tasks' end after the owner aborted them"
+        );
+
+        let page = stop.telling();
+        let soon = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(!stop.pages_told_by(soon).await, "a page still being told");
+        drop(page);
+        let soon = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(stop.pages_told_by(soon).await, "no page left to tell");
     }
 
     #[tokio::test]

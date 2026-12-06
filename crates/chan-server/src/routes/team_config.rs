@@ -895,7 +895,7 @@ pub(crate) fn identity_prompt(
 /// Wrap `s` for a POSIX shell single-quoted context, escaping embedded
 /// single quotes the standard `'\''` way so a handle/dir/command with odd
 /// characters cannot break out of the quoting in the generated script.
-fn sh_squote(s: &str) -> String {
+pub(super) fn sh_squote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {

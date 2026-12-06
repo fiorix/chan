@@ -1931,7 +1931,7 @@ mod tests {
             );
             assert!(
                 answer.starts_with("closing /workspace: unsaved text: a.md")
-                    && answer.contains("`chan workspace forget --discard-unsaved /workspace`")
+                    && answer.contains("`chan workspace forget --discard-unsaved '/workspace'`")
                     && chan_server::answers_unsaved_text(&answer),
                 "{answer}"
             );

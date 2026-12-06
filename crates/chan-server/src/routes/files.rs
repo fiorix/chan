@@ -1867,6 +1867,7 @@ pub async fn api_resolve_session_conflict(
         match resolved {
             Resolution::Resolved => {}
             Resolution::Frozen => return editors_frozen_response("resolution"),
+            Resolution::Closed => return session_closed_response("resolution"),
             Resolution::Failed => {
                 return err(
                     StatusCode::CONFLICT,
@@ -1897,6 +1898,7 @@ pub async fn api_resolve_session_conflict(
         match resolved {
             Resolution::Resolved => {}
             Resolution::Frozen => return editors_frozen_response("resolution"),
+            Resolution::Closed => return session_closed_response("resolution"),
             Resolution::Failed => {
                 return err(
                     StatusCode::CONFLICT,
@@ -2861,17 +2863,46 @@ pub(super) mod judged_reads {
             .unwrap_or_else(|error| error.into_inner())
             .remove(&super::hold_key(root, rel))?;
         READS.with(|reads| reads.set(Some(Reads::default())));
-        Some(Measured { tx })
+        Some(Measured { tx: Some(tx) })
     }
 
     pub(super) struct Measured {
+        tx: Option<Sender<Reads>>,
+    }
+
+    /// A measurement taken off one thread, to go on on another: a write
+    /// judges its file on the thread that stages it and the one that commits
+    /// it.
+    pub(super) struct Carried {
         tx: Sender<Reads>,
+        reads: Reads,
+    }
+
+    impl Measured {
+        /// Stop counting on this thread, keeping what was counted.
+        pub(super) fn carry(mut self) -> Carried {
+            let reads = READS.with(Cell::take).unwrap_or_default();
+            Carried {
+                tx: self.tx.take().expect("a measurement carried once"),
+                reads,
+            }
+        }
+    }
+
+    impl Carried {
+        /// Go on counting on this thread, from what was counted.
+        pub(super) fn resume(self) -> Measured {
+            READS.with(|reads| reads.set(Some(self.reads)));
+            Measured { tx: Some(self.tx) }
+        }
     }
 
     impl Drop for Measured {
         fn drop(&mut self) {
             let reads = READS.with(Cell::take).unwrap_or_default();
-            let _ = self.tx.send(reads);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(reads);
+            }
         }
     }
 
@@ -2919,15 +2950,20 @@ pub(super) mod after_preflight_hold {
     }
 }
 
-/// The disk path of a workspace write: the body streams into the atomic
-/// writer's temporary, a write the file already refuses is answered as soon
-/// as its body differs from the file ([`EarlyRefusal`]), and once the body
-/// is whole the write is judged and renamed over the file. From that
-/// judgment through the rename the write holds the path's lock, which an
-/// attach holds from before its disk read through its insert, so a document
-/// or drawing session built while the body was arriving either saw this
-/// write's file or refuses it here. A session in the removed state takes no
-/// write and does not refuse one. The file is judged by streamed reads
+/// The disk path of a workspace write, in two steps on the blocking pool
+/// with the path's lock between them. First the body streams into a
+/// temporary beside the file, and a write the file already refuses is
+/// answered as soon as its body differs from the file ([`EarlyRefusal`]).
+/// Then, once the body is whole, the path's lock is awaited on the runtime,
+/// and the write's commit, which owns the lock, judges the write and renames
+/// it over the file. An attach holds the same lock from before its disk read
+/// through its insert, so a document or drawing session built while the
+/// body was arriving either saw this write's file or refuses it here. Since
+/// the lock is taken before the commit takes a thread of the pool, no
+/// thread of the pool waits for a path whose attach waits for a thread, and
+/// a body still arriving holds no lock: neither an attach nor another write
+/// of the path waits for it. A session in the removed state takes no write
+/// and does not refuse one. The file is judged by streamed reads
 /// ([`FileDigest`], [`file_holds`]), whatever its size.
 async fn write_streamed_text(
     state: &Arc<AppState>,
@@ -2937,99 +2973,151 @@ async fn write_streamed_text(
     body: Body,
 ) -> chan_workspace::Result<DiskWrite> {
     let (tx, mut rx) = mpsc::channel(8);
-    let state = Arc::clone(state);
     let cancel = state.bulk_transfer.stall_signal();
-    let consumer = tokio::task::spawn_blocking(move || {
+    let stage = {
+        let state = Arc::clone(state);
+        let workspace = Arc::clone(&workspace);
+        let path = path.clone();
+        let preconditions = preconditions.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let measured = judged_reads::measure(workspace.root(), &path);
+            let mut took = false;
+            let mut body_digest = BodyDigest::new();
+            let digest = || {
+                digest_file(|take| {
+                    workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
+                })
+            };
+            let holds = |at: u64, chunk: &[u8]| {
+                file_holds(
+                    workspace.read_bytes_bounded_slice(&path, at, chunk.len() as u64),
+                    chunk,
+                )
+            };
+            let judge_now = || {
+                let writable = workspace.ensure_writable(&path)?;
+                EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
+            };
+            let mut early = judge_now()?;
+            #[cfg(test)]
+            early_judgment_hold::judged(workspace.root(), &path);
+            let staged = workspace.stage_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
+                consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
+                    if let Some(judgment) = early.take() {
+                        match judgment.advance(chunk, holds, judge_now) {
+                            Ok(next) => early = next,
+                            Err(refusal) => {
+                                // Refused whatever the rest holds; a session
+                                // that took the path meanwhile answers first.
+                                took = session_took(&state, &path);
+                                return Err(refusal);
+                            }
+                        }
+                    }
+                    body_digest.update(chunk);
+                    sink.write_chunk(chunk)
+                })
+            });
+            #[cfg(test)]
+            let measured = measured.map(judged_reads::Measured::carry);
+            #[cfg(not(test))]
+            let measured = ();
+            match staged {
+                Ok(staged) => Ok(Staged::Body(Box::new(StagedBody {
+                    staged,
+                    body_digest,
+                    measured,
+                }))),
+                Err(_) if took => Ok(Staged::SessionTook),
+                Err(error) => Err(error),
+            }
+        })
+    };
+    let staged = feed_body_until_consumed(body, tx, stage)
+        .await
+        .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))??;
+    let Staged::Body(staged) = staged else {
+        return Ok(DiskWrite::SessionTook);
+    };
+    let StagedBody {
+        staged,
+        body_digest,
+        measured,
+    } = *staged;
+    let path_lock = state.doc_sessions.path_locks().lock(&path).await;
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        let _measured = judged_reads::measure(workspace.root(), &path);
-        let mut ended = None;
-        let mut path_lock = None;
-        let mut reservation = None;
-        let mut body_digest = BodyDigest::new();
-        let session_took = || {
-            state
-                .doc_sessions
-                .get(&path)
-                .is_some_and(|session| session.diverts_http_write())
-                || state
-                    .scene_sessions
-                    .get(&path)
-                    .is_some_and(|session| session.diverts_http_write())
-        };
+        let _measured = measured.map(judged_reads::Carried::resume);
+        #[cfg(not(test))]
+        let () = measured;
+        // Held through the rename, or the discarded temporary.
+        let _path_lock = path_lock;
+        if session_took(&state, &path) {
+            return Ok(DiskWrite::SessionTook);
+        }
         let digest = || {
             digest_file(|take| {
                 workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
             })
         };
-        let holds = |at: u64, chunk: &[u8]| {
-            file_holds(
-                workspace.read_bytes_bounded_slice(&path, at, chunk.len() as u64),
-                chunk,
-            )
-        };
-        let judge_now = || {
-            let writable = workspace.ensure_writable(&path)?;
-            EarlyRefusal::at_start(writable.stat.as_ref(), digest, &preconditions)
-        };
-        let mut early = judge_now()?;
+        let writable = workspace.ensure_writable(&path)?;
         #[cfg(test)]
-        early_judgment_hold::judged(workspace.root(), &path);
-        let result = workspace.write_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
-            consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
-                if let Some(judgment) = early.take() {
-                    match judgment.advance(chunk, holds, judge_now) {
-                        Ok(next) => early = next,
-                        Err(refusal) => {
-                            // Refused whatever the rest holds; a session that
-                            // took the path meanwhile answers first.
-                            if session_took() {
-                                ended = Some(DiskWrite::SessionTook);
-                            }
-                            return Err(refusal);
-                        }
-                    }
-                }
-                body_digest.update(chunk);
-                sink.write_chunk(chunk)
-            })?;
-            path_lock = Some(state.doc_sessions.path_locks().lock_blocking(&path));
-            if session_took() {
-                ended = Some(DiskWrite::SessionTook);
-                return Err(chan_workspace::ChanError::Io(
-                    "a session took the path".into(),
-                ));
-            }
-            let writable = workspace.ensure_writable(&path)?;
-            #[cfg(test)]
-            after_preflight_hold::run(workspace.root(), &path);
-            let body = std::mem::replace(&mut body_digest, BodyDigest::new());
-            if let Judged::Unchanged(stat) =
-                judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
-            {
-                ended = Some(DiskWrite::Unchanged(stat));
-                return Err(chan_workspace::ChanError::Io(
-                    "the file holds the body".into(),
-                ));
-            }
-            reservation = Some(state.self_writes.reserve_after_preflight(&path));
-            Ok(())
-        });
-        // Past the rename (or the discarded temporary): let the path go.
-        drop(path_lock);
-        match (ended, result) {
-            (Some(ended), _) => Ok(ended),
-            (None, Ok(stat)) => Ok(DiskWrite::Written(stat)),
-            (None, Err(error)) => {
-                if let Some(reservation) = reservation {
-                    state.self_writes.cancel(reservation);
-                }
+        after_preflight_hold::run(workspace.root(), &path);
+        if let Judged::Unchanged(stat) =
+            judge_disk_write(writable.stat.as_ref(), body_digest, digest, &preconditions)?
+        {
+            return Ok(DiskWrite::Unchanged(stat));
+        }
+        let reservation = state.self_writes.reserve_after_preflight(&path);
+        match workspace.commit_staged(staged) {
+            Ok(stat) => Ok(DiskWrite::Written(stat)),
+            Err(error) => {
+                state.self_writes.cancel(reservation);
                 Err(error)
             }
         }
-    });
-    feed_body_until_consumed(body, tx, consumer)
-        .await
-        .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
+    })
+    .await
+    .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
+}
+
+/// What the first step of a disk-path write ([`write_streamed_text`]) left
+/// for its commit.
+enum Staged {
+    /// The body, whole in its temporary, and its digest.
+    Body(Box<StagedBody>),
+    /// Refused early while a document or drawing session took the path:
+    /// the session's conflict answers.
+    SessionTook,
+}
+
+/// A disk-path write's body, staged for its commit.
+struct StagedBody {
+    staged: chan_workspace::StagedWrite,
+    body_digest: BodyDigest,
+    measured: CarriedReads,
+}
+
+/// What a test's measurement of a write's judged reads carries from the
+/// write's stage to its commit; nothing outside tests.
+#[cfg(test)]
+type CarriedReads = Option<judged_reads::Carried>;
+#[cfg(not(test))]
+type CarriedReads = ();
+
+/// Whether a document or drawing session holds `path` and takes its
+/// classic writes (one in the removed state does not).
+fn session_took(state: &AppState, path: &str) -> bool {
+    state
+        .doc_sessions
+        .get(path)
+        .is_some_and(|session| session.diverts_http_write())
+        || state
+            .scene_sessions
+            .get(path)
+            .is_some_and(|session| session.diverts_http_write())
 }
 
 pub async fn api_write_file(
@@ -3109,59 +3197,108 @@ pub async fn api_write_file(
     // that takes the disk path is judged there as any write the disk path
     // takes: the session's id and version are compared only by the session
     // that takes a write.
-    if let Some(session) = state.doc_sessions.get(&path) {
-        if session.diverts_http_write() {
-            let view = session.http_write_view();
-            if view.conflict_mtime_ns.is_some() {
-                return session_write_conflict_response(
-                    view.conflict_mtime_ns.flatten(),
-                    view.authority(),
-                    true,
-                );
-            }
-            let content = match accumulate_text_body(
-                body,
-                view.write_budget,
-                path.clone(),
-                state.bulk_transfer.stall_signal(),
-            )
-            .await
-            {
-                Ok(content) => content,
-                Err(error) => return err_from(&error),
-            };
-            return write_via_session(&state, &workspace, &session, preconditions, &content).await;
+    //
+    // A session a close took after this lookup (the reaper's, or a
+    // registry's) takes nothing, and the write is judged again by what
+    // holds the path now, with the text its body was read into. A closed
+    // session leaves the registries, so a write comes back here once for
+    // each close that races it, and a few times at most.
+    let mut body = Some(body);
+    let mut text: Option<String> = None;
+    let mut dispatches = 0;
+    loop {
+        dispatches += 1;
+        if dispatches > SESSION_WRITE_DISPATCHES {
+            return session_closed_response("write");
         }
-    }
-    // Same divert for a live scene session: CAS against the session
-    // token, the body becomes the scene authority through the replace
-    // semantics, and the reply awaits a forced flush. The removed-state
-    // fall-through matches the doc divert above.
-    if let Some(session) = state.scene_sessions.get(&path) {
-        if session.diverts_http_write() {
-            let view = session.http_write_view();
-            if view.conflict_mtime_ns.is_some() {
-                return session_write_conflict_response(
-                    view.conflict_mtime_ns.flatten(),
-                    view.authority(),
-                    true,
-                );
+        if let Some(session) = state.doc_sessions.get(&path) {
+            if session.diverts_http_write() {
+                let view = session.http_write_view();
+                if view.conflict_mtime_ns.is_some() {
+                    return session_write_conflict_response(
+                        view.conflict_mtime_ns.flatten(),
+                        view.authority(),
+                        true,
+                    );
+                }
+                let content = match session_write_text(
+                    &state,
+                    &mut body,
+                    &mut text,
+                    view.write_budget,
+                    &path,
+                )
+                .await
+                {
+                    Ok(content) => content,
+                    Err(response) => return response,
+                };
+                match write_via_session(
+                    &state,
+                    &workspace,
+                    &session,
+                    preconditions.clone(),
+                    &content,
+                )
+                .await
+                {
+                    Some(response) => return response,
+                    None => {
+                        text = Some(content);
+                        continue;
+                    }
+                }
             }
-            let content = match accumulate_text_body(
-                body,
-                view.write_budget,
-                path.clone(),
-                state.bulk_transfer.stall_signal(),
-            )
-            .await
-            {
-                Ok(content) => content,
-                Err(error) => return err_from(&error),
-            };
-            return write_via_scene_session(&state, &workspace, &session, preconditions, &content)
-                .await;
         }
+        // Same divert for a live scene session: CAS against the session
+        // token, the body becomes the scene authority through the replace
+        // semantics, and the reply awaits a forced flush. The removed-state
+        // fall-through matches the doc divert above.
+        if let Some(session) = state.scene_sessions.get(&path) {
+            if session.diverts_http_write() {
+                let view = session.http_write_view();
+                if view.conflict_mtime_ns.is_some() {
+                    return session_write_conflict_response(
+                        view.conflict_mtime_ns.flatten(),
+                        view.authority(),
+                        true,
+                    );
+                }
+                let content = match session_write_text(
+                    &state,
+                    &mut body,
+                    &mut text,
+                    view.write_budget,
+                    &path,
+                )
+                .await
+                {
+                    Ok(content) => content,
+                    Err(response) => return response,
+                };
+                match write_via_scene_session(
+                    &state,
+                    &workspace,
+                    &session,
+                    preconditions.clone(),
+                    &content,
+                )
+                .await
+                {
+                    Some(response) => return response,
+                    None => {
+                        text = Some(content);
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
     }
+    let body = match text {
+        Some(content) => Body::from(content),
+        None => body.expect("a write's body is read only by a session's divert"),
+    };
     let result = write_streamed_text(&state, workspace, path.clone(), preconditions, body).await;
     let stat = match result {
         Ok(DiskWrite::Written(stat) | DiskWrite::Unchanged(stat)) => stat,
@@ -3205,6 +3342,50 @@ pub async fn api_write_file(
         disk_conflicted: false,
     })
     .into_response()
+}
+
+/// How many times a classic write is dispatched to the session that holds
+/// its path, when each one it meets is closed by the time it applies.
+const SESSION_WRITE_DISPATCHES: usize = 4;
+
+/// The text of a classic write's body for a session's divert: read whole
+/// under the session's write `budget` the first time, or the text an earlier
+/// dispatch to a session that closed meanwhile read.
+async fn session_write_text(
+    state: &Arc<AppState>,
+    body: &mut Option<Body>,
+    text: &mut Option<String>,
+    budget: u64,
+    path: &str,
+) -> Result<String, Response> {
+    if let Some(text) = text.take() {
+        return Ok(text);
+    }
+    let body = body
+        .take()
+        .expect("a write's body is read once, then kept as its text");
+    accumulate_text_body(
+        body,
+        budget,
+        path.to_string(),
+        state.bulk_transfer.stall_signal(),
+    )
+    .await
+    .map_err(|error| err_from(&error))
+}
+
+/// The answer to a classic write or a resolve whose session a close took
+/// each time it was dispatched to it: 503 with `Retry-After`, nothing
+/// applied, so the page sends it again to what holds the path then.
+fn session_closed_response(what: &str) -> Response {
+    let mut response = err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("the editor session closed before the {what} was applied; retry"),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
 }
 
 async fn write_draft_file(
@@ -3344,6 +3525,7 @@ fn session_replace_response(
             true,
         )),
         HttpReplaceOutcome::Frozen => Some(editors_frozen_response("write")),
+        HttpReplaceOutcome::Closed => Some(session_closed_response("write")),
     }
 }
 
@@ -3407,14 +3589,16 @@ fn session_write_flush_response(
 /// file holds the text. An unresolved session conflict takes precedence and always answers 409
 /// with the conflicting disk token. A write that names another session
 /// object's id is the same 409 whatever its version and token, since
-/// both were read from an object that no longer holds the path.
+/// both were read from an object that no longer holds the path. `None` when
+/// a close took the session before the write applied: nothing was applied,
+/// and the caller judges the write again by what holds the path now.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
     preconditions: WritePreconditions,
     content: &str,
-) -> Response {
+) -> Option<Response> {
     let outcome = match session
         .apply_http_replace(
             "$http",
@@ -3424,20 +3608,25 @@ async fn write_via_session(
         )
         .await
     {
+        Ok(HttpReplaceOutcome::Closed) => return None,
         Ok(outcome) => outcome,
         Err(e) => {
             // DocTooLarge is the only reachable variant here: the
             // session takes the text whole and applies no change set.
-            return err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string());
+            return Some(err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()));
         }
     };
     if let Some(response) =
         session_replace_response(outcome, Some(session.epoch()), || session.http_write_view())
     {
-        return response;
+        return Some(response);
     }
     let flushed = flush_session(session, workspace, &state.self_writes).await;
-    session_write_flush_response(flushed, || session.http_write_view(), "doc")
+    Some(session_write_flush_response(
+        flushed,
+        || session.http_write_view(),
+        "doc",
+    ))
 }
 
 /// Write an attached path through its scene session: CAS against the
@@ -3446,31 +3635,37 @@ async fn write_via_session(
 /// a flush, answer with the post-flush token. Status shapes match the
 /// disk path. An unresolved session conflict takes precedence and
 /// answers 409 with the conflicting disk token; otherwise a body that
-/// is not a usable scene is a 400 and never touches the session.
+/// is not a usable scene is a 400 and never touches the session. `None`
+/// when a close took the session first, as for a document session.
 async fn write_via_scene_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<SceneSession>,
     preconditions: WritePreconditions,
     content: &str,
-) -> Response {
+) -> Option<Response> {
     let outcome =
         match session.apply_http_replace(content, preconditions, state.scene_sessions.freezes()) {
+            Ok(HttpReplaceOutcome::Closed) => return None,
             Ok(outcome) => outcome,
             Err(e) => {
-                return match e {
+                return Some(match e {
                     SceneError::Invalid(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
                     SceneError::TooLarge { .. } => {
                         err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
                     }
-                };
+                });
             }
         };
     if let Some(response) = session_replace_response(outcome, None, || session.http_write_view()) {
-        return response;
+        return Some(response);
     }
     let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
-    session_write_flush_response(flushed, || session.http_write_view(), "scene")
+    Some(session_write_flush_response(
+        flushed,
+        || session.http_write_view(),
+        "scene",
+    ))
 }
 
 pub(crate) fn parse_optional_mtime_ns(value: Option<&str>) -> Result<Option<i64>, String> {
@@ -8462,6 +8657,206 @@ mod doc_divert_tests {
         .await
     }
 
+    /// A first attach of a path and classic writes of it on the disk path
+    /// all finish on a blocking pool of one thread and of two, documents and
+    /// drawings: no thread of the pool waits for the path's lock while the
+    /// attach that holds it waits for a thread. The writes' bodies are still
+    /// arriving when the attach starts, so each write that took a thread
+    /// would wait for the path's lock once its body ended.
+    #[test]
+    fn a_first_attach_and_disk_writes_of_its_path_finish_on_a_small_blocking_pool() {
+        const WRITES: usize = 2;
+        let scene = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        for pool in [1, 2] {
+            for (path, content) in [("a.md", "seed text"), ("b.excalidraw", scene)] {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .max_blocking_threads(pool)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
+                let outcome = runtime.block_on(async {
+                    let workspace = state.try_workspace().unwrap();
+                    workspace.write_text(path, content).unwrap();
+                    let mut bodies = Vec::new();
+                    let mut writes = Vec::new();
+                    for _ in 0..WRITES {
+                        let (tx, rx) =
+                            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+                        let stream = futures::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|chunk| (chunk, rx))
+                        });
+                        for chunk in content.as_bytes().chunks(4) {
+                            tx.send(Ok(Bytes::copy_from_slice(chunk))).unwrap();
+                        }
+                        bodies.push(tx);
+                        let state = state.clone();
+                        writes.push(tokio::spawn(async move {
+                            raw_put_body(
+                                State(state),
+                                AxumPath(path.to_string()),
+                                Body::from_stream(stream),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .status()
+                        }));
+                    }
+                    // The writes' consumers take the pool's threads before
+                    // the attach looks for one.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let attach = {
+                        let state = state.clone();
+                        let workspace = workspace.clone();
+                        tokio::spawn(async move {
+                            if path.ends_with(".excalidraw") {
+                                state
+                                    .scene_sessions
+                                    .attach(&workspace, path, "w1")
+                                    .await
+                                    .map(drop)
+                                    .map_err(|error| error.to_string())
+                            } else {
+                                state
+                                    .doc_sessions
+                                    .attach(&workspace, path, "w1", None)
+                                    .await
+                                    .map(drop)
+                                    .map_err(|error| error.to_string())
+                            }
+                        })
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    drop(bodies);
+                    let all = async {
+                        let mut statuses = Vec::new();
+                        for write in &mut writes {
+                            statuses.push(write.await.unwrap());
+                        }
+                        (statuses, attach.await.unwrap())
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(10), all).await
+                });
+                // A stalled pool is not waited for: its threads stay parked.
+                runtime.shutdown_background();
+                let (statuses, attached) = outcome.unwrap_or_else(|_| {
+                    panic!(
+                        "a first attach of {path} and {WRITES} disk writes of it did not finish \
+                         on a blocking pool of {pool}"
+                    )
+                });
+                assert!(
+                    attached.is_ok(),
+                    "the attach of {path} answered {attached:?}"
+                );
+                assert!(
+                    statuses
+                        .iter()
+                        .all(|status| matches!(*status, StatusCode::OK | StatusCode::CONFLICT)),
+                    "the writes of {path} answered {statuses:?}"
+                );
+            }
+        }
+    }
+
+    /// A classic write whose session closed while its body was arriving,
+    /// and was replaced at its path since, is judged by the session that
+    /// holds the path now: it named the closed session's object, so it is
+    /// refused naming the new one, and neither the file nor a record takes
+    /// its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_whose_session_closed_meanwhile_is_judged_by_its_replacement() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "base").unwrap();
+        let (first, first_frames) = {
+            let mut handle = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "w1", None)
+                .await
+                .unwrap();
+            let frames = handle.take_frames();
+            (handle, frames)
+        };
+        let first_epoch = first.session().epoch().to_string();
+        let token = first
+            .session()
+            .http_write_view()
+            .disk_mtime_ns
+            .expect("the file's token");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        tx.send(Ok(Bytes::from_static(b"zombie"))).unwrap();
+        let stream =
+            futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+        let put = {
+            let app = crate::router(state.clone());
+            let uri = format!(
+                "/api/fs/a.md?authority_version=0&authority_epoch={first_epoch}\
+                 &expected_mtime_ns={token}"
+            );
+            tokio::spawn(async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(uri)
+                        .body(Body::from_stream(stream))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        // The route has found the first session and waits for the body.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(first);
+        drop(first_frames);
+        state
+            .doc_sessions
+            .close_all("reset", Some(&workspace), &state.self_writes)
+            .await;
+        let mut second = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w2", None)
+            .await
+            .unwrap();
+        let _second_frames = second.take_frames();
+        let second_epoch = second.session().epoch().to_string();
+        assert_ne!(first_epoch, second_epoch, "fixture: a new object");
+        drop(tx);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), put)
+            .await
+            .expect("the write answered")
+            .unwrap();
+        let status = response.status();
+        let body = body_json(response).await;
+        let record = crate::doc_sessions::recovery::read(
+            &workspace,
+            crate::doc_sessions::recovery::RecoveryKind::Document,
+            "a.md",
+        );
+        assert_eq!(
+            (
+                status,
+                body["current_authority_epoch"].as_str().map(str::to_string),
+                workspace.read_text("a.md").unwrap(),
+                second.session().http_read_view().content,
+                matches!(record, Ok(crate::doc_sessions::recovery::Stored::Missing)),
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some(second_epoch),
+                "base".to_string(),
+                "base".to_string(),
+                true,
+            ),
+            "(status, the object the refusal names, the file, the live text, no record) after a \
+             write whose session closed while its body arrived; body {body}"
+        );
+    }
+
     #[tokio::test]
     async fn a_new_upload_names_its_window_and_a_replacement_does_not() {
         use crate::self_writes::SelfWriteOrigin;
@@ -11068,9 +11463,13 @@ mod scene_divert_tests {
         };
         let hold = {
             let state = state.clone();
-            tokio::task::spawn_blocking(move || crate::routes::hold_editors(state).0)
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(move || {
+                crate::routes::hold_editors(state)
+                    .expect("a hold on the editors")
+                    .0
+            })
+            .await
+            .unwrap()
         };
         let refused = |resp: &axum::response::Response| {
             (
@@ -11182,9 +11581,13 @@ mod scene_divert_tests {
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let hold = {
             let state = state.clone();
-            tokio::task::spawn_blocking(move || crate::routes::hold_editors(state).0)
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(move || {
+                crate::routes::hold_editors(state)
+                    .expect("a hold on the editors")
+                    .0
+            })
+            .await
+            .unwrap()
         };
         for (path, action) in [
             ("n.md", "reload"),

@@ -1128,12 +1128,17 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // standalone terminal refuses, while a hosted terminal still carries the
     // host handle so a close that lands on its socket can unmount the right
     // workspace tenant by root.
+    // The tenant's stop, shared by its task owner, its editor sockets, its
+    // flushers' close and a standalone serve's close, which marks it a close.
+    let tenant_stop = Arc::new(chan_library::TenantStop::default());
     let unserve_scope = match unserve {
         chan_library::UnserveMode::Standalone if matches!(tenant, TenantKind::Workspace { .. }) => {
             chan_library::UnserveScope::Standalone {
                 root: workspace_root.clone(),
                 shutdown_tx: shutdown_tx.clone(),
-                editors: Arc::default(),
+                editors: Arc::new(chan_library::StandaloneEditors::with_stop(Arc::clone(
+                    &tenant_stop,
+                ))),
             }
         }
         chan_library::UnserveMode::Host(weak) => chan_library::UnserveScope::Host(weak),
@@ -1289,6 +1294,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         window_titles: desktop.window_titles.clone(),
         instance_id: random_token(),
         standalone_files,
+        tenant_stop: Arc::clone(&tenant_stop),
+        editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
     });
     // A standalone serve's close holds this tenant's editors through the
     // cell, as a host's close holds them through the tenant's artifacts.
@@ -1324,6 +1331,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         let records_first = Arc::new(collab_sessions::RecordsFirst::new(
             state.doc_sessions.clone(),
             state.scene_sessions.clone(),
+            Arc::clone(&tenant_stop),
         ));
         // Doc-session background tasks: the flusher debounces dirty
         // sessions to atomic CAS disk writes and runs the detach-grace
@@ -1377,7 +1385,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     } else {
         Router::new().nest(&config.prefix, inner)
     };
-    let tasks = chan_library::TenantTaskOwner::new(shutdown_tx.clone(), task_handles);
+    let tasks =
+        chan_library::TenantTaskOwner::with_stop(shutdown_tx.clone(), task_handles, tenant_stop);
 
     Ok(AppArtifacts {
         app,
@@ -2091,15 +2100,21 @@ impl chan_library::WorkspaceCellHandle for CellHandle {
         }
     }
 
-    /// Waits for a cell a reset or an import holds, within the host's bound.
-    fn hold_editors(&self) -> (chan_library::EditorHold, Vec<String>) {
-        match self.state.upgrade() {
-            Some(state) => {
-                let (freeze, unrecorded) = crate::routes::hold_editors(state);
-                (Box::new(freeze), unrecorded)
-            }
-            None => (Box::new(()), Vec::new()),
-        }
+    /// The tenant's one hold in flight is claimed here, without waiting;
+    /// the hold waits for a cell a reset or an import holds within its own
+    /// bound.
+    fn hold_editors(&self) -> Option<chan_library::PendingHold> {
+        let Some(state) = self.state.upgrade() else {
+            return Some(Box::new(|| {
+                Ok((Box::new(()) as chan_library::EditorHold, Vec::new()))
+            }));
+        };
+        let claim = crate::routes::HoldClaim::take(&state)?;
+        Some(Box::new(move || {
+            let _claim = claim;
+            let (freeze, unrecorded) = crate::routes::hold_editors(state)?;
+            Ok((Box::new(freeze) as chan_library::EditorHold, unrecorded))
+        }))
     }
 
     fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
@@ -2220,6 +2235,12 @@ pub async fn serve(
     // Grace expiry returns to teardown on Unix and exits on Windows.
     let serve_result = graceful_serve(listener, app, signal_tx).await;
     artifacts.tasks.shutdown().await;
+    // The editor sockets tell their pages what became of their text before
+    // the process ends, within a short bound.
+    let told = tokio::time::Instant::now() + chan_library::EDITOR_PAGES_EXIT_BOUND;
+    if !artifacts.tasks.stop().pages_told_by(told).await {
+        tracing::warn!("an editor socket had not finished telling its page at the exit's bound");
+    }
     extension_runtime.shutdown().await;
     #[cfg(all(test, unix))]
     host_release_test_support::teardown();

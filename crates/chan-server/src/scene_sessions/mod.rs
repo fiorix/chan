@@ -43,6 +43,8 @@
 
 pub mod scene;
 
+use crate::collab_sessions::CloseEnd;
+use chan_library::StopKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -152,6 +154,8 @@ pub struct SceneSession {
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
     record_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    #[cfg(test)]
+    write_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
 }
 
 struct AttachSink {
@@ -466,6 +470,8 @@ impl SceneSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             record_gate: Mutex::new(None),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
         }
     }
 
@@ -752,6 +758,8 @@ impl SceneSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             record_gate: Mutex::new(None),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
         }
     }
 
@@ -816,8 +824,14 @@ impl SceneSession {
     /// session's record is written or removed. A write or removal that fails
     /// leaves `recovery_pending` set: the record does not hold the state, and
     /// the flusher's next tick tries again.
+    ///
+    /// A closed session writes nothing, as a document session's does: its
+    /// close set `closed` under this lock after its own last record write.
     async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
         let _record = self.record_lock.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let record = self.record_capture();
         #[cfg(test)]
         self.wait_at_record_gate().await;
@@ -857,6 +871,30 @@ impl SceneSession {
             .record_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Hold this session's next write of its file at its gate, after the
+    /// capture that decides it and before the write, as a document
+    /// session's.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_write(&self, gate: crate::doc_sessions::RecordGate) {
+        *self
+            .write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_write_gate(&self) {
+        let gate = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
     }
 
     /// The flusher tick's record write, under `record_lock` alone.
@@ -1006,6 +1044,10 @@ impl SceneSession {
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
         let mut st = self.lock_state();
+        // A close took this session: it takes and writes nothing.
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(HttpReplaceOutcome::Closed);
+        }
         if editors.held() {
             return Ok(HttpReplaceOutcome::Frozen);
         }
@@ -1257,6 +1299,10 @@ impl SceneSession {
     /// conflict intact.
     pub(crate) fn reload_conflict(&self, editors: &Freezes) -> Resolution {
         let mut st = self.lock_state();
+        // A close took this session: it takes and writes nothing.
+        if self.closed.load(Ordering::SeqCst) {
+            return Resolution::Closed;
+        }
         if editors.held() {
             return Resolution::Frozen;
         }
@@ -1341,6 +1387,10 @@ impl SceneSession {
         let _io = self.io_lock.lock().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
+            // A close took this session: it takes and writes nothing.
+            if self.closed.load(Ordering::SeqCst) {
+                return Resolution::Closed;
+            }
             if editors.held() {
                 return Resolution::Frozen;
             }
@@ -1367,10 +1417,21 @@ impl SceneSession {
         let written = flush_session_locked(self, workspace, self_writes).await;
         if !written {
             let mut st = self.lock_state();
-            if matches!(st.session_state, SessionState::Dirty { .. }) {
+            // Dirty still, or observing the disk the failed write met, as
+            // the document session's overwrite judges it.
+            if matches!(
+                st.session_state,
+                SessionState::Dirty { .. }
+                    | SessionState::Observing {
+                        dirty_since: Some(_),
+                        ..
+                    }
+            ) {
                 st.flushed_mtime_ns = flushed_mtime_ns;
                 st.flushed_size = flushed_size;
                 st.baseline.verbatim = verbatim;
+                let mut conflict = conflict;
+                conflict.authority_version = st.version;
                 st.session_state = SessionState::Conflicted(conflict);
                 st.flush_now = false;
             }
@@ -1497,6 +1558,12 @@ const UNCONFIRMED_AT_SHUTDOWN_ERROR: &str = "the server shut down before it coul
      this drawing reached its file or a recovery copy: it may be lost on the server, and this \
      page may hold the only copy; save a copy to keep it";
 
+/// [`UNCONFIRMED_AT_SHUTDOWN_ERROR`] at a close of the workspace (a
+/// turn-off, a removal), where the server lives on.
+const UNCONFIRMED_AT_CLOSE_ERROR: &str = "the workspace closed before the server could say \
+     whether this drawing reached its file or a recovery copy: it may be lost on the server, and \
+     this page may hold the only copy; save a copy to keep it";
+
 /// What a shutdown's close says of a session whose scene reached neither its
 /// file nor its record, before `closed`: the server lets it go, and the page
 /// holds the only copy.
@@ -1516,12 +1583,16 @@ struct FlushJob {
 impl SceneAttachHandle {
     /// The flush error a socket sends its page at the end of its shutdown
     /// grace when the session's close has not reached it, as the document
-    /// handle's: `None` while the file holds the session's scene.
-    pub(crate) fn unconfirmed_at_shutdown(&self) -> Option<String> {
+    /// handle's: `None` while the file holds the session's scene, and words
+    /// that say what stopped, the server or the workspace.
+    pub(crate) fn unconfirmed_at_shutdown(&self, stop: StopKind) -> Option<String> {
         let st = self.session.lock_state();
-        st.session_state
-            .is_dirty()
-            .then(|| flush_error_frame(UNCONFIRMED_AT_SHUTDOWN_ERROR))
+        st.session_state.is_dirty().then(|| {
+            flush_error_frame(match stop {
+                StopKind::Exit => UNCONFIRMED_AT_SHUTDOWN_ERROR,
+                StopKind::Close => UNCONFIRMED_AT_CLOSE_ERROR,
+            })
+        })
     }
 
     #[cfg(test)]
@@ -2097,10 +2168,18 @@ impl SceneRegistry {
                 && !st.session_state.is_dirty()
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64;
-            if reap {
-                session.closed.store(true, Ordering::Relaxed);
+            if !reap {
+                return true;
             }
-            !reap
+            // Left for a later pass while a write of it is in flight, as
+            // the document registry's reaper leaves one.
+            let (Ok(_io), Ok(_record)) =
+                (session.io_lock.try_lock(), session.record_lock.try_lock())
+            else {
+                return true;
+            };
+            session.closed.store(true, Ordering::SeqCst);
+            false
         });
     }
 
@@ -2119,35 +2198,42 @@ impl SceneRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
-        self.close_sessions(reason, workspace, self_writes, true)
+        self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)
             .await
     }
 
     /// The close of a tenant that is shutting down, as the document
     /// registry's: a session whose scene reached neither its file nor its
-    /// record is let go, its attachments told before `closed` that the
-    /// drawing is lost on the server, and its caller writes every record of
-    /// both kinds first.
+    /// record is let go, its attachments told that the drawing is lost on
+    /// the server, and its caller writes every record of both kinds first.
+    /// Only at a close for good (`stop`) do the pages then hear `closed`; at
+    /// the process's exit they dial again once the server is back.
     pub async fn close_all_at_shutdown(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        stop: StopKind,
     ) -> ClosedSessions {
-        self.close_sessions("shutdown", workspace, self_writes, false)
+        let end = match stop {
+            StopKind::Close => CloseEnd::ForGood,
+            StopKind::Exit => CloseEnd::Exit,
+        };
+        self.close_sessions("shutdown", workspace, self_writes, end)
             .await
     }
 
-    /// The body of both closes; `keep` says whether a session whose scene
+    /// The body of both closes; `end` says whether a session whose scene
     /// reached neither its file nor its record is kept open or let go with
-    /// its loss told, and whether the close writes every record first or
-    /// its caller did, as a shutdown's does.
+    /// its loss told, whether the close writes every record first or its
+    /// caller did, as a shutdown's does, and whether the pages hear `closed`.
     async fn close_sessions(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
-        keep: bool,
+        end: CloseEnd,
     ) -> ClosedSessions {
+        let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
         // A shutdown's caller wrote every session's record of both kinds
@@ -2162,6 +2248,9 @@ impl SceneRegistry {
             let failures_before = session.lock_state().flush_failures;
             let _io = session.io_lock.lock().await;
             let recorded = flush_and_record(&session, workspace, self_writes).await;
+            // `closed` is set under the record lock, after the close's last
+            // record write, as the document registry's close sets it.
+            let _record = session.record_lock.lock().await;
             let mut st = session.lock_state();
             let unwritten = st.session_state.is_dirty();
             let unrecorded = unwritten && (!recorded || st.recovery_pending);
@@ -2183,8 +2272,10 @@ impl SceneRegistry {
             if unwritten && !unrecorded {
                 closed.unwritten.push(session.path.clone());
             }
-            session.closed.store(true, Ordering::Relaxed);
-            st.fan(&serialize(&ServerFrame::Closed { reason }));
+            session.closed.store(true, Ordering::SeqCst);
+            if end != CloseEnd::Exit {
+                st.fan(&serialize(&ServerFrame::Closed { reason }));
+            }
             st.attaches.clear();
             st.cursors.clear();
             drop(st);
@@ -2391,6 +2482,8 @@ async fn flush_session_locked(
             }
             return !conflicted;
         };
+        #[cfg(test)]
+        session.wait_at_write_gate().await;
         // The canonical strict write preflight performs filesystem
         // syscalls, so keep the whole probe off the async runtime.
         // Reserve only after it succeeds; every later failure cancels.
@@ -2718,7 +2811,13 @@ pub fn spawn_flusher(
                             }
                         }
                         let closed = registry
-                            .close_all_at_shutdown(ws.as_ref(), &self_writes)
+                            .close_all_at_shutdown(
+                                ws.as_ref(),
+                                &self_writes,
+                                records_first
+                                    .as_ref()
+                                    .map_or(StopKind::Exit, |first| first.stop_kind()),
+                            )
                             .await;
                         if !closed.lost.is_empty() {
                             tracing::warn!(
@@ -2800,7 +2899,9 @@ pub(crate) async fn characterization_http_trace(
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
-            HttpReplaceOutcome::Applied | HttpReplaceOutcome::Frozen => {
+            HttpReplaceOutcome::Applied
+            | HttpReplaceOutcome::Frozen
+            | HttpReplaceOutcome::Closed => {
                 panic!("characterization expected a refusal of the write's own")
             }
             HttpReplaceOutcome::PreconditionRequired {
@@ -4194,6 +4295,321 @@ mod tests {
             fx.registry.lock_sessions().len(),
             1,
             "unflushed content must never be reaped away"
+        );
+    }
+
+    /// The record on disk for `path`: its lifecycle word, and whether its
+    /// scene holds element `id`; or what the store holds instead.
+    fn record_on_disk(fx: &Fixture, path: &str, id: &str) -> String {
+        match recovery::read(&fx.workspace, RecoveryKind::Scene, path) {
+            Ok(recovery::Stored::Record(record)) => {
+                let lifecycle = match record.lifecycle {
+                    RecoveryState::Dirty => "dirty",
+                    RecoveryState::Conflicted { .. } => "conflicted",
+                    RecoveryState::Clean => "clean",
+                    RecoveryState::Removed => "removed",
+                };
+                let holds = record.authority.content.contains(&format!("\"{id}\""));
+                format!("{lifecycle} {}", if holds { id } else { "without it" })
+            }
+            Ok(recovery::Stored::Missing) => "missing".into(),
+            Ok(_) | Err(_) => "other".into(),
+        }
+    }
+
+    /// A clean drawing session the reaper closed, beside the session an
+    /// attach built at its path since.
+    async fn reaped_and_replaced(fx: &Fixture) -> (Arc<SceneSession>, SceneAttachHandle) {
+        let (first, _frames) = attach(fx, "b.excalidraw", "w1").await;
+        let reaped = Arc::clone(first.session());
+        drop(first);
+        reaped.detached_at.store(
+            now_unix_millis() - SCENE_DETACH_GRACE.as_millis() as i64 - 1_000,
+            Ordering::Relaxed,
+        );
+        fx.registry.reap_pass();
+        assert!(reaped.closed.load(Ordering::Relaxed), "fixture: reaped");
+        let (second, _frames) = attach(fx, "b.excalidraw", "w2").await;
+        assert!(!Arc::ptr_eq(second.session(), &reaped), "fixture: replaced");
+        (reaped, second)
+    }
+
+    /// The drawing twin: a reaped session's late reconcile leaves the record
+    /// its replacement stored as it is.
+    #[tokio::test]
+    async fn a_reaped_drawings_late_reconcile_leaves_its_replacements_record() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (reaped, second) = reaped_and_replaced(&fx).await;
+        second
+            .push(vec![elem("kept", 1, 5, "a1")], None, None)
+            .unwrap();
+        second
+            .session()
+            .persist_record(&fx.workspace)
+            .await
+            .expect("the replacement's record");
+        assert_eq!(
+            record_on_disk(&fx, "b.excalidraw", "kept"),
+            "dirty kept",
+            "fixture"
+        );
+        reconcile_session(&reaped, &fx.workspace).await;
+        assert_eq!(
+            record_on_disk(&fx, "b.excalidraw", "kept"),
+            "dirty kept",
+            "the replacement's record after a late reconcile of the reaped drawing"
+        );
+    }
+
+    /// The drawing twin: a classic write that reaches a reaped session takes
+    /// nothing and leaves no record.
+    #[tokio::test]
+    async fn a_classic_write_to_a_reaped_drawing_takes_nothing_and_writes_no_record() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (reaped, second) = reaped_and_replaced(&fx).await;
+        drop(second);
+        let view = reaped.http_write_view();
+        let outcome = reaped.apply_http_replace(
+            &body(json!([elem("zombie", 1, 5, "a1")])),
+            WritePreconditions {
+                authority_version: Some(view.authority_version),
+                expected_mtime_ns: view.disk_mtime_ns,
+                ..WritePreconditions::default()
+            },
+            fx.registry.freezes(),
+        );
+        let _ = reaped.persist_record(&fx.workspace).await;
+        assert_eq!(
+            (
+                matches!(outcome, Ok(HttpReplaceOutcome::Applied)),
+                reaped.http_read_view().content.contains("\"zombie\""),
+                record_on_disk(&fx, "b.excalidraw", "zombie"),
+            ),
+            (false, false, "missing".to_string()),
+            "(applied, the reaped drawing holds it, the record) after a classic write to it"
+        );
+    }
+
+    /// The drawing twin: the reaper does not close a session while one of
+    /// its record writes is in flight.
+    #[tokio::test]
+    async fn the_reaper_leaves_a_drawing_whose_record_write_is_in_flight() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        session.detached_at.store(
+            now_unix_millis() - SCENE_DETACH_GRACE.as_millis() as i64 - 1_000,
+            Ordering::Relaxed,
+        );
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let writing = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the record write was held")
+            .expect("gate");
+        fx.registry.reap_pass();
+        let reaped_while_writing = session.closed.load(Ordering::Relaxed);
+        let _ = release.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), writing).await;
+        fx.registry.reap_pass();
+        assert_eq!(
+            (reaped_while_writing, session.closed.load(Ordering::Relaxed)),
+            (false, true),
+            "(reaped while its record write was in flight, reaped once it ended)"
+        );
+    }
+
+    /// The drawing twin: an overwrite of a session a close took writes
+    /// neither the file nor a record.
+    #[tokio::test]
+    async fn a_closed_drawings_overwrite_writes_nothing() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (ha, _rx) = attach(&fx, "b.excalidraw", "w1").await;
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        ha.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        ha.session().merge_disk(disk, &stat);
+        let session = Arc::clone(ha.session());
+        drop(ha);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let record_before = record_on_disk(&fx, "b.excalidraw", "x");
+        let resolution = session
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .await;
+        let on_disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
+            .unwrap()
+            .element("x")
+            .unwrap()
+            .value["x"]
+            .clone();
+        assert_eq!(
+            (
+                resolution == Resolution::Resolved,
+                on_disk,
+                record_on_disk(&fx, "b.excalidraw", "x"),
+            ),
+            (false, json!(30), record_before),
+            "(resolved, the file's x, the record) after an overwrite of a closed drawing"
+        );
+    }
+
+    /// The drawing twin: an overwrite whose write meets a file changed again
+    /// since the conflict was captured keeps the session in its conflict,
+    /// and its record says so.
+    #[tokio::test]
+    async fn an_overwrite_that_meets_a_newer_disk_write_keeps_the_drawing_conflicted() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (ha, mut rx) = attach(&fx, "b.excalidraw", "w1").await;
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        ha.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        ha.session().merge_disk(disk, &stat);
+        assert!(
+            ha.session().conflict_baseline().is_some(),
+            "fixture: conflicted"
+        );
+        let mut again = elem("x", 3, 4, "a1");
+        again["x"] = json!(40);
+        fx.external_write("b.excalidraw", &body(json!([again])));
+        drain(&mut rx);
+        let resolution = ha
+            .session()
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .await;
+        let on_disk = Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
+            .unwrap()
+            .element("x")
+            .unwrap()
+            .value["x"]
+            .clone();
+        assert_eq!(
+            (
+                resolution,
+                ha.session().http_read_view().disk_conflicted,
+                record_on_disk(&fx, "b.excalidraw", "x"),
+                on_disk,
+            ),
+            (
+                Resolution::Failed,
+                true,
+                "conflicted x".to_string(),
+                json!(40)
+            ),
+            "(resolution, conflicted, the record, the file's x) after an overwrite that met a \
+             newer disk write"
+        );
+    }
+
+    /// The drawing twin: a change pushed while an overwrite's write is under
+    /// way, which then fails, is in the conflict the session holds again, at
+    /// the session's version, so its record loads.
+    #[tokio::test]
+    async fn a_change_during_a_failed_overwrite_leaves_a_conflict_its_record_can_load() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (ha, _rx) = attach(&fx, "b.excalidraw", "w1").await;
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        ha.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        ha.session().merge_disk(disk, &stat);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        ha.session()
+            .test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        let overwrite = {
+            let session = Arc::clone(ha.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                session
+                    .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the overwrite's write was held")
+            .expect("gate");
+        ha.push(vec![elem("pushed", 1, 9, "a2")], None, None)
+            .expect("a push while the overwrite writes");
+        ha.session().test_fail_after_preflight();
+        let _ = release.send(());
+        let resolution = tokio::time::timeout(Duration::from_secs(10), overwrite)
+            .await
+            .expect("the overwrite ended")
+            .expect("overwrite task");
+        let (version, conflict_version) = {
+            let st = ha.session().lock_state();
+            let conflict_version = match &st.session_state {
+                SessionState::Conflicted(conflict) => Some(conflict.authority_version),
+                _ => None,
+            };
+            (st.version, conflict_version)
+        };
+        // The failure the seam made left a directory at the path; the file
+        // is put back as the other writer left it before the record loads.
+        std::fs::remove_dir(fx.root.path().join("b.excalidraw")).expect("the seam's directory");
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        fx.workspace
+            .write_text("b.excalidraw", &body(json!([disk_element])))
+            .unwrap();
+        let record = match recovery::read(&fx.workspace, RecoveryKind::Scene, "b.excalidraw") {
+            Ok(recovery::Stored::Record(record)) => Some(record),
+            _ => None,
+        };
+        let loads = record.is_some_and(|record| {
+            SceneSession::from_recovery(
+                "b.excalidraw",
+                Some((
+                    fx.workspace.read_text("b.excalidraw").unwrap(),
+                    fx.workspace.stat("b.excalidraw").unwrap(),
+                )),
+                None,
+                record,
+            )
+            .is_ok()
+        });
+        assert_eq!(
+            (resolution, conflict_version, loads),
+            (Resolution::Failed, Some(version), true),
+            "(resolution, the conflict's version, the record loads) after a change during a \
+             failed overwrite"
         );
     }
 

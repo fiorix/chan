@@ -182,7 +182,7 @@ pub use metadata::{
 pub use metadata::{api_metadata_export, api_metadata_import};
 pub(crate) use metadata::{
     held_records_refusal, held_records_sentence, hold_editors, load_editor_recoveries,
-    unwritten_text_refusal,
+    unwritten_text_refusal, HoldClaim,
 };
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;
@@ -219,10 +219,49 @@ pub use ws::ws_upgrade;
 #[cfg(all(test, unix))]
 pub(crate) use ws::{identification_start_request, open_survey_id};
 
+/// Resolves once a document or drawing socket told of its tenant's stop
+/// has waited long enough for its session's close: at `deadline`, its
+/// grace's end, or as soon as the tenant's tasks have ended, finished or
+/// aborted, with that close never to come.
+pub(super) async fn editor_close_unanswered(
+    deadline: Option<tokio::time::Instant>,
+    tasks_ended: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    let deadline = deadline.unwrap_or_else(tokio::time::Instant::now);
+    tokio::select! {
+        () = tokio::time::sleep_until(deadline) => {}
+        _ = tasks_ended.wait_for(|ended| *ended) => {}
+    }
+}
+
+/// The transport close of a document or drawing socket whose session's
+/// frames have all gone out. At the process's exit (`stopping`, and the stop
+/// not a close) the close sent no `closed`, and the page is told the server
+/// is going (1001), so it dials again once the server is back; otherwise
+/// `closed` was the last frame, or the attach was evicted (1000).
+pub(super) fn editor_close_frame(
+    state: &crate::state::AppState,
+    stopping: bool,
+    closed: &'static str,
+) -> axum::extract::ws::CloseFrame {
+    if stopping && state.tenant_stop.kind() == chan_library::StopKind::Exit {
+        axum::extract::ws::CloseFrame {
+            code: 1001,
+            reason: "server shutdown".into(),
+        }
+    } else {
+        axum::extract::ws::CloseFrame {
+            code: 1000,
+            reason: closed.into(),
+        }
+    }
+}
+
 /// How long a document or drawing socket keeps forwarding its session's
 /// frames once its tenant is told to shut down: the tenant tasks' grace,
 /// within which the flushers' closes send their last frames (a stated loss,
-/// then `closed`), and a second more for those frames to go out.
+/// then `closed` at a close for good), and a second more for those frames
+/// to go out. The end of the tenant's tasks ends the wait sooner.
 const EDITOR_SOCKET_SHUTDOWN_GRACE: std::time::Duration =
     std::time::Duration::from_secs(chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE.as_secs() + 1);
 

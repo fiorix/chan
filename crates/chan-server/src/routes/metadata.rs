@@ -429,13 +429,28 @@ pub(crate) fn held_records_sentence(
 }
 
 /// How to let go of the unsaved text of the workspace at `root`, after a
-/// refusal's words: a forget that discards it.
+/// refusal's words: a forget that discards it, its root quoted so the
+/// command pastes into a shell whatever the root holds.
 fn discard_sentence(root: &Path) -> String {
     format!(
         "; or, if none of it is needed, forget the workspace and discard that text with \
          `chan workspace forget --discard-unsaved {}`",
-        root.display()
+        shell_word(&root.to_string_lossy())
     )
+}
+
+/// `text` as one word of the shell a person types a command into: POSIX
+/// single quotes, or PowerShell's on Windows, each doubling or escaping a
+/// single quote inside.
+fn shell_word(text: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        super::team_config::sh_squote(text)
+    }
+    #[cfg(windows)]
+    {
+        format!("'{}'", text.replace('\'', "''"))
+    }
 }
 
 /// The words of a refusal of a close or a removal whose hold on the
@@ -1270,6 +1285,63 @@ pub(super) fn close_workspace_sessions(
     unsettled
 }
 
+/// How long a hold on the editors waits for the workspace's cell, which a
+/// reset or an import holds for its whole swap, before it gives its thread
+/// of the blocking pool and its share of the freeze back: the close's hop
+/// budget, by which the close has answered anyway.
+const HOLD_CELL_WAIT: std::time::Duration = chan_library::host::REMOVAL_HOP_TIMEOUT;
+
+/// A tenant's one hold on its editors in flight
+/// ([`AppState::editor_hold_in_flight`]), claimed without waiting and let go
+/// as it drops, once the hold's blocking work has ended.
+pub(crate) struct HoldClaim(Arc<AppState>);
+
+impl HoldClaim {
+    /// Claim `state`'s hold, or `None` while another is in flight.
+    pub(crate) fn take(state: &Arc<AppState>) -> Option<Self> {
+        state
+            .editor_hold_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()?;
+        Some(Self(Arc::clone(state)))
+    }
+}
+
+impl Drop for HoldClaim {
+    fn drop(&mut self) {
+        self.0
+            .editor_hold_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The cell's write guard, taken by looking again every `CELL_RETRY` until
+/// `wait` has passed, so a thread that waits for it is given back to the
+/// blocking pool at that bound rather than when the holder lets go. `None`
+/// when another holder kept it for the whole wait.
+fn write_cell_within(
+    cell: &std::sync::RwLock<Option<WorkspaceCell>>,
+    wait: std::time::Duration,
+) -> Option<std::sync::RwLockWriteGuard<'_, Option<WorkspaceCell>>> {
+    let give_up = std::time::Instant::now() + wait;
+    loop {
+        match cell.try_write() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= give_up {
+            return None;
+        }
+        std::thread::sleep(crate::doc_sessions::CELL_RETRY);
+    }
+}
+
 /// The tenant's side of a hold on a mounted workspace's editors before a
 /// removal or a turn-off closes it
 /// (`chan_library::WorkspaceCellHandle::hold_editors`): freeze them, then,
@@ -1278,15 +1350,20 @@ pub(super) fn close_workspace_sessions(
 /// every drawing, and only then flush every session of both kinds, with
 /// every session open. Answers the freeze, which the caller keeps through
 /// its close or drops to thaw, beside the paths whose text reached neither
-/// its file nor its record. The freeze and the cell's guard last as long as
-/// this does: on a root that stopped answering, until it answers. Blocking.
-pub(crate) fn hold_editors(state: Arc<AppState>) -> (EditorFreeze, Vec<String>) {
+/// its file nor its record. The cell is waited for within
+/// [`HOLD_CELL_WAIT`]: one another operation (a reset, an import) holds past
+/// it answers `EditorsStillWriting`, with this hold's share of the freeze let
+/// go and its thread given back. Once the cell is taken, the freeze and the
+/// cell's guard last as long as the writes do: on a root that stopped
+/// answering, until it answers. Blocking.
+pub(crate) fn hold_editors(
+    state: Arc<AppState>,
+) -> Result<(EditorFreeze, Vec<String>), chan_library::Error> {
     let freeze = EditorFreeze::new(&state);
     let unrecorded = {
-        let cell = state
-            .workspace_cell
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cell) = write_cell_within(&state.workspace_cell, HOLD_CELL_WAIT) else {
+            return Err(chan_library::Error::EditorsStillWriting);
+        };
         let workspace = cell.as_ref().map(|cell| Arc::clone(&cell.workspace));
         futures::executor::block_on(async {
             if let Some(workspace) = &workspace {
@@ -1306,7 +1383,7 @@ pub(crate) fn hold_editors(state: Arc<AppState>) -> (EditorFreeze, Vec<String>) 
             unrecorded
         })
     };
-    (freeze, unrecorded)
+    Ok((freeze, unrecorded))
 }
 
 /// Write or remove the record of every document and every drawing session
@@ -1377,17 +1454,19 @@ pub(super) fn restore_busy_workspace(
 /// A route's close of a stopped tenant's editors, as its flushers would
 /// close them: both registries frozen and the record of every session of
 /// both kinds written before either kind is written to its file, then both
-/// kinds closed at once, a page told of text that reached neither.
+/// kinds closed at once, a page told of text that reached neither, and told
+/// `closed` only when the stop is a close.
 async fn close_editors_at_shutdown(state: &AppState, workspace: &Arc<Workspace>) {
     let _frozen = EditorFreeze::new(state);
     record_every_session(state, workspace).await;
+    let kind = state.tenant_stop.kind();
     let (documents, drawings) = futures::join!(
         state
             .doc_sessions
-            .close_all_at_shutdown(Some(workspace), &state.self_writes),
+            .close_all_at_shutdown(Some(workspace), &state.self_writes, kind),
         state
             .scene_sessions
-            .close_all_at_shutdown(Some(workspace), &state.self_writes),
+            .close_all_at_shutdown(Some(workspace), &state.self_writes, kind),
     );
     let lost: Vec<&String> = documents.lost.iter().chain(&drawings.lost).collect();
     if !lost.is_empty() {
@@ -1633,7 +1712,7 @@ mod tests {
         let removal =
             removal_refusal_sentence(&hold, Path::new("/srv/notes")).expect("a refusal's words");
         assert!(
-            removal.contains("`chan workspace forget --discard-unsaved /srv/notes`")
+            removal.contains("`chan workspace forget --discard-unsaved '/srv/notes'`")
                 && !removal.contains("forced"),
             "{removal}"
         );
@@ -1643,6 +1722,30 @@ mod tests {
                 && still.ends_with(chan_library::WORKSPACE_STILL_RELEASING),
             "{still}"
         );
+    }
+
+    /// The forget that discards a workspace's unsaved text is a command a
+    /// person can paste into a shell whatever its root holds: the root is
+    /// quoted, a single quote in it too, in the words of a removal's
+    /// refusal over text in neither file nor record and over its records.
+    #[cfg(unix)]
+    #[test]
+    fn the_discard_command_quotes_the_root_for_a_shell() {
+        let root = Path::new("/srv/my notes/it's $HOME");
+        let quoted = r#"`chan workspace forget --discard-unsaved '/srv/my notes/it'\''s $HOME'`"#;
+        let hold = chan_library::Error::UnwrittenText {
+            paths: vec!["a.md".into()],
+        };
+        let records = chan_library::Error::Core(chan_workspace::ChanError::UnsavedRecoveryText {
+            store: std::path::PathBuf::from("/home/me/.chan/w/editor-sessions"),
+            records: vec!["v1/documents/a.md.json".into()],
+            unreadable: Vec::new(),
+            drafts: Vec::new(),
+        });
+        for refused in [hold, records] {
+            let words = removal_refusal_sentence(&refused, root).expect("a refusal's words");
+            assert!(words.contains(quoted), "{words}");
+        }
     }
 
     /// A removal or a close refused before it closed anything, over text that

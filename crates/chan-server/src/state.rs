@@ -207,6 +207,15 @@ pub struct AppState {
     /// advertises, so a standalone terminal window knows whether it can offer
     /// the file browser and the editor.
     pub standalone_files: Option<Arc<StandaloneFilesState>>,
+    /// The tenant's stop as its editor pages hear of it: whether it is the
+    /// process's exit or a close for good, when the tenant's tasks have
+    /// ended, and the editor sockets still telling their pages
+    /// (`chan_library::TenantStop`). Shared with the tenant's task owner.
+    pub tenant_stop: Arc<chan_library::TenantStop>,
+    /// Set while a removal's or a turn-off's hold on this tenant's editors
+    /// is in flight (`routes::HoldClaim`): one runs at a time, and a close
+    /// that comes meanwhile is answered at once.
+    pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
 }
 
 /// Everything the standalone filesystem surface owns beyond the plain
@@ -488,6 +497,8 @@ pub(crate) mod test_support {
             bulk_transfer: make_test_bulk_transfer_tenant(),
             transfers: Arc::default(),
             instance_id: "test-instance".to_string(),
+            tenant_stop: Arc::default(),
+            editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
             standalone_files: None,
         }
     }

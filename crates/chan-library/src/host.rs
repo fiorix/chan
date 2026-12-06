@@ -31,7 +31,8 @@ use crate::root_locks::{KeyedLockGuard, RootCall, RootCalls, RootKeys, RootLocks
 use crate::tenant::TenantTaskOwner;
 use crate::tenant::{
     terminal_tenant_root, BrowserWindowTarget, HostControl, MissingPath, OpenOutsideAck,
-    TenantArtifacts, TenantBuilder, TerminalTenantOptions, UnserveMode,
+    TenantArtifacts, TenantBuilder, TenantStop, TerminalTenantOptions, UnserveMode,
+    EDITOR_PAGES_EXIT_BOUND,
 };
 use crate::terminal_sessions::{
     CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxWindowHook,
@@ -5843,12 +5844,14 @@ impl WorkspaceHost {
     /// Finish the close of a runtime [`detach_runtime`](Self::detach_runtime)
     /// took out of the map: record the off under `off_path` and the root the
     /// runtime was opened at, tear the tenant down within the close's bound,
-    /// and settle the marks the detach made.
+    /// and settle the marks the detach made. The tenant's stop is a close,
+    /// so its editor pages hear that their live editing ended.
     async fn close_detached(
         &self,
         runtime: HostedWorkspaceRuntime,
         off_path: Option<&Path>,
     ) -> Result<WorkspaceLifecycleOutcome, Error> {
+        runtime.artifacts.tasks.stop().close();
         let keys = runtime.keys();
         let holds_workspace = runtime.holds_workspace;
         let mut closing = WorkspaceCloseGuard {
@@ -6002,6 +6005,12 @@ impl WorkspaceHost {
     /// number of workspace, shared-terminal, or control-terminal tenants; a
     /// task that outlives its abort still holds the drain until it ends,
     /// since the join after the abort has no bound.
+    ///
+    /// A drain is the process's exit, so its tenants' stops stay exits: their
+    /// editor pages dial again once the process is back. Once every tenant
+    /// is down, the drain waits at most [`EDITOR_PAGES_EXIT_BOUND`] for their
+    /// editor sockets to finish telling their pages what became of their
+    /// text, so the process does not end before they have spoken.
     async fn drain_tenants(&self, close_publication: bool) -> Result<(), Error> {
         let runtimes: Vec<HostedWorkspaceRuntime> = {
             let mut workspaces = self
@@ -6014,6 +6023,10 @@ impl WorkspaceHost {
             }
             workspaces.drain().map(|(_, runtime)| runtime).collect()
         };
+        let stops: Vec<Arc<TenantStop>> = runtimes
+            .iter()
+            .map(|runtime| Arc::clone(runtime.artifacts.tasks.stop()))
+            .collect();
         let budget = self.shutdown_release_budget();
         let mut shutdowns = tokio::task::JoinSet::new();
         for runtime in runtimes {
@@ -6024,6 +6037,15 @@ impl WorkspaceHost {
                 if !error.is_cancelled() {
                     tracing::error!(%error, "hosted tenant shutdown panicked");
                 }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + EDITOR_PAGES_EXIT_BOUND;
+        for stop in &stops {
+            if !stop.pages_told_by(deadline).await {
+                tracing::warn!(
+                    "an editor socket had not finished telling its page at the exit's bound"
+                );
+                break;
             }
         }
         self.notify_window_change();
@@ -6060,13 +6082,16 @@ impl WorkspaceHost {
     /// nothing closed and the editors thawed; without it, which only a
     /// removal that discards that text asks, the close goes ahead over it,
     /// holding the editors through its close. A mount gone from its prefix
-    /// is [`HeldEditors::NotFound`]. A hold that does not answer within the
-    /// budget, as on a root that stopped answering or behind another
-    /// operation that holds the workspace's cell (a reset, an import,
-    /// another close's hold), is
-    /// [`Error::EditorsStillWriting`], with nothing closed: the editors stay
-    /// frozen until its writes end, and only its own share of the freeze is
-    /// let go then.
+    /// is [`HeldEditors::NotFound`]. While another hold of the tenant is in
+    /// flight the close answers [`Error::EditorsStillWriting`] at once, with
+    /// nothing frozen and no thread of the blocking pool taken. A hold that
+    /// does not answer within the budget, as on a root that stopped
+    /// answering or behind another operation that holds the workspace's
+    /// cell (a reset, an import), is [`Error::EditorsStillWriting`] too,
+    /// with nothing closed: a hold that waited for the cell gives its share
+    /// of the freeze and its thread back when its own wait ends, and one
+    /// whose writes wait keeps the editors frozen until they end and lets go
+    /// of its own share only then.
     async fn hold_editors(
         &self,
         prefix: &str,
@@ -6075,7 +6100,7 @@ impl WorkspaceHost {
         refuse: bool,
     ) -> Result<HeldEditors, Error> {
         let prefix = sanitize_prefix(prefix).map_err(Error::Config)?;
-        let (cell, identity) = {
+        let (pending, identity) = {
             let workspaces = self
                 .workspaces
                 .read()
@@ -6094,20 +6119,19 @@ impl WorkspaceHost {
                     identity,
                 });
             }
-            (Arc::clone(&runtime.artifacts.cell), identity)
+            let Some(hold) = runtime.artifacts.cell.hold_editors() else {
+                return Err(Error::EditorsStillWriting);
+            };
+            (hold, identity)
         };
-        let held = tokio::time::timeout(
-            self.removal_hop_budget(),
-            self.off_runtime(move || cell.hold_editors()),
-        )
-        .await;
+        let held = tokio::time::timeout(self.removal_hop_budget(), self.off_runtime(pending)).await;
         match held {
             Err(_) => Err(Error::EditorsStillWriting),
-            Ok(Err(error)) => Err(error),
-            Ok(Ok((_hold, paths))) if refuse && !paths.is_empty() => {
+            Ok(Err(error)) | Ok(Ok(Err(error))) => Err(error),
+            Ok(Ok(Ok((_hold, paths)))) if refuse && !paths.is_empty() => {
                 Err(Error::UnwrittenText { paths })
             }
-            Ok(Ok((hold, paths))) => {
+            Ok(Ok(Ok((hold, paths)))) => {
                 if !paths.is_empty() {
                     tracing::warn!(
                         ?paths,
@@ -20323,22 +20347,22 @@ mod tests {
             drop(ws);
             Some((weak, lock_dir))
         }
-        fn hold_editors(&self) -> (crate::tenant::EditorHold, Vec<String>) {
+        fn hold_editors(&self) -> Option<crate::tenant::PendingHold> {
             let gate = self.gate.lock().unwrap().take();
-            if let Some(gate) = gate {
-                let _ = gate.entered.send(());
-                let _ = gate.release.recv_timeout(Duration::from_secs(20));
-            }
-            self.seen
-                .taken
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.seen
-                .held
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (
-                Box::new(SeenHold(Arc::clone(&self.seen))),
-                self.unrecorded.clone(),
-            )
+            let seen = Arc::clone(&self.seen);
+            let unrecorded = self.unrecorded.clone();
+            Some(Box::new(move || {
+                if let Some(gate) = gate {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv_timeout(Duration::from_secs(20));
+                }
+                seen.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                seen.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok((
+                    Box::new(SeenHold(seen)) as crate::tenant::EditorHold,
+                    unrecorded,
+                ))
+            }))
         }
     }
 

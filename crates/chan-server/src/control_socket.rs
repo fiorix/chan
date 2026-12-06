@@ -2150,27 +2150,35 @@ async fn handle_unserve(
             // discards the unsaved text goes ahead over text that reached
             // neither its file nor its record.
             if let Some(cell) = editors.cell() {
+                let still_writing = || ControlResponse::Error {
+                    message: format!(
+                        "{doing} {}: {}",
+                        path.display(),
+                        chan_library::Error::EditorsStillWriting
+                    ),
+                };
+                // Another close's hold in flight answers at once.
+                let Some(hold) = cell.hold_editors() else {
+                    return still_writing();
+                };
                 let held = tokio::time::timeout(
                     chan_library::host::REMOVAL_HOP_TIMEOUT,
-                    tokio::task::spawn_blocking(move || cell.hold_editors()),
+                    tokio::task::spawn_blocking(hold),
                 )
                 .await;
                 let (hold, unrecorded) = match held {
-                    Ok(Ok(held)) => held,
+                    Ok(Ok(Ok(held))) => held,
+                    Ok(Ok(Err(error))) => {
+                        return ControlResponse::Error {
+                            message: format!("{doing} {}: {error}", path.display()),
+                        }
+                    }
                     Ok(Err(error)) => {
                         return ControlResponse::Error {
                             message: format!("{doing} {}: {error}", path.display()),
                         }
                     }
-                    Err(_) => {
-                        return ControlResponse::Error {
-                            message: format!(
-                                "{doing} {}: {}",
-                                path.display(),
-                                chan_library::Error::EditorsStillWriting
-                            ),
-                        }
-                    }
+                    Err(_) => return still_writing(),
                 };
                 let discards = remove && matches!(unsaved, chan_workspace::UnsavedText::Discard);
                 if !unrecorded.is_empty() && !discards {
@@ -2187,6 +2195,9 @@ async fn handle_unserve(
                 }
                 editors.keep(hold);
             }
+            // The serve exits because its workspace is closed: its pages'
+            // live editing ends.
+            editors.stop().close();
             let _ = shutdown_tx.send(true);
             ControlResponse::Ok {
                 message: format!("unserving {}", path.display()),

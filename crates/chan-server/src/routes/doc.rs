@@ -338,11 +338,16 @@ async fn doc_ws(
     drop(workspace);
     let mut frames = handle.take_frames();
     let mut shutdown_rx = state.shutdown_rx.clone();
+    // Counted until the socket ends, so an exit waits for it to tell its
+    // page what became of its text.
+    let _telling = state.tenant_stop.telling();
+    let mut tasks_ended = state.tenant_stop.tasks_ended();
     // Set once the tenant is told to shut down. The socket then stops
     // reading and forwards its session's frames until the close's last one
-    // has gone out, the outbox ending after `closed`, or until this instant,
-    // and only then closes: the page hears whether its text is kept, or lost
-    // on the server, before its transport ends.
+    // has gone out, the outbox ending after it, and only then closes: the
+    // page hears whether its text is kept, or lost on the server, before its
+    // transport ends. It waits for that close until this instant, or until
+    // the tenant's tasks have ended without it.
     let mut shutting_down: Option<tokio::time::Instant> = None;
 
     loop {
@@ -354,23 +359,6 @@ async fn doc_ws(
                         tokio::time::Instant::now() + super::editor_socket_shutdown_grace(&state),
                     );
                 }
-            }
-            () = tokio::time::sleep_until(
-                shutting_down.unwrap_or_else(tokio::time::Instant::now),
-            ), if shutting_down.is_some() => {
-                // The close's frames did not come within the grace: the
-                // page hears what the session shows of its text, then the
-                // socket closes as the server goes.
-                if let Some(frame) = handle.unconfirmed_at_shutdown() {
-                    let _ = socket.send(Message::text(frame)).await;
-                }
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1001,
-                        reason: "server shutdown".into(),
-                    })))
-                    .await;
-                break;
             }
             msg = socket.recv(), if shutting_down.is_none() => {
                 let Some(msg) = msg else { break };
@@ -436,17 +424,35 @@ async fn doc_ws(
                         }
                     }
                     // Outbox senders gone: registry teardown (`closed`
-                    // was the final frame) or this attach was evicted.
+                    // was the final frame, but for the process's exit) or
+                    // this attach was evicted.
                     None => {
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code: 1000,
-                                reason: "doc session closed".into(),
-                            })))
-                            .await;
+                        let stopping = shutting_down.is_some() || *shutdown_rx.borrow();
+                        let close = super::editor_close_frame(&state, stopping, "doc session closed");
+                        let _ = socket.send(Message::Close(Some(close))).await;
                         break;
                     }
                 }
+            }
+            () = super::editor_close_unanswered(shutting_down, &mut tasks_ended),
+                if shutting_down.is_some() =>
+            {
+                // The close's frames did not come: the page hears what the
+                // session shows of its text, then, at a close for good,
+                // that its live editing ended, as the close would have said;
+                // at the process's exit the socket closes as the server goes.
+                let stop = state.tenant_stop.kind();
+                if let Some(frame) = handle.unconfirmed_at_shutdown(stop) {
+                    let _ = socket.send(Message::text(frame)).await;
+                }
+                if stop == chan_library::StopKind::Close {
+                    let closed = serde_json::to_string(&ServerFrame::Closed { reason: "shutdown" })
+                        .unwrap_or_else(|_| r#"{"type":"closed","reason":"shutdown"}"#.to_string());
+                    let _ = socket.send(Message::text(closed)).await;
+                }
+                let close = super::editor_close_frame(&state, true, "doc session closed");
+                let _ = socket.send(Message::Close(Some(close))).await;
+                break;
             }
         }
     }

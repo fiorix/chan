@@ -202,23 +202,33 @@ impl Freezes {
 /// once, and the other waits for that step to end before it closes its own
 /// sessions. So no file write of either kind at a shutdown comes before the
 /// records of both, as at a removal's hold and a reset. The freezes last as
-/// long as this does, which is until both flushers have ended.
+/// long as this does, which is until both flushers have ended. It also
+/// carries the tenant's stop, whose kind decides how the flushers' closes
+/// end their sessions.
 pub(crate) struct RecordsFirst {
     documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
     drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
     taken: tokio::sync::OnceCell<[FreezeHold; 2]>,
+    stop: std::sync::Arc<chan_library::TenantStop>,
 }
 
 impl RecordsFirst {
     pub(crate) fn new(
         documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
         drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+        stop: std::sync::Arc<chan_library::TenantStop>,
     ) -> Self {
         Self {
             documents,
             drawings,
             taken: tokio::sync::OnceCell::new(),
+            stop,
         }
+    }
+
+    /// The tenant's stop: the process's exit, or a close for good.
+    pub(crate) fn stop_kind(&self) -> chan_library::StopKind {
+        self.stop.kind()
     }
 
     /// Take the step for `workspace`, the workspace the caller read from
@@ -268,6 +278,26 @@ pub(crate) enum Resolution {
     /// The editors are frozen by a close, a reset or an import, and the
     /// session took nothing; the resolve can be asked again once they thaw.
     Frozen,
+    /// A close took the session (the reaper's, or a registry's) after the
+    /// resolve looked it up: it takes and writes nothing, and the resolve
+    /// can be asked again of what holds the path now.
+    Closed,
+}
+
+/// How a registry's close ends its sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseEnd {
+    /// A tenant that lives on (a reset, an import): every record is written
+    /// first, a session whose text reached neither its file nor its record
+    /// is kept open, and the other sessions' pages hear `closed`.
+    Keep,
+    /// A tenant closed for good (a turn-off, a removal, a standalone
+    /// serve's close): such a session is let go with its loss told, and
+    /// every page hears `closed`.
+    ForGood,
+    /// The process's exit: as [`ForGood`](Self::ForGood), but no page hears
+    /// `closed`; each dials again once the server is back.
+    Exit,
 }
 
 /// Result of the conflict-aware PUT mutation gate.
@@ -288,6 +318,10 @@ pub(crate) enum HttpReplaceOutcome {
     /// a close is between its look at the session's text and its close.
     /// Nothing was applied; the write is safe to send again.
     Frozen,
+    /// A close took the session (the reaper's, or a registry's) after the
+    /// write looked it up. Nothing was applied, and the write is judged
+    /// again by what holds the path now.
+    Closed,
 }
 
 pub(crate) struct HttpWriteView {

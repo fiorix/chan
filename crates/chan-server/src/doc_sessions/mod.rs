@@ -67,6 +67,8 @@ pub mod changes;
 pub(crate) mod held_cell;
 pub(crate) mod recovery;
 
+use crate::collab_sessions::CloseEnd;
+use chan_library::StopKind;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
@@ -1190,8 +1192,16 @@ impl DocSession {
     /// session's record is written or removed. A write or removal that fails
     /// leaves `recovery_pending` set: the record does not hold the state, and
     /// the flusher's next tick tries again.
+    ///
+    /// A closed session writes nothing: its close set `closed` under this
+    /// lock after its own last record write, so a reconcile, a flush or a
+    /// resolve that still holds it cannot remove or write over the record of
+    /// the session that took its path since.
     async fn persist_record(&self, workspace: &Arc<Workspace>) -> Result<(), String> {
         let _record = self.record_lock.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let record = self.record_capture();
         #[cfg(test)]
         self.wait_at_record_gate().await;
@@ -1440,6 +1450,12 @@ impl DocSession {
     /// file nor a record before the session ends. Read under the state
     /// lock, as a push reads it, so a write that passed this before a
     /// holder took its share is in the text that holder's capture sees.
+    ///
+    /// A session a close took after the route looked it up takes nothing
+    /// ([`HttpReplaceOutcome::Closed`]): the route judges the write again by
+    /// what holds the path now. Read under the state lock, under which every
+    /// close sets `closed`, so a write applied before is in the text the
+    /// close saw.
     pub(crate) async fn apply_http_replace(
         &self,
         client_id: &str,
@@ -1485,9 +1501,9 @@ impl DocSession {
     }
 
     /// The answer an HTTP replacement gets from the session as it stands
-    /// without touching the authority: frozen editors, a retained conflict,
-    /// preconditions that do not hold, or a text past the write budget. None
-    /// lets it apply.
+    /// without touching the authority: a close that took it, frozen editors,
+    /// a retained conflict, preconditions that do not hold, or a text past
+    /// the write budget. None lets it apply.
     fn http_replace_refusal(
         &self,
         st: &DocState,
@@ -1495,6 +1511,10 @@ impl DocSession {
         preconditions: &WritePreconditions,
         editors: &Freezes,
     ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
+        // A close took this session: it takes and writes nothing.
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(Some(HttpReplaceOutcome::Closed));
+        }
         if editors.held() {
             return Ok(Some(HttpReplaceOutcome::Frozen));
         }
@@ -1914,6 +1934,10 @@ impl DocSession {
                     return Resolution::Failed;
                 }
                 let mut st = self.lock_state();
+                // A close took this session: it takes and writes nothing.
+                if self.closed.load(Ordering::SeqCst) {
+                    return Resolution::Closed;
+                }
                 if editors.held() {
                     return Resolution::Frozen;
                 }
@@ -1943,6 +1967,10 @@ impl DocSession {
         loop {
             let (version, authority) = {
                 let mut st = self.lock_state();
+                // A close took this session: it takes and writes nothing.
+                if self.closed.load(Ordering::SeqCst) {
+                    return Resolution::Closed;
+                }
                 if editors.held() {
                     return Resolution::Frozen;
                 }
@@ -2031,11 +2059,13 @@ impl DocSession {
     /// flush path writes safely, and a successful commit re-broadcasts
     /// the current authority.
     ///
-    /// A write that fails resolves nothing: the session is conflicted again
-    /// over the disk side it held, its pages are told so, and its record
-    /// says so, unless the failed write met a newer conflict or the file's
-    /// removal, which the session then holds instead. While `editors` is
-    /// frozen the session takes nothing.
+    /// A write that fails resolves nothing, a write conflict with a file
+    /// changed again since included: the session is conflicted again over
+    /// the disk side it held, at the version its text is at, its pages are
+    /// told so, and its record says so, unless the failed write met a newer
+    /// conflict or the file's removal, which the session then holds instead.
+    /// While `editors` is frozen, and once a close took the session, the
+    /// session takes nothing.
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -2045,6 +2075,10 @@ impl DocSession {
         let _io = self.io_lock.lock().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
+            // A close took this session: it takes and writes nothing.
+            if self.closed.load(Ordering::SeqCst) {
+                return Resolution::Closed;
+            }
             if editors.held() {
                 return Resolution::Frozen;
             }
@@ -2073,11 +2107,26 @@ impl DocSession {
         let written = flush_session_locked(self, workspace, self_writes).await;
         if !written {
             let mut st = self.lock_state();
-            if matches!(st.session_state, SessionState::Dirty { .. }) {
+            // Dirty still, or observing the disk the failed write met (a
+            // write conflict reconciles first): the session holds this
+            // conflict's text over the disk side it chose against.
+            if matches!(
+                st.session_state,
+                SessionState::Dirty { .. }
+                    | SessionState::Observing {
+                        dirty_since: Some(_),
+                        ..
+                    }
+            ) {
                 let frame = conflict_frame(true, conflict.disk_mtime_ns);
                 st.flushed_mtime_ns = flushed_mtime_ns;
                 st.flushed_size = flushed_size;
                 st.baseline.verbatim = verbatim;
+                // Pushes during the write moved the text on; the conflict
+                // holds the text as it is now, as a push in a conflict moves
+                // it, so its record names the version its text is at.
+                let mut conflict = conflict;
+                conflict.authority_version = st.version;
                 st.session_state = SessionState::Conflicted(conflict);
                 st.flush_now = false;
                 st.fan(&frame);
@@ -2206,10 +2255,16 @@ const KEPT_UNWRITTEN_ERROR: &str =
 
 /// What a socket says at the end of its shutdown grace of a session whose
 /// close has not reached it and whose text its file does not hold: nothing
-/// told the page whether the server kept that text.
+/// told the page whether the server kept that text. At the process's exit.
 const UNCONFIRMED_AT_SHUTDOWN_ERROR: &str = "the server shut down before it could say whether \
      this text reached its file or a recovery copy: it may be lost on the server, and this page \
      may hold the only copy; copy it out to keep it";
+
+/// [`UNCONFIRMED_AT_SHUTDOWN_ERROR`] at a close of the workspace (a
+/// turn-off, a removal), where the server lives on.
+const UNCONFIRMED_AT_CLOSE_ERROR: &str = "the workspace closed before the server could say \
+     whether this text reached its file or a recovery copy: it may be lost on the server, and \
+     this page may hold the only copy; copy it out to keep it";
 
 /// What a shutdown's close says of a session whose text reached neither its
 /// file nor its record, before `closed`: the server lets it go, and the page
@@ -2231,12 +2286,17 @@ impl DocAttachHandle {
     /// The flush error a socket sends its page at the end of its shutdown
     /// grace when the session's close has not reached it: `None` while the
     /// file holds the session's text, else words that say the text may be
-    /// lost on the server, since nothing told the page that it is kept.
-    pub(crate) fn unconfirmed_at_shutdown(&self) -> Option<String> {
+    /// lost on the server, since nothing told the page that it is kept, and
+    /// that say what stopped: the server, at an exit, or the workspace, at a
+    /// close.
+    pub(crate) fn unconfirmed_at_shutdown(&self, stop: StopKind) -> Option<String> {
         let st = self.session.lock_state();
-        st.session_state
-            .is_dirty()
-            .then(|| flush_error_frame(UNCONFIRMED_AT_SHUTDOWN_ERROR))
+        st.session_state.is_dirty().then(|| {
+            flush_error_frame(match stop {
+                StopKind::Exit => UNCONFIRMED_AT_SHUTDOWN_ERROR,
+                StopKind::Close => UNCONFIRMED_AT_CLOSE_ERROR,
+            })
+        })
     }
 
     #[cfg(test)]
@@ -3072,6 +3132,11 @@ impl DocRegistry {
     /// window and hold nothing unflushed. Marks them closed under the
     /// map lock so a concurrent attach either finds them gone or sees
     /// the closed flag and reseeds.
+    ///
+    /// A session whose `io_lock` or record lock is held (a flush, a
+    /// reconcile or a record write in flight) is left for a later pass:
+    /// `closed` is set with both locks held, so no record write of the
+    /// session lands after its close.
     pub fn reap_pass(&self) {
         let now = now_unix_millis();
         let mut sessions = self.lock_sessions();
@@ -3082,10 +3147,16 @@ impl DocRegistry {
                 && !st.session_state.is_dirty()
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64;
-            if reap {
-                session.closed.store(true, Ordering::Relaxed);
+            if !reap {
+                return true;
             }
-            !reap
+            let (Ok(_io), Ok(_record)) =
+                (session.io_lock.try_lock(), session.record_lock.try_lock())
+            else {
+                return true;
+            };
+            session.closed.store(true, Ordering::SeqCst);
+            false
         });
     }
 
@@ -3114,7 +3185,7 @@ impl DocRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
-        self.close_sessions(reason, workspace, self_writes, true)
+        self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)
             .await
     }
 
@@ -3122,10 +3193,16 @@ impl DocRegistry {
     /// down (a process exit, a turn-off, a removal): as [`close_all`], but a
     /// session whose text reached neither its file nor its record cannot be
     /// kept, since nothing of the tenant outlives this. Every attachment of
-    /// such a session is told before `closed` that its text is lost on the
-    /// server, so the page knows it holds the only copy; the answer names
-    /// it as lost. A turn-off and a removal refuse before this while any
-    /// text is in neither, unless the removal discards it.
+    /// such a session is told that its text is lost on the server, so the
+    /// page knows it holds the only copy; the answer names it as lost. A
+    /// turn-off and a removal refuse before this while any text is in
+    /// neither, unless the removal discards it.
+    ///
+    /// `stop` says what the shutdown is to the pages. At a close for good
+    /// ([`StopKind::Close`]) every attachment then hears `closed`, which ends
+    /// its page's live editing. At the process's exit ([`StopKind::Exit`]) it
+    /// does not: the outbox ends after the last frame, and the page dials
+    /// again once the server is back.
     ///
     /// Its caller writes the record of every session of both kinds first,
     /// with both registries frozen ([`RecordsFirst`] at a drain, the route's
@@ -3139,22 +3216,28 @@ impl DocRegistry {
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        stop: StopKind,
     ) -> ClosedSessions {
-        self.close_sessions("shutdown", workspace, self_writes, false)
+        let end = match stop {
+            StopKind::Close => CloseEnd::ForGood,
+            StopKind::Exit => CloseEnd::Exit,
+        };
+        self.close_sessions("shutdown", workspace, self_writes, end)
             .await
     }
 
-    /// The body of both closes; `keep` says whether a session whose text
+    /// The body of both closes; `end` says whether a session whose text
     /// reached neither its file nor its record is kept open or let go with
-    /// its loss told, and whether the close writes every record first or
-    /// its caller did, as a shutdown's does.
+    /// its loss told, whether the close writes every record first or its
+    /// caller did, as a shutdown's does, and whether the pages hear `closed`.
     async fn close_sessions(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
-        keep: bool,
+        end: CloseEnd,
     ) -> ClosedSessions {
+        let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
         // A shutdown's caller wrote every session's record of both kinds
@@ -3169,6 +3252,10 @@ impl DocRegistry {
             let failures_before = session.lock_state().flush_failures;
             let _io = session.io_lock.lock().await;
             let recorded = flush_and_record(&session, workspace, self_writes).await;
+            // `closed` is set under the record lock, after the close's last
+            // record write: a record write of the session that was waiting
+            // for the lock finds it closed and writes nothing.
+            let _record = session.record_lock.lock().await;
             let mut st = session.lock_state();
             let unwritten = st.session_state.is_dirty();
             let unrecorded = unwritten && (!recorded || st.recovery_pending);
@@ -3192,8 +3279,10 @@ impl DocRegistry {
             if unwritten && !unrecorded {
                 closed.unwritten.push(session.path.clone());
             }
-            session.closed.store(true, Ordering::Relaxed);
-            st.fan(&serialize(&ServerFrame::Closed { reason }));
+            session.closed.store(true, Ordering::SeqCst);
+            if end != CloseEnd::Exit {
+                st.fan(&serialize(&ServerFrame::Closed { reason }));
+            }
             st.attaches.clear();
             st.cursors.clear();
             drop(st);
@@ -3977,8 +4066,12 @@ pub fn spawn_flusher(
                                 }
                             }
                         }
+                        // A flusher with no partner closes as at an exit.
+                        let stop = records_first
+                            .as_ref()
+                            .map_or(StopKind::Exit, |first| first.stop_kind());
                         let closed = registry
-                            .close_all_at_shutdown(ws.as_ref(), &self_writes)
+                            .close_all_at_shutdown(ws.as_ref(), &self_writes, stop)
                             .await;
                         if !closed.lost.is_empty() {
                             tracing::warn!(
@@ -4060,7 +4153,9 @@ pub(crate) async fn characterization_http_trace(
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
-            HttpReplaceOutcome::Applied | HttpReplaceOutcome::Frozen => {
+            HttpReplaceOutcome::Applied
+            | HttpReplaceOutcome::Frozen
+            | HttpReplaceOutcome::Closed => {
                 panic!("characterization expected a refusal of the write's own")
             }
             HttpReplaceOutcome::PreconditionRequired {
@@ -7092,6 +7187,313 @@ mod tests {
             fx.registry.lock_sessions().len(),
             1,
             "unflushed content must never be reaped away"
+        );
+    }
+
+    /// The record on disk for `path`: its lifecycle word and its text, or
+    /// what the store holds instead.
+    fn record_on_disk(fx: &Fixture, path: &str) -> String {
+        match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
+            Ok(recovery::Stored::Record(record)) => {
+                let lifecycle = match record.lifecycle {
+                    RecoveryState::Dirty => "dirty",
+                    RecoveryState::Conflicted { .. } => "conflicted",
+                    RecoveryState::Clean => "clean",
+                    RecoveryState::Removed => "removed",
+                };
+                format!("{lifecycle} {}", record.authority.content)
+            }
+            Ok(recovery::Stored::Missing) => "missing".into(),
+            Ok(_) | Err(_) => "other".into(),
+        }
+    }
+
+    /// A clean session the reaper closed, beside the session an attach
+    /// built at its path since.
+    async fn reaped_and_replaced(fx: &Fixture) -> (Arc<DocSession>, DocAttachHandle) {
+        let (first, _frames) = attach(fx, "a.md", "w1", None).await;
+        let reaped = Arc::clone(first.session());
+        drop(first);
+        backdate_detach(&reaped);
+        fx.registry.reap_pass();
+        assert!(reaped.closed.load(Ordering::Relaxed), "fixture: reaped");
+        let (second, _frames) = attach(fx, "a.md", "w2", None).await;
+        assert!(!Arc::ptr_eq(second.session(), &reaped), "fixture: replaced");
+        (reaped, second)
+    }
+
+    /// A session the reaper closed writes no record afterwards: a reconcile
+    /// that took it before its close and runs after the session that
+    /// replaced it at its path stored its own record leaves that record as
+    /// it is, rather than removing it for the closed session's clean state.
+    #[tokio::test]
+    async fn a_reaped_sessions_late_reconcile_leaves_its_replacements_record() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (reaped, second) = reaped_and_replaced(&fx).await;
+        second
+            .push(0, None, vec![update("c2", json!([4, [0, " typed"]]))])
+            .unwrap();
+        second
+            .session()
+            .persist_record(&fx.workspace)
+            .await
+            .expect("the replacement's record");
+        assert_eq!(record_on_disk(&fx, "a.md"), "dirty base typed", "fixture");
+        reconcile_session(&reaped, &fx.workspace).await;
+        assert_eq!(
+            record_on_disk(&fx, "a.md"),
+            "dirty base typed",
+            "the replacement's record after a late reconcile of the reaped session"
+        );
+    }
+
+    /// A classic write that reaches a session the reaper closed, after its
+    /// route looked the session up, takes nothing and leaves no record: the
+    /// write is judged again by what holds the path now.
+    #[tokio::test]
+    async fn a_classic_write_to_a_reaped_session_takes_nothing_and_writes_no_record() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (reaped, second) = reaped_and_replaced(&fx).await;
+        drop(second);
+        let view = reaped.http_write_view();
+        let outcome = reaped
+            .apply_http_replace(
+                "$http",
+                "zombie",
+                WritePreconditions {
+                    authority_version: Some(view.authority_version),
+                    expected_mtime_ns: view.disk_mtime_ns,
+                    authority_epoch: view.epoch.clone(),
+                    ..WritePreconditions::default()
+                },
+                fx.registry.freezes(),
+            )
+            .await;
+        let _ = reaped.persist_record(&fx.workspace).await;
+        assert_eq!(
+            (
+                matches!(outcome, Ok(HttpReplaceOutcome::Applied)),
+                reaped.http_read_view().content,
+                record_on_disk(&fx, "a.md"),
+            ),
+            (false, "base".to_string(), "missing".to_string()),
+            "(applied, the reaped session's text, the record) after a classic write to it"
+        );
+    }
+
+    /// The reaper does not close a session while one of its record writes is
+    /// in flight, which could land after the close: it reaps the session at a
+    /// later pass, once the write ended.
+    #[tokio::test]
+    async fn the_reaper_leaves_a_session_whose_record_write_is_in_flight() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_next_record(RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let writing = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the record write was held")
+            .expect("gate");
+        fx.registry.reap_pass();
+        let reaped_while_writing = session.closed.load(Ordering::Relaxed);
+        let _ = release.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), writing).await;
+        fx.registry.reap_pass();
+        assert_eq!(
+            (reaped_while_writing, session.closed.load(Ordering::Relaxed)),
+            (false, true),
+            "(reaped while its record write was in flight, reaped once it ended)"
+        );
+    }
+
+    /// A resolve that reaches a session a close took, after its route looked
+    /// the session up, changes nothing: an overwrite writes neither the file
+    /// nor a record.
+    #[tokio::test]
+    async fn a_closed_sessions_overwrite_writes_nothing() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        handle
+            .session()
+            .apply_replace("c1", "alpha local\nbeta\n")
+            .unwrap();
+        fx.external_write("a.md", "alpha disk\nbeta\n");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        handle
+            .session()
+            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let record_before = record_on_disk(&fx, "a.md");
+        let resolution = session
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .await;
+        assert_eq!(
+            (
+                resolution == Resolution::Resolved,
+                fx.workspace.read_text("a.md").unwrap(),
+                record_on_disk(&fx, "a.md"),
+            ),
+            (false, "alpha disk\nbeta\n".to_string(), record_before),
+            "(resolved, the file, the record) after an overwrite of a closed session"
+        );
+    }
+
+    /// A conflicted session holding `local` over `disk`, the file then
+    /// changed again by another writer.
+    async fn conflicted_then_changed_again(
+        fx: &Fixture,
+    ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+        let (handle, mut frames) = attach(fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .session()
+            .apply_replace("c1", "alpha local\nbeta\n")
+            .unwrap();
+        fx.external_write("a.md", "alpha disk\nbeta\n");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        handle
+            .session()
+            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .await;
+        assert!(
+            handle.session().conflict_baseline().is_some(),
+            "fixture: conflicted"
+        );
+        drain(&mut frames);
+        (handle, frames)
+    }
+
+    /// An overwrite whose write meets a file changed again since the
+    /// conflict was captured resolves nothing and keeps the session in the
+    /// conflict it held, its pages and its record saying so, rather than
+    /// leaving it dirty over the newer file.
+    #[tokio::test]
+    async fn an_overwrite_that_meets_a_newer_disk_write_keeps_the_session_conflicted() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (handle, mut frames) = conflicted_then_changed_again(&fx).await;
+        fx.external_write("a.md", "alpha disk again\nbeta\n");
+        let resolution = handle
+            .session()
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+            .await;
+        let last_conflict = drain(&mut frames)
+            .into_iter()
+            .rev()
+            .find(|frame| frame["type"] == "conflict")
+            .map(|frame| frame["active"] == true);
+        assert_eq!(
+            (
+                resolution,
+                handle.session().http_read_view().disk_conflicted,
+                last_conflict,
+                record_on_disk(&fx, "a.md"),
+                fx.workspace.read_text("a.md").unwrap(),
+            ),
+            (
+                Resolution::Failed,
+                true,
+                Some(true),
+                "conflicted alpha local\nbeta\n".to_string(),
+                "alpha disk again\nbeta\n".to_string(),
+            ),
+            "(resolution, conflicted, the pages' last conflict word, the record, the file) after \
+             an overwrite that met a newer disk write"
+        );
+    }
+
+    /// An edit pushed while an overwrite's write is under way, which then
+    /// fails, is in the conflict the session holds again: the conflict and
+    /// the record name the session's version, so the record loads.
+    #[tokio::test]
+    async fn an_edit_during_a_failed_overwrite_leaves_a_conflict_its_record_can_load() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (handle, _frames) = conflicted_then_changed_again(&fx).await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        handle.session().test_hold_next_write(RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let overwrite = {
+            let session = Arc::clone(handle.session());
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                session
+                    .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the overwrite's write was held")
+            .expect("gate");
+        let version = handle.session().lock_state().version;
+        handle
+            .push(
+                version,
+                None,
+                vec![update("c1", json!([17, [0, "pushed\n"]]))],
+            )
+            .expect("a push while the overwrite writes");
+        handle.session().test_fail_after_preflight();
+        let _ = release.send(());
+        let resolution = tokio::time::timeout(Duration::from_secs(10), overwrite)
+            .await
+            .expect("the overwrite ended")
+            .expect("overwrite task");
+        let (version, conflict_version) = {
+            let st = handle.session().lock_state();
+            let conflict_version = match &st.session_state {
+                SessionState::Conflicted(conflict) => Some(conflict.authority_version),
+                _ => None,
+            };
+            (st.version, conflict_version)
+        };
+        // The failure the seam made left a directory at the path; the file
+        // is put back as the other writer left it before the record loads.
+        std::fs::remove_dir(fx.root.path().join("a.md")).expect("the seam's directory");
+        fx.workspace
+            .write_text("a.md", "alpha disk\nbeta\n")
+            .unwrap();
+        let record = match recovery::read(&fx.workspace, RecoveryKind::Document, "a.md") {
+            Ok(recovery::Stored::Record(record)) => Some(record),
+            _ => None,
+        };
+        let loads = record.is_some_and(|record| {
+            DocSession::from_recovery(
+                "a.md",
+                Some((
+                    fx.workspace.read_text("a.md").unwrap(),
+                    fx.workspace.stat("a.md").unwrap(),
+                )),
+                None,
+                record,
+            )
+            .is_ok()
+        });
+        assert_eq!(
+            (resolution, conflict_version, loads),
+            (Resolution::Failed, Some(version), true),
+            "(resolution, the conflict's version, the record loads) after an edit during a \
+             failed overwrite"
         );
     }
 

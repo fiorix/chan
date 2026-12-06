@@ -853,12 +853,23 @@ mod tests {
             !session_open,
             "the route flushed a session at a stop and left it open"
         );
+        // The stop is the process's exit: the close lets the attachment go,
+        // its outbox ending after the session's last frame, and tells it no
+        // `closed`, so its page dials again once the server is back.
+        let mut told_closed = false;
+        let let_go = loop {
+            match frames.try_recv() {
+                Ok(frame) => {
+                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                    told_closed |= frame["type"] == "closed";
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break true,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break false,
+            }
+        };
         assert!(
-            std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
-                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-                frame["type"] == "closed" && frame["reason"] == "shutdown"
-            }),
-            "the session's attachment was not told that the session closed for a shutdown"
+            let_go && !told_closed,
+            "the session's attachment at a stop: let go {let_go}, told `closed` {told_closed}"
         );
         assert!(
             state
@@ -2833,7 +2844,11 @@ mod tests {
     /// A removal's hold on the editors, taken as a removal takes it, which
     /// keeps them frozen until it drops.
     fn removal_hold(state: &Arc<AppState>) -> Box<dyn std::any::Any + Send> {
-        Box::new(crate::routes::hold_editors(Arc::clone(state)).0)
+        Box::new(
+            crate::routes::hold_editors(Arc::clone(state))
+                .expect("a hold on the editors")
+                .0,
+        )
     }
 
     /// The editors' freeze is held by each holder, not set by the last one:
