@@ -1137,6 +1137,9 @@ fn build_panel(
         vbox.pack_start(&overlay, true, true, 0);
         vbox.reorder_child(&overlay, position as i32);
         overlay.show();
+        // Keep tao's window.show() (gtk_widget_show_all) from re-showing a
+        // hidden launcher panel over the host page and its dialogs.
+        panel.set_no_show_all(true);
         panel.hide();
         GTK_LAYERS.with(|layers| {
             layers.borrow_mut().insert(
@@ -2012,6 +2015,24 @@ mod tests {
         assert!(!production.contains(concat!("WebviewWindow", "Builder")));
         assert!(production.contains(concat!(".build_as_child", "(host)")));
         assert!(production.contains(concat!(".build_gtk", "(&panel)")));
+    }
+
+    #[test]
+    fn gtk_launcher_panel_opts_out_of_show_all() {
+        // tao's window.show() calls gtk_widget_show_all on the host window;
+        // without no-show-all, raising a window (for example on titlebar close)
+        // re-shows a hidden launcher panel over the host page and its dialogs.
+        const LAUNCHER_PANEL_RS: &str = include_str!("launcher_panel.rs");
+        let (production, _) = LAUNCHER_PANEL_RS
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module separates the production code");
+        let no_show_all = production
+            .find("panel.set_no_show_all(true);")
+            .expect("the GTK launcher panel must opt out of ancestor show_all");
+        let hide = production
+            .find("panel.hide();")
+            .expect("the GTK launcher panel starts hidden");
+        assert!(no_show_all < hide);
     }
 
     #[test]
