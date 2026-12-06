@@ -129,11 +129,26 @@ impl KeptNotice {
 }
 
 /// Add the notices of an open to those `kept`: one that tells what a kept
-/// notice tells replaces it, since its session is the one at the path now.
+/// notice tells replaces it, since its session is the one at the path now,
+/// and one of a set-aside file replaces the kept one of that file, whatever
+/// reason each gave, so a file is one warning.
 pub(crate) fn keep_notices(kept: &mut Vec<KeptNotice>, fresh: Vec<KeptNotice>) {
     for notice in fresh {
-        kept.retain(|old| old.notice != notice.notice);
+        kept.retain(|old| !old.notice.tells_of(&notice.notice));
         kept.push(notice);
+    }
+}
+
+impl RecoveryNotice {
+    /// Whether `other` tells of what this notice does: the same set-aside
+    /// file, or the same thing in the same words.
+    fn tells_of(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unusable { record, .. }, Self::Unusable { record: other, .. }) => {
+                record == other
+            }
+            _ => self == other,
+        }
     }
 }
 
@@ -503,6 +518,48 @@ mod tests {
     use super::characterization::{
         ConflictTrace, HttpOutcomeTrace, HttpTrace, HttpViewTrace, LifecycleTrace,
     };
+    use super::{keep_notices, KeptNotice, RecoveryNotice};
+
+    /// One set-aside file is one warning, whatever reason each sight of it
+    /// gave: the newest notice of a file replaces the one kept.
+    #[test]
+    fn one_set_aside_file_is_one_notice() {
+        let aside = |reason: &str| {
+            KeptNotice::of(RecoveryNotice::Unusable {
+                path: "a.md".into(),
+                record: "/chan/unusable/documents/a.md.json".into(),
+                reason: reason.into(),
+            })
+        };
+        let other = KeptNotice::of(RecoveryNotice::Unusable {
+            path: "a.md".into(),
+            record: "/chan/unusable/documents/a.md.json~2".into(),
+            reason: "parse".into(),
+        });
+        let mut kept = Vec::new();
+        keep_notices(&mut kept, vec![aside("parse"), other]);
+        keep_notices(&mut kept, vec![aside("set aside as unusable")]);
+        let reasons: Vec<_> = kept
+            .iter()
+            .map(|kept| match &kept.notice {
+                RecoveryNotice::Unusable { record, reason, .. } => (record.clone(), reason.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "/chan/unusable/documents/a.md.json~2".to_string(),
+                    "parse".to_string()
+                ),
+                (
+                    "/chan/unusable/documents/a.md.json".to_string(),
+                    "set aside as unusable".to_string()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn shared_lifecycle_transitions_preserve_characterized_behavior() {

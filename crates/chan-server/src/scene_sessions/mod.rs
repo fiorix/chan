@@ -296,7 +296,10 @@ fn scene_seed_read(
 }
 
 /// A scene record whose two scenes parse, or why this reader cannot use it.
-fn usable_scene_record(path: &str, record: RecoveryRecord) -> Result<RecoveryRecord, String> {
+pub(crate) fn usable_scene_record(
+    path: &str,
+    record: RecoveryRecord,
+) -> Result<RecoveryRecord, String> {
     let validation = Scene::parse(&record.authority.content)
         .and_then(|_| Scene::parse(&record.baseline.content));
     match validation {
@@ -1804,6 +1807,14 @@ impl SceneRegistry {
             Ok(recovery::Stored::Missing) => return None,
             Ok(recovery::Stored::Unusable(error)) => {
                 set_aside(&error.to_string());
+                return None;
+            }
+            Ok(recovery::Stored::Unreadable(error)) => {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "a scene recovery record cannot be read; left for a later open"
+                );
                 return None;
             }
             Err(error) => {
@@ -5524,6 +5535,47 @@ mod tests {
             Vec::new(),
             "a resolved recovery is no longer a warning"
         );
+    }
+
+    /// A drawing's record that fails one read for an I/O error is not a
+    /// record this reader cannot use: the open leaves it where it is and
+    /// tells of nothing, and a later open that can read it loads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scene_record_that_fails_one_read_is_loaded_once_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("b.excalidraw", &seed)]);
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        leave_dirty_scene_record(&fx, "b.excalidraw", local).await;
+        let store = fx.workspace.paths().editor_sessions.clone();
+        let record = store.join("v1/scenes/b.excalidraw.json");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read(&record).is_ok();
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let left = (
+            record.is_file(),
+            store.join("unusable/scenes/b.excalidraw.json").exists(),
+            restarted.get("b.excalidraw").is_some(),
+            restarted.recovery_notices(),
+        );
+        if record.is_file() {
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        assert_eq!(
+            left,
+            (true, false, false, Vec::new()),
+            "the open over a drawing's record it could not read"
+        );
+        let again = Arc::new(SceneRegistry::new());
+        load_on_blocking(&again, &fx.workspace).await;
+        assert!(again.get("b.excalidraw").is_some());
     }
 
     /// A drawing the load cannot look at, behind a directory it may not

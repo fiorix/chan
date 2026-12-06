@@ -2643,11 +2643,12 @@ impl DocRegistry {
     /// through a file where a directory was is a file that is gone too), or
     /// with [`GoneFiles::Leave`] stays where it is; a directory or a special
     /// file at the path is not a gone file, and the record loads in conflict
-    /// with it. A record the reader cannot use is set aside
-    /// ([`recovery::set_aside`]). One whose file cannot be looked at (a mount
-    /// that does not answer, a directory the process may not search), and
-    /// one in a directory of the store that cannot be listed, is left for a
-    /// later open. Recoveries that became a conflict or a draft, and every
+    /// with it. A record the reader cannot use, by what it holds, is set
+    /// aside ([`recovery::set_aside`]). One the read fails on for an I/O
+    /// error, one whose file cannot be looked at (a mount that does not
+    /// answer, a directory the process may not search), and one in a
+    /// directory of the store that cannot be listed, is left for a later
+    /// open. Recoveries that became a conflict or a draft, and every
     /// record set aside, are added to [`Self::recovery_notices`].
     ///
     /// Takes each path's lock blocking, so it never runs on a runtime worker.
@@ -2715,6 +2716,14 @@ impl DocRegistry {
                         "setting aside an unusable document recovery record failed; left"
                     );
                 }
+                return None;
+            }
+            Ok(recovery::Stored::Unreadable(error)) => {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "a document recovery record cannot be read; left for a later open"
+                );
                 return None;
             }
             Err(error) => {
@@ -8605,6 +8614,125 @@ mod tests {
         );
         assert!(record.is_file(), "the refused forget wiped the record");
         assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
+    /// A record that fails one read for an I/O error (here, a mode that
+    /// refuses the read) is not a record this reader cannot use: the open
+    /// leaves it where it is, sets nothing aside and tells of nothing, and a
+    /// later open that can read it loads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_that_fails_one_read_is_loaded_once_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        let record = sidecar_record(&fx, "a.md");
+        let aside = fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/documents/a.md.json");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read(&record).is_ok();
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        let left = (
+            record.is_file(),
+            aside.exists(),
+            restarted.get("a.md").is_some(),
+            restarted.recovery_notices(),
+        );
+        if record.is_file() {
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        assert_eq!(
+            left,
+            (true, false, false, Vec::new()),
+            "the open over a record it could not read"
+        );
+        let again = Arc::new(DocRegistry::new());
+        load_on_blocking(&again, &fx.workspace).await;
+        assert_eq!(
+            again.get("a.md").map(|s| s.http_read_view().content),
+            Some("helloY".to_string())
+        );
+    }
+
+    /// An attach that cannot read a path's record for an I/O error builds no
+    /// session, which could remove or write over that record: it refuses,
+    /// and the record stays where it is, set aside nowhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_attach_refuses_over_a_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+        let record = sidecar_record(&fx, "a.md");
+        let aside = fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/documents/a.md.json");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read(&record).is_ok();
+        let restarted = Arc::new(DocRegistry::new());
+        let attached = restarted.attach(&fx.workspace, "a.md", "w2", None).await;
+        let left = (attached.is_err(), record.is_file(), aside.exists());
+        if record.is_file() {
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        assert_eq!(
+            left,
+            (true, true, false),
+            "the attach over a record it could not read"
+        );
+    }
+
+    /// An attach while the record store cannot be opened builds no session:
+    /// one built then could write or remove, once the store opens, a record
+    /// the attach never read. The record stays where it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_attach_refuses_while_the_record_store_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("a.md"), "hello").unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let store = lib
+            .workspace_paths_for(root.path())
+            .unwrap()
+            .editor_sessions;
+        let record = store.join("v1/documents/a.md.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"recovery record").unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        // The workspace's sidecar directory, which the store is opened under,
+        // cannot be searched: the store's first open fails.
+        let sidecar = store.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&sidecar).is_ok();
+        let registry = Arc::new(DocRegistry::new());
+        let attached = registry.attach(&workspace, "a.md", "w1", None).await;
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        assert!(
+            attached.is_err(),
+            "the attach beside a store it could not open built a session"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), b"recovery record");
     }
 
     /// A file the load cannot look at, behind a directory it may not search,

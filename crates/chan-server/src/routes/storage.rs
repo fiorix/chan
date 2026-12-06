@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use chan_workspace::{ResetMode, ResetReport, Workspace};
 use serde::{Deserialize, Serialize};
 
+use crate::collab_sessions::RecoveryNotice;
 use crate::doc_sessions::recovery::Unsettled;
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
@@ -26,7 +27,7 @@ use crate::state::AppState;
 use super::metadata::{
     close_workspace_sessions, held_past_release, install_workspace_cell, lock_still_held,
     reopen_released, restore_busy_workspace, unsaved_text_refusal, workspace_search_aggression,
-    EditorFreeze, Keep, Release, WorkspaceCellInstallError, UNSETTLED_WHY,
+    EditorFreeze, Keep, KeptDraft, Release, WorkspaceCellInstallError, UNSETTLED_WHY,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -108,8 +109,10 @@ pub async fn api_storage_reset(
 enum ResetError {
     Busy,
     /// An Everything reset would wipe the recovery records of these paths,
-    /// whose text did not reach their files, or which it cannot read or use.
-    Unwritten(Unsettled),
+    /// whose text did not reach their files, or which it cannot read or use;
+    /// beside them, the drafts the refusal's reopen keeps the text of a gone
+    /// file in.
+    Unwritten(Unsettled, Vec<KeptDraft>),
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
@@ -136,8 +139,9 @@ fn err_from_reset(e: &ResetError) -> Response {
                 .insert(RETRY_AFTER, HeaderValue::from_static("1"));
             response
         }
-        ResetError::Unwritten(unwritten) => unsaved_text_refusal(
+        ResetError::Unwritten(unwritten, drafts) => unsaved_text_refusal(
             unwritten,
+            drafts,
             UNSETTLED_WHY,
             "an Everything reset would wipe its recovery copy, so nothing was reset",
         ),
@@ -300,7 +304,10 @@ fn perform_reset_with(
     let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep);
     if wipes_records && !unwritten.is_empty() {
         restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression);
-        return Err(ResetError::Unwritten(unwritten));
+        // The reopen kept the text of a refused path whose file is gone as a
+        // draft: the refusal says where it is now.
+        let drafts = kept_drafts(state, &unwritten.paths);
+        return Err(ResetError::Unwritten(unwritten, drafts));
     }
     // Drop our reference, then wait for the workspace's last owner to let it
     // go, so chan-workspace's flock is released before `reset_workspace`
@@ -351,6 +358,23 @@ fn perform_reset_with(
         (Err(error), _) | (Ok(_), Some(error)) => Err(ResetError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
+}
+
+/// The drafts the registries' notices say hold the text of `paths`, whose
+/// files are gone, documents and drawings.
+fn kept_drafts(state: &AppState, paths: &[String]) -> Vec<KeptDraft> {
+    state
+        .doc_sessions
+        .recovery_notices()
+        .into_iter()
+        .chain(state.scene_sessions.recovery_notices())
+        .filter_map(|notice| match notice {
+            RecoveryNotice::Draft { path, draft, .. } if paths.contains(&path) => {
+                Some(KeptDraft { path, draft })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2075,6 +2099,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sub.join("a.md")).unwrap(), "helloY");
     }
 
+    /// A record the reset cannot read for an I/O error (a mode that refuses
+    /// the read) may hold text no file does: an Everything reset refuses,
+    /// naming its path, sets nothing aside and wipes nothing. Once the record
+    /// can be read, the reset loads it, writes its text and goes ahead.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        state
+            .try_workspace()
+            .unwrap()
+            .write_text("a.md", "hello")
+            .unwrap();
+        leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
+        let record = record_of(&state, "a.md");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read(&record).is_ok();
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        let kept = record.is_file();
+        if kept {
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                body["unusable"].clone(),
+                kept
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["a.md"]),
+                serde_json::Value::Null,
+                true
+            ),
+            "{body}"
+        );
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert_eq!(
+            std::fs::read_to_string(state.workspace_root.join("a.md")).unwrap(),
+            "helloY"
+        );
+    }
+
     /// A directory of the record store the reset cannot list may hold text
     /// no session does: an Everything reset refuses while it cannot read it,
     /// naming the directory of the workspace its records are for.
@@ -2110,6 +2188,13 @@ mod tests {
                 serde_json::json!(["sub/"])
             ),
             "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fix the permissions"),
+            "the refusal says how to clear it: {body}"
         );
         assert!(record_of(&state, "sub/a.md").is_file());
     }
@@ -2310,6 +2395,20 @@ mod tests {
             else {
                 panic!("{case}: one draft notice after the refusal: {notices:?}");
             };
+            // The refusal says where the text is now: the draft its reopen
+            // made.
+            assert_eq!(
+                body["drafts"],
+                serde_json::json!([{"path": path, "draft": draft}]),
+                "{case}: {body}"
+            );
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(draft.as_str()),
+                "{case}: {body}"
+            );
             let primary = if drawing {
                 format!("{draft}.excalidraw")
             } else {

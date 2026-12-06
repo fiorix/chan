@@ -17,12 +17,14 @@
 //! not fit is not written, and the record it would have replaced is removed,
 //! so no older text stays behind as if it were the session's.
 //!
-//! A record this reader cannot use is never removed or written over: the
-//! first open, attach or scan that meets it moves it aside, under
-//! `unusable/` in the same store ([`set_aside`]), where it stays until the
-//! person removes it, and until then every wipe of the store refuses
-//! ([`unsettled`], and the store's own guard,
+//! A record this reader cannot use, by what it holds, is never removed or
+//! written over: the first open, attach or scan that meets it moves it
+//! aside, under `unusable/` in the same store ([`set_aside`]), where it stays
+//! until the person removes it, and until then every wipe of the store
+//! refuses ([`unsettled`], and the store's own guard,
 //! [`refuse_over_recovery_records`](chan_workspace::sidecar_store::refuse_over_recovery_records)).
+//! A record a read fails on for an I/O error is not judged: it stays where it
+//! is for a later read ([`Stored::Unreadable`]).
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -157,9 +159,15 @@ pub(crate) enum Stored {
     Record(RecoveryRecord),
     /// An older release's marker for a record that did not fit.
     Skipped,
-    /// A record this reader cannot use: corrupt, of another format, or not
-    /// its path's. It is set aside ([`set_aside`]).
+    /// A record this reader cannot use, by what it holds: it does not
+    /// parse, is of another format or not its path's, is over the reader's
+    /// limit, or is not a regular file. It is set aside ([`set_aside`]).
     Unusable(ChanError),
+    /// A record the read failed on for an I/O error (a mode that refuses
+    /// the read, no descriptor left, a mount that stopped answering):
+    /// nothing says it cannot be used, so it is left where it is, and no
+    /// session is built that could remove or write over it.
+    Unreadable(ChanError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,9 +413,11 @@ impl Unsettled {
 /// What the store may hold of `kind` that no file does: the path of every
 /// dirty or conflicted record, of every record that cannot be read or used
 /// (which may be either), and of every part of the store that cannot be read
-/// ([`covered_path`]). A record this reader cannot use is set aside here, if
-/// it is not yet, and is named with its place and reason. An Everything
-/// reset, which wipes the store, refuses while any is left.
+/// ([`covered_path`]). A record this reader cannot use, a drawing's whose
+/// drawing does not parse included, is set aside here, if it is not yet, and
+/// is named with its place and reason; one a read fails on for an I/O error
+/// is named by its path and left where it is. An Everything reset, which
+/// wipes the store, refuses while any is left.
 pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled {
     match workspace.editor_sessions() {
         Ok(store) => unsettled_in(store, kind),
@@ -442,29 +452,39 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
                 .iter()
                 .filter_map(|rel| recorded_path(&dir, rel))
             {
-                match read_in(store, kind, &path) {
-                    Ok(Stored::Missing | Stored::Skipped) => {}
+                // Why the record cannot be used, if it is one this reader
+                // cannot use: a drawing's is judged by its drawing too, as the
+                // open and an attach judge it.
+                let unusable = match read_in(store, kind, &path) {
+                    Ok(Stored::Missing | Stored::Skipped) => continue,
                     Ok(Stored::Record(record))
                         if matches!(
                             record.lifecycle,
                             RecoveryState::Clean | RecoveryState::Removed
-                        ) => {}
-                    Ok(Stored::Record(_)) => found.paths.push(path),
-                    Ok(Stored::Unusable(error)) => {
-                        if let Err(moved) = set_aside_in(store, kind, &path, &error.to_string()) {
-                            found.unusable.push(UnusableRecord {
-                                record: store.root().join(format!("{dir}/{path}.json")),
-                                reason: format!("{error}; it could not be set aside: {moved}"),
-                                path: path.clone(),
-                            });
-                        }
-                        found.paths.push(path);
+                        ) =>
+                    {
+                        continue
                     }
-                    Err(error) => {
+                    Ok(Stored::Record(record)) if kind == RecoveryKind::Scene => {
+                        crate::scene_sessions::usable_scene_record(&path, record).err()
+                    }
+                    Ok(Stored::Record(_)) => None,
+                    Ok(Stored::Unusable(error)) => Some(error.to_string()),
+                    Ok(Stored::Unreadable(error)) | Err(error) => {
                         tracing::warn!(path, ?kind, %error, "a recovery record cannot be read");
-                        found.paths.push(path);
+                        None
+                    }
+                };
+                if let Some(reason) = unusable {
+                    if let Err(moved) = set_aside_in(store, kind, &path, &reason) {
+                        found.unusable.push(UnusableRecord {
+                            record: store.root().join(format!("{dir}/{path}.json")),
+                            reason: format!("{reason}; it could not be set aside: {moved}"),
+                            path: path.clone(),
+                        });
                     }
                 }
+                found.paths.push(path);
             }
         }
     }
@@ -525,7 +545,9 @@ fn unusable_in(store: &SidecarStore, kind: RecoveryKind) -> Aside {
         .filter_map(|rel| {
             let path = aside_path(&dir, rel)?;
             let reason = match load_inner(store, kind, &path, rel) {
-                Err(error) => error.to_string(),
+                Err(error) | Ok(Stored::Unusable(error) | Stored::Unreadable(error)) => {
+                    error.to_string()
+                }
                 Ok(Stored::Record(_)) if kind == RecoveryKind::Scene => {
                     UNREADABLE_DRAWING.to_string()
                 }
@@ -545,12 +567,11 @@ fn unusable_in(store: &SidecarStore, kind: RecoveryKind) -> Aside {
     }
 }
 
-/// How many numbered names a record set aside tries past its first.
-const ASIDE_NAME_TRIES: u32 = 64;
-
 /// Move `path`'s record of `kind`, which this reader cannot use for
 /// `reason`, aside in `workspace`'s store, so no session removes or writes
-/// over it, and return it as set aside. A record already gone is `None`.
+/// over it, and return it as set aside. A record already gone is `None`. The
+/// first free name past those earlier records of the path hold is taken, so
+/// a name is always found.
 pub(crate) fn set_aside(
     workspace: &Workspace,
     kind: RecoveryKind,
@@ -568,11 +589,12 @@ fn set_aside_in(
 ) -> Result<Option<UnusableRecord>, ChanError> {
     let from = recovery_path(kind, path)?;
     let first = format!("{}/{path}.json", aside_dir(kind));
-    let mut names = std::iter::once(first.clone())
-        .chain((2..=ASIDE_NAME_TRIES + 1).map(|n| format!("{first}~{n}")));
+    let mut n: u64 = 1;
     loop {
-        let Some(to) = names.next() else {
-            return Err(ChanError::PathAlreadyExists(first));
+        let to = if n == 1 {
+            first.clone()
+        } else {
+            format!("{first}~{n}")
         };
         match store.move_record(&from, &to) {
             Ok(()) => {
@@ -589,7 +611,11 @@ fn set_aside_in(
                     reason: reason.to_string(),
                 }));
             }
-            Err(ChanError::PathAlreadyExists(_)) => {}
+            Err(ChanError::PathAlreadyExists(_)) => {
+                n = n
+                    .checked_add(1)
+                    .ok_or_else(|| ChanError::PathAlreadyExists(first.clone()))?;
+            }
             Err(ChanError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
         }
@@ -650,6 +676,11 @@ pub(crate) fn remove(
 /// use. A record it cannot use is set aside first, so the session it builds
 /// from the file never removes or writes over it, and is returned as the
 /// second value for the attach to tell of.
+///
+/// A record the read fails on for an I/O error, and a store that cannot be
+/// opened, refuse the attach: a session built then could write or remove
+/// the path's record once the store answers again, a record this attach
+/// never read.
 pub(crate) fn load(
     workspace: &Workspace,
     kind: RecoveryKind,
@@ -657,6 +688,12 @@ pub(crate) fn load(
 ) -> Result<(Option<RecoveryRecord>, Option<UnusableRecord>), ChanError> {
     // A path that is not a workspace path has no record: refused, as before.
     recovery_path(kind, path)?;
+    let refused = |error: &ChanError| {
+        tracing::warn!(path, ?kind, %error, "the recovery record cannot be read; attach refused");
+        ChanError::Io(format!(
+            "the recovery record of {path} cannot be read ({error}); retry once it can"
+        ))
+    };
     match read(workspace, kind, path) {
         Ok(Stored::Record(record)) => Ok((Some(record), None)),
         Ok(Stored::Missing | Stored::Skipped) => Ok((None, None)),
@@ -664,23 +701,14 @@ pub(crate) fn load(
             let aside = set_aside(workspace, kind, path, &error.to_string())?;
             Ok((None, aside))
         }
-        // A store that cannot be opened offers no recovery and holds no
-        // record a session could write over.
-        Err(error) => {
-            tracing::warn!(
-                path,
-                ?kind,
-                %error,
-                "the editor-session recovery store cannot be read"
-            );
-            Ok((None, None))
-        }
+        Ok(Stored::Unreadable(error)) | Err(error) => Err(refused(&error)),
     }
 }
 
 /// Read `path`'s record of `kind` as the open-time loader sorts it. An error
 /// is the store's own (it cannot be opened, or the record's path does not
-/// validate); a record that cannot be used is [`Stored::Unusable`].
+/// validate); a record that cannot be used is [`Stored::Unusable`], and one
+/// the read failed on for an I/O error [`Stored::Unreadable`].
 pub(crate) fn read(
     workspace: &Workspace,
     kind: RecoveryKind,
@@ -691,30 +719,31 @@ pub(crate) fn read(
 
 fn read_in(store: &SidecarStore, kind: RecoveryKind, path: &str) -> Result<Stored, ChanError> {
     let recovery_path = recovery_path(kind, path)?;
-    Ok(match load_inner(store, kind, path, &recovery_path) {
-        Ok(stored) => stored,
-        Err(error) => Stored::Unusable(error),
-    })
+    Ok(load_inner(store, kind, path, &recovery_path).unwrap_or_else(Stored::Unreadable))
 }
 
+/// The record at `recovery_path` as the loader sorts it. A verdict on what
+/// it holds is [`Stored::Unusable`]; an error is an I/O error of the read,
+/// which says nothing of the record.
 fn load_inner(
     store: &SidecarStore,
     kind: RecoveryKind,
     path: &str,
     recovery_path: &str,
 ) -> Result<Stored, ChanError> {
+    let over_limit = || {
+        Stored::Unusable(ChanError::Io(format!(
+            "editor-session recovery record exceeds {RECOVERY_RECORD_LIMIT} bytes"
+        )))
+    };
     match store.classify(recovery_path)? {
         WorkspacePath::Missing => return Ok(Stored::Missing),
         WorkspacePath::Regular(stat) if stat.size <= RECOVERY_RECORD_LIMIT => {}
-        WorkspacePath::Regular(_) => {
-            return Err(ChanError::Io(format!(
-                "editor-session recovery record exceeds {RECOVERY_RECORD_LIMIT} bytes"
-            )));
-        }
+        WorkspacePath::Regular(_) => return Ok(over_limit()),
         WorkspacePath::Directory(_) | WorkspacePath::Special(_) => {
-            return Err(ChanError::Io(
+            return Ok(Stored::Unusable(ChanError::Io(
                 "editor-session recovery record is not a regular file".into(),
-            ));
+            )));
         }
     }
 
@@ -725,29 +754,33 @@ fn load_inner(
     let mut bytes = Vec::with_capacity(capacity);
     for chunk in &mut reader {
         let chunk = chunk?;
-        let next_len = bytes
+        let within = bytes
             .len()
             .checked_add(chunk.len())
-            .ok_or_else(|| ChanError::Io("editor-session recovery size overflow".into()))?;
-        if next_len as u64 > RECOVERY_RECORD_LIMIT {
-            return Err(ChanError::Io(format!(
-                "editor-session recovery record exceeds {RECOVERY_RECORD_LIMIT} bytes"
-            )));
+            .is_some_and(|next_len| next_len as u64 <= RECOVERY_RECORD_LIMIT);
+        if !within {
+            return Ok(over_limit());
         }
         bytes.extend_from_slice(&chunk);
     }
-    let stored: StoredRecovery = serde_json::from_slice(&bytes)
-        .map_err(|error| ChanError::Io(format!("parse editor-session recovery: {error}")))?;
-    match stored {
-        StoredRecovery::Record(record) => {
-            record.validate_identity(kind, path)?;
-            Ok(Stored::Record(record))
+    let stored: StoredRecovery = match serde_json::from_slice(&bytes) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return Ok(Stored::Unusable(ChanError::Io(format!(
+                "parse editor-session recovery: {error}"
+            ))))
         }
-        StoredRecovery::Skipped(marker) => {
-            marker.validate_identity(kind, path)?;
-            Ok(Stored::Skipped)
-        }
-    }
+    };
+    Ok(match stored {
+        StoredRecovery::Record(record) => match record.validate_identity(kind, path) {
+            Ok(()) => Stored::Record(record),
+            Err(error) => Stored::Unusable(error),
+        },
+        StoredRecovery::Skipped(marker) => match marker.validate_identity(kind, path) {
+            Ok(()) => Stored::Skipped,
+            Err(error) => Stored::Unusable(error),
+        },
+    })
 }
 
 /// How many numbered names a recovered draft tries past its first.
@@ -1051,6 +1084,67 @@ mod tests {
         assert_eq!(
             (unsettled.paths, unsettled.unusable.len()),
             (vec!["a.md".to_string()], 2)
+        );
+    }
+
+    /// The scan of a wipe judges a drawing's record as the open and an
+    /// attach do: a dirty record whose drawing does not parse is one this
+    /// reader cannot use, set aside and named with where it is and why.
+    #[test]
+    fn the_scan_sets_aside_a_drawing_record_whose_drawing_does_not_parse() {
+        let (_config, _root, workspace) = fixture();
+        let mut bad = record(
+            "{not a drawing".into(),
+            "{also not a drawing".into(),
+            1024,
+            RecoveryState::Dirty,
+        );
+        bad.kind = RecoveryKind::Scene;
+        bad.path = "bad.excalidraw".into();
+        store(&workspace, &bad).unwrap();
+
+        let found = unsettled(&workspace, RecoveryKind::Scene);
+        let aside = workspace
+            .paths()
+            .editor_sessions
+            .join("unusable/scenes/bad.excalidraw.json");
+        assert_eq!(
+            (
+                found.paths,
+                found
+                    .unusable
+                    .into_iter()
+                    .map(|record| (record.path, record.record, record.reason))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                vec!["bad.excalidraw".to_string()],
+                vec![(
+                    "bad.excalidraw".to_string(),
+                    aside.clone(),
+                    UNREADABLE_DRAWING.to_string()
+                )],
+            )
+        );
+        assert!(aside.is_file());
+    }
+
+    /// A record set aside always finds a name: one more past every name its
+    /// path's earlier records hold, however many there are.
+    #[test]
+    fn a_record_set_aside_always_finds_a_name() {
+        let (_config, _root, workspace) = fixture();
+        let aside = workspace.paths().editor_sessions.join("unusable/documents");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("a.md.json"), b"first").unwrap();
+        for n in 2..=70 {
+            std::fs::write(aside.join(format!("a.md.json~{n}")), b"earlier").unwrap();
+        }
+        write_raw(&workspace, b"{not json");
+        let moved = set_aside(&workspace, RecoveryKind::Document, "a.md", "parse");
+        assert_eq!(
+            moved.ok().flatten().map(|record| record.record),
+            Some(aside.join("a.md.json~71"))
         );
     }
 

@@ -175,13 +175,16 @@ enum MetadataImportError {
 }
 
 /// What a reset or an import refused over, beside the sentence: the paths
-/// whose text no file holds, and, when there are any, the records among them
-/// this reader cannot use, with where each is and why.
+/// whose text no file holds, when there are any, the records among them this
+/// reader cannot use, with where each is and why, and the drafts that now
+/// hold the text of some of them.
 #[derive(serde::Serialize)]
 struct UnsavedText<'a> {
     paths: &'a [String],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unusable: Vec<UnusableView<'a>>,
+    #[serde(skip_serializing_if = "<[KeptDraft]>::is_empty")]
+    drafts: &'a [KeptDraft],
 }
 
 #[derive(serde::Serialize)]
@@ -191,17 +194,26 @@ struct UnusableView<'a> {
     reason: &'a str,
 }
 
+/// A draft that holds the text of `path`, whose file is gone: an open made
+/// it of the path's recovery record.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct KeptDraft {
+    pub(crate) path: String,
+    pub(crate) draft: String,
+}
+
 /// The `409 unsaved_documents` refusal of an operation that would close or
-/// wipe `unsettled`, with [`unsaved_text_sentence`] and the paths and records
-/// beside it.
+/// wipe `unsettled`, with [`unsaved_text_sentence`] and the paths, records
+/// and drafts beside it.
 pub(crate) fn unsaved_text_refusal(
     unsettled: &Unsettled,
+    drafts: &[KeptDraft],
     why: &str,
     consequence: &str,
 ) -> Response {
     err_code(
         StatusCode::CONFLICT,
-        unsaved_text_sentence(unsettled, why, consequence),
+        unsaved_text_sentence(unsettled, drafts, why, consequence),
         "unsaved_documents",
         UnsavedText {
             paths: &unsettled.paths,
@@ -214,19 +226,35 @@ pub(crate) fn unsaved_text_refusal(
                     reason: &aside.reason,
                 })
                 .collect(),
+            drafts,
         },
     )
 }
 
 /// The sentence of a refusal over `unsettled`: the paths, `why` their text
 /// may not be on disk, and `consequence`, what the operation would have done
-/// and that it did nothing, then where each record this reader cannot use
-/// was set aside, why, and how to clear it.
-fn unsaved_text_sentence(unsettled: &Unsettled, why: &str, consequence: &str) -> String {
+/// and that it did nothing; then, when a path is a directory whose records
+/// cannot be read, to fix that directory's permissions; then where each
+/// record this reader cannot use was set aside, why, and how to clear it;
+/// then which draft holds the text of a path whose file is gone, which an
+/// operation that goes ahead wipes.
+fn unsaved_text_sentence(
+    unsettled: &Unsettled,
+    drafts: &[KeptDraft],
+    why: &str,
+    consequence: &str,
+) -> String {
     let mut sentence = format!(
         "unsaved text: {} not written to disk ({why}); {consequence}",
         unsettled.paths.join(", ")
     );
+    if unsettled.paths.iter().any(|path| path.ends_with('/')) {
+        sentence.push_str(
+            ". A path ending in / is a directory whose recovery copies chan cannot read \
+             (./ for all of them): fix the permissions of the recovery store's directory \
+             for it so chan can read it, then try again",
+        );
+    }
     if !unsettled.unusable.is_empty() {
         let records: Vec<String> = unsettled
             .unusable
@@ -244,6 +272,17 @@ fn unsaved_text_sentence(unsettled: &Unsettled, why: &str, consequence: &str) ->
             ". Recovery copies chan cannot use were set aside: {}; remove each such file once \
              nothing in it is needed, then try again",
             records.join("; ")
+        ));
+    }
+    if !drafts.is_empty() {
+        let kept: Vec<String> = drafts
+            .iter()
+            .map(|kept| format!("{} in the draft {}", kept.path, kept.draft))
+            .collect();
+        sentence.push_str(&format!(
+            ". The text of a file that is gone is kept as a draft: {}; a wipe that goes \
+             ahead removes that draft too",
+            kept.join(", ")
         ));
     }
     sentence
@@ -336,6 +375,7 @@ fn err_from_metadata_import(e: &MetadataImportError) -> Response {
         ),
         MetadataImportError::Unwritten(unwritten) => unsaved_text_refusal(
             unwritten,
+            &[],
             "a failed write or an unresolved conflict",
             "an import closes every open document, so nothing was imported",
         ),
