@@ -26,7 +26,7 @@ use crate::markdown;
 use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportState};
-use crate::rooted_fs::{canonical_posix, describe_cap_file_kind, RootedFs};
+use crate::rooted_fs::{canonical_posix, describe_cap_file_kind, RootedFs, StagedWrite};
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
@@ -2174,6 +2174,30 @@ impl Workspace {
     /// semantics as the eventual write.
     pub fn ensure_writable(&self, rel: &str) -> Result<WritableFile> {
         self.fs.ensure_writable(rel)
+    }
+
+    /// [`write_atomic_stream`](Self::write_atomic_stream) in two steps:
+    /// stream the body from `feed` into a temporary beside the file, with
+    /// the same gates, budget and UTF-8 policy, and publish nothing. The
+    /// caller publishes it with [`commit_staged`](Self::commit_staged), on
+    /// any thread, after what must come between the body and the rename
+    /// (a lock, a judgment of the write); dropping it removes the temporary.
+    pub fn stage_atomic_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.stage_atomic_stream(rel, kind, feed)
+    }
+
+    /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
+    /// staged over its file, and stat the file.
+    pub fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
+        self.fs.commit_staged(staged)
     }
 
     /// Atomically replace one workspace file from caller-fed chunks.

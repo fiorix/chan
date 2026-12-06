@@ -1,6 +1,7 @@
 use cap_std::fs::{Dir, File, OpenOptions};
 use std::ffi::OsStr;
 use std::io;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const PREFIX: &str = ".chan-write-";
@@ -53,19 +54,22 @@ fn create_named<T>(
     ))
 }
 
-pub(crate) struct AtomicWriteTemp<'d> {
-    parent: &'d Dir,
+/// `P` is how the temporary holds its parent: borrowed for a write that
+/// publishes before its caller returns, or owned (a boxed `Dir`) for a
+/// staged one that is published later, on another thread.
+pub(crate) struct AtomicWriteTemp<P: Deref<Target = Dir>> {
+    parent: P,
     name: Option<String>,
     file: Option<File>,
 }
 
-impl<'d> AtomicWriteTemp<'d> {
-    pub(crate) fn new(parent: &'d Dir, destination: AtomicWriteDestination) -> io::Result<Self> {
+impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
+    pub(crate) fn new(parent: P, destination: AtomicWriteDestination) -> io::Result<Self> {
         Self::with_counter(parent, destination, &NEXT_NAME)
     }
 
     fn with_counter(
-        parent: &'d Dir,
+        parent: P,
         destination: AtomicWriteDestination,
         counter: &AtomicU64,
     ) -> io::Result<Self> {
@@ -94,12 +98,17 @@ impl<'d> AtomicWriteTemp<'d> {
             .expect("unpublished temporary has an open file")
     }
 
+    /// The directory the temporary was made in, which publication renames it in.
+    pub(super) fn parent(&self) -> &Dir {
+        &self.parent
+    }
+
     pub(super) fn replace(mut self, leaf: &OsStr) -> io::Result<()> {
         // Closing before the rename keeps close notifications on the reserved name.
         drop(self.file.take());
         self.parent.rename(
             self.name.as_ref().expect("temporary owns its name"),
-            self.parent,
+            &self.parent,
             leaf,
         )?;
         self.name = None;
@@ -115,7 +124,7 @@ impl<'d> AtomicWriteTemp<'d> {
     }
 }
 
-impl Drop for AtomicWriteTemp<'_> {
+impl<P: Deref<Target = Dir>> Drop for AtomicWriteTemp<P> {
     fn drop(&mut self) {
         drop(self.file.take());
         if let Some(name) = self.name.take() {

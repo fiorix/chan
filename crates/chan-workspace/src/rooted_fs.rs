@@ -466,12 +466,87 @@ impl RootedFs {
             )));
         }
         let probe =
-            fs_ops::AtomicWriteTemp::new(&target_dir, fs_ops::AtomicWriteDestination::Replace)
+            fs_ops::AtomicWriteTemp::new(&*target_dir, fs_ops::AtomicWriteDestination::Replace)
                 .map_err(|error| map_cap_err(error, &rel_path))?;
         probe
             .close()
             .map_err(|error| map_cap_err(error, &rel_path))?;
         Ok(WritableFile { stat })
+    }
+
+    /// [`write_atomic_stream`](Self::write_atomic_stream) up to its
+    /// publication: the same gates and budget, the body streamed into a
+    /// temporary beside the target, which
+    /// [`commit_staged`](Self::commit_staged) publishes later, on any
+    /// thread, or a drop removes.
+    pub(crate) fn stage_atomic_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
+            return Err(ChanError::NotEditableText(rel.to_string()));
+        }
+        let writable = self.ensure_writable(rel)?;
+        let destination = if writable.stat.is_some() {
+            fs_ops::AtomicWriteDestination::Replace
+        } else {
+            fs_ops::AtomicWriteDestination::Create
+        };
+        let existing_size = writable.stat.as_ref().map(|stat| stat.size);
+        let limit = match kind {
+            AtomicWriteKind::Text => semantic_write_budget(existing_size),
+            AtomicWriteKind::Bytes => {
+                std::cmp::max(existing_size.unwrap_or(0), self.transfer_max_bytes)
+            }
+        };
+        let bytes_target_is_text = kind == AtomicWriteKind::Bytes && fs_ops::is_editable_text(rel);
+        let validate_utf8 = kind == AtomicWriteKind::Text || bytes_target_is_text;
+        let (dir, rel_path) = self.resolve_io(rel)?;
+        match fs_ops::stage_atomic_stream_in(
+            &dir,
+            &rel_path,
+            destination,
+            kind,
+            limit,
+            validate_utf8,
+            feed,
+        ) {
+            Ok(stream) => Ok(StagedWrite {
+                rel: rel.to_string(),
+                stream,
+            }),
+            Err(error) => {
+                self.ensure_root_available()?;
+                if bytes_target_is_text
+                    && matches!(
+                        &error,
+                        ChanError::Io(message)
+                            if message == "invalid UTF-8 in streamed text write"
+                    )
+                {
+                    return Err(non_utf8_editable_text(rel));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
+    /// staged, and stat the file it became, as
+    /// [`write_atomic_stream`](Self::write_atomic_stream) ends.
+    pub(crate) fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
+        let StagedWrite { rel, stream } = staged;
+        if let Err(error) = stream.commit() {
+            self.ensure_root_available()?;
+            return Err(error);
+        }
+        self.ensure_root_available()?;
+        self.stat(&rel)
     }
 
     /// Atomically replace one file from caller-fed chunks.
@@ -1726,6 +1801,24 @@ pub fn loaded_text_sha256(text: &str) -> [u8; 32] {
 }
 
 /// The refusal for non-UTF-8 bytes bound for the editable text file `rel`.
+/// A write staged by
+/// [`Workspace::stage_atomic_stream`](crate::Workspace::stage_atomic_stream):
+/// its body is in a temporary beside its target, and nothing is published
+/// until [`Workspace::commit_staged`](crate::Workspace::commit_staged) takes
+/// it. Dropping it removes the temporary.
+pub struct StagedWrite {
+    rel: String,
+    stream: fs_ops::StagedStream,
+}
+
+impl std::fmt::Debug for StagedWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedWrite")
+            .field("rel", &self.rel)
+            .finish_non_exhaustive()
+    }
+}
+
 fn non_utf8_editable_text(rel: &str) -> ChanError {
     ChanError::NonUtf8EditableText(format!(
         "refusing to write non-UTF-8 bytes to editable text file: {rel}"

@@ -1399,8 +1399,8 @@ impl AtomicStreamFailure {
     }
 }
 
-struct AtomicStreamSink<'d> {
-    tmp: Option<AtomicWriteTemp<'d>>,
+struct AtomicStreamSink<P: std::ops::Deref<Target = cap_std::fs::Dir>> {
+    tmp: Option<AtomicWriteTemp<P>>,
     kind: AtomicWriteKind,
     limit: u64,
     written: u64,
@@ -1409,9 +1409,9 @@ struct AtomicStreamSink<'d> {
     failure: Option<AtomicStreamFailure>,
 }
 
-impl<'d> AtomicStreamSink<'d> {
+impl<P: std::ops::Deref<Target = cap_std::fs::Dir>> AtomicStreamSink<P> {
     fn new(
-        tmp: AtomicWriteTemp<'d>,
+        tmp: AtomicWriteTemp<P>,
         kind: AtomicWriteKind,
         limit: u64,
         validate_utf8: bool,
@@ -1474,14 +1474,14 @@ impl<'d> AtomicStreamSink<'d> {
         Ok(())
     }
 
-    fn take_temp(&mut self) -> AtomicWriteTemp<'d> {
+    fn take_temp(&mut self) -> AtomicWriteTemp<P> {
         self.tmp
             .take()
             .expect("atomic stream temp is present until commit")
     }
 }
 
-impl AtomicWriteSink for AtomicStreamSink<'_> {
+impl<P: std::ops::Deref<Target = cap_std::fs::Dir>> AtomicWriteSink for AtomicStreamSink<P> {
     fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         use std::io::Write;
 
@@ -1628,6 +1628,80 @@ where
     tmp.replace(leaf).map_err(|e| map_cap_err(e, rel))?;
     sync_dir_handle(target_dir)?;
     Ok(())
+}
+
+/// A streamed write held in its temporary beside its target, not yet
+/// published: [`atomic_write_stream_in`] in two steps, so its caller can do
+/// what must come between the body and the publication (take a lock, judge
+/// the write) on another thread. Dropping it unpublished removes the
+/// temporary.
+pub(crate) struct StagedStream {
+    tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
+    rel: PathBuf,
+    leaf: std::ffi::OsString,
+    preserved: Option<PreservedMeta>,
+}
+
+/// Stream `feed` into a temporary beside `rel` under `dir`, as
+/// [`atomic_write_stream_in`] does, and stop short of publishing it.
+pub(crate) fn stage_atomic_stream_in<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    feed: F,
+) -> Result<StagedStream>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
+    if let Some(parent) = rel.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir.create_dir_all(parent)
+                .map_err(|e| map_cap_err(e, rel))?;
+        }
+    }
+    let preserved = capture_metadata_in(dir, rel);
+    // The temporary owns its parent's handle, so publication renames it in
+    // the directory it was made in, whatever the path names by then.
+    let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?,
+        None => dir.try_clone().map_err(|e| map_cap_err(e, rel))?,
+    };
+    let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
+    let tmp =
+        AtomicWriteTemp::new(Box::new(parent), destination).map_err(|e| map_cap_err(e, rel))?;
+    let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
+    feed(&mut sink)?;
+    sink.finish()?;
+    Ok(StagedStream {
+        tmp: sink.take_temp(),
+        rel: rel.to_path_buf(),
+        leaf,
+        preserved,
+    })
+}
+
+impl StagedStream {
+    /// Publish the staged temporary over its target: its metadata, fsync,
+    /// the rename and the directory's fsync, as [`atomic_write_stream_in`]
+    /// ends.
+    pub(crate) fn commit(self) -> Result<()> {
+        let Self {
+            tmp,
+            rel,
+            leaf,
+            preserved,
+        } = self;
+        apply_metadata_in(tmp.as_file(), &rel, preserved);
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
+        let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
+        tmp.replace(&leaf).map_err(|e| map_cap_err(e, &rel))?;
+        sync_dir_handle(&parent)
+    }
 }
 
 /// Map a `std::io::Error` returned by a cap-std op into our error
@@ -3228,6 +3302,69 @@ mod tests {
         assert!(matches!(err, ChanError::WriteTooLarge { kind: "text", .. }));
         assert!(!root.path().join("too-large.md").exists());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// A staged write publishes nothing until its commit, which may run on
+    /// another thread: the target keeps its text meanwhile, and the commit
+    /// renames the temporary over it.
+    #[test]
+    fn a_staged_stream_publishes_only_at_its_commit() {
+        let (_cfg, root, workspace) = workspace_fixture();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        std::fs::write(root.path().join("notes/a.md"), "old").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("notes/a.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"new")
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("notes/a.md")).unwrap(),
+            "old"
+        );
+        let committed = std::thread::spawn({
+            let workspace = std::sync::Arc::clone(&workspace);
+            move || workspace.commit_staged(staged)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(committed.size, 3);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("notes/a.md")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("notes"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    /// A staged write that is dropped, or whose feed fails, leaves the
+    /// target as it was and no temporary.
+    #[test]
+    fn a_staged_stream_dropped_or_refused_leaves_the_target_and_no_temp() {
+        let (_cfg, root, workspace) = workspace_fixture();
+        std::fs::write(root.path().join("a.md"), "old").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("a.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"new")
+            })
+            .unwrap();
+        drop(staged);
+        let err = workspace
+            .stage_atomic_stream("a.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"partial")?;
+                Err(ChanError::Cancelled)
+            })
+            .unwrap_err();
+        assert!(matches!(err, ChanError::Cancelled));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+            "old"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]

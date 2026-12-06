@@ -114,6 +114,7 @@ pub use registry::{KnownWorkspace, Registry, DEFAULT_INDEX_EXCLUDED_DIRS};
 #[doc(hidden)]
 pub use rooted_fs::list_entry_faults;
 pub use rooted_fs::loaded_text_sha256;
+pub use rooted_fs::StagedWrite;
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
