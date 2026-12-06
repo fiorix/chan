@@ -3041,7 +3041,10 @@ function mintedWithoutSeed(): boolean {
   }
 }
 
-let nativeCloseManaged = false;
+// Reactive because App's auto-empty effect evaluates `usesNativeWindowClose()`
+// on mount before `bootstrap()` resolves `supportsNativeWindowClose()`; a plain
+// boolean would let a workspace window short-circuit and never subscribe.
+let nativeCloseManaged = $state(false);
 export function usesNativeWindowClose(): boolean { return nativeCloseManaged; }
 let nativeExitRetained = false;
 let nativeEmptyRetained = false;
@@ -4954,6 +4957,10 @@ export function __testSetSessionLoad(foundBlob: boolean): boolean {
   seedSessionSnapshot(null);
   sessionLoadFoundBlob = foundBlob;
   return previous;
+}
+
+export function __testResetNativeCloseManaged(): void {
+  nativeCloseManaged = false;
 }
 
 export function __testResetSessionDiscarded(): void {

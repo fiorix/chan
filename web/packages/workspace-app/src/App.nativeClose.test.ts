@@ -7,7 +7,7 @@ vi.mock("./api/desktop", async (original) => ({
   ...(await original<typeof import("./api/desktop")>()),
   isTauriDesktop: () => true,
   isManagedNativeCloseSurface: () => true,
-  supportsNativeWindowClose: async () => true,
+  supportsNativeWindowClose: vi.fn(async () => true),
   prepareNativeWindowClose: vi.fn(),
   answerNativeWindowClose: vi.fn(async () => "kept" as const),
   requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
@@ -18,7 +18,7 @@ vi.mock("./state/store.svelte", async (original) => ({
   discardWindowSessionLocal: vi.fn(),
 }));
 
-import { answerNativeWindowClose, prepareNativeWindowClose, requestCloseWindow } from "./api/desktop";
+import { answerNativeWindowClose, prepareNativeWindowClose, requestCloseWindow, supportsNativeWindowClose } from "./api/desktop";
 import { api, sessionWindowId } from "./api/client";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
@@ -26,14 +26,16 @@ import { draftPath } from "./__tests__/drafts";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
-import { __testResetSessionDiscarded, discardWindowSession, discardWindowSessionLocal, ui } from "./state/store.svelte";
+import { __testResetNativeCloseManaged, __testResetSessionDiscarded, discardWindowSession, discardWindowSessionLocal, ui } from "./state/store.svelte";
 import { activePane, hasAnyTab } from "./state/tabs.svelte";
 
 stubAppEnvironment();
 const decision = { id: "native-question", last_shown: true, other_sessions: 0, terminal_exit: false };
 
 beforeEach(async () => {
+  __testResetNativeCloseManaged();
   __testResetSessionDiscarded();
+  vi.mocked(supportsNativeWindowClose).mockResolvedValue(true);
   vi.mocked(prepareNativeWindowClose).mockImplementation(async (_occupancy, exit) => exit ? null : decision);
   vi.mocked(answerNativeWindowClose).mockResolvedValue("kept");
   await mountApp();
@@ -143,6 +145,29 @@ test("title-bar Close and Cancel wait for native admission before any discard", 
 
 test("the final workspace tab becoming empty asks and Cancel retains an empty window", async () => {
   resetLayout([]);
+  await question();
+  intact();
+  action("Cancel").click();
+  await settle();
+  intact();
+  expect(hasAnyTab()).toBe(false);
+});
+
+test("closing the sole workspace tab via app.tab.close after a cold boot asks and Cancel retains empty", async () => {
+  await unmountApp();
+  __testResetNativeCloseManaged();
+  let resolveSupport: ((value: boolean) => void) | undefined;
+  vi.mocked(supportsNativeWindowClose).mockImplementationOnce(
+    () => new Promise((resolve) => { resolveSupport = resolve; }),
+  );
+  const booting = mountApp();
+  await vi.waitFor(() => expect(resolveSupport).toBeDefined());
+  resolveSupport!(true);
+  await booting;
+  resetLayout([fileTab({ path: "README.md", content: "hello", saved: "hello" })]);
+  await settle();
+  vi.clearAllMocks();
+  hostCommand("app.tab.close");
   await question();
   intact();
   action("Cancel").click();
