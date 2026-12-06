@@ -2883,7 +2883,7 @@ impl Registry {
             .expect("terminal registry poisoned") = Some(reaper);
     }
 
-    fn window_became_active(&self, session: &Session) {
+    fn window_became_active(&self, _lifecycle: &MutexGuard<'_, ()>, session: &Session) {
         let Some(window_id) = session.window_id() else {
             return;
         };
@@ -3048,8 +3048,12 @@ impl Registry {
         })
     }
 
-    // Call only with the sessions map locked, beside its publish/rebind.
-    fn native_window_closed(&self, window_id: Option<&str>) -> bool {
+    // Call only while holding `window_lifecycle` and `sessions`, beside publish/rebind.
+    fn native_window_closed(
+        &self,
+        _lifecycle: &MutexGuard<'_, ()>,
+        window_id: Option<&str>,
+    ) -> bool {
         window_id.is_some_and(|window| {
             self.native_closed_windows
                 .lock()
@@ -3488,7 +3492,7 @@ impl Registry {
         // Re-check under the re-acquired lock: a concurrent create may have
         // filled the cap (or -- astronomically -- taken the random id) while we
         // spawned. If so, reap the orphan PTY before dropping it (no Drop).
-        let native_closed = self.native_window_closed(session.window_id().as_deref());
+        let native_closed = self.native_window_closed(&lifecycle, session.window_id().as_deref());
         if native_closed
             || sessions.len() >= self.config.terminal.session_cap
             || sessions.contains_key(&id)
@@ -3511,7 +3515,7 @@ impl Registry {
         reservation.release_locked(&mut reservations);
         drop(reservations);
         drop(sessions);
-        self.window_became_active(&session);
+        self.window_became_active(&lifecycle, &session);
         drop(lifecycle);
         // Park after the insert so the park commit's host snapshot sees the
         // session; a windowed create only reports success once its fd name
@@ -3687,14 +3691,14 @@ impl Registry {
         match sessions.get(id) {
             Some(current)
                 if Arc::ptr_eq(current, &old)
-                    && !self.native_window_closed(session.window_id().as_deref()) =>
+                    && !self.native_window_closed(&lifecycle, session.window_id().as_deref()) =>
             {
                 sessions.insert(id.to_string(), session.clone());
                 self.apply_program_status(&session);
                 reservation.release_locked(&mut reservations);
                 drop(reservations);
                 drop(sessions);
-                self.window_became_active(&session);
+                self.window_became_active(&lifecycle, &session);
                 drop(lifecycle);
                 // Restart transaction order: park the NEW incarnation (store +
                 // durable manifest commit) BEFORE the old entry is removed and
@@ -3911,7 +3915,7 @@ impl Registry {
         let ended = self.exited_sessions();
         let (session, previous, previous_update) = {
             let sessions = self.sessions.lock().expect("terminal registry poisoned");
-            if self.native_window_closed(window_id.as_deref()) {
+            if self.native_window_closed(&lifecycle, window_id.as_deref()) {
                 return false;
             }
             let Some(session) = sessions.get(id).cloned() else {
@@ -3958,7 +3962,7 @@ impl Registry {
             {
                 (reaper.active)(previous, survivor);
             }
-            self.window_became_active(&session);
+            self.window_became_active(&lifecycle, &session);
         }
         drop(lifecycle);
         #[cfg(target_os = "linux")]
@@ -4040,7 +4044,7 @@ impl Registry {
         wanted: impl FnOnce(&Arc<Session>) -> bool,
     ) -> bool {
         let session = {
-            let _lifecycle = self
+            let lifecycle = self
                 .window_lifecycle
                 .lock()
                 .expect("terminal window lifecycle poisoned");
@@ -4073,7 +4077,7 @@ impl Registry {
                 (session, survivor)
             };
             if let Some(survivor) = survivor {
-                self.window_became_active(&survivor);
+                self.window_became_active(&lifecycle, &survivor);
             }
             session
         };
@@ -5120,12 +5124,16 @@ impl Registry {
                     .push(fdstore_ring_fd_name(&id, meta.child_pid));
             }
             let window_id = session.window_id();
+            let lifecycle = self
+                .window_lifecycle
+                .lock()
+                .expect("terminal window lifecycle poisoned");
             let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
             let mut reservations = self
                 .name_reservations
                 .lock()
                 .expect("terminal name reservations poisoned");
-            if self.native_window_closed(session.window_id().as_deref())
+            if self.native_window_closed(&lifecycle, session.window_id().as_deref())
                 || sessions.len() >= self.config.terminal.session_cap
                 || sessions.contains_key(&id)
             {
@@ -5135,6 +5143,7 @@ impl Registry {
                 }
                 drop(reservations);
                 drop(sessions);
+                drop(lifecycle);
                 session.close(CloseReason::Shutdown);
                 continue;
             }
@@ -5144,8 +5153,9 @@ impl Registry {
                 reservation.release_locked(&mut reservations);
             }
             drop(reservations);
-            self.window_became_active(&session);
             drop(sessions);
+            self.window_became_active(&lifecycle, &session);
+            drop(lifecycle);
             // ADOPT, not park: the store retained this fd across the restart,
             // so a second FDSTORE would duplicate the entry. Adoption only
             // records the name for the later unpark and manifest membership.
@@ -13237,7 +13247,8 @@ mod tests {
         let second = dummy_session("s2", Some(&row.window_id), None, false);
         for session in [&first, &second] {
             insert_session(&registry, session.clone());
-            registry.window_became_active(session);
+            let lifecycle = registry.window_lifecycle.lock().unwrap();
+            registry.window_became_active(&lifecycle, session);
         }
         assert_eq!(
             windows.snapshot()[0]
@@ -13290,7 +13301,10 @@ mod tests {
         ));
         let live = dummy_session("live", Some(&row.window_id), None, false);
         insert_session(&registry, live.clone());
-        registry.window_became_active(&live);
+        {
+            let lifecycle = registry.window_lifecycle.lock().unwrap();
+            registry.window_became_active(&lifecycle, &live);
+        }
         assert!(registry.rebind_session_window("live", Some("elsewhere".into())));
         assert!(windows.snapshot()[0]
             .native_terminal
@@ -16857,6 +16871,44 @@ mod tests {
             assert_eq!(session.child_pid, None);
             registry.close("identity-no-child", CloseReason::Explicit);
             assert_eq!(session.ended.wait(Duration::from_secs(5)), Some(false));
+        }
+
+        #[test]
+        fn restore_fdstore_sessions_holds_window_lifecycle_with_sessions_unlocked() {
+            use std::sync::Barrier;
+            let (mut import, _pair) = ringless_import("restore-lock-order", 3, b"tail");
+            import.meta.window_id = Some("w-restore".into());
+            let registry = Arc::new(parked_registry(&RecordingPark::default()));
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let (entered_hook, release_hook) = (entered.clone(), release.clone());
+            registry.install_window_reaper(WindowReaper::with_lifecycle(
+                |_, _, _, _| {},
+                move |window, _| {
+                    if window == "w-restore" {
+                        entered_hook.wait();
+                        release_hook.wait();
+                    }
+                },
+            ));
+            let worker = registry.clone();
+            let restoring =
+                std::thread::spawn(move || worker.restore_fdstore_sessions(vec![import]));
+            entered.wait();
+            let lifecycle_locked = registry.window_lifecycle.try_lock().is_err();
+            let sessions_unlocked = registry.sessions.try_lock().is_ok();
+            release.wait();
+            let report = restoring.join().unwrap();
+            assert_eq!(report.restored, 1);
+            assert!(
+                lifecycle_locked,
+                "restore_fdstore_sessions bypassed window_lifecycle during window_became_active"
+            );
+            assert!(
+                sessions_unlocked,
+                "restore_fdstore_sessions held sessions lock across window_became_active"
+            );
+            registry.close_all(CloseReason::Shutdown);
         }
 
         fn identity_close_control(resistant: bool) {
