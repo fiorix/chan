@@ -631,6 +631,7 @@ async fn apply_roster_policy_diff(state: &Arc<AppState>, gateway_id: &str, diff:
         {
             tracing::warn!(gateway = %gateway_id, devserver = %id, error = %e, "pruning removed devserver native trust failed");
         }
+        state.pending_window_hides.clear_devserver(&id);
         await_devserver_teardown(state, &id).await;
     }
 
@@ -2047,6 +2048,13 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
         previous,
         finished,
     } = invalidate_gateway(state, gateway_id, reason);
+    if reason == CascadeReason::Removed {
+        state
+            .pending_window_hides
+            .clear_devservers_matching(|ds_id| {
+                parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == gateway_id)
+            });
+    }
     signal_rows_changed(app, state);
     if let Some(previous) = previous {
         previous.cancelled().await;

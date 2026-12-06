@@ -1638,8 +1638,8 @@ const CONFIRM_CLOSE_DISPATCH_JS: &str = "window.dispatchEvent(new CustomEvent('c
 ///     the native window) plus the legacy buried list; persist hidden=true.
 ///   - `lib-<hex>::<id>`: bury through the owning devserver's watcher view,
 ///     override the feed `connected` bit to hidden and re-push; queue a
-///     process-local hide until its feed reads hidden or absent, then persist.
-///     A label with no resolved devserver has no pending hide to retry.
+///     persisted pending hide until its feed reads hidden or absent, then
+///     persist. A label with no resolved devserver has no pending hide to retry.
 ///   - a connected `control-terminal-`: hide the webview in place and persist
 ///     hidden=true for its registry row.
 ///

@@ -182,7 +182,9 @@ pub struct AppState {
     /// close intent survives watcher replacement and suppresses stale records,
     /// but a desktop restart clears it.
     pub(crate) pending_window_deletes: Arc<window_watcher::PendingDeleteState>,
-    /// Process-local hides not yet observed hidden or absent in a devserver feed.
+    /// Devserver hides not yet observed hidden or absent in a devserver feed.
+    /// Unanswered hides persist beside config.json so a quit while a devserver
+    /// is paused or unreachable replays on the next connect.
     pub(crate) pending_window_hides: Arc<window_watcher::PendingHideState>,
     /// Composite native labels (`{library_id}::{window_id}`) of connected-
     /// devserver windows that currently have an in-flight file transfer, as
@@ -318,6 +320,7 @@ impl AppState {
     /// every cell unfilled. The single construction path, shared by the
     /// real app and by tests driving the gateway/devserver flows.
     pub(crate) fn with_store(store: Arc<Mutex<ConfigStore>>) -> Self {
+        let pending_hides_path = store.lock().unwrap().pending_window_hides_path();
         Self {
             store,
             serves: Mutex::new(std::collections::HashSet::new()),
@@ -336,7 +339,9 @@ impl AppState {
             devserver_watchers: Mutex::new(HashMap::new()),
             devserver_watcher_views: Mutex::new(HashMap::new()),
             pending_window_deletes: Arc::new(window_watcher::PendingDeleteState::default()),
-            pending_window_hides: Arc::new(window_watcher::PendingHideState::default()),
+            pending_window_hides: Arc::new(window_watcher::PendingHideState::open(
+                pending_hides_path,
+            )),
             devserver_active_transfers: Mutex::new(std::collections::HashSet::new()),
             control_terminal_runs: Mutex::new(HashMap::new()),
             control_terminal_dead: Mutex::new(std::collections::HashSet::new()),
@@ -466,6 +471,7 @@ impl AppState {
             Arc::clone(&self.devserver_feed),
             Arc::clone(&self.gateway_manager),
         )
+        .with_pending_hides(Arc::clone(&self.pending_window_hides))
     }
 
     /// The window watcher's view state, once the watcher has
@@ -1725,21 +1731,93 @@ async fn close_devserver_control_terminal(app: &tauri::AppHandle, state: &AppSta
     }
 }
 
+/// Bounded backoff between failed devserver hide posts while the devserver
+/// stays connected (covering up to the 90s watch keepalive deadline even on
+/// immediate 5xx responses). Reconnects start a fresh round on the first feed
+/// frame.
+const PENDING_HIDE_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(5),
+];
+
+/// Retry an unanswered devserver hide after an initial visibility failure until
+/// the devserver accepts it, the intent is cancelled/superseded/settled, the
+/// devserver disconnects, or the round's bounded schedule finishes.
+async fn retry_pending_window_hide(
+    devservers: Arc<devserver::DevserverConns>,
+    pending_hides: Arc<window_watcher::PendingHideState>,
+    devserver_id: String,
+    hide: window_watcher::PendingHide,
+    retry_gen: u64,
+    retry_delays: &[std::time::Duration],
+) {
+    for &delay in retry_delays {
+        tokio::time::sleep(delay).await;
+        if !pending_hides.is_active_retry(&hide.label, retry_gen) {
+            return;
+        }
+        let Some(conn) = devservers.get(&devserver_id) else {
+            return;
+        };
+        if post_devserver_window_visibility(
+            &conn,
+            &hide.window_id,
+            &hide.label,
+            true,
+            &pending_hides,
+            Some(retry_gen),
+        )
+        .await
+        {
+            return;
+        }
+    }
+}
+
 /// Post a window's visibility to its devserver. A successful hide marks its
-/// pending intent answered, which stops later feed retries; a refused post
-/// leaves the intent available for the next retry.
+/// pending intent answered (gated on `retry_gen` when provided), which stops
+/// later feed retries; a refused post leaves the intent available for the next
+/// retry. Returns whether the devserver accepted the request.
 async fn post_devserver_window_visibility(
     conn: &devserver::DevserverConn,
     window_id: &str,
     label: &str,
     hidden: bool,
     pending_hides: &window_watcher::PendingHideState,
-) {
+    retry_gen: Option<u64>,
+) -> bool {
     match devserver::set_window_visibility(conn, window_id, hidden).await {
-        Ok(()) if hidden => pending_hides.mark_answered(label),
-        Ok(()) => {}
+        Ok(()) if hidden => {
+            match retry_gen {
+                Some(retry_gen) => {
+                    pending_hides.mark_answered_for_retry(label, retry_gen);
+                }
+                None => pending_hides.mark_answered(label),
+            }
+            true
+        }
+        Ok(()) => true,
         Err(error) => {
             tracing::debug!(window = %label, %error, "persisting devserver window visibility failed");
+            false
         }
     }
 }
@@ -1750,8 +1828,9 @@ async fn post_devserver_window_visibility(
 /// red-dot close AND the SPA SHOW/HIDE toggle (bridge `/hide`+`/open`) funnel
 /// through them -- so a connect MIRRORS the persisted layout. The in-memory
 /// `buried` set gives immediate local feedback. A devserver hide also has a
-/// process-local pending intent until its feed reads the record hidden or absent.
-/// A successful hide post marks that intent answered to stop later retries.
+/// persisted pending intent until its feed reads the record hidden or absent,
+/// with bounded retries while connected. A successful hide post marks that
+/// intent answered to stop later retries.
 fn persist_window_hidden(state: &AppState, label: &str, hidden: bool) {
     // Control terminal: its registry row's `window_id` IS the full label
     // (`control_terminal_label`), minted into the LOCAL embedded library.
@@ -1777,17 +1856,28 @@ fn persist_window_hidden(state: &AppState, label: &str, hidden: bool) {
             if let Some(conn) = state.devservers.get(&ds_id) {
                 let window_id = window_id.to_string();
                 let label = label.to_string();
-                let pending_hides = Arc::clone(&state.pending_window_hides);
-                tauri::async_runtime::spawn(async move {
-                    post_devserver_window_visibility(
-                        &conn,
-                        &window_id,
-                        &label,
-                        hidden,
-                        &pending_hides,
-                    )
-                    .await;
-                });
+                if hidden {
+                    let _ = spawn_devserver_hide_with_delays(
+                        Arc::clone(&state.devservers),
+                        Arc::clone(&state.pending_window_hides),
+                        conn,
+                        window_watcher::PendingHide { label, window_id },
+                        PENDING_HIDE_RETRY_DELAYS,
+                    );
+                } else {
+                    let pending_hides = Arc::clone(&state.pending_window_hides);
+                    tauri::async_runtime::spawn(async move {
+                        post_devserver_window_visibility(
+                            &conn,
+                            &window_id,
+                            &label,
+                            false,
+                            &pending_hides,
+                            None,
+                        )
+                        .await;
+                    });
+                }
             }
         }
     }
@@ -6132,6 +6222,7 @@ fn main() {
                 devserver_conns: Arc::clone(&state_for_setup.devservers),
                 devserver_connecting: Arc::clone(&state_for_setup.devserver_connecting),
                 devserver_feed: Arc::clone(&state_for_setup.devserver_feed),
+                pending_window_hides: Arc::clone(&state_for_setup.pending_window_hides),
                 server_config_hook: terminal_opacity::config_hook(app.handle().clone()),
             };
             match tauri::async_runtime::block_on(embedded::EmbeddedServer::start(registry_deps)) {
@@ -7448,6 +7539,9 @@ impl<R: tauri::Runtime> WindowMenuSurface for NativeWindowMenu<'_, R> {
 pub fn unbury_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) -> bool {
     let state = app.state::<Arc<AppState>>();
     let removed = state.remove_buried(label);
+    // Cancel any pending hide before posting hidden=false so a sleeping retry
+    // cannot overtake this reopen.
+    state.pending_window_hides.cancel(label);
     // Unbury persists `hidden=false` to the owning registry so the show
     // is durable + mirrored on connect (BOTH the native menu reopen and the SPA
     // `/open` toggle funnel here). Routes by the label's library.
@@ -7483,9 +7577,7 @@ pub fn unbury_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) 
                 view.unbury(label);
             }
         }
-        // A reopen ends this desktop's pending hide before the watcher can
-        // retry it on a later feed connection.
-        state.pending_window_hides.cancel(label);
+        // Pending hide was already cancelled before persist_window_hidden above.
         // Clear the feed `connected` override and re-push so the dot goes back
         // to shown; the reconcile reopens the webview and the `/ws` reconnects.
         if state.devserver_feed.set_buried(label, false) {
@@ -7874,25 +7966,74 @@ pub(crate) fn spawn_pending_window_delete_attempt(
 
 /// Retry a pending devserver hide after a feed connection's first frame.
 /// A 2xx marks it answered and stops later retries; the feed settles the
-/// process-local intent only when its record is hidden or absent.
+/// pending intent only when its record is hidden or absent.
 pub(crate) fn spawn_pending_window_hide_post(
     state: Arc<AppState>,
     conn: devserver::DevserverConn,
     hide: window_watcher::PendingHide,
 ) {
-    tauri::async_runtime::spawn(async move {
-        if !state.pending_window_hides.contains(&hide.label) {
-            return;
-        }
-        post_devserver_window_visibility(
-            &conn,
-            &hide.window_id,
-            &hide.label,
-            true,
-            &state.pending_window_hides,
-        )
-        .await;
-    });
+    let _ = spawn_devserver_hide_with_delays(
+        Arc::clone(&state.devservers),
+        Arc::clone(&state.pending_window_hides),
+        conn,
+        hide,
+        PENDING_HIDE_RETRY_DELAYS,
+    );
+}
+
+/// Synchronously claim the retry slot for a pending devserver hide and spawn
+/// its initial post plus bounded retry loop. Returns `None` without spawning
+/// when the hide is already cancelled, answered, or settled.
+fn spawn_devserver_hide_with_delays(
+    devservers: Arc<devserver::DevserverConns>,
+    pending_hides: Arc<window_watcher::PendingHideState>,
+    conn: devserver::DevserverConn,
+    hide: window_watcher::PendingHide,
+    retry_delays: &'static [std::time::Duration],
+) -> Option<tauri::async_runtime::JoinHandle<()>> {
+    let slot = pending_hides.begin_retry(&hide.label)?;
+    Some(tauri::async_runtime::spawn(run_devserver_hide_with_delays(
+        devservers,
+        pending_hides,
+        conn,
+        hide,
+        slot,
+        retry_delays,
+    )))
+}
+
+async fn run_devserver_hide_with_delays(
+    devservers: Arc<devserver::DevserverConns>,
+    pending_hides: Arc<window_watcher::PendingHideState>,
+    conn: devserver::DevserverConn,
+    hide: window_watcher::PendingHide,
+    (devserver_id, retry_gen): (String, u64),
+    retry_delays: &'static [std::time::Duration],
+) {
+    if !pending_hides.is_active_retry(&hide.label, retry_gen) {
+        return;
+    }
+    if post_devserver_window_visibility(
+        &conn,
+        &hide.window_id,
+        &hide.label,
+        true,
+        &pending_hides,
+        Some(retry_gen),
+    )
+    .await
+    {
+        return;
+    }
+    retry_pending_window_hide(
+        devservers,
+        pending_hides,
+        devserver_id,
+        hide,
+        retry_gen,
+        retry_delays,
+    )
+    .await;
 }
 
 /// Discard a devserver window matched by the BARE `window_id` (what
@@ -11524,6 +11665,7 @@ mod tests {
             CLOSED_LABEL,
             true,
             &devserver.state.pending_window_hides,
+            None,
         )
         .await;
         devserver
@@ -11553,6 +11695,7 @@ mod tests {
             CLOSED_LABEL,
             true,
             &devserver.state.pending_window_hides,
+            None,
         )
         .await;
         devserver
@@ -11567,6 +11710,485 @@ mod tests {
             1,
             "a refused hide was lost before retry"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_hide_retries_and_succeeds_without_a_feed_reconnect() {
+        const SHORT_DELAYS: &[std::time::Duration] = &[
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let hides_path = store.lock().unwrap().pending_window_hides_path();
+        let state = Arc::new(AppState::with_store(store));
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_route = Arc::clone(&attempts);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let attempts = Arc::clone(&attempts_route);
+                async move {
+                    if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let conn = devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: "tok".into(),
+            name: "test".into(),
+            gateway: None,
+        };
+        state.devservers.set("ds-close".to_string(), conn.clone());
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        assert!(hides_path.exists(), "queued hide was not persisted");
+        let handle = spawn_devserver_hide_with_delays(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            conn,
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            SHORT_DELAYS,
+        )
+        .expect("retry task spawned");
+        handle.await.unwrap();
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            state
+                .pending_window_hides
+                .retry_for_devserver("ds-close")
+                .is_empty(),
+            "succeeded retry was not marked answered"
+        );
+        assert!(
+            !hides_path.exists(),
+            "answered hide left its persisted file on disk"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stale_hide_response_cannot_clobber_a_newer_hide_or_wipe_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let hides_path = store.lock().unwrap().pending_window_hides_path();
+        let state = Arc::new(AppState::with_store(store));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::NO_CONTENT });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let conn = devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: "tok".into(),
+            name: "test".into(),
+            gateway: None,
+        };
+
+        // Hide #1 claims gen1, then reopen cancels it, then Hide #2 queues and claims gen2.
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        let (_, gen1) = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        assert!(state.pending_window_hides.cancel(CLOSED_LABEL));
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        let (_, gen2) = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        assert_ne!(gen1, gen2);
+        assert!(hides_path.exists());
+
+        // Hide #1's delayed 204 arrives carrying Some(gen1): it must NOT mark Hide #2 answered.
+        assert!(
+            post_devserver_window_visibility(
+                &conn,
+                "w-1",
+                CLOSED_LABEL,
+                true,
+                &state.pending_window_hides,
+                Some(gen1),
+            )
+            .await
+        );
+        assert!(
+            state
+                .pending_window_hides
+                .is_active_retry(CLOSED_LABEL, gen2),
+            "stale response stopped newer hide's retry"
+        );
+        assert_eq!(
+            state
+                .pending_window_hides
+                .retry_for_devserver("ds-close")
+                .len(),
+            1,
+            "stale response marked newer hide answered"
+        );
+        assert!(
+            hides_path.exists(),
+            "stale response deleted newer hide from disk"
+        );
+
+        // Hide #2's own 204 carrying Some(gen2) DOES mark it answered and clears disk.
+        assert!(
+            post_devserver_window_visibility(
+                &conn,
+                "w-1",
+                CLOSED_LABEL,
+                true,
+                &state.pending_window_hides,
+                Some(gen2),
+            )
+            .await
+        );
+        assert!(state
+            .pending_window_hides
+            .retry_for_devserver("ds-close")
+            .is_empty());
+        assert!(!hides_path.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_disconnected_or_superseded_pending_hide_stops_retrying() {
+        const SHORT_DELAYS: &[std::time::Duration] = &[std::time::Duration::from_millis(10)];
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let hides_path = store.lock().unwrap().pending_window_hides_path();
+        let state = Arc::new(AppState::with_store(store));
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_route = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let hits = Arc::clone(&hits_route);
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let conn = devserver::DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: "tok".into(),
+            name: "test".into(),
+            gateway: None,
+        };
+
+        // 0. Calling spawn_devserver_hide_with_delays without a queued/unanswered hide spawns nothing.
+        assert!(spawn_devserver_hide_with_delays(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            conn.clone(),
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            SHORT_DELAYS,
+        )
+        .is_none());
+
+        // 1a. Cancel after claiming a retry slot and before the future's first
+        // poll sends zero requests (deterministic on the test runtime).
+        state.devservers.set("ds-close".to_string(), conn.clone());
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        let slot = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .expect("retry slot");
+        let hide_fut = run_devserver_hide_with_delays(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            conn.clone(),
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            slot,
+            SHORT_DELAYS,
+        );
+        state.pending_window_hides.cancel(CLOSED_LABEL);
+        hide_fut.await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 1b. Cancel before a sleeping retry wakes up sends zero requests.
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        let (ds_id, gen_cancel) = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        state.pending_window_hides.cancel(CLOSED_LABEL);
+        retry_pending_window_hide(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            ds_id,
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            gen_cancel,
+            SHORT_DELAYS,
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Disconnect stops retries while keeping the persisted hide on disk.
+        state
+            .pending_window_hides
+            .queue("ds-close", CLOSED_LABEL, "w-1");
+        let (ds_id, gen2) = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        state.devservers.remove("ds-close");
+        retry_pending_window_hide(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            ds_id,
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            gen2,
+            SHORT_DELAYS,
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            hides_path.exists(),
+            "disconnect dropped the persisted pending hide"
+        );
+
+        // 3. A newer retry generation supersedes the older sleeping loop.
+        state.devservers.set("ds-close".to_string(), conn);
+        let (ds_id, gen_old) = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        let _ = state
+            .pending_window_hides
+            .begin_retry(CLOSED_LABEL)
+            .unwrap();
+        retry_pending_window_hide(
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.pending_window_hides),
+            ds_id,
+            window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            },
+            gen_old,
+            SHORT_DELAYS,
+        )
+        .await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[test]
+    fn removing_a_devserver_clears_its_persisted_pending_hides() {
+        use chan_server::DevserverRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            config_path.clone(),
+        )));
+        let hides_path = store.lock().unwrap().pending_window_hides_path();
+        let state = AppState::with_store(store);
+        let reg = state.devserver_registry();
+        let added = reg
+            .add(chan_server::DevserverInput {
+                url: Some("http://127.0.0.1:18787".into()),
+                label: Some("removable".into()),
+                ..Default::default()
+            })
+            .expect("add devserver");
+        state
+            .pending_window_hides
+            .queue(&added.id, CLOSED_LABEL, "w-1");
+        state
+            .pending_window_hides
+            .queue("ds-other", "lib-other::w-2", "w-2");
+        assert!(hides_path.exists());
+
+        assert!(reg.remove(&added.id).expect("remove devserver"));
+        assert!(!state.pending_window_hides.contains(CLOSED_LABEL));
+        assert!(state.pending_window_hides.contains("lib-other::w-2"));
+
+        let reloaded = AppState::with_store(Arc::new(Mutex::new(config::ConfigStore::at_path(
+            config_path,
+        ))));
+        assert!(!reloaded.pending_window_hides.contains(CLOSED_LABEL));
+        assert!(reloaded.pending_window_hides.contains("lib-other::w-2"));
+    }
+
+    #[tokio::test]
+    async fn removing_a_gateway_clears_its_persisted_pending_hides() {
+        use chan_server::GatewayRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            config_path.clone(),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let gw_reg = config::GatewayConfigRegistry::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.gateway_remove_hook),
+            Arc::clone(&state.gateway_manager),
+        )
+        .with_pending_hides(Arc::clone(&state.pending_window_hides));
+        let added = gw_reg
+            .add(chan_server::GatewayInput {
+                url: "https://gw.example.test".into(),
+                label: Some("primary".into()),
+                wireguard: None,
+            })
+            .expect("add gateway");
+        let hex = added.id.strip_prefix("gw-").expect("gw- prefix");
+        let synth_id = format!("gw:{hex}:alice:dev-1");
+        let other_gw_id = "gw:ffffffff:bob:dev-2";
+        state
+            .pending_window_hides
+            .queue(&synth_id, "lib-gw1::w-1", "w-1");
+        state
+            .pending_window_hides
+            .queue(other_gw_id, "lib-gw2::w-2", "w-2");
+        state
+            .pending_window_hides
+            .queue("ds-plain", "lib-plain::w-3", "w-3");
+
+        // UserDisconnect preserves pending hides; Removed clears only that gateway.
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
+        gateway::cascade_disconnect(
+            app.handle(),
+            &state,
+            &added.id,
+            gateway::CascadeReason::UserDisconnect,
+        )
+        .await;
+        assert!(state.pending_window_hides.contains("lib-gw1::w-1"));
+
+        gateway::cascade_disconnect(
+            app.handle(),
+            &state,
+            &added.id,
+            gateway::CascadeReason::Removed,
+        )
+        .await;
+        assert!(!state.pending_window_hides.contains("lib-gw1::w-1"));
+        assert!(state.pending_window_hides.contains("lib-gw2::w-2"));
+        assert!(state.pending_window_hides.contains("lib-plain::w-3"));
+
+        // GatewayConfigRegistry::remove also clears persisted hides synchronously.
+        state
+            .pending_window_hides
+            .queue(&synth_id, "lib-gw1::w-1", "w-1");
+        assert!(gw_reg.remove(&added.id).expect("remove gateway"));
+        assert!(!state.pending_window_hides.contains("lib-gw1::w-1"));
+        let reloaded = AppState::with_store(Arc::new(Mutex::new(config::ConfigStore::at_path(
+            config_path,
+        ))));
+        assert!(!reloaded.pending_window_hides.contains("lib-gw1::w-1"));
+        assert!(reloaded.pending_window_hides.contains("lib-gw2::w-2"));
+        assert!(reloaded.pending_window_hides.contains("lib-plain::w-3"));
+    }
+
+    #[test]
+    fn persist_window_hidden_and_feed_retry_share_the_retry_spawner() {
+        const MAIN_RS: &str = include_str!("main.rs");
+        let persist = source_region(
+            MAIN_RS,
+            "\nfn persist_window_hidden(",
+            "\n/// Poll a devserver's info endpoint",
+        );
+        assert!(
+            persist.contains("spawn_devserver_hide_with_delays(")
+                && persist.contains("PENDING_HIDE_RETRY_DELAYS"),
+            "persist_window_hidden did not route devserver hides through the retry spawner"
+        );
+        let feed_retry = source_region(
+            MAIN_RS,
+            "\npub(crate) fn spawn_pending_window_hide_post(",
+            "\n/// Discard a devserver window",
+        );
+        assert!(
+            feed_retry.contains("spawn_devserver_hide_with_delays(")
+                && feed_retry.contains("retry_pending_window_hide(")
+                && feed_retry.contains("PENDING_HIDE_RETRY_DELAYS"),
+            "spawn_pending_window_hide_post did not route feed retries through the retry spawner"
+        );
+    }
+
+    #[test]
+    fn app_state_reloads_unanswered_pending_hides_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        {
+            let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+                config_path.clone(),
+            )));
+            let first = AppState::with_store(store);
+            first
+                .pending_window_hides
+                .queue("ds-close", CLOSED_LABEL, "w-1");
+        }
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(config_path)));
+        let restarted = AppState::with_store(store);
+        assert!(restarted.pending_window_hides.contains(CLOSED_LABEL));
+        assert_eq!(
+            restarted
+                .pending_window_hides
+                .retry_for_devserver("ds-close"),
+            vec![window_watcher::PendingHide {
+                label: CLOSED_LABEL.into(),
+                window_id: "w-1".into(),
+            }]
+        );
+        let view = window_watcher::WatcherViewState::with_pending(
+            Arc::clone(&restarted.pending_window_deletes),
+            Arc::clone(&restarted.pending_window_hides),
+        );
+        assert!(view.is_suppressed(CLOSED_LABEL));
     }
 
     /// A close of a devserver window still on its connecting page hides it:
@@ -11953,6 +12575,10 @@ mod tests {
         assert!(
             watcher.contains("Arc::clone(&state.pending_window_hides)"),
             "the production watcher did not bind the shared hide state"
+        );
+        assert!(
+            watcher.contains("view.set_devserver_id("),
+            "the production watcher did not scope pending hides to its devserver id"
         );
     }
 

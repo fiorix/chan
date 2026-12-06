@@ -531,6 +531,12 @@ impl ConfigStore {
         self.path.with_file_name("wireguard")
     }
 
+    /// Durable store for unanswered devserver window hides:
+    /// `pending-window-hides.json` beside this file.
+    pub fn pending_window_hides_path(&self) -> PathBuf {
+        self.path.with_file_name("pending-window-hides.json")
+    }
+
     pub fn get(&self) -> io::Result<Config> {
         match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -622,6 +628,9 @@ pub struct DevserverConfigRegistry {
     /// `list` appends one synthesized row per rostered gateway devserver,
     /// so connected gateways' devservers appear beside the persisted rows.
     gateway_manager: Arc<crate::gateway::GatewayManager>,
+    /// Shared pending window hides; permanent row removal clears any entries
+    /// owned by the deleted devserver id.
+    pending_hides: Option<Arc<crate::window_watcher::PendingHideState>>,
 }
 
 impl DevserverConfigRegistry {
@@ -640,7 +649,16 @@ impl DevserverConfigRegistry {
             connecting,
             feed,
             gateway_manager,
+            pending_hides: None,
         }
+    }
+
+    pub(crate) fn with_pending_hides(
+        mut self,
+        pending_hides: Arc<crate::window_watcher::PendingHideState>,
+    ) -> Self {
+        self.pending_hides = Some(pending_hides);
+        self
     }
 }
 
@@ -1062,6 +1080,9 @@ impl DevserverRegistry for DevserverConfigRegistry {
             }
             store.save(&cfg).map_err(|e| e.to_string())?;
         }
+        if let Some(pending_hides) = &self.pending_hides {
+            pending_hides.clear_devserver(id);
+        }
         // Row dropped: reap any live connection/windows so the HTTP DELETE
         // matches the Tauri command's teardown. The store lock is released
         // above first -- the teardown locks the other AppState maps, never the
@@ -1139,6 +1160,9 @@ pub struct GatewayConfigRegistry {
     /// `list` reports each row's connection state; a gateway without a
     /// runtime renders the disconnected defaults.
     manager: Arc<crate::gateway::GatewayManager>,
+    /// Shared pending window hides; permanent gateway removal clears any
+    /// entries recorded for synthesized devservers under this gateway id.
+    pending_hides: Option<Arc<crate::window_watcher::PendingHideState>>,
 }
 
 impl GatewayConfigRegistry {
@@ -1151,7 +1175,16 @@ impl GatewayConfigRegistry {
             store,
             on_remove,
             manager,
+            pending_hides: None,
         }
+    }
+
+    pub(crate) fn with_pending_hides(
+        mut self,
+        pending_hides: Arc<crate::window_watcher::PendingHideState>,
+    ) -> Self {
+        self.pending_hides = Some(pending_hides);
+        self
     }
 
     fn fabric(&self) -> Option<&crate::wireguard::WireguardFabric> {
@@ -1334,6 +1367,11 @@ impl GatewayRegistry for GatewayConfigRegistry {
             store.save(&cfg).map_err(|e| e.to_string())?;
             store.wireguard_dir()
         };
+        if let Some(pending_hides) = &self.pending_hides {
+            pending_hides.clear_devservers_matching(|ds_id| {
+                crate::gateway::parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == id)
+            });
+        }
         // Row dropped: run the cascade so the HTTP DELETE matches the Tauri
         // command's teardown. Release the store first: every cascade takes it
         // before locking gateway state.

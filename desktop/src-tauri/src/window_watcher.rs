@@ -16,7 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chan_server::WindowRecord;
 use tokio::sync::Notify;
@@ -207,43 +208,194 @@ struct PendingHideEntry {
     label: String,
     window_id: String,
     answered: bool,
+    retry_gen: u64,
 }
 
-/// Process-local hide intents shared by every devserver watcher view. A
-/// devserver feed frame settles an intent only when its record is hidden or
-/// absent. A successful hide response stops retries without ending local
-/// suppression; a desktop restart forgets it.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedPendingHide {
+    devserver_id: String,
+    label: String,
+    window_id: String,
+}
+
+#[derive(Default)]
+struct PendingHideInner {
+    entries: HashMap<String, PendingHideEntry>,
+    next_retry_gen: u64,
+}
+
+/// Devserver hide intents shared by every devserver watcher view. A devserver
+/// feed frame settles an intent only when its record is hidden or absent.
+/// Unanswered hides persist across a desktop restart when backed by a store
+/// path; a successful hide response clears the persisted entry and stops
+/// retries without ending in-process suppression until feed settlement.
 #[derive(Default)]
 pub(crate) struct PendingHideState {
-    entries: Mutex<HashMap<String, PendingHideEntry>>,
+    inner: Mutex<PendingHideInner>,
+    persist_path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
 }
 
 impl PendingHideState {
-    pub fn queue(&self, devserver_id: &str, label: &str, window_id: &str) {
-        self.entries
-            .lock()
-            .unwrap()
-            .entry(label.to_string())
-            .or_insert_with(|| PendingHideEntry {
-                devserver_id: devserver_id.to_string(),
-                label: label.to_string(),
-                window_id: window_id.to_string(),
-                answered: false,
-            });
-    }
-
-    pub fn mark_answered(&self, label: &str) {
-        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
-            entry.answered = true;
+    /// Open a persisted pending-hide store, loading any unanswered hides left
+    /// by a prior desktop process. Missing or unreadable files start empty.
+    pub fn open(path: PathBuf) -> Self {
+        let mut entries = HashMap::new();
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<PersistedPendingHide>>(&bytes) {
+                Ok(loaded) => {
+                    for item in loaded {
+                        if item.devserver_id.is_empty()
+                            || item.label.is_empty()
+                            || item.window_id.is_empty()
+                        {
+                            continue;
+                        }
+                        entries.insert(
+                            item.label.clone(),
+                            PendingHideEntry {
+                                devserver_id: item.devserver_id,
+                                label: item.label,
+                                window_id: item.window_id,
+                                answered: false,
+                                retry_gen: 0,
+                            },
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "ignoring unreadable pending window hides");
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "reading pending window hides failed");
+            }
+        }
+        Self {
+            inner: Mutex::new(PendingHideInner {
+                entries,
+                next_retry_gen: 0,
+            }),
+            persist_path: Some(path),
+            persist_lock: Mutex::new(()),
         }
     }
 
+    pub fn queue(&self, devserver_id: &str, label: &str, window_id: &str) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.entries.get_mut(label) {
+                Some(entry)
+                    if !entry.answered
+                        && entry.devserver_id == devserver_id
+                        && entry.window_id == window_id =>
+                {
+                    false
+                }
+                Some(entry) => {
+                    entry.devserver_id = devserver_id.to_string();
+                    entry.window_id = window_id.to_string();
+                    entry.answered = false;
+                    entry.retry_gen = 0;
+                    true
+                }
+                None => {
+                    inner.entries.insert(
+                        label.to_string(),
+                        PendingHideEntry {
+                            devserver_id: devserver_id.to_string(),
+                            label: label.to_string(),
+                            window_id: window_id.to_string(),
+                            answered: false,
+                            retry_gen: 0,
+                        },
+                    );
+                    true
+                }
+            }
+        };
+        if changed {
+            self.persist_unanswered();
+        }
+    }
+
+    pub fn mark_answered(&self, label: &str) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.entries.get_mut(label) {
+                Some(entry) if !entry.answered => {
+                    entry.answered = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist_unanswered();
+        }
+    }
+
+    /// Mark an unanswered hide answered only when `retry_gen` still matches
+    /// the active retry slot, so a late response from an earlier hide cannot
+    /// clobber a newer hide after a reopen.
+    pub fn mark_answered_for_retry(&self, label: &str, retry_gen: u64) -> bool {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.entries.get_mut(label) {
+                Some(entry) if !entry.answered && entry.retry_gen == retry_gen => {
+                    entry.answered = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist_unanswered();
+        }
+        changed
+    }
+
     pub fn cancel(&self, label: &str) -> bool {
-        self.entries.lock().unwrap().remove(label).is_some()
+        let removed = self.inner.lock().unwrap().entries.remove(label);
+        if let Some(entry) = removed {
+            if !entry.answered {
+                self.persist_unanswered();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop every pending hide owned by `devserver_id` (used when a devserver
+    /// row is permanently removed from config, not on disconnect).
+    pub fn clear_devserver(&self, devserver_id: &str) {
+        self.clear_devservers_matching(|id| id == devserver_id);
+    }
+
+    /// Drop every pending hide whose owning `devserver_id` matches `predicate`
+    /// (used when a gateway row is permanently removed from config).
+    pub fn clear_devservers_matching(&self, predicate: impl Fn(&str) -> bool) {
+        let removed_unanswered = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut dropped = false;
+            inner.entries.retain(|_, entry| {
+                let keep = !predicate(&entry.devserver_id);
+                if !keep && !entry.answered {
+                    dropped = true;
+                }
+                keep
+            });
+            dropped
+        };
+        if removed_unanswered {
+            self.persist_unanswered();
+        }
     }
 
     pub fn contains(&self, label: &str) -> bool {
-        self.entries.lock().unwrap().contains_key(label)
+        self.inner.lock().unwrap().entries.contains_key(label)
     }
 
     pub fn settle_snapshot(&self, devserver_id: &str, records: &[WindowRecord]) {
@@ -252,16 +404,55 @@ impl PendingHideState {
             .filter(|record| !record.hidden)
             .map(native_label)
             .collect();
-        self.entries.lock().unwrap().retain(|_, entry| {
-            entry.devserver_id != devserver_id || visible.contains(&entry.label)
-        });
+        let removed_unanswered = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut dropped = false;
+            inner.entries.retain(|_, entry| {
+                let keep = entry.devserver_id != devserver_id || visible.contains(&entry.label);
+                if !keep && !entry.answered {
+                    dropped = true;
+                }
+                keep
+            });
+            dropped
+        };
+        if removed_unanswered {
+            self.persist_unanswered();
+        }
+    }
+
+    /// Claim the active retry slot for an unanswered pending hide, returning
+    /// its owning `devserver_id` and monotonic retry generation. A newer claim
+    /// supersedes any older retry task for the same label.
+    pub fn begin_retry(&self, label: &str) -> Option<(String, u64)> {
+        let mut inner = self.inner.lock().unwrap();
+        let next_gen = inner.next_retry_gen.wrapping_add(1).max(1);
+        let entry = inner.entries.get_mut(label)?;
+        if entry.answered {
+            return None;
+        }
+        entry.retry_gen = next_gen;
+        let devserver_id = entry.devserver_id.clone();
+        inner.next_retry_gen = next_gen;
+        Some((devserver_id, next_gen))
+    }
+
+    /// Whether `retry_gen` is still the active retry for an unanswered hide.
+    pub fn is_active_retry(&self, label: &str, retry_gen: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .get(label)
+            .is_some_and(|entry| !entry.answered && entry.retry_gen == retry_gen)
     }
 
     pub fn retry_for_devserver(&self, devserver_id: &str) -> Vec<PendingHide> {
         let mut pending: Vec<_> = self
-            .entries
+            .inner
             .lock()
             .unwrap()
+            .entries
             .values()
             .filter(|entry| entry.devserver_id == devserver_id && !entry.answered)
             .map(|entry| PendingHide {
@@ -274,7 +465,77 @@ impl PendingHideState {
     }
 
     fn labels_snapshot(&self) -> HashSet<String> {
-        self.entries.lock().unwrap().keys().cloned().collect()
+        self.inner.lock().unwrap().entries.keys().cloned().collect()
+    }
+
+    fn labels_snapshot_for_devserver(&self, devserver_id: &str) -> HashSet<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter(|entry| entry.devserver_id == devserver_id)
+            .map(|entry| entry.label.clone())
+            .collect()
+    }
+
+    fn persist_unanswered(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        // Lock order is strictly persist_lock -> inner so concurrent updates
+        // cannot overwrite a newer state with an older snapshot.
+        let _guard = self.persist_lock.lock().unwrap();
+        let mut persisted: Vec<PersistedPendingHide> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .entries
+                .values()
+                .filter(|entry| !entry.answered)
+                .map(|entry| PersistedPendingHide {
+                    devserver_id: entry.devserver_id.clone(),
+                    label: entry.label.clone(),
+                    window_id: entry.window_id.clone(),
+                })
+                .collect()
+        };
+        if persisted.is_empty() {
+            match std::fs::remove_file(path) {
+                Ok(()) =>
+                {
+                    #[cfg(unix)]
+                    if let Some(parent) = path.parent() {
+                        if let Ok(dir) = std::fs::File::open(parent) {
+                            let _ = dir.sync_all();
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "removing empty pending window hides file failed");
+                }
+            }
+            return;
+        }
+        persisted.sort_by(|a, b| a.label.cmp(&b.label));
+        match serde_json::to_vec_pretty(&persisted) {
+            Ok(bytes) => match chan_workspace::fs_ops::atomic_write(path, &bytes) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "persisting pending window hides failed");
+                }
+            },
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "serializing pending window hides failed");
+            }
+        }
     }
 }
 
@@ -444,6 +705,7 @@ pub struct WatcherViewState {
     buried: Mutex<HashSet<String>>,
     pending_deletes: Arc<PendingDeleteState>,
     pending_hides: Arc<PendingHideState>,
+    devserver_id: OnceLock<String>,
     changed: Notify,
     requests: Mutex<ViewRequests>,
 }
@@ -483,9 +745,17 @@ impl WatcherViewState {
             buried: Mutex::new(HashSet::new()),
             pending_deletes,
             pending_hides,
+            devserver_id: OnceLock::new(),
             changed: Notify::new(),
             requests: Mutex::new(ViewRequests::default()),
         }
+    }
+
+    /// Scope pending-hide suppression on this view to one `devserver_id`, so a
+    /// stale hide recorded under another devserver id cannot suppress a
+    /// re-added host with the same library id.
+    pub(crate) fn set_devserver_id(&self, devserver_id: String) {
+        let _ = self.devserver_id.set(devserver_id);
     }
 
     /// Queue a user-requested retarget for this watcher's next pass. The loop
@@ -531,7 +801,17 @@ impl WatcherViewState {
     fn suppressed_snapshot(&self) -> HashSet<String> {
         let mut suppressed = self.buried_snapshot();
         suppressed.extend(self.pending_deletes.labels_snapshot());
-        suppressed.extend(self.pending_hides.labels_snapshot());
+        match self.devserver_id.get() {
+            Some(devserver_id) => {
+                suppressed.extend(
+                    self.pending_hides
+                        .labels_snapshot_for_devserver(devserver_id),
+                );
+            }
+            None => {
+                suppressed.extend(self.pending_hides.labels_snapshot());
+            }
+        }
         suppressed
     }
 
@@ -983,6 +1263,148 @@ mod tests {
         pending.queue("devserver-1", label, "w-1");
         assert!(pending.cancel(label), "a reopen did not cancel the hide");
         assert!(!pending.cancel(label), "a second cancel found the hide");
+    }
+
+    #[test]
+    fn pending_hides_persist_unanswered_entries_across_restart_and_clear_on_answer_cancel_or_settle(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-window-hides.json");
+        let l1 = "lib-test::w-1";
+        let l2 = "lib-test::w-2";
+
+        let first = PendingHideState::open(path.clone());
+        assert!(!path.exists(), "opening an empty store created a file");
+        first.queue("devserver-1", l1, "w-1");
+        first.queue("devserver-1", l2, "w-2");
+        assert!(path.exists(), "queueing hides did not persist them");
+
+        // Simulated restart loads both unanswered hides and suppresses them.
+        let second = Arc::new(PendingHideState::open(path.clone()));
+        assert_eq!(
+            second.retry_for_devserver("devserver-1"),
+            vec![
+                PendingHide {
+                    label: l1.into(),
+                    window_id: "w-1".into(),
+                },
+                PendingHide {
+                    label: l2.into(),
+                    window_id: "w-2".into(),
+                },
+            ]
+        );
+        let view = WatcherViewState::with_pending(
+            Arc::new(PendingDeleteState::default()),
+            Arc::clone(&second),
+        );
+        assert!(view.is_suppressed(l1));
+        assert!(view.is_suppressed(l2));
+
+        // Retry generation supersedes older retry tasks cleanly.
+        let (ds, gen1) = second.begin_retry(l1).expect("first retry slot");
+        assert_eq!(ds, "devserver-1");
+        assert!(second.is_active_retry(l1, gen1));
+        let (_, gen2) = second.begin_retry(l1).expect("second retry slot");
+        assert!(!second.is_active_retry(l1, gen1));
+        assert!(second.is_active_retry(l1, gen2));
+
+        // Answering l1 stops its retry and drops it from disk while keeping
+        // in-process suppression until feed settlement.
+        second.mark_answered(l1);
+        assert!(second.contains(l1));
+        assert!(!second.is_active_retry(l1, gen2));
+        assert!(second.begin_retry(l1).is_none());
+
+        let third = PendingHideState::open(path.clone());
+        assert!(
+            !third.contains(l1),
+            "an answered hide reloaded after restart"
+        );
+        assert!(third.contains(l2), "an unanswered hide was lost on restart");
+
+        // Cancelling the final unanswered entry removes the file from disk.
+        assert!(third.cancel(l2));
+        assert!(
+            !path.exists(),
+            "cancelling the final hide left a stale file on disk"
+        );
+
+        // Settling via a hidden record also removes the file from disk.
+        third.queue("devserver-1", l1, "w-1");
+        assert!(path.exists());
+        let mut hidden_rec = rec("lib-test", "w-1", WindowKind::Terminal);
+        hidden_rec.hidden = true;
+        third.settle_snapshot("devserver-1", std::slice::from_ref(&hidden_rec));
+        assert!(!third.contains(l1));
+        assert!(
+            !path.exists(),
+            "settling the final hide left a stale file on disk"
+        );
+
+        // Unreadable JSON on disk degrades cleanly to empty rather than panicking.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let corrupt = PendingHideState::open(path.clone());
+        assert!(!corrupt.contains(l1));
+
+        // Empty persisted fields are ignored on load.
+        std::fs::write(
+            &path,
+            br#"[{"devserver_id":"","label":"lib-test::w-1","window_id":"w-1"},{"devserver_id":"ds-1","label":"","window_id":"w-1"},{"devserver_id":"ds-1","label":"lib-test::w-2","window_id":""},{"devserver_id":"ds-1","label":"lib-test::w-3","window_id":"w-3"}]"#,
+        )
+        .unwrap();
+        let filtered = PendingHideState::open(path.clone());
+        assert!(!filtered.contains(l1));
+        assert!(!filtered.contains(l2));
+        assert!(filtered.contains("lib-test::w-3"));
+
+        filtered.queue("ds-1", l1, "w-1");
+
+        // Persisted file is narrowed to 0600 on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // mark_answered_for_retry ignores stale generations and accepts current.
+        let (_, g1) = filtered.begin_retry(l1).unwrap();
+        let (_, g2) = filtered.begin_retry(l1).unwrap();
+        assert!(!filtered.mark_answered_for_retry(l1, g1));
+        assert!(filtered.is_active_retry(l1, g2));
+        assert!(filtered.mark_answered_for_retry(l1, g2));
+        assert!(!filtered.is_active_retry(l1, g2));
+
+        // Re-queueing updates devserver_id and resets retry_gen, and scoped views
+        // isolate pending hides per devserver id.
+        filtered.queue("ds-2", l1, "w-1");
+        assert!(filtered
+            .retry_for_devserver("ds-1")
+            .iter()
+            .all(|h| h.label != l1));
+        assert_eq!(filtered.retry_for_devserver("ds-2").len(), 1);
+        assert!(!filtered.is_active_retry(l1, g2));
+        let shared = Arc::new(filtered);
+        let view_ds1 = WatcherViewState::with_pending(
+            Arc::new(PendingDeleteState::default()),
+            Arc::clone(&shared),
+        );
+        view_ds1.set_devserver_id("ds-1".into());
+        let view_ds2 = WatcherViewState::with_pending(
+            Arc::new(PendingDeleteState::default()),
+            Arc::clone(&shared),
+        );
+        view_ds2.set_devserver_id("ds-2".into());
+        assert!(!view_ds1.is_suppressed(l1));
+        assert!(view_ds2.is_suppressed(l1));
+
+        // clear_devserver drops only that devserver's hides and updates disk.
+        shared.clear_devserver("ds-2");
+        assert!(!shared.contains(l1));
+        assert!(shared.contains("lib-test::w-3"));
+        shared.clear_devserver("ds-1");
+        assert!(!path.exists());
     }
 
     #[test]

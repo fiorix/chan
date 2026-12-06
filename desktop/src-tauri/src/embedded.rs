@@ -64,6 +64,7 @@ pub struct RegistryDeps {
     pub devserver_conns: Arc<DevserverConns>,
     pub devserver_connecting: Arc<Mutex<HashSet<String>>>,
     pub devserver_feed: Arc<crate::DevserverFeed>,
+    pub pending_window_hides: Arc<crate::window_watcher::PendingHideState>,
     /// Runs on every change of the desktop's `server.toml` on disk, so a value
     /// the desktop owns (the terminal background opacity) reaches its windows
     /// whichever tenant or tool wrote the file.
@@ -90,6 +91,7 @@ impl EmbeddedServer {
             devserver_conns,
             devserver_connecting,
             devserver_feed,
+            pending_window_hides,
             server_config_hook,
         } = deps;
         let port_store = Arc::clone(&config_store);
@@ -143,19 +145,25 @@ impl EmbeddedServer {
         // The headless devserver and plain
         // `chan serve` install no devserver or gateway registry (empty list,
         // 404 mutation).
-        host.install_devserver_registry(Arc::new(DevserverConfigRegistry::new(
-            Arc::clone(&config_store),
-            devserver_remove_hook,
-            devserver_conns,
-            devserver_connecting,
-            devserver_feed,
-            Arc::clone(&gateway_manager),
-        )));
-        host.install_gateway_registry(Arc::new(GatewayConfigRegistry::new(
-            Arc::clone(&config_store),
-            gateway_remove_hook,
-            gateway_manager,
-        )));
+        host.install_devserver_registry(Arc::new(
+            DevserverConfigRegistry::new(
+                Arc::clone(&config_store),
+                devserver_remove_hook,
+                devserver_conns,
+                devserver_connecting,
+                devserver_feed,
+                Arc::clone(&gateway_manager),
+            )
+            .with_pending_hides(Arc::clone(&pending_window_hides)),
+        ));
+        host.install_gateway_registry(Arc::new(
+            GatewayConfigRegistry::new(
+                Arc::clone(&config_store),
+                gateway_remove_hook,
+                gateway_manager,
+            )
+            .with_pending_hides(pending_window_hides),
+        ));
         host.install_local_color_store(Arc::new(crate::config::LocalColorConfig::new(Arc::clone(
             &config_store,
         ))));

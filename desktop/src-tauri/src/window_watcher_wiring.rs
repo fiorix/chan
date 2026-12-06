@@ -2209,6 +2209,7 @@ pub(crate) async fn spawn_devserver_window_watcher(
         live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         change: Arc::clone(&change),
     };
+    let devserver_id = id.clone();
     tauri::async_runtime::spawn(run_devserver_window_feed(
         id,
         app.clone(),
@@ -2225,6 +2226,7 @@ pub(crate) async fn spawn_devserver_window_watcher(
         pending_deletes,
         pending_hides,
     ));
+    view.set_devserver_id(devserver_id);
     let surface = TauriNativeSurface {
         app,
         opener: WindowOpener::Remote { conn },
