@@ -34,6 +34,7 @@ const WORKSPACE_APP_EXTERNAL_LINKS_TS: &str =
 // These SPA calls have desktop-specific implementations. Every other app
 // command in the shipped sources must reach the shared mobile handler.
 const DESKTOP_ONLY_COMMANDS: &[&str] = &[
+    "answer_window_close",
     "append_generated_download",
     "begin_generated_download",
     "cancel_generated_download",
@@ -42,8 +43,10 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "dropped_files",
     "finish_generated_download",
     "hide_window_from_close_confirm",
+    "native_terminal_state",
     "native_transfer_status",
     "open_devtools",
+    "prepare_window_close",
     "read_clipboard_html",
     "read_clipboard_image",
     "read_clipboard_text",
