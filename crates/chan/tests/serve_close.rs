@@ -904,7 +904,7 @@ fn forget_of_a_relinked_stored_root_asks_its_holder_by_that_name() {
         .unwrap();
     let request = holder.join().unwrap();
     assert!(
-        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: true }) if path == &saved),
+        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: true, .. }) if path == &saved),
         "{request:?}"
     );
     assert!(out.status.success(), "{out:?}");
@@ -1068,7 +1068,7 @@ fn forget_behind_symlinked_parent_asks_the_resolved_holder() {
         .unwrap();
     let request = holder.join().unwrap();
     assert!(
-        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: true }) if path == &roots.resolved),
+        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: true, .. }) if path == &roots.resolved),
         "{request:?}"
     );
     assert!(out.status.success(), "{out:?}");
@@ -1146,7 +1146,7 @@ fn close_of_a_relinked_stored_root_keeps_its_resolved_request_name() {
     let out = sandbox.command().arg("close").arg(&saved).output().unwrap();
     let request = holder.join().unwrap();
     assert!(
-        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: false }) if path == &other),
+        matches!(&request, Some(chan_shell::ControlRequest::Close { path, remove: false, .. }) if path == &other),
         "{request:?}"
     );
     assert!(out.status.success(), "{out:?}");
@@ -1184,7 +1184,10 @@ fn forget_answered_still_releasing_keeps_the_workspace_registered() {
         .output()
         .expect("run chan workspace forget");
     let request = holder.join().expect("the holder thread");
-    let Some(chan_shell::ControlRequest::Close { path, remove: true }) = request else {
+    let Some(chan_shell::ControlRequest::Close {
+        path, remove: true, ..
+    }) = request
+    else {
         panic!("the holder was not asked to remove the workspace: {request:?}");
     };
     let answer = format!("removing {}: {STILL_RELEASING}", path.display());
@@ -1232,6 +1235,7 @@ fn close_answered_still_releasing_keeps_the_workspace_registered() {
     let Some(chan_shell::ControlRequest::Close {
         path,
         remove: false,
+        ..
     }) = request
     else {
         panic!("the holder was not asked to close the workspace: {request:?}");

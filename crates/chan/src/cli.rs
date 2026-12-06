@@ -155,6 +155,10 @@ pub(super) enum Command {
         /// Also drop registration and metadata (`chan workspace forget`).
         #[arg(long)]
         forget: bool,
+        /// With --forget, forget even while chan's recovery copies of
+        /// unsaved editor text remain, discarding that text.
+        #[arg(long, requires = "forget", conflicts_with = "on", verbatim_doc_comment)]
+        discard_unsaved: bool,
     },
     /// Show which registered workspaces are served, and by what
     #[command(long_about = help::CHAN_PS)]
@@ -824,6 +828,11 @@ pub(super) struct ForgetCliArgs {
     /// live-terminal guard applies.
     #[arg(long, value_name = "TARGET", value_parser = parse_on_target, verbatim_doc_comment)]
     pub(super) on: Option<String>,
+    /// Forget even while chan's recovery copies of unsaved editor text
+    /// remain, discarding that text. Without it the forget refuses while
+    /// any remains and names where it is.
+    #[arg(long, conflicts_with = "on", verbatim_doc_comment)]
+    pub(super) discard_unsaved: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]

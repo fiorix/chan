@@ -2479,7 +2479,7 @@ async fn workspace_forget_keeps_the_row_on_a_devserver_error_answer() {
         .unwrap();
     assert!(
         matches!(requests.as_slice(), [chan_shell::ControlRequest::Identify,
-        chan_shell::ControlRequest::Close { path, remove: true }] if path == &root),
+        chan_shell::ControlRequest::Close { path, remove: true, .. }] if path == &root),
         "{requests:?}"
     );
     let rows = chan_workspace::Library::open_at(sandbox.chan_home.path().join("config.toml"))

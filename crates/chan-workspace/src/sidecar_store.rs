@@ -16,12 +16,66 @@
 //! can tell a store it saw whole from one that may hold records it did not
 //! see.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{ChanError, Result};
 use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink};
 use crate::rooted_fs::{ListPolicy, RootedFs};
 use crate::workspace::{BoundedFileReader, FileStat, WorkspacePath};
+
+/// The directory of a workspace's editor recovery store
+/// ([`WorkspacePaths::editor_sessions`](crate::paths::WorkspacePaths::editor_sessions))
+/// that holds the records in use, one per document or drawing with unsaved
+/// text.
+pub const RECOVERY_RECORDS: &str = "v1";
+
+/// The directory of a workspace's editor recovery store that holds the
+/// records the editor could not use, set aside until the person removes
+/// them.
+pub const RECOVERY_SET_ASIDE: &str = "unusable";
+
+/// Refuse a wipe of the editor recovery store at `dir` while it holds any
+/// record, in use or set aside, or any part of it cannot be read:
+/// [`ChanError::UnsavedRecoveryText`], naming what was found, relative to
+/// `dir`. A record holds text that may be in no file, and this looks only at
+/// where records are, never at what one holds, so whatever the editor can or
+/// cannot read of a record keeps it. A store that does not exist holds
+/// nothing.
+pub fn refuse_over_recovery_records(dir: &Path) -> Result<()> {
+    let mut records = Vec::new();
+    let mut unreadable = Vec::new();
+    match SidecarStore::open_existing(dir.to_path_buf()) {
+        Ok(None) => return Ok(()),
+        Ok(Some(store)) => {
+            for held in [RECOVERY_RECORDS, RECOVERY_SET_ASIDE] {
+                match store.list(held) {
+                    Ok(listing) => {
+                        records.extend(listing.records);
+                        unreadable.extend(listing.unreadable);
+                    }
+                    Err(error) => {
+                        tracing::warn!(dir = %dir.display(), held, %error, "a recovery store directory cannot be listed");
+                        unreadable.push(format!("{held}/"));
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "a recovery store cannot be opened");
+            unreadable.push("./".to_string());
+        }
+    }
+    if records.is_empty() && unreadable.is_empty() {
+        return Ok(());
+    }
+    records.sort();
+    unreadable.sort();
+    Err(ChanError::UnsavedRecoveryText {
+        store: dir.to_path_buf(),
+        records,
+        unreadable,
+    })
+}
 
 /// Records under one directory of a workspace's sidecar. Paths are relative
 /// to that directory.

@@ -258,6 +258,9 @@ pub fn err_from(e: &chan_workspace::ChanError) -> Response {
             return response;
         }
         C::DraftBroken { .. } => (StatusCode::BAD_REQUEST, e.to_string()),
+        // A wipe the editor recovery store's guard refused: the refusal a
+        // client branches on, beside the store and what it holds.
+        C::UnsavedRecoveryText { .. } => return crate::routes::held_records_refusal(e, None),
         C::WriteTooLarge { .. } | C::ArchiveLimit { .. } => {
             (StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
         }

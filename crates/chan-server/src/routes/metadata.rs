@@ -174,9 +174,9 @@ enum MetadataImportError {
     Poisoned(&'static str),
 }
 
-/// What a reset, an import or a forget refused over, beside the sentence:
-/// the paths whose text no file holds, and, when there are any, the records
-/// among them this reader cannot use, with where each is and why.
+/// What a reset or an import refused over, beside the sentence: the paths
+/// whose text no file holds, and, when there are any, the records among them
+/// this reader cannot use, with where each is and why.
 #[derive(serde::Serialize)]
 struct UnsavedText<'a> {
     paths: &'a [String],
@@ -253,50 +253,65 @@ fn unsaved_text_sentence(unsettled: &Unsettled, why: &str, consequence: &str) ->
 /// store refuses over it.
 pub(super) const UNSETTLED_WHY: &str = "a failed write, an unresolved conflict, a file that is \
      gone, or a recovery copy that cannot be read";
-const FORGET_CONSEQUENCE: &str = "forgetting the workspace would wipe its recovery copy, so \
-     nothing was forgotten; open the workspace to save or resolve it";
 
-/// What a forget of the registered workspace at `root` would wipe that no
-/// file holds: the text its editor-session store holds
-/// ([`recovery::unsettled_at`](crate::doc_sessions::recovery::unsettled_at)).
-/// A forget wipes that store and the drafts, as an Everything reset does,
-/// and refuses as it does, before anything is closed or unregistered. The
-/// root is resolved and the store read on the blocking pool; a record the
-/// store holds that this reader cannot use is set aside. A root no row
-/// stores holds nothing.
-pub(crate) async fn unsaved_before_forget(library: &Library, root: &Path) -> Unsettled {
-    let (library, root) = (library.clone(), root.to_path_buf());
-    match tokio::task::spawn_blocking(move || match library.workspace_paths_for(&root) {
-        Some(paths) => crate::doc_sessions::recovery::unsettled_at(paths.editor_sessions),
-        None => Unsettled::default(),
-    })
-    .await
-    {
-        Ok(unsettled) => unsettled,
-        Err(error) => {
-            tracing::warn!(%error, "reading the recovery records before a forget failed");
-            Unsettled {
-                paths: vec!["./".to_string()],
-                unusable: Vec::new(),
-            }
-        }
+/// The words of a wipe the editor recovery store's guard refused
+/// ([`ChanError::UnsavedRecoveryText`](chan_workspace::ChanError::UnsavedRecoveryText)):
+/// where the store is and what it holds or could not read, and what the
+/// person can do. A forget of the workspace at `forgetting` also names the
+/// discard that forgets it anyway, for a workspace that cannot be opened to
+/// save the text (its folder gone or unreachable).
+pub(crate) fn held_records_sentence(
+    error: &chan_workspace::ChanError,
+    forgetting: Option<&Path>,
+) -> String {
+    let mut sentence =
+        format!("unsaved text: {error}; open the workspace to save or resolve that text");
+    if let Some(root) = forgetting {
+        sentence.push_str(&format!(
+            ", or, if it is not needed, forget the workspace and discard that text with \
+             `chan workspace forget --discard-unsaved {}`",
+            root.display()
+        ));
     }
+    sentence
 }
 
-/// The HTTP refusal of a forget of the workspace at `root` while its record
-/// store holds text no file does ([`unsaved_before_forget`]).
-pub(crate) async fn forget_refusal(library: &Library, root: &Path) -> Option<Response> {
-    let unsettled = unsaved_before_forget(library, root).await;
-    (!unsettled.is_empty())
-        .then(|| unsaved_text_refusal(&unsettled, UNSETTLED_WHY, FORGET_CONSEQUENCE))
-}
-
-/// [`forget_refusal`] as its sentence alone, for a caller that answers in
-/// words.
-pub(crate) async fn forget_refusal_sentence(library: &Library, root: &Path) -> Option<String> {
-    let unsettled = unsaved_before_forget(library, root).await;
-    (!unsettled.is_empty())
-        .then(|| unsaved_text_sentence(&unsettled, UNSETTLED_WHY, FORGET_CONSEQUENCE))
+/// The `409 unsaved_documents` refusal of a wipe the editor recovery store's
+/// guard refused, with [`held_records_sentence`]: `paths`, the workspace
+/// paths the records and the unreadable parts are for, beside `store`, the
+/// store's directory, `records` and, when any, `unreadable`, relative to it.
+/// Another error answers as [`err_from`] maps it.
+pub(crate) fn held_records_refusal(
+    error: &chan_workspace::ChanError,
+    forgetting: Option<&Path>,
+) -> Response {
+    let chan_workspace::ChanError::UnsavedRecoveryText {
+        store,
+        records,
+        unreadable,
+    } = error
+    else {
+        return err_from(error);
+    };
+    #[derive(serde::Serialize)]
+    struct HeldRecords<'a> {
+        paths: Vec<String>,
+        store: String,
+        records: &'a [String],
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        unreadable: &'a [String],
+    }
+    err_code(
+        StatusCode::CONFLICT,
+        held_records_sentence(error, forgetting),
+        "unsaved_documents",
+        HeldRecords {
+            paths: crate::doc_sessions::recovery::held_paths(records, unreadable),
+            store: store.to_string_lossy().into_owned(),
+            records,
+            unreadable,
+        },
+    )
 }
 
 #[derive(Debug)]

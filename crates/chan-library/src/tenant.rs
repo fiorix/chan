@@ -135,11 +135,14 @@ pub trait HostControl: Send + Sync {
     /// rm` of a workspace this host serves). Runs IN the host process so the
     /// host's in-memory library + the persisted overlay both reflect it (a
     /// CLI-local `config.toml` edit would leave the host's caches stale and the
-    /// workspace lingering in the launcher / surviving a restart).
+    /// workspace lingering in the launcher / surviving a restart). `unsaved`
+    /// decides the workspace's editor recovery records, which the removal
+    /// refuses over unless the person discards that text.
     async fn remove_workspace_for_root(
         &self,
         root: &Path,
         force: bool,
+        unsaved: chan_workspace::UnsavedText,
     ) -> Result<WorkspaceLifecycleOutcome, Error>;
 
     /// The full library window set -- every window across every tenant, as the

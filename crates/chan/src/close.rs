@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chan_workspace::{KnownWorkspace, Library};
+use chan_workspace::{ChanError, KnownWorkspace, Library, UnsavedText};
 use serde::Deserialize;
 
 use crate::control::control_socket_for_pid;
@@ -59,30 +59,71 @@ impl std::error::Error for CloseStillReleasing {}
 /// The caller is responsible for tearing down any running serve first;
 /// neither unregister method does so. A selected row is removed by the root
 /// it stores, regardless of where that path resolves now.
-fn remove_from_registry(lib: &Library, path: &Path, row: Option<&KnownWorkspace>) -> Result<()> {
-    // Capture the metadata root before `unregister_workspace` drops the
+///
+/// The unregister refuses, having changed nothing, while the workspace's
+/// editor recovery store holds a record (text that may be in no file),
+/// unless `unsaved` discards that text; the refusal names the store, what it
+/// holds and the discard flag. The store is looked at again before the
+/// metadata dir goes, since the unregister has let the writer lock go by
+/// then: a record written since keeps the dir, with the row already gone.
+fn remove_from_registry(
+    lib: &Library,
+    path: &Path,
+    row: Option<&KnownWorkspace>,
+    unsaved: UnsavedText,
+) -> Result<()> {
+    // Capture the metadata paths before `unregister_workspace` drops the
     // registry key (after which the path no longer resolves to it).
-    let metadata_root = row
-        .map(|row| lib.workspace_paths_for_row(row).root)
-        .or_else(|| lib.workspace_paths_for(path).map(|p| p.root));
+    let metadata = row
+        .map(|row| lib.workspace_paths_for_row(row))
+        .or_else(|| lib.workspace_paths_for(path));
     let removed = match row {
-        Some(row) => lib.unregister_workspace_row(&row.root_path, &row.root_path),
-        None => lib.unregister_workspace(path),
-    }
-    .with_context(|| format!("unregistering {}", path.display()))?;
+        Some(row) => lib.unregister_workspace_row(&row.root_path, &row.root_path, unsaved),
+        None => lib.unregister_workspace(path, unsaved),
+    };
+    let removed = match removed {
+        Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
+            anyhow::bail!("{}", unsaved_refusal(path, &error))
+        }
+        removed => removed.with_context(|| format!("unregistering {}", path.display()))?,
+    };
     if removed {
         // `reset_workspace(Everything)` deliberately preserves the trash +
         // lock dirs (other callers rely on that). Forgetting a workspace means
         // "forget everything", so drop the whole metadata dir -- trash
         // included -- leaving no `~/.chan/workspaces/<key>/` behind.
-        if let Some(root) = metadata_root {
-            let _ = std::fs::remove_dir_all(&root);
-        }
         println!("unregistered: {}", path.display());
+        if let Some(metadata) = metadata {
+            if unsaved == UnsavedText::Refuse {
+                if let Err(error) = chan_workspace::sidecar_store::refuse_over_recovery_records(
+                    &metadata.editor_sessions,
+                ) {
+                    anyhow::bail!(
+                        "kept {} after unregistering {}: {error}",
+                        metadata.root.display(),
+                        path.display()
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&metadata.root);
+        }
     } else {
         println!("(not registered: {})", path.display());
     }
     Ok(())
+}
+
+/// What a forget the editor recovery store's guard refused prints: the
+/// guard's words (the store, what it holds or could not read) and the two
+/// ways on.
+fn unsaved_refusal(path: &Path, error: &ChanError) -> String {
+    format!(
+        "refusing to forget {}: {error}. Open the workspace to save or resolve that text, or, \
+         if it is not needed, run `chan workspace forget --discard-unsaved {}` to forget the \
+         workspace and discard it",
+        path.display(),
+        path.display()
+    )
 }
 
 /// A typed path names its exact stored row when every `..` pops a plain directory.
@@ -122,8 +163,14 @@ fn stored_row_named_by(lib: &Library, path: &Path) -> Result<Option<KnownWorkspa
 /// `remove`, it then also forgets the workspace from the registry (`chan
 /// workspace forget`), unless the holder refused the teardown over live
 /// terminals, kept the lock, or a discovered devserver cannot complete the
-/// removal.
-async fn cmd_close(path: PathBuf, remove: bool, personality: Personality) -> Result<()> {
+/// removal. `unsaved` decides the workspace's editor recovery records on
+/// every removal the forget asks for, the host's and its own.
+async fn cmd_close(
+    path: PathBuf,
+    remove: bool,
+    unsaved: UnsavedText,
+    personality: Personality,
+) -> Result<()> {
     let lib = library()?;
     let row = if remove {
         stored_row_named_by(&lib, &path)?
@@ -134,7 +181,7 @@ async fn cmd_close(path: PathBuf, remove: bool, personality: Personality) -> Res
     // workspace also unregisters it from its own library + overlay; the local
     // `remove_from_registry` below then handles the caller's config.toml +
     // metadata (and the not-served / standalone cases the host can't).
-    match unserve_running(&lib, &path, remove, personality, row.as_ref()).await {
+    match unserve_running(&lib, &path, remove, unsaved, personality, row.as_ref()).await {
         Ok(UnserveOutcome::Unserved) => println!("closed: {}", path.display()),
         Ok(UnserveOutcome::NotServed) => println!("(not served: {})", path.display()),
         Ok(UnserveOutcome::Refused { active_terminals }) => {
@@ -174,7 +221,7 @@ async fn cmd_close(path: PathBuf, remove: bool, personality: Personality) -> Res
         ),
     }
     if remove {
-        remove_from_registry(&lib, &path, row.as_ref())?;
+        remove_from_registry(&lib, &path, row.as_ref(), unsaved)?;
     }
     Ok(())
 }
@@ -287,6 +334,7 @@ async fn forget_on_library_devserver(
     lib: &Library,
     requested: &Path,
     lock_dir: &Path,
+    unsaved: UnsavedText,
 ) -> UnserveOutcome {
     let library_root = lib
         .config_path()
@@ -344,6 +392,7 @@ async fn forget_on_library_devserver(
         chan_shell::ControlRequest::Close {
             path: requested.to_path_buf(),
             remove: true,
+            discard_unsaved: unsaved == UnsavedText::Discard,
         },
     )
     .await;
@@ -410,9 +459,11 @@ async fn unserve_running(
     lib: &Library,
     path: &Path,
     remove: bool,
+    unsaved: UnsavedText,
     personality: Personality,
     row: Option<&KnownWorkspace>,
 ) -> Result<UnserveOutcome> {
+    let discard_unsaved = remove && unsaved == UnsavedText::Discard;
     // A stored root names its own row on a forget. Other paths and every
     // close use the canonical request name the hosts read.
     let requested = row
@@ -444,7 +495,7 @@ async fn unserve_running(
         && !unresolved_forget_parent;
     if want_desktop_handoff {
         use chan_server::handoff::Outcome;
-        match chan_server::handoff::try_close_workspace(&requested, remove).await {
+        match chan_server::handoff::try_close_workspace(&requested, remove, discard_unsaved).await {
             Outcome::HandedOff => {
                 // The desktop releases its flock during teardown; wait it out so a
                 // `chan serve` racing right behind doesn't see a transient
@@ -491,7 +542,7 @@ async fn unserve_running(
         LockHolder::Reachable { pid, socket } => (pid, socket),
         LockHolder::Free => {
             return Ok(if remove && row.is_some() {
-                forget_on_library_devserver(lib, &requested, &paths.lock).await
+                forget_on_library_devserver(lib, &requested, &paths.lock, unsaved).await
             } else {
                 UnserveOutcome::NotServed
             });
@@ -503,6 +554,7 @@ async fn unserve_running(
         chan_shell::ControlRequest::Close {
             path: requested,
             remove,
+            discard_unsaved,
         },
     )
     .await
@@ -574,6 +626,7 @@ pub(super) async fn cmd_close_cli(
     path: PathBuf,
     on: Option<String>,
     remove: bool,
+    unsaved: UnsavedText,
     personality: Personality,
 ) -> Result<()> {
     match on {
@@ -585,7 +638,7 @@ pub(super) async fn cmd_close_cli(
                 cmd_workspace_close_remote(&path, &target).await
             }
         }
-        None => match cmd_close(path, remove, personality).await {
+        None => match cmd_close(path, remove, unsaved, personality).await {
             Err(err) if err.is::<ForgetStillReleasing>() || err.is::<CloseStillReleasing>() => {
                 eprintln!("chan: {err}");
                 std::process::exit(STILL_RELEASING_EXIT);
@@ -680,6 +733,43 @@ mod tests {
         assert!(
             misread.is_empty(),
             "answers read the other way than the table's: {misread:#?}"
+        );
+    }
+
+    /// A forget the CLI makes itself, with no server holding the workspace
+    /// (or after a standalone serve of it exited), wipes the editor's
+    /// recovery store, so while the store holds a record it refuses and
+    /// changes nothing: the row, the record and the metadata stay.
+    #[test]
+    fn an_offline_forget_refuses_while_the_recovery_store_holds_a_record() {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let paths = lib.workspace_paths_for(root.path()).unwrap();
+        let record = paths.editor_sessions.join("v1/documents/a.md.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"recovery record").unwrap();
+
+        let refused = remove_from_registry(&lib, root.path(), None, UnsavedText::Refuse)
+            .expect_err("the offline forget over a record")
+            .to_string();
+        assert!(
+            refused.contains(paths.editor_sessions.to_str().unwrap())
+                && refused.contains("v1/documents/a.md.json")
+                && refused.contains("--discard-unsaved"),
+            "{refused}"
+        );
+        assert!(record.is_file(), "the refused forget wiped the record");
+        assert!(paths.root.is_dir(), "the refused forget wiped the metadata");
+        assert_eq!(lib.list_workspaces().len(), 1);
+
+        // The person accepts losing that text.
+        remove_from_registry(&lib, root.path(), None, UnsavedText::Discard).unwrap();
+        assert!(lib.list_workspaces().is_empty());
+        assert!(
+            !paths.root.exists(),
+            "the forget that discards kept the metadata"
         );
     }
 

@@ -8553,6 +8553,60 @@ mod tests {
             .collect()
     }
 
+    /// Text a forget's own close cannot write is kept: the close records it,
+    /// and the removal, which looks at the record store after the close,
+    /// refuses over that record and wipes nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forget_whose_close_cannot_write_the_text_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture(&[("a.md", "hello")]);
+        let lib = chan_workspace::Library::open_at(fx._cfg.path().join("config.toml")).unwrap();
+        let root = fx.root.path().to_path_buf();
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .unwrap();
+        let record = sidecar_record(&fx, "a.md");
+        assert!(!record.exists(), "fixture: no flusher pass wrote a record");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok();
+        let unwritten = fx
+            .registry
+            .close_all("shutdown", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert_eq!(unwritten, vec!["a.md".to_string()]);
+        assert!(
+            record.is_file(),
+            "the close recorded the text it could not write"
+        );
+        drop(handle);
+        let Fixture {
+            workspace,
+            registry,
+            ..
+        } = fx;
+        drop(registry);
+        drop(workspace);
+        let refused = lib.unregister_workspace(&root, chan_workspace::UnsavedText::Refuse);
+        assert!(
+            matches!(
+                &refused,
+                Err(ChanError::UnsavedRecoveryText { records, .. })
+                    if records == &["v1/documents/a.md.json".to_string()]
+            ),
+            "the forget after the close answered {refused:?}"
+        );
+        assert!(record.is_file(), "the refused forget wiped the record");
+        assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
     /// A file the load cannot look at, behind a directory it may not search,
     /// is not a file that is gone: the record stays, no draft is made, and a
     /// later open that can see the file loads it.

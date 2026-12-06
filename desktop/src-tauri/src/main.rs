@@ -3434,13 +3434,17 @@ fn stored_row_named_by_handoff_forget(
 /// A forget named by a stored root uses that row even if its path now
 /// resolves into another workspace. A `..` names a row only when it crosses
 /// a plain directory; an unresolved parent path names none. Other paths use
-/// the mounted-root lookup and the host's resolved-name rule.
+/// the mounted-root lookup and the host's resolved-name rule. `unsaved`
+/// decides the workspace's editor recovery records on a removal: the host
+/// refuses over them, after it has closed the workspace, unless the CLI's
+/// forget discards that text.
 /// Generic over the Tauri runtime so a test can drive it with the mock app.
 async fn close_workspace_from_handoff<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: Arc<AppState>,
     path: PathBuf,
     remove: bool,
+    unsaved: chan_workspace::UnsavedText,
 ) -> Result<chan_server::WorkspaceLifecycleOutcome, String> {
     let Some(embedded) = state.embedded() else {
         // No embedded host to tear down through: let the CLI fall back to the
@@ -3453,7 +3457,9 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
         None
     };
     let (stored, outcome) = if let Some(stored) = exact {
-        let outcome = embedded.remove_workspace_root(&stored, false).await?;
+        let outcome = embedded
+            .remove_workspace_root(&stored, false, unsaved)
+            .await?;
         (stored, outcome)
     } else {
         let key = canonical_key(&path);
@@ -3476,7 +3482,9 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
                 Some(canonical) if Path::new(&canonical_key(&stored)) != canonical => canonical,
                 _ => stored.clone(),
             };
-            embedded.remove_workspace_root(&named, false).await?
+            embedded
+                .remove_workspace_root(&named, false, unsaved)
+                .await?
         } else {
             embedded
                 .close_workspace_root(Path::new(&key), false)
@@ -6429,6 +6437,7 @@ fn main() {
                                 Request::CloseWorkspace {
                                     workspace_path,
                                     remove,
+                                    discard_unsaved,
                                     ..
                                 } => Response::from_close_outcome(
                                     close_workspace_from_handoff(
@@ -6436,6 +6445,7 @@ fn main() {
                                         state,
                                         PathBuf::from(workspace_path),
                                         remove,
+                                        chan_workspace::UnsavedText::discard_if(discard_unsaved),
                                     )
                                     .await,
                                 ),
@@ -13860,6 +13870,7 @@ mod tests {
                 cli_version: String::new(),
                 workspace_path: String::new(),
                 remove: false,
+                discard_unsaved: false,
             }
             .reply_budget()
         }
@@ -13882,7 +13893,11 @@ mod tests {
             let (outcome, took, pace) = timed_against_the_pace(runtime.handle(), || {
                 stall.finishes_beside("closing another workspace", HEALTHY_ROOT_BOUND, move || {
                     handle.block_on(close_workspace_from_handoff(
-                        app_handle, state, other, false,
+                        app_handle,
+                        state,
+                        other,
+                        false,
+                        chan_workspace::UnsavedText::Refuse,
                     ))
                 })
             });
@@ -13932,7 +13947,11 @@ mod tests {
             let (outcome, took, pace) = timed_against_the_pace(runtime.handle(), || {
                 stall.finishes_beside("closing a held workspace", HEALTHY_ROOT_BOUND, move || {
                     handle.block_on(close_workspace_from_handoff(
-                        app_handle, state, other, remove,
+                        app_handle,
+                        state,
+                        other,
+                        remove,
+                        chan_workspace::UnsavedText::Refuse,
                     ))
                 })
             });
@@ -13962,6 +13981,7 @@ mod tests {
                     Arc::clone(&desktop.state),
                     desktop.other.clone(),
                     false,
+                    chan_workspace::UnsavedText::Refuse,
                 )),
                 Ok(chan_server::WorkspaceLifecycleOutcome::NotFound)
             );
@@ -13994,8 +14014,13 @@ mod tests {
                     "forgetting another workspace",
                     HEALTHY_ROOT_BOUND,
                     move || {
-                        handle
-                            .block_on(close_workspace_from_handoff(app_handle, state, other, true))
+                        handle.block_on(close_workspace_from_handoff(
+                            app_handle,
+                            state,
+                            other,
+                            true,
+                            chan_workspace::UnsavedText::Refuse,
+                        ))
                     },
                 )
             });
@@ -14469,6 +14494,7 @@ mod tests {
                             Arc::clone(&self.state),
                             path.to_path_buf(),
                             remove,
+                            chan_workspace::UnsavedText::Refuse,
                         ))
                         .expect("the handoff close");
                 }
@@ -14622,7 +14648,13 @@ mod tests {
                         "forgetting the relinked root",
                         HEALTHY_ROOT_BOUND,
                         move || {
-                            runtime.block_on(close_workspace_from_handoff(app, state, path, true))
+                            runtime.block_on(close_workspace_from_handoff(
+                                app,
+                                state,
+                                path,
+                                true,
+                                chan_workspace::UnsavedText::Refuse,
+                            ))
                         },
                     )
                 });
@@ -15168,6 +15200,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.now.clone(),
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
             assert_eq!(
                 outcome,
@@ -15210,6 +15243,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.now.clone(),
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             onto.assert_untouched(&desktop, &outcome);
@@ -15254,6 +15288,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.stored.clone(),
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             onto.assert_untouched(&desktop, &outcome);
@@ -15263,6 +15298,65 @@ mod tests {
                 outcome,
                 Ok(chan_server::WorkspaceLifecycleOutcome::Completed)
             );
+        }
+
+        /// A forget handed to the desktop refuses while the workspace's
+        /// editor recovery store holds a record: the workspace stays
+        /// registered with its record, and the answer names the store and
+        /// the record. One that discards the text, as `chan workspace forget
+        /// --discard-unsaved` hands it over, goes ahead.
+        #[cfg(unix)]
+        #[test]
+        fn a_handoff_forget_refuses_over_unsaved_text_unless_it_discards() {
+            if !own_home("a_handoff_forget_refuses_over_unsaved_text_unless_it_discards") {
+                return;
+            }
+            let desktop = Desktop::new();
+            let root = tempfile::tempdir().expect("root");
+            let stored = desktop.register(root.path());
+            let store = desktop
+                .library
+                .workspace_paths_for(&stored)
+                .expect("registered")
+                .editor_sessions;
+            let record = store.join("v1/documents/a.md.json");
+            std::fs::create_dir_all(record.parent().unwrap()).expect("record dir");
+            std::fs::write(&record, b"recovery record").expect("record");
+
+            let refused = desktop.runtime.block_on(close_workspace_from_handoff(
+                desktop.app.handle().clone(),
+                Arc::clone(&desktop.state),
+                stored.clone(),
+                true,
+                chan_workspace::UnsavedText::Refuse,
+            ));
+            match &refused {
+                Err(message) => assert!(
+                    message.contains(store.to_str().unwrap())
+                        && message.contains("v1/documents/a.md.json"),
+                    "{message}"
+                ),
+                other => panic!("the forget over a record answered {other:?}"),
+            }
+            assert!(record.is_file(), "the refused forget wiped the record");
+            assert!(
+                desktop.row(&stored).is_some(),
+                "the refused forget unregistered"
+            );
+
+            let discarded = desktop.runtime.block_on(close_workspace_from_handoff(
+                desktop.app.handle().clone(),
+                Arc::clone(&desktop.state),
+                stored.clone(),
+                true,
+                chan_workspace::UnsavedText::Discard,
+            ));
+            assert_eq!(
+                discarded,
+                Ok(chan_server::WorkspaceLifecycleOutcome::Completed)
+            );
+            assert!(desktop.row(&stored).is_none());
+            assert!(!record.exists(), "the forget that discards kept the record");
         }
 
         #[cfg(unix)]
@@ -15283,6 +15377,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 stored,
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
             assert!(
                 matches!(answer, Err(ref message) if message.ends_with(chan_server::WORKSPACE_STILL_RELEASING)),
@@ -15313,6 +15408,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.now.clone(),
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             onto.assert_untouched(&desktop, &outcome);
@@ -15352,6 +15448,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 given,
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             assert_eq!(
@@ -15389,6 +15486,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 given,
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             assert_eq!(
@@ -15439,6 +15537,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.now.clone(),
                 true,
+                chan_workspace::UnsavedText::Refuse,
             ));
 
             assert!(
@@ -15478,6 +15577,7 @@ mod tests {
                 Arc::clone(&desktop.state),
                 root.now.clone(),
                 false,
+                chan_workspace::UnsavedText::Refuse,
             ));
             assert_eq!(
                 outcome,
@@ -15677,7 +15777,13 @@ mod tests {
                     "the close waited for a registration the handoff gave up"
                 );
                 assert_eq!(
-                    embedded.remove_workspace_root(&requested, false).await,
+                    embedded
+                        .remove_workspace_root(
+                            &requested,
+                            false,
+                            chan_workspace::UnsavedText::Refuse
+                        )
+                        .await,
                     Ok(chan_server::WorkspaceLifecycleOutcome::NotFound),
                     "the removal waited for a registration the handoff gave up"
                 );
@@ -15746,7 +15852,13 @@ mod tests {
                     "the close waited for an open the handoff gave up"
                 );
                 assert_eq!(
-                    embedded.remove_workspace_root(&requested, false).await,
+                    embedded
+                        .remove_workspace_root(
+                            &requested,
+                            false,
+                            chan_workspace::UnsavedText::Refuse
+                        )
+                        .await,
                     Ok(chan_server::WorkspaceLifecycleOutcome::Completed),
                     "the removal waited for an open the handoff gave up"
                 );
@@ -16409,6 +16521,7 @@ mod tests {
                 Arc::clone(&state),
                 PathBuf::from(&closed_path),
                 false,
+                chan_workspace::UnsavedText::Refuse,
             ));
             assert_eq!(
                 outcome,

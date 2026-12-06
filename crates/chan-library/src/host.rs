@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
 use chan_workspace::library::{RowSelection, WorkspaceAdmission, WorkspaceClaim, WorkspaceUse};
 use chan_workspace::lock::ForeignHolder;
-use chan_workspace::{ChanError, Library, Workspace};
+use chan_workspace::{ChanError, Library, UnsavedText, Workspace};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tower::ServiceExt;
@@ -1264,7 +1264,9 @@ impl PreparedWorkspaceRemoval<'_> {
 
     /// Run the removal: unmount the workspace if it is mounted, unregister
     /// it, then forget its overlay rows and purge its window records, as
-    /// [`WorkspaceHost::remove_workspace_for_root`] documents.
+    /// [`WorkspaceHost::remove_workspace_for_root`] documents. `unsaved`
+    /// decides the editor recovery records the unregister would wipe
+    /// ([`WorkspaceHost::remove_workspace_for_root_with`]).
     ///
     /// The runtime it detaches is the one it named, by the identity that
     /// mount was published with, in the close's one section of the tenant
@@ -1280,7 +1282,11 @@ impl PreparedWorkspaceRemoval<'_> {
     /// refuses a publication of the row, and nothing the removal does is
     /// by prefix, so a terminal tenant that takes the prefix later is left
     /// alone.
-    pub async fn execute(&mut self, force: bool) -> Result<WorkspaceLifecycleOutcome, Error> {
+    pub async fn execute(
+        &mut self,
+        force: bool,
+        unsaved: UnsavedText,
+    ) -> Result<WorkspaceLifecycleOutcome, Error> {
         let host = self.host;
         let held = self.claim.keys();
         let holds = |key: &Path| held.iter().any(|kept| kept == key);
@@ -1439,7 +1445,7 @@ impl PreparedWorkspaceRemoval<'_> {
                     // captured of it: named again by a path, a root that
                     // resolves elsewhere since the registry was loaded
                     // finds another row or none.
-                    let removed = unregister_claimed_row(&claim, &holder)?;
+                    let removed = unregister_claimed_row(&claim, &holder, unsaved)?;
                     // Found or not, the removal answers as if the workspace
                     // is gone, and an off recorded before this point, by the
                     // removal's close, by a removal refused at its permit or
@@ -5376,8 +5382,32 @@ impl WorkspaceHost {
         root: &Path,
         force: bool,
     ) -> Result<WorkspaceLifecycleOutcome, Error> {
+        self.remove_workspace_for_root_with(root, force, UnsavedText::Refuse)
+            .await
+    }
+
+    /// [`remove_workspace_for_root`](Self::remove_workspace_for_root), with
+    /// `unsaved` deciding the workspace's editor recovery records, text that
+    /// may be in no file, which the unregister wipes.
+    ///
+    /// The unregister's wipe looks at the row's recovery store under the
+    /// row's writer lock, after the close: a mounted workspace's close
+    /// flushes and closes its sessions first, so a record that close wrote
+    /// for text it could not write is in the store when the wipe looks.
+    /// With [`UnsavedText::Refuse`] a store that holds a record, or a part
+    /// of it that cannot be read, refuses the removal with
+    /// [`ChanError::UnsavedRecoveryText`]: the workspace stays registered,
+    /// closed and recorded off, with its records, which its next open
+    /// loads. [`UnsavedText::Discard`] wipes them with the rest, for a
+    /// person who accepts losing that text.
+    pub async fn remove_workspace_for_root_with(
+        &self,
+        root: &Path,
+        force: bool,
+        unsaved: UnsavedText,
+    ) -> Result<WorkspaceLifecycleOutcome, Error> {
         match self.prepare_workspace_removal(root).await? {
-            WorkspaceAdmission::Admitted(mut prepared) => prepared.execute(force).await,
+            WorkspaceAdmission::Admitted(mut prepared) => prepared.execute(force, unsaved).await,
             WorkspaceAdmission::Conflict => Err(Error::Core(ChanError::WorkspaceAlreadyOpen)),
         }
     }
@@ -6875,8 +6905,10 @@ impl HostControl for WorkspaceHost {
         &self,
         root: &Path,
         force: bool,
+        unsaved: UnsavedText,
     ) -> Result<WorkspaceLifecycleOutcome, Error> {
-        self.remove_workspace_for_root(root, force).await
+        self.remove_workspace_for_root_with(root, force, unsaved)
+            .await
     }
 
     fn assemble_window_records(&self) -> Vec<WindowRecord> {
@@ -7287,10 +7319,14 @@ fn registered_workspace_paths(
 /// The unregister of the row a removal claimed, which must run off the
 /// runtime thread: it canonicalizes `holder`, the key the removal goes by,
 /// as the writer lock's holder, and resets the row's metadata on disk.
-fn unregister_claimed_row(claim: &WorkspaceClaim, holder: &Path) -> chan_workspace::Result<bool> {
+fn unregister_claimed_row(
+    claim: &WorkspaceClaim,
+    holder: &Path,
+    unsaved: UnsavedText,
+) -> chan_workspace::Result<bool> {
     #[cfg(test)]
     observe_canonicalization("unregister_workspace_row");
-    claim.unregister(holder)
+    claim.unregister(holder, unsaved)
 }
 
 /// Window records rooted at the workspace a removal holds, matched by the

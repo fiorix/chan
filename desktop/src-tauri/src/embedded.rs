@@ -541,13 +541,18 @@ impl EmbeddedServer {
             .map_err(|e| close_root_error(root, e))
     }
 
+    /// Remove the workspace at `root`, as the host's removal does: it closes
+    /// the workspace and, unless `unsaved` discards that text, refuses while
+    /// the workspace's editor recovery store holds a record, keeping the
+    /// workspace registered.
     pub async fn remove_workspace_root(
         &self,
         root: &Path,
         force: bool,
+        unsaved: chan_workspace::UnsavedText,
     ) -> Result<WorkspaceLifecycleOutcome, String> {
         self.host
-            .remove_workspace_for_root(root, force)
+            .remove_workspace_for_root_with(root, force, unsaved)
             .await
             .map_err(|e| match e {
                 chan_server::Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen) => {
@@ -1566,7 +1571,7 @@ mod tests {
             }
             let (embedded, root, window_id) = with_terminal().await;
             assert!(embedded
-                .remove_workspace_root(&root, false)
+                .remove_workspace_root(&root, false, chan_workspace::UnsavedText::Refuse)
                 .await
                 .unwrap()
                 .completed());
@@ -1823,7 +1828,9 @@ mod tests {
                     Ok(WorkspaceLifecycleOutcome::NotFound)
                 );
                 assert_eq!(
-                    embedded.remove_workspace_root(&stored, false).await,
+                    embedded
+                        .remove_workspace_root(&stored, false, chan_workspace::UnsavedText::Refuse)
+                        .await,
                     Ok(WorkspaceLifecycleOutcome::Completed)
                 );
             });
@@ -1868,7 +1875,7 @@ mod tests {
             let held = library.open_workspace(&stored).expect("hold the workspace");
             let embedded = EmbeddedServer::for_tests(library).await;
             let answer = embedded
-                .remove_workspace_root(&stored, false)
+                .remove_workspace_root(&stored, false, chan_workspace::UnsavedText::Refuse)
                 .await
                 .expect_err("a held workspace was removed");
             assert!(answer.ends_with(STILL_RELEASING), "{answer}");

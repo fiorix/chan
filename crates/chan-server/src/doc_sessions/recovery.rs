@@ -21,11 +21,13 @@
 //! first open, attach or scan that meets it moves it aside, under
 //! `unusable/` in the same store ([`set_aside`]), where it stays until the
 //! person removes it, and until then every wipe of the store refuses
-//! ([`unsettled`]).
+//! ([`unsettled`], and the store's own guard,
+//! [`refuse_over_recovery_records`](chan_workspace::sidecar_store::refuse_over_recovery_records)).
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use chan_workspace::sidecar_store::{RECOVERY_RECORDS, RECOVERY_SET_ASIDE};
 use chan_workspace::{
     AtomicWriteKind, AtomicWriteSink, ChanError, SidecarStore, Workspace, WorkspacePath,
 };
@@ -240,19 +242,60 @@ impl SkippedRecovery {
 /// A record's path in the workspace's editor-session store.
 fn recovery_path(kind: RecoveryKind, path: &str) -> Result<String, ChanError> {
     chan_workspace::fs_ops::validate_rel(path)?;
-    Ok(format!("v1/{}/{}.json", kind.directory(), path))
+    Ok(format!("{}/{}.json", records_dir(kind), path))
 }
 
 /// The store directory of the records of `kind`.
 fn records_dir(kind: RecoveryKind) -> String {
-    format!("v1/{}", kind.directory())
+    format!("{RECOVERY_RECORDS}/{}", kind.directory())
 }
 
 /// The store directory the records of `kind` this reader cannot use are set
 /// aside in, each named as in [`records_dir`], or with `~N` after its
 /// `.json` when an earlier one holds that name.
 fn aside_dir(kind: RecoveryKind) -> String {
-    format!("unusable/{}", kind.directory())
+    format!("{RECOVERY_SET_ASIDE}/{}", kind.directory())
+}
+
+/// The workspace paths the records and unreadable parts of a recovery store
+/// are for, as the store's guard names them relative to the store
+/// ([`ChanError::UnsavedRecoveryText`]), each once: a record's path, set
+/// aside or not, and a part's directory with its trailing `/`, `./` for a
+/// whole tree. An entry that spells neither is named as it is.
+pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<String> {
+    let dirs: Vec<(String, bool)> = [RecoveryKind::Document, RecoveryKind::Scene]
+        .into_iter()
+        .flat_map(|kind| [(records_dir(kind), false), (aside_dir(kind), true)])
+        .collect();
+    let mut paths: Vec<String> = records
+        .iter()
+        .map(|rel| {
+            dirs.iter()
+                .find_map(|(dir, aside)| {
+                    if *aside {
+                        aside_path(dir, rel)
+                    } else {
+                        recorded_path(dir, rel)
+                    }
+                })
+                .unwrap_or_else(|| rel.clone())
+        })
+        .chain(unreadable.iter().map(|part| {
+            dirs.iter()
+                .find(|(dir, _)| part.starts_with(dir.as_str()))
+                .map(|(dir, _)| covered_path(dir, part))
+                .unwrap_or_else(|| {
+                    if part.ends_with('/') && part.matches('/').count() == 1 {
+                        "./".to_string()
+                    } else {
+                        part.clone()
+                    }
+                })
+        }))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// The workspace path whose record the store entry `rel`, under `dir`, is,
@@ -364,7 +407,7 @@ impl Unsettled {
 /// (which may be either), and of every part of the store that cannot be read
 /// ([`covered_path`]). A record this reader cannot use is set aside here, if
 /// it is not yet, and is named with its place and reason. An Everything
-/// reset and a forget, which wipe the store, refuse while any is left.
+/// reset, which wipes the store, refuses while any is left.
 pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled {
     match workspace.editor_sessions() {
         Ok(store) => unsettled_in(store, kind),
@@ -378,26 +421,8 @@ pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled 
     }
 }
 
-/// [`unsettled`] of both kinds, for the store at `dir`, which may not exist.
-pub(crate) fn unsettled_at(dir: PathBuf) -> Unsettled {
-    let mut found = Unsettled::default();
-    match SidecarStore::open_existing(dir) {
-        Ok(None) => {}
-        Ok(Some(store)) => {
-            for kind in [RecoveryKind::Document, RecoveryKind::Scene] {
-                found.extend(unsettled_in(&store, kind));
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "the recovery records cannot be opened");
-            found.paths.push("./".to_string());
-        }
-    }
-    found
-}
-
 /// [`unsettled`] in `store`.
-pub(crate) fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
+fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
     let dir = records_dir(kind);
     let mut found = Unsettled::default();
     match store.list(&dir) {

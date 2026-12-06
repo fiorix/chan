@@ -97,7 +97,7 @@ pub use index::{
     Mode as SearchMode, SearchAggression, SearchBudget, SearchResult, DEFAULT_MODEL,
 };
 pub use indexer::{GraphIndexer, DEFAULT_DEBOUNCE_MS};
-pub use library::{Library, ResetMode, ResetReport, SweepReport};
+pub use library::{Library, ResetMode, ResetReport, SweepReport, UnsavedText};
 pub use metadata_archive::{
     validate_archive_entry_path, ArchiveEntryKind, MetadataArchivePathError, MetadataExportOptions,
     MetadataExportReport, MetadataImportOptions, MetadataImportReport, MetadataManifest,

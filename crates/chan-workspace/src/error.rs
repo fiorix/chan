@@ -119,6 +119,57 @@ pub enum ChanError {
     BodyStalled { destination: String, detail: String },
     #[error("operation cancelled")]
     Cancelled,
+    /// A forget, or an Everything reset, would wipe the workspace's editor
+    /// recovery store while it holds records: text that may be in no file.
+    /// `store` is the store's directory; `records` are the records found and
+    /// `unreadable` the parts of the store that could not be read (a
+    /// directory, with a trailing `/`, or an entry), both relative to it.
+    /// Nothing was removed.
+    #[error("{}", unsaved_recovery_text(.store, .records, .unreadable))]
+    UnsavedRecoveryText {
+        store: PathBuf,
+        records: Vec<String>,
+        unreadable: Vec<String>,
+    },
+}
+
+/// How many entries the sentence of a [`ChanError::UnsavedRecoveryText`]
+/// names of each list before it counts the rest.
+const NAMED_ENTRIES: usize = 8;
+
+fn unsaved_recovery_text(
+    store: &std::path::Path,
+    records: &[String],
+    unreadable: &[String],
+) -> String {
+    let named = |entries: &[String]| {
+        let mut list = entries
+            .iter()
+            .take(NAMED_ENTRIES)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if entries.len() > NAMED_ENTRIES {
+            list.push_str(&format!(" and {} more", entries.len() - NAMED_ENTRIES));
+        }
+        list
+    };
+    let mut sentence = format!(
+        "the editor's recovery store {} may hold unsaved text",
+        store.display()
+    );
+    if !records.is_empty() {
+        sentence.push_str(&format!(" in {}", named(records)));
+    }
+    if !unreadable.is_empty() {
+        sentence.push_str(&format!(
+            "{} cannot read {} (fix its permissions so chan can read it)",
+            if records.is_empty() { " and" } else { ", and" },
+            named(unreadable)
+        ));
+    }
+    sentence.push_str("; nothing was removed");
+    sentence
 }
 
 impl ChanError {

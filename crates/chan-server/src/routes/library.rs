@@ -2881,9 +2881,10 @@ async fn handle_workspace_off(
 /// removal, and answers what it returns the same way.
 ///
 /// The removal wipes the workspace's editor recovery records and drafts, so
-/// while its record store holds text no file does it is refused as an
-/// Everything reset is (`unsaved_documents`), with nothing changed
-/// ([`forget_refusal`](crate::routes::forget_refusal)).
+/// while its record store holds a record it refuses once it has closed the
+/// workspace: 409 `unsaved_documents` naming the store, what it holds and the
+/// discard ([`held_records_refusal`](crate::routes::held_records_refusal)),
+/// with the workspace registered and off. This route offers no discard.
 async fn handle_remove_workspace(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2899,9 +2900,6 @@ async fn handle_remove_workspace(
     let Some((prefix, root)) = resolve_workspace(&host, &id) else {
         return crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into());
     };
-    if let Some(refusal) = crate::routes::forget_refusal(host.library(), &root).await {
-        return refusal;
-    }
     let removed = match &state.removal {
         Some(removal) => removal(prefix, query.force).await,
         None => host.remove_workspace_for_root(&root, query.force).await,
@@ -2919,6 +2917,9 @@ async fn handle_remove_workspace(
         }
         Err(crate::Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen)) => {
             workspace_still_releasing()
+        }
+        Err(crate::Error::Core(error @ chan_workspace::ChanError::UnsavedRecoveryText { .. })) => {
+            crate::routes::held_records_refusal(&error, Some(&root))
         }
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -8734,7 +8735,10 @@ mod refusal_envelopes {
             let path = format!("/api/library/workspaces{prefix}");
             let mut request = Box::pin(send(&app, "DELETE", &path, None));
             assert!(futures::poll!(&mut request).is_pending());
-            assert!(host.library().unregister_workspace(dir.path()).unwrap());
+            assert!(host
+                .library()
+                .unregister_workspace(dir.path(), chan_workspace::UnsavedText::Refuse)
+                .unwrap());
             release.send(()).unwrap();
             blocker.await.unwrap();
             assert_refusal(request.await, StatusCode::NOT_FOUND, "workspace not found").await;

@@ -823,10 +823,6 @@ pub struct ControlSocketCtx {
     /// `[tunnel] max_live` when this tenant started and handed to the
     /// registry at each `cs tunnel` admission.
     pub tunnel_max_live: usize,
-    /// The library a `Close { remove }` reads the named workspace's editor
-    /// recovery records from before it asks its host to remove it, refusing
-    /// while they hold text no file does; `None` reads none.
-    pub library: Option<chan_workspace::Library>,
 }
 
 /// Bind the control socket at `socket_path` and start accepting connections
@@ -1095,17 +1091,21 @@ where
             .await;
             return;
         }
-        Ok(ControlRequest::Close { path, remove }) => {
+        Ok(ControlRequest::Close {
+            path,
+            remove,
+            discard_unsaved,
+        }) => {
             // Unmount drops this tenant's accept task and its connection set.
             // The handler must still acknowledge its caller. Retain only the
             // teardown scope and reply half, with no tenant context. Bound
             // the host call, then bound the reply write if the client stalls.
             let scope = ctx.unserve.clone();
-            let library = ctx.library.clone();
             drop(ctx);
             drop(reader);
+            let unsaved = chan_workspace::UnsavedText::discard_if(discard_unsaved);
             let _ = tokio::spawn(async move {
-                let response = handle_unserve(&scope, &path, remove, library.as_ref()).await;
+                let response = handle_unserve(&scope, &path, remove, unsaved).await;
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     write_response(&mut write, &response),
@@ -1351,7 +1351,6 @@ where
         unserve,
         standalone_files,
         tunnel_max_live: _,
-        library,
     } = ctx;
     // The registry is a set-once cell that may be filled after the
     // socket starts; resolve it per request.
@@ -2035,8 +2034,18 @@ where
                 .await
                 .map(|()| format!("hid window {id}")),
         ),
-        ControlRequest::Close { path, remove } => {
-            handle_unserve(unserve, &path, remove, library.as_ref()).await
+        ControlRequest::Close {
+            path,
+            remove,
+            discard_unsaved,
+        } => {
+            handle_unserve(
+                unserve,
+                &path,
+                remove,
+                chan_workspace::UnsavedText::discard_if(discard_unsaved),
+            )
+            .await
         }
         // `cs tunnel` is served by `serve_connection` instead: the tunnel's
         // lifetime is the connection's, so its handler needs both halves and
@@ -2087,10 +2096,11 @@ fn host_unserve_bound() -> std::time::Duration {
 /// `remove` carries `chan workspace forget` through to a HOST: it then also
 /// UNREGISTERS the workspace from its library + overlay (so a devserver-served
 /// workspace disappears from the launcher and does not survive a restart), not
-/// just unmounts it, unless the workspace's editor recovery records, read
-/// through `library`, hold text no file does, which refuses it with nothing
-/// changed. A standalone serve ignores it -- it exits either way, and the
-/// caller forgets the local registry.
+/// just unmounts it. The host's removal closes the workspace and then refuses,
+/// keeping the registration, while the workspace's editor recovery store holds
+/// a record, unless `unsaved` discards that text; the answer names the store,
+/// what it holds and the discard. A standalone serve ignores both -- it exits
+/// either way, and the caller forgets the local registry.
 ///
 /// A host call has fifteen seconds to answer. At that bound the host future
 /// is dropped, releasing any root lock it holds, and the client receives
@@ -2101,7 +2111,7 @@ async fn handle_unserve(
     scope: &UnserveScope,
     path: &Path,
     remove: bool,
-    library: Option<&chan_workspace::Library>,
+    unsaved: chan_workspace::UnsavedText,
 ) -> ControlResponse {
     match scope {
         UnserveScope::Standalone { root, shutdown_tx } => {
@@ -2128,20 +2138,10 @@ async fn handle_unserve(
             // own library + persisted overlay reflect it; a plain close just
             // unmounts the tenant and keeps the registration.
             Some(host) => {
-                // A removal wipes the workspace's editor recovery records and
-                // drafts: while they hold text no file does it is refused, as
-                // an Everything reset is, with nothing changed.
-                if let Some(library) = library.filter(|_| remove) {
-                    if let Some(message) =
-                        crate::routes::forget_refusal_sentence(library, path).await
-                    {
-                        return ControlResponse::Error { message };
-                    }
-                }
                 let (outcome, done, held, doing) = if remove {
                     let outcome = tokio::time::timeout(
                         host_unserve_bound(),
-                        host.remove_workspace_for_root(path, false),
+                        host.remove_workspace_for_root(path, false, unsaved),
                     )
                     .await;
                     (outcome, "removed", "registered", "removing")
@@ -2179,6 +2179,16 @@ async fn handle_unserve(
                             "{doing} {}: {}",
                             path.display(),
                             chan_library::WORKSPACE_STILL_RELEASING
+                        ),
+                    },
+                    // The removal's wipe refused over the recovery store.
+                    Ok(Err(chan_library::Error::Core(
+                        error @ chan_workspace::ChanError::UnsavedRecoveryText { .. },
+                    ))) => ControlResponse::Error {
+                        message: format!(
+                            "{doing} {}: {}",
+                            path.display(),
+                            crate::routes::held_records_sentence(&error, Some(path))
                         ),
                     },
                     Ok(Err(e)) => ControlResponse::Error {
@@ -7126,7 +7136,6 @@ mod tests {
             // No filesystem surface: the tests that need one build it.
             standalone_files: None,
             tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
-            library: None,
         }
     }
 
@@ -7161,7 +7170,13 @@ mod tests {
             root: dir.path().to_path_buf(),
             shutdown_tx: Arc::new(tx),
         };
-        let resp = handle_unserve(&scope, dir.path(), false, None).await;
+        let resp = handle_unserve(
+            &scope,
+            dir.path(),
+            false,
+            chan_workspace::UnsavedText::Refuse,
+        )
+        .await;
         assert!(matches!(resp, ControlResponse::Ok { .. }));
         assert!(*rx.borrow(), "matching root fires the shutdown signal");
     }
@@ -7175,7 +7190,13 @@ mod tests {
             root: served.path().to_path_buf(),
             shutdown_tx: Arc::new(tx),
         };
-        let resp = handle_unserve(&scope, other.path(), false, None).await;
+        let resp = handle_unserve(
+            &scope,
+            other.path(),
+            false,
+            chan_workspace::UnsavedText::Refuse,
+        )
+        .await;
         assert!(matches!(resp, ControlResponse::Error { .. }));
         assert!(!*rx.borrow(), "a foreign root must NOT fire shutdown");
     }
@@ -7183,7 +7204,13 @@ mod tests {
     #[tokio::test]
     async fn unserve_unsupported_refuses() {
         let dir = private_tempdir().expect("root");
-        let resp = handle_unserve(&UnserveScope::Unsupported, dir.path(), false, None).await;
+        let resp = handle_unserve(
+            &UnserveScope::Unsupported,
+            dir.path(),
+            false,
+            chan_workspace::UnsavedText::Refuse,
+        )
+        .await;
         assert!(matches!(resp, ControlResponse::Error { .. }));
     }
 
@@ -7198,7 +7225,14 @@ mod tests {
         });
         let scope = UnserveScope::Host(Arc::downgrade(&host));
         for remove in [false, true] {
-            match handle_unserve(&scope, Path::new("/srv/notes"), remove, None).await {
+            match handle_unserve(
+                &scope,
+                Path::new("/srv/notes"),
+                remove,
+                chan_workspace::UnsavedText::Refuse,
+            )
+            .await
+            {
                 ControlResponse::Error { message } => assert_eq!(
                     message, r#"{"error":"live_terminals","active_terminals":2}"#,
                     "remove: {remove}"
@@ -7506,10 +7540,10 @@ mod tests {
 
     /// A control removal (`chan workspace forget` through the host that holds
     /// the workspace) wipes the workspace's editor recovery records and
-    /// drafts, so while those records hold text no file does it is refused,
-    /// as an Everything reset is, and nothing changes: the workspace stays
-    /// registered and its record stays. With no library to read the records
-    /// through, the host removes it.
+    /// drafts, so while the record store holds a record it is refused: the
+    /// answer names the store and the discard, the workspace stays
+    /// registered and its record stays. A removal that discards the text
+    /// goes ahead.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_control_removal_refuses_while_the_record_store_holds_unsaved_text() {
         let cfg = private_tempdir().unwrap();
@@ -7517,14 +7551,15 @@ mod tests {
         std::fs::write(root.path().join("a.md"), "hello").unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         let stored = lib.register_workspace(root.path()).unwrap().root_path;
-        let record = {
+        let (record, store) = {
             let workspace = lib.open_workspace(root.path()).unwrap();
-            crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
             )
-            .await
+            .await;
+            (record, workspace.paths().editor_sessions.clone())
         };
         let host = Arc::new(chan_library::WorkspaceHost::new(
             lib.clone(),
@@ -7532,9 +7567,12 @@ mod tests {
         ));
         let control: Arc<dyn chan_library::HostControl> = host.clone();
         let scope = UnserveScope::Host(Arc::downgrade(&control));
-        match handle_unserve(&scope, &stored, true, Some(&lib)).await {
+        match handle_unserve(&scope, &stored, true, chan_workspace::UnsavedText::Refuse).await {
             ControlResponse::Error { message } => assert!(
-                message.starts_with("unsaved text: a.md not written to disk"),
+                message.starts_with(&format!("removing {}: unsaved text:", stored.display()))
+                    && message.contains(store.to_str().unwrap())
+                    && message.contains("v1/documents/a.md.json")
+                    && message.contains("--discard-unsaved"),
                 "{message}"
             ),
             other => panic!("the refused removal answered {other:?}"),
@@ -7542,10 +7580,59 @@ mod tests {
         assert_eq!(lib.list_workspaces().len(), 1);
         assert!(record.is_file());
         assert!(matches!(
-            handle_unserve(&scope, &stored, true, None).await,
+            handle_unserve(&scope, &stored, true, chan_workspace::UnsavedText::Discard).await,
             ControlResponse::Ok { .. }
         ));
         assert!(lib.list_workspaces().is_empty());
+        assert!(
+            !record.exists(),
+            "the removal that discards kept the record"
+        );
+    }
+
+    /// A control forget of a workspace whose root does not answer (a stalled
+    /// mount) answers at the removal's bound with the retry words, as a forget
+    /// there always has: nothing it asks before the host's removal waits on
+    /// the root.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_control_forget_of_a_stalled_root_answers_at_its_bound() {
+        use chan_workspace::paths::root_stall;
+        let cfg = private_tempdir().unwrap();
+        let root = private_tempdir().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let stored = lib.register_workspace(root.path()).unwrap().root_path;
+        let host = Arc::new(chan_library::WorkspaceHost::new(
+            lib,
+            crate::route_builder(),
+        ));
+        let control: Arc<dyn chan_library::HostControl> = host.clone();
+        let scope = UnserveScope::Host(Arc::downgrade(&control));
+        let stall = root_stall::stall(root.path());
+        let asked = stored.clone();
+        let response = crate::devserver::hung_root_support::completes_beside(
+            &stall,
+            "a control forget of a stalled root",
+            async move {
+                HOST_UNSERVE_TEST_BOUND
+                    .scope(
+                        std::time::Duration::from_secs(1),
+                        handle_unserve(&scope, &asked, true, chan_workspace::UnsavedText::Refuse),
+                    )
+                    .await
+            },
+        )
+        .await;
+        match response {
+            ControlResponse::Error { message } => assert_eq!(
+                message,
+                format!(
+                    "removing {}: workspace is still releasing; retry",
+                    stored.display()
+                ),
+                "the forget's answer at its bound"
+            ),
+            other => panic!("the forget's answer at its bound: {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7570,7 +7657,7 @@ mod tests {
                 HOST_UNSERVE_TEST_BOUND
                     .scope(
                         std::time::Duration::from_secs(1),
-                        handle_unserve(&scope, &asked, true, None),
+                        handle_unserve(&scope, &asked, true, chan_workspace::UnsavedText::Refuse),
                     )
                     .await
             },
@@ -7629,7 +7716,7 @@ mod tests {
                 HOST_UNSERVE_TEST_BOUND
                     .scope(
                         std::time::Duration::from_secs(1),
-                        handle_unserve(&scope, &asked, remove, None),
+                        handle_unserve(&scope, &asked, remove, chan_workspace::UnsavedText::Refuse),
                     )
                     .await
             })
@@ -7719,7 +7806,9 @@ mod tests {
         let response = crate::devserver::hung_root_support::completes_beside(
             &stall,
             "a control removal beside an abandoned unregister",
-            async move { handle_unserve(&scope, &again, true, None).await },
+            async move {
+                handle_unserve(&scope, &again, true, chan_workspace::UnsavedText::Refuse).await
+            },
         )
         .await;
         match response {
@@ -7787,7 +7876,7 @@ mod tests {
 
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            handle_unserve(&scope, &stored, false, None),
+            handle_unserve(&scope, &stored, false, chan_workspace::UnsavedText::Refuse),
         )
         .await
         .expect("a control close whose teardown is held did not answer at its bound");
@@ -7832,6 +7921,7 @@ mod tests {
             let mut request = serde_json::to_vec(&ControlRequest::Close {
                 path: dir.path().to_path_buf(),
                 remove: false,
+                discard_unsaved: false,
             })
             .unwrap();
             request.push(b'\n');
@@ -9940,6 +10030,7 @@ mod tests {
             &self,
             _root: &std::path::Path,
             _force: bool,
+            _unsaved: chan_workspace::UnsavedText,
         ) -> Result<chan_library::WorkspaceLifecycleOutcome, chan_library::Error> {
             Ok(self
                 .refused_teardown()

@@ -21,6 +21,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::Result;
+use chan_workspace::UnsavedText;
 
 use crate::cli::{
     cmd_completions, parse_cli, parse_cli_with_arg0, Command, ContactsAction, ImportSource,
@@ -293,10 +294,11 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             WorkspaceAction::Ls { json } => cmd_list(json),
             WorkspaceAction::Serve { args } => cmd_serve_cli(args, personality, verbose).await,
             WorkspaceAction::Close { args } => {
-                cmd_close_cli(args.path, args.on, false, personality).await
+                cmd_close_cli(args.path, args.on, false, UnsavedText::Refuse, personality).await
             }
             WorkspaceAction::Forget { args } => {
-                cmd_close_cli(args.path, args.on, true, personality).await
+                let unsaved = UnsavedText::discard_if(args.discard_unsaved);
+                cmd_close_cli(args.path, args.on, true, unsaved, personality).await
             }
             WorkspaceAction::Index { action } => cmd_index(action),
             WorkspaceAction::Reports { action } => cmd_reports(action),
@@ -336,8 +338,13 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
         Command::Term { args } => term::cmd_term(term::parse_or_exit(args), personality).await,
         Command::Completions { shell } => cmd_completions(shell),
         Command::DumpSkill { args } => dump_skill(args),
-        Command::Close { args, forget } => {
-            cmd_close_cli(args.path, args.on, forget, personality).await
+        Command::Close {
+            args,
+            forget,
+            discard_unsaved,
+        } => {
+            let unsaved = UnsavedText::discard_if(discard_unsaved);
+            cmd_close_cli(args.path, args.on, forget, unsaved, personality).await
         }
         Command::Serve { args } => cmd_serve_cli(args, personality, verbose).await,
         Command::Ps { json } => cmd_ps(json).await,

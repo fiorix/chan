@@ -151,6 +151,12 @@ pub enum Request {
         /// `chan workspace forget`: also unregister the workspace from the
         /// desktop's library + overlay, not just stop serving it.
         remove: bool,
+        /// `chan workspace forget --discard-unsaved`, with `remove`: the
+        /// removal wipes the workspace's editor recovery records, text that
+        /// may be in no file, instead of refusing over them. An older CLI
+        /// omits it, which reads false; an older desktop ignores it.
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     /// Ask the desktop for its devserver registry rows -- the
     /// `chan devserver ls` handoff. Read-only; the reply carries one
@@ -1891,11 +1897,15 @@ pub async fn try_handoff(_workspace_path: &std::path::Path) -> Outcome {
 /// teardown, the same path it takes when no desktop is running. Mirrors
 /// `try_handoff`'s framing + timeouts.
 #[cfg(any(unix, windows))]
-pub async fn try_close_workspace(workspace_path: &Path, remove: bool) -> Outcome {
+pub async fn try_close_workspace(
+    workspace_path: &Path,
+    remove: bool,
+    discard_unsaved: bool,
+) -> Outcome {
     let Some(socket_path) = existing_well_known_socket_path() else {
         return Outcome::NoDesktop;
     };
-    try_close_workspace_at(&socket_path, workspace_path, remove).await
+    try_close_workspace_at(&socket_path, workspace_path, remove, discard_unsaved).await
 }
 
 #[cfg(any(unix, windows))]
@@ -1903,12 +1913,14 @@ async fn try_close_workspace_at(
     socket_path: &Path,
     workspace_path: &Path,
     remove: bool,
+    discard_unsaved: bool,
 ) -> Outcome {
     let req = Request::CloseWorkspace {
         protocol: PROTOCOL_VERSION,
         cli_version: CHAN_VERSION.into(),
         workspace_path: workspace_path.display().to_string(),
         remove,
+        discard_unsaved,
     };
     let Ok(line) = request_endpoint(socket_path, &req, req.reply_budget()).await else {
         return Outcome::NoDesktop;
@@ -1918,7 +1930,11 @@ async fn try_close_workspace_at(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub async fn try_close_workspace(_workspace_path: &std::path::Path, _remove: bool) -> Outcome {
+pub async fn try_close_workspace(
+    _workspace_path: &std::path::Path,
+    _remove: bool,
+    _discard_unsaved: bool,
+) -> Outcome {
     Outcome::NoDesktop
 }
 
@@ -2973,7 +2989,7 @@ mod tests {
         let outcome = match verb {
             ClientVerb::Open => try_handoff_at(path, Path::new("/private/notes")).await,
             ClientVerb::Close => {
-                try_close_workspace_at(path, Path::new("/private/notes"), true).await
+                try_close_workspace_at(path, Path::new("/private/notes"), true, false).await
             }
             ClientVerb::Devserver => {
                 try_open_devserver_at(
@@ -3333,11 +3349,26 @@ mod tests {
             cli_version: "9.9.9".into(),
             workspace_path: "/tmp/notes".into(),
             remove: true,
+            discard_unsaved: true,
         };
         let json = serde_json::to_string(&close).unwrap();
         assert!(json.contains("\"type\":\"close_workspace\""));
         assert!(json.contains("\"remove\":true"));
+        assert!(json.contains("\"discard_unsaved\":true"));
         assert_eq!(close, serde_json::from_str::<Request>(&json).unwrap());
+        // A CLI that predates the discard sends none: the forget refuses
+        // over unsaved text.
+        assert!(matches!(
+            serde_json::from_str::<Request>(
+                r#"{"type":"close_workspace","protocol":1,"cli_version":"0.137.0","workspace_path":"/tmp/notes","remove":true}"#
+            )
+            .unwrap(),
+            Request::CloseWorkspace {
+                remove: true,
+                discard_unsaved: false,
+                ..
+            }
+        ));
         assert_eq!(close.protocol(), PROTOCOL_VERSION);
         assert_eq!(close.cli_version(), "9.9.9");
 
@@ -4930,6 +4961,7 @@ mod tests {
                 cli_version: "9.9.9".into(),
                 workspace_path: "/srv/notes".into(),
                 remove,
+                discard_unsaved: false,
             };
             assert!(
                 close.reply_budget()
@@ -4983,7 +5015,8 @@ mod tests {
                 }
             })
             .unwrap();
-            let outcome = try_close_workspace_at(&sock, Path::new("/srv/notes"), remove).await;
+            let outcome =
+                try_close_workspace_at(&sock, Path::new("/srv/notes"), remove, false).await;
             assert!(
                 matches!(&outcome, Outcome::DesktopError { message }
                     if message == chan_library::host::WORKSPACE_STILL_RELEASING),

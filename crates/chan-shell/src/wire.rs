@@ -554,10 +554,17 @@ pub enum ControlRequest {
     // only the caller's local `config.toml` leaves a devserver-served workspace
     // lingering in the launcher and surviving a restart. A standalone serve
     // ignores it (it exits either way; the caller forgets the local registry).
+    //
+    // `discard_unsaved` carries `chan workspace forget --discard-unsaved` with
+    // `remove`: the host's removal then wipes the workspace's editor recovery
+    // records, text that may be in no file, instead of refusing over them.
+    // Absent (an older CLI) reads false, the refusal.
     Close {
         path: PathBuf,
         #[serde(default)]
         remove: bool,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
 }
 
@@ -1262,18 +1269,36 @@ mod survey_wire_tests {
         let req = ControlRequest::Close {
             path: PathBuf::from("/home/u/notes"),
             remove: true,
+            discard_unsaved: true,
         };
         let v: serde_json::Value = serde_json::to_value(&req).unwrap();
         assert_eq!(v["type"], "close");
         assert_eq!(v["path"], "/home/u/notes");
         assert_eq!(v["remove"], true);
+        assert_eq!(v["discard_unsaved"], true);
         let back: ControlRequest =
             serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
-        assert!(matches!(back, ControlRequest::Close { remove: true, .. }));
+        assert!(matches!(
+            back,
+            ControlRequest::Close {
+                remove: true,
+                discard_unsaved: true,
+                ..
+            }
+        ));
 
-        // `remove` defaults to false when omitted (a plain `chan close`).
+        // `remove` and `discard_unsaved` default to false when omitted (a
+        // plain `chan close`, or a forget from a CLI that predates the
+        // discard), so a forget refuses over unsaved text.
         let back: ControlRequest = serde_json::from_str(r#"{"type":"close","path":"/x"}"#).unwrap();
-        assert!(matches!(back, ControlRequest::Close { remove: false, .. }));
+        assert!(matches!(
+            back,
+            ControlRequest::Close {
+                remove: false,
+                discard_unsaved: false,
+                ..
+            }
+        ));
     }
 
     #[test]

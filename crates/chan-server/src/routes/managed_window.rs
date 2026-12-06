@@ -103,6 +103,7 @@ pub(super) mod test_support {
             &self,
             _: &Path,
             _: bool,
+            _: chan_workspace::UnsavedText,
         ) -> Result<WorkspaceLifecycleOutcome, Error> {
             unreachable!()
         }

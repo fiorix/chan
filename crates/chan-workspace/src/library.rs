@@ -305,7 +305,12 @@ impl WorkspaceClaim {
     /// another process's: a registration another process puts in the row's
     /// place after the comparison, under the same metadata key, is wiped
     /// and removed with it once this handle has reloaded the registry.
-    pub fn unregister(&self, holder: &Path) -> Result<bool> {
+    ///
+    /// With [`UnsavedText::Refuse`], the wipe refuses with
+    /// [`ChanError::UnsavedRecoveryText`], having wiped nothing and kept the
+    /// row, while the row's editor recovery store holds a record or a part
+    /// of it cannot be read, as seen under the row's writer lock.
+    pub fn unregister(&self, holder: &Path, unsaved: UnsavedText) -> Result<bool> {
         let Some(row) = self.row.as_deref() else {
             return Ok(false);
         };
@@ -335,7 +340,7 @@ impl WorkspaceClaim {
         let (_lock, _removed) = library.wipe_row_state(
             &row.metadata_key,
             &holder,
-            true,
+            Wipe::Forget(unsaved),
             &crate::progress::NoProgress,
         )?;
         // The writer lock is held across the registry update, as
@@ -346,6 +351,42 @@ impl WorkspaceClaim {
         }
         Ok(true)
     }
+}
+
+/// What a forget does when the workspace's editor recovery store holds
+/// records: text that may be in no file, the editor's copy of what a person
+/// typed and did not see written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedText {
+    /// Refuse the forget with [`ChanError::UnsavedRecoveryText`] and change
+    /// nothing.
+    Refuse,
+    /// Wipe the records with the rest: the person accepts losing that text.
+    Discard,
+}
+
+impl UnsavedText {
+    /// [`Discard`](Self::Discard) when `discard` is set, which a request
+    /// carries as a flag, else [`Refuse`](Self::Refuse).
+    pub fn discard_if(discard: bool) -> Self {
+        if discard {
+            Self::Discard
+        } else {
+            Self::Refuse
+        }
+    }
+}
+
+/// What a wipe of a row's chan-managed state takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wipe {
+    /// The regenerable state: the index, graph, session blobs, app tokens
+    /// and report.
+    State,
+    /// That and the editor recovery records, the drafts and their trash and
+    /// staging, as a forget and an Everything reset do, under the
+    /// recovery store's guard unless the text is discarded.
+    Forget(UnsavedText),
 }
 
 /// A shared hold on one registry row and on path keys, from
@@ -801,7 +842,15 @@ impl Library {
     ///
     /// Returns `Ok(false)` when no registry row matched `root` and
     /// no wipe was attempted.
-    pub fn unregister_workspace(&self, root: &Path) -> Result<bool> {
+    ///
+    /// The wipe takes the editor recovery records, text that may be in no
+    /// file, only with [`UnsavedText::Discard`]. With
+    /// [`UnsavedText::Refuse`] it refuses with
+    /// [`ChanError::UnsavedRecoveryText`], having wiped nothing and kept the
+    /// row, while the row's recovery store holds a record, in use or set
+    /// aside, or a part of it cannot be read, as seen under the row's writer
+    /// lock.
+    pub fn unregister_workspace(&self, root: &Path, unsaved: UnsavedText) -> Result<bool> {
         #[cfg(any(test, feature = "test-hooks"))]
         let _step = crate::paths::root_stall::UNREGISTER_WORKSPACE.open();
         // One lookup serves the whole removal: it says whether the
@@ -825,7 +874,7 @@ impl Library {
             root,
             &stored,
             &metadata_key,
-            ResetMode::Everything,
+            Wipe::Forget(unsaved),
             &crate::progress::NoProgress,
         )?;
         Ok(true)
@@ -876,9 +925,16 @@ impl Library {
     /// the end of the registry's update ([`WorkspaceClaim::unregister`]), so
     /// a registration of the folder meanwhile answers
     /// `ChanError::WorkspaceAlreadyOpen` and is not dropped with the row.
-    pub fn unregister_workspace_row(&self, stored: &Path, holder: &Path) -> Result<bool> {
+    /// `unsaved` decides the editor recovery records as it does for
+    /// [`unregister_workspace`](Self::unregister_workspace).
+    pub fn unregister_workspace_row(
+        &self,
+        stored: &Path,
+        holder: &Path,
+        unsaved: UnsavedText,
+    ) -> Result<bool> {
         match self.claim_stored_row(stored, None)? {
-            Some(claim) => claim.unregister(holder),
+            Some(claim) => claim.unregister(holder, unsaved),
             None => Ok(false),
         }
     }
@@ -947,7 +1003,7 @@ impl Library {
             self.wipe_row_state(
                 metadata_key,
                 found.canonical(),
-                false,
+                Wipe::State,
                 &crate::progress::NoProgress,
             )
         });
@@ -1218,7 +1274,11 @@ impl Library {
                 None
             }
         };
-        self.reset_row(root, &stored, &metadata_key, mode, progress)
+        let wipe = match mode {
+            ResetMode::State => Wipe::State,
+            ResetMode::Everything => Wipe::Forget(UnsavedText::Refuse),
+        };
+        self.reset_row(root, &stored, &metadata_key, wipe, progress)
     }
 
     /// The root the row `found` names stores and its metadata key, read from
@@ -1233,7 +1293,7 @@ impl Library {
     }
 
     /// Wipe the state stored under `metadata_key`, the key of the row that
-    /// stores `stored`, and for [`ResetMode::Everything`] drop that row. The
+    /// stores `stored`, and for a [`Wipe::Forget`] drop that row. The
     /// removal names the row by both, as the registry holds it then, and
     /// looks nothing up, so a reset looks its root up in the registry once.
     /// A row registered since that lookup for the same directory has state
@@ -1243,15 +1303,10 @@ impl Library {
         root: &Path,
         stored: &Path,
         metadata_key: &str,
-        mode: ResetMode,
+        wipe: Wipe,
         progress: &dyn crate::progress::ProgressCallback,
     ) -> Result<ResetReport> {
-        let (_lock, removed) = self.wipe_row_state(
-            metadata_key,
-            root,
-            matches!(mode, ResetMode::Everything),
-            progress,
-        )?;
+        let (_lock, removed) = self.wipe_row_state(metadata_key, root, wipe, progress)?;
         // Hold the writer lock across the registry update so a
         // concurrent open_workspace cannot lazily recreate the state we
         // just wiped, lazily commit a half-formed index/graph dir,
@@ -1260,7 +1315,7 @@ impl Library {
         // the flock is process-wide, and no path acquires them in
         // the opposite order. _lock is dropped at the end of the
         // function after the registry write completes.
-        if matches!(mode, ResetMode::Everything) {
+        if matches!(wipe, Wipe::Forget(_)) {
             let mut reg = self.inner.registry.lock().unwrap();
             if reg.remove_stored(stored, metadata_key) {
                 reg.save_to(&self.inner.config_path)?;
@@ -1273,22 +1328,35 @@ impl Library {
 
     /// Wipe the chan-managed state stored under `metadata_key`: the index,
     /// graph, session blobs, app tokens and report, plus editor recovery
-    /// records, live drafts and draft trash on an explicit forget. Fire one
+    /// records, live drafts and draft trash on a forget. Fire one
     /// `ProgressStage::Reset` event per subsystem as it goes. Takes the
     /// workspace's writer lock first, with `holder` as the root its record
     /// names, and returns it with the count of entries removed, so the
     /// caller holds it across its registry update.
+    ///
+    /// Every removal of a row's recovery records comes here: a forget's
+    /// unregister, by any route, and an Everything reset. Under the writer
+    /// lock, before anything is wiped, a forget that does not discard the
+    /// text refuses while the row's recovery store holds a record or a part
+    /// of it cannot be read
+    /// ([`refuse_over_recovery_records`](crate::sidecar_store::refuse_over_recovery_records)),
+    /// so a record written by any process that held the workspace before
+    /// this lock was taken, a mounted workspace's own close included, is
+    /// seen.
     fn wipe_row_state(
         &self,
         metadata_key: &str,
         holder: &Path,
-        forget: bool,
+        wipe: Wipe,
         progress: &dyn crate::progress::ProgressCallback,
     ) -> Result<(WorkspaceLock, usize)> {
         use crate::progress::{ProgressEvent, ProgressStage};
         let workspace_paths =
             paths::workspace_paths_for_metadata_key_in(&self.inner.chan_home, metadata_key);
         let lock = WorkspaceLock::acquire(&workspace_paths.lock, holder)?;
+        if wipe == Wipe::Forget(UnsavedText::Refuse) {
+            crate::sidecar_store::refuse_over_recovery_records(&workspace_paths.editor_sessions)?;
+        }
         let mut removed = 0;
         let report_dir = workspace_paths
             .report
@@ -1305,7 +1373,7 @@ impl Library {
             ("drafts-trash", &workspace_paths.drafts_trash),
             ("drafts-staging", &workspace_paths.drafts_staging),
         ];
-        let subsystems = if forget {
+        let subsystems = if matches!(wipe, Wipe::Forget(_)) {
             &subsystems[..]
         } else {
             &subsystems[..5]
@@ -1739,7 +1807,9 @@ mod tests {
     #[test]
     fn unregister_returns_false_when_absent() {
         let (lib, _cfg, workspace) = lib();
-        assert!(!lib.unregister_workspace(workspace.path()).unwrap());
+        assert!(!lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse)
+            .unwrap());
     }
 
     /// An unregister by row removes the row that stores the root it is
@@ -1771,12 +1841,16 @@ mod tests {
         );
 
         assert!(
-            !lib.unregister_workspace_row(&other_holder.path().join("none"), &first.root_path)
-                .unwrap(),
+            !lib.unregister_workspace_row(
+                &other_holder.path().join("none"),
+                &first.root_path,
+                UnsavedText::Refuse
+            )
+            .unwrap(),
             "a root no row stores was unregistered"
         );
         assert!(lib
-            .unregister_workspace_row(&first.root_path, &first.root_path)
+            .unregister_workspace_row(&first.root_path, &first.root_path, UnsavedText::Refuse)
             .unwrap());
 
         let keys: Vec<String> = lib
@@ -1825,7 +1899,7 @@ mod tests {
         symlink(elsewhere.path(), link).unwrap();
 
         let err = lib
-            .unregister_workspace_row(&row.root_path, &row.root_path)
+            .unregister_workspace_row(&row.root_path, &row.root_path, UnsavedText::Refuse)
             .unwrap_err();
 
         assert!(
@@ -2300,21 +2374,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_everything_removes_editor_recovery_records() {
-        let (lib, _cfg, workspace) = lib();
-        lib.register_workspace(workspace.path()).unwrap();
-        let record = seed_recovery_record(&paths_of(&lib, workspace.path()));
-
-        lib.reset_workspace(workspace.path(), ResetMode::Everything)
-            .unwrap();
-
-        assert!(
-            !record.exists(),
-            "an Everything reset left unsaved text under a dropped registry key"
-        );
-    }
-
-    #[test]
     fn state_reset_keeps_sidecar_drafts_and_everything_reset_forgets_them() {
         let (lib, _cfg, workspace) = lib();
         lib.register_workspace(workspace.path()).unwrap();
@@ -2371,7 +2430,9 @@ mod tests {
         drop(store);
         std::fs::create_dir_all(paths.drafts_staging.join("staged.1.1.0")).unwrap();
 
-        assert!(lib.unregister_workspace(workspace.path()).unwrap());
+        assert!(lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse)
+            .unwrap());
 
         assert!(
             !paths.root.join("Drafts").exists(),
@@ -2383,18 +2444,124 @@ mod tests {
         );
     }
 
+    /// A forget wipes the editor's recovery store, so while the store holds
+    /// a record, in use or set aside, or a part of it cannot be read, every
+    /// removal of the row refuses, naming what it found, and changes
+    /// nothing: the unregister by root, by stored row and by claim, and an
+    /// Everything reset. A forget that discards the text goes ahead and
+    /// takes the records with the rest.
     #[test]
-    fn unregister_workspace_removes_editor_recovery_records() {
+    fn a_forget_refuses_while_the_recovery_store_holds_a_record() {
+        let (lib, _cfg, workspace) = lib();
+        let row = lib.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&lib, workspace.path());
+        let store = paths.editor_sessions.clone();
+        let record = seed_recovery_record(&paths);
+        let aside = store.join("unusable/scenes/x.excalidraw.json~2");
+        std::fs::create_dir_all(aside.parent().unwrap()).unwrap();
+        std::fs::write(&aside, b"set aside").unwrap();
+        // The atomic writer's temporary is no record.
+        std::fs::write(store.join("v1/documents/.chan-write-temp"), b"").unwrap();
+        // One at a time: a claim held across the next would refuse it.
+        let mut refusals = vec![lib.unregister_workspace(workspace.path(), UnsavedText::Refuse)];
+        refusals.push(lib.unregister_workspace_row(
+            &row.root_path,
+            &row.root_path,
+            UnsavedText::Refuse,
+        ));
+        let claim = admitted(claim_of(&lib, &row.root_path, &[])).expect("the registered row");
+        refusals.push(claim.unregister(&row.root_path, UnsavedText::Refuse));
+        drop(claim);
+        refusals.push(
+            lib.reset_workspace(workspace.path(), ResetMode::Everything)
+                .map(|_| true),
+        );
+        for refused in refusals {
+            match refused {
+                Err(ChanError::UnsavedRecoveryText {
+                    store: named,
+                    records,
+                    unreadable,
+                }) => assert_eq!(
+                    (named, records, unreadable),
+                    (
+                        store.clone(),
+                        vec![
+                            "unusable/scenes/x.excalidraw.json~2".to_string(),
+                            "v1/documents/a.md.json".to_string(),
+                        ],
+                        Vec::<String>::new()
+                    )
+                ),
+                other => panic!("the forget over a record answered {other:?}"),
+            }
+        }
+        assert!(record.is_file(), "a refused forget wiped the record");
+        assert!(
+            aside.is_file(),
+            "a refused forget wiped the record set aside"
+        );
+        assert_eq!(lib.list_workspaces().len(), 1);
+
+        // A record set aside refuses alone, and the sentence names the store.
+        std::fs::remove_file(&record).unwrap();
+        let sentence = lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sentence.contains(store.to_str().unwrap())
+                && sentence.contains("unusable/scenes/x.excalidraw.json~2"),
+            "{sentence}"
+        );
+
+        assert!(lib
+            .unregister_workspace(workspace.path(), UnsavedText::Discard)
+            .unwrap());
+        assert!(!aside.exists(), "a forget that discards kept the record");
+        assert!(lib.list_workspaces().is_empty());
+    }
+
+    /// A part of the recovery store the forget cannot read may hold a
+    /// record: the forget refuses, naming it and saying to fix its
+    /// permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_forget_refuses_while_a_part_of_the_recovery_store_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
         let (lib, _cfg, workspace) = lib();
         lib.register_workspace(workspace.path()).unwrap();
-        let record = seed_recovery_record(&paths_of(&lib, workspace.path()));
-
-        assert!(lib.unregister_workspace(workspace.path()).unwrap());
-
-        assert!(
-            !record.exists(),
-            "forgetting the workspace left its recovery record"
-        );
+        let locked = paths_of(&lib, workspace.path())
+            .editor_sessions
+            .join("v1/documents/sub");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let refused = lib.unregister_workspace(workspace.path(), UnsavedText::Refuse);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        match refused {
+            Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
+                let ChanError::UnsavedRecoveryText {
+                    records,
+                    unreadable,
+                    ..
+                } = &error
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (records.clone(), unreadable.clone()),
+                    (Vec::<String>::new(), vec!["v1/documents/sub/".to_string()])
+                );
+                assert!(error.to_string().contains("permissions"), "{error}");
+            }
+            other => panic!("the forget over an unreadable part answered {other:?}"),
+        }
+        assert_eq!(lib.list_workspaces().len(), 1);
     }
 
     #[test]
@@ -2520,7 +2687,9 @@ mod tests {
             assert!(hits.hits.iter().any(|hit| hit.path == "notes/keep.md"));
         }
 
-        assert!(lib.unregister_workspace(workspace.path()).unwrap());
+        assert!(lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse)
+            .unwrap());
 
         // Per-workspace state is gone.
         assert!(!p.index.exists());
@@ -2563,7 +2732,9 @@ mod tests {
         let (lib, _cfg, workspace) = lib();
         lib.register_workspace(workspace.path()).unwrap();
         let _open = lib.open_workspace(workspace.path()).unwrap();
-        let err = lib.unregister_workspace(workspace.path()).unwrap_err();
+        let err = lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse)
+            .unwrap_err();
         assert!(matches!(err, ChanError::WorkspaceAlreadyOpen));
         // Registry row survives, because we bailed before touching it.
         assert_eq!(lib.list_workspaces().len(), 1);
@@ -2649,7 +2820,7 @@ mod tests {
         let stall = crate::paths::root_stall::stall(hung.path());
         let started = std::time::Instant::now();
         let removed = crate::registry::with_alias_probe_budget(BUDGET, || {
-            lib.unregister_workspace(&relinked)
+            lib.unregister_workspace(&relinked, UnsavedText::Refuse)
         })
         .expect("unregister the relinked root");
         let waited = started.elapsed();
@@ -3027,9 +3198,11 @@ mod tests {
             expected,
             "removing the survivor changed orphaned sidecars"
         );
-        assert!(!lib.unregister_workspace(&relinked).unwrap());
         assert!(!lib
-            .unregister_workspace_row(&appended.root_path, &relinked)
+            .unregister_workspace(&relinked, UnsavedText::Refuse)
+            .unwrap());
+        assert!(!lib
+            .unregister_workspace_row(&appended.root_path, &relinked, UnsavedText::Refuse)
             .unwrap());
         assert_eq!(
             lib.reset_workspace(&relinked, ResetMode::Everything)
@@ -3106,7 +3279,9 @@ mod tests {
     #[test]
     fn orphaned_sidecars_outlive_root_unregister() {
         orphaned_sidecars_outlive_survivor_removal(|lib, _row, root| {
-            assert!(lib.unregister_workspace(root).unwrap());
+            assert!(lib
+                .unregister_workspace(root, UnsavedText::Discard)
+                .unwrap());
         });
     }
 
@@ -3114,7 +3289,9 @@ mod tests {
     #[test]
     fn orphaned_sidecars_outlive_stored_row_unregister() {
         orphaned_sidecars_outlive_survivor_removal(|lib, row, root| {
-            assert!(lib.unregister_workspace_row(&row.root_path, root).unwrap());
+            assert!(lib
+                .unregister_workspace_row(&row.root_path, root, UnsavedText::Discard)
+                .unwrap());
         });
     }
 
@@ -3129,7 +3306,7 @@ mod tests {
             }) else {
                 panic!("fixture: selected row was not claimable");
             };
-            assert!(claim.unregister(root).unwrap());
+            assert!(claim.unregister(root, UnsavedText::Discard).unwrap());
         });
     }
 
@@ -3137,6 +3314,17 @@ mod tests {
     #[test]
     fn orphaned_sidecars_outlive_everything_reset() {
         orphaned_sidecars_outlive_survivor_removal(|lib, _row, root| {
+            // An Everything reset never discards the row's recovery records:
+            // it refuses over them, and goes ahead once the files it names
+            // are removed.
+            match lib.reset_workspace(root, ResetMode::Everything) {
+                Err(ChanError::UnsavedRecoveryText { store, records, .. }) => {
+                    for record in records {
+                        std::fs::remove_file(store.join(record)).unwrap();
+                    }
+                }
+                other => panic!("the reset over a record answered {other:?}"),
+            }
             assert!(
                 lib.reset_workspace(root, ResetMode::Everything)
                     .unwrap()
@@ -3475,7 +3663,11 @@ mod tests {
         let unregistering = lib.clone();
         let removed_root = stored.clone();
         let unregister = std::thread::spawn(move || {
-            unregistering.unregister_workspace_row(&removed_root, &removed_root)
+            unregistering.unregister_workspace_row(
+                &removed_root,
+                &removed_root,
+                UnsavedText::Refuse,
+            )
         });
         assert!(
             stall.wait_entered(BOUND),
@@ -3557,11 +3749,12 @@ mod tests {
             ),
             (
                 "unregister by path",
-                lib.unregister_workspace(root.path()).err(),
+                lib.unregister_workspace(root.path(), UnsavedText::Refuse)
+                    .err(),
             ),
             (
                 "unregister by row",
-                lib.unregister_workspace_row(&row.root_path, &row.root_path)
+                lib.unregister_workspace_row(&row.root_path, &row.root_path, UnsavedText::Refuse)
                     .err(),
             ),
         ];
@@ -3862,7 +4055,9 @@ mod tests {
         .expect("the row that stores the folder");
         assert_eq!(claim.row(), Some(&state.owner));
         assert_eq!(claim.keys(), vec![state.folder.clone()]);
-        assert!(claim.unregister(&state.folder).expect("unregister"));
+        assert!(claim
+            .unregister(&state.folder, UnsavedText::Refuse)
+            .expect("unregister"));
         drop(claim);
 
         assert_eq!(state.stored_roots(), vec![state.stale.root_path.clone()]);
@@ -3897,7 +4092,9 @@ mod tests {
             .lib
             .register_workspace(&state.folder)
             .expect("the row that stores the folder registers beside the claim");
-        assert!(claim.unregister(&state.elsewhere).expect("unregister"));
+        assert!(claim
+            .unregister(&state.elsewhere, UnsavedText::Refuse)
+            .expect("unregister"));
         drop(claim);
 
         assert_eq!(state.stored_roots(), vec![state.folder.clone()]);
@@ -3916,9 +4113,14 @@ mod tests {
         let record = seed_recovery_record(&paths_of(&lib, root.path()));
         let claim = admitted(claim_of(&lib, &row.root_path, &[])).expect("the registered row");
 
-        assert!(claim.unregister(&row.root_path).expect("unregister"));
+        assert!(claim
+            .unregister(&row.root_path, UnsavedText::Discard)
+            .expect("unregister"));
         assert!(!sentinel.exists(), "the unregister left the row's state");
-        assert!(!record.exists(), "the unregister left unsaved text");
+        assert!(
+            !record.exists(),
+            "the unregister that discards kept unsaved text"
+        );
         assert!(lib.list_workspaces().is_empty());
         assert!(
             matches!(
@@ -3929,7 +4131,7 @@ mod tests {
         );
         assert!(
             !claim
-                .unregister(&row.root_path)
+                .unregister(&row.root_path, UnsavedText::Refuse)
                 .expect("a second unregister"),
             "a second unregister found a row"
         );
@@ -3955,7 +4157,9 @@ mod tests {
         other_process.reload_registry().unwrap();
         let mut replaced = None;
         for _ in 0..1000 {
-            assert!(other_process.unregister_workspace(root.path()).unwrap());
+            assert!(other_process
+                .unregister_workspace(root.path(), UnsavedText::Refuse)
+                .unwrap());
             let added = other_process.register_workspace(root.path()).unwrap();
             if added.created_at != row.created_at {
                 replaced = Some(added);
@@ -3972,7 +4176,7 @@ mod tests {
         std::fs::write(&sentinel, b"state of the later registration").unwrap();
         lib.reload_registry().unwrap();
 
-        let refused = claim.unregister(&row.root_path);
+        let refused = claim.unregister(&row.root_path, UnsavedText::Refuse);
         assert!(
             matches!(refused, Err(ChanError::WorkspaceAlreadyOpen)),
             "a claim's unregister of a replaced row answered {refused:?}"
@@ -3983,11 +4187,13 @@ mod tests {
         );
         assert_eq!(lib.list_workspaces().len(), 1);
 
-        assert!(other_process.unregister_workspace(root.path()).unwrap());
+        assert!(other_process
+            .unregister_workspace(root.path(), UnsavedText::Refuse)
+            .unwrap());
         lib.reload_registry().unwrap();
         assert!(
             !claim
-                .unregister(&row.root_path)
+                .unregister(&row.root_path, UnsavedText::Refuse)
                 .expect("a row that is gone"),
             "a claim's unregister answered that it removed a row that was gone"
         );
@@ -4018,7 +4224,9 @@ mod tests {
             ),
             "two claims held one path"
         );
-        assert!(!claim.unregister(&key).expect("a claim of paths alone"));
+        assert!(!claim
+            .unregister(&key, UnsavedText::Refuse)
+            .expect("a claim of paths alone"));
 
         drop(claim);
         lib.register_workspace(root.path())
@@ -4136,7 +4344,7 @@ mod tests {
         let (stall, open) = hold_an_open_after_its_row_read(&lib, &row.root_path);
 
         assert!(
-            lib.unregister_workspace(root.path())
+            lib.unregister_workspace(root.path(), UnsavedText::Refuse)
                 .expect("an unregister beside an open held before its lock"),
             "{case}: fixture: the unregister found no row"
         );
@@ -4184,7 +4392,7 @@ mod tests {
             "an open of a row claimed since the open read it answered {opened:?}"
         );
         assert!(claim
-            .unregister(&row.root_path)
+            .unregister(&row.root_path, UnsavedText::Refuse)
             .expect("the claim's unregister once the open has stood down"));
         assert!(lib.list_workspaces().is_empty());
     }
@@ -4218,7 +4426,7 @@ mod tests {
         );
 
         let claim = admitted(claim_of(&lib, &row.root_path, &[])).expect("the registered row");
-        let refused = claim.unregister(&row.root_path);
+        let refused = claim.unregister(&row.root_path, UnsavedText::Refuse);
         assert!(
             matches!(refused, Err(ChanError::WorkspaceAlreadyOpen)),
             "an unregister beside an open that holds the writer lock answered {refused:?}"
@@ -4236,7 +4444,7 @@ mod tests {
         assert_eq!(lib.list_workspaces().len(), 1);
 
         assert!(claim
-            .unregister(&row.root_path)
+            .unregister(&row.root_path, UnsavedText::Refuse)
             .expect("the unregister's retry once the open has let the lock go"));
         assert!(lib.list_workspaces().is_empty());
     }
