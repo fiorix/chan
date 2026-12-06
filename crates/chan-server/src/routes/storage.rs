@@ -2970,33 +2970,58 @@ mod tests {
     }
 
     /// A reset's close records every drawing before it writes any
-    /// document's file, as a removal's hold does: looked at each of the
-    /// document's record writes while the reset runs.
+    /// document's file, as a removal's hold does: looked at the reset's
+    /// first write of the document's file, with its record write of the
+    /// drawing held a while first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reset_records_every_drawing_before_it_writes_a_document() {
         let test = reset_test_state();
         let state = test.state.clone();
+        let (doc, canvas) = dirty_note_and_board(&state).await;
+        let frozen =
+            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let (out_of_order, (status, body)) =
+            crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+                doc.session(),
+                canvas.session(),
+                frozen,
+                || {
+                    let state = state.clone();
+                    tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !out_of_order,
+            "the reset wrote the document's file before the drawing's record"
+        );
+    }
+
+    /// A note and a board in sessions of `state`'s tenant, each holding a
+    /// change no write has kept, with their attachments.
+    async fn dirty_note_and_board(
+        state: &Arc<AppState>,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        crate::scene_sessions::SceneAttachHandle,
+    ) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
-        let scene_record = workspace
-            .paths()
-            .editor_sessions
-            .join("v1/scenes/live.excalidraw.json");
-        let file = state.workspace_root.join("live.md");
         let mut doc = state
             .doc_sessions
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
-        let _doc_frames = doc.take_frames();
+        let _ = doc.take_frames();
         let mut canvas = state
             .scene_sessions
             .attach(&workspace, "live.excalidraw", "window")
             .await
             .unwrap();
-        let _canvas_frames = canvas.take_frames();
+        let _ = canvas.take_frames();
         doc.push(
             0,
             None,
@@ -3016,27 +3041,44 @@ mod tests {
                 None,
             )
             .unwrap();
-        drop(workspace);
-        let session = Arc::clone(doc.session());
-        let resetting = {
-            let state = state.clone();
-            tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
-        };
-        let mut seen = Vec::new();
-        let (status, body) = crate::doc_sessions::at_each_record_write(&session, resetting, |_| {
-            let written = std::fs::read_to_string(&file).is_ok_and(|text| text != "one");
-            seen.push((written, scene_record.is_file()));
-        })
+        (doc, canvas)
+    }
+
+    /// A route that fills the cell again beside a stop, as a reset or an
+    /// import whose first wait ended busy does, closes the sessions itself
+    /// as the stopped flushers would, and records every drawing before it
+    /// writes any document's file there too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refill_at_a_stop_records_every_drawing_before_it_writes_a_document() {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let test = reset_test_state_stopped_by(Some(stopped));
+        let state = test.state.clone();
+        let (doc, canvas) = dirty_note_and_board(&state).await;
+        stop.send(true).expect("the tenant's state listens");
+        let frozen =
+            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let (out_of_order, ()) = crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+            doc.session(),
+            canvas.session(),
+            frozen,
+            || {
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut cell = state.workspace_cell.write().unwrap();
+                    let workspace = cell.take().expect("a filled cell").workspace;
+                    let aggression = workspace_search_aggression(&state).unwrap();
+                    restore_busy_workspace(&state, &mut cell, workspace, aggression);
+                })
+            },
+        )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
-            seen.iter().any(|(written, _)| *written),
-            "fixture: the reset wrote no document: {seen:?}"
+            !out_of_order,
+            "the refill at a stop wrote the document's file before the drawing's record"
         );
-        assert!(
-            seen.iter().all(|(written, recorded)| !written || *recorded),
-            "(document written, drawing recorded) at each of the reset's document record \
-             writes: {seen:?}"
+        assert_eq!(
+            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            "oneY"
         );
     }
 }

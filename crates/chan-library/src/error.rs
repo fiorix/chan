@@ -22,24 +22,29 @@ pub enum Error {
     /// A removal or a turn-off of a mounted workspace refused before it
     /// closed anything: the text of `paths` reached neither its file nor its
     /// editor recovery record, and every session that holds it is still
-    /// open.
+    /// open. No close goes past such text, forced or not; a removal that
+    /// discards unsaved text does. The words say what keeps the text; a
+    /// surface that names the workspace's root adds how to let go of it.
     #[error(
         "unsaved text: {} reached neither its file nor a recovery copy, whose writes \
-         failed; the workspace was not closed: fix what stops the writes (the permissions \
-         of the folder or of the chan home, a full disk) and try again. A forced close, or a \
-         forget that discards unsaved text, goes ahead and loses that text",
+         failed; the workspace was not closed and its pages keep that text: fix what stops \
+         the writes (the permissions of the folder or of the chan home, a full disk) and try \
+         again, or save that text elsewhere from a page that shows it",
         .paths.join(", ")
     )]
     UnwrittenText { paths: Vec<String> },
     /// A removal's or a turn-off's hold on a mounted workspace's editors did
-    /// not answer within its bound, as on a root that stopped answering: the
-    /// close closed nothing, and the editors stay frozen, pushes refused and
-    /// pages keeping their text, until the hold's writes end. The words end
-    /// in [`WORKSPACE_STILL_RELEASING`](crate::WORKSPACE_STILL_RELEASING), so
-    /// a reader of either answer reads it as a retry.
+    /// not answer within its bound, as on a root that stopped answering, or
+    /// behind another operation that holds the workspace (a reset, an import,
+    /// another close's hold): the close closed nothing, and the editors stay
+    /// frozen, pushes refused and pages keeping their text, until the hold
+    /// ends. The words end in
+    /// [`WORKSPACE_STILL_RELEASING`](crate::WORKSPACE_STILL_RELEASING), so a
+    /// reader of either answer reads it as a retry.
     #[error(
-        "the editors are still writing to a disk that has not answered, so nothing was \
-         closed and editing resumes when it answers; workspace is still releasing; retry"
+        "the editors are still writing, or waiting for another operation on this workspace, \
+         so nothing was closed and editing resumes when that ends; workspace is still \
+         releasing; retry"
     )]
     EditorsStillWriting,
 }

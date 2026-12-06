@@ -338,13 +338,32 @@ async fn doc_ws(
     drop(workspace);
     let mut frames = handle.take_frames();
     let mut shutdown_rx = state.shutdown_rx.clone();
+    // Set once the tenant is told to shut down. The socket then stops
+    // reading and forwards its session's frames until the close's last one
+    // has gone out, the outbox ending after `closed`, or until this instant,
+    // and only then closes: the page hears whether its text is kept, or lost
+    // on the server, before its transport ends.
+    let mut shutting_down: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                // The flusher's shutdown pass flushes every session and
-                // fans `closed{shutdown}`; this socket just says goodbye.
+            changed = shutdown_rx.changed(), if shutting_down.is_none() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    shutting_down = Some(
+                        tokio::time::Instant::now() + super::editor_socket_shutdown_grace(&state),
+                    );
+                }
+            }
+            () = tokio::time::sleep_until(
+                shutting_down.unwrap_or_else(tokio::time::Instant::now),
+            ), if shutting_down.is_some() => {
+                // The close's frames did not come within the grace: the
+                // page hears what the session shows of its text, then the
+                // socket closes as the server goes.
+                if let Some(frame) = handle.unconfirmed_at_shutdown() {
+                    let _ = socket.send(Message::text(frame)).await;
+                }
                 let _ = socket
                     .send(Message::Close(Some(CloseFrame {
                         code: 1001,
@@ -353,7 +372,7 @@ async fn doc_ws(
                     .await;
                 break;
             }
-            msg = socket.recv() => {
+            msg = socket.recv(), if shutting_down.is_none() => {
                 let Some(msg) = msg else { break };
                 match msg {
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {

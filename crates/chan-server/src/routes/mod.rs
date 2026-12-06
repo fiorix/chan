@@ -174,7 +174,11 @@ pub(crate) use library::{
 pub use mentions::api_get_mentions;
 #[cfg(all(test, unix))]
 pub(crate) use metadata::install_test_session_close_gate;
-pub use metadata::{answers_unsaved_text, removal_refusal_sentence, unsaved_text_words};
+#[cfg(all(test, unix))]
+pub(crate) use metadata::on_test_cell_fill;
+pub use metadata::{
+    answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
+};
 pub use metadata::{api_metadata_export, api_metadata_import};
 pub(crate) use metadata::{
     held_records_refusal, held_records_sentence, hold_editors, load_editor_recoveries,
@@ -214,6 +218,51 @@ pub use workspace::{api_cloud_workspaces, api_get_workspace, api_workspace_boots
 pub use ws::ws_upgrade;
 #[cfg(all(test, unix))]
 pub(crate) use ws::{identification_start_request, open_survey_id};
+
+/// How long a document or drawing socket keeps forwarding its session's
+/// frames once its tenant is told to shut down: the tenant tasks' grace,
+/// within which the flushers' closes send their last frames (a stated loss,
+/// then `closed`), and a second more for those frames to go out.
+const EDITOR_SOCKET_SHUTDOWN_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE.as_secs() + 1);
+
+/// [`EDITOR_SOCKET_SHUTDOWN_GRACE`], or the grace a test set for the
+/// tenant's root.
+pub(crate) fn editor_socket_shutdown_grace(state: &crate::state::AppState) -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let root = std::fs::canonicalize(&state.workspace_root)
+            .unwrap_or_else(|_| state.workspace_root.clone());
+        let graces = TEST_EDITOR_SOCKET_GRACES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(grace) = graces.get(&root) {
+            return *grace;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = state;
+    EDITOR_SOCKET_SHUTDOWN_GRACE
+}
+
+/// Test seam: the shutdown grace of the document and drawing sockets of the
+/// tenant over a root, for a test that lets it end before the session's
+/// close comes.
+#[cfg(test)]
+static TEST_EDITOR_SOCKET_GRACES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Duration>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Give the document and drawing sockets of the tenant over `root` a
+/// shutdown grace of `grace`.
+#[cfg(test)]
+pub(crate) fn test_set_editor_socket_grace(root: &std::path::Path, grace: std::time::Duration) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    TEST_EDITOR_SOCKET_GRACES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(root, grace);
+}
 
 #[cfg(test)]
 mod tests {

@@ -79,13 +79,13 @@ use chan_workspace::{
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
-pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
     keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
     HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict, SessionState,
 };
+pub(crate) use crate::collab_sessions::{HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
     GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
@@ -238,11 +238,15 @@ pub struct DocSession {
     off_lock_probe: std::sync::Mutex<Option<OffLockProbe>>,
     #[cfg(test)]
     record_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    write_gate: Mutex<Option<RecordGate>>,
 }
 
 /// A test's hold on one step: the next record write or removal, between the
-/// capture that decides it and its IO, or the next first attach, between its
-/// disk read and its insert. The step says it is there, then waits.
+/// capture that decides it and its IO, the next write of a session's file,
+/// between the capture that decides it and the write, or the next first
+/// attach, between its disk read and its insert. The step says it is there,
+/// then waits.
 #[cfg(test)]
 pub(crate) struct RecordGate {
     pub(crate) entered: tokio::sync::oneshot::Sender<()>,
@@ -809,6 +813,8 @@ impl DocSession {
             off_lock_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             record_gate: Mutex::new(None),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
         }
     }
 
@@ -1104,6 +1110,8 @@ impl DocSession {
             off_lock_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             record_gate: Mutex::new(None),
+            #[cfg(test)]
+            write_gate: Mutex::new(None),
         }
     }
 
@@ -1222,6 +1230,29 @@ impl DocSession {
             .record_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Hold this session's next write of its file at its gate, after the
+    /// capture that decides it and before the write.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_write(&self, gate: RecordGate) {
+        *self
+            .write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_write_gate(&self) {
+        let gate = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
     }
 
     /// The flusher tick's record write: what a push left pending, under
@@ -1851,13 +1882,21 @@ impl DocSession {
     /// authority edits are discarded, and the baseline re-roots at the
     /// adopted read. A vanished file routes into the removed flow when
     /// a conflict retained a removal; any other unreadable disk leaves
-    /// the session untouched and returns false for an honest error.
-    pub(crate) async fn reload_from_disk(self: &Arc<Self>, workspace: &Arc<Workspace>) -> bool {
+    /// the session untouched and answers that the reload failed, for an
+    /// honest error. While `editors` is frozen the session takes nothing, as
+    /// it takes no push or classic write then.
+    pub(crate) async fn reload_from_disk(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        editors: &Freezes,
+    ) -> Resolution {
         let _io = self.io_lock.lock().await;
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
         let read = tokio::task::spawn_blocking(move || ws.read_text_with_stat(&path)).await;
-        let Ok(read) = read else { return false };
+        let Ok(read) = read else {
+            return Resolution::Failed;
+        };
         let (disk_text, disk_stat) = match read {
             Ok(read) => read,
             Err(_) => {
@@ -1872,9 +1911,12 @@ impl DocSession {
                 if exists {
                     // Present but unreadable (non-UTF-8, oversized):
                     // nothing safe to adopt.
-                    return false;
+                    return Resolution::Failed;
                 }
                 let mut st = self.lock_state();
+                if editors.held() {
+                    return Resolution::Frozen;
+                }
                 let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
                 st.flushed_mtime_ns = None;
                 st.flushed_size = None;
@@ -1887,7 +1929,7 @@ impl DocSession {
                     st.fan(&frame);
                 }
                 st.fan(&serialize(&ServerFrame::Removed));
-                return true;
+                return Resolution::Resolved;
             }
         };
         let disk_verbatim = !disk_text.contains('\r');
@@ -1901,9 +1943,12 @@ impl DocSession {
         loop {
             let (version, authority) = {
                 let mut st = self.lock_state();
+                if editors.held() {
+                    return Resolution::Frozen;
+                }
                 if disk_text == st.text {
                     self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
-                    return true;
+                    return Resolution::Resolved;
                 }
                 let changes = match prepared.take() {
                     Some(prepared) if prepared.version == st.version => Some(prepared.changes),
@@ -1923,7 +1968,7 @@ impl DocSession {
                         disk_verbatim,
                         Some(changes),
                     );
-                    return true;
+                    return Resolution::Resolved;
                 }
                 (st.version, st.text.clone())
             };
@@ -1985,37 +2030,69 @@ impl DocSession {
     /// retained disk token becomes the CAS expectation, the existing
     /// flush path writes safely, and a successful commit re-broadcasts
     /// the current authority.
+    ///
+    /// A write that fails resolves nothing: the session is conflicted again
+    /// over the disk side it held, its pages are told so, and its record
+    /// says so, unless the failed write met a newer conflict or the file's
+    /// removal, which the session then holds instead. While `editors` is
+    /// frozen the session takes nothing.
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
-    ) -> bool {
-        {
+        editors: &Freezes,
+    ) -> Resolution {
+        let _io = self.io_lock.lock().await;
+        let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
-            let disk_mtime_ns = match &st.session_state {
-                SessionState::Conflicted(conflict) => conflict.disk_mtime_ns,
-                _ => return false,
+            if editors.held() {
+                return Resolution::Frozen;
+            }
+            let dirty = SessionState::Dirty {
+                since: Instant::now(),
             };
-            st.flushed_mtime_ns = disk_mtime_ns;
+            let conflict = match std::mem::replace(&mut st.session_state, dirty) {
+                SessionState::Conflicted(conflict) => conflict,
+                other => {
+                    st.session_state = other;
+                    return Resolution::Failed;
+                }
+            };
+            let kept = (st.flushed_mtime_ns, st.flushed_size, st.baseline.verbatim);
+            st.flushed_mtime_ns = conflict.disk_mtime_ns;
             st.flushed_size = None;
             // Keep-mine is a deliberate overwrite of whatever the disk
             // holds, so the session stops claiming to know those bytes
             // and the forced flush runs on the token alone.
             st.baseline.verbatim = false;
-            st.session_state = SessionState::Dirty {
-                since: Instant::now(),
-            };
             st.flush_now = true;
-            let frame = conflict_frame(false, disk_mtime_ns);
+            let frame = conflict_frame(false, conflict.disk_mtime_ns);
             st.fan(&frame);
+            (conflict, kept.0, kept.1, kept.2)
+        };
+        let written = flush_session_locked(self, workspace, self_writes).await;
+        if !written {
+            let mut st = self.lock_state();
+            if matches!(st.session_state, SessionState::Dirty { .. }) {
+                let frame = conflict_frame(true, conflict.disk_mtime_ns);
+                st.flushed_mtime_ns = flushed_mtime_ns;
+                st.flushed_size = flushed_size;
+                st.baseline.verbatim = verbatim;
+                st.session_state = SessionState::Conflicted(conflict);
+                st.flush_now = false;
+                st.fan(&frame);
+            }
         }
-        if !flush_session(self, workspace, self_writes).await {
-            return false;
+        if let Err(error) = self.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %self.path, "persist document recovery failed");
+        }
+        if !written {
+            return Resolution::Failed;
         }
         let st = self.lock_state();
         let frame = snapshot_frame(self, &st);
         st.fan(&frame);
-        true
+        Resolution::Resolved
     }
 
     /// First half of a flush: capture the text and token under the
@@ -2127,6 +2204,13 @@ const CLOSED_UNWRITTEN_ERROR: &str =
 const KEPT_UNWRITTEN_ERROR: &str =
     "the text is not written to the file and no recovery copy holds it; the session stays open";
 
+/// What a socket says at the end of its shutdown grace of a session whose
+/// close has not reached it and whose text its file does not hold: nothing
+/// told the page whether the server kept that text.
+const UNCONFIRMED_AT_SHUTDOWN_ERROR: &str = "the server shut down before it could say whether \
+     this text reached its file or a recovery copy: it may be lost on the server, and this page \
+     may hold the only copy; copy it out to keep it";
+
 /// What a shutdown's close says of a session whose text reached neither its
 /// file nor its record, before `closed`: the server lets it go, and the page
 /// holds the only copy.
@@ -2144,6 +2228,17 @@ struct FlushJob {
 }
 
 impl DocAttachHandle {
+    /// The flush error a socket sends its page at the end of its shutdown
+    /// grace when the session's close has not reached it: `None` while the
+    /// file holds the session's text, else words that say the text may be
+    /// lost on the server, since nothing told the page that it is kept.
+    pub(crate) fn unconfirmed_at_shutdown(&self) -> Option<String> {
+        let st = self.session.lock_state();
+        st.session_state
+            .is_dirty()
+            .then(|| flush_error_frame(UNCONFIRMED_AT_SHUTDOWN_ERROR))
+    }
+
     #[cfg(test)]
     pub fn attach_id(&self) -> u64 {
         self.attach_id
@@ -3030,7 +3125,14 @@ impl DocRegistry {
     /// such a session is told before `closed` that its text is lost on the
     /// server, so the page knows it holds the only copy; the answer names
     /// it as lost. A turn-off and a removal refuse before this while any
-    /// text is in neither, unless forced or discarding.
+    /// text is in neither, unless the removal discards it.
+    ///
+    /// Its caller writes the record of every session of both kinds first,
+    /// with both registries frozen ([`RecordsFirst`] at a drain, the route's
+    /// own step at a refill beside a stop), so this writes no record before
+    /// it writes a file.
+    ///
+    /// [`RecordsFirst`]: crate::collab_sessions::RecordsFirst
     ///
     /// [`close_all`]: Self::close_all
     pub async fn close_all_at_shutdown(
@@ -3044,7 +3146,8 @@ impl DocRegistry {
 
     /// The body of both closes; `keep` says whether a session whose text
     /// reached neither its file nor its record is kept open or let go with
-    /// its loss told.
+    /// its loss told, and whether the close writes every record first or
+    /// its caller did, as a shutdown's does.
     async fn close_sessions(
         &self,
         reason: &'static str,
@@ -3054,8 +3157,12 @@ impl DocRegistry {
     ) -> ClosedSessions {
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
-        if let Some(ws) = workspace {
-            record_each(&sessions, ws).await;
+        // A shutdown's caller wrote every session's record of both kinds
+        // before it.
+        if keep {
+            if let Some(ws) = workspace {
+                record_each(&sessions, ws).await;
+            }
         }
         let mut closed = ClosedSessions::default();
         for session in sessions {
@@ -3311,6 +3418,8 @@ async fn flush_session_locked(
             }
             return !conflicted;
         };
+        #[cfg(test)]
+        session.wait_at_write_gate().await;
         // The canonical strict write preflight performs filesystem
         // syscalls, so keep the whole probe off the async runtime.
         // Reserve only after it succeeds; every later failure cancels.
@@ -3834,6 +3943,7 @@ pub fn spawn_flusher(
     workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
+    records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -3856,6 +3966,17 @@ pub fn spawn_flusher(
                             },
                         )
                         .await;
+                        // The records of both kinds come before either
+                        // kind's files; a flusher with no partner records
+                        // its own registry's.
+                        match &records_first {
+                            Some(first) => first.take(ws.as_ref()).await,
+                            None => {
+                                if let Some(ws) = &ws {
+                                    registry.record_all(ws).await;
+                                }
+                            }
+                        }
                         let closed = registry
                             .close_all_at_shutdown(ws.as_ref(), &self_writes)
                             .await;
@@ -4034,7 +4155,12 @@ pub(crate) async fn characterization_http_trace(
     );
     let conflicted_view = view(&session, Some(disk_stat.mtime_ns));
 
-    assert!(session.reload_from_disk(&workspace).await);
+    assert_eq!(
+        session
+            .reload_from_disk(&workspace, &Freezes::default())
+            .await,
+        Resolution::Resolved
+    );
     let reloaded_view = view(&session, None);
 
     session
@@ -4045,10 +4171,11 @@ pub(crate) async fn characterization_http_trace(
         .expect("second disk side");
     let second_disk_stat = workspace.stat("a.md").expect("second disk stat");
     session.test_force_conflict("disk external".into(), &second_disk_stat);
-    assert!(
+    assert_eq!(
         session
-            .overwrite_conflict(&workspace, &SelfWrites::new())
-            .await
+            .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+            .await,
+        Resolution::Resolved
     );
     let overwritten_view = view(&session, None);
 
@@ -4067,44 +4194,157 @@ pub(crate) async fn characterization_http_trace(
 #[cfg(test)]
 pub(crate) const GATE_BOUND: Duration = Duration::from_secs(20);
 
-/// Run `task` while each record write or removal of `session` is held at
-/// a gate, calling `at_gate` with the write's number, from 1, at each
-/// one, and answer what the task returned once it ends.
+/// Run the task `start` spawns while each record write or removal of
+/// `session` is held at a gate, calling `at_gate` with the write's number,
+/// from 1, at each one, and answer what the task returned once it ends.
 #[cfg(test)]
 pub(crate) async fn at_each_record_write<T: Send + 'static>(
     session: &Arc<DocSession>,
-    task: tokio::task::JoinHandle<T>,
+    start: impl FnOnce() -> tokio::task::JoinHandle<T>,
     at_gate: impl FnMut(usize),
 ) -> T {
-    at_each_gate(|gate| session.test_hold_next_record(gate), task, at_gate).await
+    at_each_gate(|gate| session.test_hold_next_record(gate), start, at_gate).await
 }
 
 /// [`at_each_record_write`] for any session whose next record write
-/// `install` holds at a gate.
+/// `install` holds at a gate. The first gate is in place before the task
+/// starts, and each next one before the write held at the current one goes
+/// on, so no write of the session passes ungated.
 #[cfg(test)]
 pub(crate) async fn at_each_gate<T: Send + 'static>(
     install: impl Fn(RecordGate),
-    mut task: tokio::task::JoinHandle<T>,
+    start: impl FnOnce() -> tokio::task::JoinHandle<T>,
     mut at_gate: impl FnMut(usize),
 ) -> T {
-    let mut writes = 0;
-    loop {
+    let next_gate = || {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         install(RecordGate {
             entered,
             release: released,
         });
+        (at_record, release)
+    };
+    let (mut at_record, mut release) = next_gate();
+    let mut task = start();
+    let mut writes = 0;
+    loop {
         tokio::select! {
+            biased;
             done = &mut task => return done.expect("the task under test panicked"),
-            entered = at_record => {
+            entered = &mut at_record => {
                 entered.expect("a record gate was dropped unentered");
                 writes += 1;
                 at_gate(writes);
-                let _ = release.send(());
+                let (next_record, next_release) = next_gate();
+                at_record = next_record;
+                let _ = std::mem::replace(&mut release, next_release).send(());
             }
             () = tokio::time::sleep(GATE_BOUND) => {
                 panic!("neither a record write nor the end of the task within {GATE_BOUND:?}")
+            }
+        }
+    }
+}
+
+/// How long a test of the order of a close's steps holds a drawing's record
+/// write while it watches for a write of a document's file, which the close
+/// must not make before that record is written.
+#[cfg(test)]
+pub(crate) const DRAWING_RECORD_HELD: Duration = Duration::from_millis(1500);
+
+/// Run the task `start` spawns, one that writes the records of documents and
+/// drawings and then their files, and answer whether it wrote `document`'s
+/// file before `drawing`'s record, beside what the task returned. Only steps
+/// taken while `frozen` reads true count, which a flusher's tick is not: the
+/// gates are put back for the task's own steps. The drawing's first counted
+/// record write is held for [`DRAWING_RECORD_HELD`], and a write of the
+/// document's file that comes meanwhile, or before it, is out of order.
+/// Every gate is in place before the task starts. Panics when the task
+/// writes no file of the document while frozen.
+#[cfg(test)]
+pub(crate) async fn wrote_a_document_before_a_drawings_record<T: Send + 'static>(
+    document: &Arc<DocSession>,
+    drawing: &Arc<crate::scene_sessions::SceneSession>,
+    frozen: impl Fn() -> bool,
+    start: impl FnOnce() -> tokio::task::JoinHandle<T>,
+) -> (bool, T) {
+    type Gate = (
+        tokio::sync::oneshot::Receiver<()>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    );
+    fn gate(install: impl FnOnce(RecordGate)) -> Gate {
+        let (entered, at_step) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        install(RecordGate {
+            entered,
+            release: released,
+        });
+        (at_step, Some(release))
+    }
+    let write_gate = || gate(|g| document.test_hold_next_write(g));
+    let record_gate = || gate(|g| drawing.test_hold_next_record(g));
+    let (mut at_write, mut write_release) = write_gate();
+    let (mut at_record, mut record_release) = record_gate();
+    let mut task = start();
+    let mut written = false;
+    let mut recorded = false;
+    let mut out_of_order = false;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut task => {
+                let done = done.expect("the task under test panicked");
+                assert!(written, "fixture: the task wrote no file of the document while frozen");
+                return (out_of_order, done);
+            }
+            entered = &mut at_write, if !written => {
+                entered.expect("a write gate was dropped unentered");
+                if frozen() {
+                    written = true;
+                    out_of_order |= !recorded;
+                } else {
+                    let (next, release) = write_gate();
+                    at_write = next;
+                    let _ = std::mem::replace(&mut write_release, release).map(|r| r.send(()));
+                    continue;
+                }
+                let _ = write_release.take().map(|r| r.send(()));
+            }
+            entered = &mut at_record, if !recorded => {
+                entered.expect("a record gate was dropped unentered");
+                if !frozen() {
+                    let (next, release) = record_gate();
+                    at_record = next;
+                    let _ = std::mem::replace(&mut record_release, release).map(|r| r.send(()));
+                    continue;
+                }
+                // The drawing's record write is held: no write of the
+                // document's file may come meanwhile.
+                let held_until = tokio::time::Instant::now() + DRAWING_RECORD_HELD;
+                while !written {
+                    tokio::select! {
+                        entered = &mut at_write => {
+                            entered.expect("a write gate was dropped unentered");
+                            if frozen() {
+                                written = true;
+                                out_of_order = true;
+                                let _ = write_release.take().map(|r| r.send(()));
+                            } else {
+                                let (next, release) = write_gate();
+                                at_write = next;
+                                let _ = std::mem::replace(&mut write_release, release)
+                                    .map(|r| r.send(()));
+                            }
+                        }
+                        () = tokio::time::sleep_until(held_until) => break,
+                    }
+                }
+                recorded = true;
+                let _ = record_release.take().map(|r| r.send(()));
+            }
+            () = tokio::time::sleep(GATE_BOUND) => {
+                panic!("neither a gated step nor the end of the task within {GATE_BOUND:?}")
             }
         }
     }
@@ -4956,7 +5196,12 @@ mod tests {
         on_off_lock_diff(ha.session(), probe);
 
         fx.external_write("a.md", "a\nB\nc\n");
-        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            ha.session()
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         assert_eq!(ha.session().authority_view().0, "a\nB\nc\n");
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         let frames = drain(&mut rx);
@@ -5397,7 +5642,12 @@ mod tests {
         assert_eq!(frames[0]["type"], "conflict");
         assert_eq!(frames[0]["active"], true);
 
-        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            ha.session()
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         assert_eq!(ha.session().authority_view().0, disk);
         assert!(matches!(
             ha.session().lock_state().session_state,
@@ -5519,7 +5769,12 @@ mod tests {
         // event, no corroboration): resolve must still adopt the live
         // bytes, never the retained capture.
         fx.external_write("a.md", disk_two);
-        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            ha.session()
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         assert_eq!(ha.session().authority_view().0, disk_two);
         {
             let st = ha.session().lock_state();
@@ -5588,10 +5843,11 @@ mod tests {
             };
             assert_eq!(conflict.disk_mtime_ns, restamped.mtime_ns);
         }
-        assert!(
+        assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes)
+                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
                 .await,
+            Resolution::Resolved,
             "keep-mine must land on the first click"
         );
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), local);
@@ -5671,10 +5927,11 @@ mod tests {
             .await;
         drain(&mut rx); // the conflict announcement
 
-        assert!(
+        assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes)
-                .await
+                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .await,
+            Resolution::Resolved
         );
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), local);
         let frames = drain(&mut rx);
@@ -6326,10 +6583,20 @@ mod tests {
         collect(&mut rxa);
         assert_eq!(ha.session().authority_view().0, "abcd disk");
         fx.external_write("a.md", "reloaded");
-        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            ha.session()
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         collect(&mut rxa);
         // An unchanged reload answers with a snapshot.
-        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            ha.session()
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         collect(&mut rxa);
         // One oversized update evicts the whole log.
         let len = ha.session().lock_state().len16;
@@ -7809,6 +8076,7 @@ mod tests {
                 cell,
                 Arc::new(SelfWrites::new()),
                 stopped,
+                None,
             );
             stop
         });
@@ -7827,6 +8095,7 @@ mod tests {
                 cell,
                 Arc::new(SelfWrites::new()),
                 stopped,
+                None,
             );
             stop.send(true).expect("the flusher listens");
             stop
@@ -7920,6 +8189,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         held_cell::while_held(&cell, || {
@@ -7954,6 +8224,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         held_cell::while_held(&cell, || {
@@ -7992,6 +8263,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         stop.send(true).expect("the flusher listens");
@@ -9133,7 +9405,7 @@ mod tests {
             .unwrap();
         handle.session().persist_recovery(&fx.workspace).await;
         let session = Arc::clone(handle.session());
-        let closing = {
+        let closing = || {
             let fx = Arc::clone(&fx);
             tokio::spawn(async move { close_keeping(&fx).await })
         };
@@ -9178,7 +9450,7 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         let session = Arc::clone(handle.session());
-        let closing = {
+        let closing = || {
             let fx = Arc::clone(&fx);
             tokio::spawn(async move { close_keeping(&fx).await })
         };
@@ -9211,7 +9483,7 @@ mod tests {
             .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
             .unwrap();
         let session = Arc::clone(handle.session());
-        let closing = {
+        let closing = || {
             let fx = Arc::clone(&fx);
             tokio::spawn(async move { close_keeping(&fx).await })
         };
@@ -9600,7 +9872,12 @@ mod tests {
         load_on_blocking(&restarted, &fx.workspace).await;
         assert_eq!(restarted.recovery_notices().len(), 1);
         let session = restarted.get("a.md").unwrap();
-        assert!(session.reload_from_disk(&fx.workspace).await);
+        assert_eq!(
+            session
+                .reload_from_disk(&fx.workspace, &Freezes::default())
+                .await,
+            Resolution::Resolved
+        );
         assert_eq!(
             restarted.recovery_notices(),
             Vec::new(),

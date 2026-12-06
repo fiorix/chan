@@ -146,7 +146,9 @@ pub use preferences::{
     TerminalColorMode, TerminalColorPrefs, TerminalContrast, TerminalCustomColors, ThemeChoice,
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
 };
-pub use routes::{answers_unsaved_text, removal_refusal_sentence, unsaved_text_words};
+pub use routes::{
+    answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
+};
 pub use routes::{build_fs_graph, FsGraphResponse, FsGraphScope};
 /// Build identity for the process. chan-server is a library, so the id belongs
 /// to the binary that links it: that binary's build script stamps it and
@@ -1317,6 +1319,12 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                 tracing::warn!(%error, "loading editor recovery records failed");
             }
         }
+        // The shutdown's first step, shared by both flushers: the records
+        // of both kinds before either kind's files.
+        let records_first = Arc::new(collab_sessions::RecordsFirst::new(
+            state.doc_sessions.clone(),
+            state.scene_sessions.clone(),
+        ));
         // Doc-session background tasks: the flusher debounces dirty
         // sessions to atomic CAS disk writes and runs the detach-grace
         // reaper; the reconciler folds raw watcher events back into live
@@ -1328,6 +1336,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             state.workspace_cell.clone(),
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
+            Some(Arc::clone(&records_first)),
         );
         let doc_reconciler = doc_sessions::spawn_reconciler(
             state.doc_sessions.clone(),
@@ -1343,6 +1352,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             state.workspace_cell.clone(),
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
+            Some(records_first),
         );
         let scene_reconciler = scene_sessions::spawn_reconciler(
             state.scene_sessions.clone(),

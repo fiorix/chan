@@ -55,11 +55,11 @@ use chan_workspace::{
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
-pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 use crate::collab_sessions::{
     keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
     HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice, SessionConflict, SessionState,
 };
+pub(crate) use crate::collab_sessions::{HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
     self, GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
@@ -1255,15 +1255,18 @@ impl SceneSession {
     /// scene is adopted through replace semantics; a retained removal
     /// becomes `Removed`. Invalid or unreadable input leaves the
     /// conflict intact.
-    pub(crate) fn reload_conflict(&self) -> bool {
+    pub(crate) fn reload_conflict(&self, editors: &Freezes) -> Resolution {
         let mut st = self.lock_state();
+        if editors.held() {
+            return Resolution::Frozen;
+        }
         let (disk_version, disk_mtime_ns, disk_content) = match &st.session_state {
             SessionState::Conflicted(conflict) => (
                 conflict.disk_version,
                 conflict.disk_mtime_ns,
                 conflict.disk_content.clone(),
             ),
-            _ => return false,
+            _ => return Resolution::Failed,
         };
         if disk_version == content_hash(REMOVED_DISK_MARKER) {
             st.flushed_mtime_ns = None;
@@ -1272,16 +1275,16 @@ impl SceneSession {
             st.flush_now = false;
             st.clear_flush_failures();
             st.fan(&serialize(&ServerFrame::Removed));
-            return true;
+            return Resolution::Resolved;
         }
         let disk_hash = content_hash(&disk_content);
         if disk_version != disk_hash {
-            return false;
+            return Resolution::Failed;
         }
         let disk_budget = semantic_write_budget(Some(disk_content.len() as u64));
         let disk_scene = match Scene::parse(&disk_content) {
             Ok(scene) => scene,
-            Err(_) => return false,
+            Err(_) => return Resolution::Failed,
         };
         let applied =
             match st
@@ -1289,7 +1292,7 @@ impl SceneSession {
                 .apply_replace_with_limit(&disk_content, &mut fresh_nonce, disk_budget)
             {
                 Ok(applied) => applied,
-                Err(_) => return false,
+                Err(_) => return Resolution::Failed,
             };
         let changed = !applied.is_empty();
         if changed {
@@ -1316,42 +1319,72 @@ impl SceneSession {
             let frame = snapshot_frame(&self.path, &st);
             st.fan(&frame);
         }
-        true
+        Resolution::Resolved
     }
 
     /// Resolve a conflict in favor of the live authority. The
     /// retained disk token becomes the CAS expectation, the existing
     /// flush path writes safely, and a successful commit re-broadcasts
     /// the current authority.
+    ///
+    /// A write that fails resolves nothing: the session is conflicted again
+    /// over the disk side it held, and its record says so, unless the
+    /// failed write met a newer conflict or the file's removal, which the
+    /// session then holds instead. While `editors` is frozen the session
+    /// takes nothing.
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
-    ) -> bool {
-        {
+        editors: &Freezes,
+    ) -> Resolution {
+        let _io = self.io_lock.lock().await;
+        let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
-            let disk_mtime_ns = match &st.session_state {
-                SessionState::Conflicted(conflict) => conflict.disk_mtime_ns,
-                _ => return false,
+            if editors.held() {
+                return Resolution::Frozen;
+            }
+            let dirty = SessionState::Dirty {
+                since: Instant::now(),
             };
-            st.flushed_mtime_ns = disk_mtime_ns;
+            let conflict = match std::mem::replace(&mut st.session_state, dirty) {
+                SessionState::Conflicted(conflict) => conflict,
+                other => {
+                    st.session_state = other;
+                    return Resolution::Failed;
+                }
+            };
+            let kept = (st.flushed_mtime_ns, st.flushed_size, st.baseline.verbatim);
+            st.flushed_mtime_ns = conflict.disk_mtime_ns;
             st.flushed_size = None;
             // Keep-mine is a deliberate overwrite of whatever the
             // disk holds, so the session stops claiming to know those
             // bytes and the forced flush runs on the token alone.
             st.baseline.verbatim = false;
-            st.session_state = SessionState::Dirty {
-                since: Instant::now(),
-            };
             st.flush_now = true;
+            (conflict, kept.0, kept.1, kept.2)
+        };
+        let written = flush_session_locked(self, workspace, self_writes).await;
+        if !written {
+            let mut st = self.lock_state();
+            if matches!(st.session_state, SessionState::Dirty { .. }) {
+                st.flushed_mtime_ns = flushed_mtime_ns;
+                st.flushed_size = flushed_size;
+                st.baseline.verbatim = verbatim;
+                st.session_state = SessionState::Conflicted(conflict);
+                st.flush_now = false;
+            }
         }
-        if !flush_session(self, workspace, self_writes).await {
-            return false;
+        if let Err(error) = self.persist_record(workspace).await {
+            tracing::warn!(error = %error, path = %self.path, "persist scene recovery failed");
+        }
+        if !written {
+            return Resolution::Failed;
         }
         let st = self.lock_state();
         let frame = snapshot_frame(&self.path, &st);
         st.fan(&frame);
-        true
+        Resolution::Resolved
     }
 
     /// First half of a flush: serialize the file form and capture the
@@ -1457,6 +1490,13 @@ const CLOSED_UNWRITTEN_ERROR: &str =
 const KEPT_UNWRITTEN_ERROR: &str =
     "the drawing is not written to the file and no recovery copy holds it; the session stays open";
 
+/// What a socket says at the end of its shutdown grace of a session whose
+/// close has not reached it and whose scene its file does not hold: nothing
+/// told the page whether the server kept that drawing.
+const UNCONFIRMED_AT_SHUTDOWN_ERROR: &str = "the server shut down before it could say whether \
+     this drawing reached its file or a recovery copy: it may be lost on the server, and this \
+     page may hold the only copy; save a copy to keep it";
+
 /// What a shutdown's close says of a session whose scene reached neither its
 /// file nor its record, before `closed`: the server lets it go, and the page
 /// holds the only copy.
@@ -1474,6 +1514,16 @@ struct FlushJob {
 }
 
 impl SceneAttachHandle {
+    /// The flush error a socket sends its page at the end of its shutdown
+    /// grace when the session's close has not reached it, as the document
+    /// handle's: `None` while the file holds the session's scene.
+    pub(crate) fn unconfirmed_at_shutdown(&self) -> Option<String> {
+        let st = self.session.lock_state();
+        st.session_state
+            .is_dirty()
+            .then(|| flush_error_frame(UNCONFIRMED_AT_SHUTDOWN_ERROR))
+    }
+
     #[cfg(test)]
     pub fn attach_id(&self) -> u64 {
         self.attach_id
@@ -2076,7 +2126,8 @@ impl SceneRegistry {
     /// The close of a tenant that is shutting down, as the document
     /// registry's: a session whose scene reached neither its file nor its
     /// record is let go, its attachments told before `closed` that the
-    /// drawing is lost on the server.
+    /// drawing is lost on the server, and its caller writes every record of
+    /// both kinds first.
     pub async fn close_all_at_shutdown(
         &self,
         workspace: Option<&Arc<Workspace>>,
@@ -2088,7 +2139,8 @@ impl SceneRegistry {
 
     /// The body of both closes; `keep` says whether a session whose scene
     /// reached neither its file nor its record is kept open or let go with
-    /// its loss told.
+    /// its loss told, and whether the close writes every record first or
+    /// its caller did, as a shutdown's does.
     async fn close_sessions(
         &self,
         reason: &'static str,
@@ -2098,8 +2150,12 @@ impl SceneRegistry {
     ) -> ClosedSessions {
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
-        if let Some(ws) = workspace {
-            record_each(&sessions, ws).await;
+        // A shutdown's caller wrote every session's record of both kinds
+        // before it.
+        if keep {
+            if let Some(ws) = workspace {
+                record_each(&sessions, ws).await;
+            }
         }
         let mut closed = ClosedSessions::default();
         for session in sessions {
@@ -2627,6 +2683,7 @@ pub fn spawn_flusher(
     workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
+    records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -2649,6 +2706,17 @@ pub fn spawn_flusher(
                             },
                         )
                         .await;
+                        // The records of both kinds come before either
+                        // kind's files; a flusher with no partner records
+                        // its own registry's.
+                        match &records_first {
+                            Some(first) => first.take(ws.as_ref()).await,
+                            None => {
+                                if let Some(ws) = &ws {
+                                    registry.record_all(ws).await;
+                                }
+                            }
+                        }
                         let closed = registry
                             .close_all_at_shutdown(ws.as_ref(), &self_writes)
                             .await;
@@ -2847,7 +2915,10 @@ pub(crate) async fn characterization_http_trace(
     );
     let conflicted_view = view(&session, Some(disk_stat.mtime_ns));
 
-    assert!(session.reload_conflict());
+    assert_eq!(
+        session.reload_conflict(&Freezes::default()),
+        Resolution::Resolved
+    );
     let reloaded_view = view(&session, None);
 
     let local = body(&["disk", "local"]);
@@ -2858,10 +2929,11 @@ pub(crate) async fn characterization_http_trace(
         .expect("second disk side");
     let second_disk_stat = workspace.stat("b.excalidraw").expect("second disk stat");
     session.test_force_conflict(second_disk, &second_disk_stat);
-    assert!(
+    assert_eq!(
         session
-            .overwrite_conflict(&workspace, &SelfWrites::new())
-            .await
+            .overwrite_conflict(&workspace, &SelfWrites::new(), &Freezes::default())
+            .await,
+        Resolution::Resolved
     );
     let overwritten_view = view(&session, None);
 
@@ -3391,7 +3463,10 @@ mod tests {
         }
         assert!(drain(&mut rx).is_empty(), "conflict has no silent winner");
 
-        assert!(ha.session().reload_conflict());
+        assert_eq!(
+            ha.session().reload_conflict(&Freezes::default()),
+            Resolution::Resolved
+        );
         assert_eq!(
             Scene::parse(&ha.session().authority_view().0)
                 .unwrap()
@@ -3458,10 +3533,11 @@ mod tests {
         let stat = fx.workspace.stat("b.excalidraw").unwrap();
         ha.session().merge_disk(disk, &stat);
 
-        assert!(
+        assert_eq!(
             ha.session()
-                .overwrite_conflict(&fx.workspace, &fx.self_writes)
-                .await
+                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .await,
+            Resolution::Resolved
         );
         assert_eq!(
             Scene::parse(&fx.workspace.read_text("b.excalidraw").unwrap())
@@ -4980,6 +5056,7 @@ mod tests {
                 cell,
                 Arc::new(SelfWrites::new()),
                 stopped,
+                None,
             );
             stop
         });
@@ -4998,6 +5075,7 @@ mod tests {
                 cell,
                 Arc::new(SelfWrites::new()),
                 stopped,
+                None,
             );
             stop.send(true).expect("the flusher listens");
             stop
@@ -5101,6 +5179,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         held_cell::while_held(&cell, || {
@@ -5142,6 +5221,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         held_cell::while_held(&cell, || {
@@ -5187,6 +5267,7 @@ mod tests {
             cell.clone(),
             Arc::new(SelfWrites::new()),
             stopped,
+            None,
         );
 
         stop.send(true).expect("the flusher listens");
@@ -5576,7 +5657,7 @@ mod tests {
             .unwrap();
         handle.session().persist_recovery(&fx.workspace).await;
         let session = Arc::clone(handle.session());
-        let closing = {
+        let closing = || {
             let fx = Arc::clone(&fx);
             tokio::spawn(async move {
                 fx.registry
@@ -5612,6 +5693,56 @@ mod tests {
         let on_disk = std::fs::read_to_string(fx.root.path().join("b.excalidraw")).unwrap();
         let written = Scene::parse(&on_disk).unwrap();
         assert!(written.element("x").is_some() && written.element("y").is_none());
+    }
+
+    /// A drawing's close whose flush and record write both held while its
+    /// session took a newer scene in between, here once by a replace no
+    /// freeze stops, writes that scene too before it calls the session kept,
+    /// as a document's close does: this close lets the session go over the
+    /// newer scene.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawing_close_writes_again_a_scene_that_changed_after_its_record() {
+        let seed = body(json!([]));
+        let fx = Arc::new(fixture(&[("b.excalidraw", &seed)]));
+        let (handle, mut frames) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut frames);
+        handle
+            .push(vec![elem("x", 1, 5, "a1")], None, None)
+            .unwrap();
+        let session = Arc::clone(handle.session());
+        let closing = || {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move {
+                fx.registry
+                    .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+                    .await
+            })
+        };
+        let closed = crate::doc_sessions::at_each_gate(
+            |gate| session.test_hold_next_record(gate),
+            closing,
+            |write| {
+                if write == 2 {
+                    session
+                        .apply_replace(&body(json!([elem("x", 1, 5, "a1"), elem("y", 1, 6, "a2")])))
+                        .unwrap();
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            (closed.kept.len(), closed.unwritten.len()),
+            (0, 0),
+            "the close kept {:?} and left unwritten {:?} with every write holding",
+            closed.kept,
+            closed.unwritten
+        );
+        let on_disk = std::fs::read_to_string(fx.root.path().join("b.excalidraw")).unwrap();
+        assert!(
+            Scene::parse(&on_disk).unwrap().element("y").is_some(),
+            "the close let the session go without writing its newer scene"
+        );
+        assert!(fx.registry.get("b.excalidraw").is_none());
     }
 
     #[tokio::test]
@@ -5908,10 +6039,11 @@ mod tests {
         load_on_blocking(&restarted, &fx.workspace).await;
         assert_eq!(restarted.recovery_notices().len(), 1, "a conflict notice");
         let session = restarted.get("b.excalidraw").unwrap();
-        assert!(
+        assert_eq!(
             session
-                .overwrite_conflict(&fx.workspace, &fx.self_writes)
-                .await
+                .overwrite_conflict(&fx.workspace, &fx.self_writes, &Freezes::default())
+                .await,
+            Resolution::Resolved
         );
         assert_eq!(
             restarted.recovery_notices(),

@@ -125,9 +125,10 @@ pub(crate) fn workspace_still_releasing() -> Response {
 
 /// The refusal of a removal or a turn-off whose hold on the workspace's
 /// editors did not answer within its bound, as on a root that stopped
-/// answering ([`Error::EditorsStillWriting`]): 503, `Retry-After: 1` and its
-/// words, which say that nothing was closed and editing resumes when the
-/// disk answers, and end in the words of [`workspace_still_releasing`].
+/// answering or behind another operation that holds the workspace
+/// ([`Error::EditorsStillWriting`]): 503, `Retry-After: 1` and its words,
+/// which say that nothing was closed and editing resumes when the hold
+/// ends, and end in the words of [`workspace_still_releasing`].
 pub(crate) fn editors_still_writing() -> Response {
     let mut response = err(
         StatusCode::SERVICE_UNAVAILABLE,

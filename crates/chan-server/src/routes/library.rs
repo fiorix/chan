@@ -2825,12 +2825,14 @@ async fn handle_workspace_on(
 /// teardown still runs, answer the refusal of a root still releasing
 /// ([`workspace_still_releasing`]). Every other error is a server error with
 /// its own sentence.
-fn workspace_off_error(error: crate::Error) -> Response {
+fn workspace_off_error(error: crate::Error, root: &Path) -> Response {
     match error {
         crate::Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen) => {
             workspace_still_releasing()
         }
-        error @ crate::Error::UnwrittenText { .. } => crate::routes::unwritten_text_refusal(&error),
+        error @ crate::Error::UnwrittenText { .. } => {
+            crate::routes::unwritten_text_refusal(&error, Some(root))
+        }
         crate::Error::EditorsStillWriting => crate::error::editors_still_writing(),
         error => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
@@ -2839,7 +2841,7 @@ fn workspace_off_error(error: crate::Error) -> Response {
 /// `POST /api/library/workspaces/{id}/off`: unmount (release the per-workspace
 /// flock), keep the registration, and persist off. Live terminal sessions return [`live_terminals_refusal`] unless the optional JSON body sets `force: true`. Requires a mutable launcher.
 ///
-/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns. Before it closes anything the off holds the workspace's editors, and while a session's text reached neither its file nor its record it answers 409 `unsaved_documents` with the paths, the workspace mounted and every session open, unless `force`; a hold that does not answer within its bound answers 503 with words that say editing resumes when the disk answers.
+/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns. Before it closes anything the off holds the workspace's editors, and while a session's text reached neither its file nor its record it answers 409 `unsaved_documents` with the paths, the workspace mounted and every session open, whether or not the body sets `force`, which closes over live terminals alone; a hold that does not answer within its bound answers 503 with words that say editing resumes when the hold ends.
 async fn handle_workspace_off(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2866,7 +2868,7 @@ async fn handle_workspace_off(
         Ok(WorkspaceLifecycleOutcome::Refused { active_terminals }) => {
             live_terminals_refusal(active_terminals)
         }
-        Err(e) => workspace_off_error(e),
+        Err(e) => workspace_off_error(e, &root),
     }
 }
 
@@ -2924,7 +2926,7 @@ async fn handle_remove_workspace(
             crate::routes::held_records_refusal(&error, &[], Some(&root))
         }
         Err(error @ crate::Error::UnwrittenText { .. }) => {
-            crate::routes::unwritten_text_refusal(&error)
+            crate::routes::unwritten_text_refusal(&error, Some(&root))
         }
         Err(crate::Error::EditorsStillWriting) => crate::error::editors_still_writing(),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -8530,7 +8532,10 @@ mod refusal_envelopes {
     #[tokio::test]
     async fn workspace_off_host() {
         assert_refusal(
-            workspace_off_error(crate::Error::Config("workspace host lock poisoned".into())),
+            workspace_off_error(
+                crate::Error::Config("workspace host lock poisoned".into()),
+                Path::new("/srv/notes"),
+            ),
             StatusCode::INTERNAL_SERVER_ERROR,
             "config: workspace host lock poisoned",
         )

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
-use crate::collab_sessions::{HttpReadView, HttpReplaceOutcome, HttpWriteView};
+use crate::collab_sessions::{HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution};
 use crate::doc_sessions::{flush_session, DocSession};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1847,24 +1847,32 @@ pub async fn api_resolve_session_conflict(
     // A path the workspace refuses has no session either: the 404 below.
     let path = session_path(&body.path).unwrap_or_else(|_| body.path.clone());
 
+    // While a close, a reset or an import holds the editors, a resolve
+    // changes no session, as a push or a classic write does not: 503 with
+    // `Retry-After`, and the page asks again once the workspace is open.
     if let Some(session) = state.doc_sessions.get(&path) {
+        let editors = state.doc_sessions.freezes();
         let resolved = match body.action {
             // Reload deliberately works in EVERY session state, not
             // just conflicts: it is the editor's "force reload from
             // disk", and it must adopt the live disk rather than a
             // retained capture that may lag further external writes.
-            ConflictResolutionAction::Reload => session.reload_from_disk(&workspace).await,
+            ConflictResolutionAction::Reload => session.reload_from_disk(&workspace, editors).await,
             ConflictResolutionAction::Overwrite => {
                 session
-                    .overwrite_conflict(&workspace, &state.self_writes)
+                    .overwrite_conflict(&workspace, &state.self_writes, editors)
                     .await
             }
         };
-        if !resolved {
-            return err(
-                StatusCode::CONFLICT,
-                "document session conflict could not be resolved".into(),
-            );
+        match resolved {
+            Resolution::Resolved => {}
+            Resolution::Frozen => return editors_frozen_response("resolution"),
+            Resolution::Failed => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "document session conflict could not be resolved".into(),
+                )
+            }
         }
         session.persist_recovery(&workspace).await;
         return read_via_session(
@@ -1877,19 +1885,24 @@ pub async fn api_resolve_session_conflict(
     }
 
     if let Some(session) = state.scene_sessions.get(&path) {
+        let editors = state.scene_sessions.freezes();
         let resolved = match body.action {
-            ConflictResolutionAction::Reload => session.reload_conflict(),
+            ConflictResolutionAction::Reload => session.reload_conflict(editors),
             ConflictResolutionAction::Overwrite => {
                 session
-                    .overwrite_conflict(&workspace, &state.self_writes)
+                    .overwrite_conflict(&workspace, &state.self_writes, editors)
                     .await
             }
         };
-        if !resolved {
-            return err(
-                StatusCode::CONFLICT,
-                "scene session conflict could not be resolved".into(),
-            );
+        match resolved {
+            Resolution::Resolved => {}
+            Resolution::Frozen => return editors_frozen_response("resolution"),
+            Resolution::Failed => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "scene session conflict could not be resolved".into(),
+                )
+            }
         }
         session.persist_recovery(&workspace).await;
         return read_via_session(
@@ -3330,7 +3343,7 @@ fn session_replace_response(
             view().authority(),
             true,
         )),
-        HttpReplaceOutcome::Frozen => Some(editors_frozen_response()),
+        HttpReplaceOutcome::Frozen => Some(editors_frozen_response("write")),
     }
 }
 
@@ -3339,11 +3352,13 @@ fn session_replace_response(
 /// `Retry-After`, nothing applied. The page keeps its text unsaved and sends
 /// it again; once the workspace is open again the write is judged as any
 /// other, and after a removal or a turn-off the workspace is gone.
-fn editors_frozen_response() -> Response {
+fn editors_frozen_response(what: &str) -> Response {
     let mut response = err(
         StatusCode::SERVICE_UNAVAILABLE,
-        "the workspace is closing or being reset, so the write was not applied;          retry once it is open"
-            .into(),
+        format!(
+            "the workspace is closing or being reset, so the {what} was not applied; retry once \
+             it is open"
+        ),
     );
     response
         .headers_mut()
@@ -11073,6 +11088,14 @@ mod scene_divert_tests {
             ),
             "classic writes while the editors are frozen"
         );
+        let words = body_json(doc_answer).await["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            words.contains("retry once it is open") && !words.contains("  "),
+            "the words of a classic write refused while frozen: {words:?}"
+        );
         assert_eq!(doc.session().authority_view().0, "one\n");
         assert_eq!(
             canvas.session().http_write_view().authority_version,
@@ -11087,6 +11110,171 @@ mod scene_divert_tests {
         assert_eq!(
             std::fs::read_to_string(root.path().join("n.md")).unwrap(),
             "two\n"
+        );
+    }
+
+    /// A conflicted document and a conflicted drawing, each with a change
+    /// of its own beside the disk side it conflicts with.
+    async fn conflicted_note_and_board(
+        state: &std::sync::Arc<crate::state::AppState>,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        crate::scene_sessions::SceneAttachHandle,
+    ) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        workspace
+            .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let _ = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let _ = canvas.take_frames();
+        doc.session().apply_replace("$test", "mine\n").unwrap();
+        workspace.write_text("n.md", "theirs\n").unwrap();
+        let stat = workspace.stat("n.md").unwrap();
+        doc.session().test_force_conflict("theirs\n".into(), &stat);
+        canvas
+            .push(vec![elem("x", 2, 2, "a1")], None, None)
+            .unwrap();
+        let disk = scene_body(json!([elem("x", 2, 3, "a1")]));
+        workspace.write_text("b.excalidraw", &disk).unwrap();
+        let stat = workspace.stat("b.excalidraw").unwrap();
+        canvas.session().test_force_conflict(disk, &stat);
+        (doc, canvas)
+    }
+
+    async fn resolve(
+        state: &std::sync::Arc<crate::state::AppState>,
+        path: &str,
+        action: &str,
+    ) -> axum::response::Response {
+        crate::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session-conflicts/resolve")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": path, "action": action }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A session conflict is not resolved while the editors are frozen, by
+    /// a reload or by an overwrite, for a document or a drawing: the answer
+    /// is 503 with `Retry-After` and words a person can read, the session
+    /// stays conflicted, and once the hold ends the resolve goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_conflict_is_not_resolved_while_the_editors_are_frozen() {
+        let (_cfg, _root, state) = divert_app();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let hold = {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || crate::routes::hold_editors(state).0)
+                .await
+                .unwrap()
+        };
+        for (path, action) in [
+            ("n.md", "reload"),
+            ("n.md", "overwrite"),
+            ("b.excalidraw", "reload"),
+            ("b.excalidraw", "overwrite"),
+        ] {
+            let answer = resolve(&state, path, action).await;
+            let status = answer.status();
+            let retry = answer.headers().contains_key(header::RETRY_AFTER);
+            let body = body_json(answer).await;
+            let words = body["error"].as_str().unwrap_or_default().to_string();
+            assert_eq!(
+                (status, retry),
+                (StatusCode::SERVICE_UNAVAILABLE, true),
+                "a {action} of {path} while the editors are frozen: {body}"
+            );
+            assert!(
+                words.contains("retry") && !words.contains("  "),
+                "the words of a {action} of {path} refused while frozen: {words:?}"
+            );
+        }
+        assert_eq!(
+            (
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+                doc.session().authority_view().0,
+            ),
+            (true, true, "mine\n".to_string()),
+            "(the document conflicted, the drawing conflicted, the document's text) while frozen"
+        );
+        drop(hold);
+        assert_eq!(
+            resolve(&state, "n.md", "overwrite").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            resolve(&state, "b.excalidraw", "overwrite").await.status(),
+            StatusCode::OK
+        );
+    }
+
+    /// An overwrite whose write fails leaves its session conflicted, with
+    /// the record saying so: the resolve did not happen, so nothing may
+    /// read it as a session that only waits to be written.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_whose_write_fails_keeps_the_session_conflicted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_cfg, root, state) = divert_app();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let store = state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .clone();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let privileged = std::fs::write(root.path().join("probe"), b"").is_ok();
+        let doc_answer = resolve(&state, "n.md", "overwrite").await.status();
+        let scene_answer = resolve(&state, "b.excalidraw", "overwrite").await.status();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        let recorded = |kind: &str, path: &str| -> Value {
+            let record = store.join(format!("v1/{kind}/{path}.json"));
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap()
+        };
+        assert_eq!(
+            (doc_answer, scene_answer),
+            (StatusCode::CONFLICT, StatusCode::CONFLICT),
+            "fixture: the overwrites' writes failed"
+        );
+        assert_eq!(
+            (
+                doc.session().http_read_view().disk_conflicted,
+                canvas.session().http_read_view().disk_conflicted,
+            ),
+            (true, true),
+            "(the document conflicted, the drawing conflicted) after a failed overwrite"
+        );
+        assert_eq!(
+            (
+                recorded("documents", "n.md")["lifecycle"]["state"].clone(),
+                recorded("scenes", "b.excalidraw")["lifecycle"]["state"].clone(),
+            ),
+            (json!("conflicted"), json!("conflicted")),
+            "the records after a failed overwrite"
         );
     }
 

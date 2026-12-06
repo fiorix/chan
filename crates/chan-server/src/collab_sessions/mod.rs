@@ -187,6 +187,56 @@ impl Freezes {
     pub(crate) fn held(&self) -> bool {
         self.holders.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
+
+    /// How many holders hold now, for a test that waits for two holds to
+    /// overlap.
+    #[cfg(all(test, unix))]
+    pub(crate) fn holders(&self) -> usize {
+        self.holders.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The first step of a tenant's close at its shutdown, shared by its
+/// document and drawing flushers: whichever is told to stop first freezes
+/// both registries and writes the record of every session of both kinds,
+/// once, and the other waits for that step to end before it closes its own
+/// sessions. So no file write of either kind at a shutdown comes before the
+/// records of both, as at a removal's hold and a reset. The freezes last as
+/// long as this does, which is until both flushers have ended.
+pub(crate) struct RecordsFirst {
+    documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
+    drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+    taken: tokio::sync::OnceCell<[FreezeHold; 2]>,
+}
+
+impl RecordsFirst {
+    pub(crate) fn new(
+        documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
+        drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+    ) -> Self {
+        Self {
+            documents,
+            drawings,
+            taken: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Take the step for `workspace`, the workspace the caller read from
+    /// the tenant's cell, or wait for the caller that is taking it. A caller
+    /// dropped inside the step, as a flusher aborted at the end of its
+    /// grace, leaves the step to the other.
+    pub(crate) async fn take(&self, workspace: Option<&std::sync::Arc<chan_workspace::Workspace>>) {
+        self.taken
+            .get_or_init(|| async {
+                let frozen = [self.documents.freeze(), self.drawings.freeze()];
+                if let Some(workspace) = workspace {
+                    self.documents.record_all(workspace).await;
+                    self.drawings.record_all(workspace).await;
+                }
+                frozen
+            })
+            .await;
+    }
 }
 
 /// One holder's share of a registry's freeze ([`Freezes::hold`]).
@@ -205,6 +255,19 @@ impl Drop for FreezeHold {
 pub(crate) enum MergeOutcome {
     Merged(String),
     Conflict,
+}
+
+/// What a resolve of a session's conflict did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    /// The session took the side asked for.
+    Resolved,
+    /// The side could not be taken: no conflict to resolve, a disk that
+    /// cannot be read, or a write that failed. The session keeps its state.
+    Failed,
+    /// The editors are frozen by a close, a reset or an import, and the
+    /// session took nothing; the resolve can be asked again once they thaw.
+    Frozen,
 }
 
 /// Result of the conflict-aware PUT mutation gate.

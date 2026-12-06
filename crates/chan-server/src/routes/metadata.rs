@@ -423,11 +423,31 @@ pub(crate) fn held_records_sentence(
         sentence.push_str(&kept_drafts_sentence(kept));
     }
     if let Some(root) = forgetting {
-        sentence.push_str(&format!(
-            "; or, if none of it is needed, forget the workspace and discard that text with \
-             `chan workspace forget --discard-unsaved {}`",
-            root.display()
-        ));
+        sentence.push_str(&discard_sentence(root));
+    }
+    sentence
+}
+
+/// How to let go of the unsaved text of the workspace at `root`, after a
+/// refusal's words: a forget that discards it.
+fn discard_sentence(root: &Path) -> String {
+    format!(
+        "; or, if none of it is needed, forget the workspace and discard that text with \
+         `chan workspace forget --discard-unsaved {}`",
+        root.display()
+    )
+}
+
+/// The words of a refusal of a close or a removal whose hold on the
+/// workspace's editors found text in neither its file nor its record
+/// ([`Error::UnwrittenText`](chan_library::Error::UnwrittenText)): the
+/// error's own, which say how to keep that text, and, where the caller names
+/// the workspace's `root`, how to let go of it. Another error is its own
+/// words.
+pub fn unwritten_text_sentence(error: &chan_library::Error, root: Option<&Path>) -> String {
+    let mut sentence = error.to_string();
+    if let (chan_library::Error::UnwrittenText { .. }, Some(root)) = (error, root) {
+        sentence.push_str(&discard_sentence(root));
     }
     sentence
 }
@@ -527,7 +547,9 @@ pub fn removal_refusal_sentence(error: &chan_library::Error, root: &Path) -> Opt
         chan_library::Error::Core(
             error @ chan_workspace::ChanError::UnsavedRecoveryText { .. },
         ) => Some(held_records_sentence(error, &[], Some(root))),
-        error @ chan_library::Error::UnwrittenText { .. } => Some(error.to_string()),
+        error @ chan_library::Error::UnwrittenText { .. } => {
+            Some(unwritten_text_sentence(error, Some(root)))
+        }
         _ => None,
     }
 }
@@ -553,14 +575,15 @@ pub fn unsaved_text_words(message: &str) -> &str {
 /// mounted workspace whose text reached neither its file nor its recovery
 /// record ([`Error::UnwrittenText`](chan_library::Error::UnwrittenText)),
 /// refused before the close closed anything, with the paths beside its
-/// words. Another error answers as a server fault.
-pub(crate) fn unwritten_text_refusal(error: &chan_library::Error) -> Response {
+/// words ([`unwritten_text_sentence`], naming the forget that discards the
+/// text when `root` is known). Another error answers as a server fault.
+pub(crate) fn unwritten_text_refusal(error: &chan_library::Error, root: Option<&Path>) -> Response {
     let chan_library::Error::UnwrittenText { paths } = error else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
     };
     err_code(
         StatusCode::CONFLICT,
-        error.to_string(),
+        unwritten_text_sentence(error, root),
         "unsaved_documents",
         serde_json::json!({ "paths": paths }),
     )
@@ -1347,16 +1370,32 @@ pub(super) fn restore_busy_workspace(
 ) {
     install_workspace_cell(state, cell_slot, workspace.clone(), search_aggression);
     if *state.shutdown_rx.borrow() {
-        futures::executor::block_on(async {
-            state
-                .doc_sessions
-                .close_all_at_shutdown(Some(&workspace), &state.self_writes)
-                .await;
-            state
-                .scene_sessions
-                .close_all_at_shutdown(Some(&workspace), &state.self_writes)
-                .await;
-        });
+        futures::executor::block_on(close_editors_at_shutdown(state, &workspace));
+    }
+}
+
+/// A route's close of a stopped tenant's editors, as its flushers would
+/// close them: both registries frozen and the record of every session of
+/// both kinds written before either kind is written to its file, then both
+/// kinds closed at once, a page told of text that reached neither.
+async fn close_editors_at_shutdown(state: &AppState, workspace: &Arc<Workspace>) {
+    let _frozen = EditorFreeze::new(state);
+    record_every_session(state, workspace).await;
+    let (documents, drawings) = futures::join!(
+        state
+            .doc_sessions
+            .close_all_at_shutdown(Some(workspace), &state.self_writes),
+        state
+            .scene_sessions
+            .close_all_at_shutdown(Some(workspace), &state.self_writes),
+    );
+    let lost: Vec<&String> = documents.lost.iter().chain(&drawings.lost).collect();
+    if !lost.is_empty() {
+        tracing::warn!(
+            ?lost,
+            "at a stop, text reached neither its file nor a recovery copy; its pages were told \
+             it is lost on the server"
+        );
     }
 }
 
@@ -1496,7 +1535,7 @@ pub(super) fn inject_test_watch_registration_failure(root: &Path) {
 
 /// Run `hook` inside the next fill of the workspace cell of `root`.
 #[cfg(test)]
-pub(super) fn on_test_cell_fill(root: &Path, hook: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_test_cell_fill(root: &Path, hook: impl FnOnce() + Send + 'static) {
     TEST_CELL_FILL_HOOKS
         .lock()
         .unwrap()
@@ -1573,14 +1612,50 @@ mod tests {
         .is_none());
     }
 
+    /// The words of a refusal over text in neither its file nor its record
+    /// offer only what clears it: fixing what stops the writes, saving the
+    /// text elsewhere, or a forget that discards it, which a surface that
+    /// knows the workspace's root names as the command to run. No close,
+    /// forced or not, goes past such text. A hold that does not answer says
+    /// it may be waiting on another operation, not only on the disk.
+    #[test]
+    fn unwritten_text_words_name_only_what_clears_it() {
+        let hold = chan_library::Error::UnwrittenText {
+            paths: vec!["a.md".into()],
+        };
+        let words = hold.to_string();
+        assert!(
+            words.contains("fix what stops the writes")
+                && words.contains("save that text elsewhere")
+                && !words.contains("forced"),
+            "{words}"
+        );
+        let removal =
+            removal_refusal_sentence(&hold, Path::new("/srv/notes")).expect("a refusal's words");
+        assert!(
+            removal.contains("`chan workspace forget --discard-unsaved /srv/notes`")
+                && !removal.contains("forced"),
+            "{removal}"
+        );
+        let still = chan_library::Error::EditorsStillWriting.to_string();
+        assert!(
+            still.contains("still writing, or waiting for another operation on this workspace")
+                && still.ends_with(chan_library::WORKSPACE_STILL_RELEASING),
+            "{still}"
+        );
+    }
+
     /// A removal or a close refused before it closed anything, over text that
     /// reached neither its file nor its record, answers 409
     /// `unsaved_documents` with the paths beside its words.
     #[tokio::test]
     async fn an_unwritten_text_refusal_is_a_409_naming_the_paths() {
-        let response = unwritten_text_refusal(&chan_library::Error::UnwrittenText {
-            paths: vec!["a.md".into(), "b.excalidraw".into()],
-        });
+        let response = unwritten_text_refusal(
+            &chan_library::Error::UnwrittenText {
+                paths: vec!["a.md".into(), "b.excalidraw".into()],
+            },
+            None,
+        );
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

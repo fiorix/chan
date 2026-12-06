@@ -1329,12 +1329,14 @@ impl Drop for MountAttemptSettlement<'_> {
 
 /// Persists off when the request ends after the host's detach commit
 /// without having settled its record: its caller left, or the close
-/// failed.
+/// failed. A workspace the devserver kept no record for gets an off record,
+/// with `registration_created_at` as its registration.
 struct WorkspaceOffSettlement<'a> {
     state: &'a DevserverState,
     prefix: &'a str,
     root: &'a Path,
     generation: u64,
+    registration_created_at: Option<DateTime<Utc>>,
     armed: bool,
     /// Set for a close the host answered still releasing. That close took
     /// the workspace down, so the record is turned off and saved as for any
@@ -1354,18 +1356,35 @@ impl Drop for WorkspaceOffSettlement<'_> {
                 .workspaces
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(record) = workspaces.get_mut(self.prefix) else {
-                return;
-            };
-            // A newer intent owns its own settlement, and a refused close
-            // leaves the tenant mounted with its desired-on state intact.
-            if record.generation != self.generation
-                || record.root.as_path() != self.root
-                || self.state.host.is_canonical_root_mounted(self.root)
-            {
+            // A refused close leaves the tenant mounted with its desired-on
+            // state intact.
+            if self.state.host.is_canonical_root_mounted(self.root) {
                 return;
             }
-            record.turn_off();
+            match workspaces.get_mut(self.prefix) {
+                // A newer intent owns its own settlement.
+                Some(record)
+                    if record.generation != self.generation
+                        || record.root.as_path() != self.root =>
+                {
+                    return;
+                }
+                Some(record) => {
+                    record.turn_off();
+                }
+                None => {
+                    workspaces.insert(
+                        self.prefix.to_string(),
+                        WorkspaceRecord::prepared(
+                            self.root.to_path_buf(),
+                            self.prefix.to_string(),
+                            false,
+                            1,
+                            self.registration_created_at,
+                        ),
+                    );
+                }
+            }
         }
         if !self.keep_row {
             self.state.host.clear_canonical_root_lifecycle(self.root);
@@ -1969,6 +1988,13 @@ impl DevserverState {
     /// answers the same retry while a mount attempt holds its prefix lock.
     /// The attempt may still publish a tenant; it closes that mount when it settles if the record still reads off.
     ///
+    /// With no attempt running, an off closes whatever is mounted at the
+    /// prefix before it turns the record off, a mount an attempt published
+    /// after the record was read included: an off whose close refuses, over
+    /// live terminals or over text no write keeps, or whose hold on the
+    /// editors does not answer, leaves the record as it was, with its tenant
+    /// mounted.
+    ///
     /// Where the registry holds a second row for the directory the row at
     /// `prefix` resolves into, an `on` mounts that directory under the row
     /// the registration answers, at that row's own prefix
@@ -2014,36 +2040,7 @@ impl DevserverState {
             if phase != MountPhase::Mounted && self.is_left_by_a_dropped_row(&root) {
                 return Ok(SetWorkspaceOnResult::Updated(None));
             }
-            // The newer off intent supersedes a pending attempt's record.
-            // A mounted row runs the existing terminal-refusal guard first.
-            if phase == MountPhase::Mounted {
-                let mut settlement = WorkspaceOffSettlement {
-                    state: self,
-                    prefix,
-                    root: &root,
-                    generation,
-                    armed: true,
-                    keep_row: false,
-                };
-                match self.host.close_workspace(prefix, force).await {
-                    Ok(
-                        WorkspaceLifecycleOutcome::Completed | WorkspaceLifecycleOutcome::NotFound,
-                    ) => {}
-                    Ok(WorkspaceLifecycleOutcome::Refused { active_terminals }) => {
-                        settlement.armed = false;
-                        return Ok(SetWorkspaceOnResult::Refused { active_terminals });
-                    }
-                    Err(error) => {
-                        settlement.keep_row = matches!(
-                            error,
-                            Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen)
-                        );
-                        return Err(error);
-                    }
-                }
-                settlement.armed = false;
-            }
-            {
+            let turn_off_record = || {
                 let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
                 match workspaces.get_mut(prefix) {
                     Some(record)
@@ -2065,29 +2062,47 @@ impl DevserverState {
                         );
                     }
                 }
-            }
+            };
+            // The newer off intent supersedes a pending attempt's record: the
+            // attempt can still publish a tenant, so the off intent is saved
+            // and the caller retries after the attempt settles.
             let attempt_running =
                 phase != MountPhase::Mounted && self.mount_attempt_locks.try_lock(prefix).is_none();
             if attempt_running {
-                // The attempt can still publish a tenant. Save the off intent
-                // and let the caller retry after the attempt settles.
+                turn_off_record();
                 self.persist_state();
                 return Err(Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen));
             }
-            if phase != MountPhase::Mounted {
-                match self.host.close_workspace(prefix, force).await {
-                    Err(error) => {
-                        self.persist_state();
-                        return Err(error);
-                    }
-                    Ok(
-                        WorkspaceLifecycleOutcome::Completed | WorkspaceLifecycleOutcome::NotFound,
-                    ) => {}
-                    Ok(WorkspaceLifecycleOutcome::Refused { active_terminals }) => {
-                        return Ok(SetWorkspaceOnResult::Refused { active_terminals });
-                    }
+            // Whatever is mounted at the prefix is closed before the row is
+            // turned off, a mount an attempt published since the phase was
+            // read among it: a close that refuses, over live terminals or
+            // over text no write keeps, or that cannot hold the editors,
+            // leaves the row as it was with its tenant mounted.
+            let mut settlement = WorkspaceOffSettlement {
+                state: self,
+                prefix,
+                root: &root,
+                generation,
+                registration_created_at,
+                armed: true,
+                keep_row: false,
+            };
+            match self.host.close_workspace(prefix, force).await {
+                Ok(WorkspaceLifecycleOutcome::Completed | WorkspaceLifecycleOutcome::NotFound) => {}
+                Ok(WorkspaceLifecycleOutcome::Refused { active_terminals }) => {
+                    settlement.armed = false;
+                    return Ok(SetWorkspaceOnResult::Refused { active_terminals });
+                }
+                Err(error) => {
+                    settlement.keep_row = matches!(
+                        error,
+                        Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen)
+                    );
+                    return Err(error);
                 }
             }
+            settlement.armed = false;
+            turn_off_record();
             // A teardown that an earlier off of this root left running still
             // holds the workspace. The record is off and saved either way;
             // the answer is that off's, over the row it left.
@@ -4504,7 +4519,10 @@ async fn handle_forget(
             let root = state.forgettable_at(&prefix).map(|(root, _, _)| root);
             crate::routes::held_records_refusal(&error, &[], root.as_deref())
         }
-        Err(error @ Error::UnwrittenText { .. }) => crate::routes::unwritten_text_refusal(&error),
+        Err(error @ Error::UnwrittenText { .. }) => {
+            let root = state.forgettable_at(&prefix).map(|(root, _, _)| root);
+            crate::routes::unwritten_text_refusal(&error, root.as_deref())
+        }
         Err(Error::EditorsStillWriting) => crate::error::editors_still_writing(),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -4535,9 +4553,10 @@ async fn handle_forget(
 /// which stays mounted until a later turn-off or forget closes it. Before it
 /// closes anything, a turn-off holds the workspace's editors: while a
 /// session's text reached neither its file nor its record it answers 409
-/// `unsaved_documents` with the paths, the workspace mounted, unless
-/// `force`; a hold that does not answer within its bound answers 503 with
-/// words that say editing resumes when the disk answers.
+/// `unsaved_documents` with the paths, the workspace mounted, whether or
+/// not the request sets `force`, which closes over live terminals alone; a
+/// hold that does not answer within its bound answers 503 with words that
+/// say editing resumes when the hold ends.
 async fn handle_set_workspace_on(
     State(state): State<Arc<DevserverState>>,
     AxumPath(captured): AxumPath<String>,
@@ -4575,7 +4594,10 @@ async fn handle_set_workspace_on(
         Err(Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen)) => {
             crate::error::workspace_still_releasing()
         }
-        Err(error @ Error::UnwrittenText { .. }) => crate::routes::unwritten_text_refusal(&error),
+        Err(error @ Error::UnwrittenText { .. }) => {
+            let root = state.forgettable_at(&prefix).map(|(root, _, _)| root);
+            crate::routes::unwritten_text_refusal(&error, root.as_deref())
+        }
         Err(Error::EditorsStillWriting) => crate::error::editors_still_writing(),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -6489,6 +6511,18 @@ mod tests {
         Box::new(hold)
     }
 
+    /// Whether a push made at one of a close's record writes was refused:
+    /// as during a reset while the editors are frozen, or, at a record
+    /// write the tenant's reconciler makes of the session after its close,
+    /// a late reconcile of the close's own file write, as a push to a
+    /// closed session. Either way nothing is taken.
+    fn refused_by_a_close(pushed: &Result<(), crate::doc_sessions::PushError>) -> bool {
+        matches!(
+            pushed,
+            Err(crate::doc_sessions::PushError::Resetting | crate::doc_sessions::PushError::Closed)
+        )
+    }
+
     /// A push of `text` at the end of the session's text, on the version it
     /// holds now, so a push that is taken is applied, not answered stale.
     fn push_at_end(
@@ -6522,7 +6556,7 @@ mod tests {
         drop(workspace);
         let session = Arc::clone(attachment.session());
         let mut earlier = Some(editors_held(&state).await);
-        let removing = {
+        let removing = || {
             let host = Arc::clone(&host);
             let root = root.path().to_path_buf();
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
@@ -6542,9 +6576,7 @@ mod tests {
             "fixture: no record write after the first"
         );
         assert!(
-            pushes
-                .iter()
-                .all(|pushed| matches!(pushed, Err(crate::doc_sessions::PushError::Resetting))),
+            pushes.iter().all(refused_by_a_close),
             "a push after the earlier hold ended was taken: {pushes:?}, removal {removed:?}"
         );
         assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
@@ -6571,7 +6603,7 @@ mod tests {
         attachment.session().persist_recovery(&workspace).await;
         drop(workspace);
         let session = Arc::clone(attachment.session());
-        let removing = {
+        let removing = || {
             let host = Arc::clone(&host);
             let root = root.path().to_path_buf();
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
@@ -6583,9 +6615,7 @@ mod tests {
         .await;
         assert!(pushes.len() >= 2, "fixture: the removal wrote {pushes:?}");
         assert!(
-            pushes
-                .iter()
-                .all(|pushed| matches!(pushed, Err(crate::doc_sessions::PushError::Resetting))),
+            pushes.iter().all(refused_by_a_close),
             "a push during the removal was taken: {pushes:?}, removal {removed:?}"
         );
         assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
@@ -6596,9 +6626,10 @@ mod tests {
     }
 
     /// An Everything reset that ends, refused, while a removal waits to hold
-    /// the editors thaws none of the removal's: the removal's hold begins
-    /// behind the reset's hold of the workspace cell, the reset drops its
-    /// freeze as it ends, and every push from then through the removal is
+    /// the editors thaws none of the removal's: the removal's hold takes its
+    /// share of the freeze behind the reset's hold of the workspace cell, the
+    /// reset drops its own share as it ends, and a push made once the reset
+    /// has ended, while the removal's hold writes the record it holds, is
     /// refused.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6627,7 +6658,6 @@ mod tests {
         let _other_frames = other.take_frames();
         other.push(0, None, doc_edit(4, "Z")).expect("dirty other");
         drop(workspace);
-        let session = Arc::clone(attachment.session());
         let mode = |dir: &Path, mode| {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode")
         };
@@ -6660,46 +6690,54 @@ mod tests {
         within("the reset's close", at_close)
             .await
             .expect("the reset reached its close");
+        // The refused reset fills the cell again after its own record
+        // writes, so the next record write of the note is the removal's.
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release_record, record_released) = tokio::sync::oneshot::channel();
+        let gated = Arc::clone(attachment.session());
+        crate::routes::on_test_cell_fill(&state.workspace_root, move || {
+            gated.test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered,
+                release: record_released,
+            });
+        });
         let removing = {
             let host = Arc::clone(&host);
             let root = root.path().to_path_buf();
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
-        // The removal's hold has begun and waits behind the reset's hold of
-        // the cell.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        release_close.send(()).expect("release the reset's close");
-        let mut pushes = Vec::new();
-        let mut restored = false;
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |_| {
-            if !resetting.is_finished() {
-                return;
+        // The removal's hold has taken its share beside the reset's and waits
+        // behind the reset's hold of the cell.
+        within("the removal's share of the freeze", async {
+            while state.doc_sessions.freezes().holders() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            if !restored {
-                mode(&sub, 0o755);
-                restored = true;
-            }
-            pushes.push(push_at_end(&attachment, "Y"));
         })
         .await;
+        release_close.send(()).expect("release the reset's close");
+        within("the removal's first record write", at_record)
+            .await
+            .expect("the hold's record write");
         mode(&sub, 0o755);
         let reset = within("the reset's answer", resetting)
             .await
             .expect("reset task");
+        let pushed = push_at_end(&attachment, "Y");
+        release_record
+            .send(())
+            .expect("release the hold's record write");
+        let removed = within("the removal's answer", removing)
+            .await
+            .expect("removal task");
         assert_eq!(
             reset,
             StatusCode::CONFLICT,
             "fixture: the reset was refused"
         );
         assert!(
-            !pushes.is_empty(),
-            "fixture: no record write after the reset"
-        );
-        assert!(
-            pushes
-                .iter()
-                .all(|pushed| matches!(pushed, Err(crate::doc_sessions::PushError::Resetting))),
-            "a push after the reset ended was taken: {pushes:?}, removal {removed:?}"
+            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            "a push after the reset ended, inside the removal's hold, answered {pushed:?}; \
+             removal {removed:?}"
         );
     }
 
@@ -6724,7 +6762,7 @@ mod tests {
         attachment.session().persist_recovery(&workspace).await;
         drop(workspace);
         let session = Arc::clone(attachment.session());
-        let closing = {
+        let closing = || {
             let host = Arc::clone(&host);
             let root = root.path().to_path_buf();
             tokio::spawn(async move { host.close_workspace_for_root(&root, false).await })
@@ -6736,9 +6774,7 @@ mod tests {
         .await;
         assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
         assert!(
-            pushes
-                .iter()
-                .all(|pushed| matches!(pushed, Err(crate::doc_sessions::PushError::Resetting))),
+            pushes.iter().all(refused_by_a_close),
             "a push during the turn-off was taken: {pushes:?}, close {closed:?}"
         );
         assert_eq!(closed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
@@ -7018,15 +7054,6 @@ mod tests {
             .collect()
     }
 
-    /// Whether a page that heard `heard` was told its text is lost on the
-    /// server before it heard `closed`.
-    #[cfg(unix)]
-    fn told_lost_then_closed(heard: &[String]) -> bool {
-        let lost = heard.iter().position(|said| said.contains("is lost"));
-        let closed = heard.iter().position(|said| said == "closed");
-        matches!((lost, closed), (Some(lost), Some(closed)) if lost < closed)
-    }
-
     /// A text a document holds in neither its file nor its record, with both
     /// writes failing, and a mounted workspace with that session, set up for
     /// a close that cannot keep the text.
@@ -7098,57 +7125,6 @@ mod tests {
         }
     }
 
-    /// A forced turn-off goes ahead over text that reached neither its file
-    /// nor its record, and tells the page so before the session's end: the
-    /// text is lost on the server, and the page still holds it.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_forced_turn_off_tells_the_page_its_text_is_lost_before_the_close() {
-        let mut fixture = Unwritable::new("/forced-off").await;
-        let closed = within(
-            "the forced turn-off",
-            fixture
-                .host
-                .close_workspace_for_root(fixture.root.path(), true),
-        )
-        .await;
-        fixture.writable_again();
-        if fixture.privileged {
-            eprintln!("SKIPPED: this process writes into a 0o555 directory");
-            return;
-        }
-        let heard = heard_errors_and_closed(&mut fixture.frames);
-        assert_eq!(closed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
-        assert!(
-            told_lost_then_closed(&heard),
-            "the page heard {heard:?} from a forced turn-off over text in neither file nor record"
-        );
-        drop(fixture.attachment);
-    }
-
-    /// A shutdown cannot refuse: it writes what it can and tells the page of
-    /// text that reached neither its file nor its record before the
-    /// session's end, so the page knows the server lost it.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shutdown_tells_the_page_its_text_is_lost_before_the_close() {
-        let mut fixture = Unwritable::new("/shutdown-lost").await;
-        within("the shutdown", fixture.host.shutdown_all())
-            .await
-            .expect("shutdown");
-        fixture.writable_again();
-        if fixture.privileged {
-            eprintln!("SKIPPED: this process writes into a 0o555 directory");
-            return;
-        }
-        let heard = heard_errors_and_closed(&mut fixture.frames);
-        assert!(
-            told_lost_then_closed(&heard),
-            "the page heard {heard:?} from a shutdown over text in neither file nor record"
-        );
-        drop(fixture.attachment);
-    }
-
     /// A removal that discards the unsaved text still holds the editors and
     /// writes what it can, but does not refuse over text that reached
     /// neither its file nor its record: it goes ahead and the wipe discards.
@@ -7180,8 +7156,9 @@ mod tests {
 
     /// A removal's hold records every drawing before it writes any
     /// document's file, as it records every document: a document write that
-    /// stalls keeps no drawing's change from its record. Looked at each of
-    /// the document's record writes while the hold runs.
+    /// stalls keeps no drawing's change from its record. Looked at the
+    /// hold's first write of the document's file, with the hold's record
+    /// write of the drawing held a while first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_removals_hold_records_every_drawing_before_it_writes_a_document() {
         let _env = chan_home_env_read();
@@ -7192,10 +7169,6 @@ mod tests {
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds").await;
         let workspace = state.try_workspace().expect("live workspace");
-        let scene_record = workspace
-            .paths()
-            .editor_sessions
-            .join("v1/scenes/board.excalidraw.json");
         let mut attachment = state
             .doc_sessions
             .attach(&workspace, "note.md", "window-1", None)
@@ -7220,27 +7193,85 @@ mod tests {
             )
             .expect("change");
         drop(workspace);
-        let session = Arc::clone(attachment.session());
-        let removing = {
-            let host = Arc::clone(&host);
-            let root = root.path().to_path_buf();
-            tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
-        };
-        let key = root.path().canonicalize().expect("canonical root");
-        let mut seen = Vec::new();
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |_| {
-            if host.is_canonical_root_mounted(&key) {
-                let written = std::fs::read_to_string(root.path().join("note.md"))
-                    .is_ok_and(|text| text != "one");
-                seen.push((written, scene_record.is_file()));
-            }
-        })
-        .await;
-        assert!(!seen.is_empty(), "fixture: the hold wrote no record");
+        let frozen =
+            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let (out_of_order, removed) =
+            crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+                attachment.session(),
+                canvas.session(),
+                frozen,
+                || {
+                    let host = Arc::clone(&host);
+                    let root = root.path().to_path_buf();
+                    tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
+                },
+            )
+            .await;
         assert!(
-            seen.iter().all(|(written, recorded)| !written || *recorded),
-            "(document written, drawing recorded) at each of the hold's document record \
-             writes: {seen:?}; removal {removed:?}"
+            !out_of_order,
+            "the hold wrote the document's file before the drawing's record; removal {removed:?}"
+        );
+        assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
+    }
+
+    /// A shutdown records every drawing before it writes any document's
+    /// file, as a removal's hold does: the document flusher's close does not
+    /// write its files before the drawing flusher's records are written, so a
+    /// document write that stalls at a shutdown keeps no drawing's change
+    /// from its record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shutdown_records_every_drawing_before_it_writes_a_document() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "one").expect("seed note");
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds-down").await;
+        let workspace = state.try_workspace().expect("live workspace");
+        let mut attachment = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach note");
+        let _frames = attachment.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "board.excalidraw", "window-1")
+            .await
+            .expect("attach drawing");
+        let _canvas_frames = canvas.take_frames();
+        attachment.push(0, None, doc_edit(3, "Y")).expect("edit");
+        canvas
+            .push(
+                vec![serde_json::json!({
+                    "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                    "index": "a1", "isDeleted": false,
+                })],
+                None,
+                None,
+            )
+            .expect("change");
+        drop(workspace);
+        let frozen =
+            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let (out_of_order, down) = crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+            attachment.session(),
+            canvas.session(),
+            frozen,
+            || {
+                let host = Arc::clone(&host);
+                tokio::spawn(async move { host.shutdown_all().await })
+            },
+        )
+        .await;
+        assert!(
+            !out_of_order,
+            "the shutdown wrote the document's file before the drawing's record; {down:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.md")).expect("read note"),
+            "oneY"
         );
     }
 
@@ -7388,6 +7419,669 @@ mod tests {
             (pushed_while_held.is_err(), mounted, resumed),
             (true, true, true),
             "(a push refused while held, mounted, editing resumed after)"
+        );
+    }
+
+    /// A tenant builder that hands the test the state of each workspace
+    /// tenant it builds, for a test that mounts one root more than once.
+    struct EveryStateBuilder {
+        states: tokio::sync::mpsc::UnboundedSender<Arc<crate::state::AppState>>,
+    }
+
+    #[async_trait::async_trait]
+    impl chan_library::TenantBuilder for EveryStateBuilder {
+        async fn build_workspace(
+            &self,
+            library: Library,
+            workspace: Arc<chan_workspace::Workspace>,
+            config: &ServeConfig,
+            desktop: crate::DesktopBridge,
+            unserve: chan_library::UnserveMode,
+            control_identity: Option<String>,
+        ) -> Result<chan_library::TenantArtifacts, Error> {
+            let artifacts = crate::build_app(
+                library,
+                workspace,
+                config,
+                desktop,
+                unserve,
+                control_identity,
+            )
+            .await?;
+            let _ = self.states.send(artifacts.state.clone());
+            Ok(crate::into_tenant_artifacts(artifacts))
+        }
+
+        async fn build_terminal(
+            &self,
+            _library: Library,
+            _config: &ServeConfig,
+            _desktop: crate::DesktopBridge,
+            _unserve: chan_library::UnserveMode,
+            _options: chan_library::TerminalTenantOptions,
+            _control_identity: Option<String>,
+        ) -> Result<chan_library::TenantArtifacts, Error> {
+            Err(Error::Config(
+                "this builder builds workspace tenants only".into(),
+            ))
+        }
+    }
+
+    /// A live terminal in `state`'s tenant, running until it is dropped.
+    fn live_terminal(state: &crate::state::AppState) -> impl Sized {
+        state
+            .terminal_sessions
+            .create(chan_library::terminal_sessions::CreateOptions {
+                size: portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: Some(if cfg!(windows) {
+                    "ping -n 86397 127.0.0.1".into()
+                } else {
+                    "exec sleep 86397".into()
+                }),
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("spawn a live terminal")
+    }
+
+    /// A close by prefix acts only on the mount whose editors it held. Here
+    /// its hold returns and the close is not resumed until another close has
+    /// taken that mount down and an open has published a new one at the
+    /// prefix, whose text then reaches neither its file nor its record. The
+    /// first close answers as for a mount that is gone and leaves the new
+    /// one mounted, with its text live.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_by_prefix_leaves_a_mount_published_at_its_prefix_after_its_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let library = Library::open_at(config.path().join("config.toml")).expect("library");
+        library
+            .register_workspace(root.path())
+            .expect("register workspace");
+        let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(WorkspaceHost::new(
+            library,
+            Arc::new(EveryStateBuilder { states: states_tx }),
+        ));
+        let mount = || {
+            host.open_registered_workspace(
+                root.path(),
+                tenant_config("127.0.0.1:0".parse().unwrap(), "/again"),
+            )
+        };
+        within("the first mount", mount())
+            .await
+            .expect("mount the first time");
+        let first = within("the first tenant's state", states.recv())
+            .await
+            .expect("the first tenant's state");
+        let workspace = first.try_workspace().expect("live workspace");
+        let mut held = first
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach the first mount's note");
+        let _held_frames = held.take_frames();
+        drop(workspace);
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        held.session()
+            .test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        // The first close holds the first mount's editors, then is left
+        // unpolled: its hold ends on its own thread, and the close resumes
+        // only when the test awaits it again.
+        let mut first_close = Box::pin(host.close_workspace("/again", false));
+        tokio::select! {
+            closed = &mut first_close => {
+                panic!("fixture: the first close answered {closed:?} before its hold wrote")
+            }
+            entered = at_record => entered.expect("the first close's hold wrote the record"),
+            () = tokio::time::sleep(STEP_BOUND) => panic!("the first close never held the editors"),
+        }
+        release.send(()).expect("release the hold's record write");
+        drop(held);
+        let second_close = within("the second close", host.close_workspace("/again", false)).await;
+        assert_eq!(
+            second_close.ok(),
+            Some(WorkspaceLifecycleOutcome::Completed),
+            "fixture: another close took the first mount down"
+        );
+        within("the second mount", mount())
+            .await
+            .expect("mount the second time");
+        let second = within("the second tenant's state", states.recv())
+            .await
+            .expect("the second tenant's state");
+        let workspace = second.try_workspace().expect("live workspace");
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&records).expect("records");
+        let mut attachment = second
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach the second mount's note");
+        let _frames = attachment.take_frames();
+        drop(workspace);
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode")
+        };
+        mode(root.path(), 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        attachment
+            .push(0, None, doc_edit(5, " new mount only copy"))
+            .expect("the second mount takes the edit");
+
+        let closed = within("the first close's answer", first_close).await;
+        let mounted = host.is_root_mounted(root.path());
+        let kept = second
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
+        mode(root.path(), 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert_eq!(
+            (closed.ok(), mounted, kept.as_deref()),
+            (
+                Some(WorkspaceLifecycleOutcome::NotFound),
+                true,
+                Some("hello new mount only copy")
+            ),
+            "(the first close's answer, the second mount mounted, its text)"
+        );
+        drop(attachment);
+    }
+
+    /// A removal holds its hold on the editors through its detach: a push
+    /// made while the removal takes the mount out of the host is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_still_holds_the_editors_at_its_detach() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/detach").await;
+        let workspace = state.try_workspace().expect("live workspace");
+        let mut attachment = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach document");
+        let _frames = attachment.take_frames();
+        drop(workspace);
+        let attachment = Arc::new(attachment);
+        let pushed = Arc::new(Mutex::new(None));
+        {
+            let attachment = Arc::clone(&attachment);
+            let pushed = Arc::clone(&pushed);
+            host.test_on_next_detach(move || {
+                *pushed.lock().unwrap() = Some(push_at_end(&attachment, "Y"));
+            });
+        }
+        let removed = within(
+            "the removal",
+            host.remove_workspace_for_root(root.path(), false),
+        )
+        .await;
+        let pushed = pushed.lock().unwrap().take();
+        assert!(
+            matches!(pushed, Some(Err(crate::doc_sessions::PushError::Resetting))),
+            "a push at the removal's detach answered {pushed:?}; removal {removed:?}"
+        );
+        assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
+    }
+
+    /// A turn-off forced past live terminals still refuses over text that
+    /// reached neither its file nor its record: `force` closes over live
+    /// terminals alone. The unforced off refuses on the terminals first and
+    /// holds nothing; its forced retry meets the text refusal, with the
+    /// workspace mounted, the text in its session and no `closed` heard.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_off_forced_past_live_terminals_still_refuses_over_unkept_text() {
+        let mut fixture = Unwritable::new("/forced-off").await;
+        let _terminal = live_terminal(&fixture._state);
+        let unforced = within(
+            "the turn-off",
+            fixture
+                .host
+                .close_workspace_for_root(fixture.root.path(), false),
+        )
+        .await;
+        let forced = within(
+            "the forced turn-off",
+            fixture
+                .host
+                .close_workspace_for_root(fixture.root.path(), true),
+        )
+        .await;
+        let mounted = fixture.host.is_root_mounted(fixture.root.path());
+        let held = fixture
+            ._state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
+        fixture.writable_again();
+        if fixture.privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        let heard = heard_errors_and_closed(&mut fixture.frames);
+        assert_eq!(
+            unforced.ok(),
+            Some(WorkspaceLifecycleOutcome::Refused {
+                active_terminals: 1
+            }),
+            "the unforced turn-off"
+        );
+        assert!(
+            matches!(&forced, Err(Error::UnwrittenText { paths }) if paths == &["note.md"]),
+            "the forced turn-off answered {forced:?}"
+        );
+        assert_eq!(
+            (
+                mounted,
+                held.as_deref(),
+                heard.iter().any(|said| said == "closed")
+            ),
+            (true, Some("hello unkept"), false),
+            "(mounted, the session's text, closed heard) after the forced turn-off"
+        );
+        drop(fixture.attachment);
+    }
+
+    /// An off of a row not read as mounted closes whatever the host mounted
+    /// at its prefix before it turns the row off: a close that refuses, here
+    /// over a live terminal, leaves the row on with its tenant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_off_of_a_row_not_read_mounted_leaves_it_on_when_its_close_refuses() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().expect("home");
+        let root = tempfile::tempdir().expect("workspace");
+        let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let state = test_state_with_builder(
+            home.path(),
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(EveryStateBuilder { states: states_tx }),
+        );
+        let row = state
+            .host
+            .library()
+            .register_workspace(root.path())
+            .expect("register");
+        let prefix = registered_workspace_prefix(&row.root_path).expect("prefix");
+        state.workspaces.lock().unwrap().insert(
+            prefix.clone(),
+            WorkspaceRecord::prepared(
+                row.root_path.clone(),
+                prefix.clone(),
+                true,
+                1,
+                Some(row.created_at),
+            ),
+        );
+        // The mount an attempt published once the off had read the row.
+        within(
+            "the mount",
+            state.host.open_registered_workspace(
+                root.path(),
+                tenant_config("127.0.0.1:0".parse().unwrap(), &prefix),
+            ),
+        )
+        .await
+        .expect("mount");
+        let tenant = within("the tenant's state", states.recv())
+            .await
+            .expect("the tenant's state");
+        let _terminal = live_terminal(&tenant);
+        let off = within("the off", state.set_workspace_on(&prefix, false, false)).await;
+        assert!(
+            matches!(
+                off,
+                Ok(SetWorkspaceOnResult::Refused {
+                    active_terminals: 1
+                })
+            ),
+            "fixture: the off's close refused over the terminal"
+        );
+        assert_eq!(
+            (
+                record_intent(&state, &prefix),
+                state.host.is_root_mounted(root.path())
+            ),
+            (Some((DesiredMount::On, MountPhase::Starting)), true),
+            "(the row, mounted) after an off whose close refused"
+        );
+    }
+
+    /// A served host's socket to a mounted tenant's editors, for the tests
+    /// that read what a page hears.
+    type EditorSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Serve `host`'s routes on a loopback port.
+    async fn serve_host(host: &Arc<WorkspaceHost>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let app = Arc::clone(host).router();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (address, server)
+    }
+
+    /// Dial the `kind` socket (`doc` or `scene`) of the tenant at `prefix`
+    /// for `path`, as a page does, and read up to its snapshot.
+    async fn dial_editor(
+        address: SocketAddr,
+        state: &crate::state::AppState,
+        prefix: &str,
+        kind: &str,
+        path: &str,
+    ) -> EditorSocket {
+        use futures::StreamExt;
+        let token = state.token.clone().unwrap_or_default();
+        let url = format!("ws://{address}{prefix}/api/{kind}/ws?path={path}&w=window-1&t={token}");
+        let (mut socket, _) = within("the dial", tokio_tungstenite::connect_async(url))
+            .await
+            .expect("dial the editor socket");
+        loop {
+            match within("the snapshot", socket.next()).await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+                    if frame["type"] == "snapshot" {
+                        return socket;
+                    }
+                }
+                other => panic!("the socket ended before its snapshot: {other:?}"),
+            }
+        }
+    }
+
+    async fn send_frame(socket: &mut EditorSocket, frame: serde_json::Value) {
+        use futures::SinkExt;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                frame.to_string(),
+            ))
+            .await
+            .expect("send a frame");
+    }
+
+    /// Wait until `holds` reads true of the tenant, as a pushed edit lands.
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        within(what, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    /// What a page heard on its socket until the socket ended, in order:
+    /// a flush frame's error words, `closed`, the type of any other frame,
+    /// then `close CODE`.
+    async fn heard_to_the_end(socket: &mut EditorSocket) -> Vec<String> {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        let mut heard = Vec::new();
+        loop {
+            match within("the socket's end", socket.next()).await {
+                Some(Ok(Sent::Text(text))) => {
+                    let frame: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+                    heard.push(match (frame["type"].as_str(), frame["error"].as_str()) {
+                        (Some("flush"), Some(error)) => error.to_string(),
+                        (Some(kind), _) => kind.to_string(),
+                        _ => text.to_string(),
+                    });
+                }
+                Some(Ok(Sent::Close(frame))) => {
+                    heard.push(format!(
+                        "close {}",
+                        frame.map(|f| u16::from(f.code)).unwrap_or_default()
+                    ));
+                    return heard;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => {
+                    heard.push("end".into());
+                    return heard;
+                }
+            }
+        }
+    }
+
+    /// Whether a page that heard `heard` was told its text is lost on the
+    /// server, then `closed`, and only then saw its socket close.
+    #[cfg(unix)]
+    fn told_lost_then_closed_then_the_close(heard: &[String]) -> bool {
+        let lost = heard.iter().position(|said| said.contains("is lost"));
+        let closed = heard.iter().position(|said| said == "closed");
+        let close = heard.iter().position(|said| said.starts_with("close "));
+        matches!((lost, closed, close), (Some(lost), Some(closed), Some(close))
+            if lost < closed && closed + 1 == close && close + 1 == heard.len())
+    }
+
+    /// A page whose text reached neither its file nor its record hears that
+    /// the text is lost on the server, then `closed`, before its socket
+    /// closes, at a shutdown and at a removal that discards the text: the
+    /// socket forwards its session's last frames before the transport close.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_hears_its_lost_text_and_closed_before_its_socket_closes() {
+        use std::os::unix::fs::PermissionsExt;
+        for discard in [false, true] {
+            let _env = chan_home_env_read();
+            let config = tempfile::tempdir().expect("config");
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+            let (host, state) = mounted_with_state(config.path(), root.path(), "/heard").await;
+            let records = state
+                .try_workspace()
+                .expect("live workspace")
+                .paths()
+                .editor_sessions
+                .join("v1/documents");
+            std::fs::create_dir_all(&records).expect("records");
+            let (address, server) = serve_host(&host).await;
+            let mut socket = dial_editor(address, &state, "/heard", "doc", "note.md").await;
+            for dir in [root.path(), records.as_path()] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+                    .expect("mode");
+            }
+            let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
+                || std::fs::write(records.join("probe"), b"").is_ok();
+            send_frame(
+                &mut socket,
+                serde_json::json!({
+                    "type": "push", "version": 0,
+                    "updates": [{"clientID": "c1", "changes": [5, [0, " unkept"]]}],
+                }),
+            )
+            .await;
+            until("the pushed edit", || {
+                state
+                    .doc_sessions
+                    .get("note.md")
+                    .is_some_and(|session| session.http_read_view().content == "hello unkept")
+            })
+            .await;
+            if discard {
+                let removed = within(
+                    "the removal that discards",
+                    host.remove_workspace_for_root_with(
+                        root.path(),
+                        false,
+                        chan_workspace::UnsavedText::Discard,
+                    ),
+                )
+                .await;
+                assert!(
+                    privileged || removed.is_ok(),
+                    "fixture: the removal answered {removed:?}"
+                );
+            } else {
+                within("the shutdown", host.shutdown_all())
+                    .await
+                    .expect("shutdown");
+            }
+            let heard = heard_to_the_end(&mut socket).await;
+            for dir in [root.path(), records.as_path()] {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+            }
+            server.abort();
+            if privileged {
+                eprintln!("SKIPPED: this process writes into a 0o555 directory");
+                return;
+            }
+            assert!(
+                told_lost_then_closed_then_the_close(&heard),
+                "the page heard {heard:?} from a {} over text in neither file nor record",
+                if discard {
+                    "removal that discards"
+                } else {
+                    "shutdown"
+                }
+            );
+        }
+    }
+
+    /// The drawing twin: a page whose drawing reached neither its file nor
+    /// its record hears that it is lost on the server, then `closed`, before
+    /// its socket closes at a shutdown.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_hears_its_lost_drawing_and_closed_before_its_socket_closes() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/drawn").await;
+        let records = state
+            .try_workspace()
+            .expect("live workspace")
+            .paths()
+            .editor_sessions
+            .join("v1/scenes");
+        std::fs::create_dir_all(&records).expect("records");
+        let (address, server) = serve_host(&host).await;
+        let mut socket = dial_editor(address, &state, "/drawn", "scene", "board.excalidraw").await;
+        for dir in [root.path(), records.as_path()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("mode");
+        }
+        let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        send_frame(
+            &mut socket,
+            serde_json::json!({
+                "type": "push",
+                "elements": [{
+                    "id": "unkept", "type": "rectangle", "version": 1, "versionNonce": 1,
+                    "index": "a1", "isDeleted": false,
+                }],
+            }),
+        )
+        .await;
+        until("the pushed change", || {
+            state
+                .scene_sessions
+                .get("board.excalidraw")
+                .is_some_and(|session| session.http_read_view().content.contains("\"unkept\""))
+        })
+        .await;
+        within("the shutdown", host.shutdown_all())
+            .await
+            .expect("shutdown");
+        let heard = heard_to_the_end(&mut socket).await;
+        for dir in [root.path(), records.as_path()] {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        server.abort();
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            told_lost_then_closed_then_the_close(&heard),
+            "the page heard {heard:?} from a shutdown over a drawing in neither file nor record"
+        );
+    }
+
+    /// A socket whose session's close has not reached it by the end of its
+    /// grace, here because the shutdown's close waits for a held cell, tells
+    /// its page that the server could not say its text is kept, then closes
+    /// as the server shuts down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_socket_whose_close_does_not_come_within_its_grace_says_its_text_may_be_lost() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/graced").await;
+        crate::routes::test_set_editor_socket_grace(
+            &state.workspace_root,
+            Duration::from_millis(300),
+        );
+        let (address, server) = serve_host(&host).await;
+        let mut socket = dial_editor(address, &state, "/graced", "doc", "note.md").await;
+        send_frame(
+            &mut socket,
+            serde_json::json!({
+                "type": "push", "version": 0,
+                "updates": [{"clientID": "c1", "changes": [5, [0, " unconfirmed"]]}],
+            }),
+        )
+        .await;
+        until("the pushed edit", || {
+            state
+                .doc_sessions
+                .get("note.md")
+                .is_some_and(|session| session.http_read_view().content == "hello unconfirmed")
+        })
+        .await;
+        let hold = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let down = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.shutdown_all().await })
+        };
+        let heard = heard_to_the_end(&mut socket).await;
+        drop(hold);
+        within("the shutdown", down)
+            .await
+            .expect("shutdown task")
+            .expect("shutdown");
+        server.abort();
+        let warned = heard.iter().position(|said| said.contains("may be lost"));
+        assert!(
+            matches!(warned, Some(at) if heard.get(at + 1).map(String::as_str) == Some("close 1001")),
+            "the page heard {heard:?} from a socket whose close did not come within its grace"
         );
     }
 
@@ -15960,6 +16654,7 @@ mod tests {
             prefix: &prefix,
             root: &stored,
             generation,
+            registration_created_at: None,
             armed: true,
             keep_row: false,
         });

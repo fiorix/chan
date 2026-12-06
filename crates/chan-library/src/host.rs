@@ -432,7 +432,7 @@ pub struct WorkspaceHost {
     open_attempt_probe: std::sync::Mutex<Option<WorkspaceOpenProbe>>,
     #[cfg(test)]
     late_release_probe: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     close_mark_detach_probe: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     teardown_wait_probe: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1114,9 +1114,15 @@ impl CloseOf<'_> {
 /// What a close's hold on a mounted workspace's editors found, before the
 /// close detaches anything ([`WorkspaceHost::hold_editors`]).
 enum HeldEditors {
-    /// The editors are held, frozen until this drops; nothing to hold for a
-    /// tenant with no workspace.
-    Held(crate::tenant::EditorHold),
+    /// The editors are held, frozen until `hold` drops; nothing to hold for
+    /// a tenant with no workspace. `identity` is the identity of the mount
+    /// whose editors these are, which the close's detach requires of the
+    /// runtime it takes: a mount published at the prefix since is another
+    /// mount, whose editors this hold never looked at.
+    Held {
+        hold: crate::tenant::EditorHold,
+        identity: Arc<std::sync::atomic::AtomicBool>,
+    },
     /// The mount named is not at the prefix.
     NotFound,
     /// Live terminals refuse a close that is not forced; looked at before
@@ -1379,11 +1385,11 @@ impl PreparedWorkspaceRemoval<'_> {
                 // its close.
                 let named = CloseOf::Named(&selected.identity);
                 let refuse = matches!(unsaved, UnsavedText::Refuse);
-                let _editors = match host
+                let (_editors, held) = match host
                     .hold_editors(&selected.prefix, named, force, refuse)
                     .await?
                 {
-                    HeldEditors::Held(hold) => hold,
+                    HeldEditors::Held { hold, identity } => (hold, identity),
                     HeldEditors::NotFound => {
                         return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
                     }
@@ -1391,7 +1397,7 @@ impl PreparedWorkspaceRemoval<'_> {
                         return Ok(WorkspaceLifecycleOutcome::Refused { active_terminals });
                     }
                 };
-                let runtime = match host.detach_runtime(&selected.prefix, force, named)? {
+                let runtime = match host.detach_runtime(&selected.prefix, force, named, &held)? {
                     Detached::NotFound => {
                         return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
                     }
@@ -1636,7 +1642,7 @@ impl WorkspaceHost {
             reuse_key_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             late_release_probe: std::sync::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             close_mark_detach_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             teardown_wait_probe: std::sync::Mutex::new(None),
@@ -5754,10 +5760,16 @@ impl WorkspaceHost {
 
     /// A turn-off holds the mounted workspace's editors as a removal does
     /// before it closes anything: text that reached neither its file nor its
-    /// record refuses it with every session open, unless `force`, which
-    /// closes over live terminals and over that text alike; the hold keeps
-    /// the editors frozen through the close. A tenant with no workspace has
-    /// no editors to hold.
+    /// record refuses it with every session open, whatever `force` says,
+    /// since `force` closes over live terminals alone; the hold keeps the
+    /// editors frozen through the close. A tenant with no workspace has no
+    /// editors to hold.
+    ///
+    /// The close detaches only the mount whose editors it held. One that
+    /// another close took down while this one held, and that an open has
+    /// replaced at the prefix since, answers `NotFound`, as a mount that is
+    /// gone does, and the new mount is left alone: its editors were never
+    /// looked at.
     async fn close_workspace_impl(
         &self,
         prefix: &str,
@@ -5765,14 +5777,14 @@ impl WorkspaceHost {
         off_path: Option<&Path>,
         of: CloseOf<'_>,
     ) -> Result<WorkspaceLifecycleOutcome, Error> {
-        let _editors = match self.hold_editors(prefix, of, force, !force).await? {
-            HeldEditors::Held(hold) => hold,
+        let (_editors, held) = match self.hold_editors(prefix, of, force, true).await? {
+            HeldEditors::Held { hold, identity } => (hold, identity),
             HeldEditors::NotFound => return Ok(WorkspaceLifecycleOutcome::NotFound),
             HeldEditors::Refused { active_terminals } => {
                 return Ok(WorkspaceLifecycleOutcome::Refused { active_terminals });
             }
         };
-        match self.detach_runtime(prefix, force, of)? {
+        match self.detach_runtime(prefix, force, of, &held)? {
             Detached::NotFound => Ok(WorkspaceLifecycleOutcome::NotFound),
             Detached::Refused { active_terminals } => {
                 Ok(WorkspaceLifecycleOutcome::Refused { active_terminals })
@@ -5782,22 +5794,30 @@ impl WorkspaceHost {
     }
 
     /// A close's one section of the tenant map: find the mount `of` names
-    /// at `prefix`, refuse over its live terminals without `force`, mark it
-    /// closing and take it out of the map. Mark and detach share the map's
-    /// write lock so that only the close that takes this runtime owns its
-    /// marks. Nothing is changed for a mount that is not found or refused.
+    /// at `prefix`, which must be the mount whose editors the close held,
+    /// published with `held`, refuse over its live terminals without
+    /// `force`, mark it closing and take it out of the map. Mark and detach
+    /// share the map's write lock so that only the close that takes this
+    /// runtime owns its marks. Nothing is changed for a mount that is not
+    /// found, not the one held, or refused. `held` keeps its allocation
+    /// alive, so a newer mount cannot reuse its address while it is
+    /// compared.
     fn detach_runtime(
         &self,
         prefix: &str,
         force: bool,
         of: CloseOf<'_>,
+        held: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Detached, Error> {
         let prefix = sanitize_prefix(prefix).map_err(Error::Config)?;
         let mut workspaces = self
             .workspaces
             .write()
             .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
-        let Some(runtime) = workspaces.get(&prefix).filter(|runtime| of.names(runtime)) else {
+        let Some(runtime) = workspaces
+            .get(&prefix)
+            .filter(|runtime| of.names(runtime) && Arc::ptr_eq(&runtime.mount_identity, held))
+        else {
             return Ok(Detached::NotFound);
         };
         let active_terminals = runtime.artifacts.terminal_sessions.roster().len();
@@ -5813,7 +5833,7 @@ impl WorkspaceHost {
         let runtime = workspaces
             .remove(&prefix)
             .expect("runtime held by map lock");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some(probe) = self.close_mark_detach_probe.lock().unwrap().take() {
             probe();
         }
@@ -6033,14 +6053,17 @@ impl WorkspaceHost {
     /// The hold a removal or a turn-off keeps on the editors of the mount
     /// `of` names at `prefix`, before it closes it
     /// ([`WorkspaceCellHandle::hold_editors`]), taken on the blocking pool
-    /// within the close's hop budget. Without `force`, live terminals are
-    /// looked at first and refuse the close with nothing frozen. With
-    /// `refuse`, the text the hold found in neither its file nor its record
-    /// is [`Error::UnwrittenText`], with nothing closed and the editors
-    /// thawed; without it the close goes ahead over that text, holding the
-    /// editors through its close. A mount gone from its prefix is
-    /// [`HeldEditors::NotFound`]. A hold that does not answer within the
-    /// budget, as on a root that stopped answering, is
+    /// within the close's hop budget, beside the identity of that mount.
+    /// Without `force`, live terminals are looked at first and refuse the
+    /// close with nothing frozen. With `refuse`, the text the hold found in
+    /// neither its file nor its record is [`Error::UnwrittenText`], with
+    /// nothing closed and the editors thawed; without it, which only a
+    /// removal that discards that text asks, the close goes ahead over it,
+    /// holding the editors through its close. A mount gone from its prefix
+    /// is [`HeldEditors::NotFound`]. A hold that does not answer within the
+    /// budget, as on a root that stopped answering or behind another
+    /// operation that holds the workspace's cell (a reset, an import,
+    /// another close's hold), is
     /// [`Error::EditorsStillWriting`], with nothing closed: the editors stay
     /// frozen until its writes end, and only its own share of the freeze is
     /// let go then.
@@ -6052,7 +6075,7 @@ impl WorkspaceHost {
         refuse: bool,
     ) -> Result<HeldEditors, Error> {
         let prefix = sanitize_prefix(prefix).map_err(Error::Config)?;
-        let cell = {
+        let (cell, identity) = {
             let workspaces = self
                 .workspaces
                 .read()
@@ -6064,10 +6087,14 @@ impl WorkspaceHost {
             if active_terminals > 0 && !force {
                 return Ok(HeldEditors::Refused { active_terminals });
             }
+            let identity = Arc::clone(&runtime.mount_identity);
             if !runtime.holds_workspace {
-                return Ok(HeldEditors::Held(Box::new(())));
+                return Ok(HeldEditors::Held {
+                    hold: Box::new(()),
+                    identity,
+                });
             }
-            Arc::clone(&runtime.artifacts.cell)
+            (Arc::clone(&runtime.artifacts.cell), identity)
         };
         let held = tokio::time::timeout(
             self.removal_hop_budget(),
@@ -6084,13 +6111,25 @@ impl WorkspaceHost {
                 if !paths.is_empty() {
                     tracing::warn!(
                         ?paths,
-                        "a close goes ahead, forced or discarding, over text that reached \
-                         neither its file nor its record"
+                        "a removal that discards unsaved text goes ahead over text that \
+                         reached neither its file nor its record"
                     );
                 }
-                Ok(HeldEditors::Held(hold))
+                Ok(HeldEditors::Held { hold, identity })
             }
         }
+    }
+
+    /// Run `probe` once, at the next close's detach of a runtime, under the
+    /// tenant map's write lock and before the close tears the runtime down,
+    /// for a test that looks at what a close still holds there. It must not
+    /// take the tenant map's lock.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_on_next_detach(&self, probe: impl FnOnce() + Send + 'static) {
+        *self
+            .close_mark_detach_probe
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(probe));
     }
 
     /// Set the time a teardown's blocking hop is awaited, for a test that
@@ -20253,12 +20292,21 @@ mod tests {
         }
     }
 
+    /// A hold on a fake tenant's editors that says it began, then waits to
+    /// be let go, bounded.
+    struct HoldGate {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
     /// A workspace cell whose editors' hold is seen, and finds `unrecorded`
-    /// holding text in neither its file nor its record.
+    /// holding text in neither its file nor its record. Its first hold waits
+    /// at `gate`, when it has one.
     struct HoldingCell {
         workspace: std::sync::Mutex<Option<Arc<Workspace>>>,
         seen: Arc<HoldsSeen>,
         unrecorded: Vec<String>,
+        gate: std::sync::Mutex<Option<HoldGate>>,
     }
 
     impl WorkspaceCellHandle for HoldingCell {
@@ -20276,6 +20324,11 @@ mod tests {
             Some((weak, lock_dir))
         }
         fn hold_editors(&self) -> (crate::tenant::EditorHold, Vec<String>) {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv_timeout(Duration::from_secs(20));
+            }
             self.seen
                 .taken
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -20292,6 +20345,8 @@ mod tests {
     struct HoldingBuilder {
         seen: Arc<HoldsSeen>,
         unrecorded: Vec<String>,
+        /// Handed to the first tenant built.
+        gate: std::sync::Mutex<Option<HoldGate>>,
     }
 
     #[async_trait::async_trait]
@@ -20309,6 +20364,7 @@ mod tests {
                 workspace: std::sync::Mutex::new(Some(workspace)),
                 seen: Arc::clone(&self.seen),
                 unrecorded: self.unrecorded.clone(),
+                gate: std::sync::Mutex::new(self.gate.lock().unwrap().take()),
             });
             Ok(fake_artifacts(nest(&config.prefix, Router::new()), cell))
         }
@@ -20338,6 +20394,19 @@ mod tests {
         Arc<WorkspaceHost>,
         Arc<HoldsSeen>,
     ) {
+        holding_host_gated(unrecorded, None).await
+    }
+
+    /// [`holding_host`] whose first mount's first hold waits at `gate`.
+    async fn holding_host_gated(
+        unrecorded: &[&str],
+        gate: Option<HoldGate>,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<WorkspaceHost>,
+        Arc<HoldsSeen>,
+    ) {
         let cfg = tempfile::TempDir::new().expect("config");
         let root = tempfile::TempDir::new().expect("root");
         let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
@@ -20348,6 +20417,7 @@ mod tests {
             Arc::new(HoldingBuilder {
                 seen: Arc::clone(&seen),
                 unrecorded: unrecorded.iter().map(|path| path.to_string()).collect(),
+                gate: std::sync::Mutex::new(gate),
             }),
         ));
         host.open_registered_workspace(root.path(), serve_config("/workspace"))
@@ -20419,21 +20489,68 @@ mod tests {
         assert_eq!(holds(&seen), (1, 0, None), "(taken, held, held at clear)");
     }
 
-    /// A forced turn-off still holds the editors and writes what it can, but
-    /// goes ahead over text in neither its file nor its record.
+    /// A forced turn-off refuses over text in neither its file nor its
+    /// record as an unforced one does: `force` closes over live terminals
+    /// alone. The workspace stays mounted and the editors are thawed.
     #[tokio::test]
-    async fn a_forced_turn_off_holds_the_editors_and_goes_ahead_over_unrecorded_text() {
+    async fn a_forced_turn_off_refuses_over_unrecorded_text_and_closes_nothing() {
         let (_cfg, root, host, seen) = holding_host(&["a.md"]).await;
-        assert_eq!(
-            host.close_workspace_for_root(root.path(), true)
-                .await
-                .expect("forced close"),
-            WorkspaceLifecycleOutcome::Completed
+        let closed = host.close_workspace_for_root(root.path(), true).await;
+        assert!(
+            matches!(&closed, Err(Error::UnwrittenText { paths }) if paths == &["a.md"]),
+            "the forced turn-off answered {closed:?}"
         );
+        assert!(
+            host.is_root_mounted(root.path()),
+            "the refused turn-off unmounted"
+        );
+        assert_eq!(holds(&seen), (1, 0, None), "(taken, held, held at clear)");
+    }
+
+    /// A close by prefix detaches only the mount whose editors it held. Its
+    /// hold here ends only after another close has taken that mount down
+    /// and an open has published a new mount at the prefix: the close
+    /// answers `NotFound`, as for a mount that is gone, and the new mount
+    /// stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_by_prefix_detaches_only_the_mount_it_held() {
+        let (entered, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (_cfg, root, host, _seen) = holding_host_gated(
+            &[],
+            Some(HoldGate {
+                entered,
+                release: released,
+            }),
+        )
+        .await;
+        let first = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.close_workspace("/workspace", false).await })
+        };
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(Duration::from_secs(20)))
+            .await
+            .expect("waiting thread")
+            .expect("the first close's hold began");
         assert_eq!(
-            holds(&seen),
-            (1, 0, Some(true)),
-            "(taken, held, held at clear)"
+            host.close_workspace("/workspace", false)
+                .await
+                .expect("the second close"),
+            WorkspaceLifecycleOutcome::Completed,
+            "fixture: another close took the first mount down"
+        );
+        host.open_registered_workspace(root.path(), serve_config("/workspace"))
+            .await
+            .expect("the second mount");
+        release.send(()).expect("release the first hold");
+        let closed = tokio::time::timeout(Duration::from_secs(20), first)
+            .await
+            .expect("the first close answered")
+            .expect("close task");
+        assert_eq!(
+            (closed.ok(), host.is_root_mounted(root.path())),
+            (Some(WorkspaceLifecycleOutcome::NotFound), true),
+            "(the first close's answer, the second mount mounted)"
         );
     }
 

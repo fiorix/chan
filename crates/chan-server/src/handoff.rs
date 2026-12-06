@@ -5033,6 +5033,59 @@ mod tests {
         );
     }
 
+    /// A plain close handed to the desktop waits for the close's hop that
+    /// may ask the workspace's filesystem, the editors' hold, beside the
+    /// teardown, as a forget waits for its two.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_closes_reply_budget_covers_its_hold() {
+        let close = Request::CloseWorkspace {
+            protocol: PROTOCOL_VERSION,
+            cli_version: "9.9.9".into(),
+            workspace_path: "/srv/notes".into(),
+            remove: false,
+            discard_unsaved: false,
+        };
+        assert!(
+            close.reply_budget()
+                >= chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE
+                    + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
+                    + chan_library::host::REMOVAL_HOP_TIMEOUT,
+            "a close's reply budget {:?} leaves no room for its hold",
+            close.reply_budget()
+        );
+    }
+
+    /// A desktop that took a close and kept the connection open without a
+    /// line until the reply budget ran out is not "no desktop" either: the
+    /// close may still run there. The clock is paused, so the budget passes
+    /// once nothing else can happen.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_close_the_desktop_never_answered_is_not_no_desktop() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mute.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (taken, took) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            // Keeps the connection open, writing nothing, past the budget.
+            let _ = taken.send(write);
+            std::future::pending::<()>().await;
+        });
+        let outcome = try_close_workspace_at(&sock, Path::new("/srv/notes"), false, false).await;
+        assert!(
+            matches!(outcome, Outcome::CloseUnanswered),
+            "a desktop that took the close and never answered read as {outcome:?}"
+        );
+        drop(took);
+    }
+
     /// A desktop that took a close and gave no answer is not "no desktop":
     /// it may be closing or removing the workspace, so the CLI must not go
     /// on as if none ran. A listener that reads the request and closes

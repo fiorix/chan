@@ -2064,8 +2064,19 @@ fn live_terminals_body(active_terminals: usize) -> String {
     format!(r#"{{"error":"live_terminals","active_terminals":{active_terminals}}}"#)
 }
 
-/// Longer than the host's mounted close and removal permit budgets together.
-const HOST_UNSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the control socket waits for a host's close or removal of a
+/// workspace before it answers that the workspace is still releasing: as
+/// long as the desktop handoff waits for a removal, the tenant tasks' grace,
+/// the teardown's release wait and the two hops the host bounds that may
+/// ask the workspace's filesystem, the hold on the editors and the
+/// unregister, with three seconds for the rest. A close or a removal whose
+/// hops each answer within their own bounds answers with its own outcome.
+const HOST_UNSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
+    chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE.as_secs()
+        + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT.as_secs()
+        + 2 * chan_library::host::REMOVAL_HOP_TIMEOUT.as_secs()
+        + 3,
+);
 
 #[cfg(test)]
 tokio::task_local! {
@@ -2167,7 +2178,10 @@ async fn handle_unserve(
                         message: format!(
                             "{doing} {}: {}",
                             path.display(),
-                            chan_library::Error::UnwrittenText { paths: unrecorded }
+                            crate::routes::unwritten_text_sentence(
+                                &chan_library::Error::UnwrittenText { paths: unrecorded },
+                                Some(path)
+                            )
                         ),
                     };
                 }
@@ -2241,6 +2255,17 @@ async fn handle_unserve(
                             crate::routes::held_records_sentence(&error, &[], Some(path))
                         ),
                     },
+                    // The hold refused over text in neither its file nor
+                    // its record.
+                    Ok(Err(error @ chan_library::Error::UnwrittenText { .. })) => {
+                        ControlResponse::Error {
+                            message: format!(
+                                "{doing} {}: {}",
+                                path.display(),
+                                crate::routes::unwritten_text_sentence(&error, Some(path))
+                            ),
+                        }
+                    }
                     Ok(Err(e)) => ControlResponse::Error {
                         message: format!("{doing} {}: {e}", path.display()),
                     },
@@ -7197,7 +7222,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_unserve_bound_is_scoped_to_one_task() {
-        let full = std::time::Duration::from_secs(15);
+        let full = HOST_UNSERVE_TIMEOUT;
         let short = std::time::Duration::from_secs(1);
         assert_eq!(host_unserve_bound(), full);
         HOST_UNSERVE_TEST_BOUND
@@ -7346,6 +7371,125 @@ mod tests {
             (false, Some("hello unkept"), true),
             "(shutdown sent, the held text, the next edit taken)"
         );
+    }
+
+    /// A standalone `chan serve`'s forget that discards unsaved text goes
+    /// ahead over text in neither its file nor its record: it answers that
+    /// it unserves and sends the shutdown. Its hold on the editors is kept
+    /// to the process's end, so they stay frozen once the tenant's own
+    /// closes have ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standalone_forget_that_discards_goes_ahead_and_keeps_the_editors_frozen() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = private_tempdir().expect("home");
+        let root = home.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "hello").unwrap();
+        let library = chan_workspace::Library::open_at(home.path().join("library.toml")).unwrap();
+        library.register_workspace(&root).unwrap();
+        let workspace = library.open_workspace(&root).unwrap();
+        let mut app = crate::build_app(
+            library,
+            workspace,
+            &chan_library::ServeConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                prefix: "/standalone-discard".into(),
+                no_token: true,
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                settings_disabled: false,
+                verbose: false,
+            },
+            crate::DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+        )
+        .await
+        .expect("workspace tenant starts");
+        let state = app.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .unwrap();
+        let _frames = doc.take_frames();
+        drop(workspace);
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([5, [0, " unkept"]])).unwrap(),
+            }],
+        )
+        .unwrap();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            handle_unserve(
+                &state.unserve,
+                &root,
+                true,
+                chan_workspace::UnsavedText::Discard,
+            ),
+        )
+        .await
+        .expect("the forget answered");
+        let shut = *state.shutdown_rx.borrow();
+        app.tasks.shutdown().await;
+        let frozen = state.doc_sessions.freezes().held();
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            matches!(&answer, ControlResponse::Ok { message } if message.starts_with("unserving")),
+            "the standalone forget that discards answered {answer:?}"
+        );
+        assert_eq!(
+            (shut, frozen),
+            (true, true),
+            "(shutdown sent, the editors still frozen once the tenant's closes ended)"
+        );
+    }
+
+    /// The control socket waits for a host's close or removal at least as
+    /// long as the desktop handoff waits for the same request: the tenant
+    /// tasks' grace, the teardown's release wait and each hop the host
+    /// bounds that may ask the workspace's filesystem, the hold on the
+    /// editors and, for a removal, its unregister.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_control_sockets_wait_for_a_host_close_covers_its_hops() {
+        for remove in [false, true] {
+            let request = crate::handoff::Request::CloseWorkspace {
+                protocol: crate::handoff::PROTOCOL_VERSION,
+                cli_version: "9.9.9".into(),
+                workspace_path: "/srv/notes".into(),
+                remove,
+                discard_unsaved: false,
+            };
+            assert!(
+                HOST_UNSERVE_TIMEOUT >= request.reply_budget(),
+                "the control socket's wait {HOST_UNSERVE_TIMEOUT:?} for a {} is shorter than \
+                 the handoff's {:?}",
+                if remove { "removal" } else { "close" },
+                request.reply_budget()
+            );
+        }
     }
 
     #[tokio::test]
