@@ -1132,8 +1132,12 @@ fn close_root_error(root: &Path, error: chan_server::Error) -> String {
         ),
         // A hold on the editors that refused over unsaved text, or that has
         // not answered: words the CLI reads as that refusal and as a retry.
-        error @ (chan_server::Error::UnwrittenText { .. }
-        | chan_server::Error::EditorsStillWriting) => {
+        error @ chan_server::Error::UnwrittenText { .. } => format!(
+            "closing {}: {}",
+            root.display(),
+            chan_server::unwritten_text_sentence(&error, Some(root))
+        ),
+        error @ chan_server::Error::EditorsStillWriting => {
             format!("closing {}: {error}", root.display())
         }
         other => format!("closing embedded workspace {}: {other}", root.display()),
@@ -1909,6 +1913,27 @@ mod tests {
                 answer,
                 format!("closing /workspace: {STILL_RELEASING}"),
                 "close used the wrong words"
+            );
+        }
+
+        /// A close the editors' hold refused over text in neither its file
+        /// nor its record answers in the control socket's words, which the
+        /// CLI reads as a refusal over unsaved text, with the forget that
+        /// discards that text named for the root.
+        #[test]
+        fn a_close_refused_over_unwritten_text_names_the_forget_that_discards_it() {
+            let root = Path::new("/workspace");
+            let answer = close_root_error(
+                root,
+                chan_server::Error::UnwrittenText {
+                    paths: vec!["a.md".into()],
+                },
+            );
+            assert!(
+                answer.starts_with("closing /workspace: unsaved text: a.md")
+                    && answer.contains("`chan workspace forget --discard-unsaved /workspace`")
+                    && chan_server::answers_unsaved_text(&answer),
+                "{answer}"
             );
         }
 
