@@ -150,8 +150,8 @@ reqwest013 = { package = "reqwest", version = "0.13", default-features = false, 
 # The in-window launcher (src/launcher_panel.rs) takes the window webview's
 # place in the window's GTK box on the GTK desktops (Linux and FreeBSD); the
 # widget calls that swap the two come from gtk, the version tauri and wry link.
-# It also shows the message of a launch that exits beside a desktop that does
-# not answer (src/single_instance.rs).
+# It also shows the single-instance notice (src/single_instance.rs) and the
+# native last-window close dialog (src/native_dialog.rs).
 gtk = "0.18"
 # A launch's startup id applies to X11 windows only, even when GTK also
 # supports Wayland. This is the version wry already links.
