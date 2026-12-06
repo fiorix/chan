@@ -63,9 +63,10 @@ impl std::error::Error for CloseStillReleasing {}
 /// The unregister refuses, having changed nothing, while the workspace's
 /// editor recovery store holds a record (text that may be in no file),
 /// unless `unsaved` discards that text; the refusal names the store, what it
-/// holds and the discard flag. The store is looked at again before the
-/// metadata dir goes, since the unregister has let the writer lock go by
-/// then: a record written since keeps the dir, with the row already gone.
+/// holds and the discard flag. The metadata dir goes after the unregister has
+/// let the writer lock go, so this never deletes a file under the recovery
+/// store ([`remove_metadata_dir`]): a record written since stays, with the
+/// row already gone, and is named.
 fn remove_from_registry(
     lib: &Library,
     path: &Path,
@@ -94,23 +95,77 @@ fn remove_from_registry(
         // included -- leaving no `~/.chan/workspaces/<key>/` behind.
         println!("unregistered: {}", path.display());
         if let Some(metadata) = metadata {
-            if unsaved == UnsavedText::Refuse {
-                if let Err(error) = chan_workspace::sidecar_store::refuse_over_recovery_records(
-                    &metadata.editor_sessions,
-                ) {
-                    anyhow::bail!(
-                        "kept {} after unregistering {}: {error}",
-                        metadata.root.display(),
-                        path.display()
-                    );
-                }
+            #[cfg(test)]
+            before_metadata_removal();
+            if !remove_metadata_dir(&metadata.root, &metadata.editor_sessions) {
+                eprintln!(
+                    "chan: kept {}: editor recovery records were written there after the \
+                     forget checked it",
+                    metadata.editor_sessions.display()
+                );
             }
-            let _ = std::fs::remove_dir_all(&metadata.root);
         }
     } else {
         println!("(not registered: {})", path.display());
     }
     Ok(())
+}
+
+/// Remove a forgotten workspace's metadata dir `root`, leaving every file
+/// under its editor recovery store `store`, and say whether the store is
+/// gone. The unregister wiped the store under the writer lock, past the
+/// guard that refuses over a record; a record there now was written since,
+/// under no lock, and is text that may be in no file. So every other entry
+/// of `root` is removed whole, and under `store` only directories, bottom
+/// up, each once it is empty ([`remove_empty_dirs`]): a record keeps the
+/// directories that hold it, `store` and `root`.
+fn remove_metadata_dir(root: &Path, store: &Path) -> bool {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == store {
+                continue;
+            }
+            let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
+    remove_empty_dirs(store);
+    let _ = std::fs::remove_dir(root);
+    std::fs::symlink_metadata(store).is_err()
+}
+
+/// Remove `dir` and the directories under it, bottom up, each with a
+/// removal that fails on a directory that is not empty, so no file, and no
+/// directory that holds one, is removed. A symlink is not followed.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once, on this thread, by the next forget between its unregister
+    /// and its removal of the metadata dir: a test's stand-in for a process
+    /// that writes a recovery record in that window.
+    static BEFORE_METADATA_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_metadata_removal() {
+    if let Some(hook) = BEFORE_METADATA_REMOVAL.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// What a forget the editor recovery store's guard refused prints: the
@@ -770,6 +825,50 @@ mod tests {
         assert!(
             !paths.root.exists(),
             "the forget that discards kept the metadata"
+        );
+    }
+
+    /// A record that reaches the recovery store after the forget's
+    /// unregister passed its guard, when no writer lock is held any more,
+    /// is kept: the CLI removes every other entry of the metadata dir, and
+    /// under the store only directories, each once it is empty, so the
+    /// record stays with the directories that hold it, and so does the
+    /// metadata dir.
+    #[test]
+    fn a_record_written_after_the_forgets_guard_is_kept() {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let paths = lib.workspace_paths_for(root.path()).unwrap();
+        let trashed = paths.trash.join("entry/meta.json");
+        std::fs::create_dir_all(trashed.parent().unwrap()).unwrap();
+        std::fs::write(&trashed, b"{}").unwrap();
+        let record = paths.editor_sessions.join("v1/documents/a.md.json");
+        let empty = paths.editor_sessions.join("v1/scenes");
+        {
+            let (record, empty) = (record.clone(), empty.clone());
+            BEFORE_METADATA_REMOVAL.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+                    std::fs::write(&record, b"late record").unwrap();
+                    std::fs::create_dir_all(&empty).unwrap();
+                }))
+            });
+        }
+
+        let forgot = remove_from_registry(&lib, root.path(), None, UnsavedText::Refuse);
+        assert!(forgot.is_ok(), "{forgot:?}");
+        assert!(lib.list_workspaces().is_empty());
+        assert_eq!(
+            std::fs::read(&record).ok().as_deref(),
+            Some(&b"late record"[..]),
+            "the forget deleted a record written after its guard"
+        );
+        assert!(!trashed.exists(), "the forget kept the trash");
+        assert!(
+            !empty.exists(),
+            "the forget kept an empty directory of the store"
         );
     }
 
