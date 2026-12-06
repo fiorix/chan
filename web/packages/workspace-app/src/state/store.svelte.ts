@@ -4961,6 +4961,8 @@ export function __testSetSessionLoad(foundBlob: boolean): boolean {
 
 export function __testResetNativeCloseManaged(): void {
   nativeCloseManaged = false;
+  nativeExitRetained = false;
+  nativeEmptyRetained = false;
 }
 
 export function __testResetSessionDiscarded(): void {

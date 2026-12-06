@@ -1444,11 +1444,14 @@
   let lastPaneCloseInFlight = 0;
   let lastPaneCloseStartedWindow = false;
   let nativeWindowWasOccupied = $state(false);
+  // Memoize occupancy so empty-to-empty pane splits or merges after Cancel
+  // keep the derived boolean unchanged and do not re-trigger auto-empty close.
+  const windowHasTabs = $derived(hasAnyTab());
   function shouldCloseEmptiedStandaloneDesktopWindow(): boolean {
     return (
       (!windowCaps.workspace || usesNativeWindowClose()) &&
       (usesNativeWindowClose() ? nativeWindowWasOccupied : ui.terminalArmed) &&
-      !hasAnyTab() &&
+      !windowHasTabs &&
       !wasWindowEmptiedByRemoteApply() &&
       isTauriDesktop()
     );
@@ -1568,7 +1571,7 @@
   // Modern native workspace and standalone windows ask before cleanup;
   // older standalone hosts keep their terminalArmed close behavior.
   $effect(() => {
-    const occupied = hasAnyTab();
+    const occupied = windowHasTabs;
     if (occupied) {
       clearRemoteApplyEmptyWindow();
       nativeWindowWasOccupied = true;

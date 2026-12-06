@@ -27,7 +27,7 @@ import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
 import { __testResetNativeCloseManaged, __testResetSessionDiscarded, discardWindowSession, discardWindowSessionLocal, ui } from "./state/store.svelte";
-import { activePane, hasAnyTab } from "./state/tabs.svelte";
+import { activePane, hasAnyTab, layout } from "./state/tabs.svelte";
 
 stubAppEnvironment();
 const decision = { id: "native-question", last_shown: true, other_sessions: 0, terminal_exit: false };
@@ -167,13 +167,33 @@ test("closing the sole workspace tab via app.tab.close after a cold boot asks an
   resetLayout([fileTab({ path: "README.md", content: "hello", saved: "hello" })]);
   await settle();
   vi.clearAllMocks();
+  expect(action("Close and Quit")).toBeUndefined();
   hostCommand("app.tab.close");
   await question();
+  expect(prepareNativeWindowClose).toHaveBeenCalledOnce();
   intact();
   action("Cancel").click();
   await settle();
+  expect(answerNativeWindowClose).toHaveBeenCalledWith("native-question", expect.any(String), false, null);
   intact();
   expect(hasAnyTab()).toBe(false);
+});
+
+test("splitting a Cancel-retained empty workspace pane does not re-ask or auto-close", async () => {
+  resetLayout([]);
+  await question();
+  action("Cancel").click();
+  await settle();
+  expect(hasAnyTab()).toBe(false);
+  vi.clearAllMocks();
+  hostCommand("app.pane.splitRight");
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(Object.values(layout.nodes).filter((node) => node.kind === "leaf")).toHaveLength(2);
+  expect(prepareNativeWindowClose).not.toHaveBeenCalled();
+  expect(answerNativeWindowClose).not.toHaveBeenCalled();
+  expect(action("Close and Quit")).toBeUndefined();
+  intact();
 });
 
 test("explicit last-pane close asks before removing its content", async () => {
