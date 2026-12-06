@@ -1,14 +1,14 @@
 //! The managed set: the peers this agent added to the interface, with the
-//! allowed IPs it gave them, kept in `peers.json` under the state
-//! directory. It is what lets the agent remove its own peers and never an
-//! operator's: a key outside it is never removed or changed.
+//! allowed IPs and preshared-key SHA-256 digests it gave them, kept in
+//! `peers.json` under the state directory. It is what lets the agent remove
+//! its own peers and never an operator's: a key outside it is never removed
+//! or changed. Raw preshared keys never enter this file.
 //!
-//! An absent file manages nothing, so a first run adopts no peer. A file
-//! that does not parse, holds an invalid peer, or was written for another
-//! interface refuses startup instead: treating it as empty would forget
-//! peers the agent must remove, and treating it as anything else would
-//! adopt peers it never added.
+//! Format version 2 stores `{allowed_ips, psk_sha256?}` per peer; version 1
+//! files (`peers: {key: [cidr, ...]}`) from the previous release load with
+//! `psk_sha256: None` and upgrade in place on the next write.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,17 +17,25 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::peers::{canonical_peer, PeerSet};
+use crate::peers::{canonical_peer, valid_sha256_hex, ManagedPeer, ManagedSet};
 
 pub const STATE_FILE: &str = "peers.json";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION_V1: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OnDisk {
+struct RawOnDisk {
     version: u32,
     interface: String,
-    peers: PeerSet,
+    peers: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct OnDiskV2<'a> {
+    version: u32,
+    interface: &'a str,
+    peers: &'a ManagedSet,
 }
 
 #[derive(Debug)]
@@ -50,10 +58,12 @@ impl StateFile {
     }
 
     /// Read the managed set; an absent file is an empty one.
-    pub fn load(&self) -> anyhow::Result<PeerSet> {
+    pub fn load(&self) -> anyhow::Result<ManagedSet> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PeerSet::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ManagedSet::new())
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("reading {}", self.path.display()))
             }
@@ -66,43 +76,63 @@ impl StateFile {
                 self.path.display()
             )
         };
-        let on_disk: OnDisk = serde_json::from_slice(&bytes).with_context(corrupt)?;
-        if on_disk.version != FORMAT_VERSION {
-            bail!("{}: unknown format version {}", corrupt(), on_disk.version);
-        }
-        if on_disk.interface != self.interface {
+        let raw: RawOnDisk = serde_json::from_slice(&bytes).with_context(corrupt)?;
+        let peers: ManagedSet = match raw.version {
+            FORMAT_VERSION_V1 => {
+                let v1: BTreeMap<String, Vec<String>> =
+                    serde_json::from_value(raw.peers).with_context(corrupt)?;
+                v1.into_iter()
+                    .map(|(key, allowed_ips)| {
+                        (
+                            key,
+                            ManagedPeer {
+                                allowed_ips,
+                                psk_sha256: None,
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            FORMAT_VERSION => serde_json::from_value(raw.peers).with_context(corrupt)?,
+            other => bail!("{}: unknown format version {other}", corrupt()),
+        };
+        if raw.interface != self.interface {
             bail!(
                 "{} records peers added to interface {:?}, not {:?}; remove them from that \
                  interface and the file before pointing the agent at another one",
                 self.path.display(),
-                on_disk.interface,
+                raw.interface,
                 self.interface
             );
         }
-        for (key, ips) in &on_disk.peers {
-            let canonical = canonical_peer(key, ips)
+        for (key, peer) in &peers {
+            let canonical = canonical_peer(key, &peer.allowed_ips)
                 .map_err(|e| anyhow::anyhow!(e))
                 .with_context(corrupt)?;
-            if &canonical != ips {
+            if canonical != peer.allowed_ips {
                 bail!("{}: peer {key} is not in canonical form", corrupt());
             }
+            if let Some(digest) = &peer.psk_sha256 {
+                if !valid_sha256_hex(digest) {
+                    bail!("{}: peer {key} has an invalid psk_sha256", corrupt());
+                }
+            }
         }
-        Ok(on_disk.peers)
+        Ok(peers)
     }
 
-    /// Replace the file with `peers`: written to a sibling, flushed, renamed
-    /// over the old one and the directory flushed, so a crash leaves either
-    /// the old set or the new one.
-    pub fn store(&self, peers: &PeerSet) -> anyhow::Result<()> {
+    /// Replace the file with `peers` in format version 2: written to a
+    /// sibling, flushed, renamed over the old one and the directory flushed.
+    pub fn store(&self, peers: &ManagedSet) -> anyhow::Result<()> {
         let dir = self
             .path
             .parent()
             .context("the state file has no parent directory")?;
         let tmp = dir.join(format!(".{STATE_FILE}.tmp"));
-        let body = serde_json::to_vec_pretty(&OnDisk {
+        let body = serde_json::to_vec_pretty(&OnDiskV2 {
             version: FORMAT_VERSION,
-            interface: self.interface.clone(),
-            peers: peers.clone(),
+            interface: &self.interface,
+            peers,
         })?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -153,19 +183,46 @@ pub(crate) mod tests {
         }
     }
 
-    fn managed() -> PeerSet {
-        PeerSet::from([
-            (key(1), vec!["10.7.0.2/32".to_string()]),
-            (key(2), vec!["10.7.0.3/32".into(), "fd00:7::3/128".into()]),
+    fn managed() -> ManagedSet {
+        ManagedSet::from([
+            (
+                key(1),
+                ManagedPeer {
+                    allowed_ips: vec!["10.7.0.2/32".to_string()],
+                    psk_sha256: Some("a".repeat(64)),
+                },
+            ),
+            (
+                key(2),
+                ManagedPeer {
+                    allowed_ips: vec!["10.7.0.3/32".into(), "fd00:7::3/128".into()],
+                    psk_sha256: None,
+                },
+            ),
         ])
     }
 
     #[test]
-    fn the_managed_set_survives_a_restart() {
+    fn the_managed_set_survives_a_restart_and_upgrades_v1_files() {
         let dir = TempDir::new("state-roundtrip");
         let state = StateFile::new(&dir.0, "wg0");
+
+        // Legacy v1 peers.json loads cleanly with psk_sha256 = None.
+        let v1 = format!(
+            r#"{{"version":1,"interface":"wg0","peers":{{"{}":["10.7.0.2/32"]}}}}"#,
+            key(1)
+        );
+        fs::write(state.path(), v1).unwrap();
+        let upgraded = state.load().unwrap();
+        assert_eq!(
+            upgraded.get(&key(1)),
+            Some(&ManagedPeer {
+                allowed_ips: vec!["10.7.0.2/32".into()],
+                psk_sha256: None,
+            })
+        );
+
         state.store(&managed()).unwrap();
-        // A new handle is what a restarted agent opens.
         assert_eq!(StateFile::new(&dir.0, "wg0").load().unwrap(), managed());
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(state.path()).unwrap().permissions().mode() & 0o777;
@@ -186,14 +243,18 @@ pub(crate) mod tests {
         for body in [
             "not json".to_string(),
             "{}".to_string(),
-            r#"{"version":2,"interface":"wg0","peers":{}}"#.to_string(),
+            r#"{"version":3,"interface":"wg0","peers":{}}"#.to_string(),
             format!(
                 r#"{{"version":1,"interface":"wg0","peers":{{"{}":["10.7.0.2"]}}}}"#,
                 key(1)
             ),
+            format!(
+                r#"{{"version":2,"interface":"wg0","peers":{{"{}":{{"allowed_ips":["10.7.0.2/32"],"psk_sha256":"SHORT"}}}}}}"#,
+                key(1)
+            ),
             r#"{"version":1,"interface":"wg0","peers":{"short":["10.7.0.2/32"]}}"#.to_string(),
             format!(
-                r#"{{"version":1,"interface":"wg0","peers":{{}},"extra":true,"k":"{}"}}"#,
+                r#"{{"version":2,"interface":"wg0","peers":{{}},"extra":true,"k":"{}"}}"#,
                 key(1)
             ),
         ] {

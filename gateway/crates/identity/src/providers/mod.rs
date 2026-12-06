@@ -13,7 +13,11 @@
 //! the value it adds at this scale.
 
 use async_trait::async_trait;
-use oauth2::{CsrfToken, PkceCodeVerifier};
+use oauth2::basic::BasicClient;
+use oauth2::{
+    AuthUrl, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet, PkceCodeVerifier,
+    RedirectUrl, TokenUrl,
+};
 use url::Url;
 
 use crate::error::Result;
@@ -22,14 +26,42 @@ pub mod github;
 pub mod gitlab;
 pub mod google;
 
-/// Hard ceiling on a single token-exchange request, used by every
-/// provider's `request_async`. `oauth2::reqwest::async_http_client`
-/// builds a fresh client with no timeouts (oauth2 4.4 / reqwest 0.11),
-/// so without this wrap a hung GitHub / Google / GitLab token endpoint
-/// stalls the callback for as long as the OS keeps the socket open.
-/// The outer `auth_callback` is itself bounded at 15s; this 8s ceiling
-/// leaves room for one retry inside the callback budget.
+/// Hard ceiling on a single token-exchange request. The outer `auth_callback`
+/// is bounded at 15s; this 8s ceiling leaves room for userinfo reads inside
+/// the callback budget.
 pub(crate) const OAUTH_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(crate) type ConfiguredOAuthClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+pub(crate) fn build_oauth_client(
+    client_id: &ClientId,
+    client_secret: &ClientSecret,
+    auth_url: &str,
+    token_url: &str,
+    redirect_uri: &Url,
+) -> anyhow::Result<ConfiguredOAuthClient> {
+    Ok(BasicClient::new(client_id.clone())
+        .set_client_secret(client_secret.clone())
+        .set_auth_uri(AuthUrl::new(auth_url.to_owned())?)
+        .set_token_uri(TokenUrl::new(token_url.to_owned())?)
+        .set_redirect_uri(RedirectUrl::new(redirect_uri.to_string())?))
+}
+
+/// Shared shape for the OAuth token-exchange HTTP client: installs the PQ
+/// rustls provider, refuses redirects so token requests cannot be redirected
+/// cross-origin, and bounds connect and total request time.
+pub(crate) fn build_token_http_client(user_agent: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    chan_tls::install_default_provider();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OAUTH_EXCHANGE_TIMEOUT)
+        .connect_timeout(std::time::Duration::from_secs(2));
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    Ok(builder.build()?)
+}
 
 #[derive(Debug, Clone)]
 pub struct UserInfo {
@@ -66,4 +98,48 @@ pub trait Provider: Send + Sync {
         verifier: PkceCodeVerifier,
         redirect_uri: &Url,
     ) -> Result<UserInfo>;
+}
+
+#[cfg(test)]
+mod tests {
+    use chan_tls::rustls::NamedGroup;
+    use chan_tls::testing::Sink;
+
+    use super::*;
+    use crate::providers::github::{GitHubEndpoints, GitHubProvider};
+
+    #[tokio::test]
+    async fn oauth_token_exchange_offers_x25519mlkem768_first() {
+        let sink = Sink::start();
+        let base = format!("https://{}", sink.addr);
+        let provider = GitHubProvider::with_endpoints(
+            "client-id".into(),
+            "client-secret".into(),
+            GitHubEndpoints {
+                auth: format!("{base}/authorize"),
+                token: format!("{base}/token"),
+                user: format!("{base}/user"),
+                emails: format!("{base}/emails"),
+            },
+        )
+        .unwrap();
+        let redirect = Url::parse("https://gw.example.com/auth/github/callback").unwrap();
+        let (_, _, verifier) = provider.authorize_url(&redirect).unwrap();
+        let _ = provider.exchange("test-code", verifier, &redirect).await;
+
+        let groups = sink.supported_groups_offers();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].first().copied(),
+            Some(NamedGroup::X25519MLKEM768),
+            "OAuth token exchange must lead with X25519MLKEM768: {groups:?}"
+        );
+        assert_eq!(
+            sink.key_share_offers(),
+            [[
+                (NamedGroup::X25519MLKEM768, 1184 + 32),
+                (NamedGroup::X25519, 32),
+            ]],
+        );
+    }
 }

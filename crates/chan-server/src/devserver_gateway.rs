@@ -18,6 +18,7 @@ use chan_wireguard::config::{
 use chan_wireguard::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
 use url::Url;
+use zeroize::Zeroize;
 
 const PERSISTED_VERSION: u32 = 1;
 const DISCOVERY_PATH: &str = "/.well-known/chan-gateway";
@@ -35,6 +36,74 @@ pub fn wireguard_key_path() -> PathBuf {
     chan_workspace::paths::config_dir()
         .join("devserver")
         .join("wireguard.key")
+}
+
+/// Default path for the devserver's WireGuard preshared key (`<chan_home>/devserver/wireguard.psk`).
+pub fn wireguard_psk_path() -> PathBuf {
+    psk_path_for_key(&wireguard_key_path())
+}
+
+/// Sibling `.psk` file path corresponding to a `wireguard.key` path.
+pub fn psk_path_for_key(key_path: &Path) -> PathBuf {
+    key_path.with_extension("psk")
+}
+
+/// Persist (or clear) the owner-only `.psk` file beside `key_path`.
+pub fn write_preshared_key_file(key_path: &Path, preshared_key: Option<&[u8; 32]>) -> Result<()> {
+    use base64::Engine as _;
+
+    let psk_path = psk_path_for_key(key_path);
+    match preshared_key {
+        Some(psk) => {
+            if *psk == [0u8; 32] {
+                bail!("WireGuard preshared key must not be all zeros");
+            }
+            let mut text = base64::engine::general_purpose::STANDARD.encode(psk);
+            text.push('\n');
+            let res = crate::atomic_file::write(&psk_path, text.as_bytes(), Some(0o600))
+                .with_context(|| format!("writing {}", psk_path.display()));
+            text.zeroize();
+            res
+        }
+        None => match std::fs::remove_file(&psk_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("removing {}", psk_path.display())),
+        },
+    }
+}
+
+/// Read the optional owner-only `.psk` file beside `key_path`. An absent file
+/// returns `Ok(None)` for pre-upgrade enrollments.
+pub fn read_preshared_key_file(key_path: &Path) -> Result<Option<[u8; 32]>> {
+    let psk_path = psk_path_for_key(key_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&psk_path) {
+            Ok(meta) => {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    bail!(
+                        "{} is readable by the group or others (mode {:o}); narrow it first: chmod 600 {}",
+                        psk_path.display(),
+                        meta.permissions().mode() & 0o777,
+                        psk_path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", psk_path.display())),
+        }
+    }
+    let mut text = match std::fs::read_to_string(&psk_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", psk_path.display())),
+    };
+    let parsed = parse_canonical_preshared_key(text.trim_end_matches(['\r', '\n']))
+        .with_context(|| format!("invalid WireGuard preshared key in {}", psk_path.display()));
+    text.zeroize();
+    parsed.map(Some)
 }
 
 /// Default path for the persisted gateway enrollment metadata (`<chan_home>/devserver/gateway.json`).
@@ -119,14 +188,40 @@ pub struct PersistedIngress {
 }
 
 /// Validated result of `POST /devserver/v1/wireguard/enroll`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnrolledAnswer {
     pub tunnel_url: String,
     pub addresses: Vec<String>,
     pub allowed_ips: Vec<String>,
     pub ingress_addresses: Vec<IpAddr>,
     pub persistent_keepalive: Option<u16>,
+    pub preshared_key: Option<[u8; 32]>,
     pub ingresses: Vec<PersistedIngress>,
+}
+
+impl std::fmt::Debug for EnrolledAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrolledAnswer")
+            .field("tunnel_url", &self.tunnel_url)
+            .field("addresses", &self.addresses)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("ingress_addresses", &self.ingress_addresses)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ingresses", &self.ingresses)
+            .finish()
+    }
+}
+
+impl Drop for EnrolledAnswer {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 /// Public gateway enrollment state stored at `<chan_home>/devserver/gateway.json`.
@@ -158,18 +253,27 @@ pub struct EnrolledIngress {
 }
 
 /// Runtime WireGuard enrollment handed from the CLI to `chan-server`.
-/// `Debug` redacts `private_key` and never prints secret material.
+/// `Debug` redacts `private_key` and `preshared_key` and never prints secret material.
 pub struct EnrolledWireguard {
     pub gateway_origin: String,
     pub key_path: PathBuf,
     pub state_path: Option<PathBuf>,
     pub private_key: StaticSecret,
+    pub preshared_key: Option<[u8; 32]>,
     pub addresses: Vec<Cidr>,
     pub allowed_ips: Vec<Cidr>,
     pub ingress_addresses: Vec<IpAddr>,
     pub persistent_keepalive: Option<u16>,
     pub ingresses: Vec<EnrolledIngress>,
     pub discovery_client: Option<reqwest::Client>,
+}
+
+impl Drop for EnrolledWireguard {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for EnrolledWireguard {
@@ -179,6 +283,10 @@ impl std::fmt::Debug for EnrolledWireguard {
             .field("key_path", &self.key_path)
             .field("state_path", &self.state_path)
             .field("private_key", &"<redacted>")
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("addresses", &self.addresses)
             .field("allowed_ips", &self.allowed_ips)
             .field("ingress_addresses", &self.ingress_addresses)
@@ -190,7 +298,7 @@ impl std::fmt::Debug for EnrolledWireguard {
 
 impl EnrolledWireguard {
     /// Build a `chan_wireguard::config::Config` for `ingress` using this
-    /// enrollment's shared client key, addresses, and routing policy.
+    /// enrollment's shared client key, preshared key, addresses, and routing policy.
     pub fn config_for(&self, ingress: &EnrolledIngress) -> WireguardConfig {
         WireguardConfig {
             private_key: StaticSecret::from(self.private_key.to_bytes()),
@@ -198,7 +306,7 @@ impl EnrolledWireguard {
             mtu: None,
             peer: Peer {
                 public_key: ingress.public_key,
-                preshared_key: None,
+                preshared_key: self.preshared_key,
                 endpoint: ingress.endpoint.clone(),
                 allowed_ips: self.allowed_ips.clone(),
                 persistent_keepalive: self.persistent_keepalive,
@@ -212,19 +320,19 @@ impl PersistedGatewayEnrollment {
         gateway_origin: &str,
         devserver_id: String,
         public_key: String,
-        answer: EnrolledAnswer,
+        answer: &EnrolledAnswer,
     ) -> Self {
         Self {
             version: PERSISTED_VERSION,
             gateway_origin: gateway_origin.to_owned(),
             devserver_id,
-            tunnel_url: answer.tunnel_url,
+            tunnel_url: answer.tunnel_url.clone(),
             public_key,
-            addresses: answer.addresses,
-            allowed_ips: answer.allowed_ips,
-            ingress_addresses: answer.ingress_addresses,
+            addresses: answer.addresses.clone(),
+            allowed_ips: answer.allowed_ips.clone(),
+            ingress_addresses: answer.ingress_addresses.clone(),
             persistent_keepalive: answer.persistent_keepalive,
-            ingresses: answer.ingresses,
+            ingresses: answer.ingresses.clone(),
         }
     }
 
@@ -317,6 +425,7 @@ impl PersistedGatewayEnrollment {
                 self.gateway_origin
             );
         }
+        let preshared_key = read_preshared_key_file(&key_path)?;
         let addresses = validate_addresses(&self.addresses)?;
         let allowed_ips = validate_allowed_ips(&self.allowed_ips)?;
         let ingresses = parse_ingresses(&self.ingresses)?;
@@ -325,6 +434,7 @@ impl PersistedGatewayEnrollment {
             key_path,
             state_path,
             private_key,
+            preshared_key,
             addresses,
             allowed_ips,
             ingress_addresses: self.ingress_addresses.clone(),
@@ -336,7 +446,11 @@ impl PersistedGatewayEnrollment {
 
     /// Build a single-peer wg-quick [`WireguardConfig`] for the first ingress
     /// (for `--write-config FILE`).
-    pub fn to_wg_quick_config(&self, private_key: &StaticSecret) -> Result<WireguardConfig> {
+    pub fn to_wg_quick_config(
+        &self,
+        private_key: &StaticSecret,
+        preshared_key: Option<[u8; 32]>,
+    ) -> Result<WireguardConfig> {
         self.validate()?;
         let actual_public = encode_public_key(&PublicKey::from(private_key));
         if actual_public != self.public_key {
@@ -355,7 +469,7 @@ impl PersistedGatewayEnrollment {
             mtu: None,
             peer: Peer {
                 public_key: first.public_key,
-                preshared_key: None,
+                preshared_key,
                 endpoint: first.endpoint,
                 allowed_ips,
                 persistent_keepalive: self.persistent_keepalive,
@@ -530,9 +644,19 @@ struct RawWireguardParameters {
     #[serde(default)]
     persistent_keepalive: Option<u16>,
     #[serde(default)]
+    preshared_key: Option<String>,
+    #[serde(default)]
     hosts: Vec<RawHostRoute>,
     #[serde(default)]
     ingresses: Option<Vec<RawParameterIngress>>,
+}
+
+impl Drop for RawWireguardParameters {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -653,6 +777,12 @@ fn validate_enroll_response(raw: RawDevserverEnrollResponse) -> Result<EnrolledA
     if wg.persistent_keepalive == Some(0) {
         bail!("enrollment wireguard.persistent_keepalive must be positive");
     }
+    let preshared_key = wg
+        .preshared_key
+        .as_deref()
+        .map(parse_canonical_preshared_key)
+        .transpose()
+        .context("enrollment wireguard.preshared_key")?;
     validate_addresses(&wg.addresses)?;
     let allowed = validate_allowed_ips(&wg.allowed_ips)?;
 
@@ -661,26 +791,26 @@ fn validate_enroll_response(raw: RawDevserverEnrollResponse) -> Result<EnrolledA
         .first()
         .map(|h| h.addresses.clone())
         .unwrap_or_default();
-    let ingresses = match wg.ingresses {
+    let ingresses = match &wg.ingresses {
         Some(list) if !list.is_empty() => {
             if fallback_addresses.is_empty() {
                 if let Some(first_host) = list[0].hosts.first() {
                     fallback_addresses = first_host.addresses.clone();
                 }
             }
-            list.into_iter()
+            list.iter()
                 .map(|entry| PersistedIngress {
-                    id: entry.id,
-                    endpoint: entry.endpoint,
-                    public_key: entry.server_public_key,
+                    id: entry.id.clone(),
+                    endpoint: entry.endpoint.clone(),
+                    public_key: entry.server_public_key.clone(),
                 })
                 .collect()
         }
         Some(_) => bail!("enrollment wireguard.ingresses is empty"),
         None => vec![PersistedIngress {
             id: "default".to_owned(),
-            endpoint: wg.endpoint,
-            public_key: wg.server_public_key,
+            endpoint: wg.endpoint.clone(),
+            public_key: wg.server_public_key.clone(),
         }],
     };
     validate_ingresses(&ingresses)?;
@@ -690,10 +820,11 @@ fn validate_enroll_response(raw: RawDevserverEnrollResponse) -> Result<EnrolledA
 
     Ok(EnrolledAnswer {
         tunnel_url: raw.tunnel_url,
-        addresses: wg.addresses,
-        allowed_ips: wg.allowed_ips,
+        addresses: wg.addresses.clone(),
+        allowed_ips: wg.allowed_ips.clone(),
         ingress_addresses,
         persistent_keepalive: wg.persistent_keepalive,
+        preshared_key,
         ingresses,
     })
 }
@@ -801,6 +932,27 @@ fn is_canonical_base64_key(value: &str) -> bool {
             })
 }
 
+fn parse_canonical_preshared_key(value: &str) -> Result<[u8; 32]> {
+    use base64::Engine as _;
+    if value.len() != 44 {
+        bail!("must be 44-character standard base64");
+    }
+    let mut decoded = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| anyhow::anyhow!("invalid base64"))?;
+    if decoded.len() != 32 || base64::engine::general_purpose::STANDARD.encode(&decoded) != value {
+        decoded.zeroize();
+        bail!("must be canonical standard base64 for 32 bytes");
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    decoded.zeroize();
+    if out == [0u8; 32] {
+        bail!("must not be all zeros");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +1009,7 @@ mod tests {
             allowed_ips: vec!["10.7.0.1/32".into()],
             ingress_addresses: vec!["10.7.0.1".parse().unwrap()],
             persistent_keepalive: Some(25),
+            preshared_key: Some([0x42; 32]),
             ingresses: vec![
                 PersistedIngress {
                     id: "p1".into(),
@@ -874,28 +1027,37 @@ mod tests {
             "https://gw.example.com",
             devserver_id_from_token("chan_pat_example"),
             pub_b64.clone(),
-            answer,
+            &answer,
         );
         persisted.save(&state_path).unwrap();
+        write_preshared_key_file(&key_path, answer.preshared_key.as_ref()).unwrap();
         let loaded = PersistedGatewayEnrollment::load(&state_path)
             .unwrap()
             .unwrap();
         assert_eq!(loaded, persisted);
+        assert!(!std::fs::read_to_string(&state_path)
+            .unwrap()
+            .contains(&sample_key(0x42)));
 
-        let wg = loaded.to_wg_quick_config(&secret).unwrap();
+        let wg = loaded
+            .to_wg_quick_config(&secret, answer.preshared_key)
+            .unwrap();
         assert_eq!(encode_public_key(&wg.public_key()), pub_b64);
         assert_eq!(wg.peer.endpoint.to_string(), "p1.proxy.example.com:51820");
+        assert_eq!(wg.peer.preshared_key, Some([0x42; 32]));
 
         let enrolled = loaded
             .into_enrolled_wireguard(key_path, secret, Some(state_path), None)
             .unwrap();
         assert_eq!(enrolled.ingresses.len(), 2);
+        assert_eq!(enrolled.preshared_key, Some([0x42; 32]));
         let debug = format!("{enrolled:?}");
         assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(&sample_key(0x42)));
 
         // Wrong private key is refused loudly.
         let (other_secret, _) = generate_keypair();
-        assert!(loaded.to_wg_quick_config(&other_secret).is_err());
+        assert!(loaded.to_wg_quick_config(&other_secret, None).is_err());
     }
 
     #[test]

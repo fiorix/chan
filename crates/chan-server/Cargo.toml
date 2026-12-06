@@ -95,6 +95,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+zeroize = { workspace = true }
 
 # The handoff endpoint's account SID, its owner-only pipes and the client's
 # check of the account serving them: the Win32 calls this crate, which

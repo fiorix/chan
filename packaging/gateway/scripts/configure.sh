@@ -146,6 +146,58 @@ fi
 REPLACED_INGRESSES=${REPLACED[WIREGUARD_INGRESSES]:-}
 REPLACED_POOL_V4=${REPLACED[WIREGUARD_POOL_V4]:-}
 
+# Read the primary key of an existing valid WIREGUARD_PSK_KEYS ring in
+# profile.env so a rerun rotates to new;old without orphaning encrypted peer
+# rows in Postgres. Never printed to stdout.
+existing_wireguard_psk_primary() {
+    python3 - "$1" <<'PYTHON'
+import base64
+import binascii
+import re
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as file:
+        lines = file.read().decode("utf-8", "replace").splitlines()
+except OSError:
+    sys.exit(0)
+raw = ""
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    name, equals, value = stripped.partition("=")
+    if equals and name.strip() == "WIREGUARD_PSK_KEYS":
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1].strip()
+        raw = value
+if not raw:
+    sys.exit(0)
+parts = [p.strip() for p in raw.split(";")]
+if not (1 <= len(parts) <= 2) or any(not p for p in parts):
+    sys.exit(0)
+decoded = []
+for part in parts:
+    if re.fullmatch(r"[0-9a-fA-F]{64}", part):
+        decoded.append(bytes.fromhex(part))
+    elif len(part) == 44:
+        try:
+            key = base64.b64decode(part, validate=True)
+        except (binascii.Error, ValueError):
+            sys.exit(0)
+        if len(key) != 32 or base64.b64encode(key).decode() != part:
+            sys.exit(0)
+        decoded.append(key)
+    else:
+        sys.exit(0)
+if len(decoded) == 2 and decoded[0] == decoded[1]:
+    sys.exit(0)
+print(parts[0])
+PYTHON
+}
+EXISTING_WIREGUARD_PSK_KEY=$(existing_wireguard_psk_primary /etc/chan-gateway/profile.env) || EXISTING_WIREGUARD_PSK_KEY=
+
 read -rp "Postgres user [chan]: " PG_USER
 PG_USER=${PG_USER:-chan}
 
@@ -592,6 +644,14 @@ generate_unique_bearer_token; IDENTITY_ADMIN_TOKEN=$UNIQUE_BEARER_TOKEN
 generate_unique_bearer_token; DEVSERVER_OPERATOR_ADMIN_TOKEN=$UNIQUE_BEARER_TOKEN
 generate_unique_bearer_token; DEVSERVER_IDENTITY_ADMIN_TOKEN=$UNIQUE_BEARER_TOKEN
 generate_unique_bearer_token; DEVSERVER_PROFILE_ADMIN_TOKEN=$UNIQUE_BEARER_TOKEN
+if [[ -n $WG_INGRESSES ]]; then
+    generate_unique_bearer_token; WIREGUARD_PSK_KEY=$UNIQUE_BEARER_TOKEN
+    if [[ -n $EXISTING_WIREGUARD_PSK_KEY && $EXISTING_WIREGUARD_PSK_KEY != "$WIREGUARD_PSK_KEY" ]]; then
+        WIREGUARD_PSK_KEYS="${WIREGUARD_PSK_KEY};${EXISTING_WIREGUARD_PSK_KEY}"
+    else
+        WIREGUARD_PSK_KEYS="${WIREGUARD_PSK_KEY}"
+    fi
+fi
 
 mapfile -t ADMISSION_KEYS < <("$SCRIPT_DIR/generate-admission-keypair.py")
 [[ ${#ADMISSION_KEYS[@]} -eq 2 ]] || { echo "admission key generation failed" >&2; exit 1; }
@@ -641,7 +701,7 @@ DATABASE_URL=${MIGRATION_DATABASE_URL}
 IDENTITY_DATABASE_PASSWORD=${IDENTITY_DATABASE_PASSWORD}
 PROFILE_DATABASE_PASSWORD=${PROFILE_DATABASE_PASSWORD}
 CHAN_GATEWAY_MIGRATIONS=only
-EXPECTED_SQLX_MIGRATION=18
+EXPECTED_SQLX_MIGRATION=19
 DATABASE_ROLE_POLICY_VERSION=2
 EOF
 )"
@@ -658,24 +718,27 @@ WIREGUARD_ALLOWED_IPS=${WG_ALLOWED_IPS}
 EOF
 )
     PROFILE_WIREGUARD_ENV=$(cat <<EOF
-# Enrollment pool. Its first host address is never allocated: every ingress
-# interface answers on it (identity's WIREGUARD_INGRESS_ADDRESSES).
+# Enrollment pool and preshared-key ring. The pool's first host address is
+# never allocated: every ingress interface answers on it (identity's
+# WIREGUARD_INGRESS_ADDRESSES).
 WIREGUARD_POOL_V4=${WG_POOL_V4}
+WIREGUARD_PSK_KEYS=${WIREGUARD_PSK_KEYS}
 EOF
 )
 else
     IDENTITY_WIREGUARD_ENV=$(cat <<EOF
 # WireGuard enrollment is off. To offer it, set the three values below
-# together with WIREGUARD_POOL_V4 in profile.env, after the kernel interface
-# of every listed node is up.
+# together with WIREGUARD_POOL_V4 and WIREGUARD_PSK_KEYS in profile.env,
+# after the kernel interface of every listed node is up.
 # WIREGUARD_INGRESSES=${PROXY_ID}=<interface-public-key>@$(origin_host "$PROXY_BASE_URL"):51820
 # WIREGUARD_INGRESS_ADDRESSES=10.7.0.1
 # WIREGUARD_ALLOWED_IPS=10.7.0.1/32
 EOF
 )
     PROFILE_WIREGUARD_ENV=$(cat <<EOF
-# Enrollment pool; enable it together with identity's enrollment values.
+# Enrollment pool and preshared-key ring; enable together with identity's enrollment values.
 # WIREGUARD_POOL_V4=10.7.0.0/24
+# WIREGUARD_PSK_KEYS=
 EOF
 )
 fi
@@ -685,7 +748,7 @@ write_env /etc/chan-gateway/profile.env chan-gateway-profile 0640 "$(cat <<EOF
 BIND_ADDR=127.0.0.1:7001
 DATABASE_URL=${PROFILE_DATABASE_URL}
 CHAN_GATEWAY_MIGRATIONS=external
-EXPECTED_SQLX_MIGRATION=18
+EXPECTED_SQLX_MIGRATION=19
 DATABASE_ROLE_POLICY_VERSION=2
 PROFILE_AUTH_TOKEN=${PROFILE_AUTH_TOKEN}
 PROFILE_ADMIN_TOKEN=${PROFILE_ADMIN_TOKEN}
@@ -712,7 +775,7 @@ BIND_ADDR=127.0.0.1:7000
 INTERNAL_BIND_ADDR=127.0.0.1:7004
 DATABASE_URL=${IDENTITY_DATABASE_URL}
 CHAN_GATEWAY_MIGRATIONS=external
-EXPECTED_SQLX_MIGRATION=18
+EXPECTED_SQLX_MIGRATION=19
 DATABASE_ROLE_POLICY_VERSION=2
 COOKIE_SECURE=true
 PROFILE_SERVICE_URL=http://127.0.0.1:7001

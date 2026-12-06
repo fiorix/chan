@@ -966,7 +966,7 @@ async fn settle<R: tauri::Runtime>(app: AppHandle<R>, action: CallbackAction) {
                     return;
                 }
             };
-            let enrollment = match prepare_enrollment(
+            let (enrollment, preshared_key) = match prepare_enrollment(
                 &state,
                 &gateway.id,
                 enrolling.as_ref(),
@@ -974,7 +974,8 @@ async fn settle<R: tauri::Runtime>(app: AppHandle<R>, action: CallbackAction) {
             )
             .await
             {
-                Ok(enrollment) => enrollment,
+                Ok(Some((enrollment, psk))) => (Some(enrollment), psk),
+                Ok(None) => (None, None),
                 Err(error) => {
                     revoke_unkept(
                         &gateway.id,
@@ -1002,6 +1003,8 @@ async fn settle<R: tauri::Runtime>(app: AppHandle<R>, action: CallbackAction) {
                 prior_pat: None,
                 enrolling,
                 enrollment,
+                preshared_key,
+                prior_psk: None,
                 recorded: None,
                 #[cfg(test)]
                 attempt: Arc::clone(&gateway.attempt),
@@ -1091,9 +1094,22 @@ struct SigninWrites {
     prior_pat: Option<Option<StoredPat>>,
     enrolling: Option<Enrolling>,
     enrollment: Option<crate::config::WireguardEnrollment>,
+    preshared_key: Option<[u8; 32]>,
+    prior_psk: Option<Option<Vec<u8>>>,
     recorded: Option<(crate::config::Gateway, crate::config::Gateway)>,
     #[cfg(test)]
     attempt: Arc<GatewayAttempt>,
+}
+
+impl Drop for SigninWrites {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            zeroize::Zeroize::zeroize(psk);
+        }
+        if let Some(Some(prior)) = self.prior_psk.as_mut() {
+            zeroize::Zeroize::zeroize(prior);
+        }
+    }
 }
 
 impl crate::gateway::CredentialWrites for SigninWrites {
@@ -1245,15 +1261,42 @@ impl SigninWrites {
         {
             return Err("WireGuard: enrollment was superseded".into());
         }
-        enrollment.configs(&enrolling.marker.public_key)?;
+        let prior_psk = crate::wireguard_keys::read_raw_psk_file(&enrolling.key_file)?;
+        crate::wireguard_keys::write_psk_for_key_file(
+            &enrolling.key_file,
+            self.preshared_key.as_ref(),
+        )?;
+        if let Err(err) = enrollment.configs(&enrolling.marker.public_key) {
+            let _ = crate::wireguard_keys::restore_raw_psk_for_key_file(
+                &enrolling.key_file,
+                prior_psk.as_deref(),
+            );
+            return Err(err);
+        }
         let before = row.clone();
         row.wireguard_enrolled_key = Some(enrolling.marker.public_key.clone());
         row.wireguard_enrollment = Some(enrollment.clone());
         let prepared = crate::wireguard::prepare(row);
-        prepared.validate()?;
+        if let Err(err) = prepared.validate() {
+            let _ = crate::wireguard_keys::restore_raw_psk_for_key_file(
+                &enrolling.key_file,
+                prior_psk.as_deref(),
+            );
+            return Err(err);
+        }
         row.wireguard_protection = prepared.protection;
+        self.prior_psk = Some(prior_psk);
         self.recorded = Some((before, row.clone()));
-        store.save(&cfg).map_err(|error| error.to_string())
+        if let Err(err) = store.save(&cfg).map_err(|error| error.to_string()) {
+            if let Some(prior) = &self.prior_psk {
+                let _ = crate::wireguard_keys::restore_raw_psk_for_key_file(
+                    &enrolling.key_file,
+                    prior.as_deref(),
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn undo_enrollment(&mut self) {
@@ -1272,6 +1315,12 @@ impl SigninWrites {
             };
             if !self.owns_enrollment(row, written) {
                 return Ok(());
+            }
+            if let (Some(enrolling), Some(prior)) = (&self.enrolling, &self.prior_psk) {
+                let _ = crate::wireguard_keys::restore_raw_psk_for_key_file(
+                    &enrolling.key_file,
+                    prior.as_deref(),
+                );
             }
             row.wireguard_enrolled_key = before.wireguard_enrolled_key.clone();
             row.wireguard_enrollment = before.wireguard_enrollment.clone();
@@ -1308,7 +1357,7 @@ async fn prepare_enrollment(
     id: &str,
     enrolling: Option<&Enrolling>,
     params: Option<crate::wireguard_keys::EnrollmentParams>,
-) -> Result<Option<crate::config::WireguardEnrollment>, String> {
+) -> Result<Option<(crate::config::WireguardEnrollment, Option<[u8; 32]>)>, String> {
     let Some(enrolling) = enrolling else {
         return Ok(None);
     };
@@ -1343,7 +1392,10 @@ async fn prepare_enrollment(
         &enrolling.entry,
         &params,
     )?;
-    Ok(Some(enrollment.parameters(enrolling.key_file.clone())))
+    Ok(Some((
+        enrollment.parameters(enrolling.key_file.clone()),
+        enrollment.config.peer.preshared_key,
+    )))
 }
 
 /// Put `pat` back as the stored token for `identity_origin`, or remove the
@@ -2334,6 +2386,8 @@ pub(crate) mod tests {
             prior_pat: None,
             enrolling: Some(enrolling),
             enrollment: Some(parameters),
+            preshared_key: Some([0x66; 32]),
+            prior_psk: None,
             recorded: None,
             attempt: Arc::clone(attempt),
         }
@@ -2416,6 +2470,13 @@ pub(crate) mod tests {
         );
         assert_eq!(row.wireguard_enrollment, Some(parameters));
         assert!(row.wireguard_pending_enrollment.is_none());
+        assert_eq!(
+            crate::wireguard_keys::read_psk_file(&crate::wireguard_keys::psk_path_for_key_file(
+                &enrolling.key_file
+            ))
+            .unwrap(),
+            Some([0x66; 32]),
+        );
         assert_eq!(read_stored_pat(&row.url).unwrap().unwrap().id, "new-pat");
         clear_gateway_pat(&row.url).unwrap();
     }
@@ -2461,6 +2522,14 @@ pub(crate) mod tests {
                 assert!(row.wireguard_enrolled_key.is_none());
                 assert_eq!(row.wireguard_pending_enrollment, Some(enrolling.marker));
                 assert_eq!(std::fs::read(&enrolling.key_file).unwrap(), bytes);
+                assert_eq!(
+                    crate::wireguard_keys::read_psk_file(
+                        &crate::wireguard_keys::psk_path_for_key_file(&enrolling.key_file)
+                    )
+                    .unwrap(),
+                    None,
+                    "after={after}, skip={skip}"
+                );
                 assert_eq!(read_stored_pat(&origin).unwrap().unwrap().id, "prior-pat");
                 clear_gateway_pat(&origin).unwrap();
             }

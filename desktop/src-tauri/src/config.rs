@@ -1446,13 +1446,24 @@ pub(crate) struct RecordedEnrollment {
     key: String,
     prior_file: Option<PathBuf>,
     prior_key: Option<String>,
+    prior_psk: Option<Vec<u8>>,
     prior_hosts: Vec<WireguardHost>,
     prior_enrollment: Option<WireguardEnrollment>,
     legacy_file: Option<WireguardCleanup>,
 }
 
+impl Drop for RecordedEnrollment {
+    fn drop(&mut self) {
+        if let Some(psk) = self.prior_psk.as_mut() {
+            zeroize::Zeroize::zeroize(psk);
+        }
+    }
+}
+
 /// Save public enrollment parameters atomically, then adopt the row. The
-/// generated key is read and validated but never rewritten by sign-in.
+/// generated key is read and validated but never rewritten by sign-in; any
+/// preshared key is persisted to `<gateway_id>.psk` (0600) and restored if
+/// the commit is undone.
 pub(crate) fn record_wireguard_enrollment(
     store: &Arc<Mutex<ConfigStore>>,
     manager: &crate::gateway::GatewayManager,
@@ -1475,13 +1486,23 @@ pub(crate) fn record_wireguard_enrollment(
         );
     }
     let dir = guard.wireguard_dir();
+    let prior_psk = crate::wireguard_keys::read_raw_psk_file(&dir, id)?;
+    crate::wireguard_keys::write_psk(&dir, id, enrollment.config.peer.preshared_key.as_ref())?;
     let source = crate::wireguard_keys::key_path(&dir, id);
     let parameters = enrollment.parameters(source);
-    parameters.configs(&enrollment.public_key)?;
+    if let Err(err) = parameters.configs(&enrollment.public_key) {
+        let _ = crate::wireguard_keys::restore_raw_psk_file(&dir, id, prior_psk.as_deref());
+        return Err(err);
+    }
     let old_conf = crate::wireguard_keys::conf_path(&dir, id);
     let legacy_file = if gw.wireguard.as_deref() == Some(old_conf.as_path()) {
-        crate::wireguard_keys::read_client_file(&old_conf)?
-            .map(|bytes| WireguardCleanup::new(old_conf, &bytes))
+        match crate::wireguard_keys::read_client_file(&old_conf) {
+            Ok(bytes) => bytes.map(|bytes| WireguardCleanup::new(old_conf, &bytes)),
+            Err(err) => {
+                let _ = crate::wireguard_keys::restore_raw_psk_file(&dir, id, prior_psk.as_deref());
+                return Err(err);
+            }
+        }
     } else {
         None
     };
@@ -1489,13 +1510,19 @@ pub(crate) fn record_wireguard_enrollment(
         written: parameters.clone(),
         key: enrollment.public_key.clone(),
         prior_file: gw.wireguard.take(),
-        prior_key: gw.wireguard_enrolled_key.replace(enrollment.public_key),
+        prior_key: gw.wireguard_enrolled_key.clone(),
+        prior_psk,
         prior_hosts: std::mem::take(&mut gw.wireguard_hosts),
         prior_enrollment: gw.wireguard_enrollment.replace(parameters),
         legacy_file,
     };
+    gw.wireguard_enrolled_key = Some(enrollment.public_key.clone());
     let gw = gw.clone();
-    guard.save(&cfg).map_err(|e| e.to_string())?;
+    if let Err(err) = guard.save(&cfg).map_err(|e| e.to_string()) {
+        let _ =
+            crate::wireguard_keys::restore_raw_psk_file(&dir, id, recorded.prior_psk.as_deref());
+        return Err(err);
+    }
     let adopted = manager.wireguard().map(|fabric| {
         fabric.retire(id);
         fabric
@@ -1514,12 +1541,14 @@ pub(crate) fn restore_wireguard_enrollment(
     recorded: &RecordedEnrollment,
 ) -> Result<(), String> {
     let mut guard = store.lock().unwrap();
+    let dir = guard.wireguard_dir();
     let mut cfg = guard.get().map_err(|e| e.to_string())?;
     if let Some(gw) = cfg
         .gateways
         .iter_mut()
         .find(|g| g.id == id && owns_enrollment(g, recorded))
     {
+        crate::wireguard_keys::restore_raw_psk_file(&dir, id, recorded.prior_psk.as_deref())?;
         gw.wireguard = recorded.prior_file.clone();
         gw.wireguard_enrolled_key = recorded.prior_key.clone();
         gw.wireguard_hosts = recorded.prior_hosts.clone();

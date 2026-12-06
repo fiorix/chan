@@ -113,6 +113,7 @@ impl Config {
             std::env::var("WIREGUARD_RELEASE_GRACE_MINUTES")
                 .ok()
                 .as_deref(),
+            std::env::var("WIREGUARD_PSK_KEYS").ok().as_deref(),
         )?;
         Ok(Self {
             bind_addr,
@@ -185,7 +186,18 @@ mod tests {
             )
             .unwrap(),
             devserver_retention: None,
-            wireguard: crate::wireguard::Config::default(),
+            wireguard: crate::wireguard::Config::parse(
+                Some("10.7.0.0/24"),
+                None,
+                None,
+                None,
+                Some(
+                    "sentinel-psk-ring-0000000000000000000000000000000000000000000000"
+                        .replace("sentinel-psk-ring-", "deadbeefcafebabe01")
+                        .as_str(),
+                ),
+            )
+            .unwrap(),
         };
         let debug = format!("{cfg:?}");
         for secret in [
@@ -193,6 +205,7 @@ mod tests {
             "sentinel-profile-auth",
             "sentinel-profile-admin",
             "sentinel-controller-token",
+            "deadbeefcafebabe01",
         ] {
             assert!(!debug.contains(secret), "Debug leaked {secret}");
         }

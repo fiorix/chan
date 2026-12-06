@@ -25,8 +25,8 @@ Nothing is reconciled until the first list arrives: an unknown desired set must 
 Each pass reads the interface's peer keys with `wg show IFACE dump` (the first line, the interface's own keys and port, is skipped and never kept or logged) and compares the desired set, the managed set and that list:
 
 - a managed key no longer desired is removed with `wg set IFACE peer KEY remove` and forgotten; if the interface already lacks it, it is only forgotten;
-- a desired key on neither the interface nor the managed set is recorded as managed, then added with `wg set IFACE peer KEY allowed-ips A,B`;
-- a managed key whose desired allowed IPs differ from the recorded ones is set to the desired list, then recorded;
+- a desired key on neither the interface nor the managed set is recorded as managed, then added with `wg set IFACE peer KEY preshared-key (/dev/stdin|/dev/null) allowed-ips A,B` (piping the preshared key over stdin when present);
+- a managed key whose desired allowed IPs or preshared-key SHA-256 digest differ from the recorded ones is set to the desired parameters, then recorded;
 - a managed key the operator removed is added back while it is desired;
 - a desired key already on the interface but not managed is an operator's peer: logged once at warn as a conflict while it lasts, never changed.
 
@@ -36,7 +36,7 @@ Allowed IPs are compared as recorded, canonical and sorted, not against what the
 
 ## The managed set
 
-`peers.json` under `STATE_DIRECTORY` holds the keys the agent added and the allowed IPs it gave them, with the interface name and a format version. It is written atomically (a sibling file, `fsync`, rename, a directory `fsync`) after every change and read once at start.
+`peers.json` under `STATE_DIRECTORY` holds the keys the agent added, the allowed IPs it gave them, and an optional lowercase hex SHA-256 digest (`psk_sha256`) of each peer's preshared key (never the raw preshared key), with the interface name and a format version (v2; legacy v1 files load with `psk_sha256: None` and upgrade on the next write). It is written atomically (a sibling file, `fsync`, rename, a directory `fsync`) after every change and read once at start.
 
 The write order is what keeps the guarantee across a failed `wg` call or a crash: a key is recorded before it is added and forgotten only after it is removed. The worst a crash can leave is a managed key the interface lacks, which the next pass adds back or forgets; it can never leave a peer the agent added outside the set, where it would look like an operator's and never be removed after a revoke.
 
@@ -59,7 +59,7 @@ Log lines name the interface, the key (a public key) and the action; the bearer 
 
 ## Invariants
 
-- The only `wg` argvs are `show IFACE dump`, `set IFACE peer KEY allowed-ips A,B` and `set IFACE peer KEY remove`, with the one configured interface.
+- The only `wg` argvs are `show IFACE dump`, `set IFACE peer KEY preshared-key (/dev/stdin|/dev/null) allowed-ips A,B` and `set IFACE peer KEY remove`, with the one configured interface; preshared keys travel only via stdin.
 - A key is removed or changed only if the managed set holds it.
 - A key is in `peers.json` whenever the agent may have added it to the interface, and the set in memory never holds a change the file lacks.
 - No reconcile runs before identity has served a list.

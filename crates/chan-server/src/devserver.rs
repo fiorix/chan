@@ -3918,6 +3918,13 @@ async fn start_wireguard_tunnel(
     let public_key =
         base64::engine::general_purpose::STANDARD.encode(config.public_key().as_bytes());
     let endpoint = config.peer.endpoint.to_string();
+    if config.peer.preshared_key.is_none() {
+        tracing::warn!(
+            file = %path.display(),
+            %endpoint,
+            "manual WireGuard configuration has no PresharedKey; traffic lacks post-quantum protection"
+        );
+    }
     let tunnel = chan_wireguard::Tunnel::start(config)?;
     eprintln!(
         "chan devserver: WireGuard tunnel started from {}: endpoint {endpoint}, public key {public_key}",

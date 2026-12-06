@@ -7,9 +7,9 @@
 //! - a managed key no longer desired is removed from the interface (when
 //!   still there) and forgotten;
 //! - a desired key on neither the interface nor the managed set is recorded
-//!   as managed and then added with its allowed IPs;
-//! - a managed key whose desired allowed IPs differ from the recorded ones
-//!   is set to the desired list, then recorded;
+//!   as managed and then added with its preshared key and allowed IPs;
+//! - a managed key whose desired allowed IPs or preshared-key digest differ
+//!   from the recorded ones is set to the desired parameters, then recorded;
 //! - a managed key the operator removed from the interface is added again
 //!   while it is desired;
 //! - a desired key already on the interface but not managed is an
@@ -26,7 +26,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::peers::PeerSet;
+use crate::peers::{DesiredSet, ManagedSet};
 use crate::state::StateFile;
 use crate::wg::Wg;
 
@@ -52,7 +52,7 @@ pub struct Reconciler<W> {
     wg: W,
     interface: String,
     state: StateFile,
-    managed: PeerSet,
+    managed: ManagedSet,
     /// Operator peers already logged as a conflict, so each is logged once
     /// while it lasts.
     conflicts: BTreeSet<String>,
@@ -71,7 +71,7 @@ impl<W: Wg> Reconciler<W> {
         })
     }
 
-    pub fn managed(&self) -> &PeerSet {
+    pub fn managed(&self) -> &ManagedSet {
         &self.managed
     }
 
@@ -80,7 +80,7 @@ impl<W: Wg> Reconciler<W> {
     /// recorded before the next one starts.
     pub fn reconcile(
         &mut self,
-        desired: &PeerSet,
+        desired: &DesiredSet,
         stop: &dyn Fn() -> bool,
     ) -> anyhow::Result<Changes> {
         let present = self.wg.peer_keys()?;
@@ -109,11 +109,12 @@ impl<W: Wg> Reconciler<W> {
             })?;
         }
 
-        for (key, ips) in desired {
+        for (key, peer) in desired {
             if stop() {
                 return Ok(changes);
             }
             let on_interface = present.contains(key);
+            let target = peer.managed();
             match self.managed.get(key) {
                 None if on_interface => {
                     if self.conflicts.insert(key.clone()) {
@@ -127,29 +128,50 @@ impl<W: Wg> Reconciler<W> {
                 }
                 None => {
                     self.change_managed(|managed| {
-                        managed.insert(key.clone(), ips.clone());
+                        managed.insert(key.clone(), target);
                     })?;
-                    self.wg.set_allowed_ips(key, ips)?;
-                    tracing::info!(interface = %self.interface, key = %key, allowed_ips = %ips.join(","), "added peer");
+                    self.wg
+                        .set_peer(key, &peer.allowed_ips, peer.preshared_key_str())?;
+                    tracing::info!(
+                        interface = %self.interface,
+                        key = %key,
+                        allowed_ips = %peer.allowed_ips.join(","),
+                        has_preshared_key = peer.preshared_key.is_some(),
+                        "added peer"
+                    );
                     changes.added += 1;
                 }
                 Some(recorded) if !on_interface => {
-                    let changed = recorded != ips;
-                    self.wg.set_allowed_ips(key, ips)?;
+                    let changed = recorded != &target;
+                    self.wg
+                        .set_peer(key, &peer.allowed_ips, peer.preshared_key_str())?;
                     if changed {
                         self.change_managed(|managed| {
-                            managed.insert(key.clone(), ips.clone());
+                            managed.insert(key.clone(), target);
                         })?;
                     }
-                    tracing::info!(interface = %self.interface, key = %key, allowed_ips = %ips.join(","), "added back a peer removed from the interface");
+                    tracing::info!(
+                        interface = %self.interface,
+                        key = %key,
+                        allowed_ips = %peer.allowed_ips.join(","),
+                        has_preshared_key = peer.preshared_key.is_some(),
+                        "added back a peer removed from the interface"
+                    );
                     changes.added += 1;
                 }
-                Some(recorded) if recorded != ips => {
-                    self.wg.set_allowed_ips(key, ips)?;
+                Some(recorded) if recorded != &target => {
+                    self.wg
+                        .set_peer(key, &peer.allowed_ips, peer.preshared_key_str())?;
                     self.change_managed(|managed| {
-                        managed.insert(key.clone(), ips.clone());
+                        managed.insert(key.clone(), target);
                     })?;
-                    tracing::info!(interface = %self.interface, key = %key, allowed_ips = %ips.join(","), "updated peer's allowed IPs");
+                    tracing::info!(
+                        interface = %self.interface,
+                        key = %key,
+                        allowed_ips = %peer.allowed_ips.join(","),
+                        has_preshared_key = peer.preshared_key.is_some(),
+                        "updated peer"
+                    );
                     changes.updated += 1;
                 }
                 Some(_) => {}
@@ -166,7 +188,7 @@ impl<W: Wg> Reconciler<W> {
     /// then make it the set in memory: a failed write leaves memory equal to
     /// the file, so the caller's next `wg` call does not run and the next
     /// pass makes the change again.
-    fn change_managed(&mut self, edit: impl FnOnce(&mut PeerSet)) -> anyhow::Result<()> {
+    fn change_managed(&mut self, edit: impl FnOnce(&mut ManagedSet)) -> anyhow::Result<()> {
         let mut next = self.managed.clone();
         edit(&mut next);
         self.state.store(&next)?;
@@ -184,6 +206,7 @@ mod tests {
 
     use super::*;
     use crate::peers::tests::key;
+    use crate::peers::{DesiredPeer, ManagedPeer, PresharedKey};
     use crate::state::tests::TempDir;
     use crate::wg::WgCommand;
 
@@ -192,9 +215,9 @@ mod tests {
     /// "Text file busy".
     static FAKE_WG: Mutex<()> = Mutex::new(());
 
-    /// A stand-in `wg`: appends its argv to `argv.log`, answers
-    /// `show IFACE dump` from `dump`, and fails every `set` while `fail`
-    /// exists.
+    /// A stand-in `wg`: appends its argv to `argv.log`, records stdin piped
+    /// to `preshared-key /dev/stdin` in `stdin.log`, answers `show IFACE dump`
+    /// from `dump`, and fails every `set` while `fail` exists.
     struct FakeWg {
         dir: TempDir,
     }
@@ -206,6 +229,7 @@ mod tests {
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> '{dir}/argv.log'\n\
                  if [ \"$1\" = set ] && [ -e '{dir}/fail' ]; then echo 'set refused' >&2; exit 1; fi\n\
+                 if [ \"$1\" = set ] && [ \"$5\" = preshared-key ] && [ \"$6\" = /dev/stdin ]; then cat >> '{dir}/stdin.log'; fi\n\
                  if [ \"$1\" = show ] && [ \"$3\" = dump ]; then cat '{dir}/dump'; exit $?; fi\n\
                  exit 0\n",
                 dir = dir.0.display()
@@ -247,6 +271,14 @@ mod tests {
             let _ = fs::remove_file(&path);
             lines.lines().map(str::to_string).collect()
         }
+
+        /// The stdin lines piped to `preshared-key /dev/stdin` since the last call.
+        fn take_stdin(&self) -> Vec<String> {
+            let path = self.dir.0.join("stdin.log");
+            let lines = fs::read_to_string(&path).unwrap_or_default();
+            let _ = fs::remove_file(&path);
+            lines.lines().map(str::to_string).collect()
+        }
     }
 
     fn reconciler(fake: &FakeWg, state_dir: &Path) -> Reconciler<WgCommand> {
@@ -258,16 +290,47 @@ mod tests {
         .unwrap()
     }
 
-    fn set(peers: &[(String, &[&str])]) -> PeerSet {
+    fn set(peers: &[(String, &[&str])]) -> DesiredSet {
         peers
             .iter()
-            .map(|(k, ips)| (k.clone(), ips.iter().map(|s| s.to_string()).collect()))
+            .map(|(k, ips)| {
+                (
+                    k.clone(),
+                    DesiredPeer {
+                        allowed_ips: ips.iter().map(|s| s.to_string()).collect(),
+                        preshared_key: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn set_with_psk(peers: &[(String, &[&str], Option<String>)]) -> DesiredSet {
+        peers
+            .iter()
+            .map(|(k, ips, psk)| {
+                (
+                    k.clone(),
+                    DesiredPeer {
+                        allowed_ips: ips.iter().map(|s| s.to_string()).collect(),
+                        preshared_key: psk.as_deref().map(|raw| PresharedKey::parse(raw).unwrap()),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn managed_from(desired: &DesiredSet) -> ManagedSet {
+        desired
+            .iter()
+            .map(|(k, peer)| (k.clone(), peer.managed()))
             .collect()
     }
 
     const NEVER: &dyn Fn() -> bool = &|| false;
 
-    /// Every argv the agent passed is one of its three shapes, on wg0.
+    /// Every argv the agent passed is one of its four shapes, on wg0, and
+    /// never puts a preshared key in argv.
     fn assert_only_allowed_argv(argv: &[String]) {
         for line in argv {
             let words: Vec<&str> = line.split(' ').collect();
@@ -275,7 +338,16 @@ mod tests {
                 || matches!(words.as_slice(), ["set", "wg0", "peer", _, "remove"])
                 || matches!(
                     words.as_slice(),
-                    ["set", "wg0", "peer", _, "allowed-ips", _]
+                    [
+                        "set",
+                        "wg0",
+                        "peer",
+                        _,
+                        "preshared-key",
+                        "/dev/stdin" | "/dev/null",
+                        "allowed-ips",
+                        _
+                    ]
                 );
             assert!(ok, "unexpected wg argv: {line}");
         }
@@ -305,9 +377,12 @@ mod tests {
             argv,
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.2/32", key(1)),
                 format!(
-                    "set wg0 peer {} allowed-ips 10.7.0.3/32,fd00:7::3/128",
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.2/32",
+                    key(1)
+                ),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.3/32,fd00:7::3/128",
                     key(2)
                 ),
             ]
@@ -340,11 +415,17 @@ mod tests {
             [
                 "show wg0 dump".to_string(),
                 format!("set wg0 peer {} remove", key(1)),
-                format!("set wg0 peer {} allowed-ips 10.7.0.4/32", key(2)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.4/32",
+                    key(2)
+                ),
             ]
         );
         all_argv.extend(argv);
-        assert_eq!(rec.managed(), &set(&[(key(2), &["10.7.0.4/32"])]));
+        assert_eq!(
+            rec.managed(),
+            &managed_from(&set(&[(key(2), &["10.7.0.4/32"])]))
+        );
 
         // A managed key the operator removed is added back while desired.
         fake.set_dump(&[(operator.clone(), "10.9.0.1/32")]);
@@ -355,14 +436,17 @@ mod tests {
             argv,
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.4/32", key(2)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.4/32",
+                    key(2)
+                ),
             ]
         );
         all_argv.extend(argv);
 
         // Desired set empty: the managed key goes, the operator's stays.
         fake.set_dump(&[(operator.clone(), "10.9.0.1/32"), (key(2), "10.7.0.4/32")]);
-        rec.reconcile(&PeerSet::new(), NEVER).unwrap();
+        rec.reconcile(&DesiredSet::new(), NEVER).unwrap();
         let argv = fake.take_argv();
         assert_eq!(
             argv,
@@ -381,6 +465,78 @@ mod tests {
         assert!(!all_argv.iter().any(|l| l.contains("private-key")
             || l.contains("listen-port")
             || l.contains("fwmark")));
+    }
+
+    #[test]
+    fn preshared_keys_flow_via_stdin_never_enter_argv_or_disk_and_reconcile_on_rotation() {
+        let _serial = FAKE_WG.lock().unwrap_or_else(|e| e.into_inner());
+        let fake = FakeWg::new();
+        let state = TempDir::new("reconcile-psk");
+
+        // Start from a legacy v1 peers.json where key(1) had no PSK.
+        let v1 = format!(
+            r#"{{"version":1,"interface":"wg0","peers":{{"{}":["10.7.0.2/32"]}}}}"#,
+            key(1)
+        );
+        fs::write(state.0.join("peers.json"), v1).unwrap();
+        fake.set_dump(&[(key(1), "10.7.0.2/32")]);
+
+        let mut rec = reconciler(&fake, &state.0);
+        let psk_a = key(91);
+        let psk_b = key(92);
+
+        // Peer re-enrolls with psk_a: reconciler updates wg via stdin and stores only SHA-256.
+        let desired_a = set_with_psk(&[(key(1), &["10.7.0.2/32"], Some(psk_a.clone()))]);
+        let changes = rec.reconcile(&desired_a, NEVER).unwrap();
+        assert_eq!(changes.updated, 1);
+        let argv_a = fake.take_argv();
+        assert_only_allowed_argv(&argv_a);
+        assert_eq!(
+            argv_a,
+            [
+                "show wg0 dump".to_string(),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/stdin allowed-ips 10.7.0.2/32",
+                    key(1)
+                ),
+            ]
+        );
+        assert_eq!(fake.take_stdin(), [psk_a.as_str()]);
+        assert!(!argv_a.iter().any(|l| l.contains(&psk_a)));
+
+        let on_disk = fs::read_to_string(state.0.join("peers.json")).unwrap();
+        assert!(!on_disk.contains(&psk_a), "raw PSK leaked to peers.json");
+        assert_eq!(
+            rec.managed().get(&key(1)),
+            Some(&ManagedPeer {
+                allowed_ips: vec!["10.7.0.2/32".into()],
+                psk_sha256: Some(
+                    PresharedKey::parse(&psk_a)
+                        .unwrap()
+                        .sha256_hex()
+                        .to_string()
+                ),
+            })
+        );
+
+        // Idle pass with identical PSK does not invoke wg set again.
+        let changes = rec.reconcile(&desired_a, NEVER).unwrap();
+        assert!(!changes.any());
+        assert_eq!(fake.take_argv(), ["show wg0 dump"]);
+        assert!(fake.take_stdin().is_empty());
+
+        // Rotating PSK with unchanged allowed_ips triggers wg set with the new PSK.
+        let desired_b = set_with_psk(&[(key(1), &["10.7.0.2/32"], Some(psk_b.clone()))]);
+        let changes = rec.reconcile(&desired_b, NEVER).unwrap();
+        assert_eq!(changes.updated, 1);
+        let argv_b = fake.take_argv();
+        assert_only_allowed_argv(&argv_b);
+        assert_eq!(fake.take_stdin(), [psk_b.as_str()]);
+        let on_disk = fs::read_to_string(state.0.join("peers.json")).unwrap();
+        assert!(
+            !on_disk.contains(&psk_b),
+            "rotated PSK leaked to peers.json"
+        );
     }
 
     #[test]
@@ -418,7 +574,7 @@ mod tests {
         let _serial = FAKE_WG.lock().unwrap_or_else(|e| e.into_inner());
         let fake = FakeWg::new();
         let state = TempDir::new("reconcile-restart");
-        let desired = set(&[(key(1), &["10.7.0.2/32"])]);
+        let desired = set_with_psk(&[(key(1), &["10.7.0.2/32"], Some(key(93)))]);
 
         // The add's `wg set` fails after the key was recorded.
         let mut rec = reconciler(&fake, &state.0);
@@ -427,26 +583,31 @@ mod tests {
         assert!(error.contains("set refused"), "{error}");
         fake.failing(false);
         fake.take_argv();
+        fake.take_stdin();
         drop(rec);
 
         // A restarted agent still manages the key, finds it missing and
-        // adds it.
+        // adds it along with its preshared key.
         let mut rec = reconciler(&fake, &state.0);
-        assert_eq!(rec.managed(), &desired);
+        assert_eq!(rec.managed(), &managed_from(&desired));
         rec.reconcile(&desired, NEVER).unwrap();
         assert_eq!(
             fake.take_argv(),
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.2/32", key(1)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/stdin allowed-ips 10.7.0.2/32",
+                    key(1)
+                ),
             ]
         );
+        assert_eq!(fake.take_stdin(), [key(93)]);
 
         // Once desired no more, the restarted agent removes it.
         fake.set_dump(&[(key(1), "10.7.0.2/32"), (key(60), "10.9.0.2/32")]);
         drop(rec);
         let mut rec = reconciler(&fake, &state.0);
-        rec.reconcile(&PeerSet::new(), NEVER).unwrap();
+        rec.reconcile(&DesiredSet::new(), NEVER).unwrap();
         assert_eq!(
             fake.take_argv(),
             [
@@ -469,7 +630,7 @@ mod tests {
         // The operator removed the peer, then the gateway stopped listing
         // it: nothing is left to remove.
         fake.set_dump(&[]);
-        let changes = rec.reconcile(&PeerSet::new(), NEVER).unwrap();
+        let changes = rec.reconcile(&DesiredSet::new(), NEVER).unwrap();
         assert_eq!((changes.removed, changes.forgotten), (0, 1));
         assert_eq!(fake.take_argv(), ["show wg0 dump"]);
         assert!(StateFile::new(&state.0, "wg0").load().unwrap().is_empty());
@@ -512,12 +673,15 @@ mod tests {
             fake.take_argv(),
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.2/32", key(1)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.2/32",
+                    key(1)
+                ),
             ]
         );
         assert_eq!(
             StateFile::new(&state.0, "wg0").load().unwrap(),
-            desired,
+            managed_from(&desired),
             "the file holds the key once its set ran"
         );
 
@@ -525,7 +689,7 @@ mod tests {
         fake.set_dump(&[(key(1), "10.7.0.2/32")]);
         drop(rec);
         let mut rec = reconciler(&fake, &state.0);
-        rec.reconcile(&PeerSet::new(), NEVER).unwrap();
+        rec.reconcile(&DesiredSet::new(), NEVER).unwrap();
         assert_eq!(
             fake.take_argv(),
             [
@@ -560,10 +724,16 @@ mod tests {
             fake.take_argv(),
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.5/32", key(1)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.5/32",
+                    key(1)
+                ),
             ]
         );
-        assert_eq!(StateFile::new(&state.0, "wg0").load().unwrap(), moved);
+        assert_eq!(
+            StateFile::new(&state.0, "wg0").load().unwrap(),
+            managed_from(&moved)
+        );
     }
 
     #[test]
@@ -584,7 +754,10 @@ mod tests {
             fake.take_argv(),
             [
                 "show wg0 dump".to_string(),
-                format!("set wg0 peer {} allowed-ips 10.7.0.2/32", key(1)),
+                format!(
+                    "set wg0 peer {} preshared-key /dev/null allowed-ips 10.7.0.2/32",
+                    key(1)
+                ),
             ]
         );
         assert_eq!(StateFile::new(&state.0, "wg0").load().unwrap().len(), 1);

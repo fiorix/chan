@@ -72,16 +72,45 @@ pub(crate) struct Discovery {
 /// `addresses` is the peer's one address set, valid on every ingress.
 /// `server_public_key`, `endpoint` and `hosts` describe the first ingress,
 /// for a desktop that reads no list; `ingresses` is discovery's list.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Parameters {
     pub server_public_key: String,
     pub endpoint: String,
     pub addresses: Vec<String>,
     pub allowed_ips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub persistent_keepalive: Option<u16>,
     pub hosts: Vec<HostRoute>,
     pub ingresses: Vec<IngressParameters>,
+}
+
+impl std::fmt::Debug for Parameters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Parameters")
+            .field("server_public_key", &self.server_public_key)
+            .field("endpoint", &self.endpoint)
+            .field("addresses", &self.addresses)
+            .field("allowed_ips", &self.allowed_ips)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("hosts", &self.hosts)
+            .field("ingresses", &self.ingresses)
+            .finish()
+    }
+}
+
+impl Drop for Parameters {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 /// One ingress as the redeem lists it: discovery's entry, with the key
@@ -189,13 +218,18 @@ impl WireguardEnrollment {
         }
     }
 
-    pub(crate) fn parameters(&self, addresses: Vec<String>) -> Parameters {
+    pub(crate) fn parameters(
+        &self,
+        addresses: Vec<String>,
+        preshared_key: Option<String>,
+    ) -> Parameters {
         let first = self.first();
         Parameters {
             server_public_key: first.ingress.public_key.clone(),
             endpoint: first.ingress.endpoint.clone(),
             addresses,
             allowed_ips: self.allowed_ips.clone(),
+            preshared_key,
             persistent_keepalive: self.persistent_keepalive,
             hosts: first.hosts.clone(),
             ingresses: self
@@ -424,7 +458,7 @@ pub(crate) async fn devserver_enroll(
     let mut response = Json(DevserverEnrollResponse {
         tunnel_url,
         ingress_addresses: config.ingress_addresses().to_vec(),
-        wireguard: config.parameters(peer.addresses),
+        wireguard: config.parameters(peer.addresses.clone(), peer.preshared_key.clone()),
     })
     .into_response();
     response
@@ -492,7 +526,7 @@ mod tests {
     fn redeem_parameters_describe_the_first_ingress_and_list_discoverys_ingresses() {
         let enrollment = enrollment(Some(25));
         let peer = vec!["10.7.0.23/32".to_owned(), "fd00:7::17/128".to_owned()];
-        let parameters = serde_json::to_value(enrollment.parameters(peer)).unwrap();
+        let parameters = serde_json::to_value(enrollment.parameters(peer, None)).unwrap();
         assert_eq!(
             parameters,
             json!({
@@ -544,12 +578,19 @@ mod tests {
         // A keepalive that is off is absent from both, not null.
         let off = self::enrollment(None);
         for document in [
-            serde_json::to_value(off.parameters(Vec::new())).unwrap(),
+            serde_json::to_value(off.parameters(Vec::new(), None)).unwrap(),
             serde_json::to_value(off.discovery()).unwrap(),
         ] {
             assert!(document.get("persistent_keepalive").is_none(), "{document}");
+            assert!(document.get("preshared_key").is_none(), "{document}");
             assert!(document.get("ingresses").is_some());
         }
+        let with_psk = enrollment.parameters(Vec::new(), Some("secret-psk-value".into()));
+        assert!(!format!("{with_psk:?}").contains("secret-psk-value"));
+        assert_eq!(
+            serde_json::to_value(&with_psk).unwrap()["preshared_key"],
+            "secret-psk-value"
+        );
     }
 
     #[test]

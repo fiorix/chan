@@ -4,7 +4,7 @@ chan-tls holds the TLS trust decision of chan's Rust clients. It is one function
 
 ## Where it sits
 
-The crate depends on rustls (the ring provider, `std` and `tls12`) and tracing, and, by target, on rustls-platform-verifier (iOS, macOS and Windows) or on rustls-native-certs and webpki-roots (Linux, Android and the other Unixes). It has no HTTP, WebSocket, proxy, timeout or tunnel dependency, so the WireGuard agent takes the trust decision without the tunnel's h2 and yamux stack, and reqwest 0.12, reqwest 0.13 and tokio-tungstenite each take the same rustls type. It is a member of the root workspace, and the gateway workspace takes it by path, as it takes the tunnel crates.
+The crate depends on rustls (the ring provider, `std` and `tls12`), ring, ml-kem, zeroize and tracing, and, by target, on rustls-platform-verifier (iOS, macOS and Windows) or on rustls-native-certs and webpki-roots (Linux, Android and the other Unixes). It has no HTTP, WebSocket, proxy, timeout or tunnel dependency, so the WireGuard agent takes the trust decision without the tunnel's h2 and yamux stack, and reqwest 0.12, reqwest 0.13 and tokio-tungstenite each take the same rustls type. It is a member of the root workspace, and the gateway workspace takes it by path, as it takes the tunnel crates.
 
 The callers and what each keeps of its own:
 
@@ -36,7 +36,7 @@ On Android WebPKI verifies against the nonempty `/apex/com.android.conscrypt/cac
 
 On WebPKI platforms, the first client to build the shared verifier emits these one-time system-store diagnostics; the CLI update probe builds its client silently, so later clients do not replay diagnostics suppressed by it.
 
-The crate uses ring for every config it builds and installs ring as the process's default provider the first time, so a rustls config built from the default elsewhere in the process (tokio-tungstenite's own connector, the updater plugin's) negotiates with the same provider. The configs offer TLS 1.3 and TLS 1.2.
+The crate builds a hybrid post-quantum provider over ring and pure-Rust `ml-kem` (FIPS 203), placing `X25519MLKEM768` ahead of ring's classical `X25519`, `P-256` and `P-384` groups and exposing the classical `X25519` share beside `X25519MLKEM768` in the initial TLS 1.3 ClientHello so classical-only servers negotiate in one round trip. `default_provider()` and `install_default_provider()` install that provider as the process default without reading the operating system's certificate store, so clients built over reqwest's bundled roots (the gateway services and chan-server's extension proxy) negotiate `X25519MLKEM768` too. The configs offer TLS 1.3 and TLS 1.2; `X25519MLKEM768` applies to TLS 1.3 only.
 
 ## What it never offers
 
@@ -45,14 +45,14 @@ There is no option to turn verification off, to accept a certificate by hand or 
 ## Clients outside it
 
 - The CLI's local devserver client speaks cleartext to loopback and runs no TLS.
-- chan-server's extension proxy reaches loopback extension servers over reqwest's bundled roots.
-- The gateway's services (gateway-common, identity, devserver-proxy, admin) keep reqwest's bundled roots. devserver-proxy's identity client is one of them, so an `https://` identity internal listener behind a private CA verifies for the WireGuard agent and not for the devserver-proxy beside it. Identity's OAuth exchange runs on oauth2 4.4, which owns a reqwest 0.11 client on rustls 0.21, a different rustls whose config this crate cannot build.
+- chan-server's extension proxy reaches loopback extension servers over reqwest's bundled roots, using the process's default `X25519MLKEM768` provider installed at startup.
+- The gateway's services (gateway-common, identity, profile, devserver-proxy, devserver-control, admin) keep reqwest's bundled roots and install `chan_tls::install_default_provider()` at startup so every outbound TLS 1.3 handshake (including identity's OAuth 2.0 exchange on `oauth2` 5.x) offers `X25519MLKEM768`. devserver-proxy's identity client is one of them, so an `https://` identity internal listener behind a private CA verifies for the WireGuard agent and not for the devserver-proxy beside it.
 - The webviews use the operating system's own TLS stack and take no Rust config.
 
 ## Testing
 
 The unit tests build the config on the host and check that it shares one verifier, carries no ALPN, and refuses a leaf under an untrusted throwaway CA. On Linux they also verify letsencrypt.org's real chain, captured on 2026-04-08, at its capture time through the bundled roots alone with an empty system store, check that the floor still refuses the wrong name and an expired leaf, verify the throwaway leaf by name and by address with its CA injected as the system store, and count an unusable store certificate without trusting it; an integration test builds the config with `SSL_CERT_FILE` naming an empty file. The throwaway CA's key and its leaf's were discarded when they were made.
 
-The `test-support` feature is for the tests of the callers: `testing::recording` gives a copy of a config whose session store records the server name of every handshake started with it, and `testing::Sink` is a loopback listener that reads each ClientHello and records the ALPN it offers. A caller's test hands its client a recorded config, dials the sink, and reads back that the client started TLS with that config and offered its ALPN. `testing::pki` makes a CA and leaves it signs for a host name and `127.0.0.1` at run time, so a caller's test can write the CA to the bundle `SSL_CERT_FILE` names and stand up a server the shared decision must trust through the system store, as the model downloader's test of a TLS-inspecting proxy does. chan-tls's own integration tests build the same file in, since they link the library without the feature.
+The `test-support` feature is for the tests of the callers: `testing::recording` gives a copy of a config whose session store records the server name of every handshake started with it, and `testing::Sink` is a loopback listener that reads each ClientHello and records the ALPN, `supported_groups` and `key_share` entries it offers. A caller's test hands its client a recorded config, dials the sink, and reads back that the client started TLS with that config, led with `X25519MLKEM768`, and offered its ALPN. `testing::pki` makes a CA and leaves it signs for a host name and `127.0.0.1` at run time, so a caller's test can write the CA to the bundle `SSL_CERT_FILE` names and stand up a server the shared decision must trust through the system store, as the model downloader's test of a TLS-inspecting proxy does. chan-tls's own integration tests build the same file in, since they link the library without the feature.
 
 Cross-target type checks require the corresponding Rust target and the target's SDK or C headers for ring's build; native verification must run on that system. The iOS simulator smoke in `scripts/e2e/ios/run-simulator-smoke.sh` installs a throwaway CA in the simulator's trusted root store and serves the mock gateway over TLS; the app trusts that CA through the keychain alone, without `SSL_CERT_FILE`.

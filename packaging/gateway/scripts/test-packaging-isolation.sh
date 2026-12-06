@@ -430,8 +430,11 @@ require_env "$full_root/identity.env" WIREGUARD_INGRESSES \
     "p1=$key_a@P1.proxy.example.test:51820;p2=$key_b@[2001:db8::2]:51821"
 require_env "$full_root/identity.env" WIREGUARD_INGRESS_ADDRESSES 10.9.8.1
 require_env "$full_root/identity.env" WIREGUARD_ALLOWED_IPS 10.9.8.1/32
-require_wireguard_names "$full_root/profile.env" 'WIREGUARD_POOL_V4 '
+require_wireguard_names "$full_root/profile.env" 'WIREGUARD_POOL_V4 WIREGUARD_PSK_KEYS '
 require_env "$full_root/profile.env" WIREGUARD_POOL_V4 10.9.8.0/22
+first_psk_key=$(env_value "$full_root/profile.env" WIREGUARD_PSK_KEYS)
+[[ "$first_psk_key" =~ ^[0-9a-f]{64}$ ]] \
+    || die "profile.env does not carry one generated 64-hex WIREGUARD_PSK_KEYS: [$first_psk_key]"
 require_wireguard_names "$full_root/wireguard-agent.env" \
     'WIREGUARD_AGENT_TOKEN WIREGUARD_AGENT_HOST_ID WIREGUARD_INTERFACE '
 require_env "$full_root/wireguard-agent.env" WIREGUARD_AGENT_HOST_ID p1
@@ -612,6 +615,7 @@ WIREGUARD_PERSISTENT_KEEPALIVE='25'
 EOF
 cat >> "$full_root/profile.env" <<EOF
 PROFILE_AUTH_TOKEN=$marker
+WIREGUARD_PSK_KEYS=$marker
 WIREGUARD_POOL_V6=fd00:7::/64
 WIREGUARD_POOL_RESERVED=10.9.8.10,fd00:7::10
 WIREGUARD_RELEASE_GRACE_MINUTES=7
@@ -681,11 +685,19 @@ require_env "$full_root/identity.env" WIREGUARD_INGRESSES "$p2_entry"
 require_env "$full_root/identity.env" WIREGUARD_INGRESS_ADDRESSES 10.7.0.1
 require_env "$full_root/identity.env" WIREGUARD_ALLOWED_IPS 10.7.0.1/32
 require_env "$full_root/profile.env" WIREGUARD_POOL_V4 10.7.0.0/24
+fresh_psk_key=$(env_value "$full_root/profile.env" WIREGUARD_PSK_KEYS)
+[[ "$fresh_psk_key" =~ ^[0-9a-f]{64}$ ]] \
+    || die "profile.env does not carry one generated WIREGUARD_PSK_KEYS: [$fresh_psk_key]"
 [[ ! -e "$full_root/wireguard-agent.env" ]] \
     || die "configure wrote wireguard-agent.env without the agent's package"
 require_output "WIREGUARD_AGENT_HOST_ID to that node's id in WIREGUARD_INGRESSES."
 require_output 'Address = 10.7.0.1/24'
 refute_output 'is not one of them'
+configure_run 'rerun rotates WIREGUARD_PSK_KEYS to new;old' "$WORK/no-agent-bin" \
+    "$full_answers$p2_entry"$'\n\n'"$oauth_answers"
+rotated_psk_keys=$(env_value "$full_root/profile.env" WIREGUARD_PSK_KEYS)
+[[ "$rotated_psk_keys" =~ ^[0-9a-f]{64}\;"$fresh_psk_key"$ ]] \
+    || die "rerun did not rotate WIREGUARD_PSK_KEYS to new;old: [$rotated_psk_keys]"
 printf 'PASS configure: one ingress and the default pool, without the agent package\n'
 
 # An existing env file that cannot be read stops the run before its first

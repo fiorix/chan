@@ -6,18 +6,19 @@
 //! `confirmed_at: null` so we filter on that.
 
 use async_trait::async_trait;
-use oauth2::basic::BasicClient;
-use oauth2::reqwest::async_http_client;
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge, PkceCodeVerifier,
+    Scope, TokenResponse,
 };
 use reqwest::header;
 use serde::Deserialize;
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::providers::{Provider, UserInfo, OAUTH_EXCHANGE_TIMEOUT};
+use crate::providers::{
+    build_oauth_client, build_token_http_client, ConfiguredOAuthClient, Provider, UserInfo,
+    OAUTH_EXCHANGE_TIMEOUT,
+};
 
 const AUTH_URL: &str = "https://gitlab.com/oauth/authorize";
 const TOKEN_URL: &str = "https://gitlab.com/oauth/token";
@@ -45,6 +46,7 @@ pub struct GitLabProvider {
     client_id: ClientId,
     client_secret: ClientSecret,
     endpoints: GitLabEndpoints,
+    token_http: reqwest::Client,
     http: reqwest::Client,
 }
 
@@ -58,6 +60,7 @@ impl GitLabProvider {
         client_secret: String,
         endpoints: GitLabEndpoints,
     ) -> anyhow::Result<Self> {
+        let token_http = build_token_http_client(None)?;
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(2))
@@ -66,18 +69,19 @@ impl GitLabProvider {
             client_id: ClientId::new(client_id),
             client_secret: ClientSecret::new(client_secret),
             endpoints,
+            token_http,
             http,
         })
     }
 
-    fn oauth_client(&self, redirect_uri: &Url) -> anyhow::Result<BasicClient> {
-        Ok(BasicClient::new(
-            self.client_id.clone(),
-            Some(self.client_secret.clone()),
-            AuthUrl::new(self.endpoints.auth.clone())?,
-            Some(TokenUrl::new(self.endpoints.token.clone())?),
+    fn oauth_client(&self, redirect_uri: &Url) -> anyhow::Result<ConfiguredOAuthClient> {
+        build_oauth_client(
+            &self.client_id,
+            &self.client_secret,
+            &self.endpoints.auth,
+            &self.endpoints.token,
+            redirect_uri,
         )
-        .set_redirect_uri(RedirectUrl::new(redirect_uri.to_string())?))
     }
 }
 
@@ -108,7 +112,7 @@ impl Provider for GitLabProvider {
         let exchange = client
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .set_pkce_verifier(verifier)
-            .request_async(async_http_client);
+            .request_async(&self.token_http);
         let token = tokio::time::timeout(OAUTH_EXCHANGE_TIMEOUT, exchange)
             .await
             .map_err(|_| {

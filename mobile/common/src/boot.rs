@@ -32,6 +32,7 @@ pub fn run(
     context: tauri::Context<tauri::Wry>,
     platform_factory: impl FnOnce(tauri::AppHandle) -> Arc<dyn crate::MobilePlatform> + Send + 'static,
 ) {
+    chan_tls::install_default_provider();
     crate::init_tracing();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "chan-mobile starting");
     let store = Arc::new(Mutex::new(

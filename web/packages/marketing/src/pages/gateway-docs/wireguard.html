@@ -38,10 +38,11 @@ sudo wg show wg0 public-key</b></code>
       <p>The last command prints the interface's public key, for the next step. Open UDP port 51820 to the desktops. The interface lasts until a reboot: make it part of the server's network configuration.</p>
     </li>
     <li>
-      <h3>Set the pool and list the nodes</h3>
-      <p>Add the pool to <code>/etc/chan-gateway/profile.env</code>:</p>
+      <h3>Set the pool, preshared-key ring and list the nodes</h3>
+      <p>Add the pool and preshared-key encryption ring to <code>/etc/chan-gateway/profile.env</code>:</p>
       <div class="command-copy multiline" data-copy-block>
-        <code data-copy-value>WIREGUARD_POOL_V4=10.7.0.0/24</code>
+        <code data-copy-value>WIREGUARD_POOL_V4=10.7.0.0/24
+WIREGUARD_PSK_KEYS=&lt;openssl rand -hex 32&gt;</code>
         {{copyButton}}
       </div>
       <p>Add the list to <code>/etc/chan-gateway/identity.env</code>, with the key from step 1:</p>
@@ -56,6 +57,7 @@ WIREGUARD_ALLOWED_IPS=10.7.0.1/32</code>
           <thead><tr><th>Variable</th><th>Holds</th></tr></thead>
           <tbody>
             <tr><td><code>WIREGUARD_POOL_V4</code></td><td>The pool enrolled desktops take their tunnel addresses from. Each key takes one address for the whole gateway, whatever the number of nodes, so a <code>/24</code> holds 253 keys.</td></tr>
+            <tr><td><code>WIREGUARD_PSK_KEYS</code></td><td>One or two <code>;</code>-separated 32-byte keys (64 hex characters or 44-character base64) sealing each enrolled peer's post-quantum WireGuard preshared key in Postgres.</td></tr>
             <tr><td><code>WIREGUARD_INGRESSES</code></td><td>One <code>id=public_key@endpoint</code> entry per node, with <code>;</code> between entries, written without quotes. The id is the node id you gave the setup script, <code>p1</code>. The endpoint is the name or address, and the UDP port, where desktops reach the interface.</td></tr>
             <tr><td><code>WIREGUARD_INGRESS_ADDRESSES</code></td><td>The tunnel address, where a node answers inside the tunnel. Every node uses the same one, each with a key of its own.</td></tr>
             <tr><td><code>WIREGUARD_ALLOWED_IPS</code></td><td>What a desktop sends into a tunnel: the tunnel address alone.</td></tr>

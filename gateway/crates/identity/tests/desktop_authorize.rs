@@ -1189,6 +1189,7 @@ async fn full_flow_with_a_wireguard_key_enrolls_one_peer_and_answers_one_address
                 "id":Uuid::new_v4(), "user_id":uid, "token_id":body["token_id"],
                 "host":"p1", "public_key":body["public_key"],
                 "addresses":["10.7.0.23/32", "fd00:7::23/128"],
+                "preshared_key":key(77),
                 "created_at":"2026-01-01T00:00:00Z", "updated_at":"2026-01-01T00:00:00Z",
             }))
         })
@@ -1226,7 +1227,7 @@ async fn full_flow_with_a_wireguard_key_enrolls_one_peer_and_answers_one_address
         json!({
             "server_public_key":key(9), "endpoint":"p1.proxy.example.test:51820",
             "addresses":["10.7.0.23/32", "fd00:7::23/128"], "allowed_ips":["10.7.0.1/32", "fd00:7::1/128"],
-            "persistent_keepalive":25, "hosts":hosts("p1"),
+            "persistent_keepalive":25, "preshared_key":key(77), "hosts":hosts("p1"),
             "ingresses":[
                 {"id":"p1", "endpoint":"p1.proxy.example.test:51820", "server_public_key":key(9), "hosts":hosts("p1")},
                 {"id":"p2", "endpoint":"p2.proxy.example.test:51820", "server_public_key":key(10), "hosts":hosts("p2")},
