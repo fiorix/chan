@@ -147,7 +147,7 @@ fn err_from_reset(e: &ResetError) -> Response {
             unwritten,
             drafts,
             UNSETTLED_WHY,
-            "an Everything reset would wipe its recovery copy, so nothing was reset",
+            "an Everything reset would wipe it, so nothing was reset",
         ),
         ResetError::Held(error, drafts) => {
             super::metadata::held_records_refusal(error, drafts, None)
@@ -2644,6 +2644,19 @@ mod tests {
                 "{case}: {kept}"
             );
 
+            // The draft holds text that exists nowhere else: a later reset
+            // refuses over it, naming it, until it is saved or discarded.
+            let (status, body) = reset(&state, ResetModeView::Everything).await;
+            assert_eq!(
+                (status, body["code"].clone(), body["drafts"].clone()),
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!("unsaved_documents"),
+                    serde_json::json!([{"draft": draft}])
+                ),
+                "{case}: {body}"
+            );
+            state.try_workspace().unwrap().discard_draft(draft).unwrap();
             let (status, body) = reset(&state, ResetModeView::Everything).await;
             assert_ne!(
                 body["code"], "unsaved_documents",
@@ -2815,5 +2828,215 @@ mod tests {
         let (status, body) = reset(&state, ResetModeView::Workspace).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         server.abort();
+    }
+
+    /// A removal's hold on the editors, taken as a removal takes it, which
+    /// keeps them frozen until it drops.
+    fn removal_hold(state: &Arc<AppState>) -> Box<dyn std::any::Any + Send> {
+        Box::new(crate::routes::hold_editors(Arc::clone(state)).0)
+    }
+
+    /// The editors' freeze is held by each holder, not set by the last one:
+    /// one holder's end lets go of its own hold only, and every push is
+    /// refused while any holder holds. Two removals' holds; a removal's hold
+    /// that ends while a reset's or an import's freeze holds; and that
+    /// freeze ending while a removal's hold holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_holders_end_thaws_none_of_the_others() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _frames = doc.take_frames();
+        drop(workspace);
+        let push = |doc: &crate::doc_sessions::DocAttachHandle| {
+            let view = doc.session().http_read_view();
+            let end = view.content.encode_utf16().count();
+            doc.push(
+                view.authority_version,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([end, [0, "!"]])).unwrap(),
+                }],
+            )
+        };
+        let refused = |pushed: Result<(), crate::doc_sessions::PushError>, when: &str| {
+            assert!(
+                matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+                "a push {when} answered {pushed:?}"
+            )
+        };
+
+        let first = removal_hold(&state);
+        let second = removal_hold(&state);
+        drop(first);
+        refused(push(&doc), "after one of two removals' holds ended");
+        drop(second);
+        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+
+        let hold = removal_hold(&state);
+        let reset = EditorFreeze::new(&state);
+        drop(hold);
+        refused(push(&doc), "after a removal's hold ended inside a reset");
+        drop(reset);
+        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+
+        let reset = EditorFreeze::new(&state);
+        let hold = removal_hold(&state);
+        drop(reset);
+        refused(push(&doc), "after a reset ended inside a removal's hold");
+        drop(hold);
+        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+    }
+
+    /// An Everything reset wipes the drafts, which hold text that exists
+    /// nowhere else, so it refuses as a forget does while a draft holds text:
+    /// before it closes anything, naming the draft, the session, the terminal
+    /// and the draft as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_draft_that_holds_text_and_closes_nothing() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let mut frames = doc.take_frames();
+        workspace
+            .create_draft("untitled-1", "draft.md", "typed and kept nowhere else")
+            .unwrap();
+        let drafts = workspace.paths().drafts.clone();
+        let terminal = terminal(&state);
+        drop(workspace);
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "unsaved_documents", "{body}");
+        assert!(
+            body["drafts"]
+                .as_array()
+                .is_some_and(|drafts| drafts.iter().any(|held| held["draft"] == "untitled-1")),
+            "the refusal did not name the draft: {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|said| said.contains("untitled-1")),
+            "{body}"
+        );
+        assert!(drafts.join("untitled-1/draft.md").is_file());
+        assert!(state.doc_sessions.get("live.md").is_some());
+        assert!(state
+            .terminal_sessions
+            .roster()
+            .iter()
+            .any(|entry| entry.id == terminal.id()));
+        assert!(state.try_workspace().is_ok(), "the cell is restored");
+        assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
+        }));
+    }
+
+    /// A draft that holds no text, a directory with nothing but its lifetime
+    /// marker and empty files, refuses no reset: an Everything reset goes
+    /// ahead over it and wipes it. (The reset drops the workspace's row, so
+    /// this fixture's reopen then answers that it is not registered.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_goes_ahead_over_a_draft_that_holds_no_text() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .create_draft("untitled-1", "draft.md", "")
+            .unwrap();
+        workspace.create_draft_dir("untitled-2").unwrap();
+        let drafts = workspace.paths().drafts.clone();
+        drop(workspace);
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
+        assert!(
+            !drafts.exists(),
+            "the reset kept the drafts: {status}: {body}"
+        );
+    }
+
+    /// A reset's close records every drawing before it writes any
+    /// document's file, as a removal's hold does: looked at each of the
+    /// document's record writes while the reset runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reset_records_every_drawing_before_it_writes_a_document() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("live.excalidraw", board).unwrap();
+        let scene_record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/scenes/live.excalidraw.json");
+        let file = state.workspace_root.join("live.md");
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "live.excalidraw", "window")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        doc.push(
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+            }],
+        )
+        .unwrap();
+        canvas
+            .push(
+                vec![serde_json::json!({
+                    "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                    "index": "a1", "isDeleted": false,
+                })],
+                None,
+                None,
+            )
+            .unwrap();
+        drop(workspace);
+        let session = Arc::clone(doc.session());
+        let resetting = {
+            let state = state.clone();
+            tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
+        };
+        let mut seen = Vec::new();
+        let (status, body) = crate::doc_sessions::at_each_record_write(&session, resetting, |_| {
+            let written = std::fs::read_to_string(&file).is_ok_and(|text| text != "one");
+            seen.push((written, scene_record.is_file()));
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            seen.iter().any(|(written, _)| *written),
+            "fixture: the reset wrote no document: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(written, recorded)| !written || *recorded),
+            "(document written, drawing recorded) at each of the reset's document record \
+             writes: {seen:?}"
+        );
     }
 }

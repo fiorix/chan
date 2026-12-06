@@ -2098,9 +2098,13 @@ fn host_unserve_bound() -> std::time::Duration {
 /// workspace disappears from the launcher and does not survive a restart), not
 /// just unmounts it. The host's removal closes the workspace and then refuses,
 /// keeping the registration, while the workspace's editor recovery store holds
-/// a record, unless `unsaved` discards that text; the answer names the store,
-/// what it holds and the discard. A standalone serve ignores both -- it exits
-/// either way, and the caller forgets the local registry.
+/// a record or its drafts a draft that holds text, unless `unsaved` discards
+/// that text; the answer names the store, what it holds and the discard.
+/// Before either closes anything, the editors' hold refuses while a session's
+/// text reached neither its file nor its record. A standalone serve holds its
+/// editors the same way, refusing over such text unless a forget discards it,
+/// keeps the hold to its exit, and otherwise exits; the caller forgets the
+/// local registry.
 ///
 /// A host call has fifteen seconds to answer. At that bound the host future
 /// is dropped, releasing any root lock it holds, and the client receives
@@ -2114,7 +2118,11 @@ async fn handle_unserve(
     unsaved: chan_workspace::UnsavedText,
 ) -> ControlResponse {
     match scope {
-        UnserveScope::Standalone { root, shutdown_tx } => {
+        UnserveScope::Standalone {
+            root,
+            shutdown_tx,
+            editors,
+        } => {
             if !same_path(root, path) {
                 return ControlResponse::Error {
                     message: format!(
@@ -2123,6 +2131,47 @@ async fn handle_unserve(
                         root.display()
                     ),
                 };
+            }
+            let doing = if remove { "removing" } else { "unmounting" };
+            // The editors are held as a host's close holds them, and the hold
+            // is kept to the process's exit, so the shutdown's own close finds
+            // every session as this look left it. Only a forget that
+            // discards the unsaved text goes ahead over text that reached
+            // neither its file nor its record.
+            if let Some(cell) = editors.cell() {
+                let held = tokio::time::timeout(
+                    chan_library::host::REMOVAL_HOP_TIMEOUT,
+                    tokio::task::spawn_blocking(move || cell.hold_editors()),
+                )
+                .await;
+                let (hold, unrecorded) = match held {
+                    Ok(Ok(held)) => held,
+                    Ok(Err(error)) => {
+                        return ControlResponse::Error {
+                            message: format!("{doing} {}: {error}", path.display()),
+                        }
+                    }
+                    Err(_) => {
+                        return ControlResponse::Error {
+                            message: format!(
+                                "{doing} {}: {}",
+                                path.display(),
+                                chan_library::Error::EditorsStillWriting
+                            ),
+                        }
+                    }
+                };
+                let discards = remove && matches!(unsaved, chan_workspace::UnsavedText::Discard);
+                if !unrecorded.is_empty() && !discards {
+                    return ControlResponse::Error {
+                        message: format!(
+                            "{doing} {}: {}",
+                            path.display(),
+                            chan_library::Error::UnwrittenText { paths: unrecorded }
+                        ),
+                    };
+                }
+                editors.keep(hold);
             }
             let _ = shutdown_tx.send(true);
             ControlResponse::Ok {
@@ -7170,6 +7219,7 @@ mod tests {
         let scope = UnserveScope::Standalone {
             root: dir.path().to_path_buf(),
             shutdown_tx: Arc::new(tx),
+            editors: Arc::default(),
         };
         let resp = handle_unserve(
             &scope,
@@ -7190,6 +7240,7 @@ mod tests {
         let scope = UnserveScope::Standalone {
             root: served.path().to_path_buf(),
             shutdown_tx: Arc::new(tx),
+            editors: Arc::default(),
         };
         let resp = handle_unserve(
             &scope,
@@ -7200,6 +7251,101 @@ mod tests {
         .await;
         assert!(matches!(resp, ControlResponse::Error { .. }));
         assert!(!*rx.borrow(), "a foreign root must NOT fire shutdown");
+    }
+
+    /// A standalone serve's close holds its editors as a host's close does:
+    /// while a document's text has reached neither its file nor its record,
+    /// it refuses with the path named, sends no shutdown, and the session
+    /// stays live and takes the next edit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standalone_close_refuses_over_text_in_neither_file_nor_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = private_tempdir().expect("home");
+        let root = home.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "hello").unwrap();
+        let library = chan_workspace::Library::open_at(home.path().join("library.toml")).unwrap();
+        library.register_workspace(&root).unwrap();
+        let workspace = library.open_workspace(&root).unwrap();
+        let mut app = crate::build_app(
+            library,
+            workspace,
+            &chan_library::ServeConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                prefix: "/standalone-close".into(),
+                no_token: true,
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                settings_disabled: false,
+                verbose: false,
+            },
+            crate::DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+        )
+        .await
+        .expect("workspace tenant starts");
+        let state = app.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .unwrap();
+        let _frames = doc.take_frames();
+        drop(workspace);
+        let edit = |at: u64, text: &str| {
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c1".into(),
+                changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
+            }]
+        };
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        doc.push(0, None, edit(5, " unkept")).unwrap();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            handle_unserve(
+                &state.unserve,
+                &root,
+                false,
+                chan_workspace::UnsavedText::Refuse,
+            ),
+        )
+        .await
+        .expect("the close answered");
+        let shut = *state.shutdown_rx.borrow();
+        let held = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
+        let pushed = doc.push(1, None, edit(12, "!"));
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        app.tasks.shutdown().await;
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        assert!(
+            matches!(&answer, ControlResponse::Error { message }
+                if message.contains("unsaved text: note.md")),
+            "the standalone close answered {answer:?}"
+        );
+        assert_eq!(
+            (shut, held.as_deref(), pushed.is_ok()),
+            (false, Some("hello unkept"), true),
+            "(shutdown sent, the held text, the next edit taken)"
+        );
     }
 
     #[tokio::test]
@@ -7279,6 +7425,7 @@ mod tests {
         ctx.unserve = UnserveScope::Standalone {
             root: std::path::PathBuf::from("/tmp/standalone"),
             shutdown_tx: Arc::new(tx),
+            editors: Arc::default(),
         };
         assert_eq!(kind_of(&ctx).await, ServeKind::Standalone);
 
@@ -11013,6 +11160,7 @@ mod tests {
             UnserveScope::Standalone {
                 root: root.path().to_path_buf(),
                 shutdown_tx: Arc::new(shutdown),
+                editors: Arc::default(),
             },
             expired,
         ] {

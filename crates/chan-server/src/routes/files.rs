@@ -3330,7 +3330,25 @@ fn session_replace_response(
             view().authority(),
             true,
         )),
+        HttpReplaceOutcome::Frozen => Some(editors_frozen_response()),
     }
+}
+
+/// The answer to a classic write a session refused while its registry's
+/// editors are frozen ([`HttpReplaceOutcome::Frozen`]): 503 with
+/// `Retry-After`, nothing applied. The page keeps its text unsaved and sends
+/// it again; once the workspace is open again the write is judged as any
+/// other, and after a removal or a turn-off the workspace is gone.
+fn editors_frozen_response() -> Response {
+    let mut response = err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the workspace is closing or being reset, so the write was not applied;          retry once it is open"
+            .into(),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
 }
 
 fn session_write_flush_response(
@@ -3383,7 +3401,12 @@ async fn write_via_session(
     content: &str,
 ) -> Response {
     let outcome = match session
-        .apply_http_replace("$http", content, preconditions)
+        .apply_http_replace(
+            "$http",
+            content,
+            preconditions,
+            state.doc_sessions.freezes(),
+        )
         .await
     {
         Ok(outcome) => outcome,
@@ -3416,15 +3439,18 @@ async fn write_via_scene_session(
     preconditions: WritePreconditions,
     content: &str,
 ) -> Response {
-    let outcome = match session.apply_http_replace(content, preconditions) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            return match e {
-                SceneError::Invalid(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
-                SceneError::TooLarge { .. } => err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
-            };
-        }
-    };
+    let outcome =
+        match session.apply_http_replace(content, preconditions, state.scene_sessions.freezes()) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                return match e {
+                    SceneError::Invalid(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
+                    SceneError::TooLarge { .. } => {
+                        err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
+                    }
+                };
+            }
+        };
     if let Some(response) = session_replace_response(outcome, None, || session.http_write_view()) {
         return response;
     }
@@ -10973,6 +10999,95 @@ mod scene_divert_tests {
             "index": index,
             "isDeleted": false,
         })
+    }
+
+    /// A classic write to a path a live session holds is refused while the
+    /// editors are frozen (a removal, a reset, an import or a close holds
+    /// them), documents and drawings alike: 503 with `Retry-After`, nothing
+    /// entering the session or the file, so the holder's look at the text
+    /// stands through its close and the page keeps its text unsaved. Once
+    /// the hold ends, the same write lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_is_refused_with_a_retry_while_the_editors_are_frozen() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        let board = scene_body(json!([elem("x", 5, 10, "a1")]));
+        workspace.write_text("b.excalidraw", &board).unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        drop(workspace);
+        let doc_token = doc.session().token().expect("seeded token").to_string();
+        let doc_version = doc.session().http_write_view().authority_version;
+        let scene_token = canvas.session().token().expect("seeded token").to_string();
+        let scene_version = canvas.session().http_write_view().authority_version;
+        let put_doc = |state: &std::sync::Arc<crate::state::AppState>| {
+            raw_put(
+                State(state.clone()),
+                AxumPath("n.md".into()),
+                "two\n".into(),
+                None,
+                Some(doc_token.clone()),
+                Some(doc_version),
+            )
+        };
+        let put_scene = |state: &std::sync::Arc<crate::state::AppState>| {
+            raw_put(
+                State(state.clone()),
+                AxumPath("b.excalidraw".into()),
+                scene_body(json!([])),
+                None,
+                Some(scene_token.clone()),
+                Some(scene_version),
+            )
+        };
+        let hold = {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || crate::routes::hold_editors(state).0)
+                .await
+                .unwrap()
+        };
+        let refused = |resp: &axum::response::Response| {
+            (
+                resp.status(),
+                resp.headers().contains_key(header::RETRY_AFTER),
+            )
+        };
+        let doc_answer = put_doc(&state).await;
+        let scene_answer = put_scene(&state).await;
+        assert_eq!(
+            (refused(&doc_answer), refused(&scene_answer)),
+            (
+                (StatusCode::SERVICE_UNAVAILABLE, true),
+                (StatusCode::SERVICE_UNAVAILABLE, true)
+            ),
+            "classic writes while the editors are frozen"
+        );
+        assert_eq!(doc.session().authority_view().0, "one\n");
+        assert_eq!(
+            canvas.session().http_write_view().authority_version,
+            scene_version
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "one\n"
+        );
+        drop(hold);
+        assert_eq!(put_doc(&state).await.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            "two\n"
+        );
     }
 
     #[tokio::test]

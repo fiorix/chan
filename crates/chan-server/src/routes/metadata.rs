@@ -18,6 +18,7 @@ use chan_workspace::{
 };
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
+use crate::collab_sessions::FreezeHold;
 use crate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
@@ -176,8 +177,9 @@ enum MetadataImportError {
 
 /// What a reset or an import refused over, beside the sentence: the paths
 /// whose text no file holds, when there are any, the records among them this
-/// reader cannot use, with where each is and why, and the drafts that now
-/// hold the text of some of them.
+/// reader cannot use, with where each is and why, and the drafts: those that
+/// now hold the text of some of those paths (`path` and `draft`), and those
+/// a wipe of the drafts would lose, which hold text (`draft` alone).
 #[derive(serde::Serialize)]
 struct UnsavedText<'a> {
     paths: &'a [String],
@@ -185,8 +187,15 @@ struct UnsavedText<'a> {
     unusable: Vec<UnusableView<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unreadable: Vec<UnreadableView<'a>>,
-    #[serde(skip_serializing_if = "<[KeptDraft]>::is_empty")]
-    drafts: &'a [KeptDraft],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    drafts: Vec<DraftView<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct DraftView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    draft: &'a str,
 }
 
 #[derive(serde::Serialize)]
@@ -242,9 +251,29 @@ pub(crate) fn unsaved_text_refusal(
                     record: record.record.to_string_lossy().into_owned(),
                 })
                 .collect(),
-            drafts,
+            drafts: drafts
+                .iter()
+                .map(|kept| DraftView {
+                    path: Some(&kept.path),
+                    draft: &kept.draft,
+                })
+                .chain(held_drafts(unsettled, drafts).map(|draft| DraftView { path: None, draft }))
+                .collect(),
         },
     )
+}
+
+/// The drafts of `unsettled` that hold text, beside the `kept` drafts that
+/// hold the text of a gone file, each named once.
+fn held_drafts<'a>(
+    unsettled: &'a Unsettled,
+    kept: &'a [KeptDraft],
+) -> impl Iterator<Item = &'a str> {
+    unsettled
+        .drafts
+        .iter()
+        .filter(|draft| !kept.iter().any(|kept| &kept.draft == *draft))
+        .map(String::as_str)
 }
 
 /// The sentence of a refusal over `unsettled`: the paths, `why` their text
@@ -253,18 +282,22 @@ pub(crate) fn unsaved_text_refusal(
 /// cannot be read, to fix that directory's permissions; then where each
 /// record this reader cannot use was set aside, why, and how to clear it;
 /// then where each record a read failed on is, and to fix its permissions;
-/// then which draft holds the text of a path whose file is gone, which an
-/// operation that goes ahead wipes.
+/// then which draft holds the text of a path whose file is gone; then which
+/// drafts hold text a wipe of the drafts would lose, and how to clear them.
 fn unsaved_text_sentence(
     unsettled: &Unsettled,
     drafts: &[KeptDraft],
     why: &str,
     consequence: &str,
 ) -> String {
-    let mut sentence = format!(
-        "unsaved text: {} not written to disk ({why}); {consequence}",
-        unsettled.paths.join(", ")
-    );
+    let mut sentence = if unsettled.paths.is_empty() {
+        format!("unsaved text: drafts hold text that is in no file; {consequence}")
+    } else {
+        format!(
+            "unsaved text: {} not written to disk ({why}); {consequence}",
+            unsettled.paths.join(", ")
+        )
+    };
     if unsettled.paths.iter().any(|path| path.ends_with('/')) {
         sentence.push_str(
             ". A path ending in / is a directory whose recovery copies chan cannot read \
@@ -305,6 +338,14 @@ fn unsaved_text_sentence(
     }
     if !drafts.is_empty() {
         sentence.push_str(&kept_drafts_sentence(drafts));
+    }
+    let held: Vec<&str> = held_drafts(unsettled, drafts).collect();
+    if !held.is_empty() {
+        sentence.push_str(&format!(
+            ". Drafts hold text that exists nowhere else: {}; save each as a file or discard \
+             it in the open workspace, then try again",
+            held.join(", ")
+        ));
     }
     sentence
 }
@@ -399,8 +440,8 @@ fn kept_drafts_sentence(kept: &[KeptDraft]) -> String {
         .map(|kept| format!("{} in the draft {}", kept.path, kept.draft))
         .collect();
     format!(
-        ". The text of a file that is gone is kept as a draft: {}; a wipe that goes ahead \
-         removes that draft too",
+        ". The text of a file that is gone is kept as a draft: {}; a wipe refuses over that \
+         draft until it is saved as a file or discarded",
         kept.join(", ")
     )
 }
@@ -491,17 +532,28 @@ pub fn removal_refusal_sentence(error: &chan_library::Error, root: &Path) -> Opt
     }
 }
 
-/// Whether a host's answer to a removal, as `doing path: words`, is a
-/// refusal over unsaved text ([`removal_refusal_sentence`]).
+/// Whether a host's answer to a removal or a close, as `doing path: words`,
+/// is a refusal over unsaved text ([`removal_refusal_sentence`], or a hold
+/// on the editors that found text in neither file nor record).
 pub fn answers_unsaved_text(message: &str) -> bool {
     message.contains(&format!(": {UNSAVED_TEXT}"))
 }
 
-/// The `409 unsaved_documents` refusal of a removal of a mounted workspace
-/// whose text reached neither its file nor its recovery record
-/// ([`Error::UnwrittenText`](chan_library::Error::UnwrittenText)), refused
-/// before the removal closed anything, with the paths beside its words.
-/// Another error answers as a server fault.
+/// The words of a refusal over unsaved text without what the host was doing
+/// to which path ([`answers_unsaved_text`]), for a caller that names the
+/// path itself; another answer whole.
+pub fn unsaved_text_words(message: &str) -> &str {
+    match message.find(&format!(": {UNSAVED_TEXT}")) {
+        Some(at) => &message[at + 2..],
+        None => message,
+    }
+}
+
+/// The `409 unsaved_documents` refusal of a removal or a turn-off of a
+/// mounted workspace whose text reached neither its file nor its recovery
+/// record ([`Error::UnwrittenText`](chan_library::Error::UnwrittenText)),
+/// refused before the close closed anything, with the paths beside its
+/// words. Another error answers as a server fault.
 pub(crate) fn unwritten_text_refusal(error: &chan_library::Error) -> Response {
     let chan_library::Error::UnwrittenText { paths } = error else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
@@ -1067,29 +1119,28 @@ pub(super) fn another_processes_lock(
     lock
 }
 
-/// Refuses every push to the document and drawing sessions while it lives,
-/// for a storage reset's or a metadata import's span: with the cell's write
-/// guard, which keeps out every HTTP write and the flusher and reconciler,
-/// nothing changes a session between the closing flush and the close. A
-/// refused push closes its socket with the `resetting` reason, which a page
-/// takes as transient: it redials and sends the edit again once the reset
-/// or the import has ended.
-pub(super) struct EditorFreeze<'a> {
-    state: &'a AppState,
+/// Refuses every push to the tenant's documents and drawings while it lives,
+/// and every classic write their sessions would take: a share of both
+/// registries' freezes, held for a storage reset's or a metadata import's
+/// span and by a removal's or a turn-off's hold on the editors. With the
+/// cell's write guard, which keeps out every HTTP write that has not taken
+/// its workspace yet and the flusher and reconciler, nothing changes a
+/// session between the closing flush and the close. One holder's end lets
+/// go of its own share only, so overlapping holders never thaw each other.
+/// A refused push closes its socket with the `resetting` reason, and a
+/// refused classic write answers 503 with `Retry-After`, which a page takes
+/// as transient: it keeps its text and sends it again once it can.
+pub(crate) struct EditorFreeze {
+    _documents: FreezeHold,
+    _drawings: FreezeHold,
 }
 
-impl<'a> EditorFreeze<'a> {
-    pub(super) fn new(state: &'a AppState) -> Self {
-        state.doc_sessions.set_frozen(true);
-        state.scene_sessions.set_frozen(true);
-        Self { state }
-    }
-}
-
-impl Drop for EditorFreeze<'_> {
-    fn drop(&mut self) {
-        self.state.doc_sessions.set_frozen(false);
-        self.state.scene_sessions.set_frozen(false);
+impl EditorFreeze {
+    pub(crate) fn new(state: &AppState) -> Self {
+        Self {
+            _documents: state.doc_sessions.freeze(),
+            _drawings: state.scene_sessions.freeze(),
+        }
     }
 }
 
@@ -1102,12 +1153,13 @@ pub(super) enum Keep {
     /// Every session, while one holds text its closing flush cannot write
     /// (an import).
     Unwritten,
-    /// Every session, while one holds text its closing flush cannot write
-    /// or the record store holds text no session does or cannot be read (an
-    /// Everything reset, which wipes the store). What the store holds is
-    /// loaded first, so the flush writes what it can; a record whose file is
-    /// gone is left for the refusal's reopen, which keeps it as a draft the
-    /// person is told of, rather than made a draft the wipe would take.
+    /// Every session, while one holds text its closing flush cannot write,
+    /// the record store holds text no session does or cannot be read, or a
+    /// draft holds text (an Everything reset, which wipes the store and the
+    /// drafts). What the store holds is loaded first, so the flush writes
+    /// what it can; a record whose file is gone is left for the refusal's
+    /// reopen, which keeps it as a draft the person is told of, rather than
+    /// made a draft the wipe would take.
     UnwrittenAndRecords,
 }
 
@@ -1147,6 +1199,7 @@ pub(super) fn close_workspace_sessions(
         // since) becomes a session the flush below writes, if it can.
         load_editor_recoveries_with(state, workspace, GoneFiles::Leave);
     }
+    futures::executor::block_on(record_every_session(state, workspace));
     if keep != Keep::Nothing {
         let mut unwritten = Unsettled {
             paths: flush_workspace_sessions(state, workspace),
@@ -1154,6 +1207,8 @@ pub(super) fn close_workspace_sessions(
         };
         if keep == Keep::UnwrittenAndRecords {
             unwritten.extend(unsettled_records(workspace));
+            unwritten.drafts =
+                chan_workspace::sidecar_store::drafts_holding_text(&workspace.paths().drafts);
         }
         if !unwritten.is_empty() {
             return unwritten;
@@ -1192,34 +1247,18 @@ pub(super) fn close_workspace_sessions(
     unsettled
 }
 
-/// What a removal keeps of a tenant's editors until it drops: every push to
-/// a document or a drawing refused, as through a reset, so no edit enters a
-/// session between the removal's look at its text and its close.
-pub(crate) struct RemovalFreeze {
-    state: Arc<AppState>,
-}
-
-impl Drop for RemovalFreeze {
-    fn drop(&mut self) {
-        self.state.doc_sessions.set_frozen(false);
-        self.state.scene_sessions.set_frozen(false);
-    }
-}
-
-/// The tenant's side of a removal's hold on a mounted workspace's editors
-/// (`chan_library::WorkspaceCellHandle::hold_editors_for_removal`): freeze
-/// them, then, with the cell's write guard held so no HTTP write, flusher or
-/// reconciler changes a session meanwhile, write every session's record and
-/// flush every session with every session open. `Err` with the paths whose
-/// text reached neither its file nor its record, the editors thawed and
-/// nothing closed; `Ok` with the freeze, which the removal holds through its
-/// close. Blocking.
-pub(crate) fn hold_editors_for_removal(state: Arc<AppState>) -> Result<RemovalFreeze, Vec<String>> {
-    state.doc_sessions.set_frozen(true);
-    state.scene_sessions.set_frozen(true);
-    let freeze = RemovalFreeze {
-        state: Arc::clone(&state),
-    };
+/// The tenant's side of a hold on a mounted workspace's editors before a
+/// removal or a turn-off closes it
+/// (`chan_library::WorkspaceCellHandle::hold_editors`): freeze them, then,
+/// with the cell's write guard held so no HTTP write, flusher or reconciler
+/// changes a session meanwhile, write the record of every document and
+/// every drawing, and only then flush every session of both kinds, with
+/// every session open. Answers the freeze, which the caller keeps through
+/// its close or drops to thaw, beside the paths whose text reached neither
+/// its file nor its record. The freeze and the cell's guard last as long as
+/// this does: on a root that stopped answering, until it answers. Blocking.
+pub(crate) fn hold_editors(state: Arc<AppState>) -> (EditorFreeze, Vec<String>) {
+    let freeze = EditorFreeze::new(&state);
     let unrecorded = {
         let cell = state
             .workspace_cell
@@ -1227,6 +1266,9 @@ pub(crate) fn hold_editors_for_removal(state: Arc<AppState>) -> Result<RemovalFr
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let workspace = cell.as_ref().map(|cell| Arc::clone(&cell.workspace));
         futures::executor::block_on(async {
+            if let Some(workspace) = &workspace {
+                record_every_session(&state, workspace).await;
+            }
             let mut unrecorded = state
                 .doc_sessions
                 .flush_and_record_all(workspace.as_ref(), &state.self_writes)
@@ -1237,14 +1279,20 @@ pub(crate) fn hold_editors_for_removal(state: Arc<AppState>) -> Result<RemovalFr
                     .flush_and_record_all(workspace.as_ref(), &state.self_writes)
                     .await,
             );
+            unrecorded.sort();
             unrecorded
         })
     };
-    if unrecorded.is_empty() {
-        Ok(freeze)
-    } else {
-        Err(unrecorded)
-    }
+    (freeze, unrecorded)
+}
+
+/// Write or remove the record of every document and every drawing session
+/// for its state now, both kinds before either is flushed to the workspace,
+/// so a file write that stalls keeps no session of either kind from its
+/// record.
+async fn record_every_session(state: &AppState, workspace: &Arc<Workspace>) {
+    state.doc_sessions.record_all(workspace).await;
+    state.scene_sessions.record_all(workspace).await;
 }
 
 /// What the record store holds that no file does, or cannot be read,
@@ -1302,11 +1350,11 @@ pub(super) fn restore_busy_workspace(
         futures::executor::block_on(async {
             state
                 .doc_sessions
-                .close_all("shutdown", Some(&workspace), &state.self_writes)
+                .close_all_at_shutdown(Some(&workspace), &state.self_writes)
                 .await;
             state
                 .scene_sessions
-                .close_all("shutdown", Some(&workspace), &state.self_writes)
+                .close_all_at_shutdown(Some(&workspace), &state.self_writes)
                 .await;
         });
     }
@@ -1523,6 +1571,33 @@ mod tests {
             root
         )
         .is_none());
+    }
+
+    /// A removal or a close refused before it closed anything, over text that
+    /// reached neither its file nor its record, answers 409
+    /// `unsaved_documents` with the paths beside its words.
+    #[tokio::test]
+    async fn an_unwritten_text_refusal_is_a_409_naming_the_paths() {
+        let response = unwritten_text_refusal(&chan_library::Error::UnwrittenText {
+            paths: vec!["a.md".into(), "b.excalidraw".into()],
+        });
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "unsaved_documents", "{body}");
+        assert_eq!(
+            body["paths"],
+            serde_json::json!(["a.md", "b.excalidraw"]),
+            "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|said| said.starts_with("unsaved text: a.md, b.excalidraw")),
+            "{body}"
+        );
     }
 
     /// A writer lock held with no owner left, which is what the drop of a

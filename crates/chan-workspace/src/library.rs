@@ -420,9 +420,8 @@ enum Wipe {
     /// and report.
     State,
     /// That and the editor recovery records, the drafts and their trash and
-    /// staging, as an Everything reset does, under the recovery store's
-    /// guard. The reset names the drafts it would wipe before it gets here,
-    /// and wipes them.
+    /// staging, as an Everything reset does, under the guard over the
+    /// recovery store and the drafts, as a forget that does not discard.
     Everything,
     /// The same as a forget does, under the guard over the recovery store
     /// and the drafts unless the text is discarded.
@@ -1395,10 +1394,10 @@ impl Library {
     ///
     /// Every removal of a row's recovery records and drafts comes here: a
     /// forget's unregister, by any route, and an Everything reset. Under the
-    /// writer lock, before anything is wiped, an Everything reset refuses
-    /// while the row's recovery store holds a record or a part of it cannot
-    /// be read, and a forget that does not discard the text refuses over
-    /// that and while the row's drafts directory holds a draft or cannot be
+    /// writer lock, before anything is wiped, an Everything reset and a
+    /// forget that does not discard the text refuse while the row's recovery
+    /// store holds a record or a part of it cannot be read, and while the
+    /// row's drafts directory holds a draft that holds text or cannot be
     /// read
     /// ([`refuse_over_unsaved_text`](crate::sidecar_store::refuse_over_unsaved_text)),
     /// so a record or a draft written by any process that held the workspace
@@ -1424,7 +1423,7 @@ impl Library {
             Wipe::State | Wipe::Forget(UnsavedText::Discard) => {}
             Wipe::Everything => crate::sidecar_store::refuse_over_unsaved_text(
                 &workspace_paths.editor_sessions,
-                None,
+                Some(&workspace_paths.drafts),
             )?,
             Wipe::Forget(UnsavedText::Refuse) => {
                 if let Ok(Some(store)) =
@@ -2497,6 +2496,20 @@ mod tests {
         assert_eq!(reopened.draft_id("keep").unwrap(), keep_id);
         drop(reopened);
 
+        // A draft that holds text refuses an Everything reset until it is
+        // saved or discarded; then the reset forgets the drafts and the
+        // trash with the rest.
+        let refused = lib.reset_workspace(workspace.path(), ResetMode::Everything);
+        assert!(
+            matches!(
+                &refused,
+                Err(ChanError::UnsavedRecoveryText { drafts, .. }) if drafts == &["keep".to_string()]
+            ),
+            "the Everything reset over a draft answered {refused:?}"
+        );
+        let reopened = lib.open_workspace(workspace.path()).unwrap();
+        reopened.discard_draft("keep").unwrap();
+        drop(reopened);
         lib.reset_workspace(workspace.path(), ResetMode::Everything)
             .unwrap();
         assert!(
@@ -2661,6 +2674,80 @@ mod tests {
             .unwrap());
         assert!(!draft.exists(), "a forget that discards kept the draft");
         assert!(lib.list_workspaces().is_empty());
+    }
+
+    /// An Everything reset wipes the drafts, so it refuses as a forget does
+    /// while a draft holds text, naming it, and wipes nothing.
+    #[test]
+    fn an_everything_reset_refuses_while_a_draft_holds_text() {
+        let (lib, _cfg, workspace) = lib();
+        lib.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&lib, workspace.path());
+        let draft = paths.drafts.join("untitled-1");
+        std::fs::create_dir_all(draft.join("assets")).unwrap();
+        std::fs::write(draft.join("draft.md"), b"").unwrap();
+        std::fs::write(
+            draft.join("assets/pasted.png"),
+            b"an image kept nowhere else",
+        )
+        .unwrap();
+        let refused = lib.reset_workspace(workspace.path(), ResetMode::Everything);
+        assert!(
+            matches!(
+                &refused,
+                Err(error @ ChanError::UnsavedRecoveryText { .. })
+                    if error.to_string().contains("untitled-1")
+            ),
+            "the Everything reset over a draft answered {refused:?}"
+        );
+        assert!(
+            draft.join("assets/pasted.png").is_file(),
+            "a refused reset wiped the draft"
+        );
+        assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
+    /// A draft that holds no text refuses nothing: a directory with no file,
+    /// or with only its lifetime marker and empty files at any depth. A
+    /// forget and an Everything reset both go ahead over such drafts and
+    /// wipe them.
+    #[test]
+    fn a_draft_that_holds_no_text_refuses_nothing() {
+        let empty_drafts = |drafts: &Path| {
+            std::fs::create_dir_all(drafts.join("untitled-1")).unwrap();
+            let untouched = drafts.join("untitled-2");
+            std::fs::create_dir_all(untouched.join("assets")).unwrap();
+            std::fs::write(untouched.join("draft.md"), b"").unwrap();
+            std::fs::write(untouched.join("assets/none.png"), b"").unwrap();
+            std::fs::write(
+                untouched.join(crate::drafts::WORKSPACE_ID_FILE),
+                format!("v1:{}\n", "0".repeat(64)),
+            )
+            .unwrap();
+        };
+
+        let (library, _cfg, workspace) = lib();
+        library.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&library, workspace.path());
+        empty_drafts(&paths.drafts);
+        let forgot =
+            library.unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing);
+        assert!(
+            matches!(forgot, Ok(true)),
+            "a forget over drafts that hold no text answered {forgot:?}"
+        );
+        assert!(!paths.drafts.exists(), "the forget kept the empty drafts");
+
+        let (library, _cfg, workspace) = lib();
+        library.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&library, workspace.path());
+        empty_drafts(&paths.drafts);
+        let reset = library.reset_workspace(workspace.path(), ResetMode::Everything);
+        assert!(
+            reset.is_ok(),
+            "an Everything reset over drafts that hold no text answered {reset:?}"
+        );
+        assert!(!paths.drafts.exists(), "the reset kept the empty drafts");
     }
 
     /// The forget's guard looks under the row's writer lock: a record that
@@ -3525,13 +3612,26 @@ mod tests {
     #[test]
     fn orphaned_sidecars_outlive_everything_reset() {
         orphaned_sidecars_outlive_survivor_removal(|lib, _row, root| {
-            // An Everything reset never discards the row's recovery records:
-            // it refuses over them, and goes ahead once the files it names
-            // are removed.
+            // An Everything reset never discards the row's recovery records
+            // or its drafts: it refuses over them, and goes ahead once the
+            // files and the drafts it names are removed.
             match lib.reset_workspace(root, ResetMode::Everything) {
-                Err(ChanError::UnsavedRecoveryText { store, records, .. }) => {
+                Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
+                    let drafts_dir = error.held_drafts_dir().expect("a drafts directory");
+                    let ChanError::UnsavedRecoveryText {
+                        store,
+                        records,
+                        drafts,
+                        ..
+                    } = error
+                    else {
+                        unreachable!()
+                    };
                     for record in records {
                         std::fs::remove_file(store.join(record)).unwrap();
+                    }
+                    for draft in drafts {
+                        std::fs::remove_dir_all(drafts_dir.join(draft)).unwrap();
                     }
                 }
                 other => panic!("the reset over a record answered {other:?}"),

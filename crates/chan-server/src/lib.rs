@@ -146,7 +146,7 @@ pub use preferences::{
     TerminalColorMode, TerminalColorPrefs, TerminalContrast, TerminalCustomColors, ThemeChoice,
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
 };
-pub use routes::{answers_unsaved_text, removal_refusal_sentence};
+pub use routes::{answers_unsaved_text, removal_refusal_sentence, unsaved_text_words};
 pub use routes::{build_fs_graph, FsGraphResponse, FsGraphScope};
 /// Build identity for the process. chan-server is a library, so the id belongs
 /// to the binary that links it: that binary's build script stamps it and
@@ -1131,6 +1131,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             chan_library::UnserveScope::Standalone {
                 root: workspace_root.clone(),
                 shutdown_tx: shutdown_tx.clone(),
+                editors: Arc::default(),
             }
         }
         chan_library::UnserveMode::Host(weak) => chan_library::UnserveScope::Host(weak),
@@ -1287,6 +1288,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         instance_id: random_token(),
         standalone_files,
     });
+    // A standalone serve's close holds this tenant's editors through the
+    // cell, as a host's close holds them through the tenant's artifacts.
+    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve {
+        editors.install(Arc::new(CellHandle {
+            cell: state.workspace_cell.clone(),
+            state: Arc::downgrade(&state),
+        }));
+    }
     let mut task_handles = vec![
         terminal_pruner,
         terminal_drainer,
@@ -2073,11 +2082,13 @@ impl chan_library::WorkspaceCellHandle for CellHandle {
     }
 
     /// Waits for a cell a reset or an import holds, within the host's bound.
-    fn hold_editors_for_removal(&self) -> Result<chan_library::EditorHold, Vec<String>> {
+    fn hold_editors(&self) -> (chan_library::EditorHold, Vec<String>) {
         match self.state.upgrade() {
-            Some(state) => crate::routes::hold_editors_for_removal(state)
-                .map(|freeze| Box::new(freeze) as chan_library::EditorHold),
-            None => Ok(Box::new(())),
+            Some(state) => {
+                let (freeze, unrecorded) = crate::routes::hold_editors(state);
+                (Box::new(freeze), unrecorded)
+            }
+            None => (Box::new(()), Vec::new()),
         }
     }
 

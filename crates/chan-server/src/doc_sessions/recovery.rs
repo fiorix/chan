@@ -466,17 +466,22 @@ pub(crate) struct UnreadableRecord {
 /// What the record store holds that no file does, which a wipe of the store
 /// would lose: the paths of that text, the records among them that this
 /// reader cannot use, with where they are and why, and those it could not
-/// read, with where they are.
+/// read, with where they are; and, for a wipe of the drafts, the drafts that
+/// hold text, by name.
 #[derive(Debug, Default)]
 pub(crate) struct Unsettled {
     pub paths: Vec<String>,
     pub unusable: Vec<UnusableRecord>,
     pub unreadable: Vec<UnreadableRecord>,
+    pub drafts: Vec<String>,
 }
 
 impl Unsettled {
     pub(crate) fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.unusable.is_empty() && self.unreadable.is_empty()
+        self.paths.is_empty()
+            && self.unusable.is_empty()
+            && self.unreadable.is_empty()
+            && self.drafts.is_empty()
     }
 
     /// Add `other` to this, each path and each record named once.
@@ -492,6 +497,9 @@ impl Unsettled {
         self.unreadable
             .sort_by(|a, b| (&a.path, &a.record).cmp(&(&b.path, &b.record)));
         self.unreadable.dedup();
+        self.drafts.extend(other.drafts);
+        self.drafts.sort();
+        self.drafts.dedup();
     }
 }
 
@@ -591,7 +599,7 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
             .map(|record| record.path.clone())
             .collect(),
         unusable: aside.records,
-        unreadable: Vec::new(),
+        ..Unsettled::default()
     });
     found
 }

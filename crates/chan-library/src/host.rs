@@ -60,14 +60,17 @@ pub const WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// chan home, and a teardown held on a root that stopped answering looks
 /// for as long as the root does not answer.
 const WORKSPACE_LATE_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// How long a removal waits for each of its blocking hops that may ask the
-/// workspace's own filesystem: the hold of a mounted workspace's editors,
-/// whose flush writes the workspace's files, and the unregister, which
-/// resolves the root the writer lock names. Past it the removal answers that
-/// the workspace is still releasing and leaves the hop to end by itself, so
-/// a root that stopped answering never holds a caller, an HTTP one
-/// included. Far above either hop's cost on a root that answers.
-const REMOVAL_HOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a close waits for each of its blocking hops that may ask the
+/// workspace's own filesystem: the hold of a mounted workspace's editors, a
+/// removal's and a turn-off's alike, whose flush writes the workspace's
+/// files, and a removal's whole unregister, which resolves the root the
+/// writer lock names and wipes the index, the graph and the rest of the
+/// row's state. Past it the close answers that the workspace is still
+/// releasing and leaves the hop to end by itself, so a root that stopped
+/// answering never holds a caller, an HTTP one included. Far above either
+/// hop's cost on a root that answers; a wipe of a large metadata directory
+/// can outlast it, and is then answered still releasing while it finishes.
+pub const REMOVAL_HOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one health probe tick waits for the mounted roots to answer.
 /// The roots are checked at once, each on a thread of its own, so a root
 /// that has not answered by then holds up only its own row: the tick
@@ -1075,6 +1078,7 @@ impl Drop for WorkspaceMountGuard<'_> {
 }
 
 /// Which mount a close takes at its prefix.
+#[derive(Clone, Copy)]
 enum CloseOf<'a> {
     /// Whatever is mounted there.
     Prefix,
@@ -1084,6 +1088,40 @@ enum CloseOf<'a> {
     /// The workspace mount a removal named when it claimed its row, by the
     /// identity that mount was published with, whoever was handed it since.
     Named(&'a Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl CloseOf<'_> {
+    /// Whether `runtime`, found at the close's prefix, is the mount this
+    /// close takes. A handle or a removal keeps the identity's allocation
+    /// alive, so a newer mount cannot reuse its address while it is
+    /// compared.
+    fn names(&self, runtime: &HostedWorkspaceRuntime) -> bool {
+        match self {
+            CloseOf::Prefix => true,
+            CloseOf::Mount(expected) => {
+                Arc::ptr_eq(&runtime.mount_identity, &expected.mount_identity)
+                    && !runtime
+                        .mount_identity
+                        .load(std::sync::atomic::Ordering::Relaxed)
+            }
+            CloseOf::Named(identity) => {
+                runtime.holds_workspace && Arc::ptr_eq(&runtime.mount_identity, identity)
+            }
+        }
+    }
+}
+
+/// What a close's hold on a mounted workspace's editors found, before the
+/// close detaches anything ([`WorkspaceHost::hold_editors`]).
+enum HeldEditors {
+    /// The editors are held, frozen until this drops; nothing to hold for a
+    /// tenant with no workspace.
+    Held(crate::tenant::EditorHold),
+    /// The mount named is not at the prefix.
+    NotFound,
+    /// Live terminals refuse a close that is not forced; looked at before
+    /// the hold, so nothing was frozen.
+    Refused { active_terminals: usize },
 }
 
 /// What a close's section of the tenant map did.
@@ -1335,11 +1373,24 @@ impl PreparedWorkspaceRemoval<'_> {
                 // Before anything closes, the mounted workspace's editors
                 // stop taking edits and write what they hold. Text that
                 // reached neither its file nor its record refuses the
-                // removal here, with every session open. The hold keeps the
-                // editors frozen through the close, so no edit enters a
-                // session between this look and its close.
-                let _editors = host.hold_editors_for_removal(selected).await?;
+                // removal here, with every session open, unless the removal
+                // discards it. The hold keeps the editors frozen through the
+                // close, so no edit enters a session between this look and
+                // its close.
                 let named = CloseOf::Named(&selected.identity);
+                let refuse = matches!(unsaved, UnsavedText::Refuse);
+                let _editors = match host
+                    .hold_editors(&selected.prefix, named, force, refuse)
+                    .await?
+                {
+                    HeldEditors::Held(hold) => hold,
+                    HeldEditors::NotFound => {
+                        return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
+                    }
+                    HeldEditors::Refused { active_terminals } => {
+                        return Ok(WorkspaceLifecycleOutcome::Refused { active_terminals });
+                    }
+                };
                 let runtime = match host.detach_runtime(&selected.prefix, force, named)? {
                     Detached::NotFound => {
                         return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
@@ -5701,6 +5752,12 @@ impl WorkspaceHost {
             .await
     }
 
+    /// A turn-off holds the mounted workspace's editors as a removal does
+    /// before it closes anything: text that reached neither its file nor its
+    /// record refuses it with every session open, unless `force`, which
+    /// closes over live terminals and over that text alike; the hold keeps
+    /// the editors frozen through the close. A tenant with no workspace has
+    /// no editors to hold.
     async fn close_workspace_impl(
         &self,
         prefix: &str,
@@ -5708,6 +5765,13 @@ impl WorkspaceHost {
         off_path: Option<&Path>,
         of: CloseOf<'_>,
     ) -> Result<WorkspaceLifecycleOutcome, Error> {
+        let _editors = match self.hold_editors(prefix, of, force, !force).await? {
+            HeldEditors::Held(hold) => hold,
+            HeldEditors::NotFound => return Ok(WorkspaceLifecycleOutcome::NotFound),
+            HeldEditors::Refused { active_terminals } => {
+                return Ok(WorkspaceLifecycleOutcome::Refused { active_terminals });
+            }
+        };
         match self.detach_runtime(prefix, force, of)? {
             Detached::NotFound => Ok(WorkspaceLifecycleOutcome::NotFound),
             Detached::Refused { active_terminals } => {
@@ -5733,26 +5797,9 @@ impl WorkspaceHost {
             .workspaces
             .write()
             .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
-        let Some(runtime) = workspaces.get(&prefix) else {
+        let Some(runtime) = workspaces.get(&prefix).filter(|runtime| of.names(runtime)) else {
             return Ok(Detached::NotFound);
         };
-        // A handle or a removal keeps the identity's allocation alive, so a
-        // newer mount cannot reuse its address while it is compared.
-        let named = match of {
-            CloseOf::Prefix => true,
-            CloseOf::Mount(expected) => {
-                Arc::ptr_eq(&runtime.mount_identity, &expected.mount_identity)
-                    && !runtime
-                        .mount_identity
-                        .load(std::sync::atomic::Ordering::Relaxed)
-            }
-            CloseOf::Named(identity) => {
-                runtime.holds_workspace && Arc::ptr_eq(&runtime.mount_identity, identity)
-            }
-        };
-        if !named {
-            return Ok(Detached::NotFound);
-        }
         let active_terminals = runtime.artifacts.terminal_sessions.roster().len();
         if active_terminals > 0 && !force {
             return Ok(Detached::Refused { active_terminals });
@@ -5977,52 +6024,72 @@ impl WorkspaceHost {
         WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
     }
 
-    /// How long a removal waits for each of its blocking hops that may ask
+    /// How long a close waits for each of its blocking hops that may ask
     /// the workspace's filesystem (`REMOVAL_HOP_TIMEOUT`).
     fn removal_hop_budget(&self) -> Duration {
         REMOVAL_HOP_TIMEOUT
     }
 
-    /// The hold a removal keeps on the editors of the workspace it named
-    /// mounted, before it closes it
-    /// ([`WorkspaceCellHandle::hold_editors_for_removal`]), taken on the
-    /// blocking pool within the removal's hop budget. The text it found in
-    /// neither its file nor its record is [`Error::UnwrittenText`], with
-    /// nothing closed. A mount gone from its prefix, or a hold that does not
-    /// answer within the budget, as on a root that stopped answering, is
-    /// [`ChanError::WorkspaceAlreadyOpen`], also with nothing closed; a hold
-    /// that answers later thaws the editors as it ends.
-    async fn hold_editors_for_removal(
+    /// The hold a removal or a turn-off keeps on the editors of the mount
+    /// `of` names at `prefix`, before it closes it
+    /// ([`WorkspaceCellHandle::hold_editors`]), taken on the blocking pool
+    /// within the close's hop budget. Without `force`, live terminals are
+    /// looked at first and refuse the close with nothing frozen. With
+    /// `refuse`, the text the hold found in neither its file nor its record
+    /// is [`Error::UnwrittenText`], with nothing closed and the editors
+    /// thawed; without it the close goes ahead over that text, holding the
+    /// editors through its close. A mount gone from its prefix is
+    /// [`HeldEditors::NotFound`]. A hold that does not answer within the
+    /// budget, as on a root that stopped answering, is
+    /// [`Error::EditorsStillWriting`], with nothing closed: the editors stay
+    /// frozen until its writes end, and only its own share of the freeze is
+    /// let go then.
+    async fn hold_editors(
         &self,
-        selected: &SelectedRuntime,
-    ) -> Result<crate::tenant::EditorHold, Error> {
-        let prefix = sanitize_prefix(&selected.prefix).map_err(Error::Config)?;
+        prefix: &str,
+        of: CloseOf<'_>,
+        force: bool,
+        refuse: bool,
+    ) -> Result<HeldEditors, Error> {
+        let prefix = sanitize_prefix(prefix).map_err(Error::Config)?;
         let cell = {
             let workspaces = self
                 .workspaces
                 .read()
                 .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
-            workspaces
-                .get(&prefix)
-                .filter(|runtime| {
-                    runtime.holds_workspace
-                        && Arc::ptr_eq(&runtime.mount_identity, &selected.identity)
-                })
-                .map(|runtime| Arc::clone(&runtime.artifacts.cell))
-        };
-        let Some(cell) = cell else {
-            return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
+            let Some(runtime) = workspaces.get(&prefix).filter(|runtime| of.names(runtime)) else {
+                return Ok(HeldEditors::NotFound);
+            };
+            let active_terminals = runtime.artifacts.terminal_sessions.roster().len();
+            if active_terminals > 0 && !force {
+                return Ok(HeldEditors::Refused { active_terminals });
+            }
+            if !runtime.holds_workspace {
+                return Ok(HeldEditors::Held(Box::new(())));
+            }
+            Arc::clone(&runtime.artifacts.cell)
         };
         let held = tokio::time::timeout(
             self.removal_hop_budget(),
-            self.off_runtime(move || cell.hold_editors_for_removal()),
+            self.off_runtime(move || cell.hold_editors()),
         )
         .await;
         match held {
-            Err(_) => Err(Error::Core(ChanError::WorkspaceAlreadyOpen)),
+            Err(_) => Err(Error::EditorsStillWriting),
             Ok(Err(error)) => Err(error),
-            Ok(Ok(Err(paths))) => Err(Error::UnwrittenText { paths }),
-            Ok(Ok(Ok(hold))) => Ok(hold),
+            Ok(Ok((_hold, paths))) if refuse && !paths.is_empty() => {
+                Err(Error::UnwrittenText { paths })
+            }
+            Ok(Ok((hold, paths))) => {
+                if !paths.is_empty() {
+                    tracing::warn!(
+                        ?paths,
+                        "a close goes ahead, forced or discarding, over text that reached \
+                         neither its file nor its record"
+                    );
+                }
+                Ok(HeldEditors::Held(hold))
+            }
         }
     }
 
@@ -20164,5 +20231,276 @@ mod tests {
                 "a removal once the earlier unregister has ended"
             );
         }
+    }
+
+    /// What a fake tenant's editors saw of the holds a close took on them:
+    /// how many were taken, how many are held now, and whether one was held
+    /// when the close cleared the tenant's cell.
+    #[derive(Default)]
+    struct HoldsSeen {
+        taken: std::sync::atomic::AtomicUsize,
+        held: std::sync::atomic::AtomicUsize,
+        held_at_clear: std::sync::Mutex<Option<bool>>,
+    }
+
+    struct SeenHold(Arc<HoldsSeen>);
+
+    impl Drop for SeenHold {
+        fn drop(&mut self) {
+            self.0
+                .held
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A workspace cell whose editors' hold is seen, and finds `unrecorded`
+    /// holding text in neither its file nor its record.
+    struct HoldingCell {
+        workspace: std::sync::Mutex<Option<Arc<Workspace>>>,
+        seen: Arc<HoldsSeen>,
+        unrecorded: Vec<String>,
+    }
+
+    impl WorkspaceCellHandle for HoldingCell {
+        fn workspace(&self) -> Option<Arc<Workspace>> {
+            self.workspace.lock().ok()?.clone()
+        }
+        fn cancel_reindex(&self) {}
+        fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)> {
+            *self.seen.held_at_clear.lock().unwrap() =
+                Some(self.seen.held.load(std::sync::atomic::Ordering::SeqCst) > 0);
+            let ws = self.workspace.lock().ok()?.take()?;
+            let lock_dir = ws.paths().lock.clone();
+            let weak = Arc::downgrade(&ws);
+            drop(ws);
+            Some((weak, lock_dir))
+        }
+        fn hold_editors(&self) -> (crate::tenant::EditorHold, Vec<String>) {
+            self.seen
+                .taken
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen
+                .held
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                Box::new(SeenHold(Arc::clone(&self.seen))),
+                self.unrecorded.clone(),
+            )
+        }
+    }
+
+    struct HoldingBuilder {
+        seen: Arc<HoldsSeen>,
+        unrecorded: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl TenantBuilder for HoldingBuilder {
+        async fn build_workspace(
+            &self,
+            _library: Library,
+            workspace: Arc<Workspace>,
+            config: &ServeConfig,
+            _desktop: DesktopBridge,
+            _unserve: UnserveMode,
+            _control_identity: Option<String>,
+        ) -> Result<TenantArtifacts, Error> {
+            let cell: Arc<dyn WorkspaceCellHandle> = Arc::new(HoldingCell {
+                workspace: std::sync::Mutex::new(Some(workspace)),
+                seen: Arc::clone(&self.seen),
+                unrecorded: self.unrecorded.clone(),
+            });
+            Ok(fake_artifacts(nest(&config.prefix, Router::new()), cell))
+        }
+
+        async fn build_terminal(
+            &self,
+            library: Library,
+            config: &ServeConfig,
+            desktop: DesktopBridge,
+            unserve: UnserveMode,
+            options: TerminalTenantOptions,
+            control_identity: Option<String>,
+        ) -> Result<TenantArtifacts, Error> {
+            FakeBuilder
+                .build_terminal(library, config, desktop, unserve, options, control_identity)
+                .await
+        }
+    }
+
+    /// A host over a registered, mounted workspace whose editors' hold is
+    /// seen, finding `unrecorded` unkept.
+    async fn holding_host(
+        unrecorded: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<WorkspaceHost>,
+        Arc<HoldsSeen>,
+    ) {
+        let cfg = tempfile::TempDir::new().expect("config");
+        let root = tempfile::TempDir::new().expect("root");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        lib.register_workspace(root.path()).expect("register");
+        let seen = Arc::new(HoldsSeen::default());
+        let host = Arc::new(WorkspaceHost::new(
+            lib,
+            Arc::new(HoldingBuilder {
+                seen: Arc::clone(&seen),
+                unrecorded: unrecorded.iter().map(|path| path.to_string()).collect(),
+            }),
+        ));
+        host.open_registered_workspace(root.path(), serve_config("/workspace"))
+            .await
+            .expect("open");
+        (cfg, root, host, seen)
+    }
+
+    fn holds(seen: &HoldsSeen) -> (usize, usize, Option<bool>) {
+        (
+            seen.taken.load(std::sync::atomic::Ordering::SeqCst),
+            seen.held.load(std::sync::atomic::Ordering::SeqCst),
+            *seen.held_at_clear.lock().unwrap(),
+        )
+    }
+
+    /// A removal holds the mounted workspace's editors from before it closes
+    /// anything until its close has cleared the tenant's cell, and lets go
+    /// after.
+    #[tokio::test]
+    async fn a_removal_holds_the_editors_through_its_close() {
+        let (_cfg, root, host, seen) = holding_host(&[]).await;
+        assert_eq!(
+            host.remove_workspace_for_root(root.path(), false)
+                .await
+                .expect("remove"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        assert_eq!(
+            holds(&seen),
+            (1, 0, Some(true)),
+            "(taken, held, held at clear)"
+        );
+    }
+
+    /// A turn-off holds the mounted workspace's editors as a removal does,
+    /// from before it closes anything until its close has cleared the cell.
+    #[tokio::test]
+    async fn a_turn_off_holds_the_editors_through_its_close() {
+        let (_cfg, root, host, seen) = holding_host(&[]).await;
+        assert_eq!(
+            host.close_workspace_for_root(root.path(), false)
+                .await
+                .expect("close"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        assert_eq!(
+            holds(&seen),
+            (1, 0, Some(true)),
+            "(taken, held, held at clear)"
+        );
+    }
+
+    /// A turn-off whose hold finds text in neither its file nor its record
+    /// refuses with the paths before it closes anything: the workspace stays
+    /// mounted, and the editors are thawed.
+    #[tokio::test]
+    async fn a_turn_off_refuses_over_unrecorded_text_and_closes_nothing() {
+        let (_cfg, root, host, seen) = holding_host(&["a.md"]).await;
+        let closed = host.close_workspace_for_root(root.path(), false).await;
+        assert!(
+            matches!(&closed, Err(Error::UnwrittenText { paths }) if paths == &["a.md"]),
+            "the turn-off answered {closed:?}"
+        );
+        assert!(
+            host.is_root_mounted(root.path()),
+            "the refused turn-off unmounted"
+        );
+        assert_eq!(holds(&seen), (1, 0, None), "(taken, held, held at clear)");
+    }
+
+    /// A forced turn-off still holds the editors and writes what it can, but
+    /// goes ahead over text in neither its file nor its record.
+    #[tokio::test]
+    async fn a_forced_turn_off_holds_the_editors_and_goes_ahead_over_unrecorded_text() {
+        let (_cfg, root, host, seen) = holding_host(&["a.md"]).await;
+        assert_eq!(
+            host.close_workspace_for_root(root.path(), true)
+                .await
+                .expect("forced close"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        assert_eq!(
+            holds(&seen),
+            (1, 0, Some(true)),
+            "(taken, held, held at clear)"
+        );
+    }
+
+    /// A removal that discards the unsaved text still holds the editors and
+    /// writes what it can, but goes ahead over text in neither its file nor
+    /// its record.
+    #[tokio::test]
+    async fn a_removal_that_discards_holds_the_editors_and_goes_ahead_over_unrecorded_text() {
+        let (_cfg, root, host, seen) = holding_host(&["a.md"]).await;
+        assert_eq!(
+            host.remove_workspace_for_root_with(root.path(), false, UnsavedText::Discard)
+                .await
+                .expect("remove"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        assert_eq!(
+            holds(&seen),
+            (1, 0, Some(true)),
+            "(taken, held, held at clear)"
+        );
+    }
+
+    /// A removal and a turn-off that would refuse over live terminals look at
+    /// them before they hold the editors, so they freeze nothing.
+    #[tokio::test]
+    async fn a_close_refused_over_live_terminals_takes_no_hold() {
+        let (_cfg, root, host, seen) = holding_host(&[]).await;
+        let registry = {
+            let workspaces = host.workspaces.read().expect("host lock");
+            workspaces
+                .get("/workspace")
+                .expect("the mount")
+                .artifacts
+                .terminal_sessions
+                .clone()
+        };
+        registry
+            .create(CreateOptions {
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("spawn PTY");
+        let refused = Some(WorkspaceLifecycleOutcome::Refused {
+            active_terminals: 1,
+        });
+        assert_eq!(
+            host.remove_workspace_for_root(root.path(), false)
+                .await
+                .ok(),
+            refused
+        );
+        assert_eq!(
+            host.close_workspace_for_root(root.path(), false).await.ok(),
+            refused
+        );
+        assert_eq!(holds(&seen), (0, 0, None), "(taken, held, held at clear)");
     }
 }

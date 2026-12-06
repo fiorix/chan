@@ -154,12 +154,51 @@ impl RecoveryNotice {
 
 /// What a registry's `close_all` left of its sessions, by path: those
 /// whose text did not reach its file, closed with their records keeping
-/// it, and those whose text reached neither its file nor its record, kept
-/// open.
+/// it; those whose text reached neither its file nor its record, kept
+/// open; and, at a tenant's shutdown, which keeps nothing, those whose text
+/// reached neither and was let go, each told so before its end.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ClosedSessions {
     pub unwritten: Vec<String>,
     pub kept: Vec<String>,
+    pub lost: Vec<String>,
+}
+
+/// The holders of a registry's freeze: while any holds, the registry takes
+/// no push, and its sessions take no classic write. Held, not set, so one
+/// holder's end lets go of its own share only, whichever holders overlap:
+/// a removal, a reset, an import and every close.
+#[derive(Debug, Default)]
+pub(crate) struct Freezes {
+    holders: std::sync::atomic::AtomicUsize,
+}
+
+impl Freezes {
+    /// Take a share of the freeze, held until the returned value drops.
+    pub(crate) fn hold(self: &std::sync::Arc<Self>) -> FreezeHold {
+        self.holders
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FreezeHold(std::sync::Arc::clone(self))
+    }
+
+    /// Whether any holder holds. A push or a classic write reads this under
+    /// its session's state lock, so once a holder's share is taken, a capture
+    /// that takes that lock after it has seen every change that will land.
+    pub(crate) fn held(&self) -> bool {
+        self.holders.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+/// One holder's share of a registry's freeze ([`Freezes::hold`]).
+#[derive(Debug)]
+pub(crate) struct FreezeHold(std::sync::Arc<Freezes>);
+
+impl Drop for FreezeHold {
+    fn drop(&mut self) {
+        self.0
+            .holders
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Three-way merge result consumed by the session state transition.
@@ -182,6 +221,10 @@ pub(crate) enum HttpReplaceOutcome {
     Conflicted {
         disk_mtime_ns: Option<i64>,
     },
+    /// The registry's editors are frozen: a removal, a reset, an import or
+    /// a close is between its look at the session's text and its close.
+    /// Nothing was applied; the write is safe to send again.
+    Frozen,
 }
 
 pub(crate) struct HttpWriteView {

@@ -83,8 +83,8 @@ pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    keep_notices, ClosedSessions, DurableBaseline, HttpReadView, HttpWriteView, KeptNotice,
-    RecoveryNotice, SessionConflict, SessionState,
+    keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
+    HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -180,8 +180,10 @@ pub struct DocRegistry {
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
-    /// Set for a storage reset's span: every push is refused while it is.
-    frozen: AtomicBool,
+    /// Held by a removal, a reset, an import and every close for its span:
+    /// while any holds, every push is refused, and so is every classic
+    /// write a session would take.
+    freezes: Arc<Freezes>,
     /// The tenant's per-path locks, shared with the drawing registry and
     /// the disk path of the files route.
     path_locks: Arc<PathLocks>,
@@ -1400,15 +1402,25 @@ impl DocSession {
     /// judged as any other. An arrival in the same clock tick as the attach
     /// counts as before it: a refusal costs a retry, a doubled edit does
     /// not undo itself.
+    ///
+    /// While the registry's `editors` are frozen nothing is applied: a
+    /// removal, a reset, an import or a close is between its look at this
+    /// text and its close, and a write taken now could reach neither the
+    /// file nor a record before the session ends. Read under the state
+    /// lock, as a push reads it, so a write that passed this before a
+    /// holder took its share is in the text that holder's capture sees.
     pub(crate) async fn apply_http_replace(
         &self,
         client_id: &str,
         new_text: &str,
         preconditions: WritePreconditions,
+        editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, ApplyError> {
         let (version, authority) = {
             let st = self.lock_state();
-            if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions)? {
+            if let Some(refused) =
+                self.http_replace_refusal(&st, new_text, &preconditions, editors)?
+            {
                 return Ok(refused);
             }
             if new_text == st.text {
@@ -1420,7 +1432,7 @@ impl DocSession {
             .diff_off_lock(version, authority, new_text.to_owned(), client_id)
             .await;
         let mut st = self.lock_state();
-        if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions)? {
+        if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions, editors)? {
             return Ok(refused);
         }
         if new_text == st.text {
@@ -1442,15 +1454,19 @@ impl DocSession {
     }
 
     /// The answer an HTTP replacement gets from the session as it stands
-    /// without touching the authority: a retained conflict, preconditions
-    /// that do not hold, or a text past the write budget. None lets it
-    /// apply.
+    /// without touching the authority: frozen editors, a retained conflict,
+    /// preconditions that do not hold, or a text past the write budget. None
+    /// lets it apply.
     fn http_replace_refusal(
         &self,
         st: &DocState,
         new_text: &str,
         preconditions: &WritePreconditions,
+        editors: &Freezes,
     ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
+        if editors.held() {
+            return Ok(Some(HttpReplaceOutcome::Frozen));
+        }
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
             return Ok(Some(HttpReplaceOutcome::Conflicted { disk_mtime_ns }));
         }
@@ -2111,6 +2127,13 @@ const CLOSED_UNWRITTEN_ERROR: &str =
 const KEPT_UNWRITTEN_ERROR: &str =
     "the text is not written to the file and no recovery copy holds it; the session stays open";
 
+/// What a shutdown's close says of a session whose text reached neither its
+/// file nor its record, before `closed`: the server lets it go, and the page
+/// holds the only copy.
+const LOST_UNWRITTEN_ERROR: &str = "the workspace closed before this text reached its file or a \
+     recovery copy: the text is lost on the server, and this page holds the only copy; copy it \
+     out to keep it";
+
 struct FlushJob {
     text: String,
     expected_mtime_ns: Option<i64>,
@@ -2168,7 +2191,7 @@ impl DocAttachHandle {
         if self.session.closed.load(Ordering::Relaxed) {
             return Err(PushError::Closed);
         }
-        if self.registry.frozen.load(Ordering::SeqCst) {
+        if self.registry.freezes.held() {
             return Err(PushError::Resetting);
         }
         if epoch.is_some_and(|named| named != self.session.epoch) {
@@ -2427,7 +2450,7 @@ impl DocRegistry {
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
-            frozen: AtomicBool::new(false),
+            freezes: Arc::default(),
             path_locks,
             notices: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2462,11 +2485,19 @@ impl DocRegistry {
         &self.path_locks
     }
 
-    /// Refuse every push from now on, or take pushes again. A push reads the
-    /// flag under its session's state lock, so once this returns, a flush
-    /// that takes that lock has seen every push that will land.
-    pub(crate) fn set_frozen(&self, frozen: bool) {
-        self.frozen.store(frozen, Ordering::SeqCst);
+    /// Refuse every push, and every classic write a session would take,
+    /// until the returned share of the freeze drops; other holders' shares
+    /// are untouched by its end. A push and a classic write read the freeze
+    /// under their session's state lock, so once this returns, a capture
+    /// that takes that lock has seen every change that will land.
+    pub(crate) fn freeze(&self) -> FreezeHold {
+        self.freezes.hold()
+    }
+
+    /// The registry's freeze, for a classic write to read under its
+    /// session's state lock ([`DocSession::apply_http_replace`]).
+    pub(crate) fn freezes(&self) -> &Freezes {
+        &self.freezes
     }
 
     /// What the open-time loads recovered as a conflict or a draft, while
@@ -2963,10 +2994,14 @@ impl DocRegistry {
         });
     }
 
-    /// Registry-initiated teardown (storage reset, removal, shutdown): write
-    /// every session's record, then flush what can be flushed, tell every
-    /// attachment `closed`, and drop the sessions. Pass the pre-swap
-    /// workspace on reset so dirty sessions land on disk first.
+    /// Registry-initiated close of a tenant that lives on (a storage reset,
+    /// an import): write every session's record, then flush what can be
+    /// flushed, tell every attachment `closed`, and drop the sessions. Pass
+    /// the pre-swap workspace on reset so dirty sessions land on disk first.
+    ///
+    /// The registry is frozen for the whole close, so no push and no
+    /// classic write lands between the close's look at a session's text and
+    /// its end, whoever else holds or lets go of the freeze meanwhile.
     ///
     /// The records come first, every session's before any file is written,
     /// so a write to the workspace that stalls or fails keeps no session's
@@ -2974,17 +3009,50 @@ impl DocRegistry {
     /// tells its attachments so before `closed`, with the flush's error or,
     /// when there was no workspace to flush to, with a sentence of its own,
     /// and its record stays for the next open. A session whose text reached
-    /// neither its file nor its record (both writes failed, no workspace to
-    /// write a record to, or an edit came after the record was written) is
-    /// kept open in the registry, with its attachments, and told so: a
-    /// close never lets go of text it could not keep. The answer names
-    /// both.
+    /// neither its file nor its record (both writes failed, or no workspace
+    /// to write a record to) is kept open in the registry, with its
+    /// attachments, and told so: a close never lets go of text it could not
+    /// keep. The answer names both.
     pub async fn close_all(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
+        self.close_sessions(reason, workspace, self_writes, true)
+            .await
+    }
+
+    /// The close of a tenant that is shutting down, for good or to be torn
+    /// down (a process exit, a turn-off, a removal): as [`close_all`], but a
+    /// session whose text reached neither its file nor its record cannot be
+    /// kept, since nothing of the tenant outlives this. Every attachment of
+    /// such a session is told before `closed` that its text is lost on the
+    /// server, so the page knows it holds the only copy; the answer names
+    /// it as lost. A turn-off and a removal refuse before this while any
+    /// text is in neither, unless forced or discarding.
+    ///
+    /// [`close_all`]: Self::close_all
+    pub async fn close_all_at_shutdown(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+    ) -> ClosedSessions {
+        self.close_sessions("shutdown", workspace, self_writes, false)
+            .await
+    }
+
+    /// The body of both closes; `keep` says whether a session whose text
+    /// reached neither its file nor its record is kept open or let go with
+    /// its loss told.
+    async fn close_sessions(
+        &self,
+        reason: &'static str,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+        keep: bool,
+    ) -> ClosedSessions {
+        let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
         if let Some(ws) = workspace {
             record_each(&sessions, ws).await;
@@ -2996,22 +3064,25 @@ impl DocRegistry {
             let recorded = flush_and_record(&session, workspace, self_writes).await;
             let mut st = session.lock_state();
             let unwritten = st.session_state.is_dirty();
-            let kept = unwritten && (!recorded || st.recovery_pending);
-            // A flush that failed has said why; one that stopped short of
-            // the disk without a failure, or never ran, says it here.
-            if unwritten && st.flush_failures == failures_before {
-                let error = if kept {
+            let unrecorded = unwritten && (!recorded || st.recovery_pending);
+            if unrecorded && !keep {
+                st.fan(&flush_error_frame(LOST_UNWRITTEN_ERROR));
+                closed.lost.push(session.path.clone());
+            } else if unwritten && st.flush_failures == failures_before {
+                // A flush that failed has said why; one that stopped short of
+                // the disk without a failure, or never ran, says it here.
+                let error = if unrecorded {
                     KEPT_UNWRITTEN_ERROR
                 } else {
                     CLOSED_UNWRITTEN_ERROR
                 };
                 st.fan(&flush_error_frame(error));
             }
-            if kept {
+            if unrecorded && keep {
                 closed.kept.push(session.path.clone());
                 continue;
             }
-            if unwritten {
+            if unwritten && !unrecorded {
                 closed.unwritten.push(session.path.clone());
             }
             session.closed.store(true, Ordering::Relaxed);
@@ -3029,29 +3100,35 @@ impl DocRegistry {
         }
         closed.unwritten.sort();
         closed.kept.sort();
+        closed.lost.sort();
         closed
     }
 
-    /// Write every session's record, then flush every session and write or
-    /// remove its record for the state the flush leaves, closing none, and
-    /// return the paths whose text reached neither its file nor its record.
-    /// What a removal of the workspace asks before it closes anything, with
-    /// every push refused and the workspace's cell held, so the answer
-    /// stands until the close: text the close would let go refuses the
-    /// removal while every session is still open. With no workspace, a
-    /// session holding unwritten text reached its record only if the last
-    /// record write held its state.
+    /// Write or remove every session's record for its state now, before any
+    /// file is written: the first step of a removal's or a turn-off's hold,
+    /// taken for documents and drawings both before either kind is flushed,
+    /// so a write to the workspace that stalls keeps no session of either
+    /// kind from its record.
+    pub(crate) async fn record_all(&self, workspace: &Arc<Workspace>) {
+        record_each(&self.sessions_snapshot(), workspace).await;
+    }
+
+    /// Flush every session and write or remove its record for the state the
+    /// flush leaves, closing none, and return the paths whose text reached
+    /// neither its file nor its record. What a removal or a turn-off asks
+    /// before it closes anything, once [`record_all`](Self::record_all) has
+    /// run for both kinds, with every push and classic write refused and the
+    /// workspace's cell held, so the answer stands until the close: text the
+    /// close would let go refuses it while every session is still open. With
+    /// no workspace, a session holding unwritten text reached its record only
+    /// if the last record write held its state.
     pub(crate) async fn flush_and_record_all(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> Vec<String> {
-        let sessions = self.sessions_snapshot();
-        if let Some(ws) = workspace {
-            record_each(&sessions, ws).await;
-        }
         let mut unrecorded = Vec::new();
-        for session in sessions {
+        for session in self.sessions_snapshot() {
             let _io = session.io_lock.lock().await;
             let recorded = flush_and_record(&session, workspace, self_writes).await;
             let st = session.lock_state();
@@ -3177,11 +3254,21 @@ async fn record_each(sessions: &[Arc<DocSession>], workspace: &Arc<Workspace>) {
     }
 }
 
+/// How many times a close's write of one session runs while its writes
+/// hold and the session still took newer text after them.
+const CLOSE_WRITE_ROUNDS: usize = 3;
+
 /// With `session.io_lock` held by the caller: flush the session to
 /// `workspace` now, then write or remove its record for the state that
 /// leaves, and answer whether that record write held. With no workspace
 /// nothing is written, and the record holds the state only as far as the
 /// last write left it, which `recovery_pending` tells.
+///
+/// A record write that held while the session still holds newer text than
+/// it captured (`recovery_pending`, a change after the capture) runs again,
+/// flush and record, up to [`CLOSE_WRITE_ROUNDS`] times: a close calls a
+/// session's text unkept only when a write failed or the text never stopped
+/// changing, not because one change landed between its writes.
 async fn flush_and_record(
     session: &Arc<DocSession>,
     workspace: Option<&Arc<Workspace>>,
@@ -3190,15 +3277,19 @@ async fn flush_and_record(
     let Some(workspace) = workspace else {
         return true;
     };
-    session.lock_state().flush_now = true;
-    flush_session_locked(session, workspace, self_writes).await;
-    match session.persist_record(workspace).await {
-        Ok(()) => true,
-        Err(error) => {
+    for _ in 0..CLOSE_WRITE_ROUNDS {
+        session.lock_state().flush_now = true;
+        flush_session_locked(session, workspace, self_writes).await;
+        if let Err(error) = session.persist_record(workspace).await {
             tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
-            false
+            return false;
+        }
+        let st = session.lock_state();
+        if !(st.session_state.is_dirty() && st.recovery_pending) {
+            break;
         }
     }
+    true
 }
 
 async fn flush_session_locked(
@@ -3765,9 +3856,16 @@ pub fn spawn_flusher(
                             },
                         )
                         .await;
-                        registry
-                            .close_all("shutdown", ws.as_ref(), &self_writes)
+                        let closed = registry
+                            .close_all_at_shutdown(ws.as_ref(), &self_writes)
                             .await;
+                        if !closed.lost.is_empty() {
+                            tracing::warn!(
+                                lost = ?closed.lost,
+                                "at shutdown, document text reached neither its file nor a \
+                                 recovery copy; its pages were told it is lost on the server"
+                            );
+                        }
                         return;
                     }
                 }
@@ -3841,7 +3939,9 @@ pub(crate) async fn characterization_http_trace(
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
-            HttpReplaceOutcome::Applied => panic!("characterization expected a refusal"),
+            HttpReplaceOutcome::Applied | HttpReplaceOutcome::Frozen => {
+                panic!("characterization expected a refusal of the write's own")
+            }
             HttpReplaceOutcome::PreconditionRequired {
                 current_version,
                 disk_mtime_ns,
@@ -3890,7 +3990,12 @@ pub(crate) async fn characterization_http_trace(
 
     let precondition_required = outcome(
         session
-            .apply_http_replace("$http", "local", WritePreconditions::default())
+            .apply_http_replace(
+                "$http",
+                "local",
+                WritePreconditions::default(),
+                &Freezes::default(),
+            )
             .await
             .expect("precondition outcome"),
         initial_token,
@@ -3905,6 +4010,7 @@ pub(crate) async fn characterization_http_trace(
                     authority_version: Some(99),
                     ..WritePreconditions::default()
                 },
+                &Freezes::default(),
             )
             .await
             .expect("stale outcome"),
@@ -3916,7 +4022,12 @@ pub(crate) async fn characterization_http_trace(
     session.test_force_conflict("disk".into(), &disk_stat);
     let conflicted = outcome(
         session
-            .apply_http_replace("$http", "local", WritePreconditions::default())
+            .apply_http_replace(
+                "$http",
+                "local",
+                WritePreconditions::default(),
+                &Freezes::default(),
+            )
             .await
             .expect("conflict outcome"),
         disk_stat.mtime_ns,
@@ -3948,6 +4059,54 @@ pub(crate) async fn characterization_http_trace(
         conflicted_view,
         reloaded_view,
         overwritten_view,
+    }
+}
+
+/// How long a test of a close waits for any one step of the schedule it
+/// drives; one that does not come fails the test rather than hangs it.
+#[cfg(test)]
+pub(crate) const GATE_BOUND: Duration = Duration::from_secs(20);
+
+/// Run `task` while each record write or removal of `session` is held at
+/// a gate, calling `at_gate` with the write's number, from 1, at each
+/// one, and answer what the task returned once it ends.
+#[cfg(test)]
+pub(crate) async fn at_each_record_write<T: Send + 'static>(
+    session: &Arc<DocSession>,
+    task: tokio::task::JoinHandle<T>,
+    at_gate: impl FnMut(usize),
+) -> T {
+    at_each_gate(|gate| session.test_hold_next_record(gate), task, at_gate).await
+}
+
+/// [`at_each_record_write`] for any session whose next record write
+/// `install` holds at a gate.
+#[cfg(test)]
+pub(crate) async fn at_each_gate<T: Send + 'static>(
+    install: impl Fn(RecordGate),
+    mut task: tokio::task::JoinHandle<T>,
+    mut at_gate: impl FnMut(usize),
+) -> T {
+    let mut writes = 0;
+    loop {
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        install(RecordGate {
+            entered,
+            release: released,
+        });
+        tokio::select! {
+            done = &mut task => return done.expect("the task under test panicked"),
+            entered = at_record => {
+                entered.expect("a record gate was dropped unentered");
+                writes += 1;
+                at_gate(writes);
+                let _ = release.send(());
+            }
+            () = tokio::time::sleep(GATE_BOUND) => {
+                panic!("neither a record write nor the end of the task within {GATE_BOUND:?}")
+            }
+        }
     }
 }
 
@@ -4379,6 +4538,7 @@ mod tests {
                 "$http",
                 "ONE\ntwo\nthreE\n",
                 current_preconditions(ha.session()),
+                &Freezes::default(),
             )
             .await
             .unwrap();
@@ -4499,6 +4659,7 @@ mod tests {
                 WRITER,
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
+                &Freezes::default(),
             ),
         )
         .await
@@ -4545,6 +4706,7 @@ mod tests {
                 "$http",
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
+                &Freezes::default(),
             )
             .await
             .unwrap();
@@ -4826,7 +4988,12 @@ mod tests {
 
         let outcome = ha
             .session()
-            .apply_http_replace("$http", &new, current_preconditions(ha.session()))
+            .apply_http_replace(
+                "$http",
+                &new,
+                current_preconditions(ha.session()),
+                &Freezes::default(),
+            )
             .await
             .unwrap();
         assert!(matches!(outcome, HttpReplaceOutcome::Applied));
@@ -4860,7 +5027,12 @@ mod tests {
 
         let outcome = ha
             .session()
-            .apply_http_replace("$http", &new, current_preconditions(ha.session()))
+            .apply_http_replace(
+                "$http",
+                &new,
+                current_preconditions(ha.session()),
+                &Freezes::default(),
+            )
             .await
             .unwrap();
         assert!(matches!(outcome, HttpReplaceOutcome::Applied));
@@ -8939,6 +9111,130 @@ mod tests {
         );
     }
 
+    /// The close a test drives: one that keeps a session whose text it
+    /// could not keep otherwise.
+    async fn close_keeping(fx: &Fixture) -> ClosedSessions {
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await
+    }
+
+    /// A close takes no edit while it runs: every push from its first record
+    /// write to its last is refused as during a reset, so nothing enters a
+    /// session between the close's look at its text and the session's end,
+    /// and the close lets the session go over the text it wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_takes_no_edit_while_it_runs() {
+        let fx = Arc::new(fixture(&[("a.md", "hello")]));
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .unwrap();
+        handle.session().persist_recovery(&fx.workspace).await;
+        let session = Arc::clone(handle.session());
+        let closing = {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move { close_keeping(&fx).await })
+        };
+        let mut pushes = Vec::new();
+        let closed = at_each_record_write(&session, closing, |_| {
+            let view = session.http_read_view();
+            let end = view.content.encode_utf16().count();
+            pushes.push(handle.push(
+                view.authority_version,
+                None,
+                vec![update("c1", json!([end, [0, "Y"]]))],
+            ));
+        })
+        .await;
+        assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
+        assert!(
+            pushes
+                .iter()
+                .all(|pushed| matches!(pushed, Err(PushError::Resetting))),
+            "a push during the close was taken: {pushes:?}"
+        );
+        assert_eq!(
+            (closed.kept.len(), closed.unwritten.len()),
+            (0, 0),
+            "the close of written text kept {:?} and left unwritten {:?}",
+            closed.kept,
+            closed.unwritten
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.root.path().join("a.md")).unwrap(),
+            "helloX"
+        );
+    }
+
+    /// A close keeps a session whose text changes after each of its writes,
+    /// here at every record write by a replace no freeze stops: it writes
+    /// again a bounded number of times, and a session that still holds text
+    /// in neither its file nor its record stays open with that text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_keeps_a_session_whose_text_changes_after_each_write() {
+        let fx = Arc::new(fixture(&[("a.md", "hello")]));
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        let session = Arc::clone(handle.session());
+        let closing = {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move { close_keeping(&fx).await })
+        };
+        let mut last = String::new();
+        let closed = at_each_record_write(&session, closing, |write| {
+            last = format!("hello {write}");
+            session.apply_replace("$test", &last).unwrap();
+        })
+        .await;
+        assert_eq!(closed.kept, vec!["a.md".to_string()]);
+        assert_eq!(
+            fx.registry
+                .get("a.md")
+                .map(|session| session.http_read_view().content),
+            Some(last),
+            "the close let go of text that changed after its last write"
+        );
+    }
+
+    /// A close whose flush and record write both held while its session took
+    /// newer text in between, here once by a replace no freeze stops, writes
+    /// that text too before it calls the session kept: kept means a write
+    /// failed, and this close lets the session go over the newer text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_writes_again_text_that_changed_after_its_record() {
+        let fx = Arc::new(fixture(&[("a.md", "hello")]));
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .unwrap();
+        let session = Arc::clone(handle.session());
+        let closing = {
+            let fx = Arc::clone(&fx);
+            tokio::spawn(async move { close_keeping(&fx).await })
+        };
+        let closed = at_each_record_write(&session, closing, |write| {
+            if write == 2 {
+                session.apply_replace("$test", "hello changed").unwrap();
+            }
+        })
+        .await;
+        assert_eq!(
+            (closed.kept.len(), closed.unwritten.len()),
+            (0, 0),
+            "the close kept {:?} and left unwritten {:?} with every write holding",
+            closed.kept,
+            closed.unwritten
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.root.path().join("a.md")).unwrap(),
+            "hello changed"
+        );
+        assert!(fx.registry.get("a.md").is_none());
+    }
+
     /// A forget refuses over the draft an open made of a gone file's record:
     /// the draft holds text that is in no file, and a forget wipes the
     /// drafts. With the text discarded the forget goes ahead.
@@ -9359,11 +9655,16 @@ mod tests {
             ..WritePreconditions::default()
         };
         let at_the_instant = session
-            .apply_http_replace("c1", "helloY", arriving(fence))
+            .apply_http_replace("c1", "helloY", arriving(fence), &Freezes::default())
             .await
             .unwrap();
         let after = session
-            .apply_http_replace("c1", "helloY", arriving(fence + Duration::from_nanos(1)))
+            .apply_http_replace(
+                "c1",
+                "helloY",
+                arriving(fence + Duration::from_nanos(1)),
+                &Freezes::default(),
+            )
             .await
             .unwrap();
         assert!(

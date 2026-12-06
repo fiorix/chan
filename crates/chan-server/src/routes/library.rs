@@ -2830,6 +2830,8 @@ fn workspace_off_error(error: crate::Error) -> Response {
         crate::Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen) => {
             workspace_still_releasing()
         }
+        error @ crate::Error::UnwrittenText { .. } => crate::routes::unwritten_text_refusal(&error),
+        crate::Error::EditorsStillWriting => crate::error::editors_still_writing(),
         error => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
@@ -2837,7 +2839,7 @@ fn workspace_off_error(error: crate::Error) -> Response {
 /// `POST /api/library/workspaces/{id}/off`: unmount (release the per-workspace
 /// flock), keep the registration, and persist off. Live terminal sessions return [`live_terminals_refusal`] unless the optional JSON body sets `force: true`. Requires a mutable launcher.
 ///
-/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns.
+/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns. Before it closes anything the off holds the workspace's editors, and while a session's text reached neither its file nor its record it answers 409 `unsaved_documents` with the paths, the workspace mounted and every session open, unless `force`; a hold that does not answer within its bound answers 503 with words that say editing resumes when the disk answers.
 async fn handle_workspace_off(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2924,6 +2926,7 @@ async fn handle_remove_workspace(
         Err(error @ crate::Error::UnwrittenText { .. }) => {
             crate::routes::unwritten_text_refusal(&error)
         }
+        Err(crate::Error::EditorsStillWriting) => crate::error::editors_still_writing(),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

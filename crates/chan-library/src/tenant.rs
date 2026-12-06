@@ -57,23 +57,25 @@ pub trait WorkspaceCellHandle: Send + Sync {
     /// before an immediate reopen. `None` when the cell was already cleared.
     fn clear(&self) -> Option<(Weak<Workspace>, PathBuf)>;
 
-    /// Before a removal closes the tenant, keep the person's text: freeze
-    /// the tenant's editors, so no edit lands from here on, and flush every
-    /// document and drawing with every session open, each session's record
-    /// written first. `Err` with the paths whose text reached neither its
-    /// file nor its recovery record, the editors thawed and every session
-    /// open, for the removal to refuse on before it closes anything; `Ok`
-    /// with a hold that keeps the editors frozen until it drops, which the
-    /// removal keeps through its close. Blocking: the host calls it on its
-    /// blocking pool, within a bound. A tenant with no editors holds
-    /// nothing.
-    fn hold_editors_for_removal(&self) -> Result<EditorHold, Vec<String>> {
-        Ok(Box::new(()))
+    /// Before a removal or a turn-off closes the tenant, keep the person's
+    /// text: freeze the tenant's editors, so no edit lands from here on,
+    /// write every document's and drawing's record, then flush every session
+    /// with every session open. Answers a hold that keeps the editors frozen
+    /// until it drops, beside the paths whose text reached neither its file
+    /// nor its recovery record. A close that refuses over those paths drops
+    /// the hold, which thaws the editors with every session open; one that
+    /// goes ahead keeps it through its close. One hold's end lets go of its
+    /// own share of the freeze only. Blocking: the host calls it on its
+    /// blocking pool, within a bound, and a hold that runs past the bound
+    /// keeps the editors frozen until it ends. A tenant with no editors
+    /// holds nothing.
+    fn hold_editors(&self) -> (EditorHold, Vec<String>) {
+        (Box::new(()), Vec::new())
     }
 }
 
-/// What [`WorkspaceCellHandle::hold_editors_for_removal`] keeps of a
-/// tenant's editors until it drops.
+/// What [`WorkspaceCellHandle::hold_editors`] keeps of a tenant's editors
+/// until it drops.
 pub type EditorHold = Box<dyn Any + Send>;
 
 /// A tenant's standalone filesystem surface, as the host reaches it.
@@ -257,12 +259,16 @@ pub struct BrowserWindowTarget {
 /// embedder picks, and it rides in the control socket's context.
 #[derive(Clone)]
 pub enum UnserveScope {
-    /// A standalone `chan serve <root>`: unserve of `root` fires the process
-    /// graceful-shutdown signal, so the whole process exits and releases the
-    /// flock. `root` guards against unserving a path this server does not serve.
+    /// A standalone `chan serve <root>`: unserve of `root` holds the
+    /// tenant's editors through `editors`, refusing as a host's close does
+    /// over text that reached neither its file nor its record, then fires the
+    /// process graceful-shutdown signal, so the whole process exits and
+    /// releases the flock. `root` guards against unserving a path this
+    /// server does not serve.
     Standalone {
         root: PathBuf,
         shutdown_tx: Arc<watch::Sender<bool>>,
+        editors: Arc<StandaloneEditors>,
     },
     /// A multi-tenant host (`chan devserver` / chan-desktop) that opted in via
     /// `WorkspaceHost::install_self`: unserve unmounts the matching tenant only
@@ -273,6 +279,34 @@ pub enum UnserveScope {
     /// never registered a self-handle, or a standalone terminal with no
     /// workspace): the handler refuses rather than guess.
     Unsupported,
+}
+
+/// How a standalone serve's close reaches its tenant's editors: the
+/// tenant's cell, installed once the tenant is built, whose
+/// [`hold_editors`](WorkspaceCellHandle::hold_editors) the close takes, and
+/// the hold of a close that went ahead, kept until the process exits so the
+/// editors stay frozen through its shutdown.
+#[derive(Default)]
+pub struct StandaloneEditors {
+    cell: std::sync::OnceLock<Arc<dyn WorkspaceCellHandle>>,
+    kept: std::sync::Mutex<Option<EditorHold>>,
+}
+
+impl StandaloneEditors {
+    /// Install the tenant's cell; a second install is ignored.
+    pub fn install(&self, cell: Arc<dyn WorkspaceCellHandle>) {
+        let _ = self.cell.set(cell);
+    }
+
+    /// The tenant's cell, once installed.
+    pub fn cell(&self) -> Option<Arc<dyn WorkspaceCellHandle>> {
+        self.cell.get().cloned()
+    }
+
+    /// Keep `hold` until this drops, with the tenant at its shutdown.
+    pub fn keep(&self, hold: EditorHold) {
+        *self.kept.lock().unwrap_or_else(|error| error.into_inner()) = Some(hold);
+    }
 }
 
 /// The embedder's choice of [`UnserveScope`] kind, passed to the tenant builder

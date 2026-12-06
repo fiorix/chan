@@ -36,13 +36,14 @@ pub const RECOVERY_SET_ASIDE: &str = "unusable";
 
 /// Refuse a wipe of the editor recovery store at `dir` while it holds any
 /// record, in use or set aside, or any part of it cannot be read, and, with
-/// `drafts`, while that drafts directory holds a draft or cannot be read:
+/// `drafts`, while that drafts directory holds a draft that holds text or
+/// cannot be read ([`drafts_holding_text`]):
 /// [`ChanError::UnsavedRecoveryText`], naming what was found, the records
 /// relative to `dir` and the drafts by name. A record and a draft hold text
-/// that may be in no file, and this looks only at where they are, never at
-/// what one holds, so whatever the editor can or cannot read of a record
-/// keeps it. A store or a drafts directory that does not exist holds
-/// nothing.
+/// that may be in no file. A record is judged by where it is, never by what
+/// it holds, so whatever the editor can or cannot read of one keeps it; a
+/// draft by whether any file in it has a byte. A store or a drafts directory
+/// that does not exist holds nothing.
 pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
@@ -67,7 +68,7 @@ pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()>
             unreadable.push("./".to_string());
         }
     }
-    let held_drafts = drafts.map(list_drafts).unwrap_or_default();
+    let held_drafts = drafts.map(drafts_holding_text).unwrap_or_default();
     if records.is_empty() && unreadable.is_empty() && held_drafts.is_empty() {
         return Ok(());
     }
@@ -81,12 +82,17 @@ pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()>
     })
 }
 
-/// The drafts in the drafts directory `dir`, by name, sorted: every
-/// directory in it, and every entry whose type cannot be read. A directory
-/// that cannot be listed, or whose listing skipped an entry it could not
-/// read, is named `./` among them. A file beside the drafts is no draft, and
-/// neither is a symlink, which no draft is.
-fn list_drafts(dir: &Path) -> Vec<String> {
+/// The drafts in the drafts directory `dir` that hold text, by name, sorted:
+/// every directory in it holding, at any depth, a file with a byte in it
+/// other than the draft's own lifetime marker, and every draft or entry
+/// whose type or listing cannot be read, which may hold text. A directory
+/// with no file, or with only the marker and empty files, holds nothing the
+/// person typed or added, and a wipe of it loses nothing. The drafts
+/// directory itself, when it cannot be listed or its listing skipped an
+/// entry, is named `./`. A file beside the drafts is no draft, and neither
+/// is a symlink, which no draft is; a symlink inside a draft holds no bytes
+/// of its own, and is not followed.
+pub fn drafts_holding_text(dir: &Path) -> Vec<String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -107,7 +113,11 @@ fn list_drafts(dir: &Path) -> Vec<String> {
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => drafts.push(name),
+            Ok(kind) if kind.is_dir() => {
+                if holds_text(&entry.path(), true) {
+                    drafts.push(name);
+                }
+            }
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(draft = name, %error, "a drafts directory entry cannot be looked at");
@@ -118,6 +128,38 @@ fn list_drafts(dir: &Path) -> Vec<String> {
     drafts.sort();
     drafts.dedup();
     drafts
+}
+
+/// Whether the draft directory `dir`, or a directory inside one, holds a
+/// file with a byte in it, the lifetime marker at a draft's top (`top`)
+/// aside, or anything that cannot be read, which may.
+fn holds_text(dir: &Path, top: bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        tracing::warn!(dir = %dir.display(), "a draft cannot be listed");
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if top && entry.file_name() == crate::drafts::WORKSPACE_ID_FILE {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            return true;
+        };
+        let held = if kind.is_dir() {
+            holds_text(&entry.path(), false)
+        } else if kind.is_file() {
+            entry.metadata().map_or(true, |meta| meta.len() > 0)
+        } else {
+            false
+        };
+        if held {
+            return true;
+        }
+    }
+    false
 }
 
 /// Records under one directory of a workspace's sidecar. Paths are relative
