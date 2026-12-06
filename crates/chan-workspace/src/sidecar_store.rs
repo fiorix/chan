@@ -326,6 +326,9 @@ mod tests {
         records
     }
 
+    // The store's directory is read only to plant a symlink, which needs a
+    // unix host.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     #[test]
     fn list_finds_records_at_any_depth_and_only_regular_files() {
         let (dir, store) = store();
