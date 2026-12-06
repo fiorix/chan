@@ -65,6 +65,7 @@ subtle = { workspace = true }
 gethostname = { workspace = true }
 # Cancellation tokens for the gateway roster polls and sign-in attempts.
 tokio-util = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 chan-library = { workspace = true }

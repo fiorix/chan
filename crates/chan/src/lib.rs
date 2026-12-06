@@ -247,6 +247,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    chan_tls::install_default_provider();
     // Hand the binary's identity to the server library before any subcommand
     // can start one. chan-server cannot stamp this itself -- it is a library,
     // and the id belongs to the binary linking it.

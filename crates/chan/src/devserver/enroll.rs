@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chan_server::devserver_gateway::{
     devserver_id_from_token, enroll_devserver, fetch_discovery, gateway_state_path,
-    validate_gateway_origin, wireguard_key_path, PersistedGatewayEnrollment, PersistedIngress,
+    validate_gateway_origin, wireguard_key_path, write_preshared_key_file,
+    PersistedGatewayEnrollment, PersistedIngress,
 };
 use chan_wireguard::config::{
     encode_public_key, generate_keypair, read_private_key_file, write_private_key_file,
@@ -153,11 +154,12 @@ async fn enroll_with_client(
         write_private_key_file(key_path, &secret)
             .with_context(|| format!("writing WireGuard private key {}", key_path.display()))?;
     }
+    write_preshared_key_file(key_path, answer.preshared_key.as_ref())?;
     let persisted = PersistedGatewayEnrollment::new(
         &origin_str,
         devserver_id_from_token(token),
         public_b64,
-        answer,
+        &answer,
     );
     persisted.save(state_path)?;
 
@@ -166,7 +168,7 @@ async fn enroll_with_client(
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let wg_config = persisted.to_wg_quick_config(&secret)?;
+        let wg_config = persisted.to_wg_quick_config(&secret, answer.preshared_key)?;
         chan_wireguard::config::write_file(config_path, &wg_config)
             .with_context(|| format!("writing WireGuard config {}", config_path.display()))?;
     }
@@ -306,11 +308,12 @@ async fn resolve_gateway_tunnel_with(
                         format!("writing WireGuard private key {}", key_path.display())
                     })?;
                 }
+                write_preshared_key_file(key_path, answer.preshared_key.as_ref())?;
                 let persisted = PersistedGatewayEnrollment::new(
                     &origin_str,
                     devserver_id_from_token(token),
                     public_b64,
-                    answer,
+                    &answer,
                 );
                 persisted.save(state_path)?;
 
@@ -600,6 +603,10 @@ mod tests {
                                                 public_key: pk,
                                                 replace,
                                             });
+                                            let psk_byte = (st.enrolled.len() as u8).max(1);
+                                            let psk_b64 = chan_wireguard::config::encode_private_key(
+                                                &StaticSecret::from([psk_byte; 32]),
+                                            );
                                             let first = &st.ingresses[0];
                                             let ingresses: Vec<_> = st
                                                 .ingresses
@@ -625,6 +632,7 @@ mod tests {
                                                     "addresses": ["10.7.0.2/32"],
                                                     "allowed_ips": ["10.7.0.0/16"],
                                                     "persistent_keepalive": 25,
+                                                    "preshared_key": psk_b64,
                                                     "hosts": [{
                                                         "name": format!("{}.proxy.example.com", first.0),
                                                         "addresses": ["10.7.0.1"],
@@ -717,8 +725,13 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let psk_path = chan_server::devserver_gateway::psk_path_for_key(&key_path);
             assert_eq!(
                 std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&psk_path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
             assert_eq!(
@@ -731,10 +744,15 @@ mod tests {
             );
         }
 
-        // Exported wg-quick file parses cleanly with the enrolled key + first ingress.
+        // Exported wg-quick file parses cleanly with the enrolled key, PSK, and first ingress.
         let exported = chan_wireguard::config::read_file(&wg_conf).unwrap();
         assert_eq!(encode_public_key(&exported.public_key()), first.public_key);
         assert_eq!(exported.peer.endpoint.to_string(), "192.0.2.10:51820");
+        assert_eq!(exported.peer.preshared_key, Some([1u8; 32]));
+        assert_eq!(
+            chan_server::devserver_gateway::read_preshared_key_file(&key_path).unwrap(),
+            Some([1u8; 32])
+        );
 
         // Matching persisted gateway lookup matches only the enrolled PAT.
         assert_eq!(
@@ -746,7 +764,7 @@ mod tests {
             None
         );
 
-        // Re-running without --rotate-key reuses the exact same keypair and sends replace=false.
+        // Re-running without --rotate-key reuses the exact same keypair, rotates PSK, and sends replace=false.
         let second = enroll_with_client(
             &client,
             &gw.origin,
@@ -759,8 +777,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(second.public_key, first.public_key);
+        assert_eq!(
+            chan_server::devserver_gateway::read_preshared_key_file(&key_path).unwrap(),
+            Some([2u8; 32])
+        );
 
-        // Failed --rotate-key must NOT clobber the working key or gateway.json on disk.
+        // Failed --rotate-key must NOT clobber the working key, PSK, or gateway.json on disk.
         gw.state.lock().unwrap().next_enroll_status = Some((500, "boom".into()));
         let err = enroll_with_client(
             &client,
@@ -778,6 +800,10 @@ mod tests {
         assert_eq!(
             encode_public_key(&PublicKey::from(&intact_key)),
             first.public_key
+        );
+        assert_eq!(
+            chan_server::devserver_gateway::read_preshared_key_file(&key_path).unwrap(),
+            Some([2u8; 32])
         );
 
         // Successful --rotate-key sends replace=true and updates wireguard.key + gateway.json.

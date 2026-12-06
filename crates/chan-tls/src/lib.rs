@@ -18,6 +18,7 @@ use rustls::ClientConfig;
     )
 ))]
 mod android;
+mod pq;
 
 /// The rustls this crate builds configs with, for callers that name its
 /// types: a config handed to reqwest or tokio-tungstenite must be this
@@ -64,19 +65,34 @@ fn config_with(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig, Er
         .with_no_client_auth())
 }
 
-/// ring, the one provider chan links. It is also installed as the process
-/// default, once, so a rustls config built from the default elsewhere in the
-/// process (tokio-tungstenite's own connector, the updater's) negotiates with
-/// the same one.
-fn provider() -> Arc<CryptoProvider> {
+/// The shared post-quantum hybrid crypto provider (`ring` with
+/// `X25519MLKEM768` preferred ahead of classical ECDHE groups).
+///
+/// Calling this also installs the provider as the process-wide `rustls`
+/// default once, without reading the operating system's certificate store.
+pub fn default_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| {
+            let mut built = rustls::crypto::ring::default_provider();
+            built.kx_groups.insert(0, pq::X25519MLKEM768);
             // Refused only when a default is already installed, which stays.
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            Arc::new(rustls::crypto::ring::default_provider())
+            let _ = built.clone().install_default();
+            Arc::new(built)
         })
         .clone()
+}
+
+/// Install [`default_provider`] as the process-wide `rustls` default without
+/// loading OS certificates, so clients that use `reqwest`'s bundled roots
+/// (`gateway` services, `chan-server`'s extension proxy) negotiate
+/// `X25519MLKEM768` too.
+pub fn install_default_provider() {
+    let _ = default_provider();
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    default_provider()
 }
 
 /// The process's verifier. Two first calls racing may both build one; the
@@ -278,13 +294,22 @@ pub mod testing {
         }
     }
 
+    /// What one ClientHello offered on the wire.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ClientHelloOffer {
+        pub alpn: Vec<String>,
+        pub supported_groups: Vec<NamedGroup>,
+        pub key_shares: Vec<(NamedGroup, usize)>,
+    }
+
     /// A loopback listener that reads each connection's ClientHello, records
-    /// the ALPN protocols it offers, and closes it, so the handshake fails
-    /// right after the client has shown what it sends.
+    /// the ALPN protocols, supported groups and key shares it offers, and
+    /// closes it, so the handshake fails right after the client has shown what
+    /// it sends.
     #[derive(Debug, Clone)]
     pub struct Sink {
         pub addr: SocketAddr,
-        offers: Arc<Mutex<Vec<Vec<String>>>>,
+        offers: Arc<Mutex<Vec<ClientHelloOffer>>>,
     }
 
     impl Sink {
@@ -298,8 +323,10 @@ pub mod testing {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    if let Some(alpn) = read_client_hello(&mut stream).and_then(|h| alpn_of(&h)) {
-                        seen.lock().unwrap().push(alpn);
+                    if let Some(offer) =
+                        read_client_hello(&mut stream).and_then(|h| parse_client_hello(&h))
+                    {
+                        seen.lock().unwrap().push(offer);
                     }
                 }
             });
@@ -309,7 +336,33 @@ pub mod testing {
         /// The ALPN protocols each ClientHello offered, one list per
         /// connection, empty for a hello without the extension.
         pub fn alpn_offers(&self) -> Vec<Vec<String>> {
-            self.offers.lock().unwrap().clone()
+            self.offers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.alpn.clone())
+                .collect()
+        }
+
+        /// The `supported_groups` list each ClientHello offered, in wire order.
+        pub fn supported_groups_offers(&self) -> Vec<Vec<NamedGroup>> {
+            self.offers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.supported_groups.clone())
+                .collect()
+        }
+
+        /// The `(group, share_byte_len)` pairs each ClientHello sent in its
+        /// `key_share` extension, in wire order.
+        pub fn key_share_offers(&self) -> Vec<Vec<(NamedGroup, usize)>> {
+            self.offers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| o.key_shares.clone())
+                .collect()
         }
     }
 
@@ -342,9 +395,10 @@ pub mod testing {
         take(bytes, usize::from(u16::from_be_bytes([len[0], len[1]])))
     }
 
-    /// The ALPN list of a ClientHello record (RFC 8446 section 4.1.2,
-    /// RFC 7301 section 3.1), `None` for anything else.
-    fn alpn_of(record: &[u8]) -> Option<Vec<String>> {
+    /// Parse ALPN (`0x0010`), `supported_groups` (`0x000a`) and `key_share`
+    /// (`0x0033`) from a ClientHello record (RFC 8446 sections 4.1.2, 4.2.7,
+    /// 4.2.8; RFC 7301 section 3.1), `None` for anything else.
+    fn parse_client_hello(record: &[u8]) -> Option<ClientHelloOffer> {
         let mut bytes = record;
         // A handshake record whose message is a ClientHello.
         if take(&mut bytes, 5)?[0] != 22 || take(&mut bytes, 4)?[0] != 1 {
@@ -356,17 +410,45 @@ pub mod testing {
         take_u8_len(&mut bytes)?; // legacy_compression_methods
         let mut extensions = take_u16_len(&mut bytes)?;
         let mut alpn = Vec::new();
+        let mut supported_groups = Vec::new();
+        let mut key_shares = Vec::new();
         while !extensions.is_empty() {
             let kind = take(&mut extensions, 2)?;
             let mut data = take_u16_len(&mut extensions)?;
-            if kind == [0, 16] {
-                let mut names = take_u16_len(&mut data)?;
-                while !names.is_empty() {
-                    alpn.push(String::from_utf8_lossy(take_u8_len(&mut names)?).into_owned());
+            match kind {
+                [0, 10] => {
+                    let mut groups = take_u16_len(&mut data)?;
+                    while !groups.is_empty() {
+                        let raw = take(&mut groups, 2)?;
+                        supported_groups
+                            .push(NamedGroup::from(u16::from_be_bytes([raw[0], raw[1]])));
+                    }
                 }
+                [0, 16] => {
+                    let mut names = take_u16_len(&mut data)?;
+                    while !names.is_empty() {
+                        alpn.push(String::from_utf8_lossy(take_u8_len(&mut names)?).into_owned());
+                    }
+                }
+                [0, 51] => {
+                    let mut shares = take_u16_len(&mut data)?;
+                    while !shares.is_empty() {
+                        let raw = take(&mut shares, 2)?;
+                        let share = take_u16_len(&mut shares)?;
+                        key_shares.push((
+                            NamedGroup::from(u16::from_be_bytes([raw[0], raw[1]])),
+                            share.len(),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
-        Some(alpn)
+        Some(ClientHelloOffer {
+            alpn,
+            supported_groups,
+            key_shares,
+        })
     }
 }
 
@@ -478,6 +560,25 @@ mod tests {
         // The sink closes once it has read the hello.
         let _ = client.read_tls(&mut tcp);
         assert_eq!(sink.alpn_offers(), [["h2", "http/1.1"]]);
+        let groups = sink.supported_groups_offers();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "ClientHello must prefer X25519MLKEM768 first: {groups:?}"
+        );
+        assert!(
+            groups[0].contains(&rustls::NamedGroup::X25519),
+            "ClientHello must retain classical X25519 fallback: {groups:?}"
+        );
+        assert_eq!(
+            sink.key_share_offers(),
+            [[
+                (rustls::NamedGroup::X25519MLKEM768, 1184 + 32),
+                (rustls::NamedGroup::X25519, 32),
+            ]],
+            "ClientHello must send both hybrid PQ and classical fallback key shares"
+        );
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]

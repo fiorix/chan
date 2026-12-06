@@ -240,10 +240,16 @@ struct IngressConfig {
     fingerprint: [u8; 32],
     config: chan_wireguard::config::Config,
     hosts: Vec<HostRoute>,
+    manual_file: Option<std::path::PathBuf>,
 }
 
 impl IngressConfig {
-    fn new(id: String, config: chan_wireguard::config::Config, hosts: Vec<HostRoute>) -> Self {
+    fn new(
+        id: String,
+        config: chan_wireguard::config::Config,
+        hosts: Vec<HostRoute>,
+        manual_file: Option<std::path::PathBuf>,
+    ) -> Self {
         let mut digest = Sha256::new();
         digest.update(format!("{config:?}{hosts:?}"));
         digest.update(config.private_key.to_bytes());
@@ -255,6 +261,7 @@ impl IngressConfig {
             fingerprint: digest.finalize().into(),
             config,
             hosts,
+            manual_file,
         }
     }
 }
@@ -305,6 +312,7 @@ pub(crate) fn prepare(gateway: &Gateway) -> Prepared {
                         format!("{}/{}", gateway.id, ingress.id),
                         config,
                         host_routes(&ingress.hosts),
+                        None,
                     ))
                 })
                 .collect()
@@ -328,6 +336,7 @@ pub(crate) fn prepare(gateway: &Gateway) -> Prepared {
                 gateway.id.clone(),
                 config,
                 host_routes(&gateway.wireguard_hosts),
+                Some(path.clone()),
             )])
         } else if gateway.wireguard_public_key.is_some() {
             Err("WireGuard: the selected key has not been enrolled".into())
@@ -742,6 +751,15 @@ impl Fabric {
                     }) {
                         row.routes.push(ingress.clone());
                         continue;
+                    }
+                    if let Some(file) = &next.manual_file {
+                        if next.config.peer.preshared_key.is_none() {
+                            tracing::warn!(
+                                gateway = %gateway.id,
+                                file = %file.display(),
+                                "manual WireGuard file has no PresharedKey; traffic lacks post-quantum protection"
+                            );
+                        }
                     }
                     match Tunnel::start(next.config) {
                         Ok(tunnel) => row.routes.push(Ingress {
@@ -1456,6 +1474,9 @@ impl crate::config::WireguardEnrollment {
         {
             return Err("WireGuard: the key file does not hold the enrolled key; connect again to enroll it".into());
         }
+        let preshared_key = crate::wireguard_keys::read_psk_file(
+            &crate::wireguard_keys::psk_path_for_key_file(&self.key_file),
+        )?;
         self.ingresses
             .iter()
             .map(|ingress| {
@@ -1465,7 +1486,7 @@ impl crate::config::WireguardEnrollment {
                     mtu: None,
                     peer: chan_wireguard::config::Peer {
                         public_key: parse_public_key(&ingress.public_key).map_err(|_| invalid())?,
-                        preshared_key: None,
+                        preshared_key,
                         endpoint: chan_wireguard::config::Endpoint::parse(&ingress.endpoint)
                             .map_err(|_| invalid())?,
                         allowed_ips: allowed_ips.clone(),

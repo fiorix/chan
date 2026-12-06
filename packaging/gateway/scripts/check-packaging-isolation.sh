@@ -108,7 +108,7 @@ for service in profile identity; do
     assert_contains "$REPO/gateway/crates/$service/packaging/chan-gateway-$service.service" \
         "ExecStartPre=/usr/lib/chan-gateway/check-database-ready"
     assert_contains "$REPO/gateway/crates/$service/packaging/$service.env" \
-        "EXPECTED_SQLX_MIGRATION=18"
+        "EXPECTED_SQLX_MIGRATION=19"
     assert_contains "$REPO/gateway/crates/$service/packaging/$service.env" \
         "DATABASE_ROLE_POLICY_VERSION=2"
     if grep -Fq 'postgres://chan:chan@' \
@@ -117,7 +117,7 @@ for service in profile identity; do
     fi
 done
 assert_contains "$migrate_packaging/migrate.env" "CHAN_GATEWAY_MIGRATIONS=only"
-assert_contains "$migrate_packaging/migrate.env" "EXPECTED_SQLX_MIGRATION=18"
+assert_contains "$migrate_packaging/migrate.env" "EXPECTED_SQLX_MIGRATION=19"
 assert_contains "$migrate_packaging/migrate.env" "DATABASE_ROLE_POLICY_VERSION=2"
 assert_contains "$migrate_packaging/postinst" \
     "      chown root:chan-gateway-migrate /etc/chan-gateway/migrate.env"
@@ -219,8 +219,10 @@ for name in WIREGUARD_INGRESSES WIREGUARD_INGRESS_ADDRESSES WIREGUARD_ALLOWED_IP
     require_fixed "the packaged identity.env does not show $name as a commented example" \
         "# $name=" "$REPO/gateway/crates/identity/packaging/identity.env"
 done
+require_fixed "the packaged profile.env does not show WIREGUARD_PSK_KEYS as a commented example" \
+    "# WIREGUARD_PSK_KEYS=" "$REPO/gateway/crates/profile/packaging/profile.env"
 refute_pattern "a packaged env template turns WireGuard enrollment on" \
-    '^[[:space:]]*WIREGUARD_(INGRESSES|INGRESS_ADDRESSES|ALLOWED_IPS|PERSISTENT_KEEPALIVE|POOL_V4|POOL_V6|POOL_RESERVED)=' \
+    '^[[:space:]]*WIREGUARD_(INGRESSES|INGRESS_ADDRESSES|ALLOWED_IPS|PERSISTENT_KEEPALIVE|POOL_V4|POOL_V6|POOL_RESERVED|PSK_KEYS)=' \
     "$REPO/gateway/crates/identity/packaging/identity.env" \
     "$REPO/gateway/crates/profile/packaging/profile.env"
 

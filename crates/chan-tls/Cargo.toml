@@ -13,16 +13,18 @@ publish = false
 # session store that records the handshakes a config starts, a loopback
 # listener that reads what each one offers, and a CA with the leaves it
 # signs. Enabled from dev-dependencies only.
-test-support = ["dep:ring"]
+test-support = []
 
 [dependencies]
+ml-kem = { workspace = true }
+# `ring` supplies the CSPRNG for ML-KEM seeds and signs the test-support CA
+# and its leaves, reusing the crate rustls already links.
+ring = { workspace = true }
 # `std` for the client session cache; `tls12` so a gateway behind an edge
 # that speaks only TLS 1.2 still connects when this crate is built alone.
 rustls = { workspace = true, features = ["std", "tls12"] }
 tracing = { workspace = true }
-# Signs the test-support CA and its leaves, with the ring rustls already
-# links.
-ring = { workspace = true, optional = true }
+zeroize = { workspace = true }
 
 # The operating system verifies each chain, its own distrust included.
 [target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))'.dependencies]
@@ -32,8 +34,3 @@ rustls-platform-verifier = { workspace = true }
 [target.'cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))'.dependencies]
 rustls-native-certs = { workspace = true }
 webpki-roots = { workspace = true }
-
-[dev-dependencies]
-# Signs the CA and the leaves the tests make at run time (testing::pki,
-# which tests/support builds in) when the test-support feature is off.
-ring = { workspace = true }

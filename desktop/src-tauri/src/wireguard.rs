@@ -96,11 +96,12 @@ enum Proxy {
     Unavailable(String),
 }
 
-/// One gateway's routes in discovery order. Only public parameters are
-/// retained for comparison; each tunnel owns its private configuration.
+/// One gateway's routes in discovery order. Only public parameters and the
+/// SHA-256 digest of any preshared key are retained for comparison; each
+/// tunnel owns its private configuration.
 struct GatewayRow {
     route_order: u64,
-    enrollment: Option<(WireguardEnrollment, String)>,
+    enrollment: Option<(WireguardEnrollment, String, Option<[u8; 32]>)>,
     ingresses: Vec<(String, Row)>,
 }
 
@@ -171,13 +172,24 @@ impl WireguardFabric {
         }
         let mut rows = self.rows.lock().unwrap();
         let key = gateway.wireguard_enrolled_key.clone().unwrap_or_default();
+        let current_psk_digest = crate::wireguard_keys::read_psk_file(
+            &crate::wireguard_keys::psk_path_for_key_file(&enrollment.key_file),
+        )
+        .ok()
+        .flatten()
+        .map(|psk| {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(psk).into()
+        });
         let previous = rows.get(&gateway.id);
         if let Some(row) = previous {
             if row
                 .enrollment
                 .as_ref()
-                .is_some_and(|(parameters, enrolled_key)| {
-                    parameters == enrollment && enrolled_key == &key
+                .is_some_and(|(parameters, enrolled_key, psk_digest)| {
+                    parameters == enrollment
+                        && enrolled_key == &key
+                        && *psk_digest == current_psk_digest
                 })
                 && row.ingresses.iter().all(|(_, ingress)| {
                     matches!(ingress, Row::Running { .. }) && !ingress.is_closed()
@@ -191,16 +203,25 @@ impl WireguardFabric {
         } else {
             enrollment.configs(&key)
         };
-        let same_client =
-            previous
-                .and_then(|r| r.enrollment.as_ref())
-                .is_some_and(|(old, old_key)| {
-                    old_key == &key
-                        && old.key_file == enrollment.key_file
-                        && old.addresses == enrollment.addresses
-                        && old.allowed_ips == enrollment.allowed_ips
-                        && old.persistent_keepalive == enrollment.persistent_keepalive
-                });
+        let psk_digest = configs
+            .as_ref()
+            .ok()
+            .and_then(|list| list.first())
+            .and_then(|cfg| cfg.peer.preshared_key)
+            .map(|psk| {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(psk).into()
+            });
+        let same_client = previous.and_then(|r| r.enrollment.as_ref()).is_some_and(
+            |(old, old_key, old_psk_digest)| {
+                old_key == &key
+                    && *old_psk_digest == psk_digest
+                    && old.key_file == enrollment.key_file
+                    && old.addresses == enrollment.addresses
+                    && old.allowed_ips == enrollment.allowed_ips
+                    && old.persistent_keepalive == enrollment.persistent_keepalive
+            },
+        );
         let ingresses = match configs {
             Ok(configs) => enrollment
                 .ingresses
@@ -209,7 +230,7 @@ impl WireguardFabric {
                 .map(|(ingress, config)| {
                     let id = format!("{}/{}", gateway.id, ingress.id);
                     let retained = previous.filter(|_| same_client).and_then(|row| {
-                        let (old, _) = row.enrollment.as_ref()?;
+                        let (old, _, _) = row.enrollment.as_ref()?;
                         if !old.ingresses.contains(ingress) {
                             return None;
                         }
@@ -258,7 +279,7 @@ impl WireguardFabric {
             route_order: previous
                 .map(|row| row.route_order)
                 .unwrap_or_else(|| self.next_route_order.fetch_add(1, Ordering::Relaxed)),
-            enrollment: Some((enrollment.clone(), key)),
+            enrollment: Some((enrollment.clone(), key, psk_digest)),
             ingresses,
         };
         self.install_row(&mut rows, &gateway.id, row)
@@ -813,6 +834,13 @@ fn start_tunnel(gateway_id: &str, conf: &Path) -> Result<(Tunnel, String), Strin
         tracing::warn!(gateway = %gateway_id, error = %e, "gateway WireGuard file refused");
         format!("WireGuard: {e}")
     })?;
+    if config.peer.preshared_key.is_none() {
+        tracing::warn!(
+            gateway = %gateway_id,
+            file = %conf.display(),
+            "manual WireGuard file has no PresharedKey; traffic lacks post-quantum protection"
+        );
+    }
     start_config(gateway_id, config)
 }
 
@@ -1502,6 +1530,7 @@ pub(crate) mod tests {
             addresses: vec!["10.7.0.1/32".into()],
             allowed_ips: vec!["10.7.0.2/32".into()],
             persistent_keepalive: None,
+            preshared_key: None,
             hosts: first.hosts.clone(),
             ingresses: Some(
                 ingresses
@@ -2201,6 +2230,7 @@ pub(crate) mod tests {
             addresses: vec!["10.7.0.1/32".into()],
             allowed_ips: vec!["10.7.0.2/32".into()],
             persistent_keepalive: None,
+            preshared_key: None,
             hosts: vec![host("tenant.chan.invalid", "10.7.0.2")],
         };
         // The row, with no file yet, and its key file holding the client key.

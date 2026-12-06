@@ -112,6 +112,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 memchr = "2.8"
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
 notify = "6"
 notify-debouncer-mini = "0.4"
 once_cell = "1"
@@ -173,6 +174,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 webpki-roots = "1"
 x25519-dalek = { version = "2", features = ["static_secrets", "reusable_secrets"] }
 yamux = "0.13"
+zeroize = "1"
 # Defaults pull `zstdmt` for parallel encode, fine on the build
 # host (fetch-models). The runtime decode path in chan-server
 # only needs single-threaded decode, but pulling the same crate

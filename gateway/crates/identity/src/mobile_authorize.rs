@@ -356,7 +356,7 @@ async fn complete(
             .enroll_wireguard_peer(user.id, token.id, key, &config.first().ingress.id)
             .await
         {
-            Ok(peer) => Some(config.parameters(peer.addresses)),
+            Ok(peer) => Some(config.parameters(peer.addresses.clone(), peer.preshared_key.clone())),
             Err(error) => {
                 tracing::warn!(%error, token_id = %token.id, "mobile WireGuard enrollment failed");
                 if let Err(error) = state

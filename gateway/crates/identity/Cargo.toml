@@ -19,6 +19,7 @@ name = "identity"
 path = "src/lib.rs"
 
 [dependencies]
+chan-tls = { workspace = true }
 chan-tunnel-proto = { workspace = true }
 devserver-control-proto = { workspace = true }
 gateway-common = { workspace = true }
@@ -54,8 +55,10 @@ rustrict = "0.7"
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
+chan-tls = { workspace = true, features = ["test-support"] }
 profile = { path = "../profile" }
 identity = { path = ".", features = ["test-util"] }
 serde_json = { workspace = true }

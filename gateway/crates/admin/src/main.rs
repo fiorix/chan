@@ -441,6 +441,7 @@ enum TokenCmd {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    chan_tls::install_default_provider();
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,

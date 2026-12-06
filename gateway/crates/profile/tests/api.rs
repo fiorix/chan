@@ -114,10 +114,14 @@ impl TestApp {
     }
 }
 
+const TEST_PSK_KEY: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+
 async fn wireguard_app(v4: &str, v6: Option<&str>, reserved: Option<&str>) -> TestApp {
     let mut app = TestApp::new().await;
     let mut state = app.state();
-    state.wireguard = profile::wireguard::Config::parse(Some(v4), v6, reserved, None).unwrap();
+    state.wireguard =
+        profile::wireguard::Config::parse(Some(v4), v6, reserved, None, Some(TEST_PSK_KEY))
+            .unwrap();
     app.router = profile::http::app(state);
     app
 }
@@ -585,7 +589,13 @@ async fn wireguard_peers_list_drops_revoked_expired_and_blocked() {
     let expected: Vec<Value> = enrolled
         .iter()
         .rev()
-        .map(|row| json!({"public_key":row["public_key"], "allowed_ips":row["addresses"]}))
+        .map(|row| {
+            json!({
+                "public_key": row["public_key"],
+                "allowed_ips": row["addresses"],
+                "preshared_key": row["preshared_key"],
+            })
+        })
         .collect();
     let mut previous_etags = Vec::new();
     for host in ["p1", "p2"] {
@@ -1090,7 +1100,11 @@ async fn wireguard_profile_client_preserves_conditional_responses() {
     assert_eq!(
         serde_json::from_slice::<Value>(&other).unwrap(),
         json!({"host": "p2", "peers": [
-            {"public_key": wireguard_key(0), "allowed_ips": ["10.7.0.2/32"]}
+            {
+                "public_key": wireguard_key(0),
+                "allowed_ips": ["10.7.0.2/32"],
+                "preshared_key": enrolled.preshared_key,
+            }
         ]})
     );
     let PeerListResponse::NotModified { etag: unchanged } = client
@@ -1127,6 +1141,89 @@ async fn wireguard_profile_client_preserves_conditional_responses() {
     server.abort();
     let _ = server.await;
     assert!(client.list_wireguard_peers("p1", None).await.is_err());
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn wireguard_preshared_keys_seal_in_db_rotate_on_reenroll_handle_legacy_null_and_fail_closed_on_tamper(
+) {
+    use base64::Engine;
+
+    let app = wireguard_app("10.7.0.0/24", None, None).await;
+    let owner = mk_user(&app, "psk-db@example.com").await;
+    let (status, first) = enroll_peer(&app, &owner, 0).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let psk_1 = first["preshared_key"]
+        .as_str()
+        .expect("enrollment must mint a preshared_key");
+    let raw_1 = gateway_common::wireguard::canonical_preshared_key(psk_1)
+        .expect("minted preshared_key must be canonical non-zero 32-byte base64");
+    assert_ne!(raw_1, [0u8; 32]);
+
+    let peer_id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let stored_ct: Vec<u8> =
+        sqlx::query_scalar("SELECT preshared_key_ciphertext FROM wireguard_peers WHERE id = $1")
+            .bind(peer_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored_ct.len(),
+        61,
+        "v1 ChaCha20-Poly1305 envelope is 61 bytes"
+    );
+    assert_eq!(stored_ct[0], 1, "envelope version byte must be 0x01");
+    assert!(
+        !stored_ct.windows(32).any(|w| w == raw_1),
+        "raw preshared key bytes must never appear in database ciphertext"
+    );
+    assert!(
+        !String::from_utf8_lossy(&stored_ct).contains(psk_1),
+        "base64 preshared key must never appear in database ciphertext"
+    );
+
+    // Same-key re-enrollment rotates the preshared key and updates the active list.
+    let token_id: Uuid = first["token_id"].as_str().unwrap().parse().unwrap();
+    let (status, rotated) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner}/wireguard/peers"),
+            Some(json!({"token_id": token_id, "public_key": wireguard_key(0)})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let psk_2 = rotated["preshared_key"].as_str().unwrap();
+    assert_ne!(psk_2, psk_1, "re-enrollment must rotate preshared_key");
+    let (status, _, list_body) = peer_list(&app, "p1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&list_body).unwrap();
+    assert_eq!(listed["peers"][0]["preshared_key"], psk_2);
+
+    // Pre-migration 19 rows with NULL ciphertext list cleanly with preshared_key omitted.
+    sqlx::query("UPDATE wireguard_peers SET preshared_key_ciphertext = NULL WHERE id = $1")
+        .bind(peer_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (status, _, legacy_body) = peer_list(&app, "p1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let legacy_listed: Value = serde_json::from_slice(&legacy_body).unwrap();
+    assert!(legacy_listed["peers"][0].get("preshared_key").is_none());
+
+    // Tampered ciphertext fails closed with 500 instead of silently dropping the PSK.
+    let mut tampered = stored_ct.clone();
+    tampered[20] ^= 0xff;
+    sqlx::query("UPDATE wireguard_peers SET preshared_key_ciphertext = $2 WHERE id = $1")
+        .bind(peer_id)
+        .bind(&tampered)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let bad_resp = app
+        .req(Method::GET, "/v1/wireguard/peers?host=p1", None)
+        .await;
+    assert_eq!(bad_resp.0, StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = base64::engine::general_purpose::STANDARD.encode(raw_1);
     app.cleanup().await;
 }
 

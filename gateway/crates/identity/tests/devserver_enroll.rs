@@ -183,6 +183,7 @@ async fn enrolls_tunnel_pat_and_returns_tunnel_url_ingress_addresses_and_paramet
                 "host": "p1",
                 "public_key": key(7),
                 "addresses": ["10.7.0.23/32", "fd00:7::23/128"],
+                "preshared_key": key(77),
                 "created_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
             }))
@@ -204,6 +205,7 @@ async fn enrolls_tunnel_pat_and_returns_tunnel_url_ingress_addresses_and_paramet
         json!(["10.7.0.23/32", "fd00:7::23/128"])
     );
     assert_eq!(body["wireguard"]["server_public_key"], key(9));
+    assert_eq!(body["wireguard"]["preshared_key"], key(77));
     assert_eq!(body["wireguard"]["ingresses"].as_array().unwrap().len(), 2);
 
     // Non-tunnel PATs are refused with 401.

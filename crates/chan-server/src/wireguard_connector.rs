@@ -490,6 +490,7 @@ mod tests {
             key_path: PathBuf::from("/tmp/test-wireguard.key"),
             state_path: None,
             private_key: parse_private_key(KEY_A).unwrap(),
+            preshared_key: None,
             addresses: vec![Cidr::parse("10.7.0.2/32").unwrap()],
             allowed_ips: vec![Cidr::parse("10.7.0.1/32").unwrap()],
             ingress_addresses: vec!["10.7.0.1".parse().unwrap()],
@@ -674,5 +675,146 @@ mod tests {
         let err =
             resolve_enrolled_target("proxy.example.com", &v6_peer, &allowed, &v4_only).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
+    }
+
+    #[tokio::test]
+    async fn enrolled_connector_completes_preshared_key_handshake_and_refuses_mismatch() {
+        use chan_wireguard::config::encode_private_key;
+        use chan_wireguard::x25519::StaticSecret;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (server_secret, server_pub) = generate_keypair();
+        let (client_secret, client_pub) = generate_keypair();
+        let psk_good = [0x5au8; 32];
+        let psk_wrong = [0x5bu8; 32];
+        let psk_b64 = encode_private_key(&StaticSecret::from(psk_good));
+
+        let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_udp.local_addr().unwrap();
+        // Bind a dummy initiator address of the same family for Tunnel::start_on;
+        // WireGuard roaming updates the responder's peer endpoint upon authenticating
+        // the client's Noise_IKpsk2 initiation.
+        let dummy_peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let server_cfg_text = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.7.0.1/32\n\
+             [Peer]\nPublicKey = {}\nPresharedKey = {}\nEndpoint = {}\nAllowedIPs = 10.7.0.2/32\n",
+            encode_private_key(&server_secret),
+            encode_public_key(&client_pub),
+            psk_b64,
+            dummy_peer,
+        );
+        let responder = Tunnel::start_on(
+            Config::parse(&server_cfg_text).unwrap(),
+            server_udp,
+            dummy_peer,
+        )
+        .unwrap();
+        let mut listener = responder.listen(443).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("wireguard.key");
+        let persisted = PersistedGatewayEnrollment {
+            version: 1,
+            gateway_origin: "https://gw.example.invalid".into(),
+            devserver_id: "ds-psk".into(),
+            tunnel_url: "https://proxy.example.invalid/v1/tunnel".into(),
+            public_key: encode_public_key(&client_pub),
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            ingress_addresses: vec!["10.7.0.1".parse().unwrap()],
+            persistent_keepalive: Some(25),
+            ingresses: vec![crate::devserver_gateway::PersistedIngress {
+                id: "p1".into(),
+                endpoint: server_addr.to_string(),
+                public_key: encode_public_key(&server_pub),
+            }],
+        };
+
+        // 1. Red case A: missing PSK on client fails handshake against PSK-protected responder.
+        crate::devserver_gateway::write_preshared_key_file(
+            &crate::devserver_gateway::psk_path_for_key(&key_path),
+            None,
+        )
+        .unwrap();
+        let no_psk_enrolled = persisted
+            .clone()
+            .into_enrolled_wireguard(
+                key_path.clone(),
+                StaticSecret::from(client_secret.to_bytes()),
+                None,
+                None,
+            )
+            .unwrap();
+        let no_psk_connector = EnrolledWireguardConnector::new(no_psk_enrolled).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(600),
+                no_psk_connector.connect("proxy.example.invalid", 443)
+            )
+            .await
+            .is_err(),
+            "handshake without PSK must not complete against a PSK-configured responder"
+        );
+        drop(no_psk_connector);
+
+        // 2. Red case B: wrong 256-bit PSK on client fails handshake.
+        crate::devserver_gateway::write_preshared_key_file(
+            &crate::devserver_gateway::psk_path_for_key(&key_path),
+            Some(&psk_wrong),
+        )
+        .unwrap();
+        let wrong_psk_enrolled = persisted
+            .clone()
+            .into_enrolled_wireguard(
+                key_path.clone(),
+                StaticSecret::from(client_secret.to_bytes()),
+                None,
+                None,
+            )
+            .unwrap();
+        let wrong_psk_connector = EnrolledWireguardConnector::new(wrong_psk_enrolled).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(600),
+                wrong_psk_connector.connect("proxy.example.invalid", 443)
+            )
+            .await
+            .is_err(),
+            "handshake with mismatched PSK must not complete"
+        );
+        drop(wrong_psk_connector);
+
+        // 3. Green case: matching 256-bit PSK loaded from sibling .psk completes Noise_IKpsk2
+        // and carries bidirectional TCP stream bytes over the WireGuard tunnel.
+        crate::devserver_gateway::write_preshared_key_file(
+            &crate::devserver_gateway::psk_path_for_key(&key_path),
+            Some(&psk_good),
+        )
+        .unwrap();
+        let good_enrolled = persisted
+            .into_enrolled_wireguard(key_path, client_secret, None, None)
+            .unwrap();
+        let good_connector = EnrolledWireguardConnector::new(good_enrolled).unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut server_stream = listener.accept().await.unwrap();
+            let mut req = [0u8; 11];
+            server_stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"pq-wg-hello");
+            server_stream.write_all(b"pq-wg-world").await.unwrap();
+            server_stream.shutdown().await.unwrap();
+        });
+
+        let mut client_stream = timeout(WAIT, good_connector.connect("proxy.example.invalid", 443))
+            .await
+            .expect("matching PSK handshake completes within timeout")
+            .unwrap();
+        client_stream.write_all(b"pq-wg-hello").await.unwrap();
+        let mut resp = Vec::new();
+        timeout(WAIT, client_stream.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp, b"pq-wg-world");
+        timeout(WAIT, accept_task).await.unwrap().unwrap();
     }
 }

@@ -13,6 +13,7 @@ name = "devserver-control-service"
 path = "src/main.rs"
 
 [dependencies]
+chan-tls = { workspace = true }
 chan-tunnel-proto = { workspace = true }
 gateway-common = { workspace = true }
 

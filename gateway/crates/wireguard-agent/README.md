@@ -71,7 +71,7 @@ A mistyped id, or a node missing from identity's list, therefore never empties t
 ## What the agent never touches
 
 - A peer it did not add. The only `wg set IFACE peer KEY remove` is for a key in its managed set (`peers.json`), and the only `allowed-ips` change is for such a key. A desired key that is already on the interface without being managed is an operator's peer: the agent logs it once as a conflict and leaves it. Since it is never managed, a revoke does not remove it either; only the operator does.
-- Any other interface, and the interface's own settings: `wg` is only ever run as `show IFACE dump`, `set IFACE peer KEY allowed-ips A,B` and `set IFACE peer KEY remove`.
+- Any other interface, and the interface's own settings: `wg` is only ever run as `show IFACE dump`, `set IFACE peer KEY preshared-key (/dev/stdin|/dev/null) allowed-ips A,B` (piping any preshared key over stdin so it never enters `argv`) and `set IFACE peer KEY remove`.
 - identity or profile: it only reads the list.
 
 `CAP_NET_ADMIN`, which `wg` needs, is scoped by Linux to the network namespace, not to an interface: an agent holding it could change any interface in its namespace. What confines it to one interface is that it runs `wg` against the one name it is given; run it in a namespace of its own if that is not enough.

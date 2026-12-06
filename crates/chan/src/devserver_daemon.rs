@@ -997,6 +997,7 @@ mod command_tests {
             key_path: absolute("home").join("devserver/wireguard.key"),
             state_path: Some(absolute("home").join("devserver/gateway.json")),
             private_key: secret,
+            preshared_key: None,
             addresses: vec![chan_wireguard::config::Cidr::parse("10.7.0.2/32").unwrap()],
             allowed_ips: vec![chan_wireguard::config::Cidr::parse("10.7.0.0/16").unwrap()],
             ingress_addresses: vec!["10.7.0.1".parse().unwrap()],

@@ -16,6 +16,7 @@ name = "devserver_proxy"
 path = "src/lib.rs"
 
 [dependencies]
+chan-tls = { workspace = true }
 chan-tunnel-server = { workspace = true }
 chan-tunnel-proto = { workspace = true }
 devserver-control-proto = { workspace = true }

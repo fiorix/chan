@@ -38,7 +38,7 @@ The database owner URL exists only in `chan-gateway-migrate`. The prepare Job cr
 
 ## Cluster network contract
 
-The services use HTTP and h2c inside the cluster. The cluster manifests are production-supported only when the pod network supplies authenticated encryption, such as a WireGuard-backed CNI or an equivalently authenticated encrypted overlay. Kubernetes NetworkPolicy constrains reachability but does not encrypt packets. `CHAN_GATEWAY_INTERNAL_TRANSPORT=protected-overlay` is the explicit deployment assertion that this protection exists; services refuse non-loopback plaintext internal URLs without that exact value. Do not set it on an ordinary plaintext pod network. Plaintext without an opt-in is supported only for the loopback-only systemd and sdme shapes.
+The services use HTTP and h2c inside the cluster. The cluster manifests are production-supported only when the pod network supplies authenticated encryption, such as a WireGuard-backed CNI configured with preshared keys for post-quantum resistance or an equivalently authenticated encrypted overlay. Kubernetes NetworkPolicy constrains reachability but does not encrypt packets. `CHAN_GATEWAY_INTERNAL_TRANSPORT=protected-overlay` is the explicit deployment assertion that this protection exists; services refuse non-loopback plaintext internal URLs without that exact value. Do not set it on an ordinary plaintext pod network. Plaintext without an opt-in is supported only for the loopback-only systemd and sdme shapes.
 
 `network-policy.yaml` applies default-deny ingress and egress plus the required service edges. Before applying it:
 

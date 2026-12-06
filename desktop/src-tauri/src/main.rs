@@ -5985,6 +5985,8 @@ fn main() {
     #[cfg(unix)]
     cs_install::restore_caller_cwd();
 
+    chan_tls::install_default_provider();
+
     #[cfg(target_os = "linux")]
     if let Err(error) = linux_cli_env::prepare(cli_personality_requested(
         &chan_shell::invoked_arg0(),

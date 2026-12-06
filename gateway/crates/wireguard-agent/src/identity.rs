@@ -10,8 +10,9 @@ use devserver_control_proto::ProxyId;
 use reqwest::{header, redirect, Client, StatusCode};
 use serde::Deserialize;
 use url::Url;
+use zeroize::Zeroize;
 
-use crate::peers::{canonical_peer, PeerSet};
+use crate::peers::{canonical_peer, DesiredPeer, DesiredSet, PresharedKey};
 
 pub const PEERS_PATH: &str = "/internal/v1/wireguard/peers";
 
@@ -20,7 +21,7 @@ pub const PEERS_PATH: &str = "/internal/v1/wireguard/peers";
 pub enum Fetched {
     /// A new list, with the `ETag` to send next time.
     Peers {
-        peers: PeerSet,
+        peers: DesiredSet,
         etag: Option<String>,
     },
     /// 304: the list has not changed since the `ETag` sent.
@@ -47,6 +48,16 @@ struct Body {
 struct Peer {
     public_key: String,
     allowed_ips: Vec<String>,
+    #[serde(default)]
+    preshared_key: Option<String>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +145,7 @@ impl IdentityClient {
         Ok(Fetched::Peers { peers, etag })
     }
 
-    fn parse(&self, bytes: &[u8]) -> Result<PeerSet, String> {
+    fn parse(&self, bytes: &[u8]) -> Result<DesiredSet, String> {
         let body: Body = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if body.host != self.host.as_str() {
             return Err(format!(
@@ -143,10 +154,26 @@ impl IdentityClient {
                 self.host.as_str()
             ));
         }
-        let mut peers = PeerSet::new();
-        for peer in body.peers {
+        let mut peers = DesiredSet::new();
+        for peer in &body.peers {
             let ips = canonical_peer(&peer.public_key, &peer.allowed_ips)?;
-            if peers.insert(peer.public_key.clone(), ips).is_some() {
+            let preshared_key = peer
+                .preshared_key
+                .as_deref()
+                .map(|raw| {
+                    PresharedKey::parse(raw).map_err(|e| format!("peer {}: {e}", peer.public_key))
+                })
+                .transpose()?;
+            if peers
+                .insert(
+                    peer.public_key.clone(),
+                    DesiredPeer {
+                        allowed_ips: ips,
+                        preshared_key,
+                    },
+                )
+                .is_some()
+            {
                 return Err(format!("peer {} is listed twice", peer.public_key));
             }
         }
@@ -175,7 +202,7 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 pub struct Poller {
     client: IdentityClient,
     etag: Option<String>,
-    desired: Option<PeerSet>,
+    desired: Option<DesiredSet>,
     failing: bool,
 }
 
@@ -217,7 +244,7 @@ impl Poller {
 
     /// The last list identity served; `None` until the first one arrives,
     /// and the reconciler does nothing until then.
-    pub fn desired(&self) -> Option<&PeerSet> {
+    pub fn desired(&self) -> Option<&DesiredSet> {
         self.desired.as_ref()
     }
 
@@ -264,12 +291,18 @@ pub(crate) mod tests {
 
     const ETAG: &str = "\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"";
 
-    fn body(peers: &[(String, &[&str])]) -> serde_json::Value {
+    fn body(peers: &[(String, &[&str], Option<String>)]) -> serde_json::Value {
         serde_json::json!({
             "host": "p1",
             "peers": peers
                 .iter()
-                .map(|(k, ips)| serde_json::json!({"public_key": k, "allowed_ips": ips}))
+                .map(|(k, ips, psk)| {
+                    let mut entry = serde_json::json!({"public_key": k, "allowed_ips": ips});
+                    if let Some(psk) = psk {
+                        entry["preshared_key"] = serde_json::json!(psk);
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>(),
         })
     }
@@ -286,7 +319,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_200_replaces_the_desired_set_and_its_etag_is_sent_back() {
         let server = MockServer::start().await;
-        // Mounted first so it wins once the ETag is sent: 304 keeps the set.
         Mock::given(method("GET"))
             .and(path(PEERS_PATH))
             .and(header("if-none-match", ETAG))
@@ -301,8 +333,8 @@ pub(crate) mod tests {
                 ResponseTemplate::new(200)
                     .insert_header("etag", ETAG)
                     .set_body_json(body(&[
-                        (key(2), &["10.7.0.3/32", "fd00:7::3/128"]),
-                        (key(1), &["10.7.0.2/32"]),
+                        (key(2), &["10.7.0.3/32", "fd00:7::3/128"], Some(key(88))),
+                        (key(1), &["10.7.0.2/32"], None),
                     ])),
             )
             .mount(&server)
@@ -311,9 +343,21 @@ pub(crate) mod tests {
         let mut poller = Poller::new(client(&server));
         assert_eq!(poller.desired(), None);
         poller.poll().await.unwrap();
-        let expected = PeerSet::from([
-            (key(1), vec!["10.7.0.2/32".to_string()]),
-            (key(2), vec!["10.7.0.3/32".into(), "fd00:7::3/128".into()]),
+        let expected = DesiredSet::from([
+            (
+                key(1),
+                DesiredPeer {
+                    allowed_ips: vec!["10.7.0.2/32".to_string()],
+                    preshared_key: None,
+                },
+            ),
+            (
+                key(2),
+                DesiredPeer {
+                    allowed_ips: vec!["10.7.0.3/32".into(), "fd00:7::3/128".into()],
+                    preshared_key: Some(PresharedKey::parse(&key(88)).unwrap()),
+                },
+            ),
         ]);
         assert_eq!(poller.desired(), Some(&expected));
 
@@ -339,9 +383,11 @@ pub(crate) mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(PEERS_PATH))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(body(&[(key(1), &["10.7.0.2/32"])])),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(body(&[(
+                key(1),
+                &["10.7.0.2/32"],
+                Some(key(77)),
+            )])))
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -359,7 +405,6 @@ pub(crate) mod tests {
             outcomes.push(poller.poll().await.unwrap());
             assert_eq!(poller.desired(), Some(&first));
         }
-        // One warn line when the failure starts, debug while it repeats.
         assert_eq!(
             outcomes,
             [
@@ -371,7 +416,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn identity_is_verified_with_the_config_it_is_given_over_http1() {
+    async fn identity_is_verified_with_the_config_it_is_given_over_http1_with_pq_groups() {
         let (tls, handshakes) = chan_tls::testing::recording(chan_tls::client_config().unwrap());
         let sink = chan_tls::testing::Sink::start();
         let client = IdentityClient::with_tls(
@@ -394,6 +439,10 @@ pub(crate) mod tests {
         );
         assert_eq!(handshakes.server_names(), ["127.0.0.1"]);
         assert_eq!(sink.alpn_offers(), [["http/1.1"]]);
+        assert_eq!(
+            sink.supported_groups_offers()[0].first().copied(),
+            Some(chan_tls::rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 
     #[tokio::test]
@@ -416,6 +465,8 @@ pub(crate) mod tests {
             serde_json::json!({"host": "p2", "peers": []}),
             serde_json::json!({"host": "p1", "peers": [{"public_key": "bad", "allowed_ips": ["10.7.0.2/32"]}]}),
             serde_json::json!({"host": "p1", "peers": [{"public_key": key(1), "allowed_ips": ["10.7.0.2"]}]}),
+            serde_json::json!({"host": "p1", "peers": [{"public_key": key(1), "allowed_ips": ["10.7.0.2/32"], "preshared_key": "short"}]}),
+            serde_json::json!({"host": "p1", "peers": [{"public_key": key(1), "allowed_ips": ["10.7.0.2/32"], "preshared_key": key(0)}]}),
             serde_json::json!({"host": "p1", "peers": [
                 {"public_key": key(1), "allowed_ips": ["10.7.0.2/32"]},
                 {"public_key": key(1), "allowed_ips": ["10.7.0.3/32"]},
@@ -435,7 +486,6 @@ pub(crate) mod tests {
                 "{case}"
             );
         }
-        // A 304 answers a request that carried no ETag only by mistake.
         server.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(304))

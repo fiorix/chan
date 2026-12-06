@@ -14,6 +14,19 @@ pub fn canonical_public_key(raw: &str) -> Option<String> {
     (bytes.len() == 32).then(|| STANDARD.encode(bytes))
 }
 
+/// Decode a canonical, padded base64 32-byte WireGuard preshared key, rejecting
+/// all-zero keys (which WireGuard treats as "no preshared key").
+pub fn canonical_preshared_key(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 44 {
+        return None;
+    }
+    let bytes: [u8; 32] = STANDARD.decode(raw).ok()?.try_into().ok()?;
+    if STANDARD.encode(bytes) != raw || bytes == [0u8; 32] {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// A host identifier uses the same lowercase DNS-label grammar as a proxy id.
 pub fn valid_host(raw: &str) -> bool {
     !raw.is_empty()
@@ -41,7 +54,7 @@ pub struct Ingress {
 }
 
 /// The persisted peer returned by profile after enrollment or token replacement.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct EnrolledPeer {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -54,16 +67,71 @@ pub struct EnrolledPeer {
     pub public_key: String,
     /// The peer's one address set, the same on every ingress host.
     pub addresses: Vec<String>,
+    /// Freshly minted 256-bit WireGuard preshared key (canonical padded base64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+impl std::fmt::Debug for EnrolledPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrolledPeer")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("token_id", &self.token_id)
+            .field("host", &self.host)
+            .field("public_key", &self.public_key)
+            .field("addresses", &self.addresses)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Drop for EnrolledPeer {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
+}
+
 /// One active peer and the single-address prefixes the kernel interface may
 /// accept from it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ActivePeer {
     pub public_key: String,
     pub allowed_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
+}
+
+impl std::fmt::Debug for ActivePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivePeer")
+            .field("public_key", &self.public_key)
+            .field("allowed_ips", &self.allowed_ips)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for ActivePeer {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 /// The gateway's complete active set as one ingress host reads it. `host`
@@ -148,5 +216,20 @@ mod tests {
         }
         assert!(valid_host(&"a".repeat(63)));
         assert!(!valid_host(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn preshared_keys_require_nonzero_canonical_base64_and_redact_in_debug() {
+        let psk = STANDARD.encode([9u8; 32]);
+        assert_eq!(canonical_preshared_key(&psk), Some([9u8; 32]));
+        assert_eq!(canonical_preshared_key(&STANDARD.encode([0u8; 32])), None);
+        assert_eq!(canonical_preshared_key(&psk[..43]), None);
+        let active = ActivePeer {
+            public_key: STANDARD.encode([1u8; 32]),
+            allowed_ips: vec!["10.7.0.2/32".into()],
+            preshared_key: Some(psk.clone()),
+        };
+        assert!(!format!("{active:?}").contains(&psk));
+        assert!(format!("{active:?}").contains("[REDACTED]"));
     }
 }

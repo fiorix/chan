@@ -22,12 +22,18 @@ use chan_wireguard::config::{parse_public_key, Cidr, Config, Endpoint, Peer};
 use chan_wireguard::x25519::{PublicKey, StaticSecret};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::config::{WireguardHost, WireguardIngress};
 
 /// The key file of `gateway_id` under the key directory `dir`.
 pub fn key_path(dir: &Path, gateway_id: &str) -> PathBuf {
     dir.join(format!("{gateway_id}.key"))
+}
+
+/// The sibling preshared key file for `key_file`.
+pub(crate) fn psk_path_for_key_file(key_file: &Path) -> PathBuf {
+    key_file.with_extension("psk")
 }
 
 /// The client file of `gateway_id` under the key directory `dir`.
@@ -224,7 +230,13 @@ pub(crate) fn remove_owned(dir: &Path, id: &str, owned: &GeneratedKey) -> Result
         return Ok(());
     }
     std::fs::remove_file(&owned.path)
-        .map_err(|e| format!("WireGuard: removing {}: {e}", owned.path.display()))
+        .map_err(|e| format!("WireGuard: removing {}: {e}", owned.path.display()))?;
+    let psk = psk_path_for_key_file(&owned.path);
+    match std::fs::remove_file(&psk) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("WireGuard: removing {}: {e}", psk.display())),
+    }
 }
 
 pub(crate) fn read_key_file(
@@ -265,10 +277,137 @@ pub(crate) fn read_key_file(
     Ok(chan_wireguard::x25519::StaticSecret::from(bytes))
 }
 
+fn parse_preshared_key(raw: &str) -> Result<[u8; 32], ()> {
+    if raw.len() != 44 {
+        return Err(());
+    }
+    let mut decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|_| ())?;
+    if decoded.len() != 32 || encode(&decoded) != raw {
+        decoded.zeroize();
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    decoded.zeroize();
+    if out == [0u8; 32] {
+        return Err(());
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_psk_file(path: &Path) -> Result<Option<[u8; 32]>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(format!("WireGuard: {} must be owner-only", path.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("WireGuard: reading {}: {e}", path.display())),
+        }
+    }
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("WireGuard: reading {}: {e}", path.display())),
+    };
+    let parsed = parse_preshared_key(text.trim_end_matches(['\r', '\n'])).map_err(|()| {
+        format!(
+            "WireGuard: {} does not hold a valid preshared key; sign in again to enroll",
+            path.display()
+        )
+    });
+    text.zeroize();
+    parsed.map(Some)
+}
+
+pub(crate) fn read_raw_psk_file(key_file: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = psk_path_for_key_file(key_file);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("WireGuard: reading {}: {e}", path.display())),
+    }
+}
+
+fn write_owner_only_psk(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("WireGuard: {} has no parent directory", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("WireGuard: creating {}: {e}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("WireGuard: setting mode on {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("WireGuard: creating {}: {e}", dir.display()))?;
+    chan_workspace::fs_ops::atomic_write(path, bytes)
+        .map_err(|e| format!("WireGuard: writing {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("WireGuard: setting mode on {}: {e}", path.display()))?;
+    }
+    exclude_from_backup(dir);
+    Ok(())
+}
+
+pub(crate) fn write_psk_for_key_file(
+    key_file: &Path,
+    psk: Option<&[u8; 32]>,
+) -> Result<(), String> {
+    let path = psk_path_for_key_file(key_file);
+    match psk {
+        Some(psk) => {
+            if *psk == [0u8; 32] {
+                return Err("WireGuard: preshared key must not be all zeros".into());
+            }
+            let mut text = encode(psk);
+            text.push('\n');
+            let res = write_owner_only_psk(&path, text.as_bytes());
+            text.zeroize();
+            res
+        }
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("WireGuard: removing {}: {e}", path.display())),
+        },
+    }
+}
+
+pub(crate) fn restore_raw_psk_for_key_file(
+    key_file: &Path,
+    raw: Option<&[u8]>,
+) -> Result<(), String> {
+    let path = psk_path_for_key_file(key_file);
+    match raw {
+        Some(bytes) => write_owner_only_psk(&path, bytes),
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("WireGuard: removing {}: {e}", path.display())),
+        },
+    }
+}
+
 /// The parameters a gateway enrolled a key with, as the sign-in's redeem
 /// answers them: the peer, the client's tunnel addresses, what the tunnel
-/// carries, and the host names it routes.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// carries, optional post-quantum preshared key, and the host names it routes.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct EnrollmentParams {
     pub server_public_key: String,
     pub endpoint: String,
@@ -277,9 +416,37 @@ pub struct EnrollmentParams {
     #[serde(default)]
     pub persistent_keepalive: Option<u16>,
     #[serde(default)]
+    pub preshared_key: Option<String>,
+    #[serde(default)]
     pub hosts: Vec<WireguardHost>,
     #[serde(default)]
     pub ingresses: Option<Vec<EnrollmentIngress>>,
+}
+
+impl std::fmt::Debug for EnrollmentParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollmentParams")
+            .field("server_public_key", &self.server_public_key)
+            .field("endpoint", &self.endpoint)
+            .field("addresses", &self.addresses)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("hosts", &self.hosts)
+            .field("ingresses", &self.ingresses)
+            .finish()
+    }
+}
+
+impl Drop for EnrollmentParams {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -386,6 +553,14 @@ fn encode(bytes: &[u8]) -> String {
 pub(crate) struct Enrollment {
     pub config: chan_wireguard::config::Config,
     pub ingresses: Vec<WireguardIngress>,
+}
+
+impl Drop for Enrollment {
+    fn drop(&mut self) {
+        if let Some(psk) = self.config.peer.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 impl Enrollment {
@@ -525,6 +700,12 @@ pub fn prepare(
     if params.persistent_keepalive == Some(0) {
         return Err(invalid("persistent_keepalive"));
     }
+    let preshared_key = params
+        .preshared_key
+        .as_deref()
+        .map(parse_preshared_key)
+        .transpose()
+        .map_err(|()| invalid("preshared_key"))?;
     validate_ingresses(&ingresses, &allowed_ips).map_err(|_| invalid("ingresses"))?;
     let peer_key = parse_public_key(&ingresses[0].public_key).map_err(|_| PEER_CHANGED)?;
     let endpoint = Endpoint::parse(&ingresses[0].endpoint).map_err(|_| PEER_CHANGED)?;
@@ -535,7 +716,7 @@ pub fn prepare(
             mtu: None,
             peer: Peer {
                 public_key: peer_key,
-                preshared_key: None,
+                preshared_key,
                 endpoint,
                 allowed_ips,
                 persistent_keepalive: params.persistent_keepalive,
@@ -588,6 +769,7 @@ mod tests {
             addresses: vec!["10.7.0.2/32".into()],
             allowed_ips: entry.allowed_ips.clone().unwrap(),
             persistent_keepalive: entry.persistent_keepalive,
+            preshared_key: None,
             hosts: first.hosts.clone(),
             ingresses: Some(vec![EnrollmentIngress {
                 id: first.id.clone(),
@@ -643,6 +825,8 @@ mod tests {
                 let duplicate = p.ingresses.as_ref().unwrap()[0].clone();
                 p.ingresses.as_mut().unwrap().push(duplicate);
             },
+            |p| p.preshared_key = Some("short".into()),
+            |p| p.preshared_key = Some(encode(&[0; 32])),
         ];
         for (index, change) in changes.iter().enumerate() {
             let mut invalid = valid.clone();
@@ -689,8 +873,11 @@ mod tests {
         remove_owned(dir.path(), "gw-test", &first).unwrap();
         assert_eq!(std::fs::read(&first.path).unwrap(), changed);
         std::fs::write(&first.path, bytes).unwrap();
+        write_psk_for_key_file(&first.path, Some(&[0x33; 32])).unwrap();
+        assert!(psk_path_for_key_file(&first.path).exists());
         remove_owned(dir.path(), "gw-test", &first).unwrap();
         assert!(!first.path.exists());
+        assert!(!psk_path_for_key_file(&first.path).exists());
         assert!(second.path.exists());
         assert!(manual.exists());
     }
@@ -731,6 +918,7 @@ mod tests {
             addresses: vec!["10.7.0.2/32".into()],
             allowed_ips: vec!["10.7.0.0/24".into()],
             persistent_keepalive: Some(25),
+            preshared_key: Some(encode(&[0x44; 32])),
             hosts: p2.hosts.clone(),
             ingresses: Some(vec![
                 EnrollmentIngress {
@@ -779,6 +967,7 @@ mod tests {
             addresses: vec!["10.7.0.2/32".into()],
             allowed_ips: vec!["10.7.0.0/24".into()],
             persistent_keepalive: None,
+            preshared_key: None,
             hosts: p1.hosts.clone(),
             ingresses: None,
         };
@@ -795,6 +984,7 @@ mod tests {
             addresses: vec!["10.7.0.2/32".into()],
             allowed_ips: vec!["10.7.0.0/24".into()],
             persistent_keepalive: None,
+            preshared_key: None,
             hosts: vec![WireguardHost {
                 name: "*.p1.proxy.example.test".into(),
                 addresses: vec!["10.8.0.1".parse().unwrap()],

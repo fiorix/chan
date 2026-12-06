@@ -657,7 +657,7 @@ async fn complete(
             .enroll_wireguard_peer(user.id, token.id, key, &config.first().ingress.id)
             .await
         {
-            Ok(peer) => Some(config.parameters(peer.addresses)),
+            Ok(peer) => Some(config.parameters(peer.addresses.clone(), peer.preshared_key.clone())),
             Err(error) => {
                 tracing::warn!(%error, token_id = %token.id, "desktop WireGuard enrollment failed");
                 if let Err(error) = state
@@ -1718,6 +1718,7 @@ mod tests {
             addresses: vec!["10.7.0.23/32".into()],
             allowed_ips: vec!["10.7.0.1/32".into()],
             persistent_keepalive: None,
+            preshared_key: None,
             hosts: hosts(),
             ingresses: vec![crate::wireguard::IngressParameters {
                 id: "p1".into(),
@@ -1736,5 +1737,9 @@ mod tests {
                 "ingresses":[{"id":"p1", "endpoint":"wg.example.test:51820", "server_public_key":"server-key", "hosts":hosts}],
             })
         );
+        value.wireguard.as_mut().unwrap().preshared_key = Some("psk-b64".into());
+        let with_psk = serde_json::to_value(&value).unwrap();
+        assert_eq!(with_psk["wireguard"]["preshared_key"], "psk-b64");
+        assert!(!format!("{:?}", value.wireguard).contains("psk-b64"));
     }
 }
