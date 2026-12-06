@@ -3699,10 +3699,25 @@ async function confirmCloseTabs(
 /// object literal don't propagate to the array element.
 const tabLoadVersions = new Map<string, number>();
 const tabLoadControllers = new Map<string, AbortController>();
-/// Tabs whose last read failed for a reason other than a missing file. Such a
-/// tab's buffer holds at most the bytes that had arrived; its `error` replaces
-/// the editor until a complete load gives it a buffer to show.
+/// Tabs whose last read failed for a reason other than a missing file while
+/// they held no buffer, as a first open does. Such a tab's buffer is not the
+/// file; its `error` replaces the editor until a complete load gives it a
+/// buffer to show.
 const tabLoadFailures = new Set<string>();
+
+/// Whether `t` holds a buffer that a load must not touch before its read is
+/// whole: text, a saved text, a file token or the unsaved mark. A tab opened
+/// to load (a first open, a restored layout, a re-open by a pick) holds none
+/// of these until its load installs them.
+function holdsBuffer(t: FileTab): boolean {
+  return t.content !== "" || t.saved !== "" || t.savedMtimeNs != null || t.savedMtime != null ||
+    t.authorityVersion != null || t.unresolvedLiveSave === true;
+}
+
+/// How a load ended: it installed the file's text, found the file gone,
+/// failed another way with the tab left as it was, or was ended by a newer
+/// load or the tab's close.
+type LoadEnd = "installed" | "missing" | "failed" | "ended";
 
 /// End the load running for `tabId`, because its tab has left the layout.
 ///
@@ -3724,10 +3739,19 @@ function endTabLoad(tabId: string): void {
   tabLoadVersions.set(tabId, (tabLoadVersions.get(tabId) ?? 0) + 1);
 }
 
+/// The read goes into a buffer of the load's own, never into the tab: the
+/// text, the saved text, the tokens and the marks are installed in one step,
+/// and only once the read is whole. A read that fails, ends before its last
+/// line or is cut off installs nothing, so a Reload that does not complete
+/// leaves the tab's text, saved text, unsaved mark, tokens and recovery copy
+/// as they were, and a later save sends the text the tab showed under the
+/// token it had, never a part of the file. While it reads, the tab is
+/// loading: its editor is read-only and shows progress over the text it
+/// had, and a first open shows progress over no text.
 async function loadTabContent(
   tabId: string,
   path: string,
-): Promise<void> {
+): Promise<LoadEnd> {
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
   tabLoadControllers.get(tabId)?.abort();
@@ -3756,30 +3780,23 @@ async function loadTabContent(
     const found = locateTab(tabId);
     return found?.tab.kind === "file" ? found.tab : undefined;
   };
+  // Whether the tab held a buffer when the load began: a read that does not
+  // complete then leaves it and says so, where a tab with none shows the
+  // error in place of the editor.
+  let kept = false;
   try {
     const start = live();
     if (start) {
-      // A document session that has the tab is released before the reset
-      // below, so what its end leaves on the tab (the marks of a push it
-      // sent, the text that push carried, its line) goes with the rest and
-      // nothing re-marks the text the load brings. A drawing's session is
-      // released by its mount, with the linger.
+      // A document session that has the tab is released before the read, so
+      // what its end leaves on the tab (the marks of a push it sent, the text
+      // that push carried, its line) is what a read that fails leaves, and
+      // what the install replaces; nothing re-marks the text the load brings.
+      // A drawing's session is released by its mount, with the linger.
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
-      start.content = "";
-      start.saved = "";
-      start.savedMtime = null;
-      start.savedMtimeNs = null;
-      start.authorityVersion = null;
-      start.authorityEpoch = null;
-      start.diskConflicted = false;
+      kept = holdsBuffer(start);
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
       start.error = null;
-      start.refusedUnwritten = false;
-      start.unresolvedLivePush = false;
-      start.lastLivePushText = undefined;
-      endUnsavedMark(start, "chosen");
-      start.fileMissing = null;
     }
     // A stale answer to a draft's read is decided by the drafts list: a
     // lifetime that is gone fails here as a missing file, one that is alive
@@ -3792,68 +3809,73 @@ async function loadTabContent(
           controller.abort();
           return;
         }
-        t.savedMtime = meta.mtime ?? null;
-        t.savedMtimeNs = meta.mtime_ns ?? null;
-        t.authorityVersion = meta.authority_version ?? null;
-        t.authorityEpoch = meta.authority_epoch ?? null;
-        t.diskConflicted = meta.disk_conflicted ?? false;
-        t.fsWritable = meta.writable;
         t.loadProgress = {
           loadedBytes: 0,
           totalBytes: meta.size ?? null,
         };
       },
-      onChunk(chunk, progress) {
+      onChunk(_chunk, progress) {
         const t = live();
         if (!t) {
           controller.abort();
           return;
         }
-        t.content += chunk;
         t.loadProgress = progress;
       },
     }));
     const t = live();
-    if (t) {
-      t.content = r.content;
-      t.saved = r.content;
-      t.openedEmpty = r.content.trim().length === 0;
-      t.savedMtime = r.mtime ?? null;
-      t.savedMtimeNs = r.mtime_ns ?? null;
-      t.authorityVersion = r.authority_version ?? null;
-      t.authorityEpoch = r.authority_epoch ?? null;
-      t.diskConflicted = r.disk_conflicted ?? false;
-      t.error = null;
-      t.fileMissing = null;
-      t.fsWritable = r.writable;
-      // The buffer now matches disk; clear any pending external-change
-      // banner (this load IS the reload the user opted into, or a
-      // user-initiated replace).
-      t.externalChange = false;
-    }
+    if (!t) return "ended";
+    t.content = r.content;
+    t.saved = r.content;
+    t.openedEmpty = r.content.trim().length === 0;
+    t.savedMtime = r.mtime ?? null;
+    t.savedMtimeNs = r.mtime_ns ?? null;
+    t.authorityVersion = r.authority_version ?? null;
+    t.authorityEpoch = r.authority_epoch ?? null;
+    t.diskConflicted = r.disk_conflicted ?? false;
+    t.error = null;
+    t.fileMissing = null;
+    t.fsWritable = r.writable;
+    t.refusedUnwritten = false;
+    t.unresolvedLivePush = false;
+    t.lastLivePushText = undefined;
+    // The person chose the file's text: the mark of the buffer it replaces
+    // ends with it.
+    endUnsavedMark(t, "chosen");
+    // The buffer now matches disk; clear any pending external-change
+    // banner (this load IS the reload the user opted into, or a
+    // user-initiated replace).
+    t.externalChange = false;
+    return "installed";
   } catch (e) {
     if (controller.signal.aborted && tabLoadVersions.get(tabId) !== loadVersion) {
-      return;
+      return "ended";
     }
     const t = live();
-    if (t) {
-      if (isMissingFileError(e)) {
-        markFileMissing(t);
-      } else {
-        t.error = (e as Error).message;
-        t.fileMissing = null;
-        t.saved = t.content;
-        tabLoadFailures.add(tabId);
-      }
+    if (!t) return "ended";
+    if (isMissingFileError(e)) {
+      markFileMissing(t);
+      return "missing";
     }
+    const reason = (e as Error).message;
+    if (kept) {
+      // The editor goes on showing the text the tab had, and a save during
+      // the read ("file is still loading") left nothing to say once it ends.
+      t.error = null;
+      notify(`Reload of ${path} failed: ${reason}. The tab keeps the text it had.`);
+    } else {
+      t.error = reason;
+      tabLoadFailures.add(tabId);
+    }
+    return "failed";
   } finally {
     if (tabLoadVersions.get(tabId) === loadVersion) {
       tabLoadControllers.delete(tabId);
       // An Overwrite clicked while the load ran marked a tab whose save
-      // builds no write, and the text it chose to write over is not what the
-      // tab holds: the file's text, what arrived of it before the read
-      // failed, or a missing file. However the load ended, the tab's next
-      // save names what the load left.
+      // builds no write, and the text it chose to write over may not be what
+      // the tab holds: the file's text, or a missing file. However the load
+      // ended, the tab's next save names what the load left, and so asks
+      // again where the file moved on.
       overwritePending.delete(tabId);
       const t = live();
       if (t) {
@@ -5120,7 +5142,11 @@ export function enterPaneMode(): void {
 /// restore either. `lastLivePushText` goes with `unresolvedLivePush`: it is
 /// the text of the push that mark is about, and a later session judges that
 /// push by it, so an entry-time text beside a mark set during the mode would
-/// judge another push.
+/// judge another push. `loading` and `loadProgress` are a load's, which runs
+/// on the live tree and moves them alone while it reads (it touches the
+/// buffer only at its install): a clone taken while a load read keeps
+/// `loading` after the load ended over the same text, and the tab would stay
+/// read-only with nothing left to end it.
 ///
 /// Everything else stays the draft's, `content` first of all: the editors
 /// stay mounted on the draft's tabs while the mode is up, so a remote edit
@@ -5136,6 +5162,8 @@ const PANE_MODE_SESSION_FIELDS = [
   "unresolvedLivePush",
   "lastLivePushText",
   "unresolvedLiveSave",
+  "loading",
+  "loadProgress",
 ] as const;
 
 /// The other half: the bytes the authority holds and the version that names
@@ -5153,13 +5181,13 @@ const PANE_MODE_SESSION_FIELDS = [
 /// the version it returned.
 ///
 /// A writer that replaces the live buffer breaks that. `loadTabContent` does
-/// it on the watcher's missing-file path, and `mirrorToSiblings` does it when
-/// another tab of the same path saves; each moves `content` and `saved`
-/// together to bytes the draft never held. Carrying the version alone would
-/// hand the draft's buffer a version the server accepts, and the next save
-/// would overwrite the other writer with nothing said. The commit leaves the
-/// entry-time version in place for those tabs instead, so that save is a 409
-/// and the conflict modal asks, with the banner saying so before it.
+/// it at its install, and `mirrorToSiblings` does it when another tab of the
+/// same path saves; each moves `content` and `saved` together to bytes the
+/// draft never held. Carrying the version alone would hand the draft's
+/// buffer a version the server accepts, and the next save would overwrite
+/// the other writer with nothing said. The commit leaves the entry-time
+/// version in place for those tabs instead, so that save is a 409 and the
+/// conflict modal asks, with the banner saying so before it.
 const PANE_MODE_AUTHORITY_FIELDS = [
   "saved",
   "savedMtime",
@@ -5168,10 +5196,8 @@ const PANE_MODE_AUTHORITY_FIELDS = [
   "authorityEpoch",
 ] as const;
 
-/// The whole tuple, for the case where the draft has no claim on the
-/// buffer. A load owns every one of these: it empties them on the way in
-/// and writes them together on the way out, which is why `loading` can
-/// never move without `content` and `saved`.
+/// The whole buffer, for the case where the draft has no claim on it. A
+/// load's install writes every one of these in one step.
 const PANE_MODE_BUFFER_FIELDS = [
   "content",
   "saved",
@@ -5179,8 +5205,6 @@ const PANE_MODE_BUFFER_FIELDS = [
   "savedMtimeNs",
   "authorityVersion",
   "authorityEpoch",
-  "loading",
-  "loadProgress",
   "openedEmpty",
 ] as const;
 
@@ -5250,7 +5274,7 @@ function carryLiveAuthorityState(next: LayoutState): void {
       // The live buffer moved. If nothing was typed into the draft's copy
       // since the mode was entered, the draft has no claim on it and the
       // live tree holds what the user would be looking at, so take the
-      // whole tuple, `loading` and the load's own fields included.
+      // whole buffer.
       if (entryBuffer !== undefined && t.content === entryBuffer) {
         for (const field of PANE_MODE_BUFFER_FIELDS) {
           (t as Record<string, unknown>)[field] = from[field];
@@ -9634,9 +9658,12 @@ export async function attemptInPlaceReopen(
   if (!found) return false;
   const path = found.tab.path;
   found.tab.loading = true;
-  await loadTabContent(tabId, path);
+  const ended = await loadTabContent(tabId, path);
   const after = findFileTabById(tabId);
-  return after !== null && after.tab.fileMissing === null;
+  // A read that failed another way says nothing of where the file is: the
+  // tab keeps its missing state and its text, the status says the reload
+  // failed, and no pick of a moved file starts over that.
+  return after !== null && (after.tab.fileMissing === null || ended === "failed");
 }
 
 /// Write a missing-file tab's buffer back to its own path: the missing state's

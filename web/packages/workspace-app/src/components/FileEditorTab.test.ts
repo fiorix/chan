@@ -2876,14 +2876,27 @@ describe("the not-saved line", () => {
     }
   });
 
-  test("a failed text load still replaces the editor", async () => {
-    const tab = seat(fileTab({ id: "failed-load", mode: "source" }));
+  test("a failed first open shows the error in place of the editor", async () => {
+    const tab = seat(fileTab({ id: "failed-load", mode: "source", content: "", saved: "", savedMtime: null, loading: true }));
     const { target } = await render(tab);
     vi.spyOn(api, "readStream").mockRejectedValue(new Error("read interrupted"));
     await reloadTabFromDisk(tab.id);
     await settle(2);
     expect(target.querySelector(".error-placeholder")?.textContent).toBe("read interrupted");
     expect(target.querySelector(".cm-content")).toBeNull();
+  });
+
+  test("a failed Reload keeps the editor with the tab's text", async () => {
+    const tab = seat(fileTab({ id: "failed-reload", mode: "source", content: "typed text", saved: "old text" }));
+    const { target } = await render(tab);
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("read interrupted"));
+    await reloadTabFromDisk(tab.id);
+    await settle(2);
+    expect({
+      placeholder: target.querySelector(".error-placeholder") !== null,
+      editor: target.querySelector(".cm-content") ? editorView(target).state.doc.toString() : null,
+      saved: tab.saved,
+    }).toEqual({ placeholder: false, editor: "typed text", saved: "old text" });
   });
 
   test("shows a save error while a live session holds what the file lacks, the tab being clean", async () => {
@@ -3026,8 +3039,8 @@ describe("a drawing whose save is refused", () => {
     }).toEqual({ toolbar: "File moved or deleted", line: undefined });
   });
 
-  test("a tab whose load failed still shows the error in place of the editor", async () => {
-    const tab = seat(fileTab({ mode: "source" }));
+  test("a tab whose first open failed still shows the error in place of the editor", async () => {
+    const tab = seat(fileTab({ mode: "source", content: "", saved: "", savedMtime: null, loading: true }));
     const { target } = await render(tab);
     vi.spyOn(api, "readStream").mockRejectedValue(new Error("read failed"));
     await reloadTabFromDisk(tab.id);
@@ -3038,6 +3051,20 @@ describe("a drawing whose save is refused", () => {
       placeholder: target.querySelector(".error-placeholder")?.textContent?.trim(),
       editor: target.querySelector(".cm-content") !== null,
     }).toEqual({ line: "read failed", placeholder: "read failed", editor: false });
+  });
+
+  test("a tab whose Reload failed keeps its editor and says nothing on the save line", async () => {
+    const tab = seat(fileTab({ mode: "source" }));
+    const { target } = await render(tab);
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("read failed"));
+    await reloadTabFromDisk(tab.id);
+    await settle();
+
+    expect({
+      line: toolbarLine(target),
+      placeholder: target.querySelector(".error-placeholder") !== null,
+      editor: target.querySelector(".cm-content") ? editorView(target).state.doc.toString() : null,
+    }).toEqual({ line: undefined, placeholder: false, editor: DOC });
   });
 
   describe("and the live sessions", () => {

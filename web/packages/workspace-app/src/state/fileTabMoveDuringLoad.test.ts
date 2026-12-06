@@ -64,10 +64,12 @@ function resetLayout(): LeafNode {
 /// A read that parks partway and finishes only when released, so a test can
 /// put a move or a close strictly inside the download.
 ///
-/// `park` chooses where it stops. `after-first-chunk` has content on the tab
-/// already, which is what the move cases want to see survive. `after-meta`
-/// stops before the first content chunk, the only point at which the reader
-/// has not yet had a chance to notice anything about its tab.
+/// `park` chooses where it stops. `after-first-chunk` has read the first
+/// chunk, whose progress is on the tab though its text is not (a load
+/// installs the text only at its end), which is what the move cases want to
+/// see survive. `after-meta` stops before the first content chunk, the only
+/// point at which the reader has not yet had a chance to notice anything
+/// about its tab.
 function pausedRead(
   park: "after-meta" | "after-first-chunk" = "after-first-chunk",
   /// The two halves this read delivers. A second read in the same test needs
@@ -138,7 +140,10 @@ async function startLoad(
   const opened = openInPane(pane.id, PATH);
   const tabId = activePane().tabs[0]!.id;
   if (park === "after-first-chunk") {
-    await vi.waitFor(() => expect(liveTab(tabId).content).toBe("# part"));
+    await vi.waitFor(() =>
+      expect(liveTab(tabId).loadProgress).toEqual({ loadedBytes: 6, totalBytes: 9 }),
+    );
+    expect(liveTab(tabId).content, "the tab holds none of the file before its end").toBe("");
   } else {
     // The meta has landed and no chunk has: the size is on the tab, the
     // content is not.
@@ -389,7 +394,9 @@ describe("a load whose tab is closed leaves nothing behind", () => {
     const pane = resetLayout();
     const opened = openInPane(pane.id, DRAFT_PATH);
     const tabId = activePane().tabs[0]!.id;
-    await vi.waitFor(() => expect(liveTab(tabId).content).toBe("# part"));
+    await vi.waitFor(() =>
+      expect(liveTab(tabId).loadProgress).toEqual({ loadedBytes: 6, totalBytes: 9 }),
+    );
     await closeTab(PANE_ID, tabId, { force: true });
     release();
     await opened;

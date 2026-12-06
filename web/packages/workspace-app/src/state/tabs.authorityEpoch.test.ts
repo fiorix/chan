@@ -170,11 +170,11 @@ describe("every read that carries the version carries the id to the tab", () => 
     writable: true,
   });
 
-  test("a load stamps the pair of its stream's meta, then the pair of its answer", async () => {
+  test("a load stamps the pair of its answer at its install, and its stream's meta stamps nothing", async () => {
     resetLayout([]);
     let atMeta: { version: number | null | undefined; epoch: string | null | undefined } | null = null;
-    // A server sends one pair in both places. Two pairs here tell the two
-    // stamps apart.
+    // A server sends one pair in both places. Two pairs here tell the meta's
+    // from the answer's.
     vi.spyOn(api, "readStream").mockImplementation(async (_path, opts) => {
       opts?.onMeta?.({ ...meta(HELD), size: 4 });
       const tab = activePane().tabs[0] as FileTab;
@@ -185,7 +185,7 @@ describe("every read that carries the version carries the id to the tab", () => 
     await openInPane(activePane().id, "notes/a.md");
 
     const tab = activePane().tabs[0] as FileTab;
-    expect(atMeta).toEqual({ version: 5, epoch: HELD });
+    expect(atMeta).toEqual({ version: null, epoch: null });
     expect({ version: tab.authorityVersion, epoch: tab.authorityEpoch, saved: tab.saved }).toEqual({ version: 6, epoch: OTHER, saved: "body" });
   });
 
@@ -202,11 +202,11 @@ describe("every read that carries the version carries the id to the tab", () => 
     await openInPane(activePane().id, "notes/a.md");
 
     const tab = activePane().tabs[0] as FileTab;
-    expect(atMeta).toEqual({ version: 5, epoch: null });
+    expect(atMeta).toEqual({ version: null, epoch: null });
     expect({ version: tab.authorityVersion, epoch: tab.authorityEpoch }).toEqual({ version: 5, epoch: null });
   });
 
-  test("a reload starts by clearing the id with the version", async () => {
+  test("a reload keeps the tab's pair while it reads, and its install clears the id with the version", async () => {
     resetLayout([dirtyTab(HELD)]);
     conflictDialog.open = true;
     conflictDialog.tabId = "file-1";
@@ -220,8 +220,9 @@ describe("every read that carries the version carries the id to the tab", () => 
 
     await reloadConflictedTab();
 
-    expect(atStart).toEqual({ version: null, epoch: null });
-    expect(readTab("file-1")!.authorityEpoch).toBeNull();
+    expect(atStart).toEqual({ version: 7, epoch: HELD });
+    const tab = readTab("file-1")!;
+    expect({ version: tab.authorityVersion, epoch: tab.authorityEpoch }).toEqual({ version: 5, epoch: null });
   });
 
   test.each(["reload", "overwrite"] as const)("a resolved session conflict (%s) stamps the id of its answer", async (action) => {

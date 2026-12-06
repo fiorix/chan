@@ -3982,7 +3982,7 @@ describe("file tab loading", () => {
     expect(tab.error).toBeNull();
   });
 
-  test("accumulates streamed chunks while keeping the tab loading", async () => {
+  test("shows a first open's progress while it streams, with no part of the file in the tab until its end", async () => {
     resetLayout([]);
     let finish: () => void = () => {};
     vi.spyOn(api, "readStream").mockImplementation(async (_path, opts) => {
@@ -4017,9 +4017,13 @@ describe("file tab loading", () => {
     expect(tab?.kind).toBe("file");
     if (tab?.kind !== "file") return;
 
-    await vi.waitFor(() => expect(tab.content).toBe("# part"));
+    await vi.waitFor(() => expect(tab.loadProgress).toEqual({ loadedBytes: 6, totalBytes: 9 }));
     expect(tab.loading).toBe(true);
-    expect(tab.loadProgress).toEqual({ loadedBytes: 6, totalBytes: 9 });
+    expect({ content: tab.content, saved: tab.saved, token: tab.savedMtimeNs ?? null }).toEqual({
+      content: "",
+      saved: "",
+      token: null,
+    });
 
     finish();
     await opened;

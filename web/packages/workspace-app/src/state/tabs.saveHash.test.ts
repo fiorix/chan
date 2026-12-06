@@ -843,26 +843,30 @@ describe("Overwrite's choice lasts until a write of its tab is answered or the t
     release();
     await load;
     const t = readTab(TAB)!;
-    // The read failed before the file's token arrived, so the tab holds the
-    // token the click adopted and, as its saved text, the nothing that
-    // arrived.
+    // The read installed nothing, so the tab keeps its text, the text it
+    // loaded as its saved text and the token the click adopted; its editor
+    // stays, and the status line says the reload failed.
     expect({ loading: t.loading, failed: t.error !== null, ...held(t) }).toEqual({
       loading: false,
-      failed: true,
-      content: "",
-      saved: "",
+      failed: false,
+      content: "loaded and mine",
+      saved: "loaded",
       token: "150",
     });
 
-    t.content = "typed over a failed load";
+    // The choice ended with the load, so the save names the text the tab
+    // loaded and is refused over the other writer's.
+    t.content = "loaded and mine, typed after a failed load";
     await saveTab(t);
-    expect(puts.slice(1)).toEqual([{ token: "150", sha: sha256(""), body: "typed over a failed load" }]);
+    expect(puts.slice(1)).toEqual([
+      { token: "150", sha: SHA_LOADED, body: "loaded and mine, typed after a failed load" },
+    ]);
     expect({ prompt: conflictDialog.open, promptTab: conflictDialog.tabId, file: file.text, ...held(t) }).toEqual({
       prompt: true,
       promptTab: TAB,
       file: "theirs",
-      content: "typed over a failed load",
-      saved: "",
+      content: "loaded and mine, typed after a failed load",
+      saved: "loaded",
       token: "150",
     });
   });

@@ -570,8 +570,10 @@ describe("the reopen of a draft whose path was deleted mints a new draft", () =>
     resetLayout([], { id: PANE_ID });
     const opened = openInPane(PANE_ID, DRAFT_PATH);
     const tabId = activePane().tabs[0]!.id;
-    await vi.waitFor(() => expect(liveTab(tabId)?.content).toBe("# Draft\n\nwor"));
+    // The first chunk is read, and the tab holds none of it.
+    await vi.waitFor(() => expect(liveTab(tabId)?.loadProgress?.loadedBytes).toBe("# Draft\n\nwor".length));
     expect(liveTab(tabId)?.loading, "the load is still running").toBe(true);
+    expect(liveTab(tabId)?.content).toBe("");
     await deleteDraftDirectory();
     read.release();
     await opened;

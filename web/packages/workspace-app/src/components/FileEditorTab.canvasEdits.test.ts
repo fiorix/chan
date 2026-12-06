@@ -189,9 +189,11 @@ async function mountDuringLoad(exists = true) {
   mounted.push(component);
   const props = await canvasReady;
   let elements: unknown[] = [];
+  // The library reports an update's change after the render it schedules,
+  // in a later task (`excalidrawLibrary.ts`, step 5).
   props.excalidrawAPI({
     getSceneElements: () => elements, getAppState: () => ({}), getFiles: () => ({}),
-    updateScene: (scene: { elements: unknown[] }) => { elements = scene.elements; props.onChange(); },
+    updateScene: (scene: { elements: unknown[] }) => { elements = scene.elements; setTimeout(() => props.onChange(), 0); },
   });
   await tick();
   vi.useFakeTimers();
@@ -223,14 +225,14 @@ describe("drawing loads", () => {
     expect(target.querySelector(".editor-toolbar .error")?.textContent).toContain("Not saved: the save request failed (disk full)");
     expect(tab.refusedUnwritten).toBeFalsy();
   });
-  test("a failed load under a mounted canvas leaves the drawing clean and unwritten", async () => {
+  test("a failed Reload under a mounted canvas keeps the drawing on the board, clean and unwritten", async () => {
     const { pane, tab, target, loading, write, rejectRead, chunk } = await mountDuringLoad();
     await chunk();
     vi.advanceTimersByTime(50);
     rejectRead(new Error("stream interrupted"));
     await loading;
     await tick();
-    expect(target.querySelector(".excalidraw-host")).toBeNull();
+    expect(target.querySelector(".excalidraw-host")).not.toBeNull();
     const dirty = isDirty(tab);
     scheduleAutosave(pane.id, tab.id);
     await vi.advanceTimersByTimeAsync(800);
@@ -238,7 +240,9 @@ describe("drawing loads", () => {
     expect({ dirty, writes: write.mock.calls, content: disk.get(tab.path)?.content }).toEqual({
       dirty: false, writes: [], content: DRAWING,
     });
-    expect(tab.error).toBe("stream interrupted");
+    expect({ buffer: tab.content, saved: tab.saved, error: tab.error, loading: tab.loading }).toEqual({
+      buffer: DRAWING, saved: DRAWING, error: null, loading: false,
+    });
   });
 
   test("a missing file under a mounted canvas stays missing and unwritten", async () => {
@@ -828,7 +832,7 @@ describe("a board during its tab's load", () => {
     await vi.advanceTimersByTimeAsync(800);
 
     expect({ during, after, writes: write.mock.calls }).toEqual({
-      during: { viewMode: true, board: [ON_DISK], content: RELOADED.slice(0, 10) },
+      during: { viewMode: true, board: [ON_DISK], content: DRAWING },
       after: { viewMode: false, board: [reloaded], dirty: false },
       writes: [],
     });
