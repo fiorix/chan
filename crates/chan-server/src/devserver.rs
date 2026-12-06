@@ -6134,6 +6134,78 @@ mod tests {
         );
     }
 
+    /// A removal of a mounted workspace whose open tab holds text not yet
+    /// written, with that text recorded, goes ahead: the removal's close
+    /// writes the text, which removes the record, before the removal looks
+    /// at the store. The tab stays attached through the removal, so no
+    /// flush but the close's can write it first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_of_a_mounted_workspace_mid_edit_writes_the_text_and_goes_ahead() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+        let library = Library::open_at(config.path().join("config.toml")).expect("library");
+        library
+            .register_workspace(root.path())
+            .expect("register workspace");
+        let (state_tx, state_rx) = tokio::sync::oneshot::channel();
+        let host = Arc::new(WorkspaceHost::new(
+            library.clone(),
+            Arc::new(ShutdownProbeBuilder {
+                state_tx: Mutex::new(Some(state_tx)),
+            }),
+        ));
+        host.open_registered_workspace(
+            root.path(),
+            tenant_config("127.0.0.1:0".parse().unwrap(), "/mid-edit"),
+        )
+        .await
+        .expect("mount workspace");
+        let state = state_rx.await.expect("built app state");
+        let workspace = state.try_workspace().expect("live workspace");
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/note.md.json");
+        let mut attachment = state
+            .doc_sessions
+            .attach(&workspace, "note.md", "window-1", None)
+            .await
+            .expect("attach document");
+        let _frames = attachment.take_frames();
+        attachment
+            .push(
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .expect("push");
+        // A flusher pass records the text; its write waits out the debounce.
+        state
+            .doc_sessions
+            .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
+            .await;
+        assert!(record.is_file(), "fixture: the text is recorded");
+        drop(workspace);
+        drop(state);
+
+        let removed = host
+            .remove_workspace_for_root(root.path(), false)
+            .await
+            .expect("remove the workspace");
+        drop(attachment);
+        assert_eq!(removed, WorkspaceLifecycleOutcome::Completed);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.md")).expect("read note"),
+            "helloY"
+        );
+        assert!(library.list_workspaces().is_empty());
+    }
+
     async fn completed_serve_arm(listener: bool) -> DevserverServeArm {
         if listener {
             let task = tokio::spawn(async { Ok(()) });

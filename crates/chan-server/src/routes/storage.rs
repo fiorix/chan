@@ -2053,8 +2053,10 @@ mod tests {
     /// A record whose file the reset cannot look at (behind a directory it
     /// may not search), which no open could load, is text no session holds:
     /// an Everything reset refuses while it is there, naming its path, and
-    /// wipes nothing. Once the file can be looked at, the reset loads the
-    /// record, writes its text and goes ahead.
+    /// wipes nothing. The reset's own scan refuses, before it closes
+    /// anything: a session open on another file is still open. Once the file
+    /// can be looked at, the reset loads the record, writes its text and
+    /// goes ahead.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_everything_reset_refuses_over_a_record_it_cannot_load() {
@@ -2068,6 +2070,17 @@ mod tests {
             .unwrap();
         leave_dirty_record(&state, "sub/a.md", serde_json::json!([5, [0, "Y"]])).await;
         let record = record_of(&state, "sub/a.md");
+        let open = {
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("b.md", "other").unwrap();
+            let mut tab = state
+                .doc_sessions
+                .attach(&workspace, "b.md", "window", None)
+                .await
+                .unwrap();
+            let _frames = tab.take_frames();
+            Arc::clone(tab.session())
+        };
         let sub = state.workspace_root.join("sub");
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
         let privileged = std::fs::read_dir(&sub).is_ok();
@@ -2091,6 +2104,13 @@ mod tests {
                 true
             ),
             "{body}"
+        );
+        assert!(
+            state
+                .doc_sessions
+                .get("b.md")
+                .is_some_and(|session| Arc::ptr_eq(&session, &open)),
+            "the refusal closed the session open on another file: {body}"
         );
         assert!(state.try_workspace().is_ok(), "the cell is restored");
 
