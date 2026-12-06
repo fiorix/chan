@@ -8762,6 +8762,101 @@ mod doc_divert_tests {
         }
     }
 
+    /// Classic writes of a path whose first attach holds its lock wait for
+    /// the lock without a thread of the blocking pool: on a pool of two,
+    /// with the attach held between its disk read and its insert and two
+    /// writes' bodies whole, other blocking work still runs, and the attach
+    /// and the writes end once the attach lets the path go.
+    #[test]
+    fn writes_waiting_for_a_path_an_attach_holds_take_no_thread_of_the_pool() {
+        const POOL: usize = 2;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(POOL)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
+        let (held, free, ended) = runtime.block_on(async {
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "seed").unwrap();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            state
+                .doc_sessions
+                .test_hold_next_build(crate::doc_sessions::RecordGate {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            let attach = {
+                let state = state.clone();
+                let workspace = workspace.clone();
+                tokio::spawn(async move {
+                    state
+                        .doc_sessions
+                        .attach(&workspace, "a.md", "w1", None)
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.to_string())
+                })
+            };
+            let held = tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .is_ok();
+            let mut writes = Vec::new();
+            for i in 0..POOL {
+                let state = state.clone();
+                writes.push(tokio::spawn(async move {
+                    raw_put_body(
+                        State(state),
+                        AxumPath("a.md".to_string()),
+                        Body::from(format!("text {i}")),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .status()
+                }));
+            }
+            // The writes' bodies are whole: their commits wait for the path.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let free = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .is_ok();
+            let _ = release.send(());
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let attached = attach.await.unwrap();
+                let mut statuses = Vec::new();
+                for write in writes {
+                    statuses.push(write.await.unwrap());
+                }
+                (attached, statuses)
+            })
+            .await;
+            (held, free, ended)
+        });
+        // A stalled pool is not waited for: its threads stay parked.
+        runtime.shutdown_background();
+        assert!(held, "fixture: the attach was held past its disk read");
+        assert!(
+            free,
+            "a thread of the blocking pool waited for the lock of a path an attach held"
+        );
+        let (attached, statuses) =
+            ended.expect("the attach and the writes ended once the attach let the path go");
+        assert!(attached.is_ok(), "the attach answered {attached:?}");
+        assert!(
+            statuses
+                .iter()
+                .all(|status| matches!(*status, StatusCode::OK | StatusCode::CONFLICT)),
+            "the writes answered {statuses:?}"
+        );
+    }
+
     /// A classic write whose session closed while its body was arriving,
     /// and was replaced at its path since, is judged by the session that
     /// holds the path now: it named the closed session's object, so it is

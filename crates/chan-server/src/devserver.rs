@@ -8235,6 +8235,64 @@ mod tests {
         }
     }
 
+    /// A socket told of the shutdown waits within its grace for its
+    /// session's close, here held for a moment at a record write, and
+    /// forwards it: the page hears the close's own frames, not that its
+    /// text may be lost, for a document and for a drawing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_socket_forwards_a_close_that_comes_late_within_its_grace() {
+        for (kind, path) in [("doc", "note.md"), ("scene", "board.excalidraw")] {
+            let _env = chan_home_env_read();
+            let config = tempfile::tempdir().expect("config");
+            let root = tempfile::tempdir().expect("workspace");
+            seed_note_and_board(root.path());
+            let (host, state) = mounted_with_state(config.path(), root.path(), "/late").await;
+            let (address, server) = serve_host(&host).await;
+            let mut socket = dial_editor(address, &state, "/late", kind, path).await;
+            push_unwritten(&mut socket, &state, kind).await;
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            let gate = crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            };
+            if kind == "doc" {
+                state
+                    .doc_sessions
+                    .get(path)
+                    .expect("session")
+                    .test_hold_next_record(gate);
+            } else {
+                state
+                    .scene_sessions
+                    .get(path)
+                    .expect("session")
+                    .test_hold_next_record(gate);
+            }
+            let down = {
+                let host = Arc::clone(&host);
+                tokio::spawn(async move { host.shutdown_all().await })
+            };
+            within("a record write before the close", entered)
+                .await
+                .expect("a record write was held");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = release.send(());
+            let heard = heard_to_the_end(&mut socket).await;
+            within("the shutdown", down)
+                .await
+                .expect("shutdown task")
+                .expect("shutdown");
+            server.abort();
+            assert!(
+                !heard.iter().any(|said| said.contains("may be lost"))
+                    && heard.last().map(String::as_str) == Some("close 1001"),
+                "the {kind} page heard {heard:?} from a shutdown whose close came late within \
+                 the socket's grace"
+            );
+        }
+    }
+
     /// At a turn-off whose close does not reach a socket within its grace,
     /// here a drawing's and a document's text in its record but not its
     /// file whose close stalls at its record write, the page is told the
@@ -8313,8 +8371,10 @@ mod tests {
     /// a shutdown whose record write is held, the page still hears that its
     /// text may be lost on the server before the process ends: the end of the
     /// tenant's tasks tells its socket at once, and the exit waits for the
-    /// socket. The server runs on a runtime of its own, which is shut down
-    /// as the process would end once the shutdown returns.
+    /// socket. The socket's own grace is set far past the exit, so only the
+    /// tasks' end can make it speak in time. The server runs on a runtime of
+    /// its own, which is shut down as the process would end once the
+    /// shutdown returns.
     #[test]
     fn a_page_at_an_exit_past_the_tenant_grace_hears_its_text_may_be_lost() {
         let server_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -8333,6 +8393,10 @@ mod tests {
         seed_note_and_board(root.path());
         let (host, state, address) = server_runtime.block_on(async {
             let (host, state) = mounted_with_state(config.path(), root.path(), "/exit").await;
+            crate::routes::test_set_editor_socket_grace(
+                &state.workspace_root,
+                Duration::from_secs(120),
+            );
             let (address, _server) = serve_host(&host).await;
             (host, state, address)
         });

@@ -7356,6 +7356,66 @@ mod tests {
         );
     }
 
+    /// A close sets `closed` under the session's record lock, after its own
+    /// last record write: a record write that waited for the lock behind
+    /// that one ends before the session is closed, so none of the closed
+    /// session's lands after its replacement's.
+    #[tokio::test]
+    async fn a_close_closes_a_session_only_after_a_record_write_queued_behind_its_own() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        let (close_entered_tx, close_entered) = tokio::sync::oneshot::channel();
+        let (close_release, close_release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_next_record(RecordGate {
+            entered: close_entered_tx,
+            release: close_release_rx,
+        });
+        let close = {
+            let registry = Arc::clone(&fx.registry);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                registry
+                    .close_all_at_shutdown(Some(&workspace), &SelfWrites::new(), StopKind::Exit)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), close_entered)
+            .await
+            .expect("the close's record write was held")
+            .expect("gate");
+        let queued = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move { session.persist_record(&workspace).await })
+        };
+        // The queued write waits for the record lock the close holds.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (queued_entered_tx, queued_entered) = tokio::sync::oneshot::channel();
+        let (queued_release, queued_release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_next_record(RecordGate {
+            entered: queued_entered_tx,
+            release: queued_release_rx,
+        });
+        let _ = close_release.send(());
+        tokio::time::timeout(Duration::from_secs(10), queued_entered)
+            .await
+            .expect("the queued record write took the lock next")
+            .expect("gate");
+        // Time for a close that did not wait for the lock to set `closed`.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let closed_while_it_wrote = session.closed.load(Ordering::SeqCst);
+        let _ = queued_release.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), queued).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), close).await;
+        assert_eq!(
+            (closed_while_it_wrote, session.closed.load(Ordering::SeqCst)),
+            (false, true),
+            "(closed while the queued record write held the lock, closed after)"
+        );
+    }
+
     /// A conflicted session holding `local` over `disk`, the file then
     /// changed again by another writer.
     async fn conflicted_then_changed_again(

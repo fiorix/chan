@@ -20578,6 +20578,107 @@ mod tests {
         );
     }
 
+    /// A workspace builder whose tenants hand their stop to the test.
+    struct StopBuilder {
+        stops: tokio::sync::mpsc::UnboundedSender<Arc<TenantStop>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TenantBuilder for StopBuilder {
+        async fn build_workspace(
+            &self,
+            _library: Library,
+            workspace: Arc<Workspace>,
+            config: &ServeConfig,
+            _desktop: DesktopBridge,
+            _unserve: UnserveMode,
+            _control_identity: Option<String>,
+        ) -> Result<TenantArtifacts, Error> {
+            let cell: Arc<dyn WorkspaceCellHandle> =
+                Arc::new(FakeWorkspaceCell(std::sync::Mutex::new(Some(workspace))));
+            let mut artifacts = fake_artifacts(nest(&config.prefix, Router::new()), cell);
+            let stop = Arc::new(TenantStop::default());
+            artifacts.tasks = TenantTaskOwner::with_stop(
+                Arc::new(tokio::sync::watch::channel(false).0),
+                Vec::new(),
+                Arc::clone(&stop),
+            );
+            let _ = self.stops.send(stop);
+            Ok(artifacts)
+        }
+
+        async fn build_terminal(
+            &self,
+            library: Library,
+            config: &ServeConfig,
+            desktop: DesktopBridge,
+            unserve: UnserveMode,
+            options: TerminalTenantOptions,
+            control_identity: Option<String>,
+        ) -> Result<TenantArtifacts, Error> {
+            FakeBuilder
+                .build_terminal(library, config, desktop, unserve, options, control_identity)
+                .await
+        }
+    }
+
+    /// A close marks its tenant's stop a close, and a drain, the process's
+    /// exit, leaves its tenants' stops exits and waits, within its bound,
+    /// for a page still being told of the stop, ending once it is told.
+    #[tokio::test]
+    async fn a_close_marks_its_stop_and_a_drain_waits_for_the_pages_still_told() {
+        let cfg = tempfile::TempDir::new().expect("config");
+        let closed_root = tempfile::TempDir::new().expect("closed root");
+        let drained_root = tempfile::TempDir::new().expect("drained root");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        lib.register_workspace(closed_root.path())
+            .expect("register");
+        lib.register_workspace(drained_root.path())
+            .expect("register");
+        let (stops_tx, mut stops) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(WorkspaceHost::new(
+            lib,
+            Arc::new(StopBuilder { stops: stops_tx }),
+        ));
+        host.open_registered_workspace(closed_root.path(), serve_config("/closed"))
+            .await
+            .expect("open");
+        let closed_stop = stops.recv().await.expect("the closed tenant's stop");
+        host.open_registered_workspace(drained_root.path(), serve_config("/drained"))
+            .await
+            .expect("open");
+        let drained_stop = stops.recv().await.expect("the drained tenant's stop");
+        assert_eq!(
+            host.close_workspace("/closed", false).await.expect("close"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        let page = drained_stop.telling();
+        let mut drain = Box::pin(host.shutdown_all());
+        let waited = tokio::time::timeout(Duration::from_millis(500), &mut drain)
+            .await
+            .is_err();
+        drop(page);
+        let drained = tokio::time::timeout(Duration::from_secs(5), drain).await;
+        assert_eq!(
+            (
+                closed_stop.kind(),
+                drained_stop.kind(),
+                waited,
+                matches!(drained, Ok(Ok(()))),
+                *drained_stop.tasks_ended().borrow(),
+            ),
+            (
+                crate::tenant::StopKind::Close,
+                crate::tenant::StopKind::Exit,
+                true,
+                true,
+                true,
+            ),
+            "(the closed stop, the drained stop, the drain waited for the page, it ended once \
+             the page was told, the drained tasks' end told)"
+        );
+    }
+
     /// A removal that discards the unsaved text still holds the editors and
     /// writes what it can, but goes ahead over text in neither its file nor
     /// its record.
