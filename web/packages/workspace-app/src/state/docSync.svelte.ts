@@ -2194,6 +2194,11 @@ export class DocSession {
         this.checkFlushWaiters();
         return;
       case "cursor":
+        // Carets heard before the server has answered the attach are of an
+        // answer not yet judged: a server that names no object sends them
+        // ahead of its conflict and flush, and they may be another object's.
+        // The snapshot that follows names that object's.
+        if (this.awaitingAnswer) return;
         this.cursors.set(f.id, {
           w: f.w,
           anchor: f.anchor,
@@ -2222,6 +2227,14 @@ export class DocSession {
         this.onFlush(f);
         return;
       case "conflict":
+        // A conflict heard before the server has answered the attach says
+        // only that the answer opened with one (`initialConflict`, above): a
+        // server that names no object sends it with no versioned frame
+        // before it, about an object whose text the session has not judged.
+        // Taken as the shadow's, it would read as text the server holds
+        // unwritten and make a clean tab ask at that object's snapshot,
+        // which says its conflict itself.
+        if (this.awaitingAnswer) return;
         // The authority holds retained disk divergence (or just
         // resolved it). Mirror onto the tab; the conflict banner and
         // the resolve flow key on this flag. A server in conflict holds

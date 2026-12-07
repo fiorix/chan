@@ -1447,6 +1447,47 @@ describe("a server of the other release is another object", () => {
     expect(api.write).not.toHaveBeenCalled();
   });
 
+  test("a clean page that holds an id resumes on a server that names none, at its own version, whose text is in conflict with the disk: the answer's carets, conflict and flush are that other object's, so the page takes its snapshot and asks nothing", async () => {
+    const f = await setup();
+    append(f.view, "!"); await micro();
+    await f.authority.settle();
+    const clean = { dirty: isDirty(writer()), version: writer().authorityVersion, conflicted: writer().diskConflicted === true };
+    const held = f.authority.epoch;
+    const count = sockets.length;
+    // A server one release behind takes the path at the same version, from a
+    // file another writer left at hello?, which its session holds in conflict
+    // with the disk and has not written.
+    f.authority = f.authority.replacedBy("hello?", 1, false);
+    f.authority.dirty = true;
+    await vi.advanceTimersByTimeAsync(500);
+    f.socket = sockets[count]!;
+    const query = [f.socket.query("version"), f.socket.query("epoch")];
+    f.authority.attach(f.socket);
+    // That release answers a resume at its own version with the carets, then
+    // its conflict and its flush, and names no object on any of them.
+    f.socket.inbound = f.socket.inbound.flatMap(frame =>
+      frame.type === "conflict"
+        ? [{ type: "cursor", id: 7, w: "w-peer", anchor: 0, head: 0, version: 1 },
+          { type: "conflict", active: true, disk_mtime_ns: "1500000000" }]
+        : frame.type === "flush" ? [{ type: "flush", dirty: true, mtime_ns: "1000000000" }] : [frame]);
+    const answer = f.socket.inbound.map(frame => frame.type);
+    await f.socket.drain();
+    const atAnswer = { dials: sockets.length - count, peers: f.session.peers(), conflicted: writer().diskConflicted === true };
+    // The page asks for a snapshot, which says the same conflict.
+    f.socket = last();
+    f.authority.attach(f.socket);
+    f.socket.inbound = f.socket.inbound.map(frame => frame.type === "snapshot" ? { ...frame, conflicted: true } : frame);
+    await f.socket.drain();
+    expect({ clean, query, answer, atAnswer, choice: f.session.firstAttachChoicePending(), dialog: conflictDialog.open,
+      editor: text(f.view), tab: writer().content, conflicted: writer().diskConflicted === true }).toEqual({
+      clean: { dirty: false, version: 1, conflicted: false }, query: ["1", held],
+      answer: ["hello", "cursor", "conflict", "flush"],
+      atAnswer: { dials: 3, peers: 0, conflicted: false },
+      choice: false, dialog: false, editor: "hello?", tab: "hello?", conflicted: true,
+    });
+    expect(api.write).not.toHaveBeenCalled();
+  });
+
   test("a page that holds no id over text the server could not write meets a server that names its object, built again from the file without that text: the snapshot is another object's, so the tab keeps its text and asks", async () => {
     resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: "hello", saved: "hello" })));
     let authority = new Authority("hello", 0, false);
