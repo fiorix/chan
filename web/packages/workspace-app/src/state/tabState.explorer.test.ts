@@ -1,0 +1,1349 @@
+// @vitest-environment jsdom
+//
+// A schedule explorer for one document tab's text and base.
+//
+// The page keeps a tab's text and the base that text descends from, and more
+// than one channel writes them: the editor, the document socket, the answers
+// of the files and resolve routes, and the watcher's frames. This file drives
+// the real editor component and the real tab and session state through
+// bounded interleavings of those channels, in Hybrid Nav and out of it,
+// against a model of chan-server that judges as chan-server does, and checks
+// after every step that:
+//
+//   kept       no text the person typed is gone without a question the
+//              person answered or a kept copy;
+//   overwrite  no write of the page's lands over text another writer put in
+//              the file, or brings back text another writer removed, with no
+//              question;
+//   doubled    no text is in the server's document or the file twice by the
+//              page's hand;
+//   saved      a tab that reads saved, once every channel has gone quiet,
+//              shows text the file has held.
+//
+// The model server delivers nothing by itself. Its socket frames, its HTTP
+// answers and its watcher frames each wait in a queue of their own, and a
+// schedule says which queue moves next, so an HTTP answer and the socket
+// frames of the same change arrive in either order.
+//
+// A schedule is a list of event names (`EVENTS`). An event that cannot
+// happen in the state it meets is skipped, so every list is a schedule and a
+// failing one is minimised by dropping events.
+//
+// The events: the person types, saves, reloads, answers each question each
+// way, enters Hybrid Nav and leaves it by Escape and by Enter, renames the
+// file, closes the tab and moves it to another window; a layout from another
+// window arrives; the server takes a dial, reads a push, flushes, drops a
+// clean session, closes its sessions; the socket is lost; an HTTP answer, a
+// socket frame and a watcher frame are each delivered; time passes; and
+// other writers act: a peer's edit, another program's edit, its revert to an
+// earlier text, its removal of the file and its recreation.
+//
+// The model: one document of lines, where the person appends a line, a peer
+// and another program prepend one, and chan-server turns a text it learned
+// whole into whole changed lines. One session object per path with its log,
+// its file time, its disk conflict and its removed state; the files route's
+// preconditions in chan-server's order (create only, the base text, the
+// object and version, the file time), its 409 and 428 bodies, the resolve
+// route and the delete that asks for an empty file.
+//
+// Outside the model: a server of another release, a session that holds no
+// file time, a write error, a write that is still on its way when its
+// request fails, drawings, drafts and their promotion, a recovery copy
+// offered on a later page, whitespace as text, and a dirty session's clean
+// merge of another program's write (the model always holds the conflict).
+
+import { ChangeSet, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { mount, tick, unmount } from "svelte";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+
+import Harness from "../__tests__/TabStatePaneHarness.svelte";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
+import { ApiError } from "../api/errors";
+import { setSocketFactory } from "../api/transport";
+import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { resetDocSyncForTests } from "./docSync.svelte";
+import { bufferKey, readEditorBuffer } from "./editorBuffer";
+import {
+  cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearRecentlyClosedTabsForTest, closeFileTabAfterMove,
+  closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
+  overwriteConflictedTab, overwriteDiskConflict, paneMode, reconcileLayout, rekeyTabsForRename, reloadConflictedTab,
+  reloadTabFromDisk, saveMissingTabHere, saveTab, scheduleMissingFileCheck, tabsForPath, type FileTab,
+} from "./tabs.svelte";
+
+class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
+globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+Object.defineProperty(window, "matchMedia", { configurable: true, value: (query: string) => ({ matches: false, media: query,
+  onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent() { return false; } }) });
+
+const INITIAL = "hello";
+const PATH_A = "notes/a.md";
+const PATH_B = "notes/b.md";
+const PANE = "pane-test";
+
+type Frame = Record<string, unknown>;
+type Update = { clientID: string; changes: unknown };
+type Violation = { rule: "kept" | "overwrite" | "doubled" | "saved" | "threw"; detail: string };
+
+const ns = (n: number) => `${n}000000000`;
+const lf = (s: string) => s.replace(/\r\n?/g, "\n");
+const tokensOf = (s: string | null | undefined): string[] => (s ?? "").match(/\[[A-Z]\d+\]/g) ?? [];
+
+/// The change chan-server makes of a text it learned whole (a file another
+/// program wrote, a write over the files route): the changed lines replaced
+/// by whole lines, as one span.
+function replace(from: string, to: string): unknown {
+  const a = from.split("\n");
+  const b = to.split("\n");
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
+  const offset = (lines: string[], count: number) => lines.slice(0, count).reduce((n, line) => n + line.length + 1, 0);
+  if (tail > 0) {
+    // The changed lines, each with the newline after it.
+    return ChangeSet.of({ from: offset(a, head), to: offset(a, a.length - tail),
+      insert: b.slice(head, b.length - tail).map((line) => `${line}\n`).join("") }, from.length).toJSON();
+  }
+  // The changed lines reach the end: each goes with the newline before it.
+  const start = head > 0 ? offset(a, head) - 1 : 0;
+  const added = b.slice(head);
+  const insert = added.length === 0 ? "" : (head > 0 ? "\n" : "") + added.join("\n");
+  return ChangeSet.of({ from: Math.min(start, from.length), to: from.length, insert }, from.length).toJSON();
+}
+
+// ---- the model server -------------------------------------------------------
+
+/// A document socket. Each direction is a queue: what the page sent waits
+/// for the server to read it, and what the server sent waits to be
+/// delivered. The page's own close leaves what it sent readable.
+class Sock {
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  inbound: Frame[] = [];
+  outbound: Frame[] = [];
+  constructor(readonly url: string) { w.socks.push(this); }
+  param(name: string): string | null { return new URL(this.url, "http://localhost").searchParams.get(name); }
+  get path(): string { return this.param("path") ?? ""; }
+  send(data: string) { if (this.readyState === 1) this.outbound.push(JSON.parse(data) as Frame); }
+  close() { this.readyState = 3; }
+}
+
+/// One document session object of the server.
+class Sess {
+  readonly epoch: string;
+  version = 0;
+  log: Update[] = [];
+  socks = new Set<Sock>();
+  /// Holds text the file lacks.
+  dirty = false;
+  /// The disk holds another writer's bytes the session did not merge.
+  conflicted = false;
+  /// The disk's time the conflict retains, or null for a removal.
+  diskToken: string | null = null;
+  /// The file went and the session let go of it; it keeps its text.
+  removed = false;
+  constructor(readonly path: string, public text: string, public token: string | null) {
+    this.epoch = `object-${(w.objects += 1)}`;
+  }
+}
+
+/// Everything one schedule runs in: the server's files and sessions, the
+/// three queues, and what the checks remember.
+class World {
+  clock = 1;
+  objects = 0;
+  files = new Map<string, { text: string; mtime: number }>([[PATH_A, { text: INITIAL, mtime: 1 }]]);
+  /// The text each path's file last held, kept past its removal.
+  lastText = new Map<string, string>();
+  /// The texts the file held, oldest first, for a revert to take.
+  history: string[] = [INITIAL];
+  sessions = new Map<string, Sess>();
+  socks: Sock[] = [];
+  http: { label: string; deliver: () => void }[] = [];
+  watch: { kind: "Modified" | "Created" | "Removed"; path: string }[] = [];
+  counts = { T: 0, P: 0, X: 0 };
+  /// What the person typed, and of it: what reached the server's document
+  /// or the file, and what the person gave up by an answer.
+  typed: string[] = [];
+  landed = new Set<string>();
+  released = new Set<string>();
+  /// What another writer last did with a piece of text, and the pieces a
+  /// question the person answered was about.
+  ext = new Map<string, Map<string, "added" | "removed">>();
+  decided = new Set<string>();
+  /// What the person typed that the page has been told the server took: it
+  /// has been in the tab's saved text.
+  told = new Set<string>();
+  /// The schedule used an editor Hybrid Nav hides: text entered into it, or
+  /// its banner's Reload pressed. The mode takes every key and hides the
+  /// editors, so only input that passes both (an input method, a paste from
+  /// a menu, dictation) reaches one.
+  hiddenUi = false;
+  /// The person chose Overwrite server text and the server has not confirmed
+  /// it yet (`othersHeld`).
+  overwriting = false;
+  /// The event being asked about is let through the holds the walks keep
+  /// around the open defects (`replay`).
+  unheld = false;
+  violation: Violation | null = null;
+  constructor(readonly tabId: string) {}
+}
+
+let w: World;
+let runs = 0;
+
+function violate(rule: Violation["rule"], detail: string): void {
+  w.violation ??= { rule, detail };
+}
+
+/// Another writer changed `path`'s text from `before` to `after`.
+function noteExternal(path: string, before: string, after: string): void {
+  const had = new Set(tokensOf(before));
+  const has = new Set(tokensOf(after));
+  const did = w.ext.get(path) ?? new Map<string, "added" | "removed">();
+  w.ext.set(path, did);
+  for (const x of has) if (!had.has(x)) did.set(x, "added");
+  for (const x of had) if (!has.has(x)) did.set(x, "removed");
+}
+
+/// A write of the page's turned `path`'s text from `before` into `after`,
+/// with no question answered for it: it must not undo what another writer
+/// did there. A write that creates a file where none is undoes nothing: the
+/// tab then holds the only copy of its text.
+///
+/// One case is not this rule's. A push whose answer the page never heard is
+/// judged at the next attach by text alone, and where another program has
+/// since put the push's base text back, the page reads the push as not
+/// landed and sends the edit again: the person's own text returns over that
+/// program's removal of it. The page cannot tell that from a push that never
+/// arrived, so text of the person's that the page was never told had landed
+/// is not counted as brought back.
+function guard(path: string, before: string | null, after: string | null, how: string): void {
+  if (before === null) return;
+  const had = new Set(tokensOf(before));
+  const has = new Set(tokensOf(after));
+  for (const [x, did] of w.ext.get(path) ?? []) {
+    if (w.decided.has(x)) continue;
+    if (did === "removed" && w.typed.includes(x) && !w.told.has(x)) continue;
+    if (did === "removed" && !had.has(x) && has.has(x)) {
+      violate("overwrite", `${how} brought back ${x}, which another writer removed: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+    }
+    if (did === "added" && had.has(x) && !has.has(x)) {
+      violate("overwrite", `${how} removed ${x}, which another writer put there: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+    }
+  }
+}
+
+function fan(s: Sess, frame: Frame): void {
+  for (const sock of s.socks) sock.inbound.push(frame);
+}
+
+function setFile(path: string, text: string): string {
+  w.clock += 1;
+  w.files.set(path, { text, mtime: w.clock });
+  w.lastText.set(path, text);
+  if (w.history.at(-1) !== text) w.history.push(text);
+  return ns(w.clock);
+}
+
+function applyUpdate(s: Sess, clientID: string, to: string): void {
+  const changes = replace(s.text, to);
+  s.log.push({ clientID, changes });
+  fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID, changes }] });
+  s.version += 1;
+  s.text = to;
+}
+
+/// The flusher's write: the session's text into the file, said to every
+/// attachment. A session in disk conflict writes nothing.
+function flush(s: Sess): void {
+  if (!s.dirty || s.conflicted) return;
+  s.token = setFile(s.path, s.text);
+  s.dirty = false;
+  s.removed = false;
+  fan(s, { type: "flush", dirty: false, mtime_ns: s.token, size: s.text.length });
+}
+
+function detach(s: Sess, sock: Sock): void {
+  s.socks.delete(sock);
+  // The last attachment's leaving writes the document at once.
+  if (s.socks.size === 0) flush(s);
+}
+
+/// The server notices the sockets the page closed, once it has read what
+/// they carried.
+function sweep(): void {
+  for (const s of w.sessions.values()) {
+    for (const sock of [...s.socks]) if (sock.readyState === 3 && sock.outbound.length === 0) detach(s, sock);
+  }
+}
+
+function liveSession(path: string): Sess | undefined {
+  const s = w.sessions.get(path);
+  return s && !s.removed ? s : undefined;
+}
+
+function snapshot(s: Sess): Frame {
+  return { type: "snapshot", path: s.path, version: s.version, epoch: s.epoch, doc: s.text, dirty: s.dirty || s.conflicted,
+    conflicted: s.conflicted, mtime_ns: s.token, size: s.text.length, cursors: [] };
+}
+
+/// The server takes a dial: the hello, then the attach's answer. A resume
+/// that names this object inside its log is answered incrementally, any
+/// other attach with a snapshot; a session whose file went says so again.
+function attach(sock: Sock): void {
+  sweep();
+  sock.readyState = 1;
+  sock.onopen?.();
+  sock.inbound.push({ type: "hello" });
+  let s = w.sessions.get(sock.path);
+  if (!s) {
+    const file = w.files.get(sock.path);
+    if (!file) {
+      sock.inbound.push({ type: "error", reason: "attach-failed", message: `not found: ${sock.path}` }, { type: "__close" });
+      return;
+    }
+    s = new Sess(sock.path, lf(file.text), ns(file.mtime));
+    w.sessions.set(sock.path, s);
+  }
+  const version = sock.param("version");
+  const logBase = s.version - s.log.length;
+  const resumes = version !== null && sock.param("epoch") === s.epoch && Number(version) >= logBase && Number(version) <= s.version;
+  if (resumes) {
+    sock.inbound.push(
+      { type: "updates", version: Number(version), epoch: s.epoch, updates: s.log.slice(Number(version) - logBase) },
+      { type: "conflict", active: s.conflicted, ...(s.conflicted && s.diskToken !== null ? { disk_mtime_ns: s.diskToken } : {}) },
+      { type: "flush", dirty: s.dirty || s.conflicted, ...(s.token !== null ? { mtime_ns: s.token, size: s.text.length } : {}) },
+    );
+  } else {
+    sock.inbound.push(snapshot(s));
+  }
+  if (s.removed) sock.inbound.push({ type: "removed" });
+  s.socks.add(sock);
+}
+
+/// The server reads the next frame a socket carried.
+function readFrame(sock: Sock): void {
+  const frame = sock.outbound.shift()!;
+  sweepAfter(() => {
+    if (frame.type !== "push") return;
+    const s = [...w.sessions.values()].find((x) => x.socks.has(sock));
+    if (!s) return;
+    const push = frame as unknown as { version: number; epoch?: string; updates: Update[] };
+    if (push.epoch !== undefined && push.epoch !== s.epoch) {
+      sock.inbound.push({ type: "error", reason: "wrong-epoch", message: "the push names another session object" }, { type: "__close" });
+      s.socks.delete(sock);
+      return;
+    }
+    if (push.version !== s.version) {
+      sock.inbound.push({ type: "push-stale", version: s.version, epoch: s.epoch });
+      return;
+    }
+    let next = Text.of(s.text.split("\n"));
+    for (const update of push.updates) next = ChangeSet.fromJSON(update.changes).apply(next);
+    if (push.updates.length > 0) {
+      guard(s.path, s.text, next.toString(), "a push");
+      s.log.push(...push.updates);
+      fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: push.updates });
+      s.version += push.updates.length;
+      s.text = next.toString();
+      s.dirty = true;
+    }
+    sock.inbound.push({ type: "push-ok", version: s.version, epoch: s.epoch });
+  });
+}
+
+function sweepAfter(work: () => void): void {
+  work();
+  sweep();
+}
+
+/// The reconciler meets a change another program made to `path`'s file. A
+/// clean session folds the file's text in as one `$disk` update, or says
+/// the file is gone; one that holds unwritten text holds the conflict. A
+/// session that let its file go is reconciled later (`reconcileRemoved`).
+function reconcile(path: string): void {
+  const s = w.sessions.get(path);
+  if (!s || s.removed) return;
+  const file = w.files.get(path);
+  if (!file) {
+    if (s.dirty || s.conflicted) {
+      s.conflicted = true;
+      s.diskToken = null;
+      fan(s, { type: "conflict", active: true });
+    } else {
+      s.removed = true;
+      s.token = null;
+      fan(s, { type: "removed" });
+    }
+    return;
+  }
+  if (s.conflicted) {
+    s.diskToken = ns(file.mtime);
+    return;
+  }
+  if (s.dirty && lf(file.text) !== s.text) {
+    s.conflicted = true;
+    s.diskToken = ns(file.mtime);
+    fan(s, { type: "conflict", active: true, disk_mtime_ns: s.diskToken });
+    return;
+  }
+  if (lf(file.text) !== s.text) applyUpdate(s, "$disk", lf(file.text));
+  s.token = ns(file.mtime);
+  s.dirty = false;
+}
+
+/// The reconciler meets a file at the path of a session that had let its
+/// file go.
+function reconcileRemoved(s: Sess): void {
+  const file = w.files.get(s.path)!;
+  if (lf(file.text) !== s.text) applyUpdate(s, "$disk", lf(file.text));
+  s.removed = false;
+  s.dirty = false;
+  s.token = ns(file.mtime);
+}
+
+function refusal(status: 409 | 428, s: Sess | undefined, file: { mtime: number } | undefined): ApiError {
+  const token = s ? (s.conflicted ? s.diskToken : s.token) : file ? ns(file.mtime) : null;
+  return new ApiError(status, status === 409 ? "file changed on disk since it was read" : "a changed write must echo the authority version it last read", {
+    code: "write_conflict",
+    current_mtime: token === null ? null : Number(token) / 1e9,
+    ...(token === null ? {} : { current_mtime_ns: token }),
+    ...(s ? { current_authority_version: s.version, current_authority_epoch: s.epoch } : {}),
+    disk_conflicted: s?.conflicted ?? false,
+  });
+}
+
+/// PUT /api/fs: a session that has not let its file go takes the write, and
+/// the route writes the file itself otherwise. Each judges in chan-server's
+/// order (`check_write_preconditions_based`, `judge_changed_write`).
+function put(path: string, content: string, mtimeNs: string | null, mtime: number | null, version: number | null,
+    loaded: string | null, epoch: string | null, ifAbsent: boolean) {
+  sweep();
+  const s = liveSession(path);
+  const timeDiffers = (token: string | null) => mtimeNs !== null ? mtimeNs !== token
+    : mtime !== null ? token === null || Math.floor(Number(token) / 1e9) !== mtime : false;
+  if (s) {
+    if (s.conflicted) throw refusal(409, s, undefined);
+    if (content !== s.text) {
+      if (ifAbsent) throw refusal(409, s, undefined);
+      if (loaded !== null) {
+        if (version === null) throw refusal(428, s, undefined);
+        if (lf(loaded) !== s.text) throw refusal(409, s, undefined);
+      } else {
+        if (epoch !== null && epoch !== s.epoch) throw refusal(409, s, undefined);
+        if (version === null) throw refusal(428, s, undefined);
+        if (version !== s.version) throw refusal(409, s, undefined);
+        const versionDecides = s.token === null && epoch === s.epoch;
+        if (mtimeNs === null && mtime === null && !versionDecides) throw refusal(428, s, undefined);
+        if (timeDiffers(s.token)) throw refusal(409, s, undefined);
+      }
+      guard(path, s.text, content, "a write over the files route");
+      applyUpdate(s, "$http", content);
+      s.dirty = true;
+    }
+    flush(s);
+    return { mtime: s.token === null ? null : Number(s.token) / 1e9, ...(s.token === null ? {} : { mtime_ns: s.token }),
+      authority_version: s.version, authority_epoch: s.epoch, disk_conflicted: false };
+  }
+  const file = w.files.get(path);
+  if (!file || content !== file.text) {
+    if (ifAbsent && file) throw refusal(409, undefined, file);
+    if (loaded !== null) {
+      if (!file || lf(file.text) !== lf(loaded)) throw refusal(409, undefined, file);
+    } else if (timeDiffers(file ? ns(file.mtime) : null)) {
+      throw refusal(409, undefined, file);
+    }
+    guard(path, file?.text ?? null, content, "a write over the files route");
+    setFile(path, content);
+  }
+  const now = w.files.get(path)!;
+  return { mtime: now.mtime, mtime_ns: ns(now.mtime), authority_version: null, disk_conflicted: false };
+}
+
+/// GET /api/fs: a session that has not let its file go answers with its own
+/// text, and the route reads the file otherwise.
+function get(path: string) {
+  sweep();
+  const s = liveSession(path);
+  if (s) {
+    return { path, content: s.text, mtime: s.token === null ? null : Number(s.token) / 1e9,
+      ...(s.token === null ? {} : { mtime_ns: s.token }), authority_version: s.version, authority_epoch: s.epoch,
+      disk_conflicted: s.conflicted, writable: true };
+  }
+  const file = w.files.get(path);
+  if (!file) throw new ApiError(404, `not found: ${path}`);
+  return { path, content: file.text, mtime: file.mtime, mtime_ns: ns(file.mtime), authority_version: null,
+    disk_conflicted: false, writable: true };
+}
+
+/// POST /api/session-conflicts/resolve. Its frames are queued before the
+/// answer is built, and the two travel apart.
+function resolve(path: string, action: "reload" | "overwrite") {
+  sweep();
+  const s = w.sessions.get(path);
+  if (!s) throw new ApiError(404, "path has no live document or scene session");
+  const file = w.files.get(path);
+  if (action === "reload") {
+    const was = s.conflicted;
+    s.conflicted = false;
+    s.dirty = false;
+    if (!file) {
+      if (was) fan(s, { type: "conflict", active: false });
+      s.removed = true;
+      s.token = null;
+      fan(s, { type: "removed" });
+      throw new ApiError(404, `not found: ${path}`);
+    }
+    s.removed = false;
+    s.token = ns(file.mtime);
+    if (lf(file.text) !== s.text) {
+      applyUpdate(s, "$disk", lf(file.text));
+      if (was) fan(s, { type: "conflict", active: false, disk_mtime_ns: s.token });
+      fan(s, { type: "flush", dirty: false, mtime_ns: s.token, size: s.text.length });
+    } else {
+      if (was) fan(s, { type: "conflict", active: false });
+      fan(s, snapshot(s));
+    }
+    return get(path);
+  }
+  if (!s.conflicted) throw new ApiError(409, "document session conflict could not be resolved");
+  s.conflicted = false;
+  fan(s, { type: "conflict", active: false, ...(s.diskToken !== null ? { disk_mtime_ns: s.diskToken } : {}) });
+  s.dirty = true;
+  flush(s);
+  fan(s, snapshot(s));
+  return get(path);
+}
+
+/// DELETE /api/fs. With `if_empty` the route removes only a file of size 0
+/// that no session holds text for.
+function remove(path: string, ifEmpty: boolean): void {
+  sweep();
+  const s = liveSession(path);
+  const file = w.files.get(path);
+  if (ifEmpty) {
+    if (s && s.text !== "") throw new ApiError(409, "the file is not empty, so it was kept", { code: "file_not_empty" });
+    if (!file) throw new ApiError(404, `not found: ${path}`);
+    if (file.text !== "") throw new ApiError(409, "the file is not empty, so it was kept", { code: "file_not_empty" });
+  } else if (!file) {
+    throw new ApiError(404, `not found: ${path}`);
+  }
+  guard(path, file.text, null, "a delete");
+  w.files.delete(path);
+  reconcile(path);
+}
+
+/// POST /api/fs/move. The route touches no session: the reconciler meets
+/// the vacated path as a removal.
+function move(from: string, to: string): void {
+  sweep();
+  const file = w.files.get(from);
+  if (!file) throw new ApiError(404, `not found: ${from}`);
+  if (w.files.has(to)) throw new ApiError(409, `destination exists: ${to}`);
+  w.files.delete(from);
+  w.files.set(to, file);
+  w.lastText.set(to, file.text);
+  // What other writers did to the file goes where the file goes.
+  const did = w.ext.get(from);
+  w.ext.delete(from);
+  if (did) w.ext.set(to, did);
+  reconcile(from);
+}
+
+/// An answer the server has computed and the page has not received.
+function held<T>(label: string, compute: () => T, signal?: AbortSignal): Promise<T> {
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+  try {
+    outcome = { ok: true, value: compute() };
+  } catch (error) {
+    outcome = { ok: false, error };
+  }
+  return new Promise<T>((resolveAnswer, reject) => {
+    w.http.push({ label, deliver: () => {
+      if (signal?.aborted) reject(new DOMException("The operation was aborted.", "AbortError"));
+      else if (outcome.ok) resolveAnswer(outcome.value);
+      else reject(outcome.error);
+    } });
+  });
+}
+
+// ---- the page ---------------------------------------------------------------
+
+let app: Record<string, unknown> | null = null;
+let target: HTMLElement | null = null;
+
+const live = (): FileTab | undefined => readTab(w.tabId);
+function last<T>(items: readonly T[], test: (item: T) => boolean): T | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) if (test(items[i]!)) return items[i];
+  return undefined;
+}
+function view(): EditorView | null {
+  const content = target?.querySelector<HTMLElement>(`[data-tab="${w.tabId}"] .cm-content`);
+  return content ? EditorView.findFromDOM(content) : null;
+}
+/// The server-side path of the document: where its file is, or last was.
+const docPath = (): string => live()?.path ?? (w.files.has(PATH_B) ? PATH_B : PATH_A);
+const openSock = (): Sock | undefined => last(w.socks, (s) => s.readyState === 1);
+const pendingDial = (): Sock | undefined => { const s = w.socks.at(-1); return s?.readyState === 0 ? s : undefined; };
+const unread = (): Sock | undefined => w.socks.find((s) => s.outbound.length > 0);
+
+async function settle(turns = 3): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await tick();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+}
+
+/// Every piece of text the tab holds, in its editor and in the tab.
+function tabTokens(): Set<string> {
+  return new Set([...tokensOf(view()?.state.doc.toString()), ...tokensOf(live()?.content)]);
+}
+/// The person gave up the tab's text by an answer: they chose the server's
+/// text or the file's. That licenses no later write of the text given up.
+function released(): void {
+  for (const x of tabTokens()) w.released.add(x);
+}
+/// The person chose to write the tab's text, or the server's, over the
+/// other texts in play, by an answer to a question about them.
+function decided(): void {
+  for (const x of tabTokens()) w.decided.add(x);
+  for (const s of w.sessions.values()) for (const x of tokensOf(s.text)) w.decided.add(x);
+  for (const f of w.files.values()) for (const x of tokensOf(f.text)) w.decided.add(x);
+  for (const text of w.lastText.values()) for (const x of tokensOf(text)) w.decided.add(x);
+}
+
+function deliverWatch(): void {
+  const note = w.watch.shift()!;
+  for (const { tabId } of tabsForPath(note.path)) {
+    if (note.kind === "Removed") {
+      scheduleMissingFileCheck(tabId, note.path);
+      continue;
+    }
+    cancelMissingFileCheck(tabId);
+    flagExternalChange(tabId);
+  }
+}
+
+function deliverFrame(sock: Sock): void {
+  const frame = sock.inbound.shift()!;
+  if (sock.readyState !== 1) return;
+  if (frame.type === "__close") {
+    sock.readyState = 3;
+    sock.onclose?.();
+    return;
+  }
+  sock.onmessage?.({ data: JSON.stringify(frame) });
+}
+
+const quiet = (p: Promise<unknown>): void => { p.catch(() => {}); };
+
+/// Whether another writer's change is on its way to the page.
+function changeOnItsWay(): boolean {
+  return openSock()?.inbound.some((f) => f.type === "updates") ?? false;
+}
+
+/// Whether the other writers hold still. Overwrite server text sends the
+/// change from the server's text to the tab's as a character diff, which
+/// keeps every character the two texts share. Until the server confirms it,
+/// another writer's change of those kept characters takes them out of the
+/// person's text too (`OPEN`). So the walks make that choice only where no
+/// other writer's change is on its way, and let no other writer change the
+/// document between the choice and its confirmation: the other rules are
+/// then explored without that loss in every schedule that passes through an
+/// Overwrite.
+function othersHeld(): boolean {
+  if (!w.overwriting || w.unheld) return false;
+  const t = live();
+  if (t === undefined || (t.content === t.saved && unread() === undefined)) w.overwriting = false;
+  return w.overwriting;
+}
+
+type Event = { on: () => boolean; act: () => void | Promise<void>; weight?: number };
+
+const EVENTS: Record<string, Event> = {
+  // -- the person --
+  type: { weight: 3, on: () => { const v = view(); return v !== null && !v.state.readOnly && live() !== undefined; }, act: () => {
+    const v = view()!;
+    const token = `[T${(w.counts.T += 1)}]`;
+    w.typed.push(token);
+    if (paneMode.active) w.hiddenUi = true;
+    // A line of its own at the document's end.
+    const end = v.state.doc.length;
+    v.dispatch({ changes: { from: end, insert: `\n${token}` }, selection: { anchor: end + token.length + 1 }, userEvent: "input.type" });
+  } },
+  save: { on: () => live() !== undefined, act: () => quiet(saveTab(live()!)) },
+  reload: { on: () => live() !== undefined, act: () => quiet(forceReloadFromDisk(w.tabId)) },
+  bannerReload: { on: () => live()?.externalChange === true, act: () => {
+    if (paneMode.active) w.hiddenUi = true;
+    released();
+    quiet(reloadTabFromDisk(w.tabId));
+  } },
+  enter: { weight: 2, on: () => !paneMode.active && live() !== undefined, act: () => enterPaneMode() },
+  escape: { weight: 2, on: () => paneMode.active, act: () => cancelPaneMode() },
+  commit: { weight: 2, on: () => paneMode.active, act: () => commitPaneMode() },
+  close: { on: () => live() !== undefined, act: () => quiet(closeTab(PANE, w.tabId)) },
+  moveOut: { on: () => live() !== undefined, act: () => quiet(closeFileTabAfterMove(PANE, w.tabId)) },
+  // A confirm's yes is the choice its title names: Overwrite disk writes the
+  // server's text over the file's; a Reload or a close gives the tab's up.
+  yes: { on: () => confirmState.open, act: () => {
+    if (confirmState.title.startsWith("Choose the live document")) decided();
+    else released();
+    resolveConfirm(true);
+  } },
+  no: { on: () => confirmState.open, act: () => resolveConfirm(false) },
+  dlgReload: { on: () => conflictDialog.open, act: () => { released(); quiet(reloadConflictedTab()); } },
+  dlgOverwrite: { on: () => conflictDialog.open && !(conflictDialog.kind === "first_attach" && changeOnItsWay()), act: () => {
+    decided();
+    if (conflictDialog.kind === "first_attach") w.overwriting = true;
+    quiet(overwriteConflictedTab());
+  } },
+  dlgDismiss: { on: () => conflictDialog.open, act: () => dismissConflict() },
+  useServer: { on: () => live()?.doc?.firstAttachChoice === true, act: () => { released(); chooseFirstAttachForTab(w.tabId, "reload"); } },
+  overwriteServer: { on: () => live()?.doc?.firstAttachChoice === true && !changeOnItsWay(), act: () => {
+    decided();
+    w.overwriting = true;
+    chooseFirstAttachForTab(w.tabId, "overwrite");
+  } },
+  overwriteDisk: { on: () => live()?.diskConflicted === true && !confirmState.open, act: () => quiet(overwriteDiskConflict(w.tabId)) },
+  saveHere: { on: () => Boolean(live()?.fileMissing), act: () => { decided(); quiet(saveMissingTabHere(w.tabId)); } },
+  // Two renames are held back (`OPEN`). One back to a path whose session
+  // object the server still holds: a push left in doubt by the first rename
+  // can land on that object meanwhile, and the tab that attaches to it again
+  // sends the edit once more. And one while the session at the tab's path
+  // holds text its file lacks: the move takes the file without that text,
+  // and the tab goes with it naming the text as saved.
+  rename: { on: () => {
+    const t = live();
+    if (t === undefined || !w.files.has(t.path)) return false;
+    return w.unheld || (!w.sessions.has(t.path === PATH_A ? PATH_B : PATH_A) && w.sessions.get(t.path)?.dirty !== true);
+  }, act: () => {
+    const from = live()!.path;
+    const to = from === PATH_A ? PATH_B : PATH_A;
+    quiet(held("MOVE", () => move(from, to)).then(() => rekeyTabsForRename(from, to)));
+  } },
+  reconcileLayout: { on: () => live() !== undefined, act: () => { reconcileLayout({ k: "l", t: [] } as Parameters<typeof reconcileLayout>[0]); } },
+  // -- the channels --
+  dial: { weight: 3, on: () => pendingDial() !== undefined, act: () => attach(pendingDial()!) },
+  ws: { weight: 2, on: () => (openSock()?.inbound.length ?? 0) > 0, act: () => deliverFrame(openSock()!) },
+  wsAll: { weight: 3, on: () => (openSock()?.inbound.length ?? 0) > 0, act: async () => {
+    const sock = openSock()!;
+    while (sock.inbound.length > 0) { deliverFrame(sock); await settle(1); }
+  } },
+  srvRead: { weight: 3, on: () => unread() !== undefined, act: () => readFrame(unread()!) },
+  drop: { on: () => openSock() !== undefined, act: () => {
+    const sock = openSock()!;
+    sock.inbound.length = 0;
+    sock.outbound.length = 0;
+    for (const s of w.sessions.values()) if (s.socks.has(sock)) detach(s, sock);
+    sock.readyState = 3;
+    sock.onclose?.();
+  } },
+  http: { weight: 3, on: () => w.http.length > 0, act: () => w.http.shift()!.deliver() },
+  watch: { weight: 2, on: () => w.watch.length > 0, act: () => deliverWatch() },
+  t1: { weight: 2, on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(1000); } },
+  t35: { on: () => true, act: async () => { await vi.advanceTimersByTimeAsync(35_000); } },
+  // -- the server and the other writers --
+  flush: { on: () => [...w.sessions.values()].some((s) => s.dirty && !s.conflicted), act: () => {
+    sweep();
+    for (const s of w.sessions.values()) flush(s);
+  } },
+  reap: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size === 0 && !s.dirty && !s.conflicted); }, act: () => {
+    for (const [path, s] of w.sessions) if (s.socks.size === 0 && !s.dirty && !s.conflicted) w.sessions.delete(path);
+  } },
+  srvClosed: { on: () => { sweep(); return [...w.sessions.values()].some((s) => s.socks.size > 0); }, act: () => {
+    for (const [path, s] of w.sessions) {
+      if (s.socks.size === 0) continue;
+      flush(s);
+      fan(s, { type: "closed", reason: "reset" });
+      fan(s, { type: "__close" });
+      w.sessions.delete(path);
+    }
+  } },
+  reconcileRemoved: { on: () => [...w.sessions.values()].some((s) => s.removed && w.files.has(s.path)), act: () => {
+    for (const s of w.sessions.values()) if (s.removed && w.files.has(s.path)) reconcileRemoved(s);
+  } },
+  peer: { weight: 2, on: () => { const path = docPath(); return !othersHeld() && w.files.has(path) && w.sessions.get(path)?.removed !== true; }, act: () => {
+    sweep();
+    const path = docPath();
+    let s = w.sessions.get(path);
+    if (!s) {
+      const file = w.files.get(path)!;
+      s = new Sess(path, lf(file.text), ns(file.mtime));
+      w.sessions.set(path, s);
+    }
+    // A line of its own at the document's start, as the edit it is.
+    const line = `[P${(w.counts.P += 1)}]\n`;
+    const to = line + s.text;
+    noteExternal(path, s.text, to);
+    const changes = ChangeSet.of({ from: 0, insert: line }, s.text.length).toJSON();
+    s.log.push({ clientID: "peer", changes });
+    fan(s, { type: "updates", version: s.version, epoch: s.epoch, updates: [{ clientID: "peer", changes }] });
+    s.version += 1;
+    s.text = to;
+    s.dirty = true;
+    // The peer leaves again, and the last attachment's leaving writes.
+    if (s.socks.size === 0) flush(s);
+  } },
+  revert: { weight: 2, on: () => { const f = w.files.get(docPath()); return !othersHeld() && f !== undefined && w.history.some((h) => h !== f.text); }, act: () => {
+    sweep();
+    const path = docPath();
+    const before = w.files.get(path)!.text;
+    const to = last(w.history, (h) => h !== before)!;
+    noteExternal(path, before, to);
+    setFile(path, to);
+    w.watch.push({ kind: "Modified", path });
+    reconcile(path);
+  } },
+  extEdit: { on: () => !othersHeld() && w.files.has(docPath()), act: () => {
+    sweep();
+    const path = docPath();
+    const before = w.files.get(path)!.text;
+    const to = `[X${(w.counts.X += 1)}]\n${before}`;
+    noteExternal(path, before, to);
+    setFile(path, to);
+    w.watch.push({ kind: "Modified", path });
+    reconcile(path);
+  } },
+  remove: { on: () => !othersHeld() && w.files.has(docPath()), act: () => {
+    sweep();
+    const path = docPath();
+    w.files.delete(path);
+    w.watch.push({ kind: "Removed", path });
+    reconcile(path);
+  } },
+  recreate: { on: () => !othersHeld() && !w.files.has(docPath()), act: () => {
+    sweep();
+    const path = docPath();
+    const to = `[X${(w.counts.X += 1)}]\n${INITIAL}`;
+    noteExternal(path, w.lastText.get(path) ?? "", to);
+    setFile(path, to);
+    w.watch.push({ kind: "Created", path });
+    reconcile(path);
+  } },
+};
+
+const NAMES = Object.keys(EVENTS);
+
+// ---- the checks -------------------------------------------------------------
+
+function checkStep(): void {
+  for (const x of tokensOf(live()?.saved)) w.told.add(x);
+  for (const s of w.sessions.values()) for (const x of tokensOf(s.text)) w.landed.add(x);
+  for (const f of w.files.values()) for (const x of tokensOf(f.text)) w.landed.add(x);
+  const held = tabTokens();
+  for (const path of [PATH_A, PATH_B]) for (const x of tokensOf(readEditorBuffer(path)?.content)) held.add(x);
+  for (const x of w.typed) {
+    if (held.has(x) || w.landed.has(x) || w.released.has(x)) continue;
+    violate("kept", `${x} is in no editor, tab, server document, file or recovery copy, and no answer gave it up`);
+  }
+  // Text another writer put in as well is in twice by two writers' hands,
+  // which no mapping of one edit over another collapses.
+  const texts: [string, string][] = [...[...w.sessions.values()].map((s): [string, string] => [s.path, s.text]),
+    ...[...w.files].map(([path, f]): [string, string] => [path, f.text])];
+  for (const [path, text] of texts) {
+    const seen = new Set<string>();
+    for (const x of tokensOf(text)) {
+      if (seen.has(x) && w.ext.get(path)?.get(x) !== "added") violate("doubled", `${x} is twice in ${JSON.stringify(text)}`);
+      seen.add(x);
+    }
+  }
+}
+
+/// Let every channel go quiet: deliver what is queued, let the server read
+/// and write, and let the page's timers run.
+async function quiesce(): Promise<void> {
+  const pump = async (): Promise<void> => {
+    for (let i = 0; i < 200 && w.violation === null; i += 1) {
+      sweep();
+      const dial = pendingDial();
+      const sock = openSock();
+      const removed = [...w.sessions.values()].find((s) => s.removed && w.files.has(s.path));
+      if (dial) attach(dial);
+      else if (sock && sock.inbound.length > 0) deliverFrame(sock);
+      else if (unread()) readFrame(unread()!);
+      else if (w.http.length > 0) w.http.shift()!.deliver();
+      else if (w.watch.length > 0) deliverWatch();
+      else if (removed) reconcileRemoved(removed);
+      else if ([...w.sessions.values()].some((s) => s.dirty && !s.conflicted)) for (const s of w.sessions.values()) flush(s);
+      else return;
+      await settle(1);
+      checkStep();
+    }
+  };
+  for (let round = 0; round < 3 && w.violation === null; round += 1) {
+    await pump();
+    await vi.advanceTimersByTimeAsync(1000);
+    await pump();
+    await vi.advanceTimersByTimeAsync(35_000);
+    await pump();
+  }
+  await settle();
+}
+
+/// A tab that reads saved shows text the file has held, and its editor
+/// shows that text.
+function checkSaved(): void {
+  const t = live();
+  if (!t || paneMode.active) return;
+  const readsSaved = !isDirty(t) && !t.loading && !t.error && !t.saveError && !t.fileMissing && !t.externalChange &&
+    !t.diskConflicted && t.unresolvedLivePush !== true && t.doc?.firstAttachChoice !== true &&
+    !(conflictDialog.open && conflictDialog.tabId === t.id) && !confirmState.open;
+  if (!readsSaved) return;
+  // A tab with no session hears of no write chan-server makes itself, so it
+  // can read saved over a file another window's save has moved on, and its
+  // next save meets that file as the write conflict. What it must not do is
+  // read saved over text the file never held.
+  const editor = view()?.state.doc.toString();
+  if (!w.history.some((text) => lf(text) === lf(t.content))) {
+    return violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)}, which the file never held; the file holds ${JSON.stringify(w.files.get(t.path)?.text ?? null)}`);
+  }
+  if (editor !== undefined && editor !== lf(t.content)) {
+    violate("saved", `the tab reads saved holding ${JSON.stringify(t.content)} while its editor shows ${JSON.stringify(editor)}`);
+  }
+}
+
+// ---- running a schedule -----------------------------------------------------
+
+type Outcome = { schedule: string[]; violation: Violation | null; hiddenUi: boolean };
+
+/// What every schedule shares: the fake clock, the model server behind the
+/// page's requests and sockets, and a fixed `Math.random`, which the page's
+/// reconnect backoff reads. Each reaches the world of the schedule that is
+/// running.
+function install(): void {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  localStorage.setItem("chan.docsync", "1");
+  installDemoWorkspace({ metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 1, textCount: 1 },
+    files: [{ path: PATH_A, kind: "document", size: INITIAL.length, mtime: 1, content: INITIAL }] });
+  setSocketFactory((url) => new Sock(url) as unknown as WebSocket);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(api, "write").mockImplementation((path, content, mtimeNs, mtime, version, loaded, epoch, ifAbsent) =>
+    held("PUT", () => put(path, content, mtimeNs ?? null, mtime ?? null, version ?? null, loaded ?? null, epoch ?? null, ifAbsent === true)) as ReturnType<typeof api.write>);
+  vi.spyOn(api, "read").mockImplementation((path) => held("GET", () => get(path)) as ReturnType<typeof api.read>);
+  vi.spyOn(api, "readStream").mockImplementation((path, opts) =>
+    held("GET", () => get(path), opts?.signal) as ReturnType<typeof api.readStream>);
+  vi.spyOn(api, "resolveSessionConflict").mockImplementation((path, action) =>
+    held("RESOLVE", () => resolve(path, action)) as ReturnType<typeof api.resolveSessionConflict>);
+  vi.spyOn(api, "remove").mockImplementation((path, opts) => held("DELETE", () => remove(path, opts?.ifEmpty === true)) as ReturnType<typeof api.remove>);
+  vi.spyOn(api, "move").mockImplementation((from, to) => held("MOVE", () => move(from, to)) as unknown as ReturnType<typeof api.move>);
+  vi.spyOn(api, "search").mockResolvedValue([]);
+}
+
+function uninstall(): void {
+  setSocketFactory(null);
+  uninstallDemoWorkspace();
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+}
+
+async function begin(): Promise<void> {
+  w = new World(`t${(runs += 1)}`);
+  for (const path of [PATH_A, PATH_B]) localStorage.removeItem(bufferKey(path));
+  resetLayout([fileTab({ id: w.tabId, path: PATH_A, mode: "source", content: INITIAL, saved: INITIAL, savedMtime: 1, savedMtimeNs: ns(1) })]);
+  target = document.body.appendChild(document.createElement("div"));
+  app = mount(Harness, { target });
+  await settle();
+}
+
+async function end(): Promise<void> {
+  if (app) unmount(app);
+  app = null;
+  target?.remove();
+  target = null;
+  cancelPaneMode();
+  resetDocSyncForTests();
+  if (confirmState.open) resolveConfirm(false);
+  dismissConflict();
+  clearRecentlyClosedTabsForTest();
+  vi.clearAllTimers();
+  dropEditorStyles();
+}
+
+/// CodeMirror keeps one style sheet per document and adds each editor's
+/// theme to it, and jsdom parses the whole sheet again at every addition, so
+/// a file that mounts thousands of editors would spend its time there. The
+/// sheet goes with the editor it was for.
+function dropEditorStyles(): void {
+  const root = document as unknown as Record<symbol, { styleTag?: HTMLStyleElement } | undefined>;
+  for (const key of Object.getOwnPropertySymbols(root)) {
+    if (key.description !== "styleSet") continue;
+    root[key]?.styleTag?.remove();
+    delete root[key];
+  }
+}
+
+/// Run a schedule: `next` names each step's event from those that can
+/// happen, or null to stop. Then every channel goes quiet and the end is
+/// checked.
+async function run(next: (enabled: string[], step: number) => string | null | undefined, steps: number): Promise<Outcome> {
+  const schedule: string[] = [];
+  await begin();
+  try {
+    for (let step = 0; step < steps && w.violation === null; step += 1) {
+      const name = next(NAMES.filter((n) => EVENTS[n]!.on()), step);
+      if (name === null) break;
+      if (name === undefined) continue;
+      schedule.push(name);
+      await EVENTS[name]!.act();
+      await settle();
+      checkStep();
+    }
+    if (w.violation === null) {
+      await quiesce();
+      checkStep();
+      if (w.violation === null) checkSaved();
+    }
+  } catch (e) {
+    violate("threw", (e as Error).stack ?? String(e));
+  }
+  const outcome = { schedule, violation: w.violation, hiddenUi: w.hiddenUi };
+  await end();
+  return outcome;
+}
+
+/// Run a list of events, skipping those that cannot happen where they fall.
+/// An event written with a leading "!" is another writer's, let through
+/// where the walks hold the other writers still (`othersHeld`).
+function replay(events: readonly string[]): Promise<Outcome> {
+  return run((enabled, step) => {
+    if (step >= events.length) return null;
+    const name = events[step]!;
+    if (name.startsWith("!")) {
+      w.unheld = true;
+      const can = EVENTS[name.slice(1)]!.on();
+      w.unheld = false;
+      if (can) w.overwriting = false;
+      return can ? name.slice(1) : undefined;
+    }
+    return enabled.includes(name) ? name : undefined;
+  }, events.length + 1);
+}
+
+function mulberry(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/// Where a walk starts: the tab attached and in step with the server, or
+/// before its first dial, each in Hybrid Nav or out of it.
+const STARTS: readonly (readonly string[])[] = [
+  ["dial", "wsAll"],
+  ["dial", "wsAll", "enter"],
+  ["dial", "wsAll", "type", "srvRead", "wsAll"],
+  ["dial", "wsAll", "enter", "peer", "wsAll"],
+  ["dial", "wsAll", "srvClosed", "wsAll"],
+  ["dial", "wsAll", "srvClosed", "wsAll", "enter"],
+  [],
+  ["enter"],
+  // The socket lost over text the server has not taken, in the mode and out.
+  ["dial", "wsAll", "drop", "type"],
+  ["dial", "wsAll", "enter", "peer", "wsAll", "drop"],
+  // The file gone under an attached tab, and under one with no session.
+  ["dial", "wsAll", "remove", "wsAll"],
+  ["dial", "wsAll", "srvClosed", "wsAll", "remove", "watch", "t1", "http"],
+  // Text the server holds unwritten, met by another program's write.
+  ["dial", "wsAll", "type", "srvRead", "wsAll", "revert", "wsAll"],
+];
+
+/// A random walk of `steps` events from one of the starts.
+function walk(seed: number, steps: number): Promise<Outcome> {
+  const random = mulberry(seed);
+  const start = STARTS[seed % STARTS.length]!;
+  return run((enabled, step) => {
+    if (step < start.length) return enabled.includes(start[step]!) ? start[step] : undefined;
+    const total = enabled.reduce((sum, n) => sum + (EVENTS[n]!.weight ?? 1), 0);
+    let pick = random() * total;
+    for (const n of enabled) {
+      pick -= EVENTS[n]!.weight ?? 1;
+      if (pick < 0) return n;
+    }
+    return enabled.at(-1);
+  }, start.length + steps);
+}
+
+/// A schedule this one shrinks to that still breaks the same rule: runs of
+/// events are dropped, from half the schedule down to single events, until
+/// no single event can go.
+async function minimise(failing: Outcome): Promise<Outcome> {
+  let best = failing;
+  for (let size = Math.max(1, best.schedule.length >> 1); size >= 1; size >>= 1) {
+    for (let again = true; again;) {
+      again = false;
+      for (let from = best.schedule.length - size; from >= 0; from -= size) {
+        const trial = await replay(best.schedule.filter((_, at) => at < from || at >= from + size));
+        if (trial.violation?.rule === best.violation!.rule && trial.schedule.length < best.schedule.length) {
+          best = trial;
+          again = size === 1;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/// Whether `inner`'s events occur in `outer` in order.
+function within(inner: readonly string[], outer: readonly string[]): boolean {
+  let at = 0;
+  for (const name of outer) if (at < inner.length && name === inner[at]) at += 1;
+  return at === inner.length;
+}
+
+const render = (o: Outcome): string =>
+  `${o.violation!.rule}${o.hiddenUi ? " (hidden editor)" : ""}: ${o.schedule.join(" ")} :: ${o.violation!.detail.split("\n")[0]}`;
+
+/// What a schedule's state looks like to the search: enough of the tab, the
+/// server and the queues to tell states apart, and nothing of the texts but
+/// how they relate.
+function signature(): string {
+  const t = live();
+  const path = docPath();
+  const file = w.files.get(path);
+  const session = w.sessions.get(path);
+  const sock = openSock();
+  return JSON.stringify([
+    paneMode.active,
+    t === undefined ? null : [t.path, t.doc?.state ?? null, t.doc?.firstAttachChoice === true, t.loading, Boolean(t.fileMissing),
+      t.externalChange === true, t.diskConflicted === true, t.unresolvedLivePush === true, t.unresolvedLiveSave === true,
+      Boolean(t.saveError), t.createOnly === true, t.authorityVersion != null, t.savedMtimeNs != null, t.content === t.saved,
+      file !== undefined && lf(t.saved) === file.text, file !== undefined && lf(t.content) === file.text,
+      view()?.state.doc.toString() === lf(t.content)],
+    session === undefined ? null : [session.dirty, session.conflicted, session.removed, session.socks.size > 0,
+      session.text === file?.text, session.text === lf(t?.content ?? "")],
+    file !== undefined, w.http.map((h) => h.label), w.watch.map((n) => n.kind), sock?.inbound.map((f) => f.type) ?? null,
+    unread() !== undefined, pendingDial() !== undefined, confirmState.open ? confirmState.title : null,
+    conflictDialog.open ? conflictDialog.kind : null,
+  ]);
+}
+
+/// A search guided by the states it reaches: it keeps each schedule that
+/// ended in a state no kept schedule had reached, and extends kept schedules
+/// by a few random events. Returns the schedules that broke a rule.
+async function search(seed: number, rounds: number, stride: number): Promise<{ failing: Outcome[]; states: number }> {
+  const random = mulberry(seed);
+  const corpus: string[][] = STARTS.map((start) => [...start]);
+  const seen = new Set<string>();
+  const failing: Outcome[] = [];
+  for (let round = 0; round < rounds; round += 1) {
+    const prefix = corpus[Math.floor(random() * corpus.length)]!;
+    const reached: { at: number; sig: string }[] = [];
+    const o = await run((enabled, step) => {
+      if (step > prefix.length) reached.push({ at: step, sig: signature() });
+      if (step >= prefix.length + stride) return null;
+      if (step < prefix.length) return enabled.includes(prefix[step]!) ? prefix[step] : undefined;
+      const total = enabled.reduce((sum, n) => sum + (EVENTS[n]!.weight ?? 1), 0);
+      let pick = random() * total;
+      for (const n of enabled) {
+        pick -= EVENTS[n]!.weight ?? 1;
+        if (pick < 0) return n;
+      }
+      return enabled.at(-1);
+    }, prefix.length + stride + 1);
+    if (o.violation !== null) {
+      failing.push(o);
+      continue;
+    }
+    // The schedule holds only the events that ran, so a state reached at
+    // step `at` is the state after the first `ran` of them.
+    const skipped = prefix.length + stride - o.schedule.length;
+    for (const { at, sig } of reached) {
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      if (at - skipped <= DEPTH) corpus.push(o.schedule.slice(0, Math.max(0, at - skipped)));
+    }
+  }
+  return { failing, states: seen.size };
+}
+
+/// The bounds. A walk is `STEPS` random events from a start; a search runs
+/// `ROUNDS` schedules, each a kept schedule of at most `DEPTH` events and
+/// `STRIDE` more. Of the schedules that break a rule, up to `MINIMISED` of
+/// each run are minimised, shortest first, skipping one that holds a
+/// minimised schedule's events in order; the rest are counted.
+const WALKS = 600;
+const STEPS = 14;
+const ROUNDS = 2500;
+const STRIDE = 4;
+const DEPTH = 24;
+const MINIMISED = 16;
+const SEEDS = [1, 2];
+
+async function report(failing: Outcome[]): Promise<{ failing: number; counts: Record<string, number>; minimal: string[] }> {
+  failing.sort((a, b) => a.schedule.length - b.schedule.length);
+  const minimal: Outcome[] = [];
+  for (const o of failing) {
+    if (minimal.length >= MINIMISED) break;
+    if (minimal.some((m) => m.violation!.rule === o.violation!.rule && within(m.schedule, o.schedule))) continue;
+    const m = await minimise(o);
+    if (!minimal.some((seen) => seen.schedule.join(" ") === m.schedule.join(" "))) minimal.push(m);
+  }
+  const counts: Record<string, number> = {};
+  for (const o of failing) counts[o.violation!.rule] = (counts[o.violation!.rule] ?? 0) + 1;
+  return { failing: failing.length, counts, minimal: minimal.map(render) };
+}
+
+beforeAll(install);
+afterEach(async () => {
+  if (app) await end();
+});
+afterAll(uninstall);
+
+describe("the explorer runs what it is given", () => {
+  test("the same schedule runs the same way twice", async () => {
+    const events = ["dial", "wsAll", "type", "srvRead", "wsAll", "enter", "peer", "wsAll", "commit", "flush", "wsAll"];
+    const first = await replay(events);
+    const second = await replay(events);
+    expect(second).toEqual(first);
+    expect(first).toEqual({ schedule: events, violation: null, hiddenUi: false });
+  });
+
+  test("the model server's change of a text it learned whole turns one text into the other, by whole lines", () => {
+    const texts = ["", "hello", "hello\n[T1]", "[P1]\nhello", "[P1]\nhello\n[T1]", "[X1]\n[P1]\nhello", "hello\n[T1]\n[T2]", "a\nb\nc", "a\nx\nc", "a\nc", "\n"];
+    for (const from of texts) {
+      for (const to of texts) {
+        const changes = ChangeSet.fromJSON(replace(from, to));
+        expect(changes.apply(Text.of(from.split("\n"))).toString()).toBe(to);
+        // Nothing but whole lines is replaced: what stays is a run of lines.
+        changes.iterChangedRanges((fromA, toA) => {
+          const before = from.slice(0, fromA);
+          const after = from.slice(toA);
+          expect(before === "" || before.endsWith("\n") || after === "" || after.startsWith("\n")).toBe(true);
+        });
+      }
+    }
+  });
+
+  test("an edit typed, taken and written leaves the tab saved over the file's text", async () => {
+    const o = await replay(["dial", "wsAll", "type", "srvRead", "wsAll", "flush", "wsAll"]);
+    expect(o.violation).toBeNull();
+  });
+});
+
+/// Schedules that each break no rule, by what they put the tab through.
+const SCHEDULES: Record<string, readonly string[]> = {
+  "text that reaches an editor Hybrid Nav hides is the tab's at either end of the mode": [
+    "dial srvClosed wsAll enter type escape",
+    "rename dial wsAll enter type escape",
+    "rename save http enter type escape",
+    "type rename close http enter type escape",
+    "dial drop rename http enter type escape",
+    "enter dial drop commit enter type escape",
+    "remove dial wsAll enter type escape",
+    "enter reload http http type escape",
+    "enter extEdit t35 watch bannerReload http type escape",
+    "rename enter reload type recreate",
+    "dial wsAll enter peer wsAll drop type revert watch reload yes http commit save http",
+  ],
+  "a tab closed or moved to another window during Hybrid Nav takes its text with it, and Enter does not put it back": [
+    "enter type close escape",
+    "enter type moveOut escape",
+    "dial wsAll type enter type srvRead wsAll moveOut escape",
+    "dial wsAll enter type moveOut commit",
+    "dial wsAll enter type srvRead moveOut commit revert",
+    "dial srvClosed wsAll type moveOut enter http commit revert",
+    "dial type wsAll enter srvRead wsAll moveOut revert commit",
+    "extEdit save rename http reload enter yes revert",
+  ],
+  "text typed while a Reload's request is out is kept": [
+    "reload type http",
+    "reload t35 type",
+    "t35 reload type",
+    "reload peer type",
+    "peer reload type",
+    "extEdit reload type",
+    "reload extEdit type",
+    "remove reload type recreate",
+    "remove recreate reload type",
+    "dial reload drop type",
+    "dial reload type srvClosed",
+    "dial srvClosed reload type",
+    "dial wsAll drop reload type",
+    "dial wsAll reload type rename type",
+    "dial wsAll type reload yes rename type",
+    "dial wsAll remove reload type type",
+    "dial wsAll type srvRead wsAll srvClosed ws reload type",
+  ],
+  "a Reload's answer older than the session's frames changes nothing the session has said since": [
+    "dial reload peer extEdit",
+    "dial reload peer remove",
+    "dial extEdit reload peer revert",
+    "dial remove wsAll save http reload peer dial peer revert",
+    "dial wsAll drop reload peer t1 dial peer revert",
+  ],
+  "a close or a move to another window whose save waited while a load began keeps the text": [
+    "reload extEdit type close",
+    "reload extEdit type moveOut",
+    "dial wsAll drop remove reload type close",
+    "reload reload http t35 type moveOut",
+  ],
+};
+
+/// Schedules that break a rule, each pinned as the open defect it is. An
+/// event written with a leading "!" is let through where the walks would
+/// hold it back (`othersHeld`).
+const OPEN: Record<string, string> = {
+  // The overwrite kept the characters its text shares with the server's,
+  // the other program's change removed some of them before the server had
+  // taken the overwrite, and the person's text lost them.
+  "Overwrite server text met by another writer's change keeps the person's text whole":
+    "extEdit type peer type dial wsAll overwriteServer !revert",
+  // A push still unread when a rename releases its session lands on that
+  // session object afterwards. The tab is renamed back, attaches to that
+  // object again and sends the edit once more.
+  "a push in doubt across a rename away and back lands once":
+    "dial wsAll type srvRead type !rename wsAll http dial ws ws !rename http",
+  // The server took a peer's edit and had not written it when the file was
+  // renamed: the edit stays with the session at the old path, the file at
+  // the new one never holds it, and the tab that went with the file reads
+  // saved over it.
+  "a tab renamed while the server holds text its file lacks does not read saved over text the file never held":
+    "dial peer wsAll !rename http remove watch",
+};
+
+describe.each(Object.entries(SCHEDULES))("%s", (_what, schedules) => {
+  test.each(schedules)("%s", async (events) => {
+    const o = await replay(events.split(" "));
+    expect(o.violation).toBeNull();
+  });
+});
+
+describe("open: schedules that break a rule", () => {
+  test.fails.each(Object.entries(OPEN))("%s: %s", async (_what, events) => {
+    const o = await replay(events.split(" "));
+    expect(o.violation).toBeNull();
+  });
+});
+
+describe("bounded exploration breaks no rule", () => {
+  test.each(SEEDS)("random walks, seed %i", async (seed) => {
+    const failing: Outcome[] = [];
+    for (let i = 0; i < WALKS; i += 1) {
+      const o = await walk(seed * 100_000 + i, STEPS);
+      if (o.violation !== null) failing.push(o);
+    }
+    expect(await report(failing)).toEqual({ failing: 0, counts: {}, minimal: [] });
+  }, 1_200_000);
+
+  test.each(SEEDS)("a search guided by the states reached, seed %i", async (seed) => {
+    const { failing, states } = await search(seed, ROUNDS, STRIDE);
+    expect(states).toBeGreaterThan(1000);
+    expect(await report(failing)).toEqual({ failing: 0, counts: {}, minimal: [] });
+  }, 1_200_000);
+});
