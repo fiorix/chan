@@ -1408,3 +1408,17 @@ describe("another tab's save while a load reads", () => {
     });
   });
 });
+
+describe("a read refused by a status that is not 404", () => {
+  test("refused 500 in words that say not found: the tab keeps its file, its text and its tokens, and the status line says the reload failed", async () => {
+    resetLayout([heldTab()]);
+    nextRead = { status: 500, error: "permission denied: not found in access policy" };
+    await reloadTabFromDisk(TAB);
+
+    const t = readTab(TAB)!;
+    expect({ ...what(t), notes }).toEqual({
+      ...KEPT,
+      notes: ["Reload of notes/a.md failed: permission denied: not found in access policy. The tab keeps the text it had."],
+    });
+  });
+});

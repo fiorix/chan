@@ -7495,7 +7495,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     converged(f, "from disk!");
   });
 
-  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, another writer's edit heard and written, the server's closed frame, then another program writes the text the mode was entered with and the tab reloads it, then %s: the layout's copy keeps that text and its base, so no save writes the draft's text over it unasked", async (key, end) => {
+  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, another writer's edit heard and written, the server's closed frame, then another program writes the text the mode was entered with and the tab reloads it, confirmed, then %s: the Reload gives both copies that text and its base, so no save writes the draft's older text over it", async (_key, end) => {
     const f = await twoWindows();
     await diskTextChosenInTheMode(f);
     await exclaimedOverTheDisksText(f);
@@ -7515,13 +7515,9 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     const ended = { tab: writer().content, editor: text(f.view), external: writer().externalChange === true };
     await save();
     expect({ reloaded, ended, saved: met(f) }).toEqual({
-      reloaded: { draft: "from disk!", layout: "helloY", saved: "helloY", version: null, epoch: null, mtime: "4000000000" },
-      ended: key === "Escape"
-        ? { tab: "helloY", editor: "helloY", external: false }
-        : { tab: "from disk!", editor: "from disk!", external: true },
-      saved: key === "Escape"
-        ? { dialog: false, tab: "helloY", unsaved: false, server: "from disk!", disk: "helloY", writes: ["helloY"] }
-        : { dialog: true, tab: "from disk!", unsaved: true, server: "from disk!", disk: "helloY", writes: ["from disk!"] },
+      reloaded: { draft: "helloY", layout: "helloY", saved: "helloY", version: null, epoch: null, mtime: "4000000000" },
+      ended: { tab: "helloY", editor: "helloY", external: false },
+      saved: { dialog: false, tab: "helloY", unsaved: false, server: "from disk!", disk: "helloY", writes: ["helloY"] },
     });
   });
 
@@ -8599,6 +8595,31 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
       asked: true, reads: 0, tab: "helloZ", editor: "helloZ",
     });
   });
+
+  test.each(CASES)("%s, Z typed, then Reload from disk of a file another program wrote, confirmed, then %s: the shown copy takes the file's text at once, and the tab keeps it", async (_name, _key, endSession, endMode) => {
+    const f = await twoWindows();
+    enterPaneMode();
+    f.authority.closed = true;
+    await endSession(f);
+    append(f.view, "Z"); await micro();
+    f.authority.disk = "theirs";
+    const mtime = f.authority.touch();
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "theirs",
+      mtime: Number(mtime) / 1e9, mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await micro();
+    const shownAtOnce = drafted().content;
+    endMode();
+    handedTheShownCopy(f.view); await micro();
+    expect({ asked, shownAtOnce, tab: writer().content, saved: writer().saved, mtime: writer().savedMtimeNs ?? null,
+      editor: text(f.view), unsaved: isDirty(writer()) }).toEqual({
+      asked: true, shownAtOnce: "theirs", tab: "theirs", saved: "theirs", mtime, editor: "theirs", unsaved: false,
+    });
+  });
 });
 
 describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
@@ -8652,6 +8673,31 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
     expect({ loads: read.mock.calls.length, probes: probe.mock.calls.length, missing: writer().fileMissing ?? null,
       tab: writer().content, editor: text(f.view) })
       .toEqual({ loads: 0, probes: 1, missing: null, tab: "helloZ", editor: "helloZ" });
+  });
+
+  test("text the server holds unwritten and the session degraded, then Reload from disk confirmed: the reload goes through the resolve route, since the files route would serve the session's text back, and the tab takes the file's", async () => {
+    const f = await setup();
+    await confirmed(f, "Y");
+    f.authority.lose(f.socket); f.socket.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    expect({ state: writer().doc?.state, server: f.authority.text.toString(), disk: f.authority.disk })
+      .toEqual({ state: "degraded", server: "helloY", disk: "hello" });
+    const resolved = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveReload());
+    // A session holds the path: the files route answers with its text.
+    const read = vi.spyOn(api, "readStream").mockImplementation(async () => ({ path: "notes/a.md",
+      content: f.authority.text.toString(), mtime: 1, mtime_ns: f.authority.mtimeNs, authority_version: f.authority.version,
+      authority_epoch: f.authority.epoch, writable: true }) as Awaited<ReturnType<typeof api.readStream>>);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await micro();
+    expect({ asked, resolved: resolved.mock.calls.length, reads: read.mock.calls.length, tab: writer().content })
+      .toEqual({ asked: true, resolved: 1, reads: 0, tab: "hello" });
   });
 });
 

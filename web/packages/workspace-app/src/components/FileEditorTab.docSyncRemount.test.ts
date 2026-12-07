@@ -928,9 +928,18 @@ describe("a session that ends while its push is on the wire, or over a write the
     sock.onclose?.();
   }
 
-  test("Reload from disk over a push lost past the reconnect grace: the reloaded tab carries no mark, and the next session asks nothing", async () => {
-    vi.spyOn(api, "readStream").mockResolvedValue({ path: PATH, content: "hello", mtime: 3, mtime_ns: "3000000000",
+  // The session still holds the tab's saves past the reconnect grace, and
+  // the files route would serve its text: the Reload reads the disk through
+  // the resolve route, which resets the session over the disk's text.
+  test.each([
+    ["landed, and the reload moved the server past it", 2, false],
+    ["did not land, and the server is still at its base", 0, true],
+  ] as const)("Reload from disk over a push lost past the reconnect grace, which %s: the tab takes the disk's text with no mark, the next session asks nothing, and the push stays in doubt only while it can still land", async (_how, version, inDoubt) => {
+    const read = vi.spyOn(api, "readStream").mockResolvedValue({ path: PATH, content: "hello", mtime: 3, mtime_ns: "3000000000",
       writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    const resolved = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+      path: PATH, content: "hello", mtime: 3, mtime_ns: "3000000000", authority_version: version, writable: true,
+    });
     const { tab, target, s0 } = await mountAttachedTab();
     typeAtEnd(editorView(target), "Y");
     await settle();
@@ -946,15 +955,17 @@ describe("a session that ends while its push is on the wire, or over a write the
     if (confirmState.open) resolveConfirm(true);
     await reloading;
     await settle();
-    const reloaded = { content: tab.content, ...marks(tab), sent: tab.lastLivePushText ?? null };
+    const reloaded = { content: tab.content, mark: tab.unresolvedLiveSave === true, unsaved: isDirty(tab),
+      route: resolved.mock.calls.length, reads: read.mock.calls.length };
     const s1 = docSockets.at(-1)!;
     s1.open();
     s1.frame({ type: "hello" });
-    s1.frame(snap("hello", 0));
+    s1.frame(snap("hello", version));
     await settle();
-    expect({ reloaded, choice: tab.doc?.firstAttachChoice === true, state: tab.doc?.state }).toEqual({
-      reloaded: { content: "hello", push: false, mark: false, line: null, unsaved: false, sent: null },
-      choice: false, state: "attached",
+    expect({ reloaded, choice: tab.doc?.firstAttachChoice === true, state: tab.doc?.state, sent: s1.frames("push").length,
+      push: tab.unresolvedLivePush === true }).toEqual({
+      reloaded: { content: "hello", mark: false, unsaved: false, route: 1, reads: 0 },
+      choice: false, state: "attached", sent: 0, push: inDoubt,
     });
   });
 

@@ -24,6 +24,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import {
   beginMissingFileReopen,
   cancelPaneMode,
@@ -1151,5 +1152,44 @@ describe("Overwrite of a refusal by a live session that names its version and no
       ifAbsent: ["1", null], versions: ["3", "3"], after: { open: false, tab: null, current: null },
       file: TYPED, saved: TYPED, dirty: false,
     });
+  });
+});
+
+describe("a resolution of a session's disk conflict that fails", () => {
+  /// A tab that read the file and holds an edit, whose save a live session in
+  /// disk conflict refused: the conflict dialog is open for it.
+  async function refusedInConflict(): Promise<void> {
+    file = { text: "loaded", token: "100" };
+    await loadedTab();
+    readTab(TAB)!.content = "mine";
+    // Another program wrote the file, and the live session holds that as a
+    // disk conflict, which its refusal says.
+    conflictedOnServer = true;
+    file = { text: "on disk", token: "150" };
+    await saveTab(readTab(TAB)!);
+    expect({ open: conflictDialog.open, disk: conflictDialog.diskConflicted }).toEqual({ open: true, disk: true });
+  }
+
+  test.each([
+    [409, "Reload", reloadConflictedTab],
+    [503, "Reload", reloadConflictedTab],
+    [409, "Overwrite", overwriteConflictedTab],
+    [503, "Overwrite", overwriteConflictedTab],
+  ] as const)("answered %i to %s: the question is asked again, and the tab keeps its text", async (status, _choice, choose) => {
+    await refusedInConflict();
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(status, "document session conflict could not be resolved"));
+    await choose();
+    expect({ open: conflictDialog.open, tab: conflictDialog.tabId, disk: conflictDialog.diskConflicted, text: readTab(TAB)!.content })
+      .toEqual({ open: true, tab: TAB, disk: true, text: "mine" });
+  });
+
+  test("Reload answered 404, as where no session holds the path: the tab reads the file", async () => {
+    await refusedInConflict();
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, `not found: ${PATH}`));
+    conflictedOnServer = false;
+    await reloadConflictedTab();
+    const t = readTab(TAB)!;
+    expect({ open: conflictDialog.open, text: t.content, saved: t.saved, token: t.savedMtimeNs })
+      .toEqual({ open: false, text: "on disk", saved: "on disk", token: "150" });
   });
 });

@@ -7135,6 +7135,7 @@ function keepTextOverGoneFile(live: FileTab, verb: string): void {
 /// from disk. The user picked Reload: their unsaved edits go away,
 /// the disk version takes over.
 export async function reloadConflictedTab(): Promise<void> {
+  const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
   const kind = conflictDialog.kind;
   const diskConflicted = conflictDialog.diskConflicted;
@@ -7155,17 +7156,37 @@ export async function reloadConflictedTab(): Promise<void> {
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptDiskResolution(live, response);
     } catch (e) {
+      // No session holds the path (404): the file decides, as for a tab
+      // with no session. Any other refusal resolved nothing, and the
+      // question is asked again.
+      if (e instanceof ApiError && e.status === 404) {
+        await loadWhereNoSessionResolved(tabId, path);
+        return;
+      }
       notify(`Reload failed: ${(e as Error).message}`);
+      askConflictAgain(asked, path);
     }
     return;
   }
   await loadTabContent(found.tab.id, found.tab.path);
 }
 
+/// Open again a conflict's question whose resolution failed: the dialog
+/// closed at the click, and the server still holds the conflict. Only
+/// while the tab is at the path the question was for and no other question
+/// opened meanwhile.
+function askConflictAgain(asked: ConflictEntry, path: string): void {
+  if (conflictDialog.open || asked.tabId === null) return;
+  const live = liveFileTabById(asked.tabId);
+  if (!live || live.path !== path) return;
+  showConflict(asked);
+}
+
 /// Resolve a live-session conflict explicitly, or adopt the
 /// server-reported on-disk mtime as the classic path's next CAS
 /// token. Another external edit still re-prompts.
 export async function overwriteConflictedTab(): Promise<void> {
+  const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
   const kind = conflictDialog.kind;
   const currentMtime = conflictDialog.currentMtime;
@@ -7188,7 +7209,14 @@ export async function overwriteConflictedTab(): Promise<void> {
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptConflictResolution(live, response, "server");
     } catch (e) {
-      notify(reportUncertainOutcome("Overwrite", e, null) ?? `Overwrite failed: ${(e as Error).message}`);
+      const uncertain = reportUncertainOutcome("Overwrite", e, null);
+      notify(uncertain ?? `Overwrite failed: ${(e as Error).message}`);
+      // A refusal resolved nothing, and the server still holds the conflict:
+      // the question is asked again. Not where the overwrite may have been
+      // made (no answer in time), nor where no session holds the path
+      // (404): there is no server text to overwrite with, and the tab's next
+      // save meets the file.
+      if (uncertain === null && !(e instanceof ApiError && e.status === 404)) askConflictAgain(asked, path);
     }
     return;
   }
@@ -7902,7 +7930,11 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
 }
 
 export function isMissingFileError(e: unknown): boolean {
-  if (e instanceof ApiError && e.status === 404) return true;
+  // An answer with a status says by it: a refusal whose words happen to say
+  // "not found" (an access policy's, say) is not a missing file. Only an
+  // error that came in a stream's frame (status 0) or with no answer is
+  // read by its words.
+  if (e instanceof ApiError && e.status !== 0) return e.status === 404;
   if (e instanceof DraftGoneError) return true;
   const msg = String((e as Error | null)?.message ?? e).toLowerCase();
   return (
@@ -10336,25 +10368,43 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   // whose text the layout's copy may lack and which a session that ended no
   // longer reports; the load replaces the layout's.
   if (holdsUnsavedText(t) || shownCopyHoldsUnsavedText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
+    const throughSession = sessionReloads(t);
     const ok = await uiConfirm({
       title: "Reload from disk?",
-      message: isDocAttached(t) || t.diskConflicted
+      message: throughSession
         ? DOC_DISK_CONFLICT_BODY
         : "Unsaved changes in this tab will be replaced by the file on disk.",
-      confirmLabel: isDocAttached(t) || t.diskConflicted ? "Use disk text (replace everyone's live edits)" : "Reload",
+      confirmLabel: throughSession ? "Use disk text (replace everyone's live edits)" : "Reload",
       destructive: true,
     });
     if (!ok) return;
     // The question took a turn or more: a move may have replaced the tab.
-    const live = liveFileTabById(tabId);
-    if (!live) return;
-    t = live;
+    const asked = liveFileTabById(tabId);
+    if (!asked) return;
+    t = asked;
   }
-  if (isDocAttached(t) || t.diskConflicted) {
+  const generation = bufferGeneration(tabId);
+  await takeDiskText(t);
+  mirrorReloadToShownCopy(tabId, generation);
+}
+
+/// Whether a Reload from disk of `t` goes through the resolve route: a live
+/// session holds the tab (attached, holding its saves in any state but
+/// stopped, degraded past its reconnect grace included) or holds a disk
+/// conflict over it. Such a session serves its own text to the files
+/// route's read, so only the resolve route reads the disk.
+function sessionReloads(t: FileTab): boolean {
+  return isDocAttached(t) || t.diskConflicted === true || docSavePausedQueries.some((q) => q(t.id));
+}
+
+/// The Reload itself, the person having chosen the file's text: through the
+/// resolve route where a session holds the tab, by a load otherwise.
+async function takeDiskText(t: FileTab): Promise<void> {
+  if (sessionReloads(t)) {
     const path = t.path;
     try {
       const response = await api.resolveSessionConflict(path, "reload");
-      const live = liveFileTabById(tabId);
+      const live = liveFileTabById(t.id);
       if (live && live.path === path) adoptDiskResolution(live, response);
       return;
     } catch (e) {
@@ -10372,6 +10422,26 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
     }
   }
   await loadTabContent(t.id, t.path);
+}
+
+/// Give Hybrid Nav's shown copy of `tabId` the buffer a Reload from disk put
+/// on the layout's copy: the person chose the file's text over the text the
+/// shown copy held, and the shown copy is what they see and what a commit
+/// keeps. `before` counts the buffer's replacements before the Reload, so a
+/// Reload that replaced nothing (a read that failed, an answer that met no
+/// file) leaves the shown copy as it is.
+function mirrorReloadToShownCopy(tabId: string, before: number): void {
+  if (!paneMode.active || bufferGeneration(tabId) === before) return;
+  const live = liveFileTabById(tabId);
+  const shown = shownFileTabById(tabId);
+  if (!live || !shown || shown === live) return;
+  for (const field of [...PANE_MODE_BUFFER_FIELDS, ...PANE_MODE_MARK_FIELDS]) {
+    (shown as Record<string, unknown>)[field] = live[field];
+  }
+  shown.externalChange = live.externalChange;
+  shown.fileMissing = live.fileMissing;
+  shown.diskConflicted = live.diskConflicted;
+  shown.error = live.error;
 }
 
 /// A Reload whose resolve route found no session to resolve (404): the
