@@ -107,7 +107,8 @@ let tokenless = false;
 /// file was removed, or one built again from a record, never written since).
 /// Its reads and refusals name the version and that time, and it judges a
 /// write as chan-server's session path does. `file` stands for its text,
-/// unless `text` holds text it took and could not write to the file.
+/// with its line ends LF as every text enters a session, unless `text`
+/// holds text it took and could not write to the file.
 /// `conflict` is a file the session holds as a disk conflict: its reads say
 /// so, and it refuses every write, naming that file's time.
 let session: { version: number; epoch: string; token: string | null; text?: string; conflict?: ServedFile } | null = null;
@@ -156,12 +157,18 @@ function refusal(): Response {
   });
 }
 
+/// The text the live session holds: what it took and could not write, or
+/// the file's text with its line ends LF.
+function heldText(held: NonNullable<typeof session>): string | null {
+  return held.text ?? (file === null ? null : lf(file.text));
+}
+
 function read(stream: boolean): Response {
   if (file === null) return json(404, { error: `not found: ${PATH}` });
   const mtimeNs = tokenless ? null : session !== null ? session.token : file.token;
   const mtime = mtimeNs === null ? null : 1;
   const authority = session === null ? {} : { authority_version: session.version, authority_epoch: session.epoch };
-  const content = session?.text ?? file.text;
+  const content = session === null ? file.text : heldText(session) ?? file.text;
   // A live session in conflict with the disk says so on its reads.
   const conflicted = conflictedOnServer || session?.conflict !== undefined;
   const fields = { mtime, mtime_ns: mtimeNs, writable: true, disk_conflicted: conflicted, ...authority };
@@ -174,11 +181,14 @@ function read(stream: boolean): Response {
   return new Response(frames.map((f) => JSON.stringify(f) + "\n").join(""), { status: 200 });
 }
 
-/// A write the live session takes, in chan-server's order: a body equal to
-/// its text is taken; create-only is the conflict, since a session holds the
-/// path; a named base hash needs a version and then decides; another
-/// object's id is the conflict; a write that names no version misses its
-/// precondition, and one that names another version is the conflict. Then
+/// A write the live session takes, in chan-server's order. The body enters
+/// with its line ends LF, as every text enters a session, so a body that
+/// spells the session's lines with CRLF is its text, and one taken is
+/// written with LF line ends. A body equal to its text is taken;
+/// create-only is the conflict, since a session holds the path; a named
+/// base hash needs a version and then decides; another object's id is the
+/// conflict; a write that names no version misses its precondition, and
+/// one that names another version is the conflict. Then
 /// the file time: a session that holds one asks a write for it, and a
 /// session that holds none has none for a write to name, so a write that
 /// names a time is the conflict, one that names this object is judged by its
@@ -210,14 +220,15 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     disk_conflicted: true,
   });
   if (held.conflict !== undefined) return diskConflict(held.conflict);
-  const text = held.text ?? file?.text ?? null;
+  const text = heldText(held);
+  const body = lf(put.body);
   // chan-server takes an equal or a base-hash write into such a session and
   // its flush then meets the file: not modeled here, so a test that sends
   // one fails loudly instead of meeting a made-up answer.
-  if (unfolded !== null && put.ifAbsent === null && (put.base !== null || put.body === text || held.token !== null)) {
+  if (unfolded !== null && put.ifAbsent === null && (put.base !== null || body === text || held.token !== null)) {
     throw new Error("the fake does not model this write over a file the session has not met");
   }
-  if (text !== null && put.body === text) return answer();
+  if (text !== null && body === text) return answer();
   const refuse = (status = 409) => json(status, {
     error: "file changed on disk since it was read",
     code: "write_conflict",
@@ -247,7 +258,7 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
   held.version += 1;
   if (unflushedNextPut) {
     unflushedNextPut = false;
-    held.text = put.body;
+    held.text = body;
     return json(503, {
       error: "doc session accepted the write but the disk flush failed; retry",
       code: "write_unflushed",
@@ -255,7 +266,7 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
       authority_epoch: held.epoch,
     });
   }
-  file = { text: put.body, token: String(Number(file?.token ?? "0") + 1) };
+  file = { text: body, token: String(Number(file?.token ?? "0") + 1) };
   held.token = file.token;
   delete held.text;
   return answer();
@@ -302,7 +313,7 @@ function resolve(action: string): Response {
   }
   if (action !== "overwrite") throw new Error(`the fake does not model a resolution's ${action}`);
   if (held.conflict === undefined) return json(409, { error: "document session conflict could not be resolved" });
-  const text = held.text ?? file?.text ?? "";
+  const text = heldText(held) ?? "";
   file = { text, token: String(Number(held.conflict.token) + 1) };
   held.token = file.token;
   delete held.conflict;
@@ -1693,6 +1704,46 @@ describe("a write a session that holds no file time judges by its version, over 
         asked: { open: true, tab: TAB, current: null, version: 3, epoch: "object-1", disk: false, requests: ["resolve reload", "read"],
           content: TYPED, unsaved: true },
       });
+  });
+});
+
+describe("a tab whose text has CRLF line ends saves into a live session", () => {
+  test("read from a CRLF file before a session held the path: its unchanged save is the session's text, taken at its version; a changed save lands with LF line ends; an unchanged save again is taken at that version; and the next changed save names a base the session takes; nothing is asked and no text is lost", async () => {
+    file = { text: "a\r\nb\r\n", token: "100" };
+    const t = await loadedTab();
+    const read = { content: t.content, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null };
+    // Another window's session takes the path: the file's text with its line
+    // ends LF, at the file's time.
+    session = { version: 0, epoch: "object-1", token: "100" };
+    const saves: { file: string | null; version: number | null; asked: boolean; unsaved: boolean }[] = [];
+    for (const typed of [null, "a\r\nb\r\nc\r\n", null, "a\r\nb\r\nc\r\nd\r\n"]) {
+      if (typed !== null) readTab(TAB)!.content = typed;
+      await saveTab(readTab(TAB)!);
+      const now = readTab(TAB)!;
+      saves.push({ file: file?.text ?? null, version: now.authorityVersion ?? null, asked: conflictDialog.open,
+        unsaved: isDirty(now) });
+    }
+
+    expect({ read, saves, sent: puts.map((p) => ({ token: p.token, base: p.base })), versions, epochs,
+      session: session?.version ?? null, tab: readTab(TAB)!.content }).toEqual({
+      read: { content: "a\r\nb\r\n", token: "100", version: null },
+      saves: [
+        { file: "a\r\nb\r\n", version: 0, asked: false, unsaved: false },
+        { file: "a\nb\nc\n", version: 1, asked: false, unsaved: false },
+        { file: "a\nb\nc\n", version: 1, asked: false, unsaved: false },
+        { file: "a\nb\nc\nd\n", version: 2, asked: false, unsaved: false },
+      ],
+      sent: [
+        { token: "100", base: sha256("a\nb\n") },
+        { token: "100", base: sha256("a\nb\n") },
+        { token: "101", base: sha256("a\nb\nc\n") },
+        { token: "101", base: sha256("a\nb\nc\n") },
+      ],
+      versions: [null, "0", "1", "1"],
+      epochs: [null, "object-1", "object-1", "object-1"],
+      session: 2,
+      tab: "a\r\nb\r\nc\r\nd\r\n",
+    });
   });
 });
 
