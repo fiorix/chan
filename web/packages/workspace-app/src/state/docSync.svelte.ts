@@ -972,6 +972,11 @@ export class DocSession {
   /// has not written.
   private lastWordSaysWritten(): boolean {
     if (!this.haveSnapshot) return false;
+    // A server that names no file time for its text holds no file: a session
+    // whose file went says it is clean with nothing written, in the snapshot
+    // or flush an attach's answer opens with, before the `removed` it says
+    // again after that answer.
+    if (this.shadowMtimeNs === null) return false;
     if (this.savedTextInDoubt || this.firstAttachChoice) return false;
     if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
     if (this.serverDirty || this.flushError !== null || this.shadowConflicted) return false;
@@ -2753,10 +2758,12 @@ export class DocSession {
     if (!this.firstAttachChoice) return;
     this.firstAttachChoice = false;
     this.answerTimedOut = false;
+    // A write error the server reported while the choice was open stands
+    // past it, and is the line from here.
     if (this.tab.saveError === FIRST_ATTACH_CHOICE_REASON ||
         this.tab.saveError === FIRST_ATTACH_RECONNECT_REASON ||
         this.tab.saveError === FIRST_ATTACH_WAIT_REASON) {
-      this.tab.saveError = null;
+      this.tab.saveError = this.flushError;
     }
     clearFirstAttachConflict(this.tabId);
     this.mirror();
@@ -2863,7 +2870,11 @@ export class DocSession {
       // reason: the session stays attached and keeps it.
       this.flushError = `${WRITE_ERROR_PREFIX}${f.error})`;
       if (f.dirty) this.serverDirty = true;
-      withholdLiveSave(this.tab, this.flushError);
+      // An open choice keeps its line, as the server writes nothing of the
+      // tab's text until the person chooses (an attach's answer says a
+      // standing error again right after the snapshot that opened it); the
+      // error is the line once the choice ends (`endFirstAttachChoice`).
+      withholdLiveSave(this.tab, this.firstAttachChoice ? this.tab.saveError ?? this.flushError : this.flushError);
       this.settleFlushWaiters("write-error");
       return;
     }
@@ -2877,6 +2888,11 @@ export class DocSession {
       // from.
       this.renameShadow();
       this.noteDiskStat(f.mtime_ns, f.size);
+    } else if (!f.dirty) {
+      // chan-server leaves the time out where it holds none: a clean word
+      // with no file time is a session whose file went (`removed` follows,
+      // said again after an attach's answer), which writes nothing.
+      this.shadowMtimeNs = null;
     }
     this.endMarkWhereWritten();
     this.checkFlushWaiters();

@@ -108,6 +108,13 @@ class Authority {
   /// Why the session's writes to disk fail, while they do. chan-server says
   /// each failed write to every attachment, the first included.
   failing: string | null = null;
+  /// The last write that failed, which chan-server keeps until its text is
+  /// written and says again to every attach, after its answer.
+  lastFlushError: string | null = null;
+  /// The file is gone and the session let go of it (chan-server's Removed):
+  /// it names no file time, says it again to every attach after its answer,
+  /// and takes no write.
+  gone = false;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -139,12 +146,23 @@ class Authority {
     if (this.unflushed()) throw new Error("a session that holds unwritten text does not send removed");
     socket.inbound.push({ type: "removed" });
   }
-  private unflushed() { return this.dirty || this.disk !== this.text.toString(); }
+  private unflushed() { return !this.gone && (this.dirty || this.disk !== this.text.toString()); }
   private versioned(frame: Frame): Frame { return this.names ? { ...frame, epoch: this.epoch } : frame; }
   snapshot(): Frame {
     return this.versioned({ type: "snapshot", path: "notes/a.md", version: this.version,
       doc: this.text.toString(), dirty: this.unflushed(), conflicted: this.conflicted,
-      mtime_ns: this.mtimeNs, size: this.disk.length, cursors: [] });
+      mtime_ns: this.gone ? null : this.mtimeNs, size: this.disk.length, cursors: [] });
+  }
+  /// The flush frame of an answer, which names no file time where the
+  /// session holds none.
+  private answerFlush(): Frame {
+    return this.gone ? { type: "flush", dirty: false } : { type: "flush", dirty: this.unflushed(), mtime_ns: this.mtimeNs };
+  }
+  /// What chan-server says again to every attach after its answer: a write
+  /// that failed and has not been written since, then a file that is gone.
+  private restate(socket: Socket) {
+    if (this.lastFlushError !== null) socket.inbound.push({ type: "flush", dirty: true, error: this.lastFlushError });
+    if (this.gone) socket.inbound.push({ type: "removed" });
   }
   /// The upgrade and its hello, which the server sends before it attaches.
   open(socket: Socket) {
@@ -167,9 +185,9 @@ class Authority {
       if (version < this.version || named !== null) {
         socket.inbound.push(this.versioned({ type: "updates", version, updates: this.log.slice(version - logBase) }));
       }
-      socket.inbound.push({ type: "conflict", active: this.conflicted },
-        { type: "flush", dirty: this.unflushed(), mtime_ns: this.mtimeNs });
+      socket.inbound.push({ type: "conflict", active: this.conflicted }, this.answerFlush());
     }
+    this.restate(socket);
     this.attachments.add(socket);
   }
   attach(socket: Socket) {
@@ -220,10 +238,12 @@ class Authority {
   flush() {
     if (!this.unflushed() || this.conflicted) return;
     if (this.failing !== null) {
+      this.lastFlushError = this.failing;
       this.broadcast({ type: "flush", dirty: true, error: this.failing });
       return;
     }
     this.dirty = false;
+    this.lastFlushError = null;
     this.disk = this.text.toString();
     this.broadcast({ type: "flush", dirty: false, mtime_ns: this.touch(), size: this.disk.length });
   }
@@ -318,12 +338,33 @@ class Authority {
       this.version += 1;
     }
     this.dirty = false;
+    this.lastFlushError = null;
     if (this.conflicted) this.conflict(false);
     this.broadcast(changed ? { type: "flush", dirty: false, mtime_ns: this.mtimeNs, size: taken.length } : this.snapshot());
     for (const socket of this.attachments) await socket.drain();
     return { path: "notes/a.md", content: taken, mtime: Number(this.mtimeNs) / 1e9, mtime_ns: this.mtimeNs,
       authority_version: this.version,
       authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
+  }
+  /// The resolve route's "reload" over a file another program deleted, as
+  /// chan-server's `reload_locked` makes it: the conflict ends, the session
+  /// lets go of the file and of its text's record and says `removed` to
+  /// every attachment. The answer is `answer`: a 200 that carries the text
+  /// let go and names no file time (as at the candidate), or the 404 the GET
+  /// gives a removed session.
+  async resolveReloadGone(answer: "named no time" | "404") {
+    if (this.conflicted) {
+      this.conflicted = false;
+      this.broadcast({ type: "conflict", active: false });
+    }
+    this.gone = true;
+    this.dirty = false;
+    this.lastFlushError = null;
+    this.broadcast({ type: "removed" });
+    for (const socket of this.attachments) await socket.drain();
+    if (answer === "404") throw new ApiError(404, "not found: notes/a.md");
+    return { path: "notes/a.md", content: this.text.toString(), mtime: null, mtime_ns: null,
+      authority_version: this.version, authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
   }
   /// The resolve route's "overwrite", as chan-server's `overwrite_conflict`
   /// makes it: the conflict ends, then the server writes its text over the
@@ -514,8 +555,9 @@ beforeEach(() => {
   localStorage.setItem("chan.docsync", "1");
   setSocketFactory(url => new Socket(url) as unknown as WebSocket);
   vi.spyOn(api, "write").mockImplementation(async (_path, content, mtimeNs, mtime, version, _loaded, epoch) => {
-    if (server !== null && !server.closed) return server.http(content, version ?? null, epoch ?? null, mtimeNs ?? null, mtime ?? null);
-    // No session holds the path: the route writes the file itself.
+    if (server !== null && !server.closed && !server.gone) return server.http(content, version ?? null, epoch ?? null, mtimeNs ?? null, mtime ?? null);
+    // No session holds the path, or the one that does let its file go: the
+    // route writes the file itself.
     if (server !== null) return server.diskWrite(content, mtimeNs ?? null, mtime ?? null);
     writes.push(content);
     return { mtime: 2, mtime_ns: "2000000000" };
@@ -2837,6 +2879,7 @@ describe("the unsaved mark ends only where the text is known written, the person
     f.authority.lose(f.socket);
     f.socket.drop();
     f.authority.failing = null;
+    f.authority.lastFlushError = null;
     f.authority.text = Text.of(["Phello"]);
     f.authority.disk = "Phello";
     f.authority.dirty = false;
@@ -8676,6 +8719,69 @@ describe("an unedited CRLF file", () => {
     await closing;
     expect({ attached, asked, open: readTab("writer") !== undefined, writes }).toEqual({
       attached: { unsaved: false, tab: "a\nb", saved: "a\nb", pushes: 0 }, asked: false, open: false, writes: [],
+    });
+  });
+});
+
+describe("what a session's attach answer says again after it", () => {
+  test("the tab's own edit meets a session that holds another writer's text and a write that failed: the choice's line stays over the error said again, and Use server text leaves that error as the line", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello mine", saved: "hello" })]);
+    const authority = new Authority("hello");
+    authority.take("hello theirs");
+    authority.failing = "No space left on device";
+    authority.flush();
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    mount(writer(), session);
+    await micro();
+    authority.attach(socket);
+    const answer = socket.inbound.map(frame => frame.type);
+    await socket.drain();
+    const asked = { choice: session.firstAttachChoicePending(), line: writer().saveError ?? null };
+    session.chooseFirstAttach("reload");
+    await micro();
+    expect({ answer, asked, chosen: { tab: writer().content, line: writer().saveError ?? null, unsaved: isDirty(writer()) } })
+      .toEqual({
+        answer: ["hello", "snapshot", "flush"],
+        asked: { choice: true, line: SENTENCES.choosing },
+        chosen: { tab: "hello theirs", line: "the server could not write it (No space left on device)", unsaved: true },
+      });
+  });
+
+  test.each(["a resume of the same session", "a new session's snapshot"] as const)("Y taken and not written, the tab marked unsaved and its socket lost, then the file deleted and the session made to let it go, then %s: its clean word before the removed said again ends nothing, and the tab keeps Y unsaved and missing its file", async (how) => {
+    const f = await twoWindows();
+    await confirmed(f, "Y");
+    // The server says it could not write Y, which marks the tab.
+    f.socket.inbound.push({ type: "flush", dirty: true, error: "No space left on device" });
+    await f.socket.drain();
+    f.authority.lose(f.socket); f.socket.drop();
+    const held = { mark: writer().unresolvedLiveSave === true, writes: [...writes] };
+    // Another program deleted the file, and another window took the disk's side.
+    f.authority.conflict(true);
+    await f.observerSocket.drain();
+    await f.authority.resolveReloadGone("404").catch(() => {});
+    await f.observerSocket.drain();
+    if (how === "a new session's snapshot") {
+      releaseDocSession("writer", { immediate: true });
+      acquireDocSession(writer());
+      await micro();
+    } else {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    const next = last();
+    const query = next.query("version") === null ? "snapshot" : "resume";
+    f.authority.attach(next);
+    const answer = next.inbound.map(frame => frame.type);
+    await next.drain();
+    expect({ held, query, answer, missing: writer().fileMissing !== null, mark: writer().unresolvedLiveSave === true,
+      tab: writer().content, unsaved: isDirty(writer()) }).toEqual({
+      held: { mark: true, writes: [] },
+      query: how === "a resume of the same session" ? "resume" : "snapshot",
+      answer: how === "a resume of the same session"
+        ? ["hello", "updates", "conflict", "flush", "removed"]
+        : ["hello", "snapshot", "removed"],
+      missing: true, mark: true, tab: "helloY", unsaved: true,
     });
   });
 });
