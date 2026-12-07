@@ -1,6 +1,6 @@
 # A classic save whose answer was lost can land after the page's later requests
 
-Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); not landed.
+Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); built in part into the v0.138.0 text-safety candidate, which is in its second review, and that part lands with it. The writer ids this item specifies are not built: on 2026-12-06 the owner set the harmonised editing design as the plan, which stops this item's design and carries its open cases in v0.139.0 items. What lands, what does not and where it goes are at the end of this item.
 
 ## What is there now
 
@@ -36,3 +36,21 @@ A classic write lands at most once. It cannot land behind a later request to its
 5. Concurrent duplicates make one decision; a lower-numbered write paused before its commit while a directory move raises the floor is refused; two moves over the same two paths in opposite order do not deadlock.
 6. A reload retires the previous writer and its late request is refused; two prefixes on one origin keep their records apart; an older page and an older server behave as before.
 7. A page's writer is retired, its target is then moved by a newer writer (another page's, or this page's after it minted again), and the retired writer's delayed write meets `writer-unknown`: nothing is sent again, the source is not recreated and the page asks; a delayed write whose target a read finds unchanged is sent once under the new writer and lands once.
+
+## What v0.138.0 closes
+
+Read in the text-safety candidate at `75d8cc3458c00964f9228328643d5e808d55b766`; the rules as built are stated in `crates/chan-server/design.md` ("A classic write is safe to repeat and cannot land behind the live path").
+
+- **The "Without a writer" bullet.** A changed classic write that arrived at or before a snapshot-serving attach is refused, whatever object, version or base hash it names (`crates/chan-server/src/doc_sessions/mod.rs:DocSession::http_replace_refusal:1800-1865`, the fence set in `DocRegistry::register_attach:3402-3478`). A disk-path write and a first attach hold the path's lock, so a write whose body was still arriving at a first attach is in that attach's snapshot or never lands (`crates/chan-server/src/routes/files.rs:write_streamed_text:3118-3250`).
+- **A repeated write is answered from the present.** On the disk path a body the file already holds is a 200 that writes nothing, ahead of every precondition, so a retried save whose first copy landed succeeds; a create-only write a live session takes is the write conflict unless its body is the session's text.
+- **An applied write whose flush failed is retried to its end.** It answers 503 `write_unflushed` naming the version the session holds its text at, and the page's retry of the same text is equal and taken (`crates/chan-server/src/routes/files.rs:session_write_flush_response:3825-3854`). That is acceptance 3's last case.
+- **An answer for a path the tab left installs nothing.** A save's accepted answer is the tab's only while the tab is at the path the save wrote (`web/packages/workspace-app/src/state/tabs.svelte.ts:performSaveOnce:7580-7858`).
+
+## What v0.138.0 does not close
+
+- **A write that arrives after the first attach doubles.** A classic write sent before a tab's first attach that reaches the server after it is applied, and the page's push of the same edit lands too (`crates/chan-server/src/routes/files.rs:known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit:13014`, ignored). A tab that never writes whole text beside its pushes closes it: [a classic save that lands after a tab's first attach doubles its edit](../v0.139.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md).
+- **A base hash takes text that came back to its base.** A delayed write whose base hash equals the file's text is taken whatever version it names, so acceptance 1 does not hold. Once a version never repeats inside one document, a write is judged by the document's id and version: [a lost answer to a live push is settled by inference](../v0.139.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md).
+- **A request sent before a move can land after it.** Nothing orders a page's requests against its own later move, so a tokenless create-only write that arrives after a move recreates the source it moved away. The move as one transaction is [a renamed file's editor compares versions of two different documents](../v0.139.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md).
+- **Writer ids and their table are not built** and are not planned: the plan numbers each client's updates and keeps a receipt per client instead, in the settlement item above.
+
+At the v0.138.0 GA this item closes with what shipped; its open cases are the v0.139.0 items linked above.

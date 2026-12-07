@@ -1,6 +1,6 @@
 # An ordinary save while live saving is degraded can double an edit
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; built, in review on branch `v0138/docs-degradedsave`.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; built on branch `v0138/docs-degradedsave` with its browser check `scripts/e2e/browser-smoke/checks/69-doc-held-save.mjs`; that branch's review ended in the review of the v0.138.0 text-safety candidate, which holds it and is in its second review, and it lands with the candidate. The check has not run against the candidate's server. What it closes and what it leaves are at the end of this item.
 
 ## What is there now
 
@@ -24,3 +24,15 @@ An ordinary save during a reachable live-channel degradation applies each edit o
 2. Type `Z` during the PUT, then settle it: the accepted body is `helloY`, the final text is `helloYZ`, and only `Z` is sent after reconciliation.
 3. Cover peer edits before and after PUT, another writer's `$http`, equal-body success with no echo, 409 refusal, accepted authority write followed by 503 flush failure, lost response, socket loss, snapshot before response, remount, and save-time text transformation.
 4. A mutation that removes the pre-dispatch fence or treats every `$http` as this tab's write fails; a suppressed-PUT shape instead proves zero PUTs while the socket can still echo and proves eventual save or a clear paused state.
+
+## What v0.138.0 closes
+
+Read in the text-safety candidate at `75d8cc3458c00964f9228328643d5e808d55b766`; the rules as built are stated in `web/packages/workspace-app/src/editor/design.md` (from "A document session is the tab's one writer").
+
+The candidate takes the boundaries' second shape: a document session is the tab's one writer until it stops for good, and no classic write of the tab's text is sent meanwhile, whatever the session's status and its socket's state, by autosave, an explicit save, a close's save or the conflict dialog's Overwrite. Every classic write passes one gate that asks the session (`web/packages/workspace-app/src/state/tabs.svelte.ts:isDocSavePaused:7505-7509`, `web/packages/workspace-app/src/state/docSync.svelte.ts:DocSession::ownsSaves:761-763`). A save asks the session to confirm every local edit and waits for the server's flush (`DocSession::flush:840-856`); every other ending holds the save, with its reason on the save line and the unsaved mark on the tab, which ends only through `web/packages/workspace-app/src/state/tabs.svelte.ts:endUnsavedMark:7352-7361`. So no `$http` copy of the tab's own text reaches it beside its pending edit: acceptances 1 and 2 hold because no such write is sent, and acceptance 4 holds in its suppressed-write form, zero classic writes while a session holds the save and a held state the save line names. A session that stops for good hands a waiting save to the classic path in the same call.
+
+## What v0.138.0 does not close
+
+- **No HTTP path while the channel is down.** While the live channel cannot complete a save and the session has not stopped for good, the tab does not write the file, even where a plain HTTP request would get through; it says so and keeps the text. A push over HTTP is [a lost answer to a live push is settled by inference](../v0.139.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md), and a replica that never writes whole text is [a tab's unconfirmed edits live in an editor mount and are rebuilt from text](../v0.139.0/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md).
+- **A push in doubt at a session's end holds the saves.** The tab keeps its text and its mark and writes nothing until a session takes it again and judges the push.
+- **Saved means acknowledged, not durable.** A session that ends over text the server took and has not written leaves the tab reading saved, and a crash before the record loses an acknowledged edit: [a live push is acknowledged before its text is durable](../v0.139.0/a-live-push-is-acknowledged-before-its-text-is-durable.md).

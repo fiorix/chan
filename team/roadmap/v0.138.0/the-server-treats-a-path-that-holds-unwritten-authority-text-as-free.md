@@ -1,6 +1,6 @@
 # The server treats a path that holds unwritten authority text as free
 
-Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); not landed.
+Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); built into the v0.138.0 text-safety candidate, which is in its second review, and lands with it. What it closes and what it leaves are at the end of this item.
 
 ## What is there now
 
@@ -49,3 +49,36 @@ A path whose newest text exists only in a server session or its recovery record 
 7. A classic write that names a version and arrives before a first attach that served that version is refused; a save made after the tab left live editing at that version is not.
 8. A resume across a deletion ends with `removed`; a read of a removed session's path serves the disk or answers 404.
 9. Each rule has a test shown red with the rule removed, and a restart is exercised over the same workspace with a fresh registry.
+
+## What v0.138.0 closes
+
+Read in the text-safety candidate at `75d8cc3458c00964f9228328643d5e808d55b766`. The rules as built are stated in `crates/chan-server/design.md` ("Documents, drawings and files") and `crates/chan-workspace/design.md`. The candidate meets the contract and its nine acceptance checks:
+
+- **Records are live state.** Every open of a workspace loads the records a previous process left before the workspace serves a request (`crates/chan-server/src/routes/metadata.rs:load_editor_recoveries:1691-1693`, `crates/chan-server/src/doc_sessions/mod.rs:DocRegistry::load_recoveries_with:3326-3376`, `crates/chan-server/src/scene_sessions/mod.rs:SceneRegistry::load_recoveries_with:2184-2232`). A load merges an outside edit as the live path does, a record whose file is gone becomes a `recovered-` draft, a record the reader cannot use is moved to `unusable/` (`crates/chan-server/src/doc_sessions/recovery.rs:set_aside:673-680`), and both are warnings on `GET /api/workspace` (`crates/chan-server/src/doc_sessions/mod.rs:DocRegistry::recovery_notices_on_disk:3154-3160`).
+- **Records leave only with their text.** Every change of a session's state sets `recovery_pending` under its state lock (`crates/chan-server/src/doc_sessions/mod.rs:DocState::set_session_state:901-904`), and the record is captured, then written or removed, under the session's record lock (`DocSession::record_capture:1304-1344`, `crates/chan-server/src/doc_sessions/recovery.rs:remove:763-771`). The store lists and removes records (`crates/chan-workspace/src/sidecar_store.rs:SidecarStore::list:265-277`, `SidecarStore::remove:321-354`).
+- **A removal keeps text first.** A reset, an import, a turn-off and a forget hold the editors (`crates/chan-server/src/routes/metadata.rs:HoldClaim:1536`) and refuse over text that reached neither its file nor its record, naming the paths (`unwritten_text_refusal:598-608`); a reset and a forget refuse over drafts too. `close_all` keeps such a session open with its attachments (`crates/chan-server/src/doc_sessions/mod.rs:DocRegistry::close_all:3559-3567`).
+- **The server says what it knows.** A failed flush fans from the first failure and is restated after an attach's answer (`crates/chan-server/src/doc_sessions/mod.rs:DocSession::note_flush_failure:2602-2607`); a classic write a session took whose flush failed answers 503 `write_unflushed` naming the version it took (`crates/chan-server/src/routes/files.rs:session_write_flush_response:3825-3854`).
+- **Every record fits.** A record is serialized under twelve times the write budget plus 64 KiB, never over 50 MiB (`crates/chan-server/src/doc_sessions/recovery.rs:record_budget:62-67`), and an attach whose record cannot fit is refused with `doc-too-large` (`crates/chan-server/src/routes/doc.rs:doc_ws:304-464`).
+- **Classic writes are safe to repeat.** An equal body is a 200 that writes nothing, `if_absent` makes a write create-only, and `base_sha256` decides alone (`crates/chan-server/src/routes/files.rs:WriteFileQuery:2140-2179`, `write_streamed_text:3118-3250`, `crates/chan-server/src/self_writes.rs:check_write_preconditions_based:209-267`).
+- **One decision per path.** A first attach and a disk-path write hold the path's lock (`crates/chan-server/src/path_locks.rs:PathLocks:52-97`); the write streams into a temporary, commits under the lock and publishes only into the folder it judged (`crates/chan-workspace/src/fs_ops.rs:StagedStream::commit_in:1696-1723`).
+- **Removed sessions say so.** A read of a removed session's path goes to the disk, and a reload that leaves its session removed answers as that read does (`crates/chan-server/src/routes/files.rs:api_read_file:1547-1638`, `disk_read_response:1644-1696`); an attach to a removed session hears `removed` after its catch-up.
+- **A late write cannot land under a first attach.** Each document session keeps the instant of its last snapshot-serving attach (`snapshot_fence`, `crates/chan-server/src/doc_sessions/mod.rs:DocRegistry::register_attach:3402-3478`), and a changed classic write that arrived at or before it is refused at both looks of the write (`DocSession::http_replace_refusal:1800-1865`).
+- **Sockets do not pin the workspace.** A document socket drops the workspace once its attach is answered (`crates/chan-server/src/routes/doc.rs:doc_ws:304-464`), so an open tab does not hold a reset or an import.
+
+Each rule has a test in `doc_sessions`, `scene_sessions` or `routes::files::text_safety_tests` that the candidate's mutation runs showed red with the rule removed. None of it has run against a real server, a browser or a page one release behind for this record.
+
+## What v0.138.0 does not close
+
+Three cases the rows around this one own are pinned at the tip by ignored tests that state what should happen:
+
+- A push acknowledged before its record is written is lost by a crash in between, and the page showed it saved (`crates/chan-server/src/doc_sessions/mod.rs:known_defect_a_push_acknowledged_before_its_recovery_record_is_lost_by_a_crash:10115`). It is [a live push is acknowledged before its text is durable](../v0.139.0/a-live-push-is-acknowledged-before-its-text-is-durable.md), in v0.139.0.
+- A classic write sent before a tab's first attach that reaches the server after it is applied, and the page's push of the same edit lands too: the fence refuses only a write that arrived before the attach (`crates/chan-server/src/routes/files.rs:known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit:13014`). It is [a classic save that lands after a tab's first attach doubles its edit](../v0.139.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md).
+- A move within the flush delay leaves the confirmed edit at the old path (`crates/chan-server/src/routes/files.rs:known_defect_a_move_within_the_flush_delay_leaves_a_confirmed_edit_at_the_old_path:13291`). It is [a renamed file's editor compares versions of two different documents](../v0.139.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md).
+
+The limits `crates/chan-server/design.md` states, which this release keeps:
+
+- **A file whose size overstates its content does not load.** A kernel attribute file (sysfs reports 4096) and possibly a file on a network or FUSE mount with a stale cached size read short and end in the error, and a save that names a base hash for such a file is refused.
+- **A v0.137 CLI that asks no host deletes as v0.137 did.** With no host running, with the workspace off and no devserver of its library to ask, or with a path that names no stored row, it unregisters the workspace and deletes its metadata directory, records and drafts with it.
+- **A forced exit on Windows loses unstated.** On Windows a drain held past the HTTP grace by a plain request exits the process before the tenants' shutdown, so no page is told what became of its text and the shutdown writes no record: text in neither its file nor a record is lost as at a crash.
+- **A root that stops answering holds the editors.** No cancellation reaches the editors' hold, so a turn-off does not get past such a root; a process restart does, with text in neither its file nor its record lost.
+- **Path spelling is lexical.** On a filesystem that folds case, `A.md` and `a.md` are two keys for one file.

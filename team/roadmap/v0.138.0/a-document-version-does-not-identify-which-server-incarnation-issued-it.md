@@ -1,6 +1,6 @@
 # A document version does not identify which server incarnation issued it
 
-Status: accepted for v0.138.0 by the owner on 2026-12-02; landed on `main` from branch `v0138/docs-epoch`, reviewed, with its real-server script `scripts/e2e/doc-epoch-ws.mjs`. The session id is optional on the wire for one release: a page and a server one release apart compare versions as v0.137.0 does. A write to a path whose session is in the removed state goes to the disk path, where neither the version nor the id is compared.
+Status: accepted for v0.138.0 by the owner on 2026-12-02; built and reviewed on branch `v0138/docs-epoch` with its real-server script `scripts/e2e/doc-epoch-ws.mjs`, then built into the v0.138.0 text-safety candidate, which is in its second review, and lands with it; `main` does not hold it yet. The session id is optional on the wire for one release, and a page and a server one release apart do not compare versions as v0.137.0 does: the server answers a resume that names no object with a snapshot whatever its version, and the page judges a lineage that only one side names as another object's. A write to a path whose session is in the removed state goes to the disk path, where neither the version nor the id is compared. What it closes and what it leaves are at the end of this item.
 
 ## What is there now
 
@@ -32,3 +32,19 @@ An incarnation identifier does not identify a particular HTTP write or recreate 
 4. Tests cover a changed version with known lineage, a reused version without lineage, an evicted log, and an unanswered push whose peer never writes; UI text states when progress requires a new edit, a manual choice, or outside evidence.
 
 The client-side part of acceptance 2 already judges a retained ordered batch and permits the next local edit. An empty equal-version answer cannot prove an unanswered batch and instead requests a fresh snapshot; the incarnation match required by the contract remains absent (`web/packages/workspace-app/src/state/docSync.svelte.ts:DocSession::judgeFrame:1073-1117`, `web/packages/workspace-app/src/state/docSync.judgment.test.ts:448-480`, `:1354-1365`).
+
+## What v0.138.0 closes
+
+Read in the text-safety candidate at `75d8cc3458c00964f9228328643d5e808d55b766`; the rules as built are stated in `crates/chan-server/design.md` (the paragraphs on the version and the `epoch`) and `web/packages/workspace-app/src/editor/design.md`.
+
+- **Each object names itself.** A session object mints an opaque id when it is built (`crates/chan-server/src/doc_sessions/mod.rs:mint_epoch:660-664`) and sends it on `snapshot`, `updates`, `push-ok` and `push-stale` (`crates/chan-server/src/routes/doc.rs:ServerFrame:142-255`) and as `authority_epoch` beside `authority_version` on every HTTP answer that carries the version.
+- **A resume continues only the same object.** A resume names the id beside its version (`crates/chan-server/src/routes/doc.rs:DocQuery:48-74`); the answer is incremental only when it names this object, and a resume that names another object or none gets a snapshot (`crates/chan-server/src/doc_sessions/mod.rs:DocRegistry::register_attach:3402-3478`). A push that names another object is refused with `wrong-epoch` and applied in no part (`DocAttachHandle::push:2735-2827`), and a write that names another object is the write conflict unless its text is equal.
+- **The page compares versions in one place.** `web/packages/workspace-app/src/state/docSync.svelte.ts:versionLineage:277-283` treats two ids that differ, or one id on one side only, as two objects, so nothing kept from the old object is compared, waited on or resumed (acceptance 1). An unanswered push across an object change is judged by text, and where the text does not tell, the tab keeps its text and asks (acceptances 2 and 3).
+
+Pinned by the `doc_sessions` and `routes::doc` tests (among them `crates/chan-server/src/routes/doc.rs:epoch_resume_naming_no_object_gets_a_snapshot:1836` and `a_resume_naming_no_object_after_a_restart_gets_the_files_text:1874`) and the page's `docSync.epoch` suite.
+
+## What v0.138.0 does not close
+
+- **The id lasts only as long as its object.** It is never stored, so a clean session dropped 30 s after its last detach (`crates/chan-server/src/doc_sessions/mod.rs:DOC_DETACH_GRACE:159`), a restart and an upgrade each give the path another object: every tab takes a snapshot, and a tab that held unsent edits or a push in doubt asks which text to keep, a question the text-safety plan would not ask. The log a resume reads holds 512 updates or 256 KiB (`DOC_LOG_MAX_UPDATES:115`, `DOC_LOG_MAX_BYTES:116`). Both are [a document's version and id end with its server object](../v0.139.0/a-documents-version-and-id-end-with-its-server-object.md).
+- **A page one release behind meets a snapshot at each reconnect.** It names no object, so where the same object used to answer it incrementally it now gets a snapshot, which it judges as v0.137.0 does: where a push of its was in doubt and a peer had typed, it keeps its text and asks. That costs a question, not text.
+- **An unanswered push is settled by text, not by a receipt.** Where the text cannot tell whether a push landed, the tab asks. A per-client receipt that settles it exactly is [a lost answer to a live push is settled by inference](../v0.139.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md).

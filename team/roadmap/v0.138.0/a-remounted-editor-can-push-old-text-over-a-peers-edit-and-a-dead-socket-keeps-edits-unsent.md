@@ -1,6 +1,6 @@
 # A remounted editor can push old text over a peer's edit, and a dead socket keeps edits unsent
 
-Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); not landed.
+Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); built in part into the v0.138.0 text-safety candidate, which is in its second review, and that part lands with it. The rest is not built as this item specifies it: on 2026-12-06 the owner set the harmonised editing design as the plan, which stops this item's design and carries its open cases in v0.139.0 items. What lands, what does not and where it goes are at the end of this item.
 
 ## What is there now
 
@@ -37,3 +37,21 @@ The page never maps its local edits over server changes it learned only as text,
 5. A hold, an update and a session end during Hybrid Nav, then a commit or a cancel, keep the peer's edit and push nothing the person did not type.
 6. After a wake with a dead socket an edit is sent without a save; a short tab switch does not redial; the same for drawings.
 7. Each behaviour has a test shown red with the behaviour removed.
+
+## What v0.138.0 closes
+
+Read in the text-safety candidate at `75d8cc3458c00964f9228328643d5e808d55b766`; the rules as built are stated in `web/packages/workspace-app/src/editor/design.md` (from "The page does not map the tab's own edits") and `crates/chan-server/design.md`.
+
+- **The old text is never pushed back.** The page maps no local edit over a server change it learned only as text. An editor that binds after another writer moved the server past the base its text descends from, or over another server object's text, names that base, holds the tab's text and asks which text to keep, and sends nothing; a snapshot is adopted only where the tab's text is the shadow's or nothing is unconfirmed, and otherwise the tab asks (`web/packages/workspace-app/src/state/docSync.svelte.ts:DocSession::tryAttach:1496-1624`, `DocSession::onSnapshot:2281-2557`). Acceptance 1 holds by a question where collab cannot carry the edits.
+- **Text-computed updates cost whole lines, not doubled text.** The server builds a `$http` or `$disk` update from the line hunks of a line diff, each replacing whole old lines with whole new lines (`crates/chan-server/src/doc_sessions/changes.rs:line_hunk_diff:460-462`, `crates/chan-server/src/doc_sessions/mod.rs:DocSession::replace_locked:1991-2009`), so a pending edit outside every changed line lands exactly and none deletes a character of the writer's new lines. This meets the contract's "text-computed updates" bullet another way than asking, and the plan keeps that form.
+- **Hybrid Nav keeps the text the person saw.** A cancel or a commit gives the shown copy's text to the layout's copy of each tab a session holds, named a base for or ended in during the mode, judged by text and by a count of the buffer's replacements, and a Reload in the mode judges the shown copy (`web/packages/workspace-app/src/state/tabs.svelte.ts:shownFileTabById:7021-7027`, `shownCopyHoldsUnsavedText:3830-3833`). Acceptance 5 holds for tabs a session held.
+
+## What v0.138.0 does not close
+
+- **A remount still rebuilds the edits from text.** Each install of collab takes a fresh client id and rebuilds the pending edits as the text diff from the confirmed text to the editor's document (`web/packages/workspace-app/src/state/docSync.svelte.ts:DocSession::tryAttach:1496-1624`), so a remount within a round trip, a restart with unsent edits and a reap ask where the plan would not. Exact carry across a remount, a mode switch and Hybrid Nav is [a tab's unconfirmed edits live in an editor mount and are rebuilt from text](../v0.139.0/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md).
+- **A resume settles a batch by text.** Where the text does not tell whether a push landed, the tab asks; settlement by a receipt per client is [a lost answer to a live push is settled by inference](../v0.139.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md).
+- **A dead socket is found only while a save waits.** The quiet window lives in a save's wait (`web/packages/workspace-app/src/state/docSync.svelte.ts:DocSession::expireFlushWaiter:870-901`), and a wake only shortens a reconnect already in backoff, never closing an open socket (`DocSession::expediteReconnectAfterWake:716-723`), so an edit typed after a sleep sits on a dead socket until a save. The pump that closes a silent socket owing a frame and redials at a real wake is in the replica item above. Drawings get neither yet.
+- **The whole line is the cost.** An edit inside a line another writer changed is consumed by that line's hunk: a deletion there returns and an insertion lands at the line's edge.
+- **Escape in Hybrid Nav drops text typed into a tab with no session.** Such text is in the draft's copy alone, which Escape drops (Enter keeps it).
+
+At the v0.138.0 GA this item closes with what shipped; its open cases are the v0.139.0 items linked above.
