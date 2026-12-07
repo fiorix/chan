@@ -8386,7 +8386,9 @@ pub async fn api_delete_file(
 /// document session that holds empty text writes it first, after any write
 /// of it in flight, so a tab emptied and closed at once is answered by the
 /// text its session writes; a write that fails leaves the file to be judged
-/// as it is.
+/// as it is. While a close of the editors is under way (a removal's or a
+/// turn-off's hold, a reset, an import, a stop) nothing is removed: 503 with
+/// `Retry-After`, as the classic writes answer.
 ///
 /// The path's lock is held from the look through the removal, as a classic
 /// write on the disk path holds it from its last look through its rename, so
@@ -8438,18 +8440,33 @@ async fn delete_if_empty(
         return file_not_empty_response(None);
     }
     let reservation = state.self_writes.reserve_from(&path, window);
-    let removed = run_blocking("delete empty file", move || {
-        let _path_lock = path_lock;
-        workspace.remove_if_empty(&path)
+    let removed = run_blocking("delete empty file", {
+        let state = Arc::clone(state);
+        move || {
+            let _path_lock = path_lock;
+            // Looked at last, as close to the removal as a classic write's
+            // commit looks before its rename: nothing is removed while a
+            // close of the editors is under way.
+            if editors_closing(&state) {
+                return Ok(None);
+            }
+            workspace.remove_if_empty(&path).map(Some)
+        }
     })
     .await;
     match removed {
-        Ok(Ok(chan_workspace::EmptyRemoval::Removed)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(chan_workspace::EmptyRemoval::Kept)) => {
+        Ok(Ok(Some(chan_workspace::EmptyRemoval::Removed))) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Ok(None)) => {
+            state.self_writes.cancel(reservation);
+            editors_frozen_response("delete")
+        }
+        Ok(Ok(Some(chan_workspace::EmptyRemoval::Kept))) => {
             state.self_writes.cancel(reservation);
             file_not_empty_response(None)
         }
-        Ok(Ok(chan_workspace::EmptyRemoval::KeptBeside(beside))) => {
+        Ok(Ok(Some(chan_workspace::EmptyRemoval::KeptBeside(beside)))) => {
             state.self_writes.cancel(reservation);
             file_not_empty_response(Some(beside))
         }
@@ -14355,6 +14372,81 @@ mod text_safety_tests {
             .filter(|name| name.starts_with(".chan-write-"))
             .collect();
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
+    }
+
+    /// The close's discard is a write like any other: while the workspace's
+    /// editors are frozen (a removal's or a turn-off's hold, a reset, an
+    /// import) it is refused as the classic writes are, 503 with a retry
+    /// hint, and the file is kept.
+    #[tokio::test]
+    async fn an_empty_file_discard_waits_for_frozen_editors() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("e.md", "").unwrap();
+        let frozen = state.doc_sessions.freeze();
+        let (status, body) = http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await;
+        assert_eq!(
+            (status, root.path().join("e.md").exists()),
+            (StatusCode::SERVICE_UNAVAILABLE, true),
+            "{body}"
+        );
+        drop(frozen);
+        let (status, body) = http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await;
+        assert_eq!(
+            (status, root.path().join("e.md").exists()),
+            (StatusCode::NO_CONTENT, false),
+            "{body}"
+        );
+    }
+
+    /// Another window's push into the clean session of an empty file while
+    /// the discard has the file aside: the discard goes ahead, and the
+    /// session keeps the pushed text and asks about the removal, as it does
+    /// for any file removed under text it holds. Nothing pushed is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_racing_an_empty_file_discard_is_kept_and_asked_about() {
+        use chan_workspace::workspace::empty_removal_hooks::{at, Step};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("e.md", "").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "e.md", "w-page").await;
+        let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let _push = at(
+            &workspace.root().join("e.md"),
+            Step::MovedAside,
+            move || {
+                other
+                    .push(
+                        0,
+                        Some(&epoch),
+                        vec![update("other", json!([[0, "typed"]]))],
+                    )
+                    .unwrap();
+            },
+        );
+
+        let (status, body) = http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await;
+        assert_eq!(
+            (status, root.path().join("e.md").exists()),
+            (StatusCode::NO_CONTENT, false),
+            "{body}"
+        );
+        let removed = WatchEvent::file(WatchKind::Removed, "e.md", WorkspaceGeneration::default());
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert_eq!(
+            (
+                page.session().authority_view().0,
+                page.session().http_write_view().conflict_mtime_ns,
+            ),
+            ("typed".to_string(), Some(None)),
+            "(the session's text, the removal it asks about)"
+        );
     }
 
     /// A classic write's body enters a document session as every other text
