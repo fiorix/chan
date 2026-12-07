@@ -9082,6 +9082,36 @@ describe("a resolution whose answer names no file time", () => {
     const kept = readTab("writer")?.content === "helloY" || f.authority.disk === "helloY";
     expect({ asked, after, kept }).toEqual({ asked: true, after: { missing: true, tab: "helloY", unsaved: true }, kept: true });
   });
+
+  test("text the server holds unwritten and the file deleted, met as a disk conflict, then the socket lost past the reconnect grace and Use disk text answered 404: the read finds the file gone, the tab keeps its text, unsaved and missing its file, and the conflict ends", async () => {
+    const f = await twoWindows();
+    await confirmed(f, "Y");
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const marked = writer().diskConflicted === true;
+    // No working channel past the reconnect grace: still dialing, so none of
+    // the server's words of the reload reach the writer.
+    f.socket.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    f.authority.lose(f.socket);
+    expect(writer().doc?.state).toBe("degraded");
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() =>
+      f.authority.resolveReloadGone("404") as ReturnType<typeof api.resolveSessionConflict>);
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found: notes/a.md"));
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await micro();
+    expect({ marked, asked, missing: writer().fileMissing !== null, conflicted: writer().diskConflicted === true,
+      tab: writer().content, unsaved: isDirty(writer()) }).toEqual({
+      marked: true, asked: true, missing: true, conflicted: false, tab: "helloY", unsaved: true,
+    });
+  });
 });
 
 describe("a resolution answered by the file another program put at the path", () => {

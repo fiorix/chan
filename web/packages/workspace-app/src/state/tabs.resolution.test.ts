@@ -11,6 +11,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import {
   cancelPaneMode,
   commitPaneMode,
@@ -231,5 +232,40 @@ describe("a resolution's caller adopts the answer on the tab the layout holds af
     await reloading;
 
     expect(base(readTab(TAB)!)).toMatchObject({ content: "the disk's", saved: "the disk's", conflicted: false });
+  });
+});
+
+describe("a Reload the resolve route answers 404 over a file another program deleted", () => {
+  // chan-server answers 404 where no session holds the path, and where the
+  // session's reload found the file gone (`disk_read_response`); the read
+  // that follows finds it gone too. No session holds a conflict then.
+  const RELOADS = {
+    "the dialog's Reload": async (kind: Kind) => {
+      dialogFor(kind);
+      await reloadConflictedTab();
+    },
+    "Reload from disk": async () => {
+      const reloading = forceReloadFromDisk(TAB);
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(true);
+      await reloading;
+    },
+  } as const;
+
+  test.each([
+    ["document", "the dialog's Reload"],
+    ["document", "Reload from disk"],
+    ["drawing", "the dialog's Reload"],
+    ["drawing", "Reload from disk"],
+  ] as const)("a %s that no session holds, marked in conflict as its read said, then %s: the tab keeps its text, missing its file and unsaved, and the conflict ends", async (kind, reload) => {
+    const k = KINDS[kind];
+    resetLayout([conflicted(kind, k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "path has no live document or scene session"));
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, `io error: not found: ${k.path}`));
+    await RELOADS[reload](kind);
+
+    const t = readTab(TAB)!;
+    expect({ missing: t.fileMissing !== null, content: t.content, conflicted: t.diskConflicted ?? false, dirty: isDirty(t) })
+      .toEqual({ missing: true, content: k.mine, conflicted: false, dirty: true });
   });
 });

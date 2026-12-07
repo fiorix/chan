@@ -38,6 +38,7 @@ import {
   closeTab,
   commitPaneMode,
   enterPaneMode,
+  forceReloadFromDisk,
   isDocAttached,
   isClassicSaveRunning,
   isDocSavePaused,
@@ -49,7 +50,7 @@ import {
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
-import { confirmState } from "./confirm.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout as harnessResetLayout } from "../__tests__/tabs";
 
 // ---- fake socket ------------------------------------------------------------
@@ -1292,6 +1293,37 @@ describe("lifecycle", () => {
     await closePane("pane-scene-test", opts);
 
     expect({ gone: readTab(tab!.id) === undefined, detached: sock.closedByClient }).toEqual({ gone: true, detached });
+  });
+
+  test("Reload from disk answered with a file another program put at the path, heard before the session's removal: the session is released first, so the removal reaches nobody and the tab keeps the file it took", async () => {
+    const [tab] = installTabs([sceneTab({ diskConflicted: true })]);
+    const session = acquireSceneSession(tab!)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    sock.open();
+    // The authority holds a disk conflict: another program deleted the file.
+    sock.frame({ ...snap([]), conflicted: true });
+    // The reload finds the file gone and says so to every attachment, then
+    // the route reads the file another program put at the path since, which
+    // no session holds: its own time, and no session's version.
+    const RECREATED = sceneBufferWith("theirs");
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+      path: tab!.path, content: RECREATED, mtime: 3, mtime_ns: "3000000000", disk_conflicted: false, writable: true,
+    } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+    const reloading = forceReloadFromDisk(tab!.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
+    // The removal, said on the socket before the answer, arrives after it.
+    sock.frame({ type: "removed" });
+
+    expect({ missing: tab!.fileMissing !== null, content: tab!.content, mtimeNs: tab!.savedMtimeNs ?? null,
+      conflicted: tab!.diskConflicted ?? false, session: sceneSessionFor(tab!.id) === undefined,
+      detached: sock.closedByClient }).toEqual({
+      missing: false, content: RECREATED, mtimeNs: "3000000000", conflicted: false, session: true, detached: true,
+    });
   });
 });
 

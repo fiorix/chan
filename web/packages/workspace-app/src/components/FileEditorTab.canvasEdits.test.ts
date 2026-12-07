@@ -1914,6 +1914,50 @@ describe("a live drawing", () => {
         pushed: [],
       });
     });
+
+    test("stays away after Reload from disk answered with a file another program put at the path, heard before the session's removal: the tab takes the file, its board takes a session again at once, and no push carries the pick", async () => {
+      const { tab, board, socket } = await attachedDrawing({ shown: true });
+      // Every tab a load built carries it, and the resolution writes it again:
+      // only a write that changes it re-runs the board's session effect.
+      tab.refusedUnwritten = false;
+      // The authority holds a disk conflict: another program deleted the
+      // file. The reload finds it gone and says so to every attachment, then
+      // the route reads the file another program put at the path since,
+      // which no session holds: its own time, and no session's version.
+      tab.diskConflicted = true;
+      const asked = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+        path: tab.path, content: DRAWING, mtime: 3, mtime_ns: "3000000000", disk_conflicted: false, writable: true,
+      } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+      vi.useFakeTimers();
+      // The pick goes out on the attached socket and is not answered yet, so
+      // it stands as this window's claim.
+      board.pickBackground(PICKED);
+      await vi.advanceTimersByTimeAsync(250);
+      const picked = { session: tab.doc?.state, offered: backgroundsPushed(socket), ...state(tab, board) };
+      const reload = forceReloadFromDisk(tab.id);
+      await vi.advanceTimersByTimeAsync(0);
+      resolveConfirm(true);
+      await reload;
+      // The removal, said on the socket before the answer, arrives after it.
+      socket.frame({ type: "removed" });
+      await vi.advanceTimersByTimeAsync(200);
+      const reloaded = { ...state(tab, board), missing: tab.fileMissing !== null, mtime: tab.savedMtimeNs ?? null,
+        sockets: sceneSockets.length };
+      const next = sceneSockets.at(-1)!;
+      next.open();
+      next.frame({ ...snapshotOf(tab, { elements: [ON_DISK], appState: {} }), mtime_ns: "3000000000" });
+      await vi.advanceTimersByTimeAsync(400);
+      vi.useRealTimers();
+
+      expect({ picked, asked: asked.mock.calls, reloaded, reattached: { ...state(tab, board), session: tab.doc?.state },
+        pushed: next.pushes() }).toEqual({
+        picked: { session: "attached", offered: [PICKED], background: PICKED, buffer: true, held: true },
+        asked: [[tab.path, "reload"]],
+        reloaded: { ...GONE, missing: false, mtime: "3000000000", sockets: 2 },
+        reattached: { ...GONE, session: "attached" },
+        pushed: [],
+      });
+    });
   });
 
   // A resolution that keeps the tab's version tells the session nothing, so a

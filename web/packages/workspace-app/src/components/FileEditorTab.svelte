@@ -144,6 +144,7 @@
     registerPendingEditFlush,
     openLinkTarget,
     saveDraftTabToWorkspace,
+    sessionRetakes,
     tabFocusPulse,
   } from "../state/tabs.svelte";
   import { csvDelimiter, isCsv, isExcalidraw, isJson, isMarkdown } from "../state/fileTypes";
@@ -616,10 +617,14 @@
   /// session, a load, a missing file): a session holds the tab's classic
   /// save for as long as it lives, and one that is leaving must not hold
   /// it through the linger, nor outlive a load whose text it never saw.
+  /// The effect also tracks `sessionRetakes`: a resolution that let go of
+  /// the tab's session for a file no session holds leaves the eligibility
+  /// as it was, and the tab takes a session again at once, as after a load.
   let docSession: DocSession | null = $state(null);
   $effect(() => {
     const eligible = isDocSyncEligible(tab);
     const tabId = tab.id;
+    sessionRetakes(tabId);
     untrack(() => {
       docSession = eligible ? acquireDocSession(tab) : null;
       if (!eligible) releaseDocSession(tabId, { immediate: true });
@@ -634,11 +639,13 @@
   /// effect above: eligibility inputs tracked, the acquire untracked (its
   /// size gate reads tab.content), release lingering so a cross-pane move
   /// keeps the socket + shadow. A drawing that stops being eligible
-  /// releases with the linger too.
+  /// releases with the linger too. It tracks `sessionRetakes` as the doc
+  /// effect does.
   let sceneSession: SceneSession | null = $state(null);
   $effect(() => {
     const eligible = isSceneSyncEligible(tab);
     const tabId = tab.id;
+    sessionRetakes(tabId);
     untrack(() => {
       sceneSession = eligible ? acquireSceneSession(tab) : null;
       if (!eligible) releaseSceneSession(tabId);

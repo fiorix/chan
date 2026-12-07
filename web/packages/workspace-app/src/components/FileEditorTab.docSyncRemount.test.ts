@@ -90,6 +90,16 @@ class FakeDocSocket {
     this.onmessage?.({ data: JSON.stringify(f) });
   }
 
+  /// What a reload that finds the file gone sends before the resolve route
+  /// answers (`reload_locked` in doc_sessions/mod.rs): the session lets go of
+  /// the text it held unwritten, so it holds none, and says the conflict
+  /// ended and the file is removed.
+  letGoOfFile(): void {
+    serverDirty = false;
+    this.frame({ type: "conflict", active: false });
+    this.frame({ type: "removed" });
+  }
+
   frames(type?: string): Record<string, unknown>[] {
     const all = this.sent.map((s) => JSON.parse(s) as Record<string, unknown>);
     return type === undefined ? all : all.filter((f) => f.type === type);
@@ -168,6 +178,8 @@ function makeTab(mode: "source" | "wysiwyg" = "source"): FileTab {
     outlineOpen: false,
     readMode: false,
     fsWritable: true,
+    // A load's install writes it, so every tab a load built carries it.
+    refusedUnwritten: false,
     styleToolbarOpen: false,
     syntaxHighlight: true,
     highlightTrailingWhitespace: false,
@@ -567,6 +579,44 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
       server: applyPushes("disk text, and a peer's", pushes) }).toEqual({
       state: "attached", taken: { editor: "disk text, and a peer's", saved: "disk text, and a peer's", sent: 0 },
       old: 0, pushes: 1, server: "disk text, and a peer's!",
+    });
+  });
+
+  test("on an attached tab an answer with a file another program put at the path, heard before the server's word that the session's file is gone: the tab takes the file, and its editor takes a session again at once, which attaches with nothing sent or asked", async () => {
+    const { tab, target, s0 } = await mountAttachedTab();
+    // Y is taken by the server and not written, and another program deletes
+    // the file, which the server holds as a disk conflict.
+    typeAtEnd(editorView(target), "Y");
+    await settle();
+    await ackLastPush(s0, 0);
+    s0.frame({ type: "conflict", active: true });
+    await settle();
+    expect(tab.diskConflicted).toBe(true);
+    // The reload finds the file gone and lets go of Y; the route then reads
+    // the file another program put at the path since, which no session holds.
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+      path: PATH, content: "theirs", mtime: 3, mtime_ns: "3000000000", disk_conflicted: false, writable: true,
+    });
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await reloading;
+    // What the server said on the socket before its answer reaches the page
+    // after it.
+    s0.letGoOfFile();
+    await settle();
+    const took = { session: docSessionFor(tab.id) !== undefined, dials: docSockets.length,
+      editor: editorView(target).state.doc.toString(), missing: tab.fileMissing !== null, mtime: tab.savedMtimeNs ?? null };
+    const s1 = docSockets.at(-1)!;
+    s1.open();
+    s1.frame({ type: "hello" });
+    s1.frame({ ...snap("theirs", 0), mtime_ns: "3000000000" });
+    await settle();
+
+    expect({ took, state: tab.doc?.state, choice: tab.doc?.firstAttachChoice === true,
+      editor: editorView(target).state.doc.toString(), sent: s1.frames("push").length, unsaved: isDirty(tab) }).toEqual({
+      took: { session: true, dials: 2, editor: "theirs", missing: false, mtime: "3000000000" },
+      state: "attached", choice: false, editor: "theirs", sent: 0, unsaved: false,
     });
   });
 });

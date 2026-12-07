@@ -4,7 +4,7 @@
 // of tabs and an active tab id. Splits can be horizontal or vertical and
 // nested arbitrarily.
 
-import { flushSync } from "svelte";
+import { flushSync, untrack } from "svelte";
 import { privacy } from "@chan/web-shared/privacy";
 import { programSummary, programVisual, type ProgramStatus } from "./programStatus";
 import type { TmuxConsent } from "./tmuxConsent";
@@ -7142,14 +7142,25 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// buffer that went.
 function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
   if (!resolutionMetNoFile(response)) {
-    // An answer that names the file's time and no session's version read a
-    // file no session holds: the session let go of the file it resolved, and
-    // another program put this one at the path since. The tab takes it as a
-    // load takes a file: its document session is released first, so nothing
-    // of that session judges the text, and the install below takes the text
-    // and the file's tokens. A drawing's session is released by its mount.
-    if (response.authority_version == null && !isExcalidraw(tab.path)) releaseDocSessionForTab(tab.id, true);
-    else for (const hook of docTookDiskHooks) hook(tab.id);
+    if (response.authority_version == null) {
+      // An answer that names the file's time and no session's version read a
+      // file no session holds: the session let go of the file it resolved,
+      // and another program put this one at the path since. The tab takes it
+      // as a load takes a file. Its live session, a drawing's as a
+      // document's, is released first, so nothing of that session judges the
+      // text, and the `removed` frame the server sent on its socket before
+      // this answer, which can arrive after it, reaches no session to mark
+      // the tab missing; the install below takes the text and the file's
+      // tokens. A drawing's appState claim was picked on the board the
+      // answer replaces, so it ends before the release, which would hand it
+      // on to the session the tab takes next. The tab's host takes that
+      // session at once (`sessionRetakes`), as it does once a load ends.
+      if (isExcalidraw(tab.path)) for (const hook of docTookDiskHooks) hook(tab.id);
+      releaseDocSessionForTab(tab.id, true);
+      noteSessionRetake(tab.id);
+    } else {
+      for (const hook of docTookDiskHooks) hook(tab.id);
+    }
   }
   adoptConflictResolution(tab, response, "disk");
 }
@@ -7508,6 +7519,23 @@ export function isDocUnflushed(tabId: string): boolean {
 /// now (a detach also asks the server for a prompt flush).
 export function releaseDocSessionForTab(tabId: string, immediate = false): void {
   for (const hook of docReleaseHooks) hook(tabId, immediate);
+}
+
+/// How many times a resolution let go of each tab's live session for the tab
+/// to take a file no session holds, by tab id. A load does the same through
+/// `loading`, which a mounted tab's host reads to let go of its session and
+/// to take another once the load ends. Such a resolution changes nothing the
+/// host's eligibility reads, so the host reads this count beside it.
+const sessionRetakeCounts = $state<Record<string, number>>({});
+
+/// The count above for `tabId`. Read in an effect, it re-runs the effect at
+/// each such resolution.
+export function sessionRetakes(tabId: string): number {
+  return sessionRetakeCounts[tabId] ?? 0;
+}
+
+function noteSessionRetake(tabId: string): void {
+  sessionRetakeCounts[tabId] = untrack(() => sessionRetakes(tabId)) + 1;
 }
 
 /// True while the tab's mirrored status says a live session has a channel
@@ -10545,11 +10573,15 @@ function mirrorReloadToShownCopy(tabId: string, before: number): void {
 /// session went, or let go of its file and of the text it held, as the GET
 /// answers a session whose file went. The load reads the file, and one that
 /// finds it gone met no file: the tab keeps the text that session let go,
-/// unsaved and missing its file.
+/// unsaved and missing its file, and the conflict is over, as where a
+/// resolution's answer met no file (`keepTextOverGoneFile`), since no session
+/// holds one.
 async function loadWhereNoSessionResolved(tabId: string, path: string): Promise<void> {
   if (await loadTabContent(tabId, path) !== "missing") return;
   const live = liveFileTabById(tabId);
-  if (live && live.path === path) withholdLiveSave(live, FILE_GONE_REASON);
+  if (!live || live.path !== path) return;
+  live.diskConflicted = false;
+  withholdLiveSave(live, FILE_GONE_REASON);
 }
 
 /// Resolve a retained session conflict in favor of the live authority:
