@@ -7633,9 +7633,14 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // named no file time) and whether or not the tab is still missing its
   // file: create only, so a file that is there is met as the write conflict,
   // not replaced, and the tab stays create-only past it. Only Overwrite of a
-  // refusal that named the file's time writes over a file, by that time.
-  if (!holdsToken) live.createOnly = true;
-  const creating = !holdsToken || (live.createOnly === true && !overwriting);
+  // refusal that named the file's time writes over a file, by that time, and
+  // Overwrite of a refusal a live session made, which named the version of
+  // the text it holds and no file time (the session holds none to name): the
+  // write names that version, which says what it replaces, and a session
+  // refuses every create only, so asking for one would refuse it for good.
+  const overSession = overwriting && !holdsToken && authorityVersion !== null;
+  if (!holdsToken && !overSession) live.createOnly = true;
+  const creating = (!holdsToken && !overSession) || (live.createOnly === true && !overwriting);
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
   try {
