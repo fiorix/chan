@@ -108,15 +108,17 @@ after a restart.
 
 A forget refuses while chan's recovery copies of unsaved editor text,
 or drafts that hold text, remain for the workspace, wherever it runs:
-the host's removal, after it has closed the workspace, and the CLI's
-own. A draft holds text that is in no file, so a forget would lose it.
-The refusal names the recovery store, the drafts and what clears each,
-and the workspace stays registered and closed. Open the workspace to
-save or resolve that text, and save each draft as a file or delete it,
-then forget it again. When it cannot be opened (its folder gone or out
-of reach) and that text is not needed, --discard-unsaved forgets it
-anyway and deletes those recovery copies and drafts, on the desktop
-handoff and a host's control socket too. --on does not take it.
+a host looks before it lets an open workspace go and again as it
+unregisters it, and the CLI looks before its own. A draft holds text
+that is in no file, so a forget would lose it. The refusal names the
+recovery store, the drafts and what clears each, and the workspace
+stays registered: still open when the host refused before letting it
+go, closed otherwise. Open the workspace to save or resolve that text,
+and save each draft as a file or delete it, then forget it again. When
+it cannot be opened (its folder gone or out of reach) and that text is
+not needed, --discard-unsaved forgets it anyway and deletes those
+recovery copies and drafts, on the desktop handoff and a host's
+control socket too. --on does not take it.
 
 A host also refuses, before it closes anything, while the workspace's
 open editors hold text that reached neither its file nor a recovery

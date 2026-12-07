@@ -3436,7 +3436,8 @@ fn stored_row_named_by_handoff_forget(
 /// a plain directory; an unresolved parent path names none. Other paths use
 /// the mounted-root lookup and the host's resolved-name rule. `unsaved`
 /// decides the workspace's editor recovery records on a removal: the host
-/// refuses over them, after it has closed the workspace, unless the CLI's
+/// refuses over them before it lets a mounted workspace go, which stays
+/// mounted, and again as it unregisters after the close, unless the CLI's
 /// forget discards that text.
 /// Generic over the Tauri runtime so a test can drive it with the mock app.
 async fn close_workspace_from_handoff<R: tauri::Runtime>(

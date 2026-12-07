@@ -1350,11 +1350,12 @@ impl Library {
     }
 
     /// Wipe the state stored under `metadata_key`, the key of the row that
-    /// stores `stored`, and for a [`Wipe::Forget`] drop that row. The
-    /// removal names the row by both, as the registry holds it then, and
-    /// looks nothing up, so a reset looks its root up in the registry once.
-    /// A row registered since that lookup for the same directory has state
-    /// of its own, which this call did not wipe, and keeps its registration.
+    /// stores `stored`, and for a [`Wipe::Everything`] or a [`Wipe::Forget`]
+    /// drop that row. The removal names the row by both, as the registry
+    /// holds it then, and looks nothing up, so a reset looks its root up in
+    /// the registry once. A row registered since that lookup for the same
+    /// directory has state of its own, which this call did not wipe, and
+    /// keeps its registration.
     fn reset_row(
         &self,
         root: &Path,
@@ -1386,11 +1387,11 @@ impl Library {
 
     /// Wipe the chan-managed state stored under `metadata_key`: the index,
     /// graph, session blobs, app tokens and report, plus editor recovery
-    /// records, live drafts and draft trash on a forget. Fire one
-    /// `ProgressStage::Reset` event per subsystem as it goes. Takes the
-    /// workspace's writer lock first, with `holder` as the root its record
-    /// names, and returns it with the count of entries removed, so the
-    /// caller holds it across its registry update.
+    /// records, live drafts and draft trash on a [`Wipe::Everything`] and a
+    /// [`Wipe::Forget`]. Fire one `ProgressStage::Reset` event per subsystem
+    /// as it goes. Takes the workspace's writer lock first, with `holder` as
+    /// the root its record names, and returns it with the count of entries
+    /// removed, so the caller holds it across its registry update.
     ///
     /// Every removal of a row's recovery records and drafts comes here: a
     /// forget's unregister, by any route, and an Everything reset. Under the

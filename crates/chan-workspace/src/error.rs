@@ -119,9 +119,9 @@ pub enum ChanError {
     BodyStalled { destination: String, detail: String },
     #[error("operation cancelled")]
     Cancelled,
-    /// A forget, or an Everything reset, would wipe text that may be in no
-    /// file: the workspace's editor recovery store holds records, or, for a
-    /// forget, its drafts directory holds drafts. `store` is the store's
+    /// A forget, or an Everything reset (`Wipe::Everything`), would wipe text
+    /// that may be in no file: the workspace's editor recovery store holds
+    /// records, or its drafts directory holds drafts. `store` is the store's
     /// directory; `records` are the records found and `unreadable` the parts
     /// of the store that could not be read (a directory, with a trailing
     /// `/`, or an entry), both relative to it. `drafts` are the drafts

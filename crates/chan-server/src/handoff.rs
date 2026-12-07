@@ -324,7 +324,9 @@ impl Request {
     /// How long a one-shot client waits for this request's reply once the
     /// connection is up. The devserver-registry verbs answer from memory and
     /// keep the 3 s window. A local close or forget allows the tenant-task
-    /// grace, the workspace release wait, and 3 s for dispatch and the reply.
+    /// grace, the workspace release wait, the removal hop's budget once for a
+    /// close and twice for a forget, and 3 s for dispatch and the reply: 18 s
+    /// and 23 s.
     /// The remote workspace arms wait on a devserver
     /// round-trip (a mount can take up to the server's own 60 s mount timeout,
     /// an unmount drains terminals with a bounded wait), so their budget sits
