@@ -2663,7 +2663,13 @@ export class DocSession {
   /// text the person chose, so it is the base the tab's text descends from,
   /// named through the one gate, and the snapshot `resetForDiskText` takes is
   /// judged from it; it is the file's text, so the mark of the buffer it
-  /// replaces ends, as at a load's install. The server's own text needs
+  /// replaces ends, as at a load's install. So does the tab's mark of a push
+  /// that buffer sent: `resetForDiskText` kept the doubt over one that can
+  /// still land as this session's fence, which this session judges and its
+  /// end writes back to the tab, and the tab's own mark is what a session
+  /// that has not had its first snapshot reads as a push of an earlier
+  /// session's, so left standing it would hold this session's own push
+  /// against the snapshot that reset asked for. The server's own text needs
   /// neither: where an editor carries the tab's text through collab, the
   /// session's frames bring that text, the editor's unconfirmed edits stay on
   /// it and are sent, and the shadow is named as it moves; where none does,
@@ -2680,6 +2686,7 @@ export class DocSession {
     this.tab.content = answer.content;
     this.nameBase({ text: lf(answer.content), version: answer.version, epoch: answer.epoch, mtimeNs: answer.mtimeNs });
     endUnsavedMark(this.tab, "chosen");
+    this.tab.unresolvedLivePush = false;
   }
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {
