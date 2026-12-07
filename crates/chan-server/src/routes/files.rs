@@ -14346,6 +14346,102 @@ mod text_safety_tests {
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
     }
 
+    /// A removed session holds no text of its own: a file put back at its
+    /// path folds in as it is, an empty one too, even right after the
+    /// session's own write, when an empty read is otherwise waited out as a
+    /// placeholder. A read serves the file, never the text the session held
+    /// before the removal. Documents and drawings alike.
+    #[tokio::test]
+    async fn an_empty_file_back_at_a_removed_sessions_path_folds_in() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("b.excalidraw", board).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w-page")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+
+        // Each session writes its file, so its echo of that write is fresh.
+        let (wrote, answer) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/n.md?expected_mtime_ns={}&authority_version=0&authority_epoch={}",
+                snapshot["mtime_ns"].as_str().unwrap(),
+                snapshot["epoch"].as_str().unwrap()
+            ),
+            "hello there",
+        )
+        .await;
+        assert_eq!(wrote, StatusCode::OK, "{answer}");
+        let drawn = json!({
+            "type": "excalidraw", "version": 2, "source": "t",
+            "elements": [{"id": "stale", "type": "rectangle", "version": 1, "versionNonce": 1,
+                          "index": "a1", "isDeleted": false}],
+            "appState": {}, "files": {},
+        })
+        .to_string();
+        let (wrote, answer) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/b.excalidraw?expected_mtime_ns={}&authority_version=0",
+                canvas.session().token().unwrap()
+            ),
+            &drawn,
+        )
+        .await;
+        assert_eq!(wrote, StatusCode::OK, "{answer}");
+
+        // Both files go, the removals hold, and both come back empty.
+        for name in ["n.md", "b.excalidraw"] {
+            std::fs::remove_file(root.path().join(name)).unwrap();
+            let removed =
+                WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, removed.clone())
+                .await;
+            state
+                .scene_sessions
+                .reconcile_event(&workspace, removed)
+                .await;
+        }
+        page.session().test_backdate_pending_removal();
+        canvas.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.scene_sessions.reconcile_pending(&workspace).await;
+        assert!(
+            page.session().is_removed() && canvas.session().is_removed(),
+            "fixture: both removals are held"
+        );
+        for name in ["n.md", "b.excalidraw"] {
+            std::fs::write(root.path().join(name), "").unwrap();
+        }
+        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        crate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
+
+        let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
+        let (_, drawing) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
+        assert_eq!(
+            (
+                read["content"].as_str(),
+                page.session().authority_view().0,
+                drawing["content"]
+                    .as_str()
+                    .is_some_and(|scene| scene.contains("stale")),
+            ),
+            (Some(""), String::new(), false),
+            "(the document read, the document session's text, the drawing read holds the \
+             element from before the removal)"
+        );
+    }
+
     /// A write that names a session's version or object and nothing of the
     /// file (no token, no base hash, no create-only), which only a session
     /// that holds no file time judges, finds no session to take it: the

@@ -4376,6 +4376,13 @@ async fn reconcile_session_locked(
             // Equal content: merge_disk's silent-adopt branch.
             break 'fold false;
         }
+        // A removed session holds no text of its own, so the guards below
+        // have nothing to protect in it: the file back at its path, an empty
+        // one included, folds in as it is, and a read serves that file
+        // rather than the text the session held before the removal.
+        if matches!(st.session_state, SessionState::Removed) {
+            break 'fold false;
+        }
         let dirty = st.session_state.is_dirty();
         if disk_text.is_empty() && (dirty || st.disk_echo.any_recent_write()) {
             // An empty read right after our own writes is the classic

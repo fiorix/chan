@@ -3046,6 +3046,14 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
             session.merge_disk(disk_text, &disk_stat);
             return;
         }
+        // A removed session holds no scene of its own: the file back at its
+        // path, an empty one included, folds in as it is; parity with
+        // doc_sessions.
+        if matches!(st.session_state, SessionState::Removed) {
+            drop(st);
+            session.merge_disk(disk_text, &disk_stat);
+            return;
+        }
         let dirty = st.session_state.is_dirty();
         if disk_text.is_empty() && (dirty || st.disk_echo.any_recent_write()) {
             // The in-flight-upload placeholder guard; parity with
