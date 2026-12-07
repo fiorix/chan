@@ -122,6 +122,21 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
         .map_err(|error| BlockingTaskFailed { label, error })
 }
 
+/// Runs `work` to its end as a task of its own and returns its value, or the
+/// [`BlockingTaskFailed`] carrying `label` when the task did not return: it
+/// panicked, or a stopping runtime cancelled it. A request dropped meanwhile
+/// (a closed connection, the page's own deadline, a tunnel substream that
+/// ended) drops only its wait for the answer, so an operation that takes the
+/// workspace out of the tenant's cell always ends with one in it.
+pub(crate) async fn run_to_end<T: Send + 'static>(
+    label: &'static str,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, BlockingTaskFailed> {
+    tokio::spawn(work)
+        .await
+        .map_err(|error| BlockingTaskFailed { label, error })
+}
+
 /// Runs a response-producing closure on the blocking pool and maps a panicked
 /// task to a JSON 500 carrying `label`.
 pub(crate) async fn blocking_response(
@@ -161,12 +176,37 @@ impl<T: Send + 'static> Drop for DropOnPool<T> {
         let Some(value) = self.0.take() else {
             return;
         };
-        // Outside a runtime, or once it is shutting down, the value drops
-        // here: there is no pool to hand it to.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
-            Err(_) => drop(value),
+        // Outside a runtime there is no pool to hand the value to, and this
+        // thread drops it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The value sits in a slot that the pool's task and this thread both
+        // own; the task takes it out and drops it on its pool thread. A
+        // runtime that is shutting down refuses a new task inside the spawn,
+        // dropping the task there while it holds the pool's own lock, which
+        // every blocking spawn of that runtime takes: this thread's share
+        // keeps that drop from being the slot's last, and the value is
+        // dropped below, once the spawn has returned. A pool thread that
+        // drains its queue at the shutdown drops a queued task under no
+        // lock. The pool panics when the OS gives it no thread and it has
+        // none, with the task queued already; a drop does not unwind, so
+        // that is logged and nothing else.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(value)));
+        let handed = std::sync::Arc::clone(&slot);
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            runtime.spawn_blocking(move || {
+                let value = handed
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                drop(value);
+            });
+        }));
+        if spawned.is_err() {
+            tracing::warn!("no blocking thread could start to drop a value let go to the pool");
         }
+        drop(slot);
     }
 }
 
@@ -569,5 +609,98 @@ mod tests {
         let (_cfg, _root, state) = served_state();
         let response = with_blocking_tasks_cancelled(api_list_windows(State(state))).await;
         assert_blocking_task_failed(response, "list windows").await;
+    }
+
+    /// A value whose drop says which thread it runs on, then waits to be let
+    /// go, as a staged body's removal waits on its workspace's filesystem.
+    struct HeldDrop {
+        entered: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Drop for HeldDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(std::thread::current().id());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// A runtime whose blocking pool has begun its shutdown refuses a task
+    /// inside the spawn, and drops the task's closure there while it holds
+    /// the pool's own lock, which every blocking spawn of that runtime takes.
+    /// A value let go to the pool is not dropped inside that refusal: the
+    /// thread that let it go drops it once the spawn has returned, and
+    /// another blocking spawn returns while that drop is still held.
+    #[test]
+    fn a_value_a_stopping_runtime_refuses_to_drop_leaves_its_blocking_pool_free() {
+        const HELD: Duration = Duration::from_secs(30);
+        const SPAWN_BOUND: Duration = Duration::from_secs(5);
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let value = DropOnPool::new(HeldDrop {
+            entered,
+            release: std::sync::Mutex::new(released),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let dropping = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _context = handle.enter();
+                drop(value);
+            })
+        };
+        assert_eq!(
+            entry
+                .recv_timeout(HELD)
+                .expect("fixture: the value's drop never began"),
+            dropping.thread().id(),
+            "a stopping runtime's refused drop was not made by the thread that let the value go"
+        );
+        let (spawned, spawning) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            drop(handle.spawn_blocking(|| ()));
+            let _ = spawned.send(());
+        });
+        let free = spawning.recv_timeout(SPAWN_BOUND).is_ok();
+        release.send(()).unwrap();
+        dropping.join().unwrap();
+        other.join().unwrap();
+        assert!(
+            free,
+            "a blocking spawn waited {SPAWN_BOUND:?} behind the drop of a value its stopping \
+             runtime had refused"
+        );
+    }
+
+    /// The blocking pool panics when the OS gives it no thread and it has
+    /// none. A value let go to that pool is dropped without unwinding the
+    /// thread that let it go, which may already be unwinding.
+    #[test]
+    fn dropping_a_value_on_a_pool_that_has_no_thread_does_not_unwind() {
+        // A stack no OS grants, so the pool's first thread cannot start.
+        const NO_SUCH_STACK: usize = usize::MAX / 4 + 1;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .thread_stack_size(NO_SUCH_STACK)
+            .build()
+            .unwrap();
+        let _context = runtime.enter();
+        assert!(
+            std::panic::catch_unwind(|| drop(tokio::task::spawn_blocking(|| ()))).is_err(),
+            "fixture: the pool started a thread"
+        );
+        let value = DropOnPool::new(String::from("staged"));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value))).is_ok(),
+            "the drop of a value let go to the pool unwound when the pool could not start a thread"
+        );
     }
 }

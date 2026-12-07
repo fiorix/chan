@@ -159,6 +159,8 @@ pub struct SceneSession {
     write_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
     #[cfg(test)]
     store_gate: Mutex<Option<crate::doc_sessions::StoreGate>>,
+    #[cfg(test)]
+    resolve_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
 }
 
 struct AttachSink {
@@ -196,9 +198,10 @@ struct SceneState {
     /// Skip the debounce on the next flusher pass (detach, forced
     /// flush).
     flush_now: bool,
-    /// Authority changed since the last recovery record capture.
-    /// Record capture clears this under the state lock before IO, so
-    /// a push landing during persistence remains pending.
+    /// The record does not hold the session's state: an edit or a change
+    /// of state since the last record capture, or a record write that
+    /// failed. Record capture clears this under the state lock before IO,
+    /// so a push or a change landing during persistence remains pending.
     recovery_pending: bool,
     /// The close told the attachments `closed`, which stops their boards:
     /// their sockets close as at the end of live editing, also at an exit.
@@ -429,6 +432,20 @@ impl SceneState {
         self.session_state.mark_dirty(self.version);
     }
 
+    /// Move the session to `state`, answering the state it left, with its
+    /// record due, as a document session's change of state leaves it.
+    fn set_session_state(&mut self, state: SessionState) -> SessionState {
+        self.recovery_pending = true;
+        std::mem::replace(&mut self.session_state, state)
+    }
+
+    /// A flush wrote every change it captured: the session is dirty no
+    /// more, and its record is due, as for any change of state.
+    fn clear_after_flush(&mut self) {
+        self.session_state.clear_after_flush();
+        self.recovery_pending = true;
+    }
+
     /// The disk is in step again: no failure to report or restate.
     fn clear_flush_failures(&mut self) {
         self.flush_failures = 0;
@@ -485,6 +502,8 @@ impl SceneSession {
             write_gate: Mutex::new(None),
             #[cfg(test)]
             store_gate: Mutex::new(None),
+            #[cfg(test)]
+            resolve_gate: Mutex::new(None),
         }
     }
 
@@ -776,6 +795,8 @@ impl SceneSession {
             write_gate: Mutex::new(None),
             #[cfg(test)]
             store_gate: Mutex::new(None),
+            #[cfg(test)]
+            resolve_gate: Mutex::new(None),
         }
     }
 
@@ -925,6 +946,29 @@ impl SceneSession {
     #[cfg(test)]
     pub(crate) fn test_mark_record_pending(&self) {
         self.lock_state().recovery_pending = true;
+    }
+
+    /// Hold this session's next reload that resolves between its change of
+    /// the session and its record step.
+    #[cfg(test)]
+    pub(crate) fn test_hold_after_resolve(&self, gate: crate::doc_sessions::RecordGate) {
+        *self
+            .resolve_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_resolve_gate(&self) {
+        let gate = self
+            .resolve_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
     }
 
     /// Hold this session's next write of its file at its gate, after the
@@ -1091,7 +1135,8 @@ impl SceneSession {
     /// permitted. Collaborative updates remain live during conflicts;
     /// PUT must instead direct the caller to explicit resolution
     /// without mutating authority. While the registry's `editors` are
-    /// frozen nothing is applied, as for a document.
+    /// frozen nothing is applied, as for a document, and a session that
+    /// turned removed takes nothing either: the write goes to the disk path.
     pub(crate) fn apply_http_replace(
         &self,
         body: &str,
@@ -1107,6 +1152,9 @@ impl SceneSession {
         // A close took this session: it takes and writes nothing.
         if self.closed.load(Ordering::SeqCst) {
             return Ok(HttpReplaceOutcome::Closed);
+        }
+        if matches!(st.session_state, SessionState::Removed) {
+            return Ok(HttpReplaceOutcome::Removed);
         }
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
             return Ok(HttpReplaceOutcome::Conflicted { disk_mtime_ns });
@@ -1217,13 +1265,14 @@ impl SceneSession {
                     authority_version: st.version,
                 };
                 st.write_budget = disk_budget;
-                st.session_state = if Scene::parse(&st.baseline.content)
+                let merged = if Scene::parse(&st.baseline.content)
                     .is_ok_and(|baseline| baseline.file_content_eq(&st.scene))
                 {
                     SessionState::Clean
                 } else {
                     SessionState::Dirty { since: dirty_since }
                 };
+                st.set_session_state(merged);
                 st.flush_now = st.session_state.is_dirty();
                 st.clear_flush_failures();
             }
@@ -1249,15 +1298,16 @@ impl SceneSession {
             }
             _ => format!("scene-{}", NEXT_CONFLICT_ID.fetch_add(1, Ordering::Relaxed)),
         };
-        st.session_state = SessionState::Conflicted(SessionConflict {
+        let authority_version = st.version;
+        st.set_session_state(SessionState::Conflicted(SessionConflict {
             id,
             baseline_version,
             disk_version,
-            authority_version: st.version,
+            authority_version,
             disk_mtime_ns,
             disk_content,
             pending: None,
-        });
+        }));
         st.flush_now = false;
     }
 
@@ -1312,7 +1362,7 @@ impl SceneSession {
                     authority_version: st.version,
                 };
                 st.write_budget = disk_budget;
-                st.session_state = SessionState::Clean;
+                st.set_session_state(SessionState::Clean);
                 st.clear_flush_failures();
             }
             Err(e) => {
@@ -1343,7 +1393,7 @@ impl SceneSession {
         st.flushed_mtime_ns = None;
         st.flushed_size = None;
         st.write_budget = TEXT_WRITE_LIMIT;
-        st.session_state = SessionState::Removed;
+        st.set_session_state(SessionState::Removed);
         st.flush_now = false;
         // Nothing to write is left, so no write is failing.
         st.clear_flush_failures();
@@ -1366,6 +1416,8 @@ impl SceneSession {
         let _io = self.io_lock.lock().await;
         let resolution = self.reload_conflict_locked(editors);
         if resolution == Resolution::Resolved {
+            #[cfg(test)]
+            self.wait_at_resolve_gate().await;
             if let Err(error) = self.persist_record(workspace).await {
                 tracing::warn!(error = %error, path = %self.path, "persist scene recovery failed");
             }
@@ -1394,7 +1446,7 @@ impl SceneSession {
         if disk_version == content_hash(REMOVED_DISK_MARKER) {
             st.flushed_mtime_ns = None;
             st.flushed_size = None;
-            st.session_state = SessionState::Removed;
+            st.set_session_state(SessionState::Removed);
             st.flush_now = false;
             st.clear_flush_failures();
             st.fan(&serialize(&ServerFrame::Removed));
@@ -1435,7 +1487,7 @@ impl SceneSession {
             authority_version: st.version,
         };
         st.write_budget = disk_budget;
-        st.session_state = SessionState::Clean;
+        st.set_session_state(SessionState::Clean);
         st.flush_now = false;
         st.clear_flush_failures();
         if !changed {
@@ -1471,15 +1523,13 @@ impl SceneSession {
             if self.closed.load(Ordering::SeqCst) {
                 return Resolution::Closed;
             }
-            let dirty = SessionState::Dirty {
+            if !matches!(st.session_state, SessionState::Conflicted(_)) {
+                return Resolution::Failed;
+            }
+            let SessionState::Conflicted(conflict) = st.set_session_state(SessionState::Dirty {
                 since: Instant::now(),
-            };
-            let conflict = match std::mem::replace(&mut st.session_state, dirty) {
-                SessionState::Conflicted(conflict) => conflict,
-                other => {
-                    st.session_state = other;
-                    return Resolution::Failed;
-                }
+            }) else {
+                unreachable!("the session was seen in conflict under its state lock");
             };
             let kept = (st.flushed_mtime_ns, st.flushed_size, st.baseline.verbatim);
             st.flushed_mtime_ns = conflict.disk_mtime_ns;
@@ -1509,7 +1559,7 @@ impl SceneSession {
                 st.baseline.verbatim = verbatim;
                 let mut conflict = conflict;
                 conflict.authority_version = st.version;
-                st.session_state = SessionState::Conflicted(conflict);
+                st.set_session_state(SessionState::Conflicted(conflict));
                 st.flush_now = false;
             }
         }
@@ -1570,7 +1620,7 @@ impl SceneSession {
         };
         st.write_budget = semantic_write_budget(Some(stat.size));
         if st.version == epoch {
-            st.session_state.clear_after_flush();
+            st.clear_after_flush();
         }
         let frame = flush_frame(&st);
         st.fan(&frame);
@@ -3078,7 +3128,8 @@ pub(crate) async fn characterization_http_trace(
         match outcome {
             HttpReplaceOutcome::Applied
             | HttpReplaceOutcome::Frozen
-            | HttpReplaceOutcome::Closed => {
+            | HttpReplaceOutcome::Closed
+            | HttpReplaceOutcome::Removed => {
                 panic!("characterization expected a refusal of the write's own")
             }
             HttpReplaceOutcome::PreconditionRequired {
@@ -4739,6 +4790,220 @@ mod tests {
             (reaped_while_due, session.closed.load(Ordering::SeqCst)),
             (false, true),
             "(reaped while its record removal was due, reaped once it ran)"
+        );
+    }
+
+    /// A change of a drawing session's state that a test cancels at its
+    /// record step.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        /// A reload that resolves a conflict to the file's scene.
+        ReloadToClean,
+        /// A reload that resolves a conflict over the file's removal.
+        ReloadToRemoved,
+        /// An overwrite of a conflict whose write lands.
+        Overwrite,
+        /// A flush of a dirty scene that lands.
+        Flush,
+    }
+
+    /// The drawing twin: a reload, an overwrite or a flush whose caller is
+    /// dropped while its record step waits for the record lock leaves the
+    /// session's record due, so the flusher's next tick writes or removes it
+    /// before the reaper may close the session, and no record of the state
+    /// the session left stays for the next open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_change_whose_record_step_is_cancelled_strands_no_record() {
+        for change in [
+            Change::ReloadToClean,
+            Change::ReloadToRemoved,
+            Change::Overwrite,
+            Change::Flush,
+        ] {
+            let mut baseline_element = elem("x", 1, 1, "a1");
+            baseline_element["x"] = json!(10);
+            let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+            let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+            let session = Arc::clone(handle.session());
+            let mut local_element = elem("x", 2, 2, "a1");
+            local_element["x"] = json!(20);
+            handle.push(vec![local_element], None, None).unwrap();
+            match change {
+                Change::ReloadToClean | Change::Overwrite => {
+                    let mut disk_element = elem("x", 2, 3, "a1");
+                    disk_element["x"] = json!(30);
+                    let disk = body(json!([disk_element]));
+                    fx.external_write("b.excalidraw", &disk);
+                    let stat = fx.workspace.stat("b.excalidraw").unwrap();
+                    session.merge_disk(disk, &stat);
+                }
+                Change::ReloadToRemoved => {
+                    std::fs::remove_file(fx.root.path().join("b.excalidraw")).unwrap();
+                    session.mark_removed();
+                }
+                Change::Flush => {}
+            }
+            session.persist_record(&fx.workspace).await.unwrap();
+            let before = record_on_disk(&fx, "b.excalidraw", "x");
+            assert_eq!(
+                before,
+                if matches!(change, Change::Flush) {
+                    "dirty x"
+                } else {
+                    "conflicted x"
+                },
+                "fixture: {change:?}"
+            );
+            drop(handle);
+            backdate_detach(&session);
+            // The flusher's tick writes the record of the state the session
+            // holds now, under the record lock ...
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let (landed_tx, landed) = std::sync::mpsc::channel();
+            session.test_mark_record_pending();
+            session.test_hold_next_store(crate::doc_sessions::StoreGate {
+                entered: entered_tx,
+                release: release_rx,
+                landed: landed_tx,
+            });
+            let ticking = {
+                let session = Arc::clone(&session);
+                let workspace = Arc::clone(&fx.workspace);
+                tokio::spawn(async move { session.persist_pending_recovery(&workspace).await })
+            };
+            assert!(
+                heard_within(entered).await,
+                "fixture: the tick's write was held"
+            );
+            // ... while the change runs, and its caller is dropped once the
+            // change is in and its record step waits for that lock.
+            let changing = async {
+                match change {
+                    Change::ReloadToClean | Change::ReloadToRemoved => {
+                        session
+                            .reload_conflict(&fx.workspace, fx.registry.freezes())
+                            .await;
+                    }
+                    Change::Overwrite => {
+                        session
+                            .overwrite_conflict(
+                                &fx.workspace,
+                                &fx.self_writes,
+                                fx.registry.freezes(),
+                            )
+                            .await;
+                    }
+                    Change::Flush => {
+                        flush_session(&session, &fx.workspace, &fx.self_writes).await;
+                    }
+                }
+            };
+            let changed = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::pin!(changing);
+                loop {
+                    tokio::select! {
+                        () = &mut changing => return false,
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                    if !session.holds_unwritten_text() {
+                        return true;
+                    }
+                }
+            })
+            .await
+            .ok();
+            assert_eq!(
+                changed,
+                Some(true),
+                "fixture: {change:?} changed the session and waits at its record step"
+            );
+            let _ = release.send(());
+            assert!(
+                heard_within(landed).await,
+                "fixture: the tick's write landed"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(10), ticking).await;
+            session.persist_pending_recovery(&fx.workspace).await;
+            fx.registry.reap_pass();
+            assert_eq!(
+                (
+                    record_on_disk(&fx, "b.excalidraw", "x"),
+                    session.closed.load(Ordering::SeqCst)
+                ),
+                ("missing".to_string(), true),
+                "(the record, the session reaped) after {change:?} was cancelled at its record step"
+            );
+        }
+    }
+
+    /// The drawing twin: a reap pass between a reload's change of the
+    /// session and its record step leaves the session, whose record step,
+    /// still under `io_lock`, then removes the conflict's record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reap_between_a_drawings_reload_and_its_record_step_leaves_the_session() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        handle.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        session.merge_disk(disk, &stat);
+        session.persist_record(&fx.workspace).await.unwrap();
+        drop(handle);
+        backdate_detach(&session);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_after_resolve(crate::doc_sessions::RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let reloading = {
+            let session = Arc::clone(&session);
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                session
+                    .reload_conflict(&workspace, &Freezes::default())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("the reload resolved")
+            .expect("gate");
+        fx.registry.reap_pass();
+        let reaped_between = session.closed.load(Ordering::SeqCst);
+        let io_held = session.io_lock.try_lock().is_err();
+        let _ = release.send(());
+        let resolution = tokio::time::timeout(Duration::from_secs(10), reloading)
+            .await
+            .expect("the reload ended")
+            .unwrap();
+        fx.registry.reap_pass();
+        assert_eq!(
+            (
+                reaped_between,
+                io_held,
+                resolution,
+                record_on_disk(&fx, "b.excalidraw", "x"),
+                session.closed.load(Ordering::SeqCst)
+            ),
+            (
+                false,
+                true,
+                Resolution::Resolved,
+                "missing".to_string(),
+                true
+            ),
+            "(reaped between the reload's change and its record step, io_lock held there, the \
+             resolution, the record, reaped after it)"
         );
     }
 

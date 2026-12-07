@@ -2492,6 +2492,10 @@ enum DiskWrite {
     /// A document or drawing session took the path while the body was
     /// arriving: the write is refused, and the session answers for it.
     SessionTook,
+    /// A close of the tenant's editors was under way at the commit
+    /// ([`editors_closing`]): nothing was written, and the write is safe to
+    /// send again once the workspace is open.
+    Frozen,
 }
 
 /// Hashes a write's body as it streams, for the equal-body check.
@@ -2950,6 +2954,40 @@ pub(super) mod after_preflight_hold {
     }
 }
 
+/// Runs a test's step in a classic write whose session a close took, after
+/// the session answered that and before the write is judged again, so the
+/// test can begin a freeze in between.
+#[cfg(test)]
+pub(super) mod judged_again_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` before the next classic write of `rel` under `root` is
+    /// judged again.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
 /// Runs a test's step where a disk-path write's staged body is dropped
 /// without its commit having taken it, on the thread that drops it.
 #[cfg(test)]
@@ -3014,7 +3052,9 @@ pub(super) mod staged_drop_hold {
 /// a body still arriving holds no lock: neither an attach nor another write
 /// of the path waits for it. A session in the removed state takes no write
 /// and does not refuse one. The file is judged by streamed reads
-/// ([`FileDigest`], [`file_holds`]), whatever its size.
+/// ([`FileDigest`], [`file_holds`]), whatever its size. The commit writes
+/// nothing once a close of the tenant's editors is under way
+/// ([`DiskWrite::Frozen`]).
 async fn write_streamed_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
@@ -3128,6 +3168,13 @@ async fn write_streamed_text(
             judge_disk_write(writable.stat.as_ref(), body_digest, digest, &preconditions)?
         {
             return Ok(DiskWrite::Unchanged(stat));
+        }
+        // Looked at last, under the path's lock and as close to the rename as
+        // the commit gets: a close that began before this look is refused
+        // here, and one that begins after it finds the file renamed once its
+        // own look comes, the path's sessions unchanged.
+        if editors_closing(&state) {
+            return Ok(DiskWrite::Frozen);
         }
         let reservation = state.self_writes.reserve_after_preflight(&path);
         match workspace.commit_staged(staged) {
@@ -3261,9 +3308,11 @@ pub async fn api_write_file(
     // that takes a write.
     //
     // A session a close took after this lookup (the reaper's, or a
-    // registry's) takes nothing, and the write is judged again by what
-    // holds the path now, with the text its body was read into, through the
-    // workspace the tenant's cell holds now. Never while the editors are
+    // registry's), or that turned removed while the body arrived, takes
+    // nothing, and the write is judged again by what holds the path now,
+    // with the text its body was read into, through the workspace the
+    // tenant's cell holds now: a removed session's path goes to the disk
+    // path, under the path's lock. Never while the editors are
     // frozen or the process is stopping: a close is then under way, and a
     // write judged again on the disk path would land over the text it wrote
     // (503, retried once the workspace is open again). A closed session
@@ -3311,6 +3360,8 @@ pub async fn api_write_file(
                 {
                     Some(response) => return response,
                     None => {
+                        #[cfg(test)]
+                        judged_again_hold::run(workspace.root(), &path);
                         workspace = match judged_again(&state) {
                             Ok(workspace) => workspace,
                             Err(response) => return *response,
@@ -3358,6 +3409,8 @@ pub async fn api_write_file(
                 {
                     Some(response) => return response,
                     None => {
+                        #[cfg(test)]
+                        judged_again_hold::run(workspace.root(), &path);
                         workspace = match judged_again(&state) {
                             Ok(workspace) => workspace,
                             Err(response) => return *response,
@@ -3377,6 +3430,7 @@ pub async fn api_write_file(
     let result = write_streamed_text(&state, workspace, path.clone(), preconditions, body).await;
     let stat = match result {
         Ok(DiskWrite::Written(stat) | DiskWrite::Unchanged(stat)) => stat,
+        Ok(DiskWrite::Frozen) => return editors_frozen_response("write"),
         Ok(DiskWrite::SessionTook) => {
             // The session that now holds the path names itself, so the
             // retry can name its version.
@@ -3423,19 +3477,27 @@ pub async fn api_write_file(
 /// its path, when each one it meets is closed by the time it applies.
 const SESSION_WRITE_DISPATCHES: usize = 4;
 
-/// The workspace a classic write whose session a close took is judged
-/// again through: the one the tenant's cell holds now. Refused (503 with
-/// `Retry-After`) while either registry's editors are frozen or the tenant
-/// is stopping, since a close is then under way and the write, judged again
-/// on the disk path, could land over the text that close wrote.
+/// The workspace a classic write whose session a close took, or turned
+/// removed, is judged again through: the one the tenant's cell holds now.
+/// Refused (503 with `Retry-After`) while a close is under way
+/// ([`editors_closing`]): the write, judged again on the disk path, could
+/// land over the text that close wrote.
 fn judged_again(state: &AppState) -> Result<Arc<chan_workspace::Workspace>, Box<Response>> {
-    let stopping = *state.shutdown_rx.borrow();
-    if stopping || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held() {
+    if editors_closing(state) {
         return Err(Box::new(editors_frozen_response("write")));
     }
     state
         .try_workspace()
         .map_err(|error| Box::new(err_state(&error)))
+}
+
+/// Whether a close of the tenant's editors is under way: either registry's
+/// editors are frozen (a removal's or a turn-off's hold, a reset, an
+/// import) or the tenant is stopping. No classic write lands then.
+fn editors_closing(state: &AppState) -> bool {
+    *state.shutdown_rx.borrow()
+        || state.doc_sessions.freezes().held()
+        || state.scene_sessions.freezes().held()
 }
 
 /// The text of a classic write's body for a session's divert: read whole
@@ -3615,7 +3677,9 @@ fn session_replace_response(
             true,
         )),
         HttpReplaceOutcome::Frozen => Some(editors_frozen_response("write")),
-        HttpReplaceOutcome::Closed => Some(session_closed_response("write")),
+        HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed => {
+            Some(session_closed_response("write"))
+        }
     }
 }
 
@@ -3680,8 +3744,9 @@ fn session_write_flush_response(
 /// with the conflicting disk token. A write that names another session
 /// object's id is the same 409 whatever its version and token, since
 /// both were read from an object that no longer holds the path. `None` when
-/// a close took the session before the write applied: nothing was applied,
-/// and the caller judges the write again by what holds the path now.
+/// a close took the session, or it turned removed, before the write
+/// applied: nothing was applied, and the caller judges the write again by
+/// what holds the path now.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -3698,7 +3763,7 @@ async fn write_via_session(
         )
         .await
     {
-        Ok(HttpReplaceOutcome::Closed) => return None,
+        Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return None,
         Ok(outcome) => outcome,
         Err(e) => {
             // DocTooLarge is the only reachable variant here: the
@@ -3726,7 +3791,8 @@ async fn write_via_session(
 /// disk path. An unresolved session conflict takes precedence and
 /// answers 409 with the conflicting disk token; otherwise a body that
 /// is not a usable scene is a 400 and never touches the session. `None`
-/// when a close took the session first, as for a document session.
+/// when a close took the session first, or it turned removed, as for a
+/// document session.
 async fn write_via_scene_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -3736,7 +3802,7 @@ async fn write_via_scene_session(
 ) -> Option<Response> {
     let outcome =
         match session.apply_http_replace(content, preconditions, state.scene_sessions.freezes()) {
-            Ok(HttpReplaceOutcome::Closed) => return None,
+            Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return None,
             Ok(outcome) => outcome,
             Err(e) => {
                 return Some(match e {
@@ -5471,6 +5537,42 @@ mod write_tests {
         .unwrap();
 
         assert_eq!(lines, 1);
+    }
+
+    /// The text stream a page loads a file through never ends in `done`
+    /// over fewer bytes than its `meta` announced: a file another program
+    /// truncates in place after the meta ends the stream in an error, so
+    /// the page does not take the prefix for the file and its saved text.
+    #[test]
+    fn stream_read_file_sync_of_a_file_truncated_after_its_meta_ends_in_an_error() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        workspace.write_text("note.md", "important").unwrap();
+        let file = root.path().join("note.md");
+        let mut types = Vec::new();
+
+        let result = stream_read_file_sync(&workspace, "note.md", |bytes| {
+            let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if event["type"] == "meta" {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_len(3)
+                    .unwrap();
+            }
+            types.push(event["type"].as_str().unwrap().to_string());
+            true
+        });
+
+        assert_eq!(
+            (result.is_err(), types.iter().any(|kind| kind == "done")),
+            (true, false),
+            "(the stream failed, it said done) over a truncated file: {types:?}"
+        );
     }
 
     #[test]
@@ -14203,7 +14305,8 @@ mod text_safety_tests {
 
     /// A classic write whose session a process exit's close took while its
     /// body arrived is refused (503) rather than judged again on the disk
-    /// path once the close let go of its freeze: the process is stopping.
+    /// path once the close let go of its freeze: the process is stopping,
+    /// and the write never reaches that path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_across_an_exits_close_takes_nothing() {
         let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -14244,13 +14347,23 @@ mod text_safety_tests {
                 chan_library::StopKind::Exit,
             )
             .await;
+        let mut judged = super::early_judgment_hold::watch(workspace.root(), "a.md");
         tx.send(Ok(Bytes::from_static(b"clobber"))).unwrap();
         drop(tx);
         let status = put_answered(put).await;
         assert_eq!(
-            (status, workspace.read_text("a.md").unwrap()),
-            (StatusCode::SERVICE_UNAVAILABLE, "base live".to_string()),
-            "(the write's answer, the file) after an exit's close took its session"
+            (
+                status,
+                workspace.read_text("a.md").unwrap(),
+                judged.try_recv().is_ok()
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "base live".to_string(),
+                false
+            ),
+            "(the write's answer, the file, the write reached the disk path) after an exit's \
+             close took its session"
         );
     }
 
@@ -14679,6 +14792,303 @@ mod text_safety_tests {
             ),
             (StatusCode::OK, true),
             "(the write's answer, the replacement took it)"
+        );
+    }
+
+    /// A tenant over a fresh workspace whose stop signal the test sends.
+    fn stoppable_app() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<AppState>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let opened = library.open_workspace(root.path()).unwrap();
+        let state = Arc::new(AppState {
+            shutdown_rx: stopped,
+            bulk_transfer: crate::state::test_support::make_test_bulk_transfer_tenant(),
+            ..crate::state::test_support::workspace_app_state(
+                library,
+                root.path().to_path_buf(),
+                opened,
+            )
+        });
+        (cfg, root, state, stop)
+    }
+
+    /// A classic write on the disk path commits nothing once the editors
+    /// are frozen or the process is stopping, whenever that began: its
+    /// commit looks at both under the path's lock, after its last look at
+    /// the file, and answers the frozen 503, so a close under way never
+    /// meets a file written after its look. The page keeps its text unsaved
+    /// and sends it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_commits_nothing_once_the_editors_freeze_or_the_process_stops() {
+        for stopping in [false, true] {
+            let (_cfg, _root, state, stop) = stoppable_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "base").unwrap();
+            let frozen = Arc::new(std::sync::Mutex::new(None));
+            {
+                let (state, frozen) = (state.clone(), Arc::clone(&frozen));
+                super::after_preflight_hold::set(
+                    workspace.root(),
+                    "a.md",
+                    Box::new(move || {
+                        if stopping {
+                            stop.send(true).unwrap();
+                        } else {
+                            *frozen.lock().unwrap() =
+                                Some(crate::routes::metadata::EditorFreeze::new(&state));
+                        }
+                    }),
+                );
+            }
+            let (status, _) = http(&state, "PUT", "/api/fs/a.md", "clobber").await;
+            let on_disk = workspace.read_text("a.md").unwrap();
+            frozen.lock().unwrap().take();
+            assert_eq!(
+                (status, on_disk.as_str()),
+                (StatusCode::SERVICE_UNAVAILABLE, "base"),
+                "(the write's answer, the file) when {} after the write's last look at the file",
+                if stopping {
+                    "the process stopped"
+                } else {
+                    "the editors froze"
+                }
+            );
+        }
+    }
+
+    /// Whether `session_removed` turns false, or `judged` hears, within ten
+    /// seconds: what a classic write did once it had its body.
+    async fn took_or_judged(
+        session_removed: impl Fn() -> bool,
+        judged: tokio::sync::oneshot::Receiver<()>,
+    ) -> Option<bool> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::pin!(judged);
+            loop {
+                if !session_removed() {
+                    return true;
+                }
+                tokio::select! {
+                    _ = &mut judged => return false,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// A classic write whose session turned removed while its body arrived
+    /// (the file deleted and the removal reconciled) is not taken by that
+    /// session: the session takes no write in the removed state, and the
+    /// write is judged on the disk path, under the path's lock, as a write
+    /// to a path no session holds.
+    ///
+    /// A changed save that names the session's version and the base hash of
+    /// its text, arriving while another write recreates the file and holds
+    /// the path, is refused there (the file is not what it was based on),
+    /// and the session never holds text the recreated file lacks. A save of
+    /// the session's own text recreates the file, so its 200 means the file
+    /// holds it. Documents, and drawings, whose saves name no base hash.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_to_a_session_that_turned_removed_is_judged_on_the_disk_path() {
+        for (drawing, changed) in [(false, true), (false, false), (true, false)] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (path, seed) = if drawing {
+                ("b.excalidraw", BOARD.to_string())
+            } else {
+                ("a.md", "one\n".to_string())
+            };
+            workspace.write_text(path, &seed).unwrap();
+            let removed =
+                WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default());
+            let (page, is_removed): (Box<dyn std::any::Any + Send>, Box<dyn Fn() -> bool + Send>) =
+                if drawing {
+                    let mut canvas = state
+                        .scene_sessions
+                        .attach(&workspace, path, "w1")
+                        .await
+                        .unwrap();
+                    let frames = canvas.take_frames();
+                    let session = Arc::clone(canvas.session());
+                    (
+                        Box::new((canvas, frames)),
+                        Box::new(move || session.is_removed()),
+                    )
+                } else {
+                    let mut page = state
+                        .doc_sessions
+                        .attach(&workspace, path, "w1", None)
+                        .await
+                        .unwrap();
+                    let frames = page.take_frames();
+                    let session = Arc::clone(page.session());
+                    (
+                        Box::new((page, frames)),
+                        Box::new(move || session.is_removed()),
+                    )
+                };
+            let uri = if changed {
+                let view = state.doc_sessions.get(path).unwrap().http_write_view();
+                let base = hex(&crate::self_writes::normalized_text_sha256(&seed));
+                format!(
+                    "/api/fs/{path}?authority_version={}&base_sha256={base}",
+                    view.authority_version
+                )
+            } else {
+                format!("/api/fs/{path}")
+            };
+            let (tx, put) = put_arriving(&state, uri, String::new());
+            // The route found the session, which takes its writes, and waits
+            // for the body; the file is deleted and the removal reconciled.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            std::fs::remove_file(root.path().join(path)).unwrap();
+            if drawing {
+                let session = state.scene_sessions.get(path).unwrap();
+                state
+                    .scene_sessions
+                    .reconcile_event(&workspace, removed)
+                    .await;
+                session.test_backdate_pending_removal();
+                state.scene_sessions.reconcile_pending(&workspace).await;
+            } else {
+                let session = state.doc_sessions.get(path).unwrap();
+                state
+                    .doc_sessions
+                    .reconcile_event(&workspace, removed)
+                    .await;
+                session.test_backdate_pending_removal();
+                state.doc_sessions.reconcile_pending(&workspace).await;
+            }
+            assert!(is_removed(), "fixture: removed");
+            if changed {
+                // Another write recreates the file: between its last look at
+                // the sessions and its rename, the first write's body arrives.
+                let took = Arc::new(std::sync::Mutex::new(None));
+                {
+                    let took = Arc::clone(&took);
+                    let root = workspace.root().to_path_buf();
+                    let runtime = tokio::runtime::Handle::current();
+                    super::after_preflight_hold::set(
+                        workspace.root(),
+                        path,
+                        Box::new(move || {
+                            // Past this write's own early judgment: the next
+                            // one is the first write's, on the disk path.
+                            let judged = super::early_judgment_hold::watch(&root, path);
+                            tx.send(Ok(Bytes::from("one\nlocal\n"))).unwrap();
+                            drop(tx);
+                            *took.lock().unwrap() =
+                                runtime.block_on(took_or_judged(is_removed, judged));
+                        }),
+                    );
+                }
+                let (recreated, _) = http(
+                    &state,
+                    "PUT",
+                    &format!("/api/fs/{path}?if_absent=true"),
+                    "two\n",
+                )
+                .await;
+                let first = put_answered(put).await;
+                let session_text = state.doc_sessions.get(path).unwrap().http_read_view();
+                drop(page);
+                assert_eq!(
+                    (
+                        recreated,
+                        *took.lock().unwrap(),
+                        first,
+                        workspace.read_text(path).unwrap()
+                    ),
+                    (
+                        StatusCode::OK,
+                        Some(false),
+                        StatusCode::CONFLICT,
+                        "two\n".to_string()
+                    ),
+                    "(the recreating write's answer, the removed session took the first write \
+                     while it held the path, the first write's answer, the file); the session \
+                     holds {:?}",
+                    session_text.content
+                );
+            } else {
+                tx.send(Ok(Bytes::from(seed.clone()))).unwrap();
+                drop(tx);
+                let status = put_answered(put).await;
+                let on_disk = workspace.read_text(path).ok();
+                drop(page);
+                assert_eq!(
+                    (status, on_disk),
+                    (StatusCode::OK, Some(seed.clone())),
+                    "(the save's answer, the file) for {path}"
+                );
+            }
+        }
+    }
+
+    /// A classic write whose session a close took, with no freeze held at
+    /// its answer, is refused as frozen (503) by the route when a freeze
+    /// began before it is judged again, and never reaches the disk path,
+    /// even past a freeze that ends before that path would look at it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_classic_write_judged_again_once_a_freeze_began_is_refused() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "base").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let frames = page.take_frames();
+        let (tx, put) = put_arriving(&state, "/api/fs/a.md".to_string(), String::new());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(page);
+        drop(frames);
+        state
+            .doc_sessions
+            .close_all("reset", Some(&workspace), &state.self_writes)
+            .await;
+        let frozen = Arc::new(std::sync::Mutex::new(None));
+        {
+            let (state, frozen) = (state.clone(), Arc::clone(&frozen));
+            super::judged_again_hold::set(
+                workspace.root(),
+                "a.md",
+                Box::new(move || {
+                    *frozen.lock().unwrap() =
+                        Some(crate::routes::metadata::EditorFreeze::new(&state));
+                }),
+            );
+        }
+        {
+            let frozen = Arc::clone(&frozen);
+            super::after_preflight_hold::set(
+                workspace.root(),
+                "a.md",
+                Box::new(move || {
+                    frozen.lock().unwrap().take();
+                }),
+            );
+        }
+        tx.send(Ok(Bytes::from_static(b"zombie"))).unwrap();
+        drop(tx);
+        let status = put_answered(put).await;
+        let on_disk = workspace.read_text("a.md").unwrap();
+        frozen.lock().unwrap().take();
+        assert_eq!(
+            (status, on_disk.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "base"),
+            "(the write's answer, the file) once a freeze began before it was judged again"
         );
     }
 }

@@ -93,13 +93,17 @@ pub async fn api_storage_reset(
     // The reset runs on the runtime, its filesystem work (the wipe, the
     // reopen, the editors' writes) on the blocking pool: every wait it makes,
     // for the cell, a path's lock, the editors and the workspace's release,
-    // takes no thread of the pool.
-    match perform_reset(&state, mode).await {
-        Ok(report) => Json(ResetResponse {
+    // takes no thread of the pool. It runs as a task of its own, so a request
+    // dropped while the workspace is out of its cell leaves the swap to put
+    // one back.
+    let swap = super::run_to_end("reset", async move { perform_reset(&state, mode).await });
+    match swap.await {
+        Ok(Ok(report)) => Json(ResetResponse {
             removed_entries: report.removed_entries,
         })
         .into_response(),
-        Err(e) => err_from_reset(&e),
+        Ok(Err(e)) => err_from_reset(&e),
+        Err(failed) => failed.into_response(),
     }
 }
 
@@ -657,13 +661,107 @@ mod tests {
         }
     }
 
+    /// A reset or an import whose request is dropped while it swaps the
+    /// workspace (the page's own deadline, a closed tab, a tunnel substream
+    /// that ended) runs to its end: the cell is filled again, the text a
+    /// live session held reached its file, and the next save is answered.
+    /// A swap cut short at the drop would leave the tenant with no
+    /// workspace, every request answered with a permanent 500, until the
+    /// process restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_or_an_import_whose_request_is_dropped_mid_swap_runs_to_its_end() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        for import in [false, true] {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("live.md", "original").unwrap();
+            let archive = import.then(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("metadata.tar.zst");
+                state
+                    .library
+                    .export_metadata_archive(
+                        &state.workspace_root,
+                        &path,
+                        chan_workspace::MetadataExportOptions {
+                            chan_version: "test".into(),
+                        },
+                    )
+                    .unwrap();
+                std::fs::read(path).unwrap()
+            });
+            let mut doc = state
+                .doc_sessions
+                .attach(&workspace, "live.md", "w1", None)
+                .await
+                .unwrap();
+            let frames = doc.take_frames();
+            doc.session()
+                .apply_replace("writer", "dirty content")
+                .unwrap();
+            // An outside reference keeps the swap at its first wait, with the
+            // workspace out of its cell, when the request is dropped.
+            let route = {
+                let state = state.clone();
+                tokio::spawn(async move { session_operation(state, archive.as_deref()).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            route.abort();
+            let _ = route.await;
+            drop(workspace);
+            drop((doc, frames));
+            let filled = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match state.try_workspace() {
+                        Ok(workspace) => break workspace,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    }
+                }
+            })
+            .await;
+            let Ok(filled) = filled else {
+                panic!(
+                    "the {} whose request was dropped left the tenant with no workspace: {:?}",
+                    if import { "import" } else { "reset" },
+                    state.try_workspace().map(drop)
+                );
+            };
+            let kept = filled.read_text("live.md").unwrap();
+            drop(filled);
+            let saved = crate::router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/fs/live.md")
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(Body::from("saved"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                (kept.as_str(), saved),
+                ("dirty content", StatusCode::OK),
+                "(the live text in its file, the next save's answer) after the {} whose \
+                 request was dropped",
+                if import { "import" } else { "reset" }
+            );
+        }
+    }
+
     /// A reset that finds the workspace still held fills the cell again and
     /// loads the records no session holds without a thread of the blocking
     /// pool waiting for a path's lock: on a pool of one thread, beside an
     /// attach of a path whose record is not loaded, which holds the path's
     /// lock until its read, held until the reload waits for that path, gets
     /// the one thread, the reset answers busy and the attach builds its
-    /// session from the record. Documents and drawings.
+    /// session from the record, which the reload, finding the path taken
+    /// once it has its lock, leaves as the path's session. Documents and
+    /// drawings.
     #[cfg(unix)]
     #[test]
     fn a_busy_reset_beside_an_attach_of_an_unloaded_record_ends_on_a_pool_of_one() {
@@ -739,6 +837,8 @@ mod tests {
                     tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await.0 })
                 };
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                // The attach answers its session's text and the session it
+                // built, by address.
                 let attach_task = {
                     let state = state.clone();
                     tokio::spawn(async move {
@@ -747,14 +847,24 @@ mod tests {
                                 .scene_sessions
                                 .attach(&workspace, path, "w1")
                                 .await
-                                .map(|handle| handle.session().http_read_view().content)
+                                .map(|handle| {
+                                    (
+                                        handle.session().http_read_view().content,
+                                        Arc::as_ptr(handle.session()) as usize,
+                                    )
+                                })
                                 .map_err(|error| error.to_string())
                         } else {
                             state
                                 .doc_sessions
                                 .attach(&workspace, path, "w1", None)
                                 .await
-                                .map(|handle| handle.session().http_read_view().content)
+                                .map(|handle| {
+                                    (
+                                        handle.session().http_read_view().content,
+                                        Arc::as_ptr(handle.session()) as usize,
+                                    )
+                                })
                                 .map_err(|error| error.to_string())
                         }
                     })
@@ -772,10 +882,22 @@ mod tests {
                 })
                 .await;
                 drop(held);
-                outcome
+                // The session the registry holds for the path once both ended.
+                let holds = if drawing {
+                    state
+                        .scene_sessions
+                        .get(path)
+                        .map(|session| Arc::as_ptr(&session) as usize)
+                } else {
+                    state
+                        .doc_sessions
+                        .get(path)
+                        .map(|session| Arc::as_ptr(&session) as usize)
+                };
+                outcome.map(|(reset, attached)| (reset, attached, holds))
             });
             runtime.shutdown_background();
-            let (reset_status, attached) = outcome.unwrap_or_else(|_| {
+            let (reset_status, attached, holds) = outcome.unwrap_or_else(|_| {
                 panic!(
                     "a busy reset beside an attach of an unloaded {} record did not end on a \
                      blocking pool of one",
@@ -789,9 +911,15 @@ mod tests {
             );
             assert!(
                 attached
-                    .as_deref()
-                    .is_ok_and(|text| text.contains("saved-in-record")),
+                    .as_ref()
+                    .is_ok_and(|(text, _)| text.contains("saved-in-record")),
                 "the attach answered {attached:?}"
+            );
+            assert_eq!(
+                holds,
+                attached.as_ref().ok().map(|(_, session)| *session),
+                "the registry holds the session the attach built, not one the reload built \
+                 over it"
             );
         }
     }

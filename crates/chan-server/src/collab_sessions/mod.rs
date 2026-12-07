@@ -322,6 +322,11 @@ pub(crate) enum HttpReplaceOutcome {
     /// write looked it up. Nothing was applied, and the write is judged
     /// again by what holds the path now.
     Closed,
+    /// The session turned removed (its file is gone) after the write looked
+    /// it up. A removed session takes no classic write: nothing was applied,
+    /// and the write is judged again, on the disk path under the path's lock,
+    /// as a write to a path no session takes.
+    Removed,
 }
 
 pub(crate) struct HttpWriteView {

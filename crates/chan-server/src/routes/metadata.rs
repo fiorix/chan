@@ -102,10 +102,16 @@ pub async fn api_metadata_import(
 
     // The import runs on the runtime, its filesystem work on the blocking
     // pool: every wait it makes, for the cell, a path's lock, the editors'
-    // writes and the workspace's release, takes no thread of the pool.
-    match perform_metadata_import(&state, bytes, rescan, force_scm).await {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => err_from_metadata_import(&e),
+    // writes and the workspace's release, takes no thread of the pool. It
+    // runs as a task of its own, so a request dropped while the workspace is
+    // out of its cell leaves the swap to put one back.
+    let swap = crate::routes::run_to_end("import", async move {
+        perform_metadata_import(&state, bytes, rescan, force_scm).await
+    });
+    match swap.await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => err_from_metadata_import(&e),
+        Err(failed) => failed.into_response(),
     }
 }
 
