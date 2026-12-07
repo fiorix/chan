@@ -1694,19 +1694,10 @@ impl StagedStream {
     /// the commit replaces, so a change to them while the body streamed is
     /// kept.
     pub(crate) fn commit_in(self, dir: &cap_std::fs::Dir) -> Result<bool> {
-        let Self { tmp, rel, leaf } = self;
-        let named = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => dir.open_dir(parent),
-            None => dir.try_clone(),
-        };
-        let named = match named {
-            Ok(named) => named,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(map_cap_err(error, &rel)),
-        };
-        if !same_dir(tmp.parent(), &named).map_err(|e| map_cap_err(e, &rel))? {
+        let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
-        }
+        };
+        let Self { tmp, rel, leaf } = self;
         let preserved = capture_metadata_in(&named, Path::new(&leaf));
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
@@ -1716,6 +1707,31 @@ impl StagedStream {
         tmp.replace(&leaf).map_err(|e| map_cap_err(e, &rel))?;
         sync_dir_handle(&parent)?;
         Ok(true)
+    }
+}
+
+impl StagedStream {
+    /// Whether the folder the temporary was made in is the folder the
+    /// target's path names under `dir` now. It only looks: a folder missing
+    /// at the path is not made, and answers false.
+    pub(crate) fn folder_is_named_in(&self, dir: &cap_std::fs::Dir) -> Result<bool> {
+        Ok(self.named_folder_in(dir)?.is_some())
+    }
+
+    /// The folder the target's path names under `dir` now, when it is the
+    /// folder the temporary was made in.
+    fn named_folder_in(&self, dir: &cap_std::fs::Dir) -> Result<Option<cap_std::fs::Dir>> {
+        let named = match self.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let named = match named {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(map_cap_err(error, &self.rel)),
+        };
+        let same = same_dir(self.tmp.parent(), &named).map_err(|e| map_cap_err(e, &self.rel))?;
+        Ok(same.then_some(named))
     }
 }
 

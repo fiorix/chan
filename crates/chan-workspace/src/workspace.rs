@@ -2284,6 +2284,15 @@ impl Workspace {
         self.fs.commit_staged(staged)
     }
 
+    /// Whether the folder `staged` was made in is the folder its path names
+    /// now, as [`commit_staged`](Self::commit_staged) judges it, by a look
+    /// that makes no folder: a caller that would make the path's folders
+    /// before the commit (a writability preflight) asks this first, so a
+    /// write whose folder moved away leaves no folder at its path.
+    pub fn staged_folder_is_named(&self, staged: &StagedWrite) -> Result<bool> {
+        self.fs.staged_folder_is_named(staged)
+    }
+
     /// Atomically replace one workspace file from caller-fed chunks.
     ///
     /// The target is untouched unless `feed` returns success and every chunk

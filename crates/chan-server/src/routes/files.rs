@@ -3225,6 +3225,17 @@ async fn write_streamed_text(
                 workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
             })
         };
+        // The folder the body was staged in must still be the folder the path
+        // names, looked at before the preflight below, which makes the
+        // path's folders: a write whose folder moved away answers the
+        // conflict and leaves no folder behind at its path.
+        if !workspace.staged_folder_is_named(&staged)? {
+            let current_mtime_ns = match workspace.classify_workspace_path(&path) {
+                Ok(chan_workspace::WorkspacePath::Regular(stat)) => stat.mtime_ns,
+                _ => None,
+            };
+            return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
+        }
         let writable = workspace.ensure_writable(&path)?;
         #[cfg(test)]
         after_preflight_hold::run(workspace.root(), &path);
@@ -15359,7 +15370,8 @@ mod text_safety_tests {
     /// the file put at its path) or moved out of the workspace, the write
     /// answers the write conflict naming the file at the path now, the file
     /// at the path keeps its text, nothing is written into the moved folder
-    /// or outside the workspace, and the temporary is gone.
+    /// or outside the workspace, the temporary is gone, and no folder is
+    /// made at the path of one moved out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_staged_write_whose_folder_moved_commits_nothing() {
         for outside in [false, true] {
@@ -15404,15 +15416,18 @@ mod text_safety_tests {
                     std::fs::read_to_string(notes.join("a.md")).ok(),
                     std::fs::read_to_string(moved.join("a.md")).unwrap(),
                     write_temporaries(&moved),
+                    notes.is_dir(),
                 ),
                 (
                     StatusCode::CONFLICT,
                     (!outside).then(|| "base".to_string()),
                     "base".to_string(),
                     Vec::<String>::new(),
+                    !outside,
                 ),
                 "(the answer, the file at the path, the file in the moved folder, temporaries \
-                 left there) after a write whose folder was {} while its body arrived",
+                 left there, a folder at the path) after a write whose folder was {} while its \
+                 body arrived",
                 if outside {
                     "moved out of the workspace"
                 } else {

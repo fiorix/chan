@@ -536,6 +536,13 @@ impl RootedFs {
         }
     }
 
+    /// Whether the folder `staged` was made in is the folder its path names
+    /// now, as its commit judges it, by a look that makes no folder.
+    pub(crate) fn staged_folder_is_named(&self, staged: &StagedWrite) -> Result<bool> {
+        let (dir, _) = self.resolve_io(&staged.rel)?;
+        staged.stream.folder_is_named_in(&dir)
+    }
+
     /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
     /// staged, and stat the file it became, as
     /// [`write_atomic_stream`](Self::write_atomic_stream) ends, only into the
