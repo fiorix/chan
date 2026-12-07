@@ -8372,7 +8372,11 @@ pub async fn api_delete_file(
 /// `file_not_empty`, the file kept. A file another writer filled since the
 /// tab read it is not empty, and nor is an empty file whose live session
 /// holds text, which a read serves; a directory or a special file at the
-/// path is kept too. A gone file answers as a delete of it does.
+/// path is kept too. A gone file answers as a delete of it does. A live
+/// document session that holds empty text writes it first, after any write
+/// of it in flight, so a tab emptied and closed at once is answered by the
+/// text its session writes; a write that fails leaves the file to be judged
+/// as it is.
 ///
 /// The path's lock is held from the look through the removal, as a classic
 /// write on the disk path holds it from its last look through its rename, so
@@ -8395,6 +8399,18 @@ async fn delete_if_empty(
         Err(error) => return err_from(&error),
     };
     let path_lock = state.doc_sessions.path_locks().lock(&path).await;
+    // A live document session whose text a page emptied writes that text on
+    // its own clock, and a write of it may be in flight: the session writes
+    // now, after one in flight, so the look below meets the text the session
+    // will write rather than the file before it. A drawing session's text is
+    // its serialized scene, never empty, so it always counts as text below.
+    if let Some(session) = state
+        .doc_sessions
+        .get(&path)
+        .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
+    {
+        flush_session(&session, &workspace, &state.self_writes).await;
+    }
     let holds_text = state
         .doc_sessions
         .get(&path)
@@ -14329,6 +14345,38 @@ mod text_safety_tests {
             .filter(|name| name.starts_with(".chan-write-"))
             .collect();
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
+    }
+
+    /// The close of a tab whose live session the page emptied: the session
+    /// writes the empty text on its own clock, and the discard that follows
+    /// at once answers by that text, not by the file the session has not
+    /// written yet. The discard has the session write first, finds the file
+    /// empty and deletes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_file_discard_answers_by_the_text_its_session_will_write() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
+            .unwrap();
+        drain(&mut frames);
+        assert_eq!(
+            (
+                session_text(&state, "n.md"),
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+            ),
+            (String::new(), "hello".to_string()),
+            "fixture: the session holds the emptied text, not yet written"
+        );
+
+        let (status, body) = http(&state, "DELETE", "/api/fs/n.md?if_empty=1", "").await;
+        assert_eq!(
+            (status, root.path().join("n.md").exists()),
+            (StatusCode::NO_CONTENT, false),
+            "{body}"
+        );
     }
 
     /// The close's discard of a file it found empty deletes the file only
