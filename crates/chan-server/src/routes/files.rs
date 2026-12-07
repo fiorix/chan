@@ -14510,4 +14510,175 @@ mod text_safety_tests {
              was dropped, its temporary is gone)"
         );
     }
+
+    /// Classic writes of a path whose first attach holds the path's lock and
+    /// has not read the disk yet wait for that lock without a thread of the
+    /// blocking pool, so the attach's read finds one: on a pool of one
+    /// thread and of two, documents and drawings, writes whose bodies are
+    /// whole while the attach holds the path before its read, and the
+    /// attach, all end.
+    #[test]
+    fn writes_behind_an_attach_that_has_not_read_yet_end_on_a_small_pool() {
+        const WRITES: usize = 2;
+        for pool in [1, 2] {
+            for (path, content) in [
+                ("a.md", "seed text".to_string()),
+                ("b.excalidraw", BOARD.to_string()),
+            ] {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .max_blocking_threads(pool)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
+                let outcome = runtime.block_on(async {
+                    let workspace = state.try_workspace().unwrap();
+                    workspace.write_text(path, &content).unwrap();
+                    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                    let (release, release_rx) = tokio::sync::oneshot::channel();
+                    let gate = crate::doc_sessions::RecordGate {
+                        entered: entered_tx,
+                        release: release_rx,
+                    };
+                    let drawing = path.ends_with(".excalidraw");
+                    if drawing {
+                        state.scene_sessions.test_hold_next_read(gate);
+                    } else {
+                        state.doc_sessions.test_hold_next_read(gate);
+                    }
+                    let attach = {
+                        let state = state.clone();
+                        let workspace = workspace.clone();
+                        tokio::spawn(async move {
+                            if drawing {
+                                state
+                                    .scene_sessions
+                                    .attach(&workspace, path, "w1")
+                                    .await
+                                    .map(drop)
+                                    .map_err(|error| error.to_string())
+                            } else {
+                                state
+                                    .doc_sessions
+                                    .attach(&workspace, path, "w1", None)
+                                    .await
+                                    .map(drop)
+                                    .map_err(|error| error.to_string())
+                            }
+                        })
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                        .await
+                        .expect("fixture: the attach holds the path before its read")
+                        .unwrap();
+                    let mut writes = Vec::new();
+                    for _ in 0..WRITES {
+                        let state = state.clone();
+                        let body = content.clone();
+                        writes.push(tokio::spawn(async move {
+                            super::doc_divert_tests::raw_put_body(
+                                State(state),
+                                AxumPath(path.to_string()),
+                                Body::from(body),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .status()
+                        }));
+                    }
+                    // The writes' bodies are whole: their commits wait for
+                    // the path before the attach's read asks for a thread.
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let _ = release.send(());
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        let attached = attach.await.unwrap();
+                        let mut statuses = Vec::new();
+                        for write in writes {
+                            statuses.push(write.await.unwrap());
+                        }
+                        (attached, statuses)
+                    })
+                    .await
+                });
+                // A stalled pool is not waited for: its threads stay parked.
+                runtime.shutdown_background();
+                let (attached, statuses) = outcome.unwrap_or_else(|_| {
+                    panic!(
+                        "an attach of {path} held before its read and {WRITES} disk writes of it \
+                         did not end on a blocking pool of {pool}"
+                    )
+                });
+                assert!(
+                    attached.is_ok(),
+                    "the attach of {path} answered {attached:?}"
+                );
+                assert!(
+                    statuses
+                        .iter()
+                        .all(|status| matches!(*status, StatusCode::OK | StatusCode::CONFLICT)),
+                    "the writes of {path} answered {statuses:?}"
+                );
+            }
+        }
+    }
+
+    /// The drawing twin of a classic write whose session a close took while
+    /// its body arrived: with no freeze held and the process not stopping,
+    /// the write is judged again by the session that holds the path now,
+    /// which takes it, not refused for the close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_classic_write_whose_session_closed_meanwhile_is_judged_by_its_replacement()
+    {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("b.excalidraw", BOARD).unwrap();
+        let mut first = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w1")
+            .await
+            .unwrap();
+        let first_frames = first.take_frames();
+        let token = first
+            .session()
+            .http_write_view()
+            .disk_mtime_ns
+            .expect("the file's token");
+        let (tx, put) = put_arriving(
+            &state,
+            format!("/api/fs/b.excalidraw?authority_version=0&expected_mtime_ns={token}"),
+            String::new(),
+        );
+        // The route found the first session and waits for the body.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(first);
+        drop(first_frames);
+        state
+            .scene_sessions
+            .close_all("reset", Some(&workspace), &state.self_writes)
+            .await;
+        let mut second = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w2")
+            .await
+            .unwrap();
+        let _second_frames = second.take_frames();
+        tx.send(Ok(Bytes::from(board_with("replaced")))).unwrap();
+        drop(tx);
+        let status = put_answered(put).await;
+        assert_eq!(
+            (
+                status,
+                second
+                    .session()
+                    .http_read_view()
+                    .content
+                    .contains("\"replaced\""),
+            ),
+            (StatusCode::OK, true),
+            "(the write's answer, the replacement took it)"
+        );
+    }
 }

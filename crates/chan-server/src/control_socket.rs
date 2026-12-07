@@ -7243,14 +7243,18 @@ mod tests {
         assert_eq!(host_unserve_bound(), full);
     }
 
+    /// A standalone serve's close fires the shutdown signal and marks the
+    /// stop a close, so its pages hear that their live editing ended rather
+    /// than dial again.
     #[tokio::test]
     async fn unserve_standalone_fires_shutdown_on_matching_root() {
         let dir = private_tempdir().expect("root");
         let (tx, rx) = tokio::sync::watch::channel(false);
+        let editors: Arc<chan_library::StandaloneEditors> = Arc::default();
         let scope = UnserveScope::Standalone {
             root: dir.path().to_path_buf(),
             shutdown_tx: Arc::new(tx),
-            editors: Arc::default(),
+            editors: Arc::clone(&editors),
         };
         let resp = handle_unserve(
             &scope,
@@ -7261,6 +7265,11 @@ mod tests {
         .await;
         assert!(matches!(resp, ControlResponse::Ok { .. }));
         assert!(*rx.borrow(), "matching root fires the shutdown signal");
+        assert_eq!(
+            editors.stop().kind(),
+            chan_library::StopKind::Close,
+            "a standalone close is a close for good"
+        );
     }
 
     #[tokio::test]

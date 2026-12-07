@@ -194,6 +194,8 @@ pub struct DocRegistry {
     notices: Mutex<Vec<KeptNotice>>,
     #[cfg(test)]
     build_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    read_gate: Mutex<Option<RecordGate>>,
 }
 
 /// One live document: the authority text plus everything needed to
@@ -2733,6 +2735,31 @@ impl DocRegistry {
             notices: Mutex::new(Vec::new()),
             #[cfg(test)]
             build_gate: Mutex::new(None),
+            #[cfg(test)]
+            read_gate: Mutex::new(None),
+        }
+    }
+
+    /// Hold the next first attach once it holds its path's lock, before its
+    /// disk read.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_read(&self, gate: RecordGate) {
+        *self
+            .read_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_read_gate(&self) {
+        let gate = self
+            .read_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
         }
     }
 
@@ -2876,6 +2903,8 @@ impl DocRegistry {
                     }
                 }
             }
+            #[cfg(test)]
+            self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
             let (seed, set_aside) = tokio::task::spawn_blocking(move || {
@@ -7661,6 +7690,48 @@ mod tests {
             ),
             (false, "alpha disk\nbeta\n".to_string(), record_before),
             "(resolved, the file, the record) after an overwrite of a closed session"
+        );
+    }
+
+    /// A reload that reaches a session a close took, after its route looked
+    /// the session up, changes nothing: the session keeps its text and its
+    /// conflict, and its record stays as the close left it.
+    #[tokio::test]
+    async fn a_closed_sessions_reload_changes_nothing() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        handle
+            .session()
+            .apply_replace("c1", "alpha local\nbeta\n")
+            .unwrap();
+        fx.external_write("a.md", "alpha disk\nbeta\n");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        handle
+            .session()
+            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let record_before = record_on_disk(&fx, "a.md");
+        let resolution = session
+            .reload_from_disk(&fx.workspace, &Freezes::default())
+            .await;
+        assert_eq!(
+            (
+                resolution,
+                session.http_read_view().content,
+                record_on_disk(&fx, "a.md"),
+            ),
+            (
+                Resolution::Closed,
+                "alpha local\nbeta\n".to_string(),
+                record_before
+            ),
+            "(the resolution, the closed session's text, the record) after a reload of it"
         );
     }
 

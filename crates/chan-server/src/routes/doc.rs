@@ -427,6 +427,7 @@ async fn doc_ws(
                     // was the final frame, but for the process's exit) or
                     // this attach was evicted.
                     None => {
+                        super::at_editor_socket_end(&state).await;
                         let stopping = shutting_down.is_some() || *shutdown_rx.borrow();
                         let close = super::editor_close_frame(&state, stopping, "doc session closed");
                         let _ = socket.send(Message::Close(Some(close))).await;

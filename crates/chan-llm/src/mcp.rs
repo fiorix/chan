@@ -2171,6 +2171,66 @@ mod tests {
         (reply, strong)
     }
 
+    /// A tool whose tenant's cell is held, as a reset or an import holds it
+    /// for its swap, waits for the cell without a thread of the blocking
+    /// pool: on a pool of one thread, other blocking work runs while the
+    /// tool waits, and the tool answers once the cell is let go.
+    #[test]
+    fn a_tool_waiting_for_a_held_cell_takes_no_thread_of_the_pool() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cfg, _root, workspace) = open_idle_workspace();
+        workspace.write_text("a.md", "a").unwrap();
+        let cell = Arc::new(tokio::sync::RwLock::new(Some(workspace)));
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let _guard = cell.blocking_write();
+                holding.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            })
+        };
+        held.recv_timeout(Duration::from_secs(10))
+            .expect("fixture: the cell is held");
+        let outcome = runtime.block_on(async {
+            let resolving = Arc::clone(&cell);
+            let resolver: Arc<WorkspaceResolver> = Arc::new(move || {
+                let cell = Arc::clone(&resolving);
+                Box::pin(async move { cell.read().await.clone() })
+            });
+            let tool = tokio::spawn(run_tool(
+                "list_files",
+                serde_json::json!({}),
+                resolver,
+                request_context(),
+            ));
+            // The tool waits for the cell by now.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let pool_free =
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .is_ok();
+            let _ = release.send(());
+            let answered = tokio::time::timeout(Duration::from_secs(10), tool)
+                .await
+                .map(|joined| joined.unwrap().is_ok());
+            (pool_free, answered)
+        });
+        holder.join().unwrap();
+        runtime.shutdown_background();
+        assert_eq!(
+            outcome,
+            (true, Ok(true)),
+            "(another blocking job ran while the tool waited for the cell, the tool answered)"
+        );
+    }
+
     #[tokio::test]
     async fn dropping_a_request_sets_its_running_body_cancel_flag() {
         tokio::time::timeout(Duration::from_secs(5), async {

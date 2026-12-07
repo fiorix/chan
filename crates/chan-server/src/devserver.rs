@@ -8688,6 +8688,52 @@ mod tests {
         );
     }
 
+    /// An exit waits, within its bound, for an editor socket still telling
+    /// its page what became of its text: while a page's socket is held at
+    /// its end, between its session's last frame and its close, the host's
+    /// shutdown has not returned; once the socket ends it returns, and the
+    /// page saw the close that tells it to dial again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exit_waits_for_a_page_still_being_told() {
+        let _env = chan_home_env_read();
+        let config = tempfile::tempdir().expect("config");
+        let root = tempfile::tempdir().expect("workspace");
+        seed_note_and_board(root.path());
+        let (host, state) = mounted_with_state(config.path(), root.path(), "/told").await;
+        let (address, server) = serve_host(&host).await;
+        let mut socket = dial_editor(address, &state, "/told", "doc", "note.md").await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        crate::routes::test_hold_editor_socket_end(
+            &state.workspace_root,
+            crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+        let down = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.shutdown_all().await })
+        };
+        within("the socket's end", entered)
+            .await
+            .expect("the socket reached its end");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let returned_while_telling = down.is_finished();
+        let _ = release.send(());
+        within("the shutdown", down)
+            .await
+            .expect("shutdown task")
+            .expect("shutdown");
+        let heard = heard_to_the_end(&mut socket).await;
+        server.abort();
+        assert_eq!(
+            (returned_while_telling, heard.last().map(String::as_str)),
+            (false, Some("close 1001")),
+            "(the shutdown returned while a page was still being told, what the page heard last)"
+        );
+    }
+
     /// The tunnel's router at the devserver's stop: a request before it is
     /// served, and one after it is refused 503 with `Retry-After`, as the
     /// local listener's drain stops accepting, while the tunnel itself stays

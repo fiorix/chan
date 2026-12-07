@@ -122,6 +122,8 @@ pub struct SceneRegistry {
     /// What the open-time loads of recovery records recovered as a
     /// conflict or a draft, for the person to be told.
     notices: Mutex<Vec<KeptNotice>>,
+    #[cfg(test)]
+    read_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
 }
 
 /// One live scene: the authority element state plus everything needed
@@ -1827,6 +1829,31 @@ impl SceneRegistry {
             freezes: Arc::default(),
             path_locks,
             notices: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            read_gate: Mutex::new(None),
+        }
+    }
+
+    /// Hold the next first attach once it holds its path's lock, before its
+    /// disk read, as the document registry's.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_read(&self, gate: crate::doc_sessions::RecordGate) {
+        *self
+            .read_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_at_read_gate(&self) {
+        let gate = self
+            .read_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
         }
     }
 
@@ -1937,6 +1964,8 @@ impl SceneRegistry {
                     }
                 }
             }
+            #[cfg(test)]
+            self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
             let ((disk, unreadable_disk, recovery), set_aside) =
@@ -4710,6 +4739,44 @@ mod tests {
             (reaped_while_due, session.closed.load(Ordering::SeqCst)),
             (false, true),
             "(reaped while its record removal was due, reaped once it ran)"
+        );
+    }
+
+    /// The drawing twin: a reload of a drawing a close took changes nothing.
+    #[tokio::test]
+    async fn a_closed_drawings_reload_changes_nothing() {
+        let mut baseline_element = elem("x", 1, 1, "a1");
+        baseline_element["x"] = json!(10);
+        let fx = fixture(&[("b.excalidraw", &body(json!([baseline_element])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let mut local_element = elem("x", 2, 2, "a1");
+        local_element["x"] = json!(20);
+        handle.push(vec![local_element], None, None).unwrap();
+        let mut disk_element = elem("x", 2, 3, "a1");
+        disk_element["x"] = json!(30);
+        let disk = body(json!([disk_element]));
+        fx.external_write("b.excalidraw", &disk);
+        let stat = fx.workspace.stat("b.excalidraw").unwrap();
+        handle.session().merge_disk(disk, &stat);
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let text_before = session.http_read_view().content;
+        let record_before = record_on_disk(&fx, "b.excalidraw", "x");
+        let resolution = session
+            .reload_conflict(&fx.workspace, &Freezes::default())
+            .await;
+        assert_eq!(
+            (
+                resolution,
+                session.http_read_view().content == text_before,
+                record_on_disk(&fx, "b.excalidraw", "x"),
+            ),
+            (Resolution::Closed, true, record_before),
+            "(the resolution, the closed drawing unchanged, the record) after a reload of it"
         );
     }
 

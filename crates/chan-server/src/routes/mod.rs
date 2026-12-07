@@ -329,6 +329,49 @@ static TEST_EDITOR_SOCKET_GRACES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Duration>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Where a document socket's end, between its session's last frame and its
+/// transport close, waits at a test's hold.
+pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
+    #[cfg(test)]
+    {
+        let root = std::fs::canonicalize(&state.workspace_root)
+            .unwrap_or_else(|_| state.workspace_root.clone());
+        let gate = TEST_EDITOR_SOCKET_END_HOLDS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&root);
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), gate.release).await;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = state;
+}
+
+/// Test seam: holds at the end of the next document socket of the tenant
+/// over a root.
+#[cfg(test)]
+static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, crate::doc_sessions::RecordGate>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Hold the next document socket of the tenant over `root` at its end, for a
+/// test that looks at what waits for it.
+#[cfg(test)]
+pub(crate) fn test_hold_editor_socket_end(
+    root: &std::path::Path,
+    gate: crate::doc_sessions::RecordGate,
+) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    TEST_EDITOR_SOCKET_END_HOLDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(root, gate);
+}
+
 /// Give the document and drawing sockets of the tenant over `root` a
 /// shutdown grace of `grace`.
 #[cfg(test)]
