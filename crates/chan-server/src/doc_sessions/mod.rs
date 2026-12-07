@@ -64,8 +64,10 @@ use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 pub(crate) use crate::collab_sessions::HttpReplaceOutcome;
+#[cfg(test)]
+use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    DurableBaseline, HttpReadView, HttpWriteView, MergeOutcome, SessionConflict, SessionState,
+    DurableBaseline, HttpReadView, HttpWriteView, SessionConflict, SessionState,
 };
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -78,7 +80,7 @@ use crate::self_writes::{
     WritePreconditions,
 };
 use crate::state::WorkspaceCell;
-use changes::{Applied, ApplyError, ChangeSetJson, Section, UpdateJson};
+use changes::{Applied, ApplyError, ChangeSetJson, DiffBudget, Section, UpdateJson};
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -86,6 +88,22 @@ use changes::{Applied, ApplyError, ChangeSetJson, Section, UpdateJson};
 /// below the base is enough.
 const DOC_LOG_MAX_UPDATES: usize = 512;
 const DOC_LOG_MAX_BYTES: usize = 256 * 1024;
+
+/// How many times a disk fold or a reload diffs off the state lock before
+/// it diffs under it. An attempt is thrown away when an update lands while
+/// it diffs, so a session that keeps changing still takes the disk's text.
+const OFF_LOCK_ATTEMPTS: usize = 3;
+
+/// A change set of line hunks costs more of the log than the one span only
+/// when the lines between its hunks are shorter than the sections it spends
+/// on them. Past this multiple of the one span's cost the one span is
+/// logged.
+const HUNKS_COST_FACTOR: usize = 2;
+
+/// Runs between a replacement's diff off the state lock and the commit that
+/// takes the lock again.
+#[cfg(test)]
+type OffLockProbe = Box<dyn FnMut(&DocSession) + Send>;
 
 /// Debounce between a session turning dirty and its disk flush; parity
 /// with the SPA's classic autosave debounce.
@@ -162,6 +180,8 @@ pub struct DocSession {
     io_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     fail_after_preflight: AtomicBool,
+    #[cfg(test)]
+    off_lock_probe: std::sync::Mutex<Option<OffLockProbe>>,
 }
 
 struct AttachSink {
@@ -193,6 +213,111 @@ fn changeset_cost(cs: &ChangeSetJson) -> usize {
             Section::Edit { lines, .. } => 8 + lines.iter().map(|l| l.len() + 4).sum::<usize>(),
         })
         .sum()
+}
+
+/// The update that turns `old` into `new` for `client_id`: its line hunks
+/// (`changes::line_hunk_diff`) when the diff fits `budget`, they cost at
+/// most `HUNKS_COST_FACTOR` times the one span (`changes::replace_diff`),
+/// and the log holds them whenever it holds the one span; otherwise the one
+/// span. An update the log cannot hold evicts itself and every update before
+/// it, and a client one version behind then needs a snapshot.
+fn synthetic_changes(old: &str, new: &str, client_id: &str, budget: DiffBudget) -> ChangeSetJson {
+    let span = changes::replace_diff(old, new);
+    let Some(hunks) = changes::line_hunk_diff(old, new, budget) else {
+        return span;
+    };
+    let (hunks_cost, span_cost) = (changeset_cost(&hunks), changeset_cost(&span));
+    let fits_log = |cost: usize| cost + client_id.len() <= DOC_LOG_MAX_BYTES;
+    if hunks_cost > HUNKS_COST_FACTOR * span_cost || (!fits_log(hunks_cost) && fits_log(span_cost))
+    {
+        span
+    } else {
+        hunks
+    }
+}
+
+/// A change set computed off the state lock for the authority at `version`.
+/// A commit uses it only while the authority is still at that version.
+struct Prepared {
+    version: u64,
+    changes: ChangeSetJson,
+}
+
+/// What a disk fold is computed from: the authority's version, the durable
+/// baseline and the dirty flag. A fold computed off the state lock is
+/// committed only while the session still holds all three.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FoldKey {
+    version: u64,
+    baseline: u64,
+    dirty: bool,
+}
+
+impl FoldKey {
+    fn of(st: &DocState) -> Self {
+        Self {
+            version: st.version,
+            baseline: st.baseline.content_hash,
+            dirty: st.session_state.is_dirty(),
+        }
+    }
+}
+
+/// A disk fold computed off the state lock from the session at `key`.
+struct PreparedFold {
+    key: FoldKey,
+    fold: DiskFold,
+}
+
+/// What folding a disk text into the session does.
+enum DiskFold {
+    /// Adopt the disk text, with the change set that turns the authority
+    /// into it when they differ.
+    Adopt(Option<ChangeSetJson>),
+    /// Take the three-way merge of the dirty authority and the disk text.
+    Merged(MergedText),
+    /// Retain both sides and ask.
+    Conflict,
+}
+
+/// A merged text and, when it differs from the authority, the change set
+/// that turns the authority into it.
+struct MergedText {
+    text: String,
+    changes: Option<ChangeSetJson>,
+}
+
+impl MergedText {
+    fn new(authority: &str, text: String, budget: DiffBudget) -> Self {
+        let changes =
+            (text != authority).then(|| synthetic_changes(authority, &text, DISK_CLIENT, budget));
+        Self { text, changes }
+    }
+}
+
+/// How `disk` folds into the authority: a clean session adopts it, and a
+/// dirty one, whose last durable text is `dirty_baseline`, takes the
+/// three-way merge within `budget` or, on overlapping edits or past the
+/// budget, the conflict.
+fn plan_disk_fold(
+    authority: &str,
+    disk: &str,
+    dirty_baseline: Option<&str>,
+    budget: DiffBudget,
+) -> DiskFold {
+    match dirty_baseline {
+        Some(baseline) if disk != authority => {
+            match merge_text_snapshots(baseline, authority, disk, budget) {
+                Some(merged) => {
+                    DiskFold::Merged(MergedText::new(authority, normalize_lf(merged), budget))
+                }
+                None => DiskFold::Conflict,
+            }
+        }
+        _ => DiskFold::Adopt(
+            (disk != authority).then(|| synthetic_changes(authority, disk, DISK_CLIENT, budget)),
+        ),
+    }
 }
 
 struct DocState {
@@ -324,7 +449,16 @@ fn normalize_lf(text: String) -> String {
 ///
 /// The scalar pass is deliberately still a diff3: edits to the same
 /// scalar range remain a retained conflict instead of picking a winner.
-fn merge_text_snapshots(ancestor: &str, authority: &str, disk: &str) -> Option<String> {
+///
+/// Each pass diffs the ancestor against both sides and runs only when both
+/// diffs fit `budget`; past it the edits stay a retained conflict, so a
+/// merge too costly to run asks the user instead of losing either side.
+fn merge_text_snapshots(
+    ancestor: &str,
+    authority: &str,
+    disk: &str,
+    budget: DiffBudget,
+) -> Option<String> {
     const SCALAR_MERGE_MAX_CHANGED_SCALARS: usize = 256 * 1024;
 
     if authority == disk {
@@ -335,6 +469,11 @@ fn merge_text_snapshots(ancestor: &str, authority: &str, disk: &str) -> Option<S
     }
     if ancestor == disk {
         return Some(authority.to_string());
+    }
+    if !changes::line_diff_fits(ancestor, authority, budget)
+        || !changes::line_diff_fits(ancestor, disk, budget)
+    {
+        return None;
     }
     if let Ok(merged) = diffy::merge(ancestor, authority, disk) {
         return Some(merged);
@@ -371,6 +510,13 @@ fn merge_text_snapshots(ancestor: &str, authority: &str, disk: &str) -> Option<S
         .checked_add(authority_core.chars().count())?
         .checked_add(disk_core.chars().count())?;
     if changed_scalars > SCALAR_MERGE_MAX_CHANGED_SCALARS {
+        return None;
+    }
+    let scalars = |text: &str| text.chars().collect::<Vec<char>>();
+    let ancestor_scalars = scalars(ancestor_core);
+    if !changes::sequence_diff_fits(&ancestor_scalars, &scalars(authority_core), budget)
+        || !changes::sequence_diff_fits(&ancestor_scalars, &scalars(disk_core), budget)
+    {
         return None;
     }
 
@@ -570,6 +716,8 @@ impl DocSession {
             io_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
+            #[cfg(test)]
+            off_lock_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -744,6 +892,8 @@ impl DocSession {
             io_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
+            #[cfg(test)]
+            off_lock_probe: std::sync::Mutex::new(None),
         })
     }
 
@@ -929,8 +1079,9 @@ impl DocSession {
     }
 
     /// Replace the whole authority text as a synthetic update from
-    /// `client_id` (the `$http` divert). Fans like any edit and marks
-    /// the session dirty; the caller decides when to flush.
+    /// `client_id`, diffed under the state lock within its budget. Fans like
+    /// any edit and marks the session dirty; the caller decides when to
+    /// flush.
     #[cfg(test)]
     pub fn apply_replace(&self, client_id: &str, new_text: &str) -> Result<(), ApplyError> {
         let mut st = self.lock_state();
@@ -940,7 +1091,11 @@ impl DocSession {
                 limit: st.write_budget,
             });
         }
-        self.apply_replace_locked(&mut st, client_id, new_text);
+        if new_text != st.text {
+            let changes = synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock);
+            self.replace_locked(&mut st, client_id, new_text.to_string(), changes);
+            st.mark_dirty();
+        }
         Ok(())
     }
 
@@ -948,15 +1103,60 @@ impl DocSession {
     /// permitted. Collaborative updates remain live during conflicts;
     /// PUT must instead direct the caller to explicit resolution
     /// without mutating authority.
-    pub(crate) fn apply_http_replace(
+    ///
+    /// The update is diffed off the state lock against the authority the
+    /// write's preconditions were checked on, and everything is checked
+    /// again under the lock before it commits. A write names the version it
+    /// read, so an update that lands while it diffs makes it stale.
+    pub(crate) async fn apply_http_replace(
         &self,
         client_id: &str,
         new_text: &str,
         preconditions: WritePreconditions,
     ) -> Result<HttpReplaceOutcome, ApplyError> {
+        let (version, authority) = {
+            let st = self.lock_state();
+            if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions)? {
+                return Ok(refused);
+            }
+            if new_text == st.text {
+                return Ok(HttpReplaceOutcome::Applied);
+            }
+            (st.version, st.text.clone())
+        };
+        let prepared = self
+            .diff_off_lock(version, authority, new_text.to_owned(), client_id)
+            .await;
         let mut st = self.lock_state();
+        if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions)? {
+            return Ok(refused);
+        }
+        if new_text == st.text {
+            return Ok(HttpReplaceOutcome::Applied);
+        }
+        let changes = match prepared {
+            Some(prepared) if prepared.version == st.version => prepared.changes,
+            // The diff failed off the lock, or the version moved under
+            // preconditions that did not name it.
+            _ => synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock),
+        };
+        self.replace_locked(&mut st, client_id, new_text.to_owned(), changes);
+        st.mark_dirty();
+        Ok(HttpReplaceOutcome::Applied)
+    }
+
+    /// The answer an HTTP replacement gets from the session as it stands
+    /// without touching the authority: a retained conflict, preconditions
+    /// that do not hold, or a text past the write budget. None lets it
+    /// apply.
+    fn http_replace_refusal(
+        &self,
+        st: &DocState,
+        new_text: &str,
+        preconditions: &WritePreconditions,
+    ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
-            return Ok(HttpReplaceOutcome::Conflicted { disk_mtime_ns });
+            return Ok(Some(HttpReplaceOutcome::Conflicted { disk_mtime_ns }));
         }
         match check_write_preconditions(
             st.flushed_mtime_ns,
@@ -965,20 +1165,20 @@ impl DocSession {
                 epoch: Some(&self.epoch),
             }),
             new_text == st.text,
-            &preconditions,
+            preconditions,
         ) {
             Ok(()) => {}
             Err(WritePreconditionError::Required) => {
-                return Ok(HttpReplaceOutcome::PreconditionRequired {
+                return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
                     current_version: st.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
-                });
+                }));
             }
             Err(WritePreconditionError::Conflict) => {
-                return Ok(HttpReplaceOutcome::Stale {
+                return Ok(Some(HttpReplaceOutcome::Stale {
                     current_version: st.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
-                });
+                }));
             }
         }
         if new_text.len() as u64 > st.write_budget {
@@ -987,29 +1187,86 @@ impl DocSession {
                 limit: st.write_budget,
             });
         }
-        self.apply_replace_locked(&mut st, client_id, new_text);
-        Ok(HttpReplaceOutcome::Applied)
+        Ok(None)
     }
 
-    fn apply_replace_locked(&self, st: &mut DocState, client_id: &str, new_text: &str) {
-        if new_text == st.text {
-            return;
+    /// Diff `new` against the authority text `authority` read at `version`
+    /// on a blocking thread, so neither the state lock nor a runtime worker
+    /// is held while it runs. None when the blocking task failed.
+    async fn diff_off_lock(
+        &self,
+        version: u64,
+        authority: String,
+        new: String,
+        client_id: &str,
+    ) -> Option<Prepared> {
+        let client_id = client_id.to_owned();
+        let changes = tokio::task::spawn_blocking(move || {
+            synthetic_changes(&authority, &new, &client_id, DiffBudget::OffLock)
+        })
+        .await
+        .ok();
+        #[cfg(test)]
+        self.run_off_lock_probe();
+        changes.map(|changes| Prepared { version, changes })
+    }
+
+    /// Plan a disk fold on a blocking thread from the session as `key`,
+    /// `authority` and `dirty_baseline` saw it. None when the blocking task
+    /// failed.
+    async fn fold_off_lock(
+        &self,
+        key: FoldKey,
+        authority: String,
+        dirty_baseline: Option<String>,
+        disk: String,
+    ) -> Option<PreparedFold> {
+        let fold = tokio::task::spawn_blocking(move || {
+            plan_disk_fold(
+                &authority,
+                &disk,
+                dirty_baseline.as_deref(),
+                DiffBudget::OffLock,
+            )
+        })
+        .await
+        .ok();
+        #[cfg(test)]
+        self.run_off_lock_probe();
+        fold.map(|fold| PreparedFold { key, fold })
+    }
+
+    #[cfg(test)]
+    fn run_off_lock_probe(&self) {
+        let taken = self
+            .off_lock_probe
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(mut probe) = taken {
+            probe(self);
+            *self
+                .off_lock_probe
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(probe);
         }
-        self.replace_locked(st, client_id, new_text.to_string());
-        st.mark_dirty();
     }
 
     /// Commit `new_text` as a synthetic update under an already-held
-    /// state lock: log, fan, bump version. The update is one span per
-    /// changed line hunk, so a client's unconfirmed edit outside every
-    /// hunk maps exactly. Leaves dirty/token handling to the caller (the
-    /// `$disk` and `$http` paths differ there).
-    fn replace_locked(&self, st: &mut DocState, client_id: &str, new_text: String) {
-        let cs = changes::line_hunk_diff(&st.text, &new_text);
-        let cost = changeset_cost(&cs) + client_id.len();
+    /// state lock: log `changes`, which turn the authority into it, fan
+    /// them, bump the version. Leaves dirty/token handling to the caller
+    /// (the `$disk` and `$http` paths differ there).
+    fn replace_locked(
+        &self,
+        st: &mut DocState,
+        client_id: &str,
+        new_text: String,
+        changes: ChangeSetJson,
+    ) {
+        let cost = changeset_cost(&changes) + client_id.len();
         let entry = Arc::new(LoggedUpdate {
             client_id: client_id.to_string(),
-            changes: cs,
+            changes,
             cost,
         });
         let frame = updates_frame(&self.epoch, st.version, std::iter::once(&entry));
@@ -1020,15 +1277,24 @@ impl DocSession {
     }
 
     /// Apply a result supplied by the deterministic three-way merge
-    /// gate.
+    /// gate, diffed under the state lock within its budget.
     #[cfg(test)]
     fn apply_merge_outcome(&self, disk_text: String, stat: &FileStat, outcome: MergeOutcome) {
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
         let mut st = self.lock_state();
-        self.apply_merge_outcome_locked(&mut st, disk_text, stat, disk_verbatim, outcome);
+        let merged = match outcome {
+            MergeOutcome::Merged(text) => Some(MergedText::new(
+                &st.text,
+                normalize_lf(text),
+                DiffBudget::UnderLock,
+            )),
+            MergeOutcome::Conflict => None,
+        };
+        self.apply_merge_outcome_locked(&mut st, disk_text, stat, disk_verbatim, merged);
     }
 
+    /// Take `merged` (None is the conflict) for the disk text `disk_text`.
     /// `disk_verbatim` is whether `disk_text` is still byte-for-byte what the
     /// file holds; the normalization that produced it happens at the read, so
     /// the answer has to be carried in rather than guessed from the argument.
@@ -1038,18 +1304,17 @@ impl DocSession {
         disk_text: String,
         stat: &FileStat,
         disk_verbatim: bool,
-        outcome: MergeOutcome,
+        merged: Option<MergedText>,
     ) {
         let disk_hash = content_hash(&disk_text);
-        match outcome {
-            MergeOutcome::Merged(merged_text) => {
-                let merged_text = normalize_lf(merged_text);
+        match merged {
+            Some(MergedText { text, changes }) => {
                 let dirty_since = st.session_state.dirty_since().unwrap_or_else(Instant::now);
                 st.disk_echo.note_adopted(disk_hash);
                 st.flushed_mtime_ns = stat.mtime_ns;
                 st.flushed_size = stat.mtime_ns.map(|_| stat.size);
-                if merged_text != st.text {
-                    self.replace_locked(st, DISK_CLIENT, merged_text);
+                if let Some(changes) = changes {
+                    self.replace_locked(st, DISK_CLIENT, text, changes);
                 }
                 st.baseline = DurableBaseline {
                     content: disk_text,
@@ -1067,7 +1332,7 @@ impl DocSession {
                 st.flush_now = st.session_state.is_dirty();
                 st.flush_failures = 0;
             }
-            MergeOutcome::Conflict => {
+            None => {
                 DocSession::enter_conflict_locked(st, disk_hash, stat.mtime_ns, disk_text);
             }
         }
@@ -1111,27 +1376,77 @@ impl DocSession {
     /// Fold clean external disk content into the session. Dirty
     /// divergence runs a deterministic three-way merge from the
     /// durable baseline.
+    ///
+    /// The fold is planned off the state lock (the merge and the update's
+    /// diff) and committed under it while the session still holds what it
+    /// was planned from; otherwise it is planned again, and after
+    /// `OFF_LOCK_ATTEMPTS` lost races it is planned under the lock within the
+    /// budget the lock allows.
+    ///
     /// `disk_verbatim` says whether `disk_text` is byte-for-byte what the file
     /// holds. The reconciler normalizes at the read, so only the reader knows;
     /// a baseline stamped verbatim over LF-folded CRLF bytes makes the next CAS
     /// write compare an LF expectation against raw CRLF on disk, and that write
     /// is then refused on every tick forever.
-    fn merge_disk(&self, disk_text: String, stat: &FileStat, disk_verbatim: bool) {
+    async fn merge_disk(&self, disk_text: String, stat: &FileStat, disk_verbatim: bool) {
         let disk_text = normalize_lf(disk_text);
-        let mut st = self.lock_state();
-        if st.session_state.is_dirty() && disk_text != st.text {
-            let outcome = merge_text_snapshots(&st.baseline.content, &st.text, &disk_text)
-                .map(MergeOutcome::Merged)
-                .unwrap_or(MergeOutcome::Conflict);
-            self.apply_merge_outcome_locked(&mut st, disk_text, stat, disk_verbatim, outcome);
-            return;
+        let mut prepared: Option<PreparedFold> = None;
+        let mut attempts = 0;
+        loop {
+            let (key, authority, dirty_baseline) = {
+                let mut st = self.lock_state();
+                let key = FoldKey::of(&st);
+                let dirty_baseline = key.dirty.then_some(st.baseline.content.as_str());
+                let fold = match prepared.take() {
+                    _ if disk_text == st.text => Some(DiskFold::Adopt(None)),
+                    Some(prepared) if prepared.key == key => Some(prepared.fold),
+                    _ if attempts == OFF_LOCK_ATTEMPTS => Some(plan_disk_fold(
+                        &st.text,
+                        &disk_text,
+                        dirty_baseline,
+                        DiffBudget::UnderLock,
+                    )),
+                    _ => None,
+                };
+                if let Some(fold) = fold {
+                    self.commit_disk_fold(&mut st, disk_text, stat, disk_verbatim, fold);
+                    return;
+                }
+                let dirty_baseline = dirty_baseline.map(str::to_owned);
+                (key, st.text.clone(), dirty_baseline)
+            };
+            prepared = self
+                .fold_off_lock(key, authority, dirty_baseline, disk_text.clone())
+                .await;
+            attempts += 1;
         }
+    }
+
+    fn commit_disk_fold(
+        &self,
+        st: &mut DocState,
+        disk_text: String,
+        stat: &FileStat,
+        disk_verbatim: bool,
+        fold: DiskFold,
+    ) {
+        let changes = match fold {
+            DiskFold::Adopt(changes) => changes,
+            DiskFold::Merged(merged) => {
+                self.apply_merge_outcome_locked(st, disk_text, stat, disk_verbatim, Some(merged));
+                return;
+            }
+            DiskFold::Conflict => {
+                self.apply_merge_outcome_locked(st, disk_text, stat, disk_verbatim, None);
+                return;
+            }
+        };
         // Adopted disk content joins the echo ring: a stale read
         // serving these bytes again is not a fresh external edit.
         let disk_hash = content_hash(&disk_text);
         st.disk_echo.note_adopted(disk_hash);
-        if disk_text != st.text {
-            self.replace_locked(&mut st, DISK_CLIENT, disk_text.clone());
+        if let Some(changes) = changes {
+            self.replace_locked(st, DISK_CLIENT, disk_text.clone(), changes);
         }
         st.flushed_mtime_ns = stat.mtime_ns;
         st.flushed_size = stat.mtime_ns.map(|_| stat.size);
@@ -1218,12 +1533,65 @@ impl DocSession {
         };
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
+        // The update is diffed off the state lock and committed while the
+        // authority is still the text it was diffed against; otherwise it is
+        // diffed again, and after `OFF_LOCK_ATTEMPTS` lost races under the
+        // lock within the budget the lock allows.
+        let mut prepared: Option<Prepared> = None;
+        let mut attempts = 0;
+        loop {
+            let (version, authority) = {
+                let mut st = self.lock_state();
+                if disk_text == st.text {
+                    self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
+                    return true;
+                }
+                let changes = match prepared.take() {
+                    Some(prepared) if prepared.version == st.version => Some(prepared.changes),
+                    _ if attempts == OFF_LOCK_ATTEMPTS => Some(synthetic_changes(
+                        &st.text,
+                        &disk_text,
+                        DISK_CLIENT,
+                        DiffBudget::UnderLock,
+                    )),
+                    _ => None,
+                };
+                if let Some(changes) = changes {
+                    self.commit_reload_locked(
+                        &mut st,
+                        disk_text,
+                        &disk_stat,
+                        disk_verbatim,
+                        Some(changes),
+                    );
+                    return true;
+                }
+                (st.version, st.text.clone())
+            };
+            prepared = self
+                .diff_off_lock(version, authority, disk_text.clone(), DISK_CLIENT)
+                .await;
+            attempts += 1;
+        }
+    }
+
+    /// The rest of a reload, under the state lock: log `changes`, which turn
+    /// the authority into the disk text (None when it already is that text),
+    /// re-root the baseline at the disk text, leave the session clean and
+    /// tell every attachment.
+    fn commit_reload_locked(
+        &self,
+        st: &mut DocState,
+        disk_text: String,
+        disk_stat: &FileStat,
+        disk_verbatim: bool,
+        changes: Option<ChangeSetJson>,
+    ) {
         let disk_hash = content_hash(&disk_text);
-        let mut st = self.lock_state();
         let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
-        let changed = disk_text != st.text;
-        if changed {
-            self.replace_locked(&mut st, DISK_CLIENT, disk_text.clone());
+        let changed = changes.is_some();
+        if let Some(changes) = changes {
+            self.replace_locked(st, DISK_CLIENT, disk_text.clone(), changes);
         }
         st.disk_echo.note_adopted(disk_hash);
         st.flushed_mtime_ns = disk_stat.mtime_ns;
@@ -1246,13 +1614,12 @@ impl DocSession {
         if changed {
             // The $disk update already carried the content; the flush
             // frame lands the clean state and the adopted CAS token.
-            let frame = flush_frame(&st);
+            let frame = flush_frame(st);
             st.fan(&frame);
         } else {
-            let frame = snapshot_frame(self, &st);
+            let frame = snapshot_frame(self, st);
             st.fan(&frame);
         }
-        true
     }
 
     /// Resolve a conflict in favor of the live authority. The
@@ -2189,7 +2556,9 @@ async fn reconcile_session_locked(
     let disk_verbatim = !disk_text.contains('\r');
     let disk_text = normalize_lf(disk_text);
     let hash = content_hash(&disk_text);
-    {
+    // Every path that folds the disk text in leaves this block, and the
+    // state lock with it, before the fold; the others return.
+    'fold: {
         let mut st = session.lock_state();
         if matches!(st.session_state, SessionState::Conflicted(_)) {
             reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash, disk_verbatim);
@@ -2217,9 +2586,7 @@ async fn reconcile_session_locked(
         }
         if disk_text == st.text {
             // Equal content: merge_disk's silent-adopt branch.
-            drop(st);
-            session.merge_disk(disk_text, &disk_stat, disk_verbatim);
-            return;
+            break 'fold;
         }
         let dirty = st.session_state.is_dirty();
         if disk_text.is_empty() && (dirty || st.disk_echo.any_recent_write()) {
@@ -2266,18 +2633,19 @@ async fn reconcile_session_locked(
                     if pending_hash == hash && pending_mtime == disk_stat.mtime_ns
             );
             if corroborated {
-                drop(st);
-                session.merge_disk(disk_text, &disk_stat, disk_verbatim);
-            } else if !same_observation {
+                break 'fold;
+            }
+            if !same_observation {
                 st.session_state.observe_content(hash, disk_stat.mtime_ns);
             }
             return;
         }
-        drop(st);
+        // Clean session, non-empty divergent content: an ordinary external
+        // edit; fold it in immediately.
     }
-    // Clean session, non-empty divergent content: an ordinary external
-    // edit; fold it in immediately.
-    session.merge_disk(disk_text, &disk_stat, disk_verbatim);
+    session
+        .merge_disk(disk_text, &disk_stat, disk_verbatim)
+        .await;
 }
 
 /// A conflicted session's reconcile: authority, baseline, and flushing
@@ -2610,6 +2978,7 @@ pub(crate) async fn characterization_http_trace(
     let precondition_required = outcome(
         session
             .apply_http_replace("$http", "local", WritePreconditions::default())
+            .await
             .expect("precondition outcome"),
         initial_token,
     );
@@ -2624,6 +2993,7 @@ pub(crate) async fn characterization_http_trace(
                     ..WritePreconditions::default()
                 },
             )
+            .await
             .expect("stale outcome"),
         initial_token,
     );
@@ -2634,6 +3004,7 @@ pub(crate) async fn characterization_http_trace(
     let conflicted = outcome(
         session
             .apply_http_replace("$http", "local", WritePreconditions::default())
+            .await
             .expect("conflict outcome"),
         disk_stat.mtime_ns,
     );
@@ -3074,19 +3445,27 @@ mod tests {
     }
 
     /// A whole-text replacement reaches the clients as one replaced span per
-    /// changed line hunk. The line between two changed lines is retained, so
-    /// a client's unconfirmed edit there maps exactly instead of being
-    /// consumed by one span over everything between the first and the last
-    /// difference. Both authors that replace whole text log it this way.
+    /// changed line hunk, each over the hunk's whole lines. The line between
+    /// two changed lines is retained, so a client's unconfirmed edit there
+    /// maps exactly instead of being consumed by one span over everything
+    /// between the first and the last difference. Both authors that replace
+    /// whole text log it this way.
     #[tokio::test]
     async fn whole_text_replacements_log_one_span_per_line_hunk() {
         let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
 
-        ha.session()
-            .apply_replace("$http", "ONE\ntwo\nthreE\n")
+        let outcome = ha
+            .session()
+            .apply_http_replace(
+                "$http",
+                "ONE\ntwo\nthreE\n",
+                current_preconditions(ha.session()),
+            )
+            .await
             .unwrap();
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1, "one update frame: {frames:?}");
         assert_eq!(frames[0]["type"], "updates");
@@ -3094,7 +3473,7 @@ mod tests {
         assert_eq!(frames[0]["updates"][0]["clientID"], "$http");
         assert_eq!(
             frames[0]["updates"][0]["changes"],
-            json!([[3, "ONE"], 9, [1, "E"], 1])
+            json!([[4, "ONE", ""], 4, [6, "threE", ""]])
         );
         assert_eq!(ha.session().lock_state().version, 1);
 
@@ -3109,9 +3488,395 @@ mod tests {
         assert_eq!(frames[0]["updates"][0]["clientID"], "$disk");
         assert_eq!(
             frames[0]["updates"][0]["changes"],
-            json!([7, [0, "!"], 7, [0, "four", ""]])
+            json!([4, [4, "two!", ""], 6, [0, "four", ""]])
         );
         assert_eq!(ha.session().lock_state().version, 2);
+    }
+
+    /// The preconditions of an HTTP write that read the session's current
+    /// version and disk token.
+    fn current_preconditions(session: &DocSession) -> WritePreconditions {
+        let view = session.http_write_view();
+        WritePreconditions {
+            expected_mtime: None,
+            expected_mtime_ns: view.disk_mtime_ns,
+            authority_version: Some(view.authority_version),
+            authority_epoch: view.epoch,
+        }
+    }
+
+    /// Run `probe` each time a whole-text replacement has diffed off the
+    /// state lock, before it takes the lock again to commit.
+    fn on_off_lock_diff(session: &DocSession, probe: impl FnMut(&DocSession) + Send + 'static) {
+        *session
+            .off_lock_probe
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(probe));
+    }
+
+    /// A probe that counts its runs and fails when the state lock is held.
+    fn counting_probe(
+        then: impl Fn(&DocSession, usize) + Send + 'static,
+    ) -> (Arc<AtomicUsize>, impl FnMut(&DocSession) + Send + 'static) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let probe = move |session: &DocSession| {
+            assert!(
+                session.state.try_lock().is_ok(),
+                "the state lock is held while a replacement diffs"
+            );
+            then(session, counted.fetch_add(1, Ordering::SeqCst));
+        };
+        (runs, probe)
+    }
+
+    #[tokio::test]
+    async fn an_http_replacement_diffs_off_the_state_lock() {
+        let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let (runs, probe) = counting_probe(|_, _| {});
+        on_off_lock_diff(ha.session(), probe);
+
+        let outcome = ha
+            .session()
+            .apply_http_replace(
+                "$http",
+                "one\nTWO\nthree\n",
+                current_preconditions(ha.session()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            frames[0]["updates"][0]["changes"],
+            json!([4, [4, "TWO", ""], 6])
+        );
+    }
+
+    /// An update that lands while the write diffs moves the version the
+    /// write named: the write is answered stale and logs nothing.
+    #[tokio::test]
+    async fn an_http_replacement_whose_session_moves_while_it_diffs_is_stale() {
+        let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let (runs, probe) = counting_probe(|session, _| {
+            session
+                .apply_replace("peer", "one\ntwo\nthree\nfour\n")
+                .unwrap();
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        let outcome = ha
+            .session()
+            .apply_http_replace(
+                "$http",
+                "one\nTWO\nthree\n",
+                current_preconditions(ha.session()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                HttpReplaceOutcome::Stale {
+                    current_version: 1,
+                    ..
+                }
+            ),
+            "the write is not answered stale"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(ha.session().authority_view().0, "one\ntwo\nthree\nfour\n");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1, "only the peer's update: {frames:?}");
+        assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
+    }
+
+    /// A peer's edit that lands while a clean disk change diffs makes the
+    /// session dirty: the fold is computed again, as a merge, so the peer's
+    /// edit survives, and the update it logs applies to the text the
+    /// session then holds.
+    #[tokio::test]
+    async fn a_disk_fold_diffs_again_when_the_authority_moves_while_it_diffs() {
+        let fx = fixture(&[("a.md", "a\nb\nc\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let (runs, probe) = counting_probe(|session, run| {
+            if run == 0 {
+                session.apply_replace("peer", "A\nb\nc\n").unwrap();
+            }
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        fx.external_write("a.md", "a\nb\nC\n");
+        reconcile_session(ha.session(), &fx.workspace).await;
+        assert_eq!(ha.session().authority_view().0, "A\nb\nC\n");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
+        assert_eq!(frames[1]["version"], 1);
+        assert_eq!(frames[1]["updates"][0]["clientID"], "$disk");
+        assert_eq!(frames[1]["updates"][0]["changes"], json!([4, [2, "C", ""]]));
+    }
+
+    /// A fold that loses the race on every attempt off the lock is computed
+    /// under it, within the budget the lock allows, and still merges.
+    #[tokio::test]
+    async fn a_disk_fold_that_keeps_losing_the_race_folds_under_the_lock() {
+        let fx = fixture(&[("a.md", "a\nb\nc\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let (runs, probe) = counting_probe(|session, run| {
+            let top = "p\n".repeat(run + 1);
+            session
+                .apply_replace("peer", &format!("{top}a\nb\nc\n"))
+                .unwrap();
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        fx.external_write("a.md", "a\nb\nC\n");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            reconcile_session(ha.session(), &fx.workspace),
+        )
+        .await
+        .expect("the fold settles");
+        assert_eq!(runs.load(Ordering::SeqCst), OFF_LOCK_ATTEMPTS);
+        let top = "p\n".repeat(OFF_LOCK_ATTEMPTS);
+        assert_eq!(ha.session().authority_view().0, format!("{top}a\nb\nC\n"));
+        let frames = drain(&mut rx);
+        let last = frames.last().expect("frames");
+        assert_eq!(last["updates"][0]["clientID"], "$disk");
+        assert_eq!(
+            last["updates"][0]["changes"],
+            json!([2 * OFF_LOCK_ATTEMPTS + 4, [2, "C", ""]])
+        );
+    }
+
+    /// A reload whose authority moves while it diffs diffs again, so the
+    /// update it logs turns the text the session then holds into the disk's.
+    #[tokio::test]
+    async fn a_reload_diffs_again_when_the_authority_moves_while_it_diffs() {
+        let fx = fixture(&[("a.md", "a\nb\nc\n")]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let (runs, probe) = counting_probe(|session, run| {
+            if run == 0 {
+                session.apply_replace("peer", "a\nb\nc\nd\n").unwrap();
+            }
+        });
+        on_off_lock_diff(ha.session(), probe);
+
+        fx.external_write("a.md", "a\nB\nc\n");
+        assert!(ha.session().reload_from_disk(&fx.workspace).await);
+        assert_eq!(ha.session().authority_view().0, "a\nB\nc\n");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let frames = drain(&mut rx);
+        assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
+        assert_eq!(frames[1]["version"], 1);
+        assert_eq!(frames[1]["updates"][0]["clientID"], "$disk");
+        assert_eq!(
+            frames[1]["updates"][0]["changes"],
+            json!([2, [2, "B", ""], 2, [2]])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_replacement_of_a_2_mib_document_logs_its_line_hunks() {
+        // Just under 2 MiB: 49,900 lines of 42 bytes, every sixteenth of the
+        // first 48,000 changed.
+        let line = |i: usize, changed: bool| {
+            let word = ["alpha", "beta ", "gamma", "delta"][i % 4];
+            let head = if changed { "LINE" } else { "line" };
+            format!("{head} {i:05} {word} {:>24}\n", i * 7919 % 100_003)
+        };
+        let old: String = (0..49_900).map(|i| line(i, false)).collect();
+        let new: String = (0..49_900)
+            .map(|i| line(i, i < 48_000 && i % 16 == 3))
+            .collect();
+        let fx = fixture(&[("a.md", old.as_str())]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+
+        let outcome = ha
+            .session()
+            .apply_http_replace("$http", &new, current_preconditions(ha.session()))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert_eq!(ha.session().authority_view().0, new);
+        let frames = drain(&mut rx);
+        let sections = frames[0]["updates"][0]["changes"]
+            .as_array()
+            .expect("a change set");
+        let edits = sections.iter().filter(|section| section.is_array()).count();
+        assert_eq!(edits, 3000);
+    }
+
+    /// `count` changed lines of 356 characters, each followed by a blank
+    /// line. As line hunks each costs 380 bytes of the log, as one span 364.
+    fn log_sized_pair(count: usize) -> (String, String) {
+        let line = |i: usize, fill: &str| format!("{i:04}{}\n\n", fill.repeat(352));
+        let old: String = (0..count).map(|i| line(i, "a")).collect();
+        let new: String = (0..count).map(|i| line(i, "b")).collect();
+        (old, new)
+    }
+
+    /// The log keeps a replacement's update when its line hunks alone would
+    /// cost more than the log holds, so a client one version behind still
+    /// catches up from the log.
+    #[tokio::test]
+    async fn a_replacement_whose_hunks_would_overflow_the_log_keeps_its_update() {
+        let (old, new) = log_sized_pair(720);
+        let fx = fixture(&[("a.md", old.as_str())]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+
+        let outcome = ha
+            .session()
+            .apply_http_replace("$http", &new, current_preconditions(ha.session()))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        let st = ha.session().lock_state();
+        assert_eq!(
+            (st.log_base, st.log.len()),
+            (0, 1),
+            "the update evicted itself from the log"
+        );
+        assert_eq!(st.log[0].changes, changes::replace_diff(&old, &new));
+    }
+
+    #[test]
+    fn synthetic_changes_are_one_span_where_the_hunks_would_overflow_the_log() {
+        let author = "$http";
+        let (old, new) = log_sized_pair(689);
+        let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
+        assert!(changeset_cost(&hunks) + author.len() <= DOC_LOG_MAX_BYTES);
+        assert_eq!(
+            synthetic_changes(&old, &new, author, DiffBudget::OffLock),
+            hunks
+        );
+
+        let (old, new) = log_sized_pair(690);
+        let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
+        let span = changes::replace_diff(&old, &new);
+        assert!(changeset_cost(&hunks) + author.len() > DOC_LOG_MAX_BYTES);
+        assert!(changeset_cost(&span) + author.len() <= DOC_LOG_MAX_BYTES);
+        assert_eq!(
+            synthetic_changes(&old, &new, author, DiffBudget::OffLock),
+            span
+        );
+    }
+
+    /// `count` one-character lines deleted, each before a kept line of
+    /// `kept` characters.
+    fn deletions_between(count: usize, kept: usize) -> (String, String) {
+        let keep = format!("{}\n", "k".repeat(kept));
+        let old: String = (0..count).map(|_| format!("d\n{keep}")).collect();
+        (old, keep.repeat(count))
+    }
+
+    #[test]
+    fn synthetic_changes_are_one_span_past_twice_its_cost() {
+        // As hunks each deletion costs 16 bytes with the retain after it;
+        // the one span inserts each kept line instead, at 4 bytes more than
+        // its length. With 4-character lines the hunks cost just under
+        // twice the span, with 3-character lines just over.
+        let (old, new) = deletions_between(100, 4);
+        let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
+        let span = changes::replace_diff(&old, &new);
+        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 808));
+        assert_eq!(
+            synthetic_changes(&old, &new, DISK_CLIENT, DiffBudget::OffLock),
+            hunks
+        );
+
+        let (old, new) = deletions_between(100, 3);
+        let hunks = changes::line_hunk_diff(&old, &new, DiffBudget::OffLock).unwrap();
+        let span = changes::replace_diff(&old, &new);
+        assert_eq!((changeset_cost(&hunks), changeset_cost(&span)), (1600, 709));
+        assert_eq!(
+            synthetic_changes(&old, &new, DISK_CLIENT, DiffBudget::OffLock),
+            span
+        );
+    }
+
+    /// 140,000 short lines, an edit to the first on one side and a line
+    /// added at the end on the other: they merge, but the texts hold more
+    /// lines than a diff's budget.
+    fn merge_past_the_budget() -> (String, String, String) {
+        let ancestor: String = (0..140_000).map(|i| format!("{i}\n")).collect();
+        let authority = ancestor.replacen("0\n", "zero\n", 1);
+        let disk = format!("{ancestor}140000\n");
+        (ancestor, authority, disk)
+    }
+
+    #[test]
+    fn merge_text_snapshots_reports_a_conflict_past_the_diff_budget() {
+        let (ancestor, authority, disk) = merge_past_the_budget();
+        assert_eq!(
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
+            None
+        );
+        assert_eq!(
+            merge_text_snapshots("0\n1\n", "zero\n1\n", "0\n1\n2\n", DiffBudget::OffLock),
+            Some("zero\n1\n2\n".into())
+        );
+
+        // One line of 6,000 distinct characters, a third of the first half
+        // rewritten on one side and a third of the second half on the other:
+        // the line pass conflicts and the scalar pass merges off the lock,
+        // but its diffs are past the budget under it.
+        let ancestor_char = |i: usize| char::from_u32(0x4e00 + i as u32).unwrap();
+        let line = |a: bool, d: bool| -> String {
+            (0..6000)
+                .map(|i| match (i % 3 == 0, i < 3000) {
+                    (true, true) if a => 'a',
+                    (true, false) if d => 'd',
+                    _ => ancestor_char(i),
+                })
+                .chain(['\n'])
+                .collect()
+        };
+        let (ancestor, authority, disk) =
+            (line(false, false), line(true, false), line(false, true));
+        assert_eq!(
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
+            Some(line(true, true))
+        );
+        assert_eq!(
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::UnderLock),
+            None
+        );
+    }
+
+    /// A dirty merge past the budget is the conflict: both texts are kept
+    /// and the user is asked.
+    #[tokio::test]
+    async fn a_dirty_merge_past_the_diff_budget_enters_the_conflict() {
+        let (ancestor, local, disk) = merge_past_the_budget();
+        let fx = fixture(&[("a.md", ancestor.as_str())]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        ha.session().apply_replace("c1", &local).unwrap();
+        drain(&mut rx);
+
+        fx.external_write("a.md", &disk);
+        let stat = fx.workspace.stat("a.md").unwrap();
+        ha.session().merge_disk(disk.clone(), &stat, true).await;
+        let st = ha.session().lock_state();
+        let SessionState::Conflicted(conflict) = &st.session_state else {
+            panic!("a merge past the budget must ask, not merge");
+        };
+        assert!(st.text == local, "the authority is not kept");
+        assert!(conflict.disk_content == disk, "the disk text is not kept");
     }
 
     #[tokio::test]
@@ -3136,6 +3901,11 @@ mod tests {
         assert_eq!(updates.len(), 1, "merged authority broadcasts once");
         assert_eq!(updates[0]["type"], "updates");
         assert_eq!(updates[0]["updates"][0]["clientID"], "$disk");
+        // The merged line is replaced whole and the lines above it kept.
+        assert_eq!(
+            updates[0]["updates"][0]["changes"],
+            json!([17, [6, "gamma disk", ""]])
+        );
 
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), merged);
@@ -3158,7 +3928,7 @@ mod tests {
 
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true);
+        ha.session().merge_disk(disk.to_string(), &stat, true).await;
 
         assert_eq!(
             ha.session().authority_view().0,
@@ -3177,11 +3947,21 @@ mod tests {
     #[test]
     fn scalar_merge_preserves_unicode_and_rejects_true_overlap() {
         assert_eq!(
-            merge_text_snapshots("🙂 café\n", "note 🙂 café\n", "🙂 cafe\u{301}\n"),
+            merge_text_snapshots(
+                "🙂 café\n",
+                "note 🙂 café\n",
+                "🙂 cafe\u{301}\n",
+                DiffBudget::OffLock
+            ),
             Some("note 🙂 cafe\u{301}\n".into())
         );
         assert_eq!(
-            merge_text_snapshots("same value\n", "same local\n", "same disk\n"),
+            merge_text_snapshots(
+                "same value\n",
+                "same local\n",
+                "same disk\n",
+                DiffBudget::OffLock
+            ),
             None
         );
     }
@@ -3193,7 +3973,7 @@ mod tests {
         let authority = format!("{shared}aXbc\n");
         let disk = format!("{shared}abYc\n");
         assert_eq!(
-            merge_text_snapshots(&ancestor, &authority, &disk),
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
             Some(format!("{shared}aXbYc\n"))
         );
 
@@ -3201,7 +3981,7 @@ mod tests {
         let authority = "b".repeat(90_000);
         let disk = "c".repeat(90_000);
         assert_eq!(
-            merge_text_snapshots(&ancestor, &authority, &disk),
+            merge_text_snapshots(&ancestor, &authority, &disk, DiffBudget::OffLock),
             None,
             "a huge divergent scalar span must stay a bounded conflict"
         );
@@ -3220,7 +4000,7 @@ mod tests {
 
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true);
+        ha.session().merge_disk(disk.to_string(), &stat, true).await;
         {
             let st = ha.session().lock_state();
             let SessionState::Conflicted(conflict) = &st.session_state else {
@@ -3263,7 +4043,7 @@ mod tests {
         ha.session().apply_replace("c1", local).unwrap();
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true);
+        ha.session().merge_disk(disk.to_string(), &stat, true).await;
         assert!(matches!(
             ha.session().lock_state().session_state,
             SessionState::Conflicted(_)
@@ -3371,6 +4151,11 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0]["type"], "updates");
         assert_eq!(frames[0]["updates"][0]["clientID"], "$disk");
+        // The changed line is replaced whole and the line below it kept.
+        assert_eq!(
+            frames[0]["updates"][0]["changes"],
+            json!([[12, "alpha disk two", ""], 5])
+        );
         assert_eq!(frames[1]["type"], "conflict");
         assert_eq!(frames[1]["active"], false);
         assert_eq!(frames[2]["type"], "flush");
@@ -3502,7 +4287,7 @@ mod tests {
         drain(&mut rx);
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().merge_disk(disk.to_string(), &stat, true);
+        ha.session().merge_disk(disk.to_string(), &stat, true).await;
         drain(&mut rx); // the conflict announcement
 
         assert!(

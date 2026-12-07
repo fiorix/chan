@@ -2788,12 +2788,14 @@ async fn write_via_session(
     preconditions: WritePreconditions,
     content: &str,
 ) -> Response {
-    let outcome = match session.apply_http_replace("$http", content, preconditions) {
+    let outcome = match session
+        .apply_http_replace("$http", content, preconditions)
+        .await
+    {
         Ok(outcome) => outcome,
         Err(e) => {
-            // DocTooLarge is the only reachable variant here:
-            // line_hunk_diff cuts on char boundaries and spans the
-            // document exactly.
+            // DocTooLarge is the only reachable variant here: the
+            // session takes the text whole and applies no change set.
             return err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string());
         }
     };

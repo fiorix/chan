@@ -201,71 +201,240 @@ pub fn replace_diff(old: &str, new: &str) -> ChangeSetJson {
     ChangeSetJson { sections }
 }
 
-/// Work budget for the line diff behind [`line_hunk_diff`], in steps of
-/// Myers' algorithm: the lines of the changed region times its edit
-/// distance. A whole-text replacement is diffed under its session's state
-/// lock, and a 2 MiB text can hold a million lines, over which the
-/// diff's worst case is quadratic.
-const LINE_DIFF_BUDGET: usize = 1 << 22;
+/// The most lines a region diffed off the state lock may hold, both sides
+/// together. Each costs the diff about 130 bytes of maps and arrays.
+const OFF_LOCK_LINES: usize = 1 << 18;
+/// The steps of Myers' algorithm a diff off the state lock may take.
+const OFF_LOCK_STEPS: usize = 1 << 26;
+/// The largest edit distance a diff off the state lock measures. The pass to
+/// distance `d` visits about `d * d / 2` diagonals, so this keeps the visits
+/// alone within half of `OFF_LOCK_STEPS`.
+const OFF_LOCK_MAX_D: usize = 1 << 13;
+/// The most lines a region diffed under the state lock may hold.
+const UNDER_LOCK_LINES: usize = 1 << 16;
+/// The worst case of a diff under the state lock: its lines times its edit
+/// distance.
+const UNDER_LOCK_STEPS: usize = 1 << 22;
 
-/// Express `old -> new` as one replaced span per changed line hunk.
+/// What a line diff may cost. Myers' algorithm takes up to the lines of the
+/// region it diffs times their edit distance, and a 2 MiB text can hold a
+/// million lines, so a region is diffed only once its cost is known to fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffBudget {
+    /// Off the session's state lock, on a blocking thread: a region of up to
+    /// 2^18 lines, diffed outright when its line count squared is within
+    /// 2^26 steps, else once a forward pass of Myers' algorithm measures its
+    /// edit distance within 2^13 in at most 2^26 steps.
+    OffLock,
+    /// Under the session's state lock: a region of up to 2^16 lines whose
+    /// line count times its edit distance, the diff's worst case, is within
+    /// 2^22 steps.
+    UnderLock,
+}
+
+impl DiffBudget {
+    fn max_lines(self) -> usize {
+        match self {
+            DiffBudget::OffLock => OFF_LOCK_LINES,
+            DiffBudget::UnderLock => UNDER_LOCK_LINES,
+        }
+    }
+
+    fn steps(self) -> usize {
+        match self {
+            DiffBudget::OffLock => OFF_LOCK_STEPS,
+            DiffBudget::UnderLock => UNDER_LOCK_STEPS,
+        }
+    }
+
+    /// The largest edit distance at which a region of `len` items is diffed,
+    /// and the steps the pass that measures it may take.
+    fn probe(self, len: usize) -> (usize, usize) {
+        match self {
+            DiffBudget::OffLock => (OFF_LOCK_MAX_D, OFF_LOCK_STEPS),
+            // The product bounds the pass too: it never takes more than
+            // about `len * (2 * max_d + 1)` steps.
+            DiffBudget::UnderLock => (UNDER_LOCK_STEPS / len, usize::MAX),
+        }
+    }
+}
+
+/// Express `old -> new` as one replaced span per changed line hunk, or None
+/// when the line diff would cost more than `budget`.
 ///
-/// The hunks are those of `diffy`'s line diff (the diff the three-way
-/// merge uses) over the lines from the first that differs to the last,
-/// where a line ends after its `\n`, so a `\r` is line content. Each hunk
-/// is replaced whole, trimmed only by the common prefix and suffix of
-/// its old and new text at char boundaries, and the text between hunks
-/// is retained: a client's unconfirmed edit there maps exactly, and one
-/// inside a hunk is consumed by it. A hunk is never interleaved by
-/// character, which would map a client's pending deletion onto scattered
-/// characters of the new text. A changed region that would cost more
-/// than [`LINE_DIFF_BUDGET`] to diff is [`replace_diff`]'s one span.
-/// `apply(old, ..)` of the result yields `new` exactly.
-pub fn line_hunk_diff(old: &str, new: &str) -> ChangeSetJson {
-    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
-    let head = old_lines
-        .iter()
-        .zip(&new_lines)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let tail = old_lines[head..]
-        .iter()
-        .rev()
-        .zip(new_lines[head..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let old_region = &old_lines[head..old_lines.len() - tail];
-    let new_region = &new_lines[head..new_lines.len() - tail];
-    if !line_diff_within_budget(old_region, new_region) {
-        return replace_diff(old, new);
-    }
-
-    let start = old_lines[..head].iter().map(|line| line.len()).sum();
-    let old_starts = line_starts(start, old_region);
-    let new_starts = line_starts(start, new_region);
-    let patch = diffy::DiffOptions::new().set_context_len(0).create_patch(
-        &old[start..old_starts[old_region.len()]],
-        &new[start..new_starts[new_region.len()]],
-    );
-
+/// The hunks are those of `diffy`'s line diff (the diff the three-way merge
+/// uses) over the lines from the first that differs to the last, where a
+/// line ends after its `\n`, so a `\r` is line content. Each hunk replaces
+/// its whole old lines with its whole new lines and the lines between hunks
+/// are retained. A client's unconfirmed edit outside every hunk then maps
+/// exactly; a deletion's part inside a hunk is consumed by it and never
+/// reaches a character of the new lines, so no two lines are joined and no
+/// character the writer wrote is deleted; an insertion inside a hunk lands
+/// at its edge. `apply(old, ..)` of the result yields `new` exactly.
+pub fn line_hunk_diff(old: &str, new: &str, budget: DiffBudget) -> Option<ChangeSetJson> {
+    let head = common_head(old, new);
+    let tail = common_tail(&old[head..], &new[head..]);
+    let old_region = &old[head..old.len() - tail];
+    let new_region = &new[head..new.len() - tail];
     let mut sections = Vec::new();
-    let mut retained_from = 0;
-    for hunk in patch.hunks() {
-        let old_hunk = hunk_lines(hunk.old_range());
-        let new_hunk = hunk_lines(hunk.new_range());
-        let (old_from, old_to) = (old_starts[old_hunk.start], old_starts[old_hunk.end]);
-        let (new_from, new_to) = (new_starts[new_hunk.start], new_starts[new_hunk.end]);
-        push_retain(&mut sections, utf16_len(&old[retained_from..old_from]));
-        push_trimmed_replace(
-            &mut sections,
-            &old[old_from..old_to],
-            &new[new_from..new_to],
-        );
-        retained_from = old_to;
+    push_retain(&mut sections, utf16_len(&old[..head]));
+    if old_region.is_empty() || new_region.is_empty() {
+        // Lines only inserted or only deleted: the region is one hunk.
+        push_lines(&mut sections, old_region, new_region);
+    } else {
+        if !region_diff_fits(old_region, new_region, budget) {
+            return None;
+        }
+        let patch = diffy::DiffOptions::new()
+            .set_context_len(0)
+            .create_patch(old_region, new_region);
+        let mut old_lines = LineCursor::new(old_region);
+        let mut new_lines = LineCursor::new(new_region);
+        let mut retained_from = 0;
+        for hunk in patch.hunks() {
+            let old_hunk = hunk_lines(hunk.old_range());
+            let new_hunk = hunk_lines(hunk.new_range());
+            let (old_from, old_to) = (old_lines.seek(old_hunk.start), old_lines.seek(old_hunk.end));
+            let (new_from, new_to) = (new_lines.seek(new_hunk.start), new_lines.seek(new_hunk.end));
+            push_retain(
+                &mut sections,
+                utf16_len(&old_region[retained_from..old_from]),
+            );
+            push_lines(
+                &mut sections,
+                &old_region[old_from..old_to],
+                &new_region[new_from..new_to],
+            );
+            retained_from = old_to;
+        }
+        push_retain(&mut sections, utf16_len(&old_region[retained_from..]));
     }
-    push_retain(&mut sections, utf16_len(&old[retained_from..]));
-    ChangeSetJson { sections }
+    push_retain(&mut sections, utf16_len(&old[old.len() - tail..]));
+    Some(ChangeSetJson { sections })
+}
+
+/// Whether a line diff of the whole of `old` against the whole of `new`, as
+/// the three-way merge runs one, stays within `budget`. That diff reads
+/// every line of both texts, so their line counts together are held to the
+/// budget's, and its work to the region between their common lines.
+pub(crate) fn line_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
+    if count_lines(old) + count_lines(new) > budget.max_lines() {
+        return false;
+    }
+    let head = common_head(old, new);
+    let tail = common_tail(&old[head..], &new[head..]);
+    region_diff_fits(
+        &old[head..old.len() - tail],
+        &new[head..new.len() - tail],
+        budget,
+    )
+}
+
+/// Whether a diff of `a` against `b`, item by item, stays within `budget`.
+pub(crate) fn sequence_diff_fits<T: PartialEq>(a: &[T], b: &[T], budget: DiffBudget) -> bool {
+    fits_by_length(a.len(), b.len(), budget).unwrap_or_else(|| {
+        let (max_d, max_steps) = budget.probe(a.len() + b.len());
+        edit_distance_within(a, b, max_d, max_steps)
+    })
+}
+
+/// Whether diffing the lines of `old` against those of `new` stays within
+/// `budget`. The lines are counted before anything is allocated for them,
+/// so a region past the budget's line count, or whose counts alone put its
+/// edit distance past what the budget measures, costs only that count.
+fn region_diff_fits(old: &str, new: &str, budget: DiffBudget) -> bool {
+    let (n, m) = (count_lines(old), count_lines(new));
+    if n + m > budget.max_lines() {
+        return false;
+    }
+    if let Some(fits) = fits_by_length(n, m, budget) {
+        return fits;
+    }
+    let mut ids = HashMap::with_capacity(n + m);
+    let old = line_ids(&mut ids, old, n);
+    let new = line_ids(&mut ids, new, m);
+    let (max_d, max_steps) = budget.probe(n + m);
+    edit_distance_within(&old, &new, max_d, max_steps)
+}
+
+/// Whether a diff of `n` items against `m` fits `budget` when the lengths
+/// alone decide it, None when a pass has to measure it. One empty side is
+/// no diff at all; a worst case (their length squared) within the budget's
+/// steps fits whatever they hold; lengths apart by more than the largest
+/// edit distance the budget measures do not fit.
+fn fits_by_length(n: usize, m: usize, budget: DiffBudget) -> Option<bool> {
+    let len = n + m;
+    if n == 0 || m == 0 || len.saturating_mul(len) <= budget.steps() {
+        return Some(true);
+    }
+    if n.abs_diff(m) > budget.probe(len).0 {
+        return Some(false);
+    }
+    None
+}
+
+/// The byte length of the whole lines `old` and `new` begin with alike.
+fn common_head(old: &str, new: &str) -> usize {
+    old.split_inclusive('\n')
+        .zip(new.split_inclusive('\n'))
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum()
+}
+
+/// The byte length of the whole lines `old` and `new` end with alike.
+fn common_tail(old: &str, new: &str) -> usize {
+    old.split_inclusive('\n')
+        .rev()
+        .zip(new.split_inclusive('\n').rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum()
+}
+
+/// The lines of `text` as `split_inclusive('\n')` cuts them, counted
+/// without allocating.
+fn count_lines(text: &str) -> usize {
+    let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
+    newlines + usize::from(!text.is_empty() && !text.ends_with('\n'))
+}
+
+/// Each of the `lines` lines of `text` as an id, equal for equal lines, so
+/// the measure compares numbers.
+fn line_ids<'a>(ids: &mut HashMap<&'a str, usize>, text: &'a str, lines: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(lines);
+    for line in text.split_inclusive('\n') {
+        let next = ids.len();
+        out.push(*ids.entry(line).or_insert(next));
+    }
+    out
+}
+
+/// Byte offsets of a text's lines, reached in increasing order.
+struct LineCursor<'a> {
+    lines: std::str::SplitInclusive<'a, char>,
+    line: usize,
+    byte: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            lines: text.split_inclusive('\n'),
+            line: 0,
+            byte: 0,
+        }
+    }
+
+    /// The byte offset where line `line` starts (the text's length past its
+    /// last line). `line` never goes back.
+    fn seek(&mut self, line: usize) -> usize {
+        while self.line < line {
+            self.byte += self.lines.next().map_or(0, str::len);
+            self.line += 1;
+        }
+        self.byte
+    }
 }
 
 /// Append a retain of `n` units, merged into a retain that ends the list.
@@ -276,6 +445,28 @@ fn push_retain(sections: &mut Vec<Section>, n: u64) {
     match sections.last_mut() {
         Some(Section::Retain(last)) => *last += n,
         _ => sections.push(Section::Retain(n)),
+    }
+}
+
+/// Append whole lines `old -> new` as one replaced span, nothing of either
+/// retained, or nothing when both are empty.
+fn push_lines(sections: &mut Vec<Section>, old: &str, new: &str) {
+    if old.is_empty() && new.is_empty() {
+        return;
+    }
+    sections.push(Section::Edit {
+        del: utf16_len(old),
+        lines: split_lines(new),
+    });
+}
+
+/// `text` as the lines of an edit: none for an empty text, which makes the
+/// edit a pure deletion.
+fn split_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').map(str::to_owned).collect()
     }
 }
 
@@ -306,30 +497,12 @@ fn push_trimmed_replace(sections: &mut Vec<Section>, old: &str, new: &str) {
 
     push_retain(sections, utf16_len(&old[..prefix]));
     if !mid_old.is_empty() || !mid_new.is_empty() {
-        let lines = if mid_new.is_empty() {
-            Vec::new()
-        } else {
-            mid_new.split('\n').map(str::to_owned).collect()
-        };
         sections.push(Section::Edit {
             del: utf16_len(mid_old),
-            lines,
+            lines: split_lines(mid_new),
         });
     }
     push_retain(sections, utf16_len(&old[old.len() - suffix..]));
-}
-
-/// The byte offset of each of `lines` in a text where the first starts
-/// at `start`, then the offset one past the last.
-fn line_starts(start: usize, lines: &[&str]) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(lines.len() + 1);
-    let mut at = start;
-    starts.push(at);
-    for line in lines {
-        at += line.len();
-        starts.push(at);
-    }
-    starts
 }
 
 /// A hunk's lines as a 0-based range. diffy's ranges are unified diff's:
@@ -343,42 +516,18 @@ fn hunk_lines(range: diffy::HunkRange) -> Range<usize> {
     start..start + range.len()
 }
 
-/// Whether diffing `old` against `new` by line stays within
-/// [`LINE_DIFF_BUDGET`]. The cost is their line count times their edit
-/// distance, which is at most that count, so a small region is diffed
-/// whatever it holds and a larger one only once its edit distance is
-/// measured within the budget.
-fn line_diff_within_budget(old: &[&str], new: &[&str]) -> bool {
-    let lines = old.len() + new.len();
-    if old.is_empty() || new.is_empty() || lines.saturating_mul(lines) <= LINE_DIFF_BUDGET {
-        return true;
-    }
-    let mut ids = HashMap::new();
-    let old = line_ids(&mut ids, old);
-    let new = line_ids(&mut ids, new);
-    edit_distance_at_most(&old, &new, LINE_DIFF_BUDGET / lines)
-}
-
-/// Each line's id, equal for equal lines, so the measure compares numbers.
-fn line_ids<'a>(ids: &mut HashMap<&'a str, usize>, lines: &[&'a str]) -> Vec<usize> {
-    lines
-        .iter()
-        .map(|line| {
-            let next = ids.len();
-            *ids.entry(*line).or_insert(next)
-        })
-        .collect()
-}
-
-/// Whether the shortest script of deletions and insertions that turns `a`
-/// into `b` has at most `max_d` of them: the forward pass of Myers'
-/// greedy algorithm ("An O(ND) Difference Algorithm and Its Variations",
-/// 1986) stopped after `max_d` steps, at a cost of `(N + M) * max_d`.
-fn edit_distance_at_most<T: PartialEq>(a: &[T], b: &[T], max_d: usize) -> bool {
+/// Whether the forward pass of Myers' greedy algorithm ("An O(ND)
+/// Difference Algorithm and Its Variations", 1986) shows, within
+/// `max_steps`, that the shortest script of deletions and insertions turning
+/// `a` into `b` has at most `max_d` of them. A step is a diagonal visited or
+/// an item compared along it; the pass to distance `max_d` takes at most
+/// `(N + M) * (2 * max_d + 1)` of them.
+fn edit_distance_within<T: PartialEq>(a: &[T], b: &[T], max_d: usize, max_steps: usize) -> bool {
     let (n, m) = (a.len(), b.len());
     // The furthest x reached on each diagonal k = x - y, at k + offset.
     let offset = max_d as isize + 1;
     let mut furthest = vec![0usize; 2 * max_d + 3];
+    let mut steps = 0usize;
     for d in 0..=max_d as isize {
         for k in (-d..=d).step_by(2) {
             let at = (k + offset) as usize;
@@ -389,9 +538,14 @@ fn edit_distance_at_most<T: PartialEq>(a: &[T], b: &[T], max_d: usize) -> bool {
             };
             // A path on diagonal k never has x below k.
             let mut y = (x as isize - k) as usize;
+            let start = x;
             while x < n && y < m && a[x] == b[y] {
                 x += 1;
                 y += 1;
+            }
+            steps = steps.saturating_add(1 + x - start);
+            if steps > max_steps {
+                return false;
             }
             furthest[at] = x;
             if x >= n && y >= m {
@@ -902,17 +1056,31 @@ mod tests {
         '\u{1d54f}',
     ];
 
+    fn line_char(rng: &mut Rng, cr: bool) -> char {
+        if cr && rng.below(8) == 0 {
+            '\r'
+        } else {
+            LINE_POOL[rng.below(LINE_POOL.len())]
+        }
+    }
+
     fn random_line_text(rng: &mut Rng, max_chars: usize, cr: bool) -> String {
         let len = rng.below(max_chars + 1);
-        (0..len)
-            .map(|_| {
-                if cr && rng.below(8) == 0 {
-                    '\r'
-                } else {
-                    LINE_POOL[rng.below(LINE_POOL.len())]
-                }
-            })
-            .collect()
+        (0..len).map(|_| line_char(rng, cr)).collect()
+    }
+
+    /// `line_hunk_diff` within the budget it gets off the lock, for a pair
+    /// small enough to fit it.
+    fn hunks_of(old: &str, new: &str) -> ChangeSetJson {
+        line_hunk_diff(old, new, DiffBudget::OffLock)
+            .unwrap_or_else(|| panic!("{old:?} -> {new:?} is past the budget"))
+    }
+
+    fn edits(cs: &ChangeSetJson) -> usize {
+        cs.sections
+            .iter()
+            .filter(|section| matches!(section, Section::Edit { .. }))
+            .count()
     }
 
     /// A line no writer touched, at its UTF-16 offset in each text.
@@ -1039,6 +1207,195 @@ mod tests {
         (old, new)
     }
 
+    /// A hunk as a pair's blocks give it, known without a diff: the old
+    /// text's UTF-16 range it replaces and the new lines that replace it.
+    /// It serializes as `[from, to, text]`.
+    #[derive(Debug, Clone, Serialize)]
+    struct OracleHunk(u64, u64, String);
+
+    struct UniquePair {
+        old: String,
+        new: String,
+        hunks: Vec<OracleHunk>,
+    }
+
+    /// `content` with one char replaced, removed or inserted, never equal
+    /// to it.
+    fn mutate(rng: &mut Rng, content: &str, cr: bool) -> String {
+        let mut chars: Vec<char> = content.chars().collect();
+        match rng.below(3) {
+            0 if !chars.is_empty() => {
+                let at = rng.below(chars.len());
+                chars[at] = line_char(rng, cr);
+            }
+            1 if !chars.is_empty() => {
+                chars.remove(rng.below(chars.len()));
+            }
+            _ => {
+                let at = rng.below(chars.len() + 1);
+                chars.insert(at, line_char(rng, cr));
+            }
+        }
+        let out: String = chars.into_iter().collect();
+        if out == content {
+            format!("{content}Z")
+        } else {
+            out
+        }
+    }
+
+    /// A pair whose every line is unique within its text. A kept line opens
+    /// with its own `k<n>:` and is the same in both texts. A changed block's
+    /// old lines open with `c<n>:`; its new lines take the same tags with
+    /// other content, so a changed line and its replacement share a prefix
+    /// or a suffix, or fresh tags. No line of one text equals a line of the
+    /// other but the kept ones, so every minimal line diff keeps exactly
+    /// the kept lines and its hunks are the changed blocks. Two changed
+    /// blocks are never adjacent, and a last line may have no newline.
+    fn unique_pair(rng: &mut Rng, cr: bool) -> UniquePair {
+        let mut pair = UniquePair {
+            old: String::new(),
+            new: String::new(),
+            hunks: Vec::new(),
+        };
+        let mut tag = 0;
+        // The last block's old and new line counts when it was changed.
+        let mut last: Option<(usize, usize)> = None;
+        for _ in 0..1 + rng.below(6) {
+            if last.is_none() && rng.below(2) == 0 {
+                let (olds, news) = loop {
+                    let counts = (rng.below(4), rng.below(4));
+                    if counts != (0, 0) {
+                        break counts;
+                    }
+                };
+                let from16 = utf16_len(&pair.old);
+                let contents: Vec<String> =
+                    (0..olds).map(|_| random_line_text(rng, 5, cr)).collect();
+                for (i, content) in contents.iter().enumerate() {
+                    pair.old.push_str(&format!("c{}:{content}\n", tag + i));
+                }
+                let mut text = String::new();
+                for j in 0..news {
+                    let content = match contents.get(j) {
+                        Some(content) => mutate(rng, content, cr),
+                        None => random_line_text(rng, 5, cr),
+                    };
+                    text.push_str(&format!("c{}:{content}\n", tag + j));
+                }
+                tag += olds.max(news);
+                pair.new.push_str(&text);
+                pair.hunks
+                    .push(OracleHunk(from16, utf16_len(&pair.old), text));
+                last = Some((olds, news));
+            } else {
+                for _ in 0..1 + rng.below(2) {
+                    let line = format!("k{tag}:{}\n", random_line_text(rng, 4, cr));
+                    tag += 1;
+                    pair.old.push_str(&line);
+                    pair.new.push_str(&line);
+                }
+                last = None;
+            }
+        }
+        if rng.below(3) == 0 {
+            match last {
+                None => {
+                    pair.old.pop();
+                    pair.new.pop();
+                }
+                Some((olds, news)) => {
+                    let hunk = pair.hunks.last_mut().expect("a changed block is a hunk");
+                    if olds > 0 && rng.below(2) == 0 {
+                        pair.old.pop();
+                        hunk.1 -= 1;
+                    }
+                    if news > 0 && rng.below(2) == 0 {
+                        pair.new.pop();
+                        hunk.2.pop();
+                    }
+                }
+            }
+        }
+        pair
+    }
+
+    /// Every UTF-16 offset of `text` that is a char boundary.
+    fn utf16_boundaries(text: &str) -> Vec<u64> {
+        let mut out = vec![0];
+        let mut at = 0;
+        for ch in text.chars() {
+            at += ch.len_utf16() as u64;
+            out.push(at);
+        }
+        out
+    }
+
+    /// An offset of `ends`, half the time within four units of an edge of
+    /// one of `hunks`, so deletions inside, across and over hunks all occur.
+    fn pick_near(rng: &mut Rng, ends: &[u64], hunks: &[OracleHunk]) -> u64 {
+        if hunks.is_empty() || rng.below(2) == 0 {
+            return ends[rng.below(ends.len())];
+        }
+        let OracleHunk(from, to, _) = &hunks[rng.below(hunks.len())];
+        let near: Vec<u64> = ends
+            .iter()
+            .copied()
+            .filter(|&i| i + 4 >= *from && i <= to + 4)
+            .collect();
+        near[rng.below(near.len())]
+    }
+
+    /// Push the units of `units[start..end]` that a deletion of
+    /// `[from, to)` leaves.
+    fn push_kept(units: &[u16], start: u64, end: u64, (from, to): (u64, u64), out: &mut Vec<u16>) {
+        out.extend(
+            (start..end)
+                .filter(|&i| i < from || i >= to)
+                .map(|i| units[i as usize]),
+        );
+    }
+
+    /// What a client's unconfirmed deletion of `old[from..to)` (UTF-16)
+    /// leaves once `cs` arrives over it, as CodeMirror carries one: the part
+    /// inside a replaced span is consumed by it, the rest deletes the old
+    /// text's own characters, and each span's new text stays whole.
+    fn carry_deletion(old: &str, cs: &ChangeSetJson, deleted: (u64, u64)) -> Vec<u16> {
+        let units: Vec<u16> = old.encode_utf16().collect();
+        let mut out = Vec::new();
+        let mut at = 0;
+        for section in &cs.sections {
+            match section {
+                Section::Retain(n) => {
+                    push_kept(&units, at, at + n, deleted, &mut out);
+                    at += n;
+                }
+                Section::Edit { del, lines } => {
+                    out.extend(lines.join("\n").encode_utf16());
+                    at += del;
+                }
+            }
+        }
+        out
+    }
+
+    /// The same deletion over the pair's own hunks: the old text's
+    /// characters outside every hunk less the deletion, and each hunk's new
+    /// lines whole. A change set that does otherwise lets a pending deletion
+    /// remove a character the writer wrote.
+    fn oracle_deletion(pair: &UniquePair, deleted: (u64, u64)) -> Vec<u16> {
+        let units: Vec<u16> = pair.old.encode_utf16().collect();
+        let mut out = Vec::new();
+        let mut at = 0;
+        for OracleHunk(from, to, text) in &pair.hunks {
+            push_kept(&units, at, *from, deleted, &mut out);
+            out.extend(text.encode_utf16());
+            at = *to;
+        }
+        push_kept(&units, at, units.len() as u64, deleted, &mut out);
+        out
+    }
+
     /// Whether `cs` has no empty section and no two retains in a row, as
     /// CodeMirror's own `toJSON` writes a change set.
     fn is_canonical(cs: &ChangeSetJson) -> bool {
@@ -1051,6 +1408,68 @@ mod tests {
             })
     }
 
+    /// Pairs whose change sets are pinned here and whose carry over a tab's
+    /// unconfirmed edit the workspace app's `docSync.lineHunks.test.ts`
+    /// pins by name: (name, old, new, the change set on the wire).
+    const HAND_CASES: &[(&str, &str, &str, &str)] = &[
+        (
+            "one changed line",
+            "a\nb\nc\n",
+            "a\nB\nc\n",
+            r#"[2,[2,"B",""],2]"#,
+        ),
+        (
+            "two changed copies of a line",
+            "a\nb\na\nb\n",
+            "a\nB\na\nB\n",
+            r#"[2,[2,"B",""],2,[2,"B",""]]"#,
+        ),
+        (
+            "two lines changed at their end",
+            "a\nbar\nx\nbar\nc\n",
+            "a\nbaz\nx\nbaz\nc\n",
+            r#"[2,[4,"baz",""],2,[4,"baz",""],2]"#,
+        ),
+        (
+            "a word inserted inside a line",
+            "a\nthe quick fox\nnext\n",
+            "a\nthe quick brown fox\nnext\n",
+            r#"[2,[14,"the quick brown fox",""],5]"#,
+        ),
+        (
+            "a dropped first line",
+            "foo1\nfoo2\n",
+            "foo2\n",
+            r#"[[5],5]"#,
+        ),
+        (
+            "a changed line between kept ones",
+            "one\ntwo\nthree\n",
+            "one\ntwo!\nthree\n",
+            r#"[4,[4,"two!",""],6]"#,
+        ),
+        (
+            "a last line with no newline",
+            "a\nb",
+            "a\nc",
+            r#"[2,[1,"c"]]"#,
+        ),
+        ("an added line", "a\n", "a\nb\n", r#"[2,[0,"b",""]]"#),
+    ];
+
+    #[test]
+    fn line_hunk_diff_replaces_each_changed_hunk_by_its_whole_lines() {
+        for (name, old, new, wire) in HAND_CASES {
+            let cs = hunks_of(old, new);
+            assert_eq!(cs, parse(wire), "{name}: {old:?} -> {new:?}");
+            assert_eq!(
+                apply(old, utf16_len(old), &cs).unwrap().text,
+                *new,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn line_hunk_diff_applies_to_the_new_text() {
         let mut rng = Rng(0x5eed_1e57_0bad_f00d);
@@ -1060,16 +1479,20 @@ mod tests {
             let len = rng.below(41);
             (0..len).map(|_| pool[rng.below(pool.len())]).collect()
         };
-        for round in 0..3000 {
-            let (old, new) = match round % 3 {
+        for round in 0..4000 {
+            let (old, new) = match round % 4 {
                 0 => {
                     let pair = structured_pair(&mut rng, true);
                     (pair.old, pair.new)
                 }
                 1 => line_edit_pair(&mut rng, true),
+                2 => {
+                    let pair = unique_pair(&mut rng, true);
+                    (pair.old, pair.new)
+                }
                 _ => (text(&mut rng), text(&mut rng)),
             };
-            let cs = line_hunk_diff(&old, &new);
+            let cs = hunks_of(&old, &new);
             let applied = apply(&old, utf16_len(&old), &cs)
                 .unwrap_or_else(|e| panic!("{old:?} -> {new:?}: {e}"));
             assert_eq!(applied.text, new, "{old:?} -> {new:?}: {cs:?}");
@@ -1086,7 +1509,7 @@ mod tests {
         let mut checked = 0;
         for _ in 0..2000 {
             let pair = structured_pair(&mut rng, true);
-            let cs = line_hunk_diff(&pair.old, &pair.new);
+            let cs = hunks_of(&pair.old, &pair.new);
             // Each retain as (old start, new start, length), in UTF-16.
             let mut retains = Vec::new();
             let (mut old16, mut new16) = (0, 0);
@@ -1121,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn line_hunk_diff_changes_one_line_in_one_span_inside_it() {
+    fn line_hunk_diff_replaces_one_changed_line_whole() {
         let mut rng = Rng(0x0e1e_11ae_5ca1_ab1e);
         let mut checked = 0;
         while checked < 2000 {
@@ -1158,47 +1581,68 @@ mod tests {
             new_lines[at] = format!("{edited}{newline}");
             let new = new_lines.concat();
 
-            // The span the line alone gives: its common prefix by char
-            // first, then the common suffix of what is left.
-            let old_line: Vec<char> = lines[at].chars().collect();
-            let new_line: Vec<char> = new_lines[at].chars().collect();
-            let prefix = old_line
-                .iter()
-                .zip(&new_line)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let suffix = old_line[prefix..]
-                .iter()
-                .rev()
-                .zip(new_line[prefix..].iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let deleted: String = old_line[prefix..old_line.len() - suffix].iter().collect();
-            let inserted: String = new_line[prefix..new_line.len() - suffix].iter().collect();
-            let kept_prefix: String = old_line[..prefix].iter().collect();
-            let head = utf16_len(&lines[..at].concat()) + utf16_len(&kept_prefix);
-            let tail = utf16_len(&old) - head - utf16_len(&deleted);
+            // The old line, its newline included, is replaced by the whole
+            // new line; every other line is retained.
+            let head = utf16_len(&lines[..at].concat());
+            let tail = utf16_len(&lines[at + 1..].concat());
             let mut expected = Vec::new();
             if head > 0 {
                 expected.push(Section::Retain(head));
             }
             expected.push(Section::Edit {
-                del: utf16_len(&deleted),
-                lines: if inserted.is_empty() {
+                del: utf16_len(&lines[at]),
+                lines: if new_lines[at].is_empty() {
                     Vec::new()
                 } else {
-                    vec![inserted]
+                    new_lines[at].split('\n').map(str::to_owned).collect()
                 },
             });
             if tail > 0 {
                 expected.push(Section::Retain(tail));
             }
             assert_eq!(
-                line_hunk_diff(&old, &new).sections,
+                hunks_of(&old, &new).sections,
                 expected,
                 "{old:?} -> {new:?}"
             );
         }
+    }
+
+    #[test]
+    fn line_hunk_diff_never_carries_a_pending_deletion_into_new_lines() {
+        let mut rng = Rng(0xb10c_a75e_1fd0_e5a1);
+        let mut straddling = 0;
+        for _ in 0..1500 {
+            let pair = unique_pair(&mut rng, true);
+            let cs = hunks_of(&pair.old, &pair.new);
+            let ends = utf16_boundaries(&pair.old);
+            for _ in 0..12 {
+                let a = pick_near(&mut rng, &ends, &pair.hunks);
+                let b = pick_near(&mut rng, &ends, &pair.hunks);
+                let deleted = (a.min(b), a.max(b));
+                if deleted.0 == deleted.1 {
+                    continue;
+                }
+                assert_eq!(
+                    carry_deletion(&pair.old, &cs, deleted),
+                    oracle_deletion(&pair, deleted),
+                    "{:?} -> {:?}: a pending deletion of {deleted:?} over {cs:?}",
+                    pair.old,
+                    pair.new
+                );
+                let (from, to) = deleted;
+                if pair.hunks.iter().any(|OracleHunk(start, end, _)| {
+                    (from < *start && to > *start && to < *end)
+                        || (from > *start && from < *end && to > *end)
+                }) {
+                    straddling += 1;
+                }
+            }
+        }
+        assert!(
+            straddling > 1000,
+            "only {straddling} deletions straddled a hunk's edge"
+        );
     }
 
     #[test]
@@ -1212,7 +1656,7 @@ mod tests {
             } else {
                 line_edit_pair(&mut rng, true)
             };
-            let cs = line_hunk_diff(&old, &new);
+            let cs = hunks_of(&old, &new);
             let units: Vec<u16> = old.encode_utf16().collect();
             let newline = u16::from(b'\n');
             // Between two edits, the retained text holds a whole line: one
@@ -1269,7 +1713,7 @@ mod tests {
             let distance = edit_distance(&a, &b);
             for max_d in 0..=a.len() + b.len() {
                 assert_eq!(
-                    edit_distance_at_most(&a, &b, max_d),
+                    edit_distance_within(&a, &b, max_d, usize::MAX),
                     distance <= max_d,
                     "{a:?} -> {b:?} within {max_d} (distance {distance})"
                 );
@@ -1278,9 +1722,20 @@ mod tests {
     }
 
     #[test]
-    fn line_hunk_diff_is_one_span_past_the_work_budget() {
-        // Every odd line of 1,500 changes: a region of 2,998 lines, whose
-        // edit distance (1,500) is past the 1,399 the budget allows it.
+    fn edit_distance_probe_stops_at_its_step_budget() {
+        // Edit distance 2 behind 1,000 equal items: the pass walks the
+        // shared run once (1,001 steps on its first diagonal), then a few
+        // more to reach the end.
+        let a: Vec<u8> = std::iter::repeat_n(0, 1000).chain([1]).collect();
+        let b: Vec<u8> = std::iter::repeat_n(0, 1000).chain([2]).collect();
+        assert!(edit_distance_within(&a, &b, 2, usize::MAX));
+        assert!(edit_distance_within(&a, &b, 2, 1010));
+        assert!(!edit_distance_within(&a, &b, 2, 1000));
+        assert!(!edit_distance_within(&a, &b, 1, usize::MAX));
+    }
+
+    /// 1,500 lines, every odd one changed.
+    fn alternating_lines() -> (String, String) {
         let old: String = (0..1500).map(|i| format!("line {i}\n")).collect();
         let new: String = (0..1500)
             .map(|i| {
@@ -1291,93 +1746,170 @@ mod tests {
                 }
             })
             .collect();
-        let cs = line_hunk_diff(&old, &new);
-        assert_eq!(cs, replace_diff(&old, &new));
+        (old, new)
+    }
+
+    #[test]
+    fn line_hunk_diff_splits_ordinary_documents_off_the_lock() {
+        let (old, new) = alternating_lines();
+        let cs = line_hunk_diff(&old, &new, DiffBudget::OffLock)
+            .expect("1,500 alternating lines fit the budget off the lock");
+        assert_eq!(edits(&cs), 750);
+        assert_eq!(apply(&old, utf16_len(&old), &cs).unwrap().text, new);
+
+        // Just under 2 MiB: 49,900 lines of 42 bytes, every sixteenth of the
+        // first 48,000 changed.
+        let line = |i: usize, changed: bool| {
+            let word = ["alpha", "beta ", "gamma", "delta"][i % 4];
+            let head = if changed { "LINE" } else { "line" };
+            format!("{head} {i:05} {word} {:>24}\n", i * 7919 % 100_003)
+        };
+        let old: String = (0..49_900).map(|i| line(i, false)).collect();
+        let new: String = (0..49_900)
+            .map(|i| line(i, i < 48_000 && i % 16 == 3))
+            .collect();
+        assert!(
+            old.len() > (2 << 20) - 4096 && old.len() <= 2 << 20,
+            "{}",
+            old.len()
+        );
+        let cs = line_hunk_diff(&old, &new, DiffBudget::OffLock)
+            .expect("a 2 MiB document with 3,000 changed lines fits the budget off the lock");
+        assert_eq!(edits(&cs), 3000);
         assert_eq!(apply(&old, utf16_len(&old), &cs).unwrap().text, new);
     }
 
     #[test]
-    fn line_hunk_diff_splits_a_long_text_within_the_work_budget() {
-        // Two lines change 59,998 lines apart: a region far past the size
-        // diffed unconditionally, whose edit distance (4) is within budget.
-        let old: String = (0..60_000).map(|i| format!("line {i}\n")).collect();
-        let new =
-            old.replacen("line 1\n", "line one\n", 1)
-                .replacen("line 59999\n", "line last\n", 1);
-        let cs = line_hunk_diff(&old, &new);
-        let edits = cs
-            .sections
-            .iter()
-            .filter(|section| matches!(section, Section::Edit { .. }))
-            .count();
-        assert_eq!(edits, 2, "{:?}", cs.sections);
-        assert_eq!(apply(&old, utf16_len(&old), &cs).unwrap().text, new);
+    fn line_hunk_diff_gives_up_past_its_budget() {
+        // A region of more lines than any budget diffs: 300,000 short lines,
+        // the first dropped and one added at the end.
+        let old: String = (0..300_000).map(|i| format!("{i}\n")).collect();
+        let new = format!("{}300000\n", &old[2..]);
+        assert_eq!(line_hunk_diff(&old, &new, DiffBudget::OffLock), None);
+
+        // Two lines become 9,000: the line counts alone put the edit
+        // distance past what the pass measures.
+        let new: String = (0..9000).map(|i| format!("n{i}\n")).collect();
+        assert_eq!(line_hunk_diff("a\nb\n", &new, DiffBudget::OffLock), None);
+
+        // Under the lock the budget bounds the worst case: 1,500 alternating
+        // lines are past it, a short region is not.
+        let (old, new) = alternating_lines();
+        assert_eq!(line_hunk_diff(&old, &new, DiffBudget::UnderLock), None);
+        assert!(line_hunk_diff("a\nb\nc\n", "a\nB\nc\n", DiffBudget::UnderLock).is_some());
+
+        // And a region of 70,000 lines is past it at any edit distance.
+        let old: String = (0..35_000).map(|i| format!("{i}\n")).collect();
+        let new = format!("{}35000\n", &old[2..]);
+        assert_eq!(line_hunk_diff(&old, &new, DiffBudget::UnderLock), None);
+        assert!(line_hunk_diff(&old, &new, DiffBudget::OffLock).is_some());
     }
 
-    /// One pair of the mapping fixture, in field order.
+    /// One pair of the mapping fixture whose carry the mapping test pins by
+    /// name.
+    #[derive(Serialize)]
+    struct HandCase<'a> {
+        name: &'a str,
+        old: &'a str,
+        new: &'a str,
+        changes: ChangeSetJson,
+    }
+
+    /// One generated pair of the mapping fixture: its texts, the change set
+    /// this crate sends for it, and its hunks as its blocks give them, which
+    /// the mapping test reads instead of the change set's own spans.
     #[derive(Serialize)]
     struct MappingCase<'a> {
         old: &'a str,
         new: &'a str,
-        changes: &'a ChangeSetJson,
-        kept: Vec<[u64; 3]>,
+        changes: ChangeSetJson,
+        hunks: &'a [OracleHunk],
     }
 
     /// The pairs and change sets the workspace app's mapping test reads
-    /// (`src/state/lineHunkMapping.test.ts`), with each kept line as its
-    /// old offset, new offset and length in UTF-16 units. LF only: a
-    /// CodeMirror document reads a `\r` as a line break, and a page stops
-    /// its live session on a text that holds one.
+    /// (`src/state/docSync.lineHunks.test.ts`). LF only: a CodeMirror
+    /// document reads a `\r` as a line break, and a page stops its live
+    /// session on a text that holds one.
     fn mapping_fixture() -> String {
-        let mut rng = Rng(0xf1c5_0000_1e57_cafe);
-        let mut cases = Vec::new();
-        for round in 0..120 {
-            let pair = if round % 3 < 2 {
-                structured_pair(&mut rng, false)
-            } else {
-                let (old, new) = line_edit_pair(&mut rng, false);
-                Pair {
+        let hand: Vec<String> = HAND_CASES
+            .iter()
+            .map(|(name, old, new, _)| {
+                let case = HandCase {
+                    name,
                     old,
                     new,
-                    kept: Vec::new(),
-                }
-            };
-            let changes = line_hunk_diff(&pair.old, &pair.new);
-            let case = MappingCase {
-                old: &pair.old,
-                new: &pair.new,
-                changes: &changes,
-                kept: pair
-                    .kept
-                    .iter()
-                    .map(|line| [line.old16, line.new16, line.len16])
-                    .collect(),
-            };
-            cases.push(serde_json::to_string(&case).expect("a case serializes"));
-        }
+                    changes: hunks_of(old, new),
+                };
+                serde_json::to_string(&case).expect("a case serializes")
+            })
+            .collect();
+        let mut rng = Rng(0xf1c5_0000_1e57_cafe);
+        let cases: Vec<String> = (0..120)
+            .map(|_| {
+                let pair = unique_pair(&mut rng, false);
+                let case = MappingCase {
+                    old: &pair.old,
+                    new: &pair.new,
+                    changes: hunks_of(&pair.old, &pair.new),
+                    hunks: &pair.hunks,
+                };
+                serde_json::to_string(&case).expect("a case serializes")
+            })
+            .collect();
         format!(
-            "{{\n  \"cases\": [\n    {}\n  ]\n}}\n",
+            "{{\n  \"hand\": [\n    {}\n  ],\n  \"cases\": [\n    {}\n  ]\n}}\n",
+            hand.join(",\n    "),
             cases.join(",\n    ")
         )
     }
 
-    /// The fixture is what this crate's `line_hunk_diff` writes today. A
-    /// stale one is rewritten and the test fails, so a change to the hunks
-    /// reaches the mapping test only through a reviewed fixture.
+    /// Compare the fixture at `path` with `expected`, or, when `record`,
+    /// write `expected` there. Nothing is written otherwise, so a stale
+    /// fixture fails the check and leaves the tree as it was.
+    fn check_fixture(path: &std::path::Path, expected: &str, record: bool) -> Result<(), String> {
+        if record {
+            let dir = path.parent().expect("the fixture has a directory");
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            return std::fs::write(path, expected)
+                .map_err(|e| format!("write {}: {e}", path.display()));
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) if text == expected => Ok(()),
+            Ok(_) => Err(format!(
+                "{} is stale: record it with CHAN_RECORD_LINE_HUNKS=1, review it and commit it",
+                path.display()
+            )),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    /// The fixture is what this crate's `line_hunk_diff` sends, so a
+    /// change to the hunks reaches the mapping test only through a fixture
+    /// someone recorded and reviewed. With `CHAN_RECORD_LINE_HUNKS=1` this
+    /// records it instead.
     #[test]
     fn line_hunk_mapping_fixture_is_current() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/line-hunks/mapping.json");
-        let expected = mapping_fixture();
-        if std::fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str()) {
-            return;
+        let record = std::env::var("CHAN_RECORD_LINE_HUNKS").as_deref() == Ok("1");
+        if let Err(error) = check_fixture(&path, &mapping_fixture(), record) {
+            panic!("{error}");
         }
-        std::fs::create_dir_all(path.parent().expect("the fixture has a directory"))
-            .expect("create the fixture directory");
-        std::fs::write(&path, &expected).expect("write the fixture");
-        panic!(
-            "{} was stale and is rewritten: review it, commit it and run again",
-            path.display()
+    }
+
+    #[test]
+    fn line_hunk_mapping_fixture_check_writes_only_when_recording() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mapping.json");
+        std::fs::write(&path, "stale").unwrap();
+        assert!(check_fixture(&path, "fresh", false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "stale",
+            "a check that is not recording wrote the fixture"
         );
+        check_fixture(&path, "fresh", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+        check_fixture(&path, "fresh", false).unwrap();
     }
 }
