@@ -96,6 +96,20 @@ pub(crate) struct WritePreconditions {
 }
 
 impl WritePreconditions {
+    /// Whether a write no session takes is create-only: it asks to be, or it
+    /// names a session's version or object and nothing of the file (no file
+    /// token, no base hash). Only a session that holds no file time judges
+    /// such a write, by its version; with no session to judge it, nothing it
+    /// names says which file it would replace, so it is written only where
+    /// no file is, as that session's own flush would write it.
+    pub(crate) fn creates_only_without_a_session(&self) -> bool {
+        self.if_absent
+            || ((self.authority_version.is_some() || self.authority_epoch.is_some())
+                && self.expected_mtime.is_none()
+                && self.expected_mtime_ns.is_none()
+                && self.base_sha256.is_none())
+    }
+
     /// Whether the write names a version and an object and nothing else that
     /// judges it (no file token, no base hash, no create-only): the write a
     /// session that holds no file time judges by its version alone.

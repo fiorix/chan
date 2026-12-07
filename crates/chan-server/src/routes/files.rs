@@ -2731,14 +2731,16 @@ fn judge_disk_write(
 
 /// The disk path's judgment of a body that is not the file's own text:
 /// create-only, then the base hash, then the token. `file` is the file's
-/// digest, read only for a base hash.
+/// digest, read only for a base hash. A write that names a session's version
+/// or object and nothing of the file is create-only here
+/// ([`WritePreconditions::creates_only_without_a_session`]).
 fn judge_changed_write<'a>(
     stat: Option<&FileStat>,
     file: impl Fn() -> Option<&'a FileDigest>,
     preconditions: &WritePreconditions,
 ) -> chan_workspace::Result<()> {
     let current_mtime_ns = stat.and_then(|stat| stat.mtime_ns);
-    if stat.is_some() && preconditions.if_absent {
+    if stat.is_some() && preconditions.creates_only_without_a_session() {
         return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
     }
     // A gone or unreadable file holds no text a base can name.
@@ -14342,6 +14344,152 @@ mod text_safety_tests {
             .filter(|name| name.starts_with(".chan-write-"))
             .collect();
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
+    }
+
+    /// A write that names a session's version or object and nothing of the
+    /// file (no token, no base hash, no create-only), which only a session
+    /// that holds no file time judges, finds no session to take it: the
+    /// session closed, or turned removed and another program put the file
+    /// back. Nothing it names says which file it would replace, so it creates
+    /// only: a file at the path refuses it, naming that file's time, and the
+    /// file is kept; with no file it is written. Documents and drawings alike.
+    #[tokio::test]
+    async fn a_write_naming_a_session_that_is_gone_creates_only() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let object = "0123456789abcdef0123456789abcdef";
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        let theirs_board = json!({
+            "type": "excalidraw", "version": 2, "source": "t",
+            "elements": [{"id": "t", "type": "rectangle", "version": 1, "versionNonce": 1,
+                          "index": "a1", "isDeleted": false}],
+            "appState": {}, "files": {},
+        })
+        .to_string();
+        workspace.write_text("n.md", "theirs\n").unwrap();
+        workspace.write_text("b.excalidraw", &theirs_board).unwrap();
+        let time_of = |name: &str| {
+            std::fs::metadata(root.path().join(name))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string()
+        };
+
+        // A session that turned removed, its file put back by another
+        // program before the watcher told it.
+        workspace.write_text("gone.md", "hello").unwrap();
+        let (page, _frames, _) = attach_page(&state, "gone.md", "w-page").await;
+        std::fs::remove_file(root.path().join("gone.md")).unwrap();
+        let removed = WatchEvent::file(
+            WatchKind::Removed,
+            "gone.md",
+            WorkspaceGeneration::default(),
+        );
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(page.session().is_removed(), "fixture: the removal is held");
+        std::fs::write(root.path().join("gone.md"), "theirs\n").unwrap();
+
+        let mut answers = Vec::new();
+        for (uri, body, file) in [
+            (
+                format!("/api/fs/n.md?authority_version=1&authority_epoch={object}"),
+                "mine",
+                "n.md",
+            ),
+            (
+                format!("/api/fs/n.md?authority_epoch={object}"),
+                "mine",
+                "n.md",
+            ),
+            (
+                format!("/api/fs/gone.md?authority_version=1&authority_epoch={object}"),
+                "mine",
+                "gone.md",
+            ),
+            (
+                "/api/fs/b.excalidraw?authority_version=0".to_string(),
+                board,
+                "b.excalidraw",
+            ),
+        ] {
+            let (status, refusal) = http(&state, "PUT", &uri, body).await;
+            answers.push((
+                file,
+                status,
+                refusal["code"].as_str().map(str::to_string),
+                refusal["current_mtime_ns"].as_str().map(str::to_string),
+            ));
+        }
+        let refused = |file: &'static str| {
+            (
+                file,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(time_of(file)),
+            )
+        };
+        assert_eq!(
+            answers,
+            [
+                refused("n.md"),
+                refused("n.md"),
+                refused("gone.md"),
+                refused("b.excalidraw"),
+            ],
+            "(file, status, code, the time the refusal names)"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                std::fs::read_to_string(root.path().join("gone.md")).unwrap(),
+                std::fs::read_to_string(root.path().join("b.excalidraw")).unwrap(),
+            ),
+            (
+                "theirs\n".to_string(),
+                "theirs\n".to_string(),
+                theirs_board.clone()
+            ),
+            "every file another program put there is kept"
+        );
+
+        // With no file at the path the write creates it.
+        let (doc, _) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/new.md?authority_version=1&authority_epoch={object}"),
+            "mine",
+        )
+        .await;
+        let (drawing, _) = http(
+            &state,
+            "PUT",
+            "/api/fs/new.excalidraw?authority_version=0",
+            board,
+        )
+        .await;
+        assert_eq!(
+            (
+                doc,
+                std::fs::read_to_string(root.path().join("new.md")).ok(),
+                drawing,
+                root.path().join("new.excalidraw").exists(),
+            ),
+            (
+                StatusCode::OK,
+                Some("mine".to_string()),
+                StatusCode::OK,
+                true
+            )
+        );
     }
 
     /// The close of a tab whose live session the page emptied: the session
