@@ -4039,6 +4039,9 @@ pub(crate) struct DeleteFileQuery {
     w: Option<String>,
     root: Option<FileRoot>,
     draft_id: Option<String>,
+    /// Delete only while the file is empty (`1` or `true`): the close's
+    /// discard of a file it found empty ([`delete_if_empty`]).
+    if_empty: Option<String>,
 }
 
 impl DeleteFileQuery {
@@ -8283,6 +8286,9 @@ pub async fn api_delete_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
+    if query_flag(&query.if_empty) {
+        return delete_if_empty(&state, workspace, &path, query.window()).await;
+    }
     // Register the self-write before the blocking remove so the
     // watcher's Removed event carries the requesting window without racing
     // the await (see api_write_file: a note taken after the await would
@@ -8301,6 +8307,87 @@ pub async fn api_delete_file(
             failed.into_response()
         }
     }
+}
+
+/// The close's discard of a file it found empty: delete `raw` only while it
+/// is empty as a read of it finds it, 204 then; otherwise 409 with the code
+/// `file_not_empty`, the file kept. A file another writer filled since the
+/// tab read it is not empty, and nor is an empty file whose live session
+/// holds text, which a read serves; a directory or a special file at the
+/// path is kept too. A gone file answers as a delete of it does.
+///
+/// The path's lock is held from the look through the removal, as a classic
+/// write on the disk path holds it from its last look through its rename, so
+/// a classic write lands before the look or after the removal. It is taken
+/// without a thread, and the blocking job that looks and removes owns it.
+/// Another program can still fill the file between the look and the removal,
+/// which moves it to the trash.
+async fn delete_if_empty(
+    state: &Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    raw: &str,
+    window: Option<&str>,
+) -> Response {
+    let path = match session_path(raw) {
+        Ok(path) => path,
+        Err(error) => return err_from(&error),
+    };
+    let path_lock = state.doc_sessions.path_locks().lock(&path).await;
+    let holds_text = state
+        .doc_sessions
+        .get(&path)
+        .filter(|session| !session.is_removed())
+        .map(|session| !session.http_read_view().content.is_empty())
+        .or_else(|| {
+            state
+                .scene_sessions
+                .get(&path)
+                .filter(|session| !session.is_removed())
+                .map(|session| !session.http_read_view().content.is_empty())
+        })
+        .unwrap_or(false);
+    if holds_text {
+        return file_not_empty_response();
+    }
+    let reservation = state.self_writes.reserve_from(&path, window);
+    let removed = run_blocking("delete empty file", move || {
+        let _path_lock = path_lock;
+        match workspace.classify_workspace_path(&path)? {
+            chan_workspace::WorkspacePath::Regular(stat) if stat.size == 0 => {
+                workspace.remove(&path).map(|()| true)
+            }
+            chan_workspace::WorkspacePath::Missing => Err(chan_workspace::ChanError::NotFound(
+                format!("not found: {path}"),
+            )),
+            _ => Ok(false),
+        }
+    })
+    .await;
+    match removed {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => {
+            state.self_writes.cancel(reservation);
+            file_not_empty_response()
+        }
+        Ok(Err(error)) => {
+            state.self_writes.cancel(reservation);
+            err_from(&error)
+        }
+        Err(failed) => {
+            state.self_writes.cancel(reservation);
+            failed.into_response()
+        }
+    }
+}
+
+/// The refusal of [`delete_if_empty`]: the file is not empty, and is kept.
+fn file_not_empty_response() -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        "the file is not empty, so it was kept".into(),
+        "file_not_empty",
+        serde_json::Map::new(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -13775,6 +13862,55 @@ mod text_safety_tests {
             canvas.session().http_read_view().authority_version,
             0,
             "nothing was applied"
+        );
+    }
+
+    /// The close's discard of a file it found empty deletes the file only
+    /// while it is still empty, as a read of it would find it: a file another
+    /// writer filled since is kept, and the answer says so; an empty file a
+    /// live session holds text for is kept too. An empty file is deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_file_discard_deletes_only_an_empty_file() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("empty.md", "").unwrap();
+        workspace
+            .write_text("filled.md", "an agent wrote this\n")
+            .unwrap();
+        workspace.write_text("live.md", "").unwrap();
+        let (page, _frames, _) = attach_page(&state, "live.md", "w1").await;
+        page.push(0, None, vec![update("c1", json!([[0, "typed"]]))])
+            .unwrap();
+
+        let (empty, _) = http(&state, "DELETE", "/api/fs/empty.md?if_empty=1", "").await;
+        let (filled, filled_body) =
+            http(&state, "DELETE", "/api/fs/filled.md?if_empty=1", "").await;
+        let (live, live_body) = http(&state, "DELETE", "/api/fs/live.md?if_empty=1", "").await;
+        assert_eq!(
+            (
+                empty,
+                root.path().join("empty.md").exists(),
+                filled,
+                filled_body["code"].as_str(),
+                std::fs::read_to_string(root.path().join("filled.md")).ok(),
+                live,
+                live_body["code"].as_str(),
+                root.path().join("live.md").exists(),
+                page.session().is_removed(),
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                false,
+                StatusCode::CONFLICT,
+                Some("file_not_empty"),
+                Some("an agent wrote this\n".to_string()),
+                StatusCode::CONFLICT,
+                Some("file_not_empty"),
+                true,
+                false,
+            ),
+            "(empty: answer, still there; filled: answer, code, text; live: answer, code, \
+             still there, its session removed)"
         );
     }
 
