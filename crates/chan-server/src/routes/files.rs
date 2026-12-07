@@ -14346,6 +14346,69 @@ mod text_safety_tests {
         assert!(left_aside.is_empty(), "left aside: {left_aside:?}");
     }
 
+    /// A classic write's body enters a document session as every other text
+    /// does, its line ends LF: a CRLF body puts no CR into the session or its
+    /// file, and an unchanged save that spells the session's lines with CRLF
+    /// is the session's own text, taken as equal whatever token it names.
+    #[tokio::test]
+    async fn a_crlf_classic_write_enters_a_session_as_lf() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "a\nb\n").unwrap();
+        workspace.write_text("m.md", "x\ny\n").unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
+        let (other, mut other_frames, other_snapshot) = attach_page(&state, "m.md", "w-page").await;
+        let (wrote, answer) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/n.md?expected_mtime_ns={}&authority_version=0&authority_epoch={}",
+                snapshot["mtime_ns"].as_str().unwrap(),
+                snapshot["epoch"].as_str().unwrap()
+            ),
+            "a\r\nb\r\nc\r\n",
+        )
+        .await;
+        assert_eq!(wrote, StatusCode::OK, "{answer}");
+
+        // The same lines in CRLF, naming a token the file no longer has.
+        let (again, again_answer) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/m.md?expected_mtime_ns=1&authority_version=0&authority_epoch={}",
+                other_snapshot["epoch"].as_str().unwrap()
+            ),
+            "x\r\ny\r\n",
+        )
+        .await;
+        let changed = drain(&mut other_frames)
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .count();
+        drain(&mut frames);
+        assert_eq!(
+            (
+                page.session().authority_view().0,
+                std::fs::read_to_string(root.path().join("n.md")).unwrap(),
+                again,
+                again_answer["authority_version"].as_u64(),
+                other.session().authority_view().0,
+                changed,
+            ),
+            (
+                "a\nb\nc\n".to_string(),
+                "a\nb\nc\n".to_string(),
+                StatusCode::OK,
+                Some(0),
+                "x\ny\n".to_string(),
+                0,
+            ),
+            "(session text, file, the unchanged CRLF save's status and version, that \
+             session's text, updates it made)"
+        );
+    }
+
     /// An attach to a removed session whose file is back (Save here, another
     /// program) before the watcher told the session: the file folds in under
     /// the path's lock first, so the page gets the file's text and no

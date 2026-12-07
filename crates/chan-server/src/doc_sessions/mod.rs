@@ -663,9 +663,9 @@ fn mint_epoch() -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
-/// Normalize CRLF and lone CR to LF. Both text ingress points (the
-/// session-creation seed and the reconciler's disk read) pass through
-/// here, so the authority text never contains `\r`: CodeMirror
+/// Normalize CRLF and lone CR to LF. Every text ingress point (the
+/// session-creation seed, the reconciler's disk read and a classic write's
+/// body) passes through here, so the authority text never contains `\r`: CodeMirror
 /// LF-normalizes on input, and a `\r` reaching a client would desync
 /// its length accounting into an error/close/resnapshot cycle. The
 /// conversion is NOT proactively flushed; it lands on disk with the
@@ -1755,6 +1755,16 @@ impl DocSession {
         preconditions: WritePreconditions,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, ApplyError> {
+        // The body enters the authority as every other text does, its line
+        // ends LF ([`normalize_lf`]): a CR would reach every page, and an
+        // unchanged save that spells the lines with CRLF is the text itself.
+        let normalized;
+        let new_text = if new_text.contains('\r') {
+            normalized = normalize_lf(new_text.to_owned());
+            normalized.as_str()
+        } else {
+            new_text
+        };
         let (version, authority) = {
             let st = self.lock_state();
             if let Some(refused) =
