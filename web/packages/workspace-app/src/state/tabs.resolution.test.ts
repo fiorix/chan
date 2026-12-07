@@ -1,0 +1,190 @@
+// @vitest-environment jsdom
+//
+// A disk conflict's resolution over a tab no live session holds. The answer
+// replaces the tab's text and the base it names only where the tab holds
+// nothing past that base. Overwrite and Overwrite disk keep a tab's unsaved
+// text and its base, a drawing's too, so the tab's next save meets the
+// server that is settled now as a write or a conflict; Reload is the choice
+// of the disk's text and replaces both. Every caller adopts the answer on the
+// tab the layout holds once its awaits are over, however a move replaced the
+// object in the meantime.
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../api/client";
+import {
+  cancelPaneMode,
+  commitPaneMode,
+  conflictDialog,
+  dismissConflict,
+  enterPaneMode,
+  forceReloadFromDisk,
+  isDirty,
+  overwriteConflictedTab,
+  overwriteDiskConflict,
+  reloadConflictedTab,
+  type FileTab,
+} from "./tabs.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+
+const TAB = "resolved-tab";
+
+const scene = (label: string): string => JSON.stringify({ type: "excalidraw", elements: [], label });
+
+const KINDS = {
+  document: { path: "notes/a.md", base: "base", mine: "base and mine", server: "the server's" },
+  drawing: { path: "boards/a.excalidraw", base: scene("base"), mine: scene("base and mine"), server: scene("the server's") },
+} as const;
+type Kind = keyof typeof KINDS;
+
+function answer(kind: Kind, content: string) {
+  return { path: KINDS[kind].path, content, mtime: 2, mtime_ns: "2000000000", authority_version: 4,
+    authority_epoch: "object-2", disk_conflicted: false, writable: true };
+}
+
+/// A tab the server's session holds in disk conflict, holding `content`
+/// over the base it loaded.
+function conflicted(kind: Kind, content: string): FileTab {
+  const k = KINDS[kind];
+  return fileTab({
+    id: TAB,
+    path: k.path,
+    fileKind: kind === "document" ? "document" : "text",
+    mode: "source",
+    content,
+    saved: k.base,
+    savedMtime: 1,
+    savedMtimeNs: "100",
+    authorityVersion: 3,
+    authorityEpoch: "object-1",
+    diskConflicted: true,
+  });
+}
+
+/// The conflict dialog a save that met the server's disk conflict opened.
+function dialogFor(kind: Kind): void {
+  Object.assign(conflictDialog, {
+    open: true, kind: "classic", tabId: TAB, path: KINDS[kind].path, currentMtime: 1, currentMtimeNs: "100",
+    currentAuthorityVersion: 3, currentAuthorityEpoch: "object-1", diskConflicted: true,
+  });
+}
+
+const BUTTONS = {
+  "the dialog's Overwrite": async (kind: Kind) => {
+    dialogFor(kind);
+    await overwriteConflictedTab();
+  },
+  "the banner's Overwrite disk": async () => {
+    const overwriting = overwriteDiskConflict(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await overwriting;
+  },
+} as const;
+
+function base(t: FileTab) {
+  return { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null,
+    epoch: t.authorityEpoch ?? null, conflicted: t.diskConflicted ?? false, dirty: isDirty(t) };
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, "", "/?t=token&w=w-ws");
+});
+
+afterEach(() => {
+  if (confirmState.open) resolveConfirm(false);
+  cancelPaneMode();
+  dismissConflict();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
+});
+
+describe("Overwrite over a tab that holds text past its base", () => {
+  test.each([
+    ["document", "the dialog's Overwrite"],
+    ["document", "the banner's Overwrite disk"],
+    ["drawing", "the dialog's Overwrite"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s, %s: the tab keeps its text and its base, and the conflict ends", async (kind, button) => {
+    const k = KINDS[kind];
+    resetLayout([conflicted(kind, k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, k.server));
+    await BUTTONS[button](kind);
+
+    expect(base(readTab(TAB)!)).toEqual({
+      content: k.mine, saved: k.base, token: "100", version: 3, epoch: "object-1", conflicted: false, dirty: true,
+    });
+  });
+
+  // Guards: where the tab holds nothing past its base the answer replaces
+  // both, and Reload replaces both whatever the tab held.
+  test.each([
+    ["document", "the dialog's Overwrite"],
+    ["drawing", "the banner's Overwrite disk"],
+  ] as const)("a %s that holds nothing past its base, %s: the tab takes the answer's text and base", async (kind, button) => {
+    const k = KINDS[kind];
+    resetLayout([conflicted(kind, k.base)]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(kind, k.server));
+    await BUTTONS[button](kind);
+
+    expect(base(readTab(TAB)!)).toEqual({
+      content: k.server, saved: k.server, token: "2000000000", version: 4, epoch: "object-2", conflicted: false, dirty: false,
+    });
+  });
+
+  test("Reload over a tab that holds text past its base takes the disk's text and base", async () => {
+    const k = KINDS.document;
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", "the disk's"));
+    dialogFor("document");
+    await reloadConflictedTab();
+
+    expect(base(readTab(TAB)!)).toEqual({
+      content: "the disk's", saved: "the disk's", token: "2000000000", version: 4, epoch: "object-2", conflicted: false,
+      dirty: false,
+    });
+  });
+});
+
+describe("a resolution's caller adopts the answer on the tab the layout holds after its awaits", () => {
+  test("Hybrid Nav committed while the dialog's Overwrite waits for the resolve route", async () => {
+    const k = KINDS.document;
+    resetLayout([conflicted("document", k.base)]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      enterPaneMode();
+      commitPaneMode();
+      return answer("document", k.server);
+    });
+    dialogFor("document");
+    await overwriteConflictedTab();
+
+    expect(base(readTab(TAB)!)).toMatchObject({ content: k.server, saved: k.server, conflicted: false });
+  });
+
+  test("Hybrid Nav committed while the dialog's Reload waits for the resolve route", async () => {
+    resetLayout([conflicted("document", KINDS.document.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      enterPaneMode();
+      commitPaneMode();
+      return answer("document", "the disk's");
+    });
+    dialogFor("document");
+    await reloadConflictedTab();
+
+    expect(base(readTab(TAB)!)).toMatchObject({ content: "the disk's", saved: "the disk's", conflicted: false });
+  });
+
+  test("Hybrid Nav committed while Reload from disk asks to confirm", async () => {
+    const k = KINDS.document;
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer("document", "the disk's"));
+    const reloading = forceReloadFromDisk(TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    enterPaneMode();
+    commitPaneMode();
+    resolveConfirm(true);
+    await reloading;
+
+    expect(base(readTab(TAB)!)).toMatchObject({ content: "the disk's", saved: "the disk's", conflicted: false });
+  });
+});

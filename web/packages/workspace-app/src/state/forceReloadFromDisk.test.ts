@@ -47,6 +47,7 @@ registerLiveSessionKind({
   unflushed: (tabId) => unflushedIds.has(tabId),
   fallbackSaved: () => {},
   tookDisk: () => {},
+  tookResolution: () => false,
 });
 
 let nextTabId = 0;

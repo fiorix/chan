@@ -6649,15 +6649,26 @@ const saveAgainAfterCurrent = new Set<string>();
 /// so outlives a close: a reopened tab replays that token. It is kept by tab
 /// id: a move replaces the tab object between the click and the write.
 const overwritePending = new Set<string>();
-/// Tabs whose writes create only (`if_absent`): Save here on a missing file
-/// writes the tab's text back to its path and never over a file another
-/// program put there, which the server then refuses as the write conflict
-/// and the person meets as one. The tab may hold no token to name such a
-/// file by, so its later saves create only too, until a write of it is
-/// taken, the person chooses Overwrite (whose write names the refusal's
-/// token) or a load gives it the file's text and token. A Save here that
-/// builds no write marks nothing. Kept by tab id, as Overwrite's choice is.
-const createOnly = new Set<string>();
+/// Tabs whose writes create only (`if_absent`), with the path each was set
+/// for: Save here on a missing file writes the tab's text back to its path
+/// and never over a file another program put there, which the server then
+/// refuses as the write conflict and the person meets as one. Save here sets
+/// it where the file is gone, and where its read finds a file the tab holds
+/// no token to name by. The tab's later saves create only too, through a
+/// Save here the gate holds or refuses and a write whose answer is lost,
+/// until the tab names the file by its token: a write of it is taken, the
+/// person chooses Overwrite (whose write names the refusal's token), a load
+/// or a resolution gives it the file's text and token, or a session names a
+/// base with the file's time on it. A tab on another path than the one it
+/// was set for is not create-only. Kept by tab id, as Overwrite's choice is.
+const createOnly = new Map<string, string>();
+
+/// A live session named a base with a file's time on the tab, through its
+/// one gate: the tab names the file by that token now, so a Save here's
+/// create only ends.
+export function endCreateOnly(tabId: string): void {
+  createOnly.delete(tabId);
+}
 /// The missing-file tab the next file opened into its pane replaces, and how
 /// that re-open ends (see `beginMissingFileReopen`).
 let pendingMissingFileReopen: { tabId: string; by: "pick" | "open" } | null = null;
@@ -6787,40 +6798,54 @@ export type ResolvedText = {
 };
 
 /// Adopt the answer of a disk conflict's resolution, which kept the text
-/// `took` names. The conflict and the marks of the buffer end here. A tab
-/// whose live session holds its saves takes the answer's text and base
-/// through that session (`tookResolution`): an editor that carries the
-/// tab's text through collab is never handed the answer as a replacement,
-/// which it would send as the tab's own edit and so remove edits the server
-/// has not confirmed yet, and the base the tab names is written only by the
-/// session's one gate. Any other tab takes the answer's text, saved text and
-/// tokens here.
+/// `took` names, on the tab the layout holds now: a move during the resolve
+/// replaced the object the caller resolved. The conflict ends here.
+///
+/// A tab whose live session holds its saves takes the answer through that
+/// session (`tookResolution`), which settles the rest: an editor that
+/// carries the tab's text through collab is never handed the answer as a
+/// replacement, which it would send as the tab's own edit and so remove
+/// edits the server has not confirmed yet; the base the tab names is
+/// written only by the session's one gate; and the unsaved mark and a push
+/// in doubt end only where the session knows them settled.
+///
+/// Any other tab takes the answer's text, saved text and tokens here, and
+/// its marks end with the buffer the answer replaces, unless it holds text
+/// past its base, other than the answer's, and the person kept the server's
+/// text: the tab then keeps its text, the base it descends from and its
+/// marks, and its next save meets the server, settled now, as a write or a
+/// conflict. A drawing's tab, whose session takes no answer, does the same.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
-  tab.openedEmpty = response.content.trim().length === 0;
-  tab.diskConflicted = response.disk_conflicted ?? false;
-  tab.fsWritable = response.writable;
-  tab.error = null;
-  tab.refusedUnwritten = false;
-  tab.unresolvedLivePush = false;
-  endUnsavedMark(tab, "chosen");
-  tab.fileMissing = null;
-  tab.externalChange = false;
+  const live = liveFileTabById(tab.id) ?? tab;
+  live.diskConflicted = response.disk_conflicted ?? false;
+  live.fsWritable = response.writable;
+  live.error = null;
+  live.fileMissing = null;
+  live.externalChange = false;
   const answer: ResolvedText = {
     content: response.content,
     version: response.authority_version ?? null,
     epoch: response.authority_epoch ?? null,
     mtimeNs: response.mtime_ns ?? null,
   };
-  if (!docResolutionHooks.some((take) => take(tab.id, answer, took))) {
-    tab.content = response.content;
-    tab.saved = response.content;
-    tab.savedMtime = response.mtime ?? null;
-    tab.savedMtimeNs = response.mtime_ns ?? null;
-    tab.authorityVersion = response.authority_version ?? null;
-    tab.authorityEpoch = response.authority_epoch ?? null;
+  if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
+    if (took === "disk") live.openedEmpty = response.content.trim().length === 0;
+  } else if (took === "disk" || live.content === live.saved || live.content === response.content) {
+    live.content = response.content;
+    live.saved = response.content;
+    live.openedEmpty = response.content.trim().length === 0;
+    live.savedMtime = response.mtime ?? null;
+    live.savedMtimeNs = response.mtime_ns ?? null;
+    live.authorityVersion = response.authority_version ?? null;
+    live.authorityEpoch = response.authority_epoch ?? null;
+    live.refusedUnwritten = false;
+    live.unresolvedLivePush = false;
+    endUnsavedMark(live, "chosen");
+    // The tab names the file's token now.
+    createOnly.delete(live.id);
   }
-  mirrorToSiblings(tab.path, response.content, tab.id);
-  for (const hook of docFallbackSavedHooks) hook(tab.id);
+  mirrorToSiblings(live.path, response.content, live.id);
+  for (const hook of docFallbackSavedHooks) hook(live.id);
 }
 
 /// Adopt a resolution that took the disk's content, the answer to a
@@ -6849,9 +6874,13 @@ export async function reloadConflictedTab(): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   if (diskConflicted) {
+    const path = found.tab.path;
     try {
-      const response = await api.resolveSessionConflict(found.tab.path, "reload");
-      adoptDiskResolution(found.tab, response);
+      const response = await api.resolveSessionConflict(path, "reload");
+      // Resolved again after the round trip, in which a move can replace the
+      // tab and a rename can take it off the path the answer is for.
+      const live = liveFileTabById(tabId);
+      if (live && live.path === path) adoptDiskResolution(live, response);
     } catch (e) {
       notify(`Reload failed: ${(e as Error).message}`);
     }
@@ -6880,12 +6909,11 @@ export async function overwriteConflictedTab(): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   if (diskConflicted) {
+    const path = found.tab.path;
     try {
-      const response = await api.resolveSessionConflict(
-        found.tab.path,
-        "overwrite",
-      );
-      adoptConflictResolution(found.tab, response, "server");
+      const response = await api.resolveSessionConflict(path, "overwrite");
+      const live = liveFileTabById(tabId);
+      if (live && live.path === path) adoptConflictResolution(live, response, "server");
     } catch (e) {
       notify(reportUncertainOutcome("Overwrite", e, null) ?? `Overwrite failed: ${(e as Error).message}`);
     }
@@ -6903,6 +6931,8 @@ export async function overwriteConflictedTab(): Promise<void> {
     found.tab.authorityEpoch = currentAuthorityEpoch;
     found.tab.diskConflicted = diskConflicted;
     overwritePending.add(tabId);
+    // The tab names the file by the refusal's token now.
+    createOnly.delete(tabId);
   }
   try {
     await performSave(found.tab);
@@ -7052,10 +7082,11 @@ export type LiveSessionKind = {
   tookDisk: (tabId: string) => void;
   /// `tabId` takes the answer of a disk conflict's resolution, which kept the
   /// text `took` names. A session that holds the tab's saves takes what the
-  /// tab takes of it, its text and the base it names, through its own gate
-  /// and answers true; the classic adoption then writes neither. Optional: a
-  /// kind with no such gate leaves the classic adoption standing.
-  tookResolution?: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
+  /// tab takes of it, its text and the base it names, through its own gate,
+  /// settles the unsaved mark and a push in doubt by what it knows, and
+  /// answers true; the classic adoption then does none of it. A kind with no
+  /// such gate answers false and leaves the classic adoption standing.
+  tookResolution: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
   /// Optional first-document-attach choice handler. Only the owning
   /// session kind answers; classic and scene conflicts use their paths.
   firstAttachChoice?: (tabId: string, action: "reload" | "overwrite") => boolean;
@@ -7080,7 +7111,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docUnflushedQueries.push(kind.unflushed);
   docFallbackSavedHooks.push(kind.fallbackSaved);
   docTookDiskHooks.push(kind.tookDisk);
-  if (kind.tookResolution) docResolutionHooks.push(kind.tookResolution);
+  docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
 }
 
@@ -7349,7 +7380,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // no token), for a write under Overwrite's choice, or for a drawing in a
   // workspace window, from which the route expects no hash.
   const overwriting = overwritePending.has(live.id);
-  const creating = createOnly.has(live.id) && !overwriting;
+  const creating = createOnly.get(live.id) === path && !overwriting;
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
@@ -9802,45 +9833,69 @@ export async function attemptInPlaceReopen(
 }
 
 /// Write a missing-file tab's buffer back to its own path: the missing state's
-/// Save here. The write creates only (`createOnly`): it creates the file and
-/// any folder above it that went with it, and a file at the path when the
-/// write arrives, whether a read found it or it took the name after the read,
-/// is another program's and refuses the write as the write conflict, which
-/// the tab meets as such. Against a server that reads no create only, the
-/// read is the guard it was: the write names no time on disk only where the
-/// read found the path empty. A save the gate holds writes nothing, so it
-/// keeps the tokens a later session judges the held push by.
+/// Save here. It reads the path first.
+///
+/// Where the file is gone, the write creates only (`createOnly`): it creates
+/// the file and any folder above it that went with it, and a file that takes
+/// the name after the read refuses the write as the write conflict, which the
+/// tab meets as such. Against a server that reads no create only, the read is
+/// the guard it was, and a file that takes the name between the read and the
+/// write is replaced, as before.
+///
+/// Where the file is back, the tab is no longer missing it. A tab that holds
+/// a token for the file saves as any save does, naming that token and its
+/// base, so a file that holds the tab's base text takes the write and any
+/// other is the write conflict. A tab that holds none writes nothing: the
+/// file is another program's, and the tab meets it as the write conflict
+/// from the read's answer, which no server can then replace by a write that
+/// names no time. Its later saves create only.
+///
+/// A save the gate holds writes nothing, so it keeps the tokens a later
+/// session judges the held push by.
 export async function saveMissingTabHere(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found || !found.tab.fileMissing) return;
   const path = found.tab.path;
-  let gone: boolean;
+  let back: FileResponse | null;
   try {
-    await api.read(path);
-    gone = false;
+    back = await api.read(path);
   } catch (e) {
     if (!isMissingFileError(e)) {
       notify(`Save failed: ${(e as Error).message}`);
       return;
     }
-    gone = true;
+    back = null;
   }
   const live = liveFileTabById(tabId);
   if (!live || live.path !== path || !live.fileMissing) return;
-  if (!gone) {
+  if (back !== null) {
     live.fileMissing = null;
-  } else if (!isDocSavePaused(live)) {
-    live.savedMtime = null;
-    live.savedMtimeNs = null;
-    live.authorityVersion = null;
-    live.authorityEpoch = null;
-    live.diskConflicted = false;
+    if (live.savedMtimeNs == null && live.savedMtime == null) {
+      createOnly.set(tabId, path);
+      showConflict({
+        kind: "classic",
+        tabId,
+        path,
+        currentMtime: back.mtime ?? null,
+        currentMtimeNs: back.mtime_ns ?? null,
+        currentAuthorityVersion: back.authority_version ?? null,
+        currentAuthorityEpoch: back.authority_epoch ?? null,
+        diskConflicted: back.disk_conflicted ?? false,
+      });
+      return;
+    }
+  } else {
+    if (!isDocSavePaused(live)) {
+      live.savedMtime = null;
+      live.savedMtimeNs = null;
+      live.authorityVersion = null;
+      live.authorityEpoch = null;
+      live.diskConflicted = false;
+    }
+    createOnly.set(tabId, path);
   }
-  createOnly.add(tabId);
   try {
-    // A save the gate holds or a live session refuses sent nothing, and a
-    // later Save here asks again.
-    if ((await performSave(live)) !== null) createOnly.delete(tabId);
+    await performSave(live);
   } catch (e) {
     const after = liveFileTabById(tabId) ?? live;
     after.saveError = classicSaveFailure(e);
@@ -9954,7 +10009,7 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return;
-  const t = found.tab;
+  let t = found.tab;
   if (t.content !== t.saved || t.unresolvedLiveSave === true || t.diskConflicted || isDocUnflushed(t.id)) {
     const ok = await uiConfirm({
       title: "Reload from disk?",
@@ -9965,11 +10020,17 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
       destructive: true,
     });
     if (!ok) return;
+    // The question took a turn or more: a move may have replaced the tab.
+    const live = liveFileTabById(tabId);
+    if (!live) return;
+    t = live;
   }
   if (isDocAttached(t) || t.diskConflicted) {
+    const path = t.path;
     try {
-      const response = await api.resolveSessionConflict(t.path, "reload");
-      adoptDiskResolution(t, response);
+      const response = await api.resolveSessionConflict(path, "reload");
+      const live = liveFileTabById(tabId);
+      if (live && live.path === path) adoptDiskResolution(live, response);
       return;
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is
@@ -9999,12 +10060,16 @@ export async function overwriteDiskConflict(tabId: string): Promise<void> {
     destructive: true,
   });
   if (!ok) return;
+  // Asked again of the tab the layout holds once the question is answered:
+  // a move may have replaced it, and the conflict may have ended or turned
+  // into a choice meanwhile.
+  const asked = liveFileTabById(tabId);
+  if (!asked || !asked.diskConflicted || asked.doc?.firstAttachChoice) return;
+  const path = asked.path;
   try {
-    const response = await api.resolveSessionConflict(
-      found.tab.path,
-      "overwrite",
-    );
-    adoptConflictResolution(found.tab, response, "server");
+    const response = await api.resolveSessionConflict(path, "overwrite");
+    const live = liveFileTabById(tabId);
+    if (live && live.path === path) adoptConflictResolution(live, response, "server");
   } catch (e) {
     notify(
       reportUncertainOutcome("Overwrite disk", e, null) ??

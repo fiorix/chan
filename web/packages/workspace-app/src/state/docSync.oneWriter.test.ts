@@ -31,8 +31,8 @@ import {
 import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
-  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, registerPendingEditFlush, rekeyTabsForRename, saveTab,
-  scheduleAutosave, type FileTab, type Tab,
+  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, registerPendingEditFlush, rekeyTabsForRename,
+  saveMissingTabHere, saveTab, scheduleAutosave, type FileTab, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
@@ -8165,6 +8165,185 @@ describe("the unbound hold's question, pinned where a reviewer's mutant survived
     expect({ refused: refused(), choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null,
       tab: writer().content, saved: writer().saved ?? null, mark: writer().unresolvedLiveSave === true }).toEqual({
       refused: true, choice: true, reason: "combine", tab: "helloY", saved: "helloY", mark: true,
+    });
+  });
+});
+
+describe("a disk conflict's resolution ends nothing that is not settled and erases no text", () => {
+  async function overwriteDisk() {
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(true);
+    await overwriting;
+    await micro();
+  }
+
+  test("a push its released session left in doubt, the tab taken live again and Overwrite disk before the new socket's first snapshot, then the push landing after that snapshot: the push stays in doubt and is never sent twice", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    const pushSocket = f.socket;
+    // Another program writes the file, and the server holds the conflict.
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await pushSocket.drain(); await f.observerSocket.drain();
+    releaseDocSession("writer", { immediate: true });
+    const released = { push: writer().unresolvedLivePush === true, conflicted: writer().diskConflicted };
+    // The tab is taken live again; its socket is still dialing.
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    f.session = acquireDocSession(writer())!;
+    const socket = last();
+    f.view = mount(writer(), f.session);
+    await micro();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteDisk();
+    const resolved = { push: writer().unresolvedLivePush === true, mark: writer().unresolvedLiveSave === true };
+    // The new socket's snapshot, of the text before the push; then the old
+    // socket's push lands.
+    f.authority.attach(socket); await socket.drain();
+    f.socket = socket;
+    f.authority.process(pushSocket);
+    await f.authority.settle();
+    expect({ released, resolved, server: f.authority.text.toString(), accepted: f.authority.accepted.length }).toEqual({
+      released: { push: true, conflicted: true }, resolved: { push: true, mark: true }, server: "helloY", accepted: 1,
+    });
+  });
+
+  test("Overwrite disk over an edit still on its way and a save the conflict held: the unsaved mark stands until the server writes the edit, so the tab never reads saved over a file that lacks it", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const saving = saveTab(writer());
+    await turns();
+    await saving;
+    const held = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteDisk();
+    const resolved = { mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()), disk: f.authority.disk };
+    // The edit lands; the server has not written it yet.
+    f.authority.process(f.socket);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const landed = { tab: writer().content, saved: writer().saved, mark: writer().unresolvedLiveSave === true,
+      unsaved: isDirty(writer()), disk: f.authority.disk };
+    await f.authority.settle();
+    expect({ held, resolved, landed,
+      written: { mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()), disk: f.authority.disk } }).toEqual({
+      held: { line: SENTENCES.diskConflict, mark: true },
+      resolved: { mark: true, unsaved: true, disk: "hello" },
+      landed: { tab: "helloY", saved: "helloY", mark: true, unsaved: true, disk: "hello" },
+      written: { mark: false, unsaved: false, disk: "helloY" },
+    });
+  });
+
+  test("a tab whose session was released holds edits the server lacks, its save meets the server's disk conflict and the person chooses Overwrite: the tab keeps its text and its base, and its next save meets the server that is settled now", async () => {
+    const f = await setup();
+    releaseDocSession("writer", { immediate: true });
+    append(f.view, " and mine"); await micro();
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket); await f.observerSocket.drain();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.observerSocket.drain();
+    await saveTab(writer());
+    const asked = { open: conflictDialog.open, disk: conflictDialog.diskConflicted };
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteConflictedTab();
+    await micro();
+    const after = { tab: writer().content, saved: writer().saved, version: writer().authorityVersion ?? null,
+      unsaved: isDirty(writer()) };
+    await saveTab(writer());
+    expect({ asked, after, next: { dialog: conflictDialog.open, disk: conflictDialog.diskConflicted, tab: writer().content },
+      server: f.authority.text.toString(), file: f.authority.disk }).toEqual({
+      asked: { open: true, disk: true },
+      after: { tab: "hello and mine", saved: "hello", version: 0, unsaved: true },
+      next: { dialog: true, disk: false, tab: "hello and mine" },
+      server: "hello!", file: "hello!",
+    });
+  });
+
+  test("Reload from disk over an empty file before the session's first snapshot names the answer's version, server object and file time on the tab", async () => {
+    await greeted("");
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "", mtime: 2,
+      mtime_ns: "2000000000", authority_version: 0, authority_epoch: "epoch-real", disk_conflicted: false, writable: true });
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    const t = writer();
+    expect({ saved: t.saved, version: t.authorityVersion ?? null, epoch: t.authorityEpoch ?? null,
+      mtimeNs: t.savedMtimeNs ?? null, mtime: t.savedMtime ?? null }).toEqual({
+      saved: "", version: 0, epoch: "epoch-real", mtimeNs: "2000000000", mtime: 2,
+    });
+  });
+
+  test("Hybrid Nav committed while Overwrite disk asks to confirm: the answer is adopted on the tab the layout holds after the commit", async () => {
+    const f = await setup();
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect(writer().diskConflicted).toBe(true);
+    // The answer comes before the frames that say the same.
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: 3,
+      mtime_ns: "3000000000", authority_version: 0, authority_epoch: f.authority.epoch, disk_conflicted: false, writable: true });
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    expect(confirmState.open).toBe(true);
+    enterPaneMode();
+    commitPaneMode();
+    resolveConfirm(true);
+    await overwriting;
+    expect(writer().diskConflicted).toBe(false);
+  });
+
+  // A guard: only a session that holds the tab's saves takes the answer.
+  test("a session that stopped for good takes no resolution's answer: Overwrite disk over its clean tab adopts the server's text, version and file time", async () => {
+    const f = await setup();
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    f.socket.inbound.push({ type: "closed", reason: "reset" });
+    await f.socket.drain();
+    const stopped = { owns: docSessionFor("writer")?.ownsSaves() ?? null, conflicted: writer().diskConflicted };
+    append(f.observer, "?"); await micro();
+    f.authority.process(f.observerSocket); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteDisk();
+    expect({ stopped, tab: writer().content, saved: writer().saved, version: writer().authorityVersion ?? null,
+      mtime: writer().savedMtimeNs ?? null }).toEqual({
+      stopped: { owns: false, conflicted: true }, tab: "hello?", saved: "hello?", version: 1, mtime: f.authority.mtimeNs,
+    });
+  });
+});
+
+describe("Save here's create only and a session that names the file", () => {
+  test("Save here finds a file the tab holds no token for, then a session takes the tab and names the server's text: the tab's later saves create only no longer", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtime: null,
+      fileMissing: { path: "notes/a.md", fragment: null } })]);
+    const authority = new Authority("hello");
+    server = authority;
+    vi.spyOn(api, "read").mockImplementation(async () => ({ path: "notes/a.md", content: authority.text.toString(),
+      mtime: Number(authority.mtimeNs) / 1e9, mtime_ns: authority.mtimeNs, authority_version: authority.version,
+      authority_epoch: authority.epoch, disk_conflicted: false, writable: true }));
+    await saveMissingTabHere("writer");
+    const asked = conflictDialog.open;
+    dismissConflict();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    const named = { tab: writer().content, saved: writer().saved, token: writer().savedMtimeNs != null, disk: authority.disk };
+    // The session stops for good, and the classic path saves the tab.
+    authority.closed = true;
+    socket.inbound.push({ type: "closed", reason: "reset" });
+    await socket.drain();
+    append(view, "!"); await micro();
+    await saveTab(writer());
+    const call = vi.mocked(api.write).mock.calls.at(-1)!;
+    expect({ asked, named, createOnly: call[7] ?? false, body: call[1] }).toEqual({
+      asked: true, named: { tab: "helloZ", saved: "helloZ", token: true, disk: "helloZ" }, createOnly: false, body: "helloZ!",
     });
   });
 });

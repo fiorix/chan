@@ -1647,6 +1647,12 @@ registerLiveSessionKind({
   tookDisk(tabId: string) {
     registry.get(tabId)?.endAppStateClaim();
   },
+  // A drawing's session has no gate for the base its tab names: the classic
+  // adoption takes a resolution's answer, and keeps a board's text past its
+  // base where the person kept the server's.
+  tookResolution() {
+    return false;
+  },
 });
 
 // Hybrid Nav settles by swapping the whole tree, which replaces the tab

@@ -2853,6 +2853,7 @@ describe("the not-saved line", () => {
     unflushed: (tabId) => unflushedIds.has(tabId),
     fallbackSaved: () => {},
     tookDisk: () => {},
+    tookResolution: () => false,
   });
 
   beforeEach(() => {

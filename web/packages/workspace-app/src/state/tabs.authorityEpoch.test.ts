@@ -226,8 +226,10 @@ describe("every read that carries the version carries the id to the tab", () => 
     expect({ version: tab.authorityVersion, epoch: tab.authorityEpoch }).toEqual({ version: 5, epoch: null });
   });
 
+  // Overwrite keeps a tab's text past its base and the base with it, so its
+  // answer is adopted, id and all, over a tab that holds nothing past it.
   test.each(["reload", "overwrite"] as const)("a resolved session conflict (%s) stamps the id of its answer", async (action) => {
-    resetLayout([dirtyTab(HELD)]);
+    resetLayout([action === "reload" ? dirtyTab(HELD) : { ...dirtyTab(HELD), content: "saved" }]);
     conflictDialog.open = true;
     conflictDialog.tabId = "file-1";
     conflictDialog.path = "notes/a.md";

@@ -589,8 +589,11 @@ describe("a tab that keeps the server's text through a disk conflict's resolutio
     await vi.waitFor(() => expect(confirmState.open).toBe(true));
     resolveConfirm(true);
     await overwriting;
+    // The server's frames for the overwrite: the conflict ends, the flush,
+    // and a snapshot at its version, on the socket Y is still on its way on.
     s0.frame({ type: "conflict", active: false });
     s0.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    s0.frame({ ...snap("hello", 0), mtime_ns: "2000000000" });
     await settle();
     const during = { editor: editorView(target).state.doc.toString(), content: tab.content };
     await ackLastPush(s0, 0);

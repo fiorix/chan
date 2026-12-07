@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 //
 // The two guards a workspace window's classic write names, over the real
-// request layer. Save here on a missing file creates only (`if_absent=1`),
-// and the tab stays create-only until a write of it is taken, the person
-// chooses Overwrite, or a load gives it the file's text. Every other write
-// that holds a file token names the hash of the text it is based on
-// (`base_sha256`, the saved text with its line ends as LF), so another
+// request layer. Save here on a missing file creates only (`if_absent=1`)
+// where the file is gone, and where its read finds a file the tab holds no
+// token for it writes nothing and asks; the tab stays create-only through a
+// held or failed Save here until a write of it is taken, the person chooses
+// Overwrite, a load gives it the file's text or its path changes. Every
+// other write that holds a file token names the hash of the text it is based
+// on (`base_sha256`, the saved text with its line ends as LF), so another
 // program's write in the same tick of the file's time is refused, not
 // replaced.
 //
@@ -16,11 +18,13 @@
 // judges by the time alone.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../api/client";
 import {
   conflictDialog,
   dismissConflict,
   overwriteConflictedTab,
   reloadConflictedTab,
+  rekeyTabsForRename,
   reloadTabFromDisk,
   saveMissingTabHere,
   saveTab,
@@ -58,6 +62,11 @@ let puts: Put[] = [];
 /// Run once after the next read is answered: another program acting between
 /// a read and the write that follows it.
 let afterRead: (() => void) | null = null;
+/// The next write fails at the network, as a dropped connection does.
+let failNextPut = false;
+/// The server's live session on the path holds a disk conflict, which its
+/// refusals say.
+let conflictedOnServer = false;
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -69,7 +78,7 @@ function refusal(): Response {
     code: "write_conflict",
     current_mtime: file === null ? null : 1,
     current_mtime_ns: file?.token ?? null,
-    disk_conflicted: false,
+    disk_conflicted: conflictedOnServer,
   });
 }
 
@@ -120,6 +129,10 @@ function serve(): void {
       body: String(init?.body ?? ""),
     };
     puts.push(put);
+    if (failNextPut) {
+      failNextPut = false;
+      throw new TypeError("network error");
+    }
     return write(put);
   });
 }
@@ -155,6 +168,8 @@ beforeEach(() => {
   server = "durable";
   puts = [];
   afterRead = null;
+  failNextPut = false;
+  conflictedOnServer = false;
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
   vi.stubGlobal("crypto", webcrypto);
   serve();
@@ -197,17 +212,94 @@ describe("Save here on a missing file creates only", () => {
     });
   });
 
-  test("over a file that is back at its read, it is met as the write conflict where the tab holds no token", async () => {
+  test("over a file that is back at its read where the tab holds no token, it writes nothing and meets that file as the write conflict, from the read's answer", async () => {
     file = { text: "theirs", token: "300" };
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
     await saveMissingTabHere(TAB);
 
-    expect({ file: file?.text, prompt: prompt(), content: readTab(TAB)!.content, puts }).toEqual({
+    expect({ file: file?.text, prompt: prompt(), content: readTab(TAB)!.content, missing: readTab(TAB)!.fileMissing, puts }).toEqual({
       file: "theirs",
       prompt: { open: true, tab: TAB, current: "300" },
       content: TYPED,
-      puts: [{ token: null, base: null, ifAbsent: "1", body: TYPED }],
+      missing: null,
+      puts: [],
     });
+  });
+
+  test("against a server one release behind too, a file Save here's read finds where the tab holds no token is met as the write conflict, not replaced", async () => {
+    server = "older";
+    file = { text: "theirs", token: "300" };
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
+    await saveMissingTabHere(TAB);
+
+    expect({ file: file?.text, prompt: prompt(), puts }).toEqual({
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+      puts: [],
+    });
+  });
+
+  test("over a file that is back at its read where the tab holds a token, it saves as any save does, naming the token and the base, and a file that holds the tab's base text takes it", async () => {
+    // A tab of its own: create-only is kept by tab id, and an earlier test
+    // leaves this file's tab create-only on the same path.
+    const id = "guard-token-tab";
+    file = { text: "old", token: "300" };
+    resetLayout([missingTab({ id })]);
+    await saveMissingTabHere(id);
+
+    expect({ file: file?.text, prompt: conflictDialog.open, missing: readTab(id)!.fileMissing, puts }).toEqual({
+      file: TYPED,
+      prompt: false,
+      missing: null,
+      puts: [{ token: "100", base: sha256("old"), ifAbsent: null, body: TYPED }],
+    });
+  });
+
+  test("a Save here the gate holds keeps the tab create-only: once its saves go through, a file that took the name meanwhile is met as the write conflict, not replaced", async () => {
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null, unresolvedLivePush: true })]);
+    await saveMissingTabHere(TAB);
+    const held = { puts: puts.length, missing: readTab(TAB)!.fileMissing !== null };
+    // The push the gate held the save for is answered, and another program
+    // puts a file at the path.
+    readTab(TAB)!.unresolvedLivePush = false;
+    file = { text: "theirs", token: "300" };
+    await saveTab(readTab(TAB)!);
+
+    expect({ held, file: file?.text, prompt: prompt(), put: puts.at(-1) }).toEqual({
+      held: { puts: 0, missing: true },
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+      put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+    });
+  });
+
+  // A guard: a write whose outcome is not known leaves create-only standing.
+  test("a Save here whose write fails at the network keeps the tab create-only", async () => {
+    resetLayout([missingTab()]);
+    failNextPut = true;
+    await saveMissingTabHere(TAB);
+    file = { text: "theirs", token: "300" };
+    await saveTab(readTab(TAB)!);
+
+    expect({ file: file?.text, prompt: prompt(), puts }).toEqual({
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+      puts: [
+        { token: null, base: null, ifAbsent: "1", body: TYPED },
+        { token: null, base: null, ifAbsent: "1", body: TYPED },
+      ],
+    });
+  });
+
+  test("create-only belongs to the path it was set for: after the tab's path changes, its save names no create only", async () => {
+    resetLayout([missingTab()]);
+    afterRead = () => (file = { text: "theirs", token: "300" });
+    await saveMissingTabHere(TAB);
+    dismissConflict();
+    rekeyTabsForRename(PATH, "notes/b.md");
+    await saveTab(readTab(TAB)!);
+
+    expect({ path: readTab(TAB)!.path, ifAbsent: puts.at(-1)!.ifAbsent }).toEqual({ path: "notes/b.md", ifAbsent: null });
   });
 
   test("the tab's later saves stay create-only until the person chooses, and Overwrite then writes over the file", async () => {
@@ -230,6 +322,44 @@ describe("Save here on a missing file creates only", () => {
       put: { token: "300", base: null, ifAbsent: null, body: `${TYPED}!` },
       file: `${TYPED}!`,
       prompt: false,
+    });
+  });
+
+  test("Overwrite ends create-only at the click: its write meets yet another program's write, and the tab's next save names the token it chose, not create-only", async () => {
+    resetLayout([missingTab()]);
+    afterRead = () => (file = { text: "theirs", token: "300" });
+    await saveMissingTabHere(TAB);
+    file = { text: "theirs again", token: "301" };
+    await overwriteConflictedTab();
+    const met = { put: puts.at(-1), prompt: prompt() };
+    dismissConflict();
+    await saveTab(readTab(TAB)!);
+
+    expect({ met, next: puts.at(-1), file: file?.text }).toEqual({
+      met: { put: { token: "300", base: null, ifAbsent: null, body: TYPED }, prompt: { open: true, tab: TAB, current: "301" } },
+      next: { token: "300", base: sha256("old"), ifAbsent: null, body: TYPED },
+      file: "theirs again",
+    });
+  });
+
+  test("a resolution's Reload after a refusal the server's disk conflict answered takes the file's text and token, and the next save names them, not create-only", async () => {
+    resetLayout([missingTab()]);
+    conflictedOnServer = true;
+    afterRead = () => (file = { text: "theirs", token: "300" });
+    await saveMissingTabHere(TAB);
+    const asked = { ...prompt(), disk: conflictDialog.diskConflicted };
+    conflictedOnServer = false;
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: PATH, content: "theirs", mtime: 1, mtime_ns: "300",
+      disk_conflicted: false, writable: true });
+    await reloadConflictedTab();
+    const t = readTab(TAB)!;
+    t.content = "theirs and mine";
+    await saveTab(t);
+
+    expect({ asked, put: puts.at(-1), file: file?.text }).toEqual({
+      asked: { open: true, tab: TAB, current: "300", disk: true },
+      put: { token: "300", base: sha256("theirs"), ifAbsent: null, body: "theirs and mine" },
+      file: "theirs and mine",
     });
   });
 

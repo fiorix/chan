@@ -91,6 +91,7 @@ import {
   DOC_SAVE_SENTENCES,
   isClassicSaveRunning,
   flushTabEdits,
+  endCreateOnly,
   endUnsavedMark,
   clearFirstAttachConflict,
   markTabFileMissing,
@@ -1225,6 +1226,9 @@ export class DocSession {
     this.tab.savedMtimeNs = base.mtimeNs;
     const seconds = base.mtimeNs === null ? NaN : Number(base.mtimeNs) / 1e9;
     this.tab.savedMtime = Number.isFinite(seconds) ? seconds : null;
+    // A base with the file's time names the file: a Save here's create only,
+    // set while the tab could name no file, ends.
+    if (base.mtimeNs !== null) endCreateOnly(this.tabId);
   }
 
   /// The file went: its version and time go with it, and the tab keeps its
@@ -1239,8 +1243,11 @@ export class DocSession {
   /// Whether the shadow moved past `base`, a text the tab's own descends
   /// from, or another server object serves the shadow. One object at the same
   /// version holds the same text; another object can repeat the number and
-  /// even the text, and its history is not the base's.
+  /// even the text, and its history is not the base's. A session with no
+  /// snapshot holds no shadow to name (none yet, or one a reset voided), so
+  /// the base is named whole.
   private shadowMovedPast(base: TextBase): boolean {
+    if (!this.haveSnapshot) return true;
     return versionLineage(base.epoch, this.shadowEpoch) === "other" ||
       base.version !== this.shadowVersion || base.text !== this.shadowText.toString();
   }
@@ -2655,15 +2662,24 @@ export class DocSession {
   /// and the replacement is no edit of the tab's to send. The answer is the
   /// text the person chose, so it is the base the tab's text descends from,
   /// named through the one gate, and the snapshot `resetForDiskText` takes is
-  /// judged from it. The server's own text needs neither: where an editor
-  /// carries the tab's text through collab, the session's frames bring that
-  /// text, the editor's unconfirmed edits stay on it and are sent, and the
-  /// shadow is named as it moves; where none does, the tab goes on naming the
-  /// base its text descends from, which the next bind judges.
+  /// judged from it; it is the file's text, so the mark of the buffer it
+  /// replaces ends, as at a load's install. The server's own text needs
+  /// neither: where an editor carries the tab's text through collab, the
+  /// session's frames bring that text, the editor's unconfirmed edits stay on
+  /// it and are sent, and the shadow is named as it moves; where none does,
+  /// the tab goes on naming the base its text descends from, which the next
+  /// bind judges. The tab keeps its own text then, so its mark ends only
+  /// where the session knows that text written, as a choice's does, and
+  /// otherwise at the flush or snapshot that says so; a push in doubt stays
+  /// in doubt for the next snapshot to judge.
   takeResolvedText(answer: ResolvedText, took: ResolutionTook): void {
-    if (took === "server") return;
+    if (took === "server") {
+      if (this.textKnownWritten()) endUnsavedMark(this.tab, "chosen");
+      return;
+    }
     this.tab.content = answer.content;
     this.nameBase({ text: lf(answer.content), version: answer.version, epoch: answer.epoch, mtimeNs: answer.mtimeNs });
+    endUnsavedMark(this.tab, "chosen");
   }
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {

@@ -1287,6 +1287,7 @@ registerLiveSessionKind({
   unflushed: () => false,
   fallbackSaved: () => {},
   tookDisk: () => {},
+  tookResolution: () => false,
 });
 
 describe("save error wrappers", () => {
