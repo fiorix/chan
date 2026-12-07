@@ -3743,7 +3743,7 @@ fn session_replace_response(
     view: impl FnOnce() -> HttpWriteView,
 ) -> Option<Response> {
     match outcome {
-        HttpReplaceOutcome::Applied => None,
+        HttpReplaceOutcome::Applied { .. } => None,
         HttpReplaceOutcome::PreconditionRequired {
             current_version,
             disk_mtime_ns,
@@ -3798,24 +3798,48 @@ fn editors_frozen_response(what: &str) -> Response {
     response
 }
 
+/// The body of a classic write a session took whose forced flush failed
+/// ([`session_write_flush_response`]).
+#[derive(Serialize)]
+struct WriteUnflushedBody {
+    /// The version the session holds the write's text at.
+    authority_version: u64,
+    /// The id of the document session object that holds it; a drawing
+    /// session names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authority_epoch: Option<String>,
+}
+
+/// The answer to a classic write a session took, at version `applied`, once
+/// its forced flush ended `flushed` or not.
+///
+/// A conflict that arrives between replace and flush is still a 409. Other
+/// failed forced flushes answer 503 with the code `write_unflushed`: a 200
+/// must keep meaning "bytes on disk", but the session holds the write's text
+/// and every page sees it, so the answer names the version the session holds
+/// it at, and for a document the object, as a 200 does. The page bases its
+/// next save on that text and version, with the text still unsaved, and the
+/// save is not refused as a conflict with the page's own write; a retry of
+/// the same text is equal and taken as before.
 fn session_write_flush_response(
     flushed: bool,
+    applied: u64,
     view: impl FnOnce() -> HttpWriteView,
     noun: &'static str,
 ) -> Response {
-    // A conflict that arrives between replace and flush is still a
-    // 409. Other failed forced flushes answer 503: the content is
-    // authoritative in the session and every client (a retried PUT
-    // re-applies idempotently), but a 200 must keep meaning "bytes on
-    // disk".
     let view = view();
     if !flushed {
         if let Some(disk_mtime_ns) = view.conflict_mtime_ns {
             return session_write_conflict_response(disk_mtime_ns, view.authority(), true);
         }
-        return err(
+        return err_code(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{noun} session accepted the write but the disk flush failed; retry"),
+            "write_unflushed",
+            WriteUnflushedBody {
+                authority_version: applied,
+                authority_epoch: view.epoch,
+            },
         );
     }
     Json(WriteResponse {
@@ -3867,14 +3891,15 @@ async fn write_via_session(
             return Some(err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()));
         }
     };
-    if let Some(response) =
-        session_replace_response(outcome, Some(session.epoch()), || session.http_write_view())
-    {
-        return Some(response);
-    }
+    let HttpReplaceOutcome::Applied { version: applied } = outcome else {
+        return session_replace_response(outcome, Some(session.epoch()), || {
+            session.http_write_view()
+        });
+    };
     let flushed = flush_session(session, workspace, &state.self_writes).await;
     Some(session_write_flush_response(
         flushed,
+        applied,
         || session.http_write_view(),
         "doc",
     ))
@@ -3909,12 +3934,13 @@ async fn write_via_scene_session(
                 });
             }
         };
-    if let Some(response) = session_replace_response(outcome, None, || session.http_write_view()) {
-        return Some(response);
-    }
+    let HttpReplaceOutcome::Applied { version: applied } = outcome else {
+        return session_replace_response(outcome, None, || session.http_write_view());
+    };
     let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
     Some(session_write_flush_response(
         flushed,
+        applied,
         || session.http_write_view(),
         "scene",
     ))
@@ -8699,13 +8725,16 @@ mod tests {
                     "{refused}"
                 );
             }
-            assert!(
-                session_replace_response(HttpReplaceOutcome::Applied, epoch, || view(epoch, None))
-                    .is_none()
-            );
+            assert!(session_replace_response(
+                HttpReplaceOutcome::Applied { version: 5 },
+                epoch,
+                || view(epoch, None)
+            )
+            .is_none());
 
             let response = session_write_flush_response(
                 false,
+                5,
                 || view(epoch, Some(Some(3_000_000_000))),
                 "doc",
             );
@@ -8721,7 +8750,23 @@ mod tests {
                 "{refused}"
             );
 
-            let response = session_write_flush_response(true, || view(epoch, None), "doc");
+            // The session moved past the write before its flush failed: the
+            // answer names the version that holds the write's own text.
+            let response = session_write_flush_response(false, 4, || view(epoch, None), "doc");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let unflushed = body(response).await;
+            assert_eq!(unflushed["code"], "write_unflushed", "{unflushed}");
+            assert_eq!(unflushed["authority_version"], 4, "{unflushed}");
+            assert_eq!(
+                unflushed
+                    .get("authority_epoch")
+                    .cloned()
+                    .unwrap_or_default(),
+                named,
+                "{unflushed}"
+            );
+
+            let response = session_write_flush_response(true, 5, || view(epoch, None), "doc");
             assert_eq!(response.status(), StatusCode::OK);
             let written = body(response).await;
             assert_eq!(written["authority_version"], 5, "{written}");
@@ -15398,6 +15443,94 @@ mod text_safety_tests {
                 "a dropped write to a live {} left the file {on_disk:?}",
                 if drawing { "drawing" } else { "document" }
             );
+        }
+    }
+
+    /// A classic write a session took, whose flush then failed, answers 503
+    /// naming the version the session took it at, and for a document the
+    /// session object, so the page can base its next save on the text it
+    /// sent: that save lands, never meeting the write conflict over the
+    /// page's own text. Documents and drawings.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_unflushed_write_names_the_version_it_took() {
+        use std::os::unix::fs::PermissionsExt;
+        for drawing in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (path, seed, sent, next) = if drawing {
+                (
+                    "b.excalidraw",
+                    BOARD.to_string(),
+                    board_with("x"),
+                    board_with("y"),
+                )
+            } else {
+                ("a.md", "one\n".into(), "two\n".into(), "two!\n".into())
+            };
+            workspace.write_text(path, &seed).unwrap();
+            let (held, token, epoch): (Box<dyn std::any::Any + Send>, i64, Option<String>) =
+                if drawing {
+                    let mut canvas = state
+                        .scene_sessions
+                        .attach(&workspace, path, "w1")
+                        .await
+                        .unwrap();
+                    let frames = canvas.take_frames();
+                    let token = canvas.session().token().expect("a token");
+                    (Box::new((canvas, frames)), token, None)
+                } else {
+                    let (page, frames, snapshot) = attach_page(&state, path, "w1").await;
+                    let token = page.session().token().expect("a token");
+                    let epoch = snapshot["epoch"].as_str().map(str::to_string);
+                    (Box::new((page, frames)), token, epoch)
+                };
+            let query = |version: u64, base: &str| {
+                let mut query =
+                    format!("/api/fs/{path}?authority_version={version}&expected_mtime_ns={token}");
+                if let Some(epoch) = &epoch {
+                    let base = hex(&chan_workspace::loaded_text_sha256(base));
+                    query.push_str(&format!("&authority_epoch={epoch}&base_sha256={base}"));
+                }
+                query
+            };
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            let (status, body) = http(&state, "PUT", &query(0, &seed), &sent).await;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                (
+                    status,
+                    body["code"].as_str(),
+                    body["authority_version"].as_u64(),
+                    body["authority_epoch"].as_str(),
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("write_unflushed"),
+                    Some(1),
+                    epoch.as_deref(),
+                ),
+                "the answer to a {} write the session took and could not flush: {body}",
+                if drawing { "drawing" } else { "document" }
+            );
+            let version = body["authority_version"].as_u64().unwrap_or(0);
+            let (status, body) = http(&state, "PUT", &query(version, &sent), &next).await;
+            // A drawing's file holds its serialized form, not the body.
+            let on_disk = workspace.read_text(path).unwrap();
+            let landed = if drawing {
+                serde_json::from_str::<Value>(&on_disk).unwrap()["elements"]
+                    .as_array()
+                    .is_some_and(|elements| elements.iter().any(|element| element["id"] == "y"))
+            } else {
+                on_disk == next
+            };
+            assert_eq!(
+                (status, landed),
+                (StatusCode::OK, true),
+                "the next {} save, based on the text the session took: {body}",
+                if drawing { "drawing" } else { "document" }
+            );
+            drop(held);
         }
     }
 

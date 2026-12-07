@@ -1754,7 +1754,9 @@ impl DocSession {
                 return Ok(refused);
             }
             if new_text == st.text {
-                return Ok(HttpReplaceOutcome::Applied);
+                return Ok(HttpReplaceOutcome::Applied {
+                    version: st.version,
+                });
             }
             (st.version, st.text.clone())
         };
@@ -1766,7 +1768,9 @@ impl DocSession {
             return Ok(refused);
         }
         if new_text == st.text {
-            return Ok(HttpReplaceOutcome::Applied);
+            return Ok(HttpReplaceOutcome::Applied {
+                version: st.version,
+            });
         }
         let changes = match prepared {
             Some(prepared) if prepared.version == st.version => prepared.changes,
@@ -1782,7 +1786,9 @@ impl DocSession {
         // No record holds this text until the write that follows records
         // it: a close in between keeps the session rather than let it go.
         st.recovery_pending = true;
-        Ok(HttpReplaceOutcome::Applied)
+        Ok(HttpReplaceOutcome::Applied {
+            version: st.version,
+        })
     }
 
     /// The answer an HTTP replacement gets from the session as it stands
@@ -4688,7 +4694,7 @@ pub(crate) async fn characterization_http_trace(
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
-            HttpReplaceOutcome::Applied
+            HttpReplaceOutcome::Applied { .. }
             | HttpReplaceOutcome::Frozen
             | HttpReplaceOutcome::Closed
             | HttpReplaceOutcome::Removed => {
@@ -5427,7 +5433,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1, "one update frame: {frames:?}");
         assert_eq!(frames[0]["type"], "updates");
@@ -5490,7 +5496,7 @@ mod tests {
             .ok();
         assert_eq!(
             (
-                matches!(outcome, HttpReplaceOutcome::Applied),
+                matches!(outcome, HttpReplaceOutcome::Applied { .. }),
                 st.version,
                 logged.client_id.as_str(),
                 replayed,
@@ -5608,7 +5614,7 @@ mod tests {
             seen.iter().all(|&(_, thread)| thread != runtime),
             "the write diffs on the runtime's thread: {seen:?}"
         );
-        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1, "{frames:?}");
         assert_eq!(frames[0]["updates"][0]["clientID"], WRITER);
@@ -5933,7 +5939,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         assert_eq!(ha.session().authority_view().0, new);
         let frames = drain(&mut rx);
         let sections = frames[0]["updates"][0]["changes"]
@@ -5972,7 +5978,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(outcome, HttpReplaceOutcome::Applied));
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         let st = ha.session().lock_state();
         assert_eq!(
             (st.log_base, st.log.len()),
@@ -7880,7 +7886,7 @@ mod tests {
         let _ = reaped.persist_record(&fx.workspace).await;
         assert_eq!(
             (
-                matches!(outcome, Ok(HttpReplaceOutcome::Applied)),
+                matches!(outcome, Ok(HttpReplaceOutcome::Applied { .. })),
                 reaped.http_read_view().content,
                 record_on_disk(&fx, "a.md"),
             ),
@@ -11077,7 +11083,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(outcome, HttpReplaceOutcome::Applied),
+            matches!(outcome, HttpReplaceOutcome::Applied { .. }),
             "fixture: the write was taken"
         );
         let _closed = fx
@@ -11659,7 +11665,7 @@ mod tests {
             "a write that arrived at the attach's instant is fenced"
         );
         assert!(
-            matches!(after, HttpReplaceOutcome::Applied),
+            matches!(after, HttpReplaceOutcome::Applied { .. }),
             "a write that arrived after it is taken"
         );
     }

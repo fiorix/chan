@@ -321,7 +321,12 @@ pub(crate) enum CloseEnd {
 
 /// Result of the conflict-aware PUT mutation gate.
 pub(crate) enum HttpReplaceOutcome {
-    Applied,
+    /// The session holds the write's text, at `version`: the version the
+    /// write's own change produced, or the session's when the text was
+    /// already equal.
+    Applied {
+        version: u64,
+    },
     PreconditionRequired {
         current_version: u64,
         disk_mtime_ns: Option<i64>,

@@ -1216,7 +1216,9 @@ impl SceneSession {
             }
         }
         self.apply_replace_locked(&mut st, body)?;
-        Ok(HttpReplaceOutcome::Applied)
+        Ok(HttpReplaceOutcome::Applied {
+            version: st.version,
+        })
     }
 
     fn apply_replace_locked(&self, st: &mut SceneState, body: &str) -> Result<(), SceneError> {
@@ -3205,7 +3207,7 @@ pub(crate) async fn characterization_http_trace(
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
-            HttpReplaceOutcome::Applied
+            HttpReplaceOutcome::Applied { .. }
             | HttpReplaceOutcome::Frozen
             | HttpReplaceOutcome::Closed
             | HttpReplaceOutcome::Removed => {
@@ -4692,7 +4694,7 @@ mod tests {
         let _ = reaped.persist_record(&fx.workspace).await;
         assert_eq!(
             (
-                matches!(outcome, Ok(HttpReplaceOutcome::Applied)),
+                matches!(outcome, Ok(HttpReplaceOutcome::Applied { .. })),
                 reaped.http_read_view().content.contains("\"zombie\""),
                 record_on_disk(&fx, "b.excalidraw", "zombie"),
             ),
