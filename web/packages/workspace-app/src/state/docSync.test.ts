@@ -2554,8 +2554,10 @@ describe("save funnel", () => {
 
     type(view, "Y");
     await flushMicro();
+    // The write names the text it is based on, the tab's saved text.
+    const base = t.saved;
     await saveTab(t);
-    expect(write).toHaveBeenLastCalledWith("notes/a.md", "helloXY", expect.anything(), expect.anything(), null);
+    expect(write).toHaveBeenLastCalledWith("notes/a.md", "helloXY", expect.anything(), expect.anything(), null, base);
     cleanup();
   });
 

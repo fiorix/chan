@@ -694,7 +694,7 @@ describe("raw file writes", () => {
     return vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 200 }));
   }
 
-  test("sends the loaded text hash on a standalone write only", async () => {
+  test("sends the loaded text hash as expected_sha256 on a standalone write and as base_sha256 on a workspace write", async () => {
     stubDigest();
     standalone();
     const fetchMock = okWrite();
@@ -703,9 +703,11 @@ describe("raw file writes", () => {
       .toBe("2cab953f2b3607b36259abeb3703329d6b301b31277402ebf9f2b3b93e31dd53");
 
     fetchMock.mockClear();
+    document.head.querySelector('meta[name="chan-files"]')?.remove();
     window.history.replaceState(null, "", "/?w=workspace-window");
     await writeWithLoadedText("a.md", "changed", "100", null, null, "loaded");
-    expect(String(fetchMock.mock.calls[0]![0])).toBe("/api/fs/a.md?expected_mtime_ns=100");
+    expect(String(fetchMock.mock.calls[0]![0]))
+      .toBe("/api/fs/a.md?expected_mtime_ns=100&base_sha256=2cab953f2b3607b36259abeb3703329d6b301b31277402ebf9f2b3b93e31dd53");
   });
 
   test("keeps the original standalone URL without loaded text or WebCrypto", async () => {

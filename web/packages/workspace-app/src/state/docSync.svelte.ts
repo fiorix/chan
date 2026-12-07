@@ -106,6 +106,8 @@ import {
   type DocChoiceReason,
   type FileTab,
   type PushSettlement,
+  type ResolutionTook,
+  type ResolvedText,
 } from "./tabs.svelte";
 // Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
 // before `store.svelte` registers its top-level sinks. Because `store.svelte`
@@ -2568,10 +2570,11 @@ export class DocSession {
   /// has. Its last view of the server (the shadow, the dirty flag, the
   /// conflict) is of the document that went, so it is dropped too: until
   /// that snapshot the session knows the server's text as the session
-  /// before a first snapshot does, by the tab's saved text, which the
-  /// resolve route's answer sets. The redial runs in the next microtask,
-  /// after the caller has adopted the answer. A load resets a session the
-  /// other way: it releases the session before it resets the tab.
+  /// before a first snapshot does, by the tab's saved text, which
+  /// `takeResolvedText` names from the resolve route's answer. The redial
+  /// runs in the next microtask, after the caller has adopted the answer. A
+  /// load resets a session the other way: it releases the session before it
+  /// reads.
   resetForDiskText(): void {
     if (!this.ownsSaves()) return;
     this.endFirstAttachChoice();
@@ -2644,6 +2647,23 @@ export class DocSession {
       this.firstAttachBase = lf(this.tab.saved);
       this.hardResync();
     });
+  }
+
+  /// The answer of a disk conflict's resolution, which kept the text `took`
+  /// names. The disk's reaches the tab only from here: `resetForDiskText`
+  /// took collab off the editor first, so no frame of this session brings it
+  /// and the replacement is no edit of the tab's to send. The answer is the
+  /// text the person chose, so it is the base the tab's text descends from,
+  /// named through the one gate, and the snapshot `resetForDiskText` takes is
+  /// judged from it. The server's own text needs neither: where an editor
+  /// carries the tab's text through collab, the session's frames bring that
+  /// text, the editor's unconfirmed edits stay on it and are sent, and the
+  /// shadow is named as it moves; where none does, the tab goes on naming the
+  /// base its text descends from, which the next bind judges.
+  takeResolvedText(answer: ResolvedText, took: ResolutionTook): void {
+    if (took === "server") return;
+    this.tab.content = answer.content;
+    this.nameBase({ text: lf(answer.content), version: answer.version, epoch: answer.epoch, mtimeNs: answer.mtimeNs });
   }
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {
@@ -3162,6 +3182,14 @@ registerLiveSessionKind({
   // document that went is reset.
   tookDisk(tabId: string) {
     registry.get(tabId)?.resetForDiskText();
+  },
+  // A session that holds the tab's saves is its one writer, and the base a
+  // tab names is written only by its gate.
+  tookResolution(tabId: string, answer: ResolvedText, took: ResolutionTook) {
+    const session = registry.get(tabId);
+    if (!session || !session.ownsSaves()) return false;
+    session.takeResolvedText(answer, took);
+    return true;
   },
   firstAttachChoice(tabId: string, action: "reload" | "overwrite") {
     return registry.get(tabId)?.chooseFirstAttach(action) ?? false;

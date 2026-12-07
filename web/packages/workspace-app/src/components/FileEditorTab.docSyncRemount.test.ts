@@ -20,8 +20,8 @@ import { refreshWorkspace } from "../state/store.svelte";
 import {
   activeLayout, cancelPaneMode, commitPaneMode, enterPaneMode,
   clearRecentlyClosedTabsForTest, closeTab, conflictDialog, dismissConflict, DOC_SAVE_SENTENCES, forceReloadFromDisk, isDirty, layout,
-  liveFileTabById, markTabFileMissing, refreshTabFromDisk, rekeyTabsForRename, reopenClosedTab, saveTab, saveTabEdits, setMode,
-  type FileTab, type LeafNode,
+  liveFileTabById, markTabFileMissing, overwriteDiskConflict, refreshTabFromDisk, rekeyTabsForRename, reopenClosedTab, saveTab,
+  saveTabEdits, setMode, type FileTab, type LeafNode,
 } from "../state/tabs.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { bufferKey, flushPendingBufferWrites, readEditorBuffer } from "../state/editorBuffer";
@@ -567,6 +567,39 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
       server: applyPushes("disk text, and a peer's", pushes) }).toEqual({
       state: "attached", taken: { editor: "disk text, and a peer's", saved: "disk text, and a peer's", sent: 0 },
       old: 0, pushes: 1, server: "disk text, and a peer's!",
+    });
+  });
+});
+
+describe("a tab that keeps the server's text through a disk conflict's resolution", () => {
+  test("Overwrite disk leaves an attached editor's unconfirmed edit in place, and the edit reaches the server once", async () => {
+    const { tab, target, s0 } = await mountAttachedTab();
+    typeAtEnd(editorView(target), "Y");
+    await settle();
+    expect(s0.frames("push"), "Y is on its way and not answered").toHaveLength(1);
+    s0.frame({ type: "conflict", active: true });
+    await settle();
+    expect(tab.diskConflicted).toBe(true);
+    // The server writes its own text over the file, which lacks the edit
+    // still on its way, and answers with that text.
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({
+      path: PATH, content: "hello", mtime: 2, mtime_ns: "2000000000", authority_version: 0, disk_conflicted: false, writable: true,
+    });
+    const overwriting = overwriteDiskConflict(tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await overwriting;
+    s0.frame({ type: "conflict", active: false });
+    s0.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    await settle();
+    const during = { editor: editorView(target).state.doc.toString(), content: tab.content };
+    await ackLastPush(s0, 0);
+    await settle();
+
+    const pushes = s0.frames("push");
+    expect({ during, editor: editorView(target).state.doc.toString(), pushes: pushes.length,
+      server: applyPushes("hello", pushes), conflicted: tab.diskConflicted }).toEqual({
+      during: { editor: "helloY", content: "helloY" }, editor: "helloY", pushes: 1, server: "helloY", conflicted: false,
     });
   });
 });

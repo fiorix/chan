@@ -1041,6 +1041,17 @@ const calls = {
   /// read from, where the reader got one: the server refuses a write that
   /// names another object than the one holding the path, whatever its
   /// version and mtime.
+  ///
+  /// `loadedText` is the text the write is based on. The standalone route
+  /// takes its hash as `expected_sha256`; a workspace's files route takes
+  /// the hash of that text with its line ends as LF as `base_sha256`, which
+  /// decides alone where it is sent: equal to the current text's, the write
+  /// is taken whatever its time; otherwise it is the write conflict, so a
+  /// change to the file within one tick of its time is not replaced.
+  /// `ifAbsent` asks for a create only: a file at the path refuses the
+  /// write as the write conflict. A server that reads neither field judges
+  /// the write by its time alone, as it did. Neither hash is sent where the
+  /// page has no WebCrypto (a plain-HTTP origin).
   write: async (
     path: string,
     content: string,
@@ -1049,6 +1060,7 @@ const calls = {
     authorityVersion?: number | null,
     loadedText?: string | null,
     authorityEpoch?: string | null,
+    ifAbsent?: boolean,
   ): Promise<FileWriteResponse> => {
     const params = new URLSearchParams();
     if (expectedMtimeNs !== undefined && expectedMtimeNs !== null) {
@@ -1066,9 +1078,11 @@ const calls = {
     // A draft's save names its window, as a standalone save does: the
     // server's draft event then says who wrote.
     if (standalone || isDraftClientPath(path)) params.set("w", sessionWindowId());
-    if (standalone && loadedText != null && typeof crypto !== "undefined" && crypto.subtle) {
-      params.set("expected_sha256", await sha256Text(loadedText));
+    if (loadedText != null && typeof crypto !== "undefined" && crypto.subtle) {
+      if (standalone) params.set("expected_sha256", await sha256Text(loadedText));
+      else params.set("base_sha256", await sha256Text(loadedText.replace(/\r\n?/g, "\n")));
     }
+    if (ifAbsent) params.set("if_absent", "1");
     const headers = {
       ...directAuthHeaders(),
       "content-type": "text/plain; charset=utf-8",

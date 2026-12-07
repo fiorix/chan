@@ -73,12 +73,13 @@ describe("a classic write names the session object its version was read from", (
 
     await saveTab(live);
 
-    expect(write.mock.calls).toEqual([["notes/a.md", "changed", "1000000001", 1, 7, null, HELD]]);
+    // The saved text is the base the write names, before the id.
+    expect(write.mock.calls).toEqual([["notes/a.md", "changed", "1000000001", 1, 7, "saved", HELD]]);
     expect({ version: live.authorityVersion, epoch: live.authorityEpoch, saved: live.saved })
       .toEqual({ version: 8, epoch: HELD, saved: "changed" });
   });
 
-  test("a tab that holds none sends the request of the previous release", async () => {
+  test("a tab that holds none names no object, as the previous release's request did", async () => {
     resetLayout([dirtyTab(null)]);
     const live = activePane().tabs[0] as FileTab;
     const write = vi.spyOn(api, "write").mockResolvedValue({
@@ -90,7 +91,7 @@ describe("a classic write names the session object its version was read from", (
 
     await saveTab(live);
 
-    expect(write.mock.calls).toEqual([["notes/a.md", "changed", "1000000001", 1, 7]]);
+    expect(write.mock.calls).toEqual([["notes/a.md", "changed", "1000000001", 1, 7, "saved"]]);
     expect({ version: live.authorityVersion, epoch: live.authorityEpoch ?? null })
       .toEqual({ version: 8, epoch: null });
   });
@@ -239,14 +240,14 @@ describe("every read that carries the version carries the id to the tab", () => 
     expect({ version: tab.authorityVersion, epoch: tab.authorityEpoch, saved: tab.saved }).toEqual({ version: 5, epoch: OTHER, saved: "resolved" });
   });
 
-  test("Save here on a file that is gone names neither a version nor an object", async () => {
+  test("Save here on a file that is gone names neither a version nor an object, and creates only", async () => {
     resetLayout([{ ...dirtyTab(HELD), fileMissing: { path: "notes/a.md", fragment: null, suggestedPath: null } }]);
     vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found: notes/a.md", { error: "not found: notes/a.md" }));
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000002" });
 
     await saveMissingTabHere("file-1");
 
-    expect(write.mock.calls).toEqual([["notes/a.md", "changed", null, null, null]]);
+    expect(write.mock.calls).toEqual([["notes/a.md", "changed", null, null, null, null, null, true]]);
   });
 });
 

@@ -1181,7 +1181,8 @@ describe("one release apart", () => {
     append(f.view, "B"); await micro();
     expect(f.socket.pushes()).toHaveLength(0);
     await saveTab(writer());
-    expect(vi.mocked(api.write).mock.calls.map(call => [call[1], call[4], call.length])).toEqual([["helloB", 0, 5]]);
+    // No object is named: the call ends at the base text the write names.
+    expect(vi.mocked(api.write).mock.calls.map(call => [call[1], call[4], call[5], call.length])).toEqual([["helloB", 0, "hello", 6]]);
   });
 
   test("a versioned frame that names an object after such an answer is a protocol error", async () => {

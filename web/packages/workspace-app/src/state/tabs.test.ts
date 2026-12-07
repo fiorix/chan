@@ -175,7 +175,7 @@ describe("tab close confirmation", () => {
 
     await closeTab(pane.id, tab.id);
 
-    expect(write).toHaveBeenCalledWith("notes/a.md", "unsaved", null, 1, null);
+    expect(write).toHaveBeenCalledWith("notes/a.md", "unsaved", null, 1, null, "saved");
     expect(confirmState.open).toBe(false);
     expect(activePane().tabs).toHaveLength(0);
   });
@@ -4206,7 +4206,7 @@ describe("autosave", () => {
     await saveTab(tab);
 
     expect(readTab(tab.id)?.error).toBeNull();
-    expect(write).toHaveBeenCalledWith(tab.path, content, null, 1, null);
+    expect(write).toHaveBeenCalledWith(tab.path, content, null, 1, null, "{}");
     expect(readTab(tab.id)?.saved).toBe(content);
   });
 
@@ -4592,6 +4592,7 @@ describe("autosave", () => {
       "1000000001",
       1,
       7,
+      "",
     );
     expect(live.content).toBe("a\n\tb\n");
     expect(live.saved).toBe("a\n\tb\n");

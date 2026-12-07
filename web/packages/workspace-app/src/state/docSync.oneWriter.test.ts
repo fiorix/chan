@@ -4743,6 +4743,33 @@ describe("an editor between mounts with no push waiting, met by another writer's
     });
   });
 
+  test("Z typed while the socket was down, the editor unmounted and another writer's edit heard, then Overwrite disk: the answer replaces nothing and names nothing on the tab, and an editor mounted asks which text to keep", async () => {
+    const f = await setup();
+    await unmountedThenMet(f, true);
+    // Another program writes the file, and the person chooses the server's
+    // text over it.
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect(writer().diskConflicted).toBe(true);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(true);
+    await overwriting;
+    await micro();
+    const after = { tab: writer().content, ...tokens(), conflicted: writer().diskConflicted };
+    f.view = mount(writer(), f.session); await micro();
+    await f.authority.settle();
+
+    expect({ after, choice: f.session.firstAttachChoicePending(), reason: writer().doc?.choiceReason ?? null,
+      editor: text(f.view), pushes: f.socket.pushes().length, server: f.authority.text.toString(),
+      disk: f.authority.disk }).toEqual({
+      after: { tab: "helloZ", saved: "hello", version: 0, mtime: "1000000000", conflicted: false },
+      choice: true, reason: "combine", editor: "helloZ", pushes: 0, server: "hello!", disk: "hello!",
+    });
+  });
+
   test("Z typed while the socket was down and the editor unmounted, then a redial that meets a server object rebuilt with another writer's text at the same version number: the tab keeps naming its base, and an editor mounted asks which text to keep, sending nothing", async () => {
     const f = await setup();
     // The writer alone redials.
