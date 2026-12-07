@@ -661,9 +661,10 @@ mod tests {
     /// loads the records no session holds without a thread of the blocking
     /// pool waiting for a path's lock: on a pool of one thread, beside an
     /// attach of a path whose record is not loaded, which holds the path's
-    /// lock while its read waits for a thread, the reset answers busy and
-    /// the attach builds its session from the record. Documents and
-    /// drawings.
+    /// lock until its read, held until the reload waits for that path, gets
+    /// the one thread, the reset answers busy and the attach builds its
+    /// session from the record. Documents and drawings.
+    #[cfg(unix)]
     #[test]
     fn a_busy_reset_beside_an_attach_of_an_unloaded_record_ends_on_a_pool_of_one() {
         for drawing in [false, true] {
@@ -710,6 +711,26 @@ mod tests {
                     state.doc_sessions.get(path).is_none() && state.scene_sessions.get(path).is_none(),
                     "fixture: no session holds the record"
                 );
+                // A short first wait, so the reload comes well before the
+                // attach is let go to read.
+                super::super::metadata::set_test_wait_bounds(
+                    &workspace.paths().lock,
+                    super::super::metadata::TestWaitBounds {
+                        drain: Some(Duration::from_millis(200)),
+                        ..Default::default()
+                    },
+                );
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (release_read, release_rx) = tokio::sync::oneshot::channel();
+                let gate = crate::doc_sessions::RecordGate {
+                    entered: entered_tx,
+                    release: release_rx,
+                };
+                if drawing {
+                    state.scene_sessions.test_hold_next_read(gate);
+                } else {
+                    state.doc_sessions.test_hold_next_read(gate);
+                }
                 // The reset takes the pool's thread first and waits for the
                 // workspace's clones to drain: this one outlives its wait.
                 let held = Arc::clone(&workspace);
@@ -738,6 +759,14 @@ mod tests {
                         }
                     })
                 };
+                tokio::time::timeout(Duration::from_secs(10), entered)
+                    .await
+                    .expect("fixture: the attach holds the path before its read")
+                    .unwrap();
+                // The reset's first wait has run out and its reload of the
+                // records waits for the path the attach holds.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = release_read.send(());
                 let outcome = tokio::time::timeout(Duration::from_secs(20), async {
                     (reset_task.await.unwrap(), attach_task.await.unwrap())
                 })

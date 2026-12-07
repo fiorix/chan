@@ -4780,6 +4780,47 @@ mod tests {
         );
     }
 
+    /// The drawing twin: a drawing a close took, met while the editors are
+    /// frozen, answers that they are frozen to a classic write and to both
+    /// resolves.
+    #[tokio::test]
+    async fn a_closed_drawing_met_while_frozen_answers_frozen() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let _frozen = fx.registry.freeze();
+        let view = session.http_write_view();
+        let write = session.apply_http_replace(
+            &body(json!([elem("zombie", 1, 5, "a1")])),
+            WritePreconditions {
+                authority_version: Some(view.authority_version),
+                expected_mtime_ns: view.disk_mtime_ns,
+                ..WritePreconditions::default()
+            },
+            fx.registry.freezes(),
+        );
+        let reload = session
+            .reload_conflict(&fx.workspace, fx.registry.freezes())
+            .await;
+        let overwrite = session
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, fx.registry.freezes())
+            .await;
+        assert_eq!(
+            (
+                matches!(write, Ok(HttpReplaceOutcome::Frozen)),
+                reload,
+                overwrite
+            ),
+            (true, Resolution::Frozen, Resolution::Frozen),
+            "(the write answered frozen, the reload, the overwrite) of a closed drawing while frozen"
+        );
+    }
+
     /// The drawing twin: an overwrite of a session a close took writes
     /// neither the file nor a record.
     #[tokio::test]

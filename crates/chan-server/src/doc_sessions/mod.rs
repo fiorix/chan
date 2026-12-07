@@ -7735,6 +7735,52 @@ mod tests {
         );
     }
 
+    /// A session a close took, met while the editors are frozen, answers
+    /// that they are frozen, not that it closed: a classic write and both
+    /// resolves are refused as frozen, so the route judges nothing again
+    /// while a close is under way.
+    #[tokio::test]
+    async fn a_closed_session_met_while_frozen_answers_frozen() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        fx.registry
+            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+            .await;
+        assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
+        let _frozen = fx.registry.freeze();
+        let view = session.http_write_view();
+        let write = session
+            .apply_http_replace(
+                "$http",
+                "zombie",
+                WritePreconditions {
+                    authority_version: Some(view.authority_version),
+                    expected_mtime_ns: view.disk_mtime_ns,
+                    authority_epoch: view.epoch.clone(),
+                    ..WritePreconditions::default()
+                },
+                fx.registry.freezes(),
+            )
+            .await;
+        let reload = session
+            .reload_from_disk(&fx.workspace, fx.registry.freezes())
+            .await;
+        let overwrite = session
+            .overwrite_conflict(&fx.workspace, &fx.self_writes, fx.registry.freezes())
+            .await;
+        assert_eq!(
+            (
+                matches!(write, Ok(HttpReplaceOutcome::Frozen)),
+                reload,
+                overwrite
+            ),
+            (true, Resolution::Frozen, Resolution::Frozen),
+            "(the write answered frozen, the reload, the overwrite) of a closed session while frozen"
+        );
+    }
+
     /// A close sets `closed` under the session's record lock, after its own
     /// last record write: a record write that waited for the lock behind
     /// that one ends before the session is closed, so none of the closed
