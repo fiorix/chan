@@ -4890,9 +4890,13 @@ function unsavedReason(held: SaveHold): string {
   return "its save did not finish";
 }
 
-/// Whether closing `tab` should auto-discard it as an empty editable file: it
-/// is empty now AND either dirty (the user emptied it) or it opened empty, so
-/// the close never autosaves an empty buffer to disk. A file that is mid-load,
+/// Whether closing `tab` should auto-discard it as an empty editable file: a
+/// tab that never held text, one that opened empty and is clean and empty
+/// now, so its saved text and its text are both empty. A tab the person
+/// emptied holds text the file is not known to have, empty as it is: it is
+/// dirty, and its close saves it as any dirty tab's does, so a file another
+/// writer changed since meets that save as the write conflict and is never
+/// deleted under a buffer that does not name it. A file that is mid-load,
 /// failed to load, or is missing is excluded (it may be non-empty on disk and
 /// merely shown blank), and so is one whose Hybrid Nav shown copy holds text
 /// typed during the mode. Synchronous so a terminal / non-empty file short-
@@ -4904,9 +4908,9 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
     !tab.loading &&
     !tab.error &&
     !tab.fileMissing &&
+    tab.openedEmpty === true &&
     tab.content.trim().length === 0 &&
-    (isDirty(tab) || tab.openedEmpty === true) &&
-    !shownCopyHoldsUnsavedText(tab)
+    !holdsUnsavedTextOnEitherCopy(tab)
   );
 }
 
@@ -4918,9 +4922,9 @@ type EmptyFileDiscard = "deleted" | "kept" | "failed";
 /// empty-discard above -- silently (no confirm prompt, a brief toast). Deletes
 /// via `api.remove` directly, not fileOps.remove (which prompts and recursively
 /// closes path-matching tabs). The delete asks for an empty file, so the files
-/// route keeps a file that holds text (one another writer filled since, or the
-/// one a person emptied the buffer of) and the close deletes no one's text;
-/// the tab closes all the same and the status line says the file was kept.
+/// route keeps a file another writer filled since the tab read it empty, and
+/// the close deletes no one's text; the tab closes all the same and the
+/// status line says the file was kept.
 /// Answers "deleted" or "kept" -- the caller then skips confirmCloseTabs and
 /// removes the tab, a deleted file leaving nothing to reopen -- or "failed",
 /// so the close falls back to a normal path and the tab is not trapped.

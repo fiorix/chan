@@ -1262,13 +1262,33 @@ describe("the close's discard of an empty file", () => {
       .toEqual({ deletes: ["1"], file: null, open: false, notes: ["Discarded empty file a.md"] });
   });
 
-  test("a tab the person emptied is closed: the file holds the text it read, so it is kept, the tab closes and the status line says so", async () => {
+  // A tab that held text and was emptied is dirty: its close saves the
+  // empty text, as any dirty tab's close saves its text, and deletes nothing.
+  test("a tab the person emptied is closed: the close saves the empty text, deletes nothing and closes the tab", async () => {
     file = { text: "read", token: "100" };
     await loadedTab();
     readTab(TAB)!.content = "";
     await closeTab("pane-test", TAB);
     expect({ deletes, file: file?.text ?? null, puts: puts.length, open: readTab(TAB) !== undefined, notes })
-      .toEqual({ deletes: ["1"], file: "read", puts: 0, open: false, notes: ["Closed a.md without deleting the file: it is not empty"] });
+      .toEqual({ deletes: [], file: "", puts: 1, open: false, notes: [] });
+  });
+
+  test("a tab the person emptied over a file another program changed since is closed: the save meets the conflict, nothing is deleted and the tab stays open", async () => {
+    file = { text: "read", token: "100" };
+    await loadedTab();
+    readTab(TAB)!.content = "";
+    file = { text: "theirs", token: "101" };
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, prompt: conflictDialog.open })
+      .toEqual({ deletes: [], file: "theirs", open: true, prompt: true });
+  });
+
+  test("a tab that read an empty file and holds a typed blank line is closed: the close saves it, as any dirty tab's close does, and deletes nothing", async () => {
+    file = { text: "", token: "100" };
+    await loadedTab();
+    readTab(TAB)!.content = "\n";
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined }).toEqual({ deletes: [], file: "\n", open: false });
   });
 
   test("a tab that read an empty file another program deleted since is closed: the file is gone already, and the tab closes", async () => {

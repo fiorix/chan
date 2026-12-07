@@ -1056,22 +1056,28 @@ describe("tab close confirmation", () => {
   // The delete asks for an empty file, so the files route keeps a file that
   // holds text (tabs.writeGuards pins the route's answers).
   describe("auto-discard empty files on close", () => {
-    test("discards an empty file even when its earlier save failed", async () => {
+    // A tab that held text and was emptied is dirty: its close saves the
+    // empty text, as any dirty tab's close does, and a save that fails asks.
+    test("does NOT discard a file the person emptied after its earlier save failed: the close saves it again and asks when that fails", async () => {
       const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
+      const write = vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
       const pane = resetLayout([fileTab({ content: "", saved: "old", saveError: "the save request failed (disk full)" })]);
-      await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
-      expect(confirmState.open).toBe(false);
-      expect(activePane().tabs).toHaveLength(0);
+      const closing = closeTab(pane.id, "file-1");
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(false);
+      await closing;
+      expect({ removes: remove.mock.calls.length, bodies: write.mock.calls.map((call) => call[1]), open: activePane().tabs.length })
+        .toEqual({ removes: 0, bodies: [""], open: 1 });
     });
-    test("discards an empty dirty file: deletes it then closes the tab", async () => {
+    test("does NOT discard a file the person emptied: the close saves the empty text, then closes the tab", async () => {
       const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
+      const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
       const pane = resetLayout([
         fileTab({ path: "notes/a.md", content: "", saved: "old", openedEmpty: false }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
-      expect(activePane().tabs).toHaveLength(0);
+      expect({ removes: remove.mock.calls.length, writes: write.mock.calls.map((call) => [call[0], call[1]]),
+        open: activePane().tabs.length }).toEqual({ removes: 0, writes: [["notes/a.md", ""]], open: 0 });
     });
 
     test("discards a file that opened empty even when clean", async () => {
@@ -1157,14 +1163,11 @@ describe("tab close confirmation", () => {
     });
 
     test("an auto-discarded file leaves nothing to reopen", async () => {
-      // The other arm of the same predicate: a file emptied and closed
-      // before its save confirms is dirty rather than opened-empty, so
-      // clearing the marker alone would still let a reopen replay a record
-      // whose `saved` claims a load that ended, and the next close would
-      // delete whatever now holds the path.
+      // A reopen would replay a record whose `saved` claims a load that
+      // ended, and the next close would delete whatever now holds the path.
       const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
       const pane = resetLayout([
-        fileTab({ path: "notes/a.md", content: "", saved: "had content" }),
+        fileTab({ path: "notes/a.md", content: "", saved: "", openedEmpty: true }),
       ]);
       await closeTab(pane.id, "file-1");
       expect(remove).toHaveBeenCalledWith("notes/a.md", { ifEmpty: true });
@@ -1182,7 +1185,7 @@ describe("tab close confirmation", () => {
         error: "the file is not empty, so it was kept", code: "file_not_empty",
       }));
       const pane = resetLayout([
-        fileTab({ path: "notes/a.md", content: "", saved: "had content" }),
+        fileTab({ path: "notes/a.md", content: "", saved: "", openedEmpty: true }),
       ]);
       await closeTab(pane.id, "file-1");
       const closed = { asked: remove.mock.calls.length, open: activePane().tabs.length };
