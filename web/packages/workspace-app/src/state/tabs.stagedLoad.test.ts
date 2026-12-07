@@ -1123,3 +1123,26 @@ describe("a Reload's install over a push an ended session left in doubt", () => 
     });
   });
 });
+
+describe("another tab's save while a load reads", () => {
+  test("mirrors nothing into the loading tab: a read that then fails leaves the tab as it was", async () => {
+    const CLEAN = { content: "old", saved: "old", unresolvedLiveSave: false, saveError: null, externalChange: false };
+    resetLayout([
+      heldTab(CLEAN),
+      fileTab({ id: "saving-sibling", path: PATH, mode: "source", content: "the sibling's", saved: "theirs to", savedMtime: 1,
+        savedMtimeNs: "150" }),
+    ]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    await saveTab(readTab("saving-sibling")!);
+    const sibling = file!.text;
+    held!.drop();
+    await reloading;
+
+    expect({ sibling, tab: what(readTab(TAB)!) }).toEqual({
+      sibling: "the sibling's",
+      tab: { ...KEPT, content: "old", mark: false, line: null },
+    });
+  });
+});

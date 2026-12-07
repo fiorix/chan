@@ -440,17 +440,17 @@ export type FileTab = {
   /// program put there, which the server then refuses as the write conflict
   /// and the person meets as one. Save here sets it where the file is gone,
   /// and where its read finds a file the tab holds no token to name by; any
-  /// other write of a missing tab that holds no token sets it too. It stands
-  /// in for the token the tab lacks, so it goes with the base the tab names
-  /// (Hybrid Nav carries it with the saved text and tokens) and with the tab
-  /// to another path (a rename, a rename back, a promotion, a re-open): the
-  /// file there is one the tab holds no token for either. It stays through a
-  /// Save here the gate holds or refuses and through any answer that names
-  /// no file time. It ends only where the tab takes a token for the file (an
-  /// accepted write, a load's install, a resolution's adoption, a live
-  /// session's base with the file's time) or the person chooses Overwrite of
-  /// a refusal that names the file's time, which its write then names. Not
-  /// persisted.
+  /// other classic write that holds no token sets it too, missing or not. It
+  /// stands in for the token the tab lacks, so it goes with the base the tab
+  /// names (Hybrid Nav carries it with the saved text and tokens) and with
+  /// the tab to another path (a rename, a rename back, a promotion, a
+  /// re-open): the file there is one the tab holds no token for either. It
+  /// stays through a Save here the gate holds or refuses and through any
+  /// answer that names no file time. It ends only where the tab takes a token
+  /// for the file (an accepted write, a load's install, a resolution's
+  /// adoption, a live session's base with the file's time) or the person
+  /// chooses Overwrite of a refusal that names the file's time, which its
+  /// write then names. Not persisted.
   createOnly?: boolean;
   /// Structured recovery state for an open file whose backing path
   /// disappeared. Kept separate from `error` so the UI can offer
@@ -7495,11 +7495,13 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // workspace window, from which the route expects no hash.
   const overwriting = overwritePending.has(live.id);
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
-  // A tab missing its file that holds no token for it writes by Save here's
-  // rule, whatever asks for the write (a close's save before it asks, Cmd+S,
-  // autosave): create only, so a file that came back meanwhile is met as the
-  // write conflict, not replaced, and the tab stays create-only past it.
-  if (live.fileMissing !== null && !holdsToken && !overwriting) live.createOnly = true;
+  // A write that holds no token for the file can name nothing of the file it
+  // would replace, so it writes by Save here's rule whatever asks for it (a
+  // close's save before it asks, Cmd+S, autosave) and whether or not the tab
+  // is still missing its file: create only, so a file that is there is met
+  // as the write conflict, not replaced, and the tab stays create-only past
+  // it.
+  if (!holdsToken && !overwriting) live.createOnly = true;
   const creating = live.createOnly === true && !overwriting;
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
@@ -7689,6 +7691,10 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.kind !== "file") continue;
       if (sib.id === originId) continue;
       if (sib.path !== path) continue;
+      // A loading tab's buffer is its load's: the install replaces it in one
+      // step, and a read that fails leaves it as it was, which a mirror
+      // written meanwhile would not be.
+      if (sib.loading) continue;
       // Honor an unsaved buffer in the sibling; don't clobber.
       if (sib.content !== sib.saved || sib.unresolvedLiveSave === true) continue;
       // Attached siblings get their sync as authority updates; a mirror

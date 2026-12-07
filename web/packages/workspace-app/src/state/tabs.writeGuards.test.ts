@@ -3,8 +3,9 @@
 // The two guards a workspace window's classic write names, over the real
 // request layer. Save here on a missing file creates only (`if_absent=1`)
 // where the file is gone, and where its read finds a file the tab holds no
-// token for it writes nothing and asks; any other write of a missing tab
-// that holds no token (a close's save, Cmd+S) creates only too. The tab
+// token for it writes nothing and asks; any other classic write that holds
+// no token (a close's save, Cmd+S, autosave), missing or not, creates only
+// too. The tab
 // stays create-only through a held or failed Save here, through Hybrid Nav,
 // through a rename (and a rename back) and through any answer that names no
 // file time, until the tab takes a token for the file (a write of it taken,
@@ -25,6 +26,7 @@ import { api } from "../api/client";
 import {
   beginMissingFileReopen,
   cancelPaneMode,
+  clearTabError,
   closeTab,
   commitPaneMode,
   conflictDialog,
@@ -39,6 +41,7 @@ import {
   saveMissingTabHere,
   saveTab,
   saveTabEdits,
+  scheduleMissingFileCheck,
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
@@ -604,6 +607,142 @@ describe("a write of a missing tab that holds no token creates only, whatever as
   });
 });
 
+// Each path below leaves a tab that is no longer missing, holds no token for
+// the file and was never set create-only. Its next write never read the file
+// it would replace, so it creates only, and another program's file is met as
+// the write conflict.
+describe("a classic write that holds no token creates only, missing or not", () => {
+  /// Another tab on the file, clean, that lost its token with the file.
+  function missingSibling(): FileTab {
+    return fileTab({ id: SIBLING, path: PATH, mode: "source", content: "old", saved: "old", savedMtime: null,
+      savedMtimeNs: null, fileMissing: { path: PATH, fragment: null } });
+  }
+
+  test.each([
+    ["Save here", () => saveMissingTabHere(TAB)],
+    ["a close's save", () => closeTab("pane-test", TAB)],
+  ] as const)("a missing sibling the tab's %s mirrors into: its next save meets the file another program wrote as the write conflict, not replaced", async (_how, save) => {
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null }), missingSibling()]);
+    await save();
+    const sibling = readTab(SIBLING)!;
+    const mirrored = { content: sibling.content, missing: sibling.fileMissing, token: sibling.savedMtimeNs ?? null };
+    file = { text: "theirs", token: "300" };
+    sibling.content = `${TYPED}, and the sibling's`;
+    await saveTab(sibling);
+
+    expect({ mirrored, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      mirrored: { content: TYPED, missing: null, token: null },
+      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}, and the sibling's` },
+      file: "theirs",
+      prompt: { open: true, tab: SIBLING, current: "300" },
+    });
+  });
+
+  test("a missing tab a move takes out of its missing state (the rename, then the clear of its error): its save meets the file at the new path as the write conflict, not replaced", async () => {
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
+    rekeyTabsForRename(PATH, "notes/b.md");
+    clearTabError(TAB);
+    const t = readTab(TAB)!;
+    const moved = { path: t.path, missing: t.fileMissing, token: t.savedMtimeNs ?? null };
+    file = { text: "theirs", token: "300" };
+    await saveTab(t);
+
+    expect({ moved, path: paths.at(-1), put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      moved: { path: "notes/b.md", missing: null, token: null },
+      path: "/api/fs/notes/b.md",
+      put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+    });
+  });
+
+  test("a dirty missing tab whose missing check finds the file back: its save meets that file as the write conflict, not replaced", async () => {
+    file = { text: "theirs", token: "300" };
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
+    scheduleMissingFileCheck(TAB, PATH);
+    await vi.waitFor(() => expect(readTab(TAB)!.fileMissing).toBeNull());
+    await saveTab(readTab(TAB)!);
+
+    expect({ put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+      file: "theirs",
+      prompt: { open: true, tab: TAB, current: "300" },
+    });
+  });
+
+  test("a tab that held a token, after a resolution's Reload whose answer names no file time (the file went): a file that then takes the name is met as the write conflict, not replaced", async () => {
+    file = { text: "loaded", token: "100" };
+    const t = await loadedTab();
+    conflictedOnServer = true;
+    file = { text: "theirs", token: "150" };
+    t.content = "loaded and mine";
+    await saveTab(t);
+    const asked = { ...prompt(), disk: conflictDialog.diskConflicted };
+    conflictedOnServer = false;
+    file = null;
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: PATH, content: "server unflushed", mtime: null,
+      mtime_ns: null, disk_conflicted: false, writable: true });
+    await reloadConflictedTab();
+    const after = readTab(TAB)!;
+    const reloaded = { content: after.content, token: after.savedMtimeNs ?? null, missing: after.fileMissing };
+    file = { text: "brand new external file", token: "500" };
+    after.content = "server unflushed and mine";
+    await saveTab(after);
+
+    expect({ asked, reloaded, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      asked: { open: true, tab: TAB, current: "150", disk: true },
+      reloaded: { content: "server unflushed", token: null, missing: null },
+      put: { token: null, base: null, ifAbsent: "1", body: "server unflushed and mine" },
+      file: "brand new external file",
+      prompt: { open: true, tab: TAB, current: "500" },
+    });
+  });
+
+  test("a tab that held a token, after an Overwrite whose taken write answers with no file time: a later write of another program is met as the write conflict, not replaced", async () => {
+    file = { text: "loaded", token: "100" };
+    const t = await loadedTab();
+    file = { text: "theirs", token: "150" };
+    t.content = "loaded and mine";
+    await saveTab(t);
+    tokenless = true;
+    await overwriteConflictedTab();
+    tokenless = false;
+    const overwritten = { file: file?.text, token: readTab(TAB)!.savedMtimeNs ?? null };
+    file = { text: "brand new external file", token: "500" };
+    const after = readTab(TAB)!;
+    after.content = "loaded and mine, again";
+    await saveTab(after);
+
+    expect({ overwritten, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      overwritten: { file: "loaded and mine", token: null },
+      put: { token: null, base: null, ifAbsent: "1", body: "loaded and mine, again" },
+      file: "brand new external file",
+      prompt: { open: true, tab: TAB, current: "500" },
+    });
+  });
+
+  test("a clean missing tab, not create-only, re-opened by a pick whose read names no file time: its save meets the picked file's later text as the write conflict, not replaced", async () => {
+    resetLayout([missingTab({ saved: TYPED, savedMtime: null, savedMtimeNs: null })]);
+    file = { text: "picked", token: "300" };
+    tokenless = true;
+    beginMissingFileReopen(TAB, "open");
+    await openInPane("pane-test", "moved/a.md");
+    tokenless = false;
+    file = { text: "picked, changed since", token: "301" };
+    const t = readTab(TAB)!;
+    const reopened = { path: t.path, content: t.content, token: t.savedMtimeNs ?? null };
+    t.content = "picked and mine";
+    await saveTab(t);
+
+    expect({ reopened, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
+      reopened: { path: "moved/a.md", content: "picked", token: null },
+      put: { token: null, base: null, ifAbsent: "1", body: "picked and mine" },
+      file: "picked, changed since",
+      prompt: { open: true, tab: TAB, current: "301" },
+    });
+  });
+});
+
 describe("create-only through Hybrid Nav goes with the base the committed tab names", () => {
   function shownCopy(): FileTab {
     const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
@@ -758,10 +897,11 @@ describe("a workspace write names the hash of the text it is based on", () => {
     expect(file.text).toBe("loaded and mine");
   });
 
-  test("a tab that holds no file token names no hash", async () => {
+  test("a tab that holds no file token names no hash, and creates only", async () => {
     resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "new", saved: "", savedMtime: null })]);
     await saveTab(readTab(TAB)!);
-    expect(puts).toEqual([{ token: null, base: null, ifAbsent: null, body: "new" }]);
+    expect(puts).toEqual([{ token: null, base: null, ifAbsent: "1", body: "new" }]);
+    expect(file?.text).toBe("new");
   });
 
   test("a drawing names no hash", async () => {
