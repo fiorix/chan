@@ -367,6 +367,46 @@ describe("a draft saved to the workspace while its tab's Reload reads over what 
   });
 });
 
+// A tab that is create-only holds no token for its file, and the promoted
+// file is the draft's, so the tab still holds none for it: its next save
+// creates only and meets that file as the write conflict.
+describe("a draft saved to the workspace keeps its tab create-only", () => {
+  const FINAL = "notes/final.md";
+
+  function writesAsked(write: { mock: { calls: unknown[][] } }) {
+    return write.mock.calls.map((call) => ({ path: call[0], ifAbsent: call[7] === true }));
+  }
+
+  test("over a tab that holds unsaved text, which follows the file with it", async () => {
+    resetLayout([fileTab({ id: "primary", path: DRAFT, content: "typed", saved: "as saved", savedMtime: null,
+      savedMtimeNs: null, createOnly: true })]);
+    vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
+    const write = vi.spyOn(api, "write").mockResolvedValue(written());
+
+    draftFrame("promoted", { destination: { root: "workspace", path: FINAL } });
+    await settle();
+    await saveTab(readTab("primary")!);
+
+    expect(writesAsked(write)).toEqual([{ path: FINAL, ifAbsent: true }]);
+  });
+
+  test("over a clean tab whose read of the file fails", async () => {
+    resetLayout([fileTab({ id: "primary", path: DRAFT, content: "as saved", saved: "as saved", savedMtime: null,
+      savedMtimeNs: null, createOnly: true })]);
+    vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("read failed"));
+    const write = vi.spyOn(api, "write").mockResolvedValue(written());
+
+    draftFrame("promoted", { destination: { root: "workspace", path: FINAL } });
+    await settle();
+    const t = readTab("primary")!;
+    t.content = "typed after";
+    await saveTab(t);
+
+    expect(writesAsked(write)).toEqual([{ path: FINAL, ifAbsent: true }]);
+  });
+});
+
 describe("a draft made for this window", () => {
   test("asks for the list, and its tab is not marked missing by a list taken before it existed", async () => {
     resetLayout([clean("tab", DRAFT)]);

@@ -439,15 +439,18 @@ export type FileTab = {
   /// writes the tab's text back to its path and never over a file another
   /// program put there, which the server then refuses as the write conflict
   /// and the person meets as one. Save here sets it where the file is gone,
-  /// and where its read finds a file the tab holds no token to name by. It
-  /// stands in for the token the tab lacks, so it goes with the base the tab
-  /// names (Hybrid Nav carries it with the saved text and tokens), and stays
-  /// through a Save here the gate holds or refuses and through any answer
-  /// that names no file time. It ends only where the tab takes a token for
-  /// the file (an accepted write, a load's install, a resolution's adoption,
-  /// a live session's base with the file's time) or the person chooses
-  /// Overwrite, whose write names the refusal's token; and at a change of
-  /// the tab's path, which a rename back does not undo. Not persisted.
+  /// and where its read finds a file the tab holds no token to name by; any
+  /// other write of a missing tab that holds no token sets it too. It stands
+  /// in for the token the tab lacks, so it goes with the base the tab names
+  /// (Hybrid Nav carries it with the saved text and tokens) and with the tab
+  /// to another path (a rename, a rename back, a promotion, a re-open): the
+  /// file there is one the tab holds no token for either. It stays through a
+  /// Save here the gate holds or refuses and through any answer that names
+  /// no file time. It ends only where the tab takes a token for the file (an
+  /// accepted write, a load's install, a resolution's adoption, a live
+  /// session's base with the file's time) or the person chooses Overwrite of
+  /// a refusal that names the file's time, which its write then names. Not
+  /// persisted.
   createOnly?: boolean;
   /// Structured recovery state for an open file whose backing path
   /// disappeared. Kept separate from `error` so the UI can offer
@@ -3599,7 +3602,6 @@ function followKeepingText(t: FileTab, path: string): void {
     notify(`Reload of ${t.path} ended: the draft was saved to ${path}. The tab keeps its text.`);
   }
   t.path = path;
-  t.createOnly = false;
   t.fileMissing = null;
   t.error = null;
 }
@@ -3620,7 +3622,6 @@ async function reloadPromotedDraftTab(tab: FileTab, path: string): Promise<void>
   found.tab.fileKind =
     pathKind === "document" || pathKind === "text" ? pathKind : "document";
   found.tab.path = path;
-  found.tab.createOnly = false;
   found.tab.mode = defaultModeForPath(path, found.tab.fileKind);
   found.tab.loading = true;
   found.tab.error = null;
@@ -3980,8 +3981,8 @@ async function loadTabContent(
     t.unresolvedLivePush = false;
     t.lastLivePushText = undefined;
     // A read that names the file's time gives the tab a token, so a Save
-    // here's create only ends; a re-open has moved the tab to another path.
-    if (reopen || namesFileTime(r)) t.createOnly = false;
+    // here's create only ends, on the tab's own path or a re-open's.
+    if (namesFileTime(r)) t.createOnly = false;
     // The person chose the file's text: the mark of the buffer it replaces
     // ends with it.
     endUnsavedMark(t, "chosen");
@@ -7010,8 +7011,10 @@ export async function overwriteConflictedTab(): Promise<void> {
     found.tab.authorityEpoch = currentAuthorityEpoch;
     found.tab.diskConflicted = diskConflicted;
     overwritePending.add(tabId);
-    // The person chose to write over the file, by the refusal's token.
-    found.tab.createOnly = false;
+    // The person chose to write over the file, by the refusal's token. A
+    // refusal that names no file time gives the tab no token, so its writes
+    // after this one still create only until an answer names one.
+    if (namesFileTime({ mtime: currentMtime, mtime_ns: currentMtimeNs })) found.tab.createOnly = false;
   }
   try {
     await performSave(found.tab);
@@ -7459,8 +7462,13 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // no token), for a write under Overwrite's choice, or for a drawing in a
   // workspace window, from which the route expects no hash.
   const overwriting = overwritePending.has(live.id);
-  const creating = live.createOnly === true && !overwriting;
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
+  // A tab missing its file that holds no token for it writes by Save here's
+  // rule, whatever asks for the write (a close's save before it asks, Cmd+S,
+  // autosave): create only, so a file that came back meanwhile is met as the
+  // write conflict, not replaced, and the tab stays create-only past it.
+  if (live.fileMissing !== null && !holdsToken && !overwriting) live.createOnly = true;
+  const creating = live.createOnly === true && !overwriting;
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
   try {
@@ -10235,9 +10243,6 @@ export function rekeyTabsForRename(from: string, to: string): void {
       } else {
         continue;
       }
-      // Save here's create only was for the path the tab left, and a rename
-      // back does not bring it back.
-      t.createOnly = false;
       // A drawing parse reason depends on the path's format; a failed write
       // still names an unwritten buffer after a rename. The hold stays.
       if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
