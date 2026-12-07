@@ -23,7 +23,7 @@ import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import { createValueSync } from "../editor/base";
-import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
   acquireDocSession, docSessionFor, DOC_FLUSH_CAP_MS, DOC_FLUSH_TIMEOUT_MS, DOC_SNAPSHOT_TIMEOUT_MS,
   releaseDocSession, resetDocSyncForTests, type DocSession,
@@ -32,8 +32,10 @@ import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, registerPendingEditFlush, rekeyTabsForRename, saveTab, scheduleAutosave, type FileTab,
+  type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import * as notifications from "./notify.svelte";
 import { editorToolsPrefs } from "./editorTools.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -916,6 +918,124 @@ describe("a save's wait that ends with the session still the tab's writer", () =
       writes: [], editor: "helloX", server: "helloX", file: "helloX", notice: false,
       line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
+  });
+});
+
+describe("text the server holds unwritten, heard of in a resume's answer or at a disk conflict's end", () => {
+  test.each([["names its object", true], ["names none, as the previous release", false]] as const)("the socket lost and another program's write made a disk conflict meanwhile, then a save and the redial to a server that %s: the save is held for the conflict the resume's answer restates, and the tab stays unsaved", async (_how, names) => {
+    const f = await setup("hello", names);
+    f.authority.lose(f.socket); f.socket.drop();
+    // Another program wrote the file, and the server could not merge it. No
+    // version moves, and the lost socket hears nothing of it.
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.observerSocket.drain();
+    const saving = saveTab(writer());
+    await vi.advanceTimersByTimeAsync(500);
+    await redial(f);
+    await saving;
+    expect({ conflicted: writer().diskConflicted === true, writes, mark: writer().unresolvedLiveSave === true, ...kept() }).toEqual({
+      conflicted: true, writes: [], mark: true, line: SENTENCES.diskConflict, unsaved: true, pushUnanswered: false, held: true,
+    });
+  });
+
+  test.each([
+    ["names its object, its first frame heard", true, false],
+    ["names none, as the previous release, its first frame heard", false, false],
+    ["names its object, its first frame heard and its socket then lost, the next redial greeted", true, true],
+  ] as const)("a save held while a clean tab waits for its redial, a disk conflict made and ended by another window's Overwrite meanwhile, then a release before the answer of a server that %s has come whole: the tab stays unsaved, and the files route's save writes the text", async (_how, names, cut) => {
+    const f = await setup("hello", names);
+    f.authority.lose(f.socket); f.socket.drop();
+    // Another program wrote the file, and another window kept the live text
+    // over it: the server holds that text, not yet written over the disk's.
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    f.authority.conflict(false);
+    await f.observerSocket.drain();
+    // The save's window with no answered socket ends before the redial's
+    // dial, made at the backoff, reaches its own bound.
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    const held = kept();
+    // The redial greeted, and the answer's first frame alone: the frames
+    // that say what the server holds unwritten are still on their way.
+    const next = last();
+    f.authority.attach(next);
+    next.deliver(); await micro();
+    next.deliver(); await micro();
+    if (cut) {
+      f.authority.lose(next); next.drop();
+      await vi.advanceTimersByTimeAsync(500);
+      const again = last();
+      expect(again).not.toBe(next);
+      f.authority.open(again); await again.drain();
+    }
+    releaseDocSession("writer", { immediate: true });
+    const released = { mark: writer().unresolvedLiveSave === true, ...kept() };
+    await save();
+    expect({ held, released, saved: met(f) }).toEqual({
+      held: { line: SENTENCES.disconnected, unsaved: true, pushUnanswered: false, held: true },
+      released: { mark: true, line: SENTENCES.stoppedUnwritten, unsaved: true, pushUnanswered: false, held: false },
+      saved: { dialog: false, tab: "hello", unsaved: false, server: "hello", disk: "hello", writes: ["hello"] },
+    });
+  });
+
+  test("a held save of a tab with no editor bound, a disk conflict made and ended by another window's Overwrite while the socket was down, then a close and the redial to a server that names no object, as the previous release: the close's save is not answered before the answer's closing flush is read, and a write that then fails makes the close ask", async () => {
+    const f = await setup("hello", false);
+    unmount(f);
+    f.authority.lose(f.socket); f.socket.drop();
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    f.authority.conflict(false);
+    await f.observerSocket.drain();
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    const held = kept();
+    const closing = closeTab("pane-test", "writer");
+    await turns();
+    await redial(f);
+    await turns();
+    const read = { open: readTab("writer") !== undefined, asked: confirmState.open };
+    f.authority.failing = "disk full";
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    await turns();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    expect({ held, read, asked, open: readTab("writer") !== undefined, line: writer()?.saveError ?? null,
+      disk: f.authority.disk }).toEqual({
+      held: { line: SENTENCES.disconnected, unsaved: true, pushUnanswered: false, held: true },
+      read: { open: true, asked: false },
+      asked: true, open: true, line: "the server could not write it (disk full)", disk: "from disk",
+    });
+  });
+
+  test("a disk conflict heard as it began and a save held for it, then the conflict ended by another window's Overwrite: a save waits for the server's write, a write that fails keeps the tab unsaved with its reason, and the one that lands ends the mark", async () => {
+    const f = await setup();
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    await save();
+    const held = kept();
+    // Another window keeps the live text over the disk's: the conflict ends,
+    // and the server writes that text over the file after it.
+    f.authority.conflict(false);
+    await f.socket.drain(); await f.observerSocket.drain();
+    const saving = saveTab(writer());
+    await turns();
+    const waiting = { mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()), writes: [...writes] };
+    f.authority.failing = "disk full";
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    await saving;
+    const failed = { mark: writer().unresolvedLiveSave === true, disk: f.authority.disk, ...kept() };
+    f.authority.failing = null;
+    await f.authority.settle();
+    expect({ held, waiting, failed, writes, ...clean() }).toEqual({
+      held: { line: SENTENCES.diskConflict, unsaved: true, pushUnanswered: false, held: true },
+      waiting: { mark: true, unsaved: true, writes: [] },
+      failed: { mark: true, disk: "from disk", line: "the server could not write it (disk full)", unsaved: true,
+        pushUnanswered: false, held: true },
+      writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello");
   });
 });
 
@@ -6584,7 +6704,7 @@ describe("under Hybrid Nav the session reads and replaces the text the person se
 /// layout of this page, so this window's Hybrid Nav does not reach it. Where
 /// `bound` is false the writer has no editor and its first snapshot has not
 /// come. `beside` are tabs in the writer's pane after it.
-async function twoWindows(bound = true, beside: FileTab[] = []): Promise<Fixture> {
+async function twoWindows(bound = true, beside: Tab[] = []): Promise<Fixture> {
   resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" }), ...beside]);
   const authority = new Authority("hello");
   server = authority;
@@ -6799,12 +6919,82 @@ describe("a cancel of Hybrid Nav keeps the text the person sees", () => {
       tab: "hello", saved: "hello", unsaved: false, writes: [],
     });
   });
+
+  test("a tab whose session stopped for good before the mode was entered, whose draft's copy alone took a change while it was up, then Escape: the layout's copy keeps its text and base, as a tab with no session's does", async () => {
+    const f = await twoWindows();
+    await closedByServer(f);
+    enterPaneMode();
+    // What an editor's value write leaves on the copy it shows.
+    drafted().content = "helloZ";
+    cancelPaneMode();
+    expect({ tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()), writes }).toEqual({
+      tab: "hello", saved: "hello", unsaved: false, writes: [],
+    });
+  });
+
+  const ENDED_IN_THE_MODE = [
+    ["taken by the server, then a release before its answer is heard", true,
+      async () => { releaseDocSession("writer", { immediate: true }); }],
+    ["not read yet, then the server's closed frame", false, closedByServer],
+  ] as const;
+
+  test.each(ENDED_IN_THE_MODE)("Z typed while the mode is up, its push %s, with no base named in the mode, then Escape: the layout's copy takes Z, so the editor has nothing to apply and the tab keeps Z, unsaved, with its push unanswered", async (_how, taken, end) => {
+    const f = await twoWindows();
+    enterPaneMode();
+    append(f.view, "Z"); await micro();
+    if (taken) f.authority.process(f.socket);
+    await end(f);
+    const ended = { draft: drafted().content, layout: writer().content, ...named() };
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    expect({ ended, tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()),
+      pushUnanswered: writer().unresolvedLivePush === true, server: f.authority.text.toString(), writes }).toEqual({
+      ended: { draft: "helloZ", layout: "hello", saved: "hello", version: 0, epoch: f.authority.epoch, mtime: "1000000000" },
+      tab: "helloZ", editor: "helloZ", unsaved: true, pushUnanswered: true, server: taken ? "helloZ" : "hello", writes: [],
+    });
+  });
+
+  test("Z typed while the mode is up and taken by the server, then a release before its answer is heard, Escape and a session that takes the tab again: the first snapshot finds Z as the push sent it, so nothing is asked or sent and the tab is clean", async () => {
+    const f = await twoWindows();
+    enterPaneMode();
+    append(f.view, "Z"); await micro();
+    f.authority.process(f.socket);
+    releaseDocSession("writer", { immediate: true });
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    unmount(f);
+    f.session = acquireDocSession(writer())!;
+    f.socket = last();
+    f.view = mount(writer(), f.session); await micro();
+    f.authority.attach(f.socket); await f.socket.drain();
+    await f.authority.settle();
+    expect({ choice: f.session.firstAttachChoicePending(), editor: text(f.view), pushes: f.socket.pushes().length,
+      server: f.authority.text.toString(), observer: text(f.observer), ...clean() }).toEqual({
+      choice: false, editor: "helloZ", pushes: 0, server: "helloZ", observer: "helloZ",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
 });
 
 describe("a resolution answered while Hybrid Nav is up", () => {
-  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("Use disk text over a disk conflict, chosen with the socket down past its grace and answered after the mode was entered, then the redial and %s: the disk's text reaches the copy the person sees, nothing of the old buffer is pushed, and the tab keeps the disk's text with no change from outside", async (_key, end) => {
-    const f = await twoWindows();
+  /// Y taken and not written, then Use disk text over a disk conflict, chosen
+  /// with the socket down past its grace and answered after the mode was
+  /// entered, then the redial: both copies of the tab hold the disk's text,
+  /// and the editor shows it. Where `heardFirst`, the mode is entered before
+  /// the conflict and another writer's "?" is heard in it, so the session
+  /// names a base on the layout's copy before the resolution replaces its
+  /// text.
+  async function diskTextChosenInTheMode(f: Fixture, heardFirst = false) {
     await confirmed(f, "Y");
+    if (heardFirst) {
+      enterPaneMode();
+      append(f.observer, "?"); await micro();
+      f.authority.process(f.observerSocket);
+      await f.observerSocket.drain(); await f.socket.drain();
+      expect({ draft: drafted().content, layout: writer().content, saved: writer().saved }).toEqual({
+        draft: "helloY?", layout: "helloY", saved: "helloY?",
+      });
+    }
     // Another program wrote the file, and the server could not merge it.
     f.authority.disk = "from disk";
     f.authority.conflict(true);
@@ -6824,7 +7014,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     await micro();
     resolveConfirm(true);
     await micro();
-    enterPaneMode();
+    if (!heardFirst) enterPaneMode();
     answer();
     await reloading;
     await micro();
@@ -6833,6 +7023,23 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     await redial(f);
     await f.authority.settle();
     const redialed = { pushes: f.socket.pushes().length, server: f.authority.text.toString(), disk: f.authority.disk };
+    return { answered, redialed };
+  }
+  /// Another writer's "!" on the disk's text, heard by the writer's editor in
+  /// the draft's copy and written: the session names its base on the layout's
+  /// copy, which still holds the disk's text the resolution gave it.
+  async function exclaimedOverTheDisksText(f: Fixture) {
+    await exclaimedElsewhere(f);
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    expect({ draft: drafted().content, layout: writer().content, ...named() }).toEqual({
+      draft: "from disk!", layout: "from disk", saved: "from disk!", version: f.authority.version, epoch: f.authority.epoch,
+      mtime: "3000000000",
+    });
+  }
+
+  test.each([["Enter", commitPaneMode], ["Escape", cancelPaneMode]] as const)("Use disk text over a disk conflict, chosen with the socket down past its grace and answered after the mode was entered, then the redial and %s: the disk's text reaches the copy the person sees, nothing of the old buffer is pushed, and the tab keeps the disk's text with no change from outside", async (_key, end) => {
+    const f = await twoWindows();
+    const { answered, redialed } = await diskTextChosenInTheMode(f);
     end();
     handedTheShownCopy(f.view); await micro();
     await f.authority.settle();
@@ -6845,6 +7052,88 @@ describe("a resolution answered while Hybrid Nav is up", () => {
       line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
     converged(f, "from disk");
+  });
+
+  test.each([
+    ["live", null, false, 3],
+    ["live, a base named in the mode before the resolution too", null, true, 4],
+    ["stopped by the server's closed frame", closedByServer, false, 3],
+  ] as const)("Use disk text answered in the mode, then another writer's edit heard and written, then Escape with the session %s and a save: the layout's copy takes the draft's text under the base named for it, so nothing pushes or writes the disk's text back over that edit", async (_how, end, heardFirst, version) => {
+    const f = await twoWindows();
+    await diskTextChosenInTheMode(f, heardFirst);
+    await exclaimedOverTheDisksText(f);
+    if (end !== null) await end(f);
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    const escaped = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()), ...named() };
+    await save();
+    expect({ escaped, pushes: f.socket.pushes().length, saved: met(f), observer: text(f.observer) }).toEqual({
+      escaped: { tab: "from disk!", editor: "from disk!", unsaved: false, saved: "from disk!", version,
+        epoch: f.authority.epoch, mtime: "3000000000" },
+      pushes: 0,
+      saved: { dialog: false, tab: "from disk!", unsaved: false, server: "from disk!", disk: "from disk!",
+        writes: end === null ? [] : ["from disk!"] },
+      observer: "from disk!",
+    });
+  });
+
+  test("Use disk text answered in the mode, then another writer's edit heard and written, then Enter: the tab keeps that edit under the base named for it, with no change from outside, and a save leaves it clean with nothing written", async () => {
+    const f = await twoWindows();
+    await diskTextChosenInTheMode(f);
+    await exclaimedOverTheDisksText(f);
+    commitPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    const committed = { tab: writer().content, external: writer().externalChange === true, ...named() };
+    await save();
+    expect({ committed, pushes: f.socket.pushes().length, writes, ...clean() }).toEqual({
+      committed: { tab: "from disk!", external: false, saved: "from disk!", version: 3, epoch: f.authority.epoch,
+        mtime: "3000000000" },
+      pushes: 0, writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "from disk!");
+  });
+});
+
+describe("a tmux window's commit, which keeps the layout as a cancel does", () => {
+  /// The writer beside a terminal that shows a tmux pane: in this window the
+  /// commit keeps the layout, and tmux's next layout shows what the draft
+  /// staged.
+  const tmuxPane = () => terminalTab({ id: "tmux-1", terminalSessionId: "tmux-session", tmuxPane: { connection: 1, pane: "%1" } });
+
+  test("another writer's edit heard while the mode is up, then Enter: the layout's copy takes the draft's text, the editor has nothing to apply, and nothing is pushed, so the server and the other writer keep that edit", async () => {
+    const f = await twoWindows(true, [tmuxPane()]);
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    const heard = { draft: drafted().content, layout: writer().content, ...named() };
+    commitPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    const committed = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()), ...named() };
+    await f.authority.settle();
+    expect({ heard, committed, pushes: f.socket.pushes().length, ...clean() }).toEqual({
+      heard: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch, mtime: "1000000000" },
+      committed: { tab: "hello!", editor: "hello!", unsaved: false, saved: "hello!", version: 1, epoch: f.authority.epoch,
+        mtime: "1000000000" },
+      pushes: 0, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello!");
+  });
+
+  test.each(SESSION_ENDS)("another writer's edit heard and written, then %s while the mode is up and autosave held, then Enter: the tab shows that edit, clean, and the save that runs again writes nothing over it", async (_how, end) => {
+    const f = await twoWindows(true, [tmuxPane()]);
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    await end(f);
+    scheduleAutosave("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const during = { writes: [...writes], disk: f.authority.disk };
+    commitPaneMode();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect({ during, tab: writer().content, unsaved: isDirty(writer()), writes, disk: f.authority.disk,
+      observer: text(f.observer) }).toEqual({
+      during: { writes: [], disk: "hello!" },
+      tab: "hello!", unsaved: false, writes: [], disk: "hello!", observer: "hello!",
+    });
   });
 });
 
@@ -6879,6 +7168,18 @@ describe("no classic write while Hybrid Nav is up", () => {
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ during, writes, tab: writer().content, saved: writer().saved, unsaved: isDirty(writer()) }).toEqual({
       during: { writes: [], unsaved: true }, writes: ["hello!"], tab: "hello!", saved: "hello!", unsaved: false,
+    });
+  });
+
+  test("a tab with no session, unsaved, closed while the mode is up: the close stops, writes nothing and says why", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "hello!", saved: "hello" })]);
+    const notice = vi.spyOn(notifications, "notify");
+    enterPaneMode();
+    const closing = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    await closing;
+    expect({ open: readTab("writer") !== undefined, asked: confirmState.open, writes, notices: notice.mock.calls }).toEqual({
+      open: true, asked: false, writes: [], notices: [["a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends."]],
     });
   });
 });

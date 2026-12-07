@@ -96,7 +96,7 @@ import {
   markTabFileMissing,
   noteSavedStat,
   registerLiveSessionKind,
-  registerPaneModeCancelCarry,
+  registerPaneModeCarry,
   registerPaneModeSettledSink,
   setTabDocState,
   showFirstAttachConflict,
@@ -420,6 +420,10 @@ const PUSH_REFUSAL_REASONS = new Set([
   "doc-too-large",
 ]);
 
+/// The frames a resume's answer is made of. A refusal of the attach, or a
+/// `closed` frame, is no answer, and says nothing of the server's text.
+const RESUME_ANSWER_FRAMES: ReadonlySet<string> = new Set(["updates", "cursor", "conflict", "flush"]);
+
 export type PeerCursor = {
   w: string;
   anchor: number;
@@ -482,12 +486,15 @@ function shownCopy(tabId: string): FileTab | null {
   return null;
 }
 
-/// The tabs whose base a session named on the layout's copy while Hybrid Nav
-/// was up, for the draft's text: the layout's copy then holds a base its own
-/// text may not descend from, until the mode's end gives it the draft's text.
-/// Kept by tab id, since the session that named it can end and leave the
-/// registry before the mode does.
-const namedDuringPaneMode = new Set<string>();
+/// The tabs whose text a session read and replaced on the draft's copy while
+/// Hybrid Nav was up, by tab id, since the session can end and leave the
+/// registry before the mode does. A tab whose base a session named on the
+/// layout's copy in the mode, for the draft's text, maps to the text the
+/// layout's copy held at the last such naming: that copy then holds a base
+/// its own text may not descend from, and while it still holds that text no
+/// other writer replaced its text and base since. A tab whose session ended
+/// in the mode with no base named there maps to null.
+const carriedAtPaneModeEnd = new Map<string, string | null>();
 
 let nextSessionToken = 0;
 
@@ -642,6 +649,13 @@ export class DocSession {
   /// later in the socket's life answer no resume and promote nothing.
   private initialConflict = false;
   private resumedAnswerOpen = false;
+  /// A resume's answer has begun and no answer has come whole since (its
+  /// closing flush, or a snapshot): the frames that say whether the server
+  /// holds text unwritten (a conflict with the disk, its dirty flag) are
+  /// still on their way, so what the session heard before the socket was
+  /// lost does not say it. An answer cut off with its socket leaves it up
+  /// across the redial.
+  private resumeAnswerArriving = false;
   /// A discarded packet can still land until the authority leaves its base version.
   private discardedVersion: number | null = null;
   /// The session forgot a batch the server never took (answered stale, or
@@ -916,24 +930,24 @@ export class DocSession {
   /// unsaved mark, at a flush, at a snapshot, at a choice and at its own
   /// end: the server's last word says its text is written (nothing held
   /// unwritten, no write error, no conflict with the disk, no silence
-  /// since) and that text is the text the tab shows, so nothing typed since
-  /// is unconfirmed; no push is in doubt, no choice is open, and the saved
-  /// text did not come to this session in doubt. The text shown is the
-  /// editor's where collab is installed on one, and otherwise the text of
-  /// the copy the person sees (`shownTab`), which under Hybrid Nav is the
-  /// draft's and not the layout's. Before the session's first snapshot the
-  /// server has said nothing of its own, so nothing is known written: the
-  /// tab's saved text is what the files route or an earlier session left
-  /// there, which may be text the server took and has not written. A save
-  /// is answered `flushed` only where this holds.
+  /// since, no answer heard only in part) and that text is the text the tab
+  /// shows, so nothing typed since is unconfirmed; no push is in doubt, no
+  /// choice is open, and the saved text did not come to this session in
+  /// doubt. The text shown is the editor's where collab is installed on one,
+  /// and otherwise the text of the copy the person sees (`shownTab`), which
+  /// under Hybrid Nav is the draft's and not the layout's. Before the
+  /// session's first snapshot the server has said nothing of its own, so
+  /// nothing is known written: the tab's saved text is what the files route
+  /// or an earlier session left there, which may be text the server took and
+  /// has not written. A save is answered `flushed` only where this holds.
   private textKnownWritten(): boolean {
     if (!this.haveSnapshot) return false;
     if (this.savedTextInDoubt || this.firstAttachChoice) return false;
     if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
     if (this.serverDirty || this.flushError !== null || this.shadowConflicted || this.answerTimedOut) return false;
-    // A stale answer named a version not heard yet: the server's last word
-    // is still on its way.
-    if (this.staleLatch !== null) return false;
+    // A stale answer named a version not heard yet, or a resume's answer
+    // has begun and not ended: the server's last word is still on its way.
+    if (this.staleLatch !== null || this.resumeAnswerArriving) return false;
     const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.shownTab.content);
     return shown === this.shadowText.toString();
   }
@@ -1048,8 +1062,11 @@ export class DocSession {
   /// classic save writes while the mode is up: the commit carries it to the
   /// draft's copy, and a cancel gives the layout's copy the draft's text
   /// where nothing else replaced the layout's text in the mode, so the tab
-  /// keeps the text that base was named for.
+  /// keeps the text that base was named for. A session that ends while the
+  /// mode is up leaves its tab to that cancel even where it named nothing:
+  /// the draft's copy holds what the session read and sent from there.
   private endSession(): void {
+    if (this.shownTab !== this.tab && !carriedAtPaneModeEnd.has(this.tabId)) carriedAtPaneModeEnd.set(this.tabId, null);
     const standing = this.standingReason();
     this.settleMarkAtEnd();
     this.endFirstAttachChoice();
@@ -1161,7 +1178,7 @@ export class DocSession {
   /// nothing: the `removed` frame took its version and time with the file.
   private writeTabBase(base: TextBase): void {
     if (this.tab.fileMissing) return;
-    if (this.shownTab !== this.tab) namedDuringPaneMode.add(this.tabId);
+    if (this.shownTab !== this.tab) carriedAtPaneModeEnd.set(this.tabId, this.tab.content);
     this.tab.saved = base.text;
     this.tab.authorityVersion = base.version;
     this.tab.authorityEpoch = base.version === null ? null : base.epoch;
@@ -2041,6 +2058,10 @@ export class DocSession {
       this.hardResync();
       return;
     }
+    // A resume's answer is the catch-up, the carets, then conflict and
+    // flush, sent together before anything else on the socket; its first
+    // frame is the catch-up where there is one.
+    if (this.resumedAnswerOpen && RESUME_ANSWER_FRAMES.has(f.type)) this.resumeAnswerArriving = true;
     if (this.judgment !== null && this.judgeFrame(f)) return;
     if (f.type === "conflict" && this.resumedAnswerOpen) this.initialConflict = true;
     // A resume's answer ends with conflict then flush. It is also the
@@ -2050,7 +2071,6 @@ export class DocSession {
     if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict &&
         (!this.awaitingInitialSnapshot || this.awaitingAnswer)) {
       this.initialConflict = false;
-      this.resumedAnswerOpen = false;
       if (this.awaitingAnswer) {
         if (this.socketEpoch === undefined) this.onAnswerNamedNoObject();
         this.onAttachAnswered();
@@ -2060,6 +2080,11 @@ export class DocSession {
         this.endAnswerTimeout();
         this.promoteIfChannelUp();
       }
+      // The answer is whole once this frame's own word on what the server
+      // holds unwritten is read, below: a save the promotion checked meanwhile
+      // waits for that.
+      this.resumedAnswerOpen = false;
+      this.resumeAnswerArriving = false;
     }
     switch (f.type) {
       case "snapshot":
@@ -2131,8 +2156,11 @@ export class DocSession {
       case "conflict":
         // The authority holds retained disk divergence (or just
         // resolved it). Mirror onto the tab; the conflict banner and
-        // the resolve flow key on this flag.
+        // the resolve flow key on this flag. A server in conflict holds
+        // text the disk lacks, and its flush, not the conflict's end, says
+        // when the disk holds the server's text again.
         this.shadowConflicted = f.active;
+        if (f.active) this.serverDirty = true;
         if (!this.firstAttachChoice && this.firstAttachBase === null) {
           this.tab.diskConflicted = f.active;
         }
@@ -2387,6 +2415,7 @@ export class DocSession {
     this.awaitingInitialSnapshot = false;
     this.awaitingAnswer = false;
     this.resumedAnswerOpen = false;
+    this.resumeAnswerArriving = false;
     this.answerTimedOut = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
@@ -2871,8 +2900,11 @@ export class DocSession {
     }
     // Flushed ends the unsaved mark as a text known written, so it is
     // answered only by the one test of that: a push still in doubt, with no
-    // editor bound to count it, waits for its answer.
-    if (!this.textKnownWritten()) return;
+    // editor bound to count it, waits for its answer. A resume is answered
+    // only at its closing flush, which says what the server holds now: a
+    // socket that opened, or the answer's first frame, says nothing of a
+    // conflict or a write since the last socket was lost.
+    if (this.resumedAnswerOpen || !this.textKnownWritten()) return;
     this.settleFlushWaiters("flushed");
   }
 
@@ -3074,7 +3106,7 @@ registerLiveSessionKind({
 // (cancel, where this is a no-op).
 registerPaneModeSettledSink(() => {
   for (const session of registry.values()) session.resyncMirror();
-  namedDuringPaneMode.clear();
+  carriedAtPaneModeEnd.clear();
 });
 
 // While Hybrid Nav was up a session read and replaced its tab's text on the
@@ -3085,11 +3117,14 @@ registerPaneModeSettledSink(() => {
 // next bind would push the same removal from the newer base, and a classic
 // save would write the older text under it. So the cancel gives the layout's
 // copy the draft's text for each tab whose session holds its saves, and for
-// each tab a session named a base for during the mode, ended since or not. A
-// session that stopped before the mode names nothing in it, and its tab is
-// the classic path's.
-registerPaneModeCancelCarry(() => {
-  const ids = new Set(namedDuringPaneMode);
-  for (const session of registry.values()) if (session.ownsSaves()) ids.add(session.tabId);
-  return ids;
+// each tab a session named a base for or ended in during the mode, with the
+// layout's text at the last naming, which the commit reads too. A session
+// that stopped before the mode does nothing in it, and its tab is the
+// classic path's.
+registerPaneModeCarry(() => {
+  const carried = new Map(carriedAtPaneModeEnd);
+  for (const session of registry.values()) {
+    if (session.ownsSaves() && !carried.has(session.tabId)) carried.set(session.tabId, null);
+  }
+  return carried;
 });

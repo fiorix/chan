@@ -1510,18 +1510,27 @@ function notifyPaneModeSettled(pendingRemoteLayout: SerNode | null = null): void
   for (const sink of paneModeSettledSinks) sink(pendingRemoteLayout);
 }
 
-const paneModeCancelCarries = new Set<() => Iterable<string>>();
+type PaneModeCarry = () => ReadonlyMap<string, string | null>;
+let paneModeCarry: PaneModeCarry | null = null;
 
-/// Register a query, asked as Hybrid Nav is cancelled, for the ids of the file
-/// tabs whose text the draft's copy holds rather than the layout's: a live
-/// session read and replaced their text there and named its base on the
-/// layout's copy. The cancel gives each one's layout copy the draft's text.
-/// Returns the unregister function.
-export function registerPaneModeCancelCarry(query: () => Iterable<string>): () => void {
-  paneModeCancelCarries.add(query);
+/// Register the query, asked as Hybrid Nav ends, for the file tabs whose
+/// text the draft's copy holds rather than the layout's: a live session read
+/// and replaced their text there, and may have named its base on the
+/// layout's copy. Each id maps to the text the layout's copy held when a
+/// session last named a base on it in the mode, or null where none did. An
+/// end that keeps the layout gives each one's layout copy the draft's text,
+/// and a commit takes the layout's base for the draft's text where the
+/// layout's copy still holds the text it was named over. Returns the
+/// unregister function.
+export function registerPaneModeCarry(query: PaneModeCarry): () => void {
+  paneModeCarry = query;
   return () => {
-    paneModeCancelCarries.delete(query);
+    if (paneModeCarry === query) paneModeCarry = null;
   };
+}
+
+function paneModeCarried(): ReadonlyMap<string, string | null> {
+  return paneModeCarry?.() ?? new Map();
 }
 
 /// Single-fire wobble bus. Each pane's entry holds a monotonic
@@ -3624,8 +3633,9 @@ async function confirmCloseTabs(
     // The save takes a turn or more, so `tab` is not necessarily the object
     // the layout holds afterwards: a message written on the old one is never
     // shown, and the dirtiness re-read asks a copy the save never stamped.
+    let held: SaveHold = null;
     try {
-      await performSave(tab);
+      held = await performSave(tab);
     } catch (e) {
       const live = liveFileTabById(tab.id) ?? tab;
       live.saveError = classicSaveFailure(e);
@@ -3634,10 +3644,15 @@ async function confirmCloseTabs(
     if (!isDirty(live)) continue;
     // Still dirty with no refusal once the tab's save has ended: a conflict
     // opened its own dialog, a live session refused the buffer and wrote no
-    // reason, the save was paused by an outage, or an edit landed during the
-    // write. The close is refused, as for any tab a save leaves dirty. A tab
-    // whose file is gone has nowhere to save to, which the question names.
-    if (!live.saveError && !live.fileMissing) return false;
+    // reason, the save was paused by an outage or held while Hybrid Nav is
+    // up, or an edit landed during the write. The close is refused, as for
+    // any tab a save leaves dirty; Hybrid Nav's hold leaves no line on the
+    // tab, so the close says it. A tab whose file is gone has nowhere to
+    // save to, which the question names.
+    if (!live.saveError && !live.fileMissing) {
+      if (held === "hybridNav") notify(`${tabLabel(live)} was not saved because ${unsavedReason(held)}.`);
+      return false;
+    }
     refused.push(live);
   }
   const risky = tabs.filter((t) => closeRisk(t) !== null);
@@ -5129,10 +5144,12 @@ const PANE_MODE_SESSION_FIELDS = [
 /// taking the live tab's version.
 ///
 /// That split is sound only while the live tab's buffer is still the one the
-/// draft was cloned from. Then the live `saved` is bytes the draft's buffer
-/// descends from: a save made during the mode wrote the buffer both trees
-/// started with, so the draft's later edits belong on top of the version it
-/// returned.
+/// draft was cloned from, or the one a live session last named the live
+/// tab's base over while the mode was up. Then the live `saved` is bytes the
+/// draft's buffer descends from: a save made during the mode wrote the
+/// buffer both trees started with, and a session names a base for the text
+/// of the copy the person sees, so the draft's later edits belong on top of
+/// the version it returned.
 ///
 /// A writer that replaces the live buffer breaks that. `loadTabContent` does
 /// it on the watcher's missing-file path, and `mirrorToSiblings` does it when
@@ -5182,6 +5199,16 @@ function notePaneModeEntryBuffers(): void {
   }
 }
 
+/// Whether the live tab's buffer is one the draft's descends from: the
+/// buffer the mode was entered with, or the one a live session last named
+/// the live tab's base over, for the draft's text, while the mode was up
+/// (`named`, from `paneModeCarried`). A writer that replaced it since (a
+/// load, a resolution, a sibling's save) moved its text and base together to
+/// bytes the draft never held.
+function liveBufferKept(live: FileTab, named: string | null | undefined): boolean {
+  return live.content === paneModeEntryBuffers.get(live.id) || (typeof named === "string" && live.content === named);
+}
+
 /// Copy those fields from the tab the layout holds onto the tab that is
 /// about to replace it. Runs before the swap, while `layout` is still the
 /// live tree; a tab the draft created has no live counterpart and is left
@@ -5195,6 +5222,7 @@ function carryLiveAuthorityState(next: LayoutState): void {
     }
   }
   if (live.size === 0) return;
+  const carried = paneModeCarried();
   for (const node of Object.values(next.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {
@@ -5206,9 +5234,11 @@ function carryLiveAuthorityState(next: LayoutState): void {
       }
       // No entry buffer means the id reached the live tree after the mode
       // was entered, so nothing says the draft's buffer descends from what
-      // the authority holds now. Refuse the same way a moved buffer does.
+      // the authority holds now, unless a live session named the live tab's
+      // base for the draft's text since. Refuse the same way a moved buffer
+      // does.
       const entryBuffer = paneModeEntryBuffers.get(t.id);
-      if (entryBuffer !== undefined && from.content === entryBuffer) {
+      if (liveBufferKept(from, carried.get(t.id))) {
         for (const field of PANE_MODE_AUTHORITY_FIELDS) {
           (t as Record<string, unknown>)[field] = from[field];
         }
@@ -5241,10 +5271,12 @@ function carryLiveAuthorityState(next: LayoutState): void {
 /// Seal the draft. In a tmux window the live tree stays tmux's: the caller
 /// sends what the draft staged (`paneMode.tmux`, read before this call) and
 /// tmux's next layout shows it, so only the focus moves, to the draft's pane
-/// when tmux still shows it.
+/// when tmux still shows it. The draft's copies of the tabs go as a cancel's
+/// do, and the layout's take the draft's text as a cancel's do.
 export function commitPaneMode(): void {
   if (!paneMode.active || !paneMode.draft || paneMode.stale) return;
   if (paneMode.tmux) {
+    carryDraftTextToLayout(paneMode.draft);
     if (layout.nodes[paneMode.draft.activePaneId]?.kind === "leaf") {
       layout.activePaneId = paneMode.draft.activePaneId;
     }
@@ -5280,20 +5312,22 @@ export function commitPaneMode(): void {
   notifyPaneModeSettled();
 }
 
-/// Give the layout's copy of each tab the cancel carries the draft's text,
-/// where that copy still holds the text the mode was entered with. One whose
-/// text another writer replaced in the mode (a load, a resolution, a sibling's
-/// save) holds that writer's text and base together, and keeps them.
-function carryDraftTextAtCancel(draft: LayoutState): void {
-  const ids = new Set<string>();
-  for (const query of paneModeCancelCarries) for (const id of query()) ids.add(id);
-  if (ids.size === 0) return;
+/// At an end of the mode that keeps the layout (a cancel, or a commit in a
+/// tmux window), give the layout's copy of each tab a live session read and
+/// replaced on the draft's copy the draft's text, where that copy still holds
+/// the text the mode was entered with or the text a session last named its
+/// base over. One whose text another writer replaced since (a load, a
+/// resolution, a sibling's save) holds that writer's text and base together,
+/// and keeps them.
+function carryDraftTextToLayout(draft: LayoutState): void {
+  const carried = paneModeCarried();
+  if (carried.size === 0) return;
   for (const node of Object.values(draft.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const shown of allPaneTabs(node)) {
-      if (shown.kind !== "file" || !ids.has(shown.id)) continue;
+      if (shown.kind !== "file" || !carried.has(shown.id)) continue;
       const live = liveFileTabById(shown.id);
-      if (!live || live === shown || live.content !== paneModeEntryBuffers.get(shown.id)) continue;
+      if (!live || live === shown || !liveBufferKept(live, carried.get(shown.id))) continue;
       live.content = shown.content;
     }
   }
@@ -5311,10 +5345,11 @@ function rearmSavesHeldByPaneMode(): void {
 }
 
 /// Drop the draft and keep the layout, whose copies of the tabs a live
-/// session holds or named a base for in the mode first take the draft's text.
+/// session holds, or named a base for or ended in while the mode was up,
+/// first take the draft's text.
 export function cancelPaneMode(): void {
   killStagedTerminalSessions();
-  if (paneMode.active && paneMode.draft) carryDraftTextAtCancel(paneMode.draft);
+  if (paneMode.active && paneMode.draft) carryDraftTextToLayout(paneMode.draft);
   paneModeEntryBuffers.clear();
   const pendingRemoteLayout = paneMode.pendingRemoteLayout;
   paneMode.active = false;
