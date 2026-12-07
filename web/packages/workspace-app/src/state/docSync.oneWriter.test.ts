@@ -170,14 +170,15 @@ class Authority {
     socket.inbound.push({ type: "hello" });
   }
   /// The attach's answer: incremental inside the log for a resume that
-  /// names this object, opening with an `updates` frame; a snapshot otherwise.
+  /// names this object, opening with an `updates` frame; a snapshot otherwise,
+  /// a resume that names no object included. A server that names no object
+  /// reads none a resume names, and answers by number.
   answer(socket: Socket) {
     const raw = socket.query("version");
-    // A server that names no object reads no object a resume names.
     const named = this.names ? socket.query("epoch") : null;
     const version = raw === null ? null : Number(raw);
     const logBase = this.version - this.log.length;
-    const incremental = version !== null && (named === null || named === this.epoch) &&
+    const incremental = version !== null && (!this.names || named === this.epoch) &&
       version >= logBase && version <= this.version;
     if (!incremental) {
       socket.inbound.push(this.snapshot());
