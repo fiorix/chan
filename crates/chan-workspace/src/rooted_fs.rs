@@ -822,24 +822,26 @@ impl RootedFs {
     /// Stream UTF-8 text chunks after the open-handle stat, to the end of the
     /// file. `Done` follows only a read of the file the stat announced: the
     /// read fails instead, after whatever chunks it streamed, when it got
-    /// fewer bytes than that stat's size, or when the handle's size,
-    /// modification time or change time at the end differs from the stat's,
-    /// so no reader takes for the file a part of it, or a text spliced from
-    /// two versions of it (a file truncated, appended to or written again in
-    /// place while it was read, its modification time put back or not). The
-    /// change time is the inode's `ctime` on Unix and the handle's
-    /// `ChangeTime` on Windows; where the platform or the handle reports
-    /// none, the size and the modification time decide alone, and a rewrite
-    /// in place that keeps the size and puts the modification time back is
-    /// not seen there. A file being written fails each read until it is
-    /// quiet. A kernel pseudo-file whose stat does not move (procfs reports a
-    /// size of 0 and holds text) says `Done` over everything it read; one
-    /// that reports more than it holds (sysfs reports 4096) reads short and
-    /// fails, as does a file on a mount whose cached size overstates it. A
-    /// file replaced by a rename while it is read fails too where its
-    /// filesystem marks the replaced file changed as its last link goes
-    /// (tmpfs and btrfs on Linux do); elsewhere the open handle reads the
-    /// replaced file whole.
+    /// fewer bytes than that stat's size, or when the handle's size or
+    /// modification time at the end differs from the stat's, or its change
+    /// time does while the file still has a name, so no reader takes for the
+    /// file a part of it, or a text spliced from two versions of it (a file
+    /// truncated, appended to or written again in place while it was read,
+    /// its modification time put back or not). The change time is the
+    /// inode's `ctime` on Unix and the handle's `ChangeTime` on Windows;
+    /// where the platform or the handle reports none, the size and the
+    /// modification time decide alone, and a rewrite in place that keeps the
+    /// size and puts the modification time back is not seen there. A file
+    /// with no link left at the end (replaced by a rename or removed while
+    /// it was read, which moves its change time as its last link goes) reads
+    /// whole: the handle read one version of it to the end. What that leaves
+    /// unseen is a file both rewritten in place, its size and modification
+    /// time put back, and replaced or removed during the same read. A file
+    /// being written fails each read until it is quiet. A kernel pseudo-file
+    /// whose stat does not move (procfs reports a size of 0 and holds text)
+    /// says `Done` over everything it read; one that reports more than it
+    /// holds (sysfs reports 4096) reads short and fails, as does a file on a
+    /// mount whose cached size overstates it.
     pub(crate) fn read_text_with_stat_chunked<F>(
         &self,
         rel: &str,
@@ -892,7 +894,7 @@ impl RootedFs {
         let end = f.metadata()?;
         if end.len() != stat.size
             || mtime_ns_cap(&end) != stat.mtime_ns
-            || change_time_cap(&f, &end) != changed
+            || (change_time_cap(&f, &end) != changed && still_linked(&f, &end))
         {
             return Err(ChanError::Io(format!(
                 "{rel} was written while it was read: it held {} bytes when the read began and \
@@ -1967,6 +1969,57 @@ fn change_time_cap(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> Op
     }
 }
 
+/// Whether an open file still has a name, `meta` being its handle's stat:
+/// on Unix a link count above zero; on Windows a file not marked for
+/// deletion whose standard information counts a link. A file this cannot
+/// tell about counts as linked.
+fn still_linked(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        let _ = file;
+        meta.nlink() > 0
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        windows_still_linked(file).unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        true
+    }
+}
+
+/// Whether an open file is neither marked for deletion nor without links,
+/// from its standard information.
+#[cfg(windows)]
+fn windows_still_linked(file: &cap_std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+
+    // SAFETY: an all-zero `FILE_STANDARD_INFO` is a valid value of the
+    // plain-data struct the call fills.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the borrow of `file`, and `info` is
+    // writable for the size passed.
+    let filled = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if filled == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.DeletePending == 0 && info.NumberOfLinks > 0)
+}
+
 /// The `ChangeTime` of an open file's basic information, in 100 ns ticks.
 #[cfg(windows)]
 fn windows_change_time(file: &cap_std::fs::File) -> std::io::Result<i64> {
@@ -2437,22 +2490,71 @@ mod loaded_text_tests {
         );
     }
 
-    /// A file replaced by a rename while it is read: Linux's filesystems
-    /// (tmpfs and btrfs among them) mark the replaced file changed as its
-    /// last link goes, so the read fails rather than say done over a text the
-    /// path no longer holds.
-    #[cfg(target_os = "linux")]
+    /// A file replaced by a rename while it is read reads whole: the handle
+    /// holds the replaced file, which has no link left at the end, so the
+    /// text it read to the end is a version the file held, though the last
+    /// link's going moved its change time.
+    #[cfg(unix)]
     #[test]
-    fn a_chunked_read_of_a_file_renamed_over_while_it_is_read_fails_on_linux() {
+    fn a_chunked_read_of_a_file_renamed_over_while_it_is_read_reads_the_replaced_file_whole() {
         let (streamed, done, failed) = read_changed_in_place(Changed::AfterFirstChunk, |file| {
             let fresh = file.with_file_name("fresh.md");
             std::fs::write(&fresh, "another text").unwrap();
             std::fs::rename(&fresh, file).unwrap();
         });
         assert_eq!(
-            (done, failed),
+            (streamed.as_str(), done, failed),
+            ("important text", true, false),
+            "(streamed, said done, failed) over a file renamed over mid-read"
+        );
+    }
+
+    /// A file written again in place with its time put back, whose name goes
+    /// while another name still holds it, is still linked at the end: its
+    /// change time decides, and the read fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_chunked_read_of_a_file_rewritten_while_another_name_holds_it_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        let file = root.path().join("note.md");
+        std::fs::write(&file, "important text").unwrap();
+        std::fs::hard_link(&file, root.path().join("other.md")).unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut rewrite = true;
+        let mut streamed = String::new();
+        let mut done = false;
+        let result = rooted.read_text_with_stat_chunked("note.md", 4, |event| {
+            match event {
+                TextReadEvent::Meta(_) => {}
+                TextReadEvent::Chunk(chunk) => {
+                    streamed.push_str(chunk);
+                    if std::mem::take(&mut rewrite) {
+                        use std::io::Write;
+                        let mut handle =
+                            std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                        handle.write_all(b"IMPORTANT TEXT").unwrap();
+                        handle
+                            .set_times(std::fs::FileTimes::new().set_modified(modified))
+                            .unwrap();
+                        std::fs::remove_file(&file).unwrap();
+                    }
+                }
+                TextReadEvent::Done => done = true,
+            }
+            true
+        });
+        let other = std::fs::metadata(root.path().join("other.md")).unwrap();
+        assert_eq!(
+            (other.len(), other.modified().unwrap()),
+            (14, modified),
+            "fixture: the rewrite kept the size and put the time back"
+        );
+        assert_eq!(
+            (done, result.is_err()),
             (false, true),
-            "(said done, failed) over a file renamed over mid-read; streamed {streamed:?}"
+            "(said done, failed) over a still-linked file rewritten in place; streamed \
+             {streamed:?}"
         );
     }
 
