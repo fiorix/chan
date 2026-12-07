@@ -83,9 +83,8 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
 import {
-  activeLayout,
-  allPaneTabs,
   liveFileTabById,
+  shownFileTabById,
   conflictDialog,
   dismissConflict,
   DOC_SAVE_SENTENCES,
@@ -479,16 +478,6 @@ type FlushWaiter = {
 
 const registry = new Map<string, DocSession>();
 
-/// The copy of tab `tabId` the app shows: the draft's while Hybrid Nav is up,
-/// the layout's otherwise, or null where neither holds it.
-function shownCopy(tabId: string): FileTab | null {
-  for (const node of Object.values(activeLayout().nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === tabId) return t;
-  }
-  return null;
-}
-
 /// The tabs whose text a session read and replaced on the draft's copy while
 /// Hybrid Nav was up, by tab id, since the session can end and leave the
 /// registry before the mode does. A tab whose base a session named on the
@@ -545,7 +534,7 @@ export class DocSession {
   /// the base the tab names) onto `tab`, which the commit carries onto the
   /// draft's copy.
   private get shownTab(): FileTab {
-    return shownCopy(this.tabId) ?? this.tab;
+    return shownFileTabById(this.tabId) ?? this.tab;
   }
 
   private status: DocSyncStatus = "connecting";

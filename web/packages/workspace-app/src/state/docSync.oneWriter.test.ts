@@ -8468,3 +8468,46 @@ describe("Save here's create only and a session that names the file", () => {
     });
   });
 });
+
+describe("Hybrid Nav over a tab whose session has ended, with text typed into the shown copy alone", () => {
+  /// The ways the writer's session ends in the mode: it stops for good and
+  /// stays registered, or it leaves the registry.
+  const ENDS: [name: string, end: (f: Fixture) => Promise<void>][] = [
+    ["the server's closed frame", async (f) => {
+      f.socket.inbound.push({ type: "closed", reason: "reset" });
+      await f.socket.drain();
+    }],
+    ["a release", async () => { releaseDocSession("writer", { immediate: true }); }],
+  ];
+  const KEYS = [["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const;
+  const CASES = ENDS.flatMap(([name, endSession]) => KEYS.map(([key, endMode]) => [name, key, endSession, endMode] as const));
+
+  test.each(CASES)("another program's write met as a disk conflict, then %s, Z typed and another writer's edit the writer no longer hears, then Overwrite disk and %s: the tab keeps Z past the base it descends from, and its save meets the server's text as the write conflict", async (_name, _key, endSession, endMode) => {
+    const f = await twoWindows();
+    enterPaneMode();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    await endSession(f);
+    append(f.view, "Z"); await micro();
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket); await f.observerSocket.drain();
+    const typed = { draft: drafted().content, layout: writer().content, owns: docSessionFor("writer")?.ownsSaves() ?? false,
+      conflicted: writer().diskConflicted };
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    resolveConfirm(true);
+    await overwriting;
+    await micro();
+    endMode();
+    handedTheShownCopy(f.view); await micro();
+    const ended = { tab: writer().content, editor: text(f.view), unsaved: isDirty(writer()) };
+    await save();
+    expect({ typed, ended, saved: met(f) }).toEqual({
+      typed: { draft: "helloZ", layout: "hello", owns: false, conflicted: true },
+      ended: { tab: "helloZ", editor: "helloZ", unsaved: true },
+      saved: { dialog: true, tab: "helloZ", unsaved: true, server: "hello!", disk: "hello!", writes: ["helloZ"] },
+    });
+  });
+});

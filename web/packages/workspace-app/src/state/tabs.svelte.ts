@@ -6955,6 +6955,19 @@ export function liveFileTabById(tabId: string): FileTab | null {
   return findFileTabById(tabId)?.tab ?? null;
 }
 
+/// The copy of tab `tabId` the app shows: the draft's while Hybrid Nav is up,
+/// the layout's otherwise, or null where neither holds it. The person reads
+/// and types into this copy, and while the mode is up the layout's copy keeps
+/// the text it held when the mode was entered, so a guard over the person's
+/// text reads it here.
+export function shownFileTabById(tabId: string): FileTab | null {
+  for (const node of Object.values(activeLayout().nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of allPaneTabs(node)) if (t.kind === "file" && t.id === tabId) return t;
+  }
+  return null;
+}
+
 /// Whose text a disk conflict's resolution kept: the disk's (a reload) or
 /// the server's own (an overwrite of the disk).
 export type ResolutionTook = "disk" | "server";
@@ -6987,9 +7000,13 @@ export type ResolvedText = {
 /// then keeps its text, the base it descends from and its marks, the status
 /// line says its text was not written, and its next save meets the server,
 /// settled now, as a write or a conflict. A drawing's tab, whose session
-/// takes no answer, does the same.
+/// takes no answer, does the same. The text past the base is the text the
+/// person sees: while Hybrid Nav is up that is the draft's copy, which the
+/// commit keeps and the cancel carries to the layout's only while the
+/// layout's copy still holds the text and base the draft's descends from.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
+  const seen = shownFileTabById(live.id) ?? live;
   live.diskConflicted = response.disk_conflicted ?? false;
   live.fsWritable = response.writable;
   live.error = null;
@@ -7003,7 +7020,7 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
   };
   if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
     if (took === "disk") live.openedEmpty = response.content.trim().length === 0;
-  } else if (took === "disk" || live.content === live.saved || live.content === response.content) {
+  } else if (took === "disk" || seen.content === live.saved || seen.content === response.content) {
     live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content.trim().length === 0;
