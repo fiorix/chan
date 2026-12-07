@@ -248,6 +248,8 @@ pub struct DocSession {
     #[cfg(test)]
     off_lock_probe: std::sync::Mutex<Option<OffLockProbe>>,
     #[cfg(test)]
+    off_lock_gate: Mutex<Option<StoreGate>>,
+    #[cfg(test)]
     record_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     write_gate: Mutex<Option<RecordGate>>,
@@ -973,6 +975,8 @@ impl DocSession {
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
+            off_lock_gate: Mutex::new(None),
+            #[cfg(test)]
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
@@ -1276,6 +1280,8 @@ impl DocSession {
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
+            off_lock_gate: Mutex::new(None),
+            #[cfg(test)]
             record_gate: Mutex::new(None),
             #[cfg(test)]
             write_gate: Mutex::new(None),
@@ -1476,6 +1482,16 @@ impl DocSession {
     /// Hold this session's next write of its file inside the blocking job
     /// that does it, once the file holds the text and before the session
     /// takes in what the write left; the job says when it has ended.
+    /// Hold the next off-lock job that owns this session's io lock (a disk
+    /// fold's or a reload's diff) at a gate inside it, before its work.
+    #[cfg(test)]
+    pub(crate) fn test_hold_in_next_off_lock_job(&self, gate: StoreGate) {
+        *self
+            .off_lock_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_hold_in_next_write(&self, gate: StoreGate) {
         *self
@@ -1858,30 +1874,87 @@ impl DocSession {
         changes.map(|changes| Prepared { version, changes })
     }
 
+    /// [`Self::diff_off_lock`] for a reload, whose caller holds `io_lock`:
+    /// its job owns the guard `io` while it runs and answers it back.
+    async fn diff_off_lock_held(
+        &self,
+        version: u64,
+        authority: String,
+        new: String,
+        io: IoGuard,
+    ) -> (Option<Prepared>, IoGuard) {
+        let (changes, io) = self
+            .off_lock_held(io, move || {
+                synthetic_changes(&authority, &new, DISK_CLIENT, DiffBudget::OffLock)
+            })
+            .await;
+        #[cfg(test)]
+        self.run_off_lock_probe();
+        (changes.map(|changes| Prepared { version, changes }), io)
+    }
+
     /// Plan a disk fold on a blocking thread from the session as `key`,
-    /// `authority` and `dirty_baseline` saw it. None when the blocking task
-    /// failed.
+    /// `authority` and `dirty_baseline` saw it, its job owning the caller's
+    /// `io_lock` guard `io` while it runs and answering it back. None when
+    /// the blocking task failed.
     async fn fold_off_lock(
         &self,
         key: FoldKey,
         authority: String,
         dirty_baseline: Option<String>,
         disk: String,
-    ) -> Option<PreparedFold> {
-        let fold = tokio::task::spawn_blocking(move || {
-            plan_disk_fold(
-                &authority,
-                &disk,
-                dirty_baseline.as_deref(),
-                DiffBudget::OffLock,
-                DiffBudget::OffLock,
-            )
-        })
-        .await
-        .ok();
+        io: IoGuard,
+    ) -> (Option<PreparedFold>, IoGuard) {
+        let (fold, io) = self
+            .off_lock_held(io, move || {
+                plan_disk_fold(
+                    &authority,
+                    &disk,
+                    dirty_baseline.as_deref(),
+                    DiffBudget::OffLock,
+                    DiffBudget::OffLock,
+                )
+            })
+            .await;
         #[cfg(test)]
         self.run_off_lock_probe();
-        fold.map(|fold| PreparedFold { key, fold })
+        (fold.map(|fold| PreparedFold { key, fold }), io)
+    }
+
+    /// Run `job` on the blocking pool with this session's `io_lock` guard
+    /// `io` owned by the job, as a flush's write job owns it, and answer the
+    /// guard back: the lock is held for as long as the job runs, whether or
+    /// not its caller is still there to wait for it. None when the job failed
+    /// (it panicked, or a stopping runtime cancelled it before it ran); the
+    /// guard went with it and is taken again.
+    async fn off_lock_held<T: Send + 'static>(
+        &self,
+        io: IoGuard,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> (Option<T>, IoGuard) {
+        #[cfg(test)]
+        let gate = self
+            .off_lock_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let ran = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                gate.hold();
+            }
+            let out = job();
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                gate.landed();
+            }
+            (out, io)
+        })
+        .await;
+        match ran {
+            Ok((out, io)) => (Some(out), io),
+            Err(_) => (None, self.lock_io().await),
+        }
     }
 
     #[cfg(test)]
@@ -2035,7 +2108,9 @@ impl DocSession {
     /// still merge, and the update's diff within the budget under it, past
     /// which the update is one span.
     ///
-    /// The caller holds `io_lock` throughout, every attempt included.
+    /// It takes the caller's `io_lock` guard `io` and answers it back, so the
+    /// lock is held throughout, every attempt included: each attempt's job
+    /// owns the guard while it runs off the state lock.
     ///
     /// `disk_verbatim` says whether `disk_text` is byte-for-byte what the file
     /// holds. The reconciler normalizes at the read, so only the reader knows;
@@ -2055,7 +2130,8 @@ impl DocSession {
         stat: &FileStat,
         disk_verbatim: bool,
         corroborated: bool,
-    ) {
+        mut io: IoGuard,
+    ) -> IoGuard {
         let disk_text = normalize_lf(disk_text);
         let mut prepared: Option<PreparedFold> = None;
         let mut attempts = 0;
@@ -2072,7 +2148,7 @@ impl DocSession {
                     ) {
                         st.session_state.observe_content(hash, stat.mtime_ns);
                     }
-                    return;
+                    return io;
                 }
                 let dirty_baseline = key.dirty.then_some(st.baseline.content.as_str());
                 let fold = match prepared.take() {
@@ -2089,16 +2165,34 @@ impl DocSession {
                 };
                 if let Some(fold) = fold {
                     self.commit_disk_fold(&mut st, disk_text, stat, disk_verbatim, fold);
-                    return;
+                    return io;
                 }
                 let dirty_baseline = dirty_baseline.map(str::to_owned);
                 (key, st.text.clone(), dirty_baseline)
             };
-            prepared = self
-                .fold_off_lock(key, authority, dirty_baseline, disk_text.clone())
+            let (next, back) = self
+                .fold_off_lock(key, authority, dirty_baseline, disk_text.clone(), io)
                 .await;
+            (prepared, io) = (next, back);
             attempts += 1;
         }
+    }
+
+    /// [`Self::merge_disk`] with this session's io lock taken first, as every
+    /// caller holds it, and let go after.
+    #[cfg(test)]
+    async fn merge_disk_now(
+        &self,
+        disk_text: String,
+        stat: &FileStat,
+        disk_verbatim: bool,
+        corroborated: bool,
+    ) {
+        let io = self.lock_io().await;
+        drop(
+            self.merge_disk(disk_text, stat, disk_verbatim, corroborated, io)
+                .await,
+        );
     }
 
     fn commit_disk_fold(
@@ -2186,8 +2280,8 @@ impl DocSession {
         workspace: &Arc<Workspace>,
         editors: &Freezes,
     ) -> Resolution {
-        let _io = self.io_lock.lock().await;
-        let resolution = self.reload_locked(workspace, editors).await;
+        let io = self.lock_io().await;
+        let (resolution, _io) = self.reload_locked(workspace, editors, io).await;
         if resolution == Resolution::Resolved {
             #[cfg(test)]
             self.wait_at_resolve_gate().await;
@@ -2198,17 +2292,19 @@ impl DocSession {
         resolution
     }
 
-    /// [`Self::reload_from_disk`] with `io_lock` held by the caller.
+    /// [`Self::reload_from_disk`] with the caller's `io_lock` guard `io`,
+    /// answered back.
     async fn reload_locked(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
-    ) -> Resolution {
+        mut io: IoGuard,
+    ) -> (Resolution, IoGuard) {
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
         let read = tokio::task::spawn_blocking(move || ws.read_text_with_stat(&path)).await;
         let Ok(read) = read else {
-            return Resolution::Failed;
+            return (Resolution::Failed, io);
         };
         let (disk_text, disk_stat) = match read {
             Ok(read) => read,
@@ -2224,15 +2320,15 @@ impl DocSession {
                 if exists {
                     // Present but unreadable (non-UTF-8, oversized):
                     // nothing safe to adopt.
-                    return Resolution::Failed;
+                    return (Resolution::Failed, io);
                 }
                 let mut st = self.lock_state();
                 if editors.held() {
-                    return Resolution::Frozen;
+                    return (Resolution::Frozen, io);
                 }
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
-                    return Resolution::Closed;
+                    return (Resolution::Closed, io);
                 }
                 let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
                 st.flushed_mtime_ns = None;
@@ -2246,7 +2342,7 @@ impl DocSession {
                     st.fan(&frame);
                 }
                 st.fan(&serialize(&ServerFrame::Removed));
-                return Resolution::Resolved;
+                return (Resolution::Resolved, io);
             }
         };
         let disk_verbatim = !disk_text.contains('\r');
@@ -2261,15 +2357,15 @@ impl DocSession {
             let (version, authority) = {
                 let mut st = self.lock_state();
                 if editors.held() {
-                    return Resolution::Frozen;
+                    return (Resolution::Frozen, io);
                 }
                 // A close took this session: it takes and writes nothing.
                 if self.closed.load(Ordering::SeqCst) {
-                    return Resolution::Closed;
+                    return (Resolution::Closed, io);
                 }
                 if disk_text == st.text {
                     self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
-                    return Resolution::Resolved;
+                    return (Resolution::Resolved, io);
                 }
                 let changes = match prepared.take() {
                     Some(prepared) if prepared.version == st.version => Some(prepared.changes),
@@ -2289,13 +2385,14 @@ impl DocSession {
                         disk_verbatim,
                         Some(changes),
                     );
-                    return Resolution::Resolved;
+                    return (Resolution::Resolved, io);
                 }
                 (st.version, st.text.clone())
             };
-            prepared = self
-                .diff_off_lock(version, authority, disk_text.clone(), DISK_CLIENT)
+            let (next, back) = self
+                .diff_off_lock_held(version, authority, disk_text.clone(), io)
                 .await;
+            (prepared, io) = (next, back);
             attempts += 1;
         }
     }
@@ -4019,7 +4116,7 @@ async fn flush_session_locked(
                 // (`scene_sessions` has no such hole: its echo guard
                 // already reads and compares the bytes.)
                 let force_read = current_mtime_ns == expected_mtime_ns;
-                reconcile_session_locked(session, workspace, force_read).await;
+                io = reconcile_session_locked(session, workspace, force_read, io).await;
                 if session.lock_state().session_state.has_observation() {
                     return (false, io);
                 }
@@ -4048,8 +4145,8 @@ async fn flush_session_locked(
 /// corroborates. Unreadable content (non-UTF-8, oversized) enters a
 /// retained conflict instead of risking authority loss.
 pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
-    let _io = session.io_lock.lock().await;
-    reconcile_session_locked(session, workspace, false).await;
+    let io = session.lock_io().await;
+    let _io = reconcile_session_locked(session, workspace, false, io).await;
     if let Err(error) = session.persist_record(workspace).await {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
@@ -4063,9 +4160,10 @@ async fn reconcile_session_locked(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     force_read: bool,
-) {
+    io: IoGuard,
+) -> IoGuard {
     if session.closed.load(Ordering::Relaxed) {
-        return;
+        return io;
     }
     let ws = Arc::clone(workspace);
     let stat_path = session.path.clone();
@@ -4088,7 +4186,7 @@ async fn reconcile_session_locked(
                     st.session_state.clear_observation();
                 }
                 st.session_state.clear_conflict_observation();
-                return;
+                return io;
             }
             // Absence must corroborate: a non-atomic replace (FUSE
             // rename as delete + create) vanishes the path for real
@@ -4116,7 +4214,7 @@ async fn reconcile_session_locked(
                 } else if !same {
                     st.session_state.observe_conflict_content(marker, None);
                 }
-                return;
+                return io;
             }
             match st.session_state.removal_observation() {
                 Some(first) if first.elapsed() >= CORROBORATE_AFTER => {
@@ -4126,9 +4224,9 @@ async fn reconcile_session_locked(
                 Some(_) => {}
                 None => st.session_state.observe_removal(),
             }
-            return;
+            return io;
         }
-        Err(_) => return,
+        Err(_) => return io,
     };
     {
         let mut st = session.lock_state();
@@ -4150,7 +4248,7 @@ async fn reconcile_session_locked(
             && stat.mtime_ns == st.flushed_mtime_ns
             && st.session_state.content_observation().is_none()
         {
-            return;
+            return io;
         }
     }
     let ws = Arc::clone(workspace);
@@ -4165,7 +4263,7 @@ async fn reconcile_session_locked(
                     // unreadable read must not clobber a good disk side
                     // (and the size/mtime-stamped marker would churn a
                     // fresh conflict id per failing read).
-                    return;
+                    return io;
                 }
                 tracing::warn!(
                     error = %e,
@@ -4182,9 +4280,9 @@ async fn reconcile_session_locked(
                     stat.mtime_ns,
                     String::new(),
                 );
-                return;
+                return io;
             }
-            Err(_) => return,
+            Err(_) => return io,
         };
     let disk_verbatim = !disk_text.contains('\r');
     let disk_text = normalize_lf(disk_text);
@@ -4196,7 +4294,7 @@ async fn reconcile_session_locked(
         let mut st = session.lock_state();
         if matches!(st.session_state, SessionState::Conflicted(_)) {
             reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash, disk_verbatim);
-            return;
+            return io;
         }
         // A file back at a removed session's path is the person's (Save here,
         // a checkout), even when it holds the bytes of the session's last
@@ -4219,7 +4317,7 @@ async fn reconcile_session_locked(
             ) {
                 st.session_state.observe_content(hash, disk_stat.mtime_ns);
             }
-            return;
+            return io;
         }
         if disk_text == st.text {
             // Equal content: merge_disk's silent-adopt branch.
@@ -4250,7 +4348,7 @@ async fn reconcile_session_locked(
                 );
                 st.session_state.observe_content(hash, disk_stat.mtime_ns);
             }
-            return;
+            return io;
         }
         if dirty || disk_text.is_empty() {
             // Divergent content into a dirty session (or a stable
@@ -4275,15 +4373,15 @@ async fn reconcile_session_locked(
             if !same_observation {
                 st.session_state.observe_content(hash, disk_stat.mtime_ns);
             }
-            return;
+            return io;
         }
         // Clean session, non-empty divergent content: an ordinary external
         // edit; fold it in immediately.
         false
     };
     session
-        .merge_disk(disk_text, &disk_stat, disk_verbatim, corroborated)
-        .await;
+        .merge_disk(disk_text, &disk_stat, disk_verbatim, corroborated, io)
+        .await
 }
 
 /// A conflicted session's reconcile: authority, baseline, and flushing
@@ -5614,7 +5712,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk(disk, &stat, true, true),
+            ha.session().merge_disk_now(disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -5679,7 +5777,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk(disk, &stat, true, true),
+            ha.session().merge_disk_now(disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -6017,7 +6115,7 @@ mod tests {
         fx.external_write("a.md", &disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk(disk.clone(), &stat, true, true)
+            .merge_disk_now(disk.clone(), &stat, true, true)
             .await;
         let st = ha.session().lock_state();
         let SessionState::Conflicted(conflict) = &st.session_state else {
@@ -6077,7 +6175,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk(disk.to_string(), &stat, true, true)
+            .merge_disk_now(disk.to_string(), &stat, true, true)
             .await;
 
         assert_eq!(
@@ -6151,7 +6249,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk(disk.to_string(), &stat, true, true)
+            .merge_disk_now(disk.to_string(), &stat, true, true)
             .await;
         {
             let st = ha.session().lock_state();
@@ -6201,7 +6299,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk(disk.to_string(), &stat, true, true)
+            .merge_disk_now(disk.to_string(), &stat, true, true)
             .await;
         assert!(matches!(
             ha.session().lock_state().session_state,
@@ -6453,7 +6551,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk(disk.to_string(), &stat, true, true)
+            .merge_disk_now(disk.to_string(), &stat, true, true)
             .await;
         drain(&mut rx); // the conflict announcement
 
@@ -7845,7 +7943,7 @@ mod tests {
         fx.external_write("a.md", "alpha disk\nbeta\n");
         let stat = fx.workspace.stat("a.md").unwrap();
         session
-            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
             .await;
         session.persist_record(&fx.workspace).await.unwrap();
         assert!(
@@ -7928,7 +8026,7 @@ mod tests {
                 fx.external_write("a.md", "alpha disk\nbeta\n");
                 let stat = fx.workspace.stat("a.md").unwrap();
                 session
-                    .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+                    .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
                     .await;
             }
             session.persist_record(&fx.workspace).await.unwrap();
@@ -8036,7 +8134,7 @@ mod tests {
         fx.external_write("a.md", "alpha disk\nbeta\n");
         let stat = fx.workspace.stat("a.md").unwrap();
         session
-            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
             .await;
         session.persist_record(&fx.workspace).await.unwrap();
         drop(handle);
@@ -8104,7 +8202,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
             .await;
         let session = Arc::clone(handle.session());
         drop(handle);
@@ -8142,7 +8240,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
             .await;
         let session = Arc::clone(handle.session());
         drop(handle);
@@ -8290,7 +8388,7 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
             .await;
         assert!(
             handle.session().conflict_baseline().is_some(),
@@ -8655,6 +8753,68 @@ mod tests {
             ),
             "(the io lock held by the write's job once its caller was gone, (dirty, token is the \
              file's, baseline) after the dropped flush, the text, the file)"
+        );
+    }
+
+    /// A disk fold's and a reload's diff off the state lock run on the
+    /// blocking pool with the session's io lock owned by their job, as a
+    /// flush's write is: a caller gone while the job runs (a reconciler or a
+    /// request's task aborted) leaves the lock held until the job ends, and
+    /// the session as it was, since only the caller commits what the job
+    /// planned. The next fold then takes the file's text as any fold does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_off_lock_diff_whose_caller_is_dropped_keeps_the_io_lock_until_its_job_ends() {
+        let mut seen = Vec::new();
+        for reload in [false, true] {
+            let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            let session = Arc::clone(ha.session());
+            fx.external_write("a.md", "one\nTWO\nthree\n");
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_off_lock_job(gate);
+            let diffing = {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                tokio::spawn(async move {
+                    if reload {
+                        session
+                            .reload_from_disk(&workspace, &Freezes::default())
+                            .await;
+                    } else {
+                        reconcile_session(&session, &workspace).await;
+                    }
+                })
+            };
+            assert!(held.entered(), "fixture: the diff's job reached its gate");
+            diffing.abort();
+            let _ = diffing.await;
+            let held_by_the_job = session.io_lock.try_lock().is_err();
+            let text_meanwhile = session.authority_view().0;
+            assert!(held.release_and_end(), "the diff's job ended");
+            let let_go = io_free(&session.io_lock).await;
+            reconcile_session(&session, &fx.workspace).await;
+            seen.push((
+                reload,
+                held_by_the_job,
+                text_meanwhile,
+                let_go,
+                session.authority_view().0,
+            ));
+        }
+        let after = |reload| {
+            (
+                reload,
+                true,
+                "one\ntwo\nthree\n".to_string(),
+                true,
+                "one\nTWO\nthree\n".to_string(),
+            )
+        };
+        assert_eq!(
+            seen,
+            vec![after(false), after(true)],
+            "(a reload, the io lock held by the diff's job once its caller was gone, the text \
+             then, the lock let go once the job ended, the text after the next fold)"
         );
     }
 
