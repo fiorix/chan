@@ -3218,7 +3218,8 @@ describe("dirty consumers", () => {
   });
 
   test("empty-file discard on close releases the doc session BEFORE the remove", async () => {
-    const tab = fileTab({ content: "", saved: "x", openedEmpty: true });
+    // A tab that never held text: opened empty, clean and empty still.
+    const tab = fileTab({ content: "", saved: "", openedEmpty: true });
     const pane = resetLayout([tab]);
     const t = readTab(tab.id)!;
     const session = acquireDocSession(t);
