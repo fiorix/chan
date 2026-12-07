@@ -2710,7 +2710,7 @@ describe("save funnel", () => {
     expect(write.mock.calls[1]?.[1]).toBe("helloX");
   });
 
-  test("closing a tab after a hold-withheld save drops the hold-only claim from the closed-tab record on reopen, while keeping a real unresolved push", async () => {
+  test("closing a tab after a hold-withheld save while its redial is unanswered keeps the hold's claim in the closed-tab record on reopen, and the reopened tab's next session ends it with nothing asked; a real unresolved push survives too", async () => {
     vi.useFakeTimers();
     const tab = fileTab({ id: "hold-reopen", content: "hello", saved: "hello" });
     const pane = resetLayout([tab]);
@@ -2742,15 +2742,19 @@ describe("save funnel", () => {
     cleanup();
     expect(readTab(t.id)).toBeUndefined();
 
+    // What the server did after the socket was lost is not known: the tab
+    // reopens unsaved, and says why.
     expect(reopenClosedTab()).toBe(true);
     const reopened = readTab(t.id)!;
     expect(reopened).toBeDefined();
     expect(reopened.unresolvedLivePush ?? false).toBe(false);
-    expect(reopened.unresolvedLiveSave ?? false).toBe(false);
-    expect(reopened.saveError).toBeNull();
-    expect(isDirty(reopened)).toBe(false);
+    expect(reopened.unresolvedLiveSave ?? false).toBe(true);
+    expect(reopened.saveError).toBe(DOC_SAVE_SENTENCES.stoppedUnwritten);
+    expect(isDirty(reopened)).toBe(true);
 
-    // Attaching a new session with a changed authority adopts quietly without prompting.
+    // Attaching a new session with a changed authority adopts quietly without
+    // prompting: the server had said it wrote the tab's text before the
+    // socket was lost. Its clean snapshot ends the mark.
     const nextSession = acquireDocSession(reopened)!;
     const mounted2 = mountEditor(reopened, nextSession);
     await flushMicro();
@@ -2761,6 +2765,9 @@ describe("save funnel", () => {
     await flushMicro();
     expect(conflictDialog.open).toBe(false);
     expect(mounted2.view.state.doc.toString()).toBe("hello!");
+    expect({ mark: reopened.unresolvedLiveSave ?? false, line: reopened.saveError ?? null, dirty: isDirty(reopened) }).toEqual({
+      mark: false, line: null, dirty: false,
+    });
     mounted2.cleanup();
     resetDocSyncForTests();
     clearRecentlyClosedTabsForTest();
@@ -2789,7 +2796,7 @@ describe("save funnel", () => {
     expect(reopenedReal.unresolvedLivePush).toBe(true);
   });
 
-  test("forced pane close detaches the live session before recording the closed tab so a hold-only claim is dropped on reopen", async () => {
+  test("forced pane close detaches the live session before recording the closed tab, so the record carries what its end left: a hold's claim while the redial is unanswered stays on reopen", async () => {
     vi.useFakeTimers();
     const tab = fileTab({ id: "pane-hold-reopen", content: "hello", saved: "hello" });
     const pane = resetLayout([tab]);
@@ -2819,8 +2826,8 @@ describe("save funnel", () => {
     expect(reopenClosedTab()).toBe(true);
     const reopened = readTab(t.id)!;
     expect(reopened.unresolvedLivePush ?? false).toBe(false);
-    expect(reopened.unresolvedLiveSave ?? false).toBe(false);
-    expect(reopened.saveError).toBeNull();
+    expect(reopened.unresolvedLiveSave ?? false).toBe(true);
+    expect(reopened.saveError).toBe(DOC_SAVE_SENTENCES.stoppedUnwritten);
   });
 
   test("forced close with a push in flight records the unresolved claim until a reopened session's first snapshot reconciles and clears the reason", async () => {

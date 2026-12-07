@@ -424,10 +424,6 @@ const PUSH_REFUSAL_REASONS = new Set([
   "resetting",
 ]);
 
-/// The frames a resume's answer is made of. A refusal of the attach, or a
-/// `closed` frame, is no answer, and says nothing of the server's text.
-const RESUME_ANSWER_FRAMES: ReadonlySet<string> = new Set(["updates", "cursor", "conflict", "flush"]);
-
 export type PeerCursor = {
   w: string;
   anchor: number;
@@ -496,9 +492,20 @@ function shownCopy(tabId: string): FileTab | null {
 /// layout's copy in the mode, for the draft's text, maps to the text the
 /// layout's copy held at the last such naming: that copy then holds a base
 /// its own text may not descend from, and while it still holds that text no
-/// other writer replaced its text and base since. A tab whose session ended
-/// in the mode with no base named there maps to null.
+/// other writer replaced its text and base since. A resolution answered in
+/// the mode is recorded as such a naming, with the text it gave both copies.
+/// A tab whose session ended in the mode with no base named there maps to
+/// null.
 const carriedAtPaneModeEnd = new Map<string, string | null>();
+
+/// The text a session's last word from the server said was written, by tab
+/// id, where the session ended with that word out of date (a socket lost
+/// since, and no answer come whole). The tab's unsaved mark stays at that
+/// end, since the server may have met a conflict or failed a write since,
+/// but over this text the mark holds no doubt the server's next word cannot
+/// settle: the next session of the tab reads its saved text as written as of
+/// that word, and its first snapshot asks nothing a clean tab's would not.
+const writtenBeforeLoss = new Map<string, string>();
 
 let nextSessionToken = 0;
 
@@ -653,13 +660,20 @@ export class DocSession {
   /// later in the socket's life answer no resume and promote nothing.
   private initialConflict = false;
   private resumedAnswerOpen = false;
-  /// A resume's answer has begun and no answer has come whole since (its
-  /// closing flush, or a snapshot): the frames that say whether the server
-  /// holds text unwritten (a conflict with the disk, its dirty flag) are
-  /// still on their way, so what the session heard before the socket was
-  /// lost does not say it. An answer cut off with its socket leaves it up
-  /// across the redial.
-  private resumeAnswerArriving = false;
+  /// The server's last word this session heard may be out of date: a socket
+  /// was lost, or a dial replaced one, and no answer has come whole on a
+  /// socket since (a snapshot, or a resume's closing flush). While no socket
+  /// hears the server, a conflict with the disk, a write of the file or a
+  /// failed write can happen there, so what the session heard before says
+  /// nothing of what the server holds now. Every resume's dial sets it, so
+  /// it stands from a resume's first frame to its closing flush, and across
+  /// a redial when an answer is cut off with its socket. A silence the
+  /// session gives up on (`answerTimedOut`) closes its socket, so it sets it
+  /// too. A session's own end does not set it: that end judges from the word
+  /// it has just heard.
+  private lastWordOutdated = false;
+  /// Whether this session has ended: stopped for good, or released.
+  private ended = false;
   /// A discarded packet can still land until the authority leaves its base version.
   private discardedVersion: number | null = null;
   /// The session forgot a batch the server never took (answered stale, or
@@ -680,9 +694,13 @@ export class DocSession {
     // written (a held save, a write error the server reported) stays on the
     // tab: this session's first snapshot is judged against it, and it ends
     // as any mark does, where the text is known written. The write error it
-    // was held for comes with it, and ends the same way.
+    // was held for comes with it, and ends the same way. A mark left over a
+    // saved text the earlier session's last word said was written, kept only
+    // because a socket was lost since, holds no doubt about that text.
     const t = this.tab;
-    if (t.unresolvedLiveSave === true && t.unresolvedLivePush !== true) {
+    const written = writtenBeforeLoss.get(this.tabId);
+    writtenBeforeLoss.delete(this.tabId);
+    if (t.unresolvedLiveSave === true && t.unresolvedLivePush !== true && written !== lf(t.saved)) {
       this.savedTextInDoubt = true;
       if (t.saveError?.startsWith(WRITE_ERROR_PREFIX)) this.flushError = t.saveError;
     }
@@ -932,26 +950,33 @@ export class DocSession {
   /// Whether the tab's text is known written, as far as this session has
   /// heard. This is the one test by which the session ends the tab's
   /// unsaved mark, at a flush, at a snapshot, at a choice and at its own
-  /// end: the server's last word says its text is written (nothing held
-  /// unwritten, no write error, no conflict with the disk, no silence
-  /// since, no answer heard only in part) and that text is the text the tab
-  /// shows, so nothing typed since is unconfirmed; no push is in doubt, no
-  /// choice is open, and the saved text did not come to this session in
-  /// doubt. The text shown is the editor's where collab is installed on one,
-  /// and otherwise the text of the copy the person sees (`shownTab`), which
-  /// under Hybrid Nav is the draft's and not the layout's. Before the
-  /// session's first snapshot the server has said nothing of its own, so
-  /// nothing is known written: the tab's saved text is what the files route
-  /// or an earlier session left there, which may be text the server took and
-  /// has not written. A save is answered `flushed` only where this holds.
+  /// end: the server's last word says the text the tab shows is written
+  /// (`lastWordSaysWritten`), and that word is not out of date: no socket
+  /// was lost or replaced since without an answer that came whole on
+  /// another. A save is answered `flushed` only where this holds.
   private textKnownWritten(): boolean {
+    return !this.lastWordOutdated && this.lastWordSaysWritten();
+  }
+
+  /// Whether the server's last word this session heard says the text the
+  /// tab shows is written: nothing held unwritten, no write error, no
+  /// conflict with the disk, no stale answer whose update is still on its
+  /// way, and the server's text is the text the tab shows,
+  /// so nothing typed since is unconfirmed; no push is in doubt, no choice is
+  /// open, and the saved text did not come to this session in doubt. The
+  /// text shown is the editor's where collab is installed on one, and
+  /// otherwise the text of the copy the person sees (`shownTab`), which under
+  /// Hybrid Nav is the draft's and not the layout's. Before the session's
+  /// first snapshot the server has said nothing of its own, so nothing is
+  /// written as far as it says: the tab's saved text is what the files route
+  /// or an earlier session left there, which may be text the server took and
+  /// has not written.
+  private lastWordSaysWritten(): boolean {
     if (!this.haveSnapshot) return false;
     if (this.savedTextInDoubt || this.firstAttachChoice) return false;
     if (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true) return false;
-    if (this.serverDirty || this.flushError !== null || this.shadowConflicted || this.answerTimedOut) return false;
-    // A stale answer named a version not heard yet, or a resume's answer
-    // has begun and not ended: the server's last word is still on its way.
-    if (this.staleLatch !== null || this.resumeAnswerArriving) return false;
+    if (this.serverDirty || this.flushError !== null || this.shadowConflicted) return false;
+    if (this.staleLatch !== null) return false;
     const shown = this.view && this.collabInstalled ? this.view.state.doc.toString() : lf(this.shownTab.content);
     return shown === this.shadowText.toString();
   }
@@ -972,12 +997,16 @@ export class DocSession {
   /// text is not known written the tab reads unsaved until that path's
   /// save is accepted. A reason on the save line (a write error, a disk
   /// conflict) stands; `settleSaveLineAtEnd` says why for a line that
-  /// named the live channel or said nothing.
+  /// named the live channel or said nothing. Where the last word said the
+  /// text was written and only a socket lost since leaves it out of date,
+  /// that text is recorded for the tab's next session (`writtenBeforeLoss`).
   private settleMarkAtEnd(): void {
+    writtenBeforeLoss.delete(this.tabId);
     if (this.textKnownWritten()) {
       if (this.tab.unresolvedLiveSave === true) endUnsavedMark(this.tab, "written");
       return;
     }
+    if (this.lastWordSaysWritten()) writtenBeforeLoss.set(this.tabId, this.shadowText.toString());
     if (this.flushWaiters.length > 0) {
       withholdLiveSave(this.tab, this.tab.saveError ?? DOC_SAVE_SENTENCES.stoppedUnwritten);
     }
@@ -1045,7 +1074,11 @@ export class DocSession {
   /// good, a CRLF document, a server without the route) or a release (a
   /// `removed` frame ends the session through the release its missing file
   /// makes). The unsaved mark is settled first, while the session still
-  /// knows of an open choice and of a push in doubt; then the choice ends
+  /// knows of an open choice and of a push in doubt, and at the first end
+  /// only: a later one (a release after a stop) has heard nothing since,
+  /// while the classic path that owns the tab's saves from the first end may
+  /// have learned what the session's last word does not say, as a write
+  /// refused over a file another program changed. Then the choice ends
   /// and the socket is closed, so nothing the server sends on it afterwards
   /// reaches the editor, a push's answer included, and nothing more is sent
   /// on it. A batch the shadow has already answered is not in doubt, and is
@@ -1072,7 +1105,8 @@ export class DocSession {
   private endSession(): void {
     if (this.shownTab !== this.tab && !carriedAtPaneModeEnd.has(this.tabId)) carriedAtPaneModeEnd.set(this.tabId, null);
     const standing = this.standingReason();
-    this.settleMarkAtEnd();
+    if (!this.ended) this.settleMarkAtEnd();
+    this.ended = true;
     this.endFirstAttachChoice();
     this.closeSocket();
     // An editor still bound takes nothing more from this session: a change
@@ -1817,6 +1851,8 @@ export class DocSession {
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
     this.staleLatch = null;
     this.closeSocket();
+    // A new socket's answer is what says what the server holds now.
+    this.lastWordOutdated = true;
     this.sawFrameOnSocket = false;
     this.needsSnapshot ||= fresh;
     if (this.batchAnsweredByShadow()) {
@@ -1993,6 +2029,7 @@ export class DocSession {
     const dialTimedOut = this.attachDialTimedOut;
     this.attachDialTimedOut = false;
     this.ws = null;
+    this.lastWordOutdated = true;
     this.clearPushInFlight("unresolved");
     this.staleLatch = null;
     if (this.closedByUs || this.retryStopped) return;
@@ -2062,10 +2099,6 @@ export class DocSession {
       this.hardResync();
       return;
     }
-    // A resume's answer is the catch-up, the carets, then conflict and
-    // flush, sent together before anything else on the socket; its first
-    // frame is the catch-up where there is one.
-    if (this.resumedAnswerOpen && RESUME_ANSWER_FRAMES.has(f.type)) this.resumeAnswerArriving = true;
     if (this.judgment !== null && this.judgeFrame(f)) return;
     if (f.type === "conflict" && this.resumedAnswerOpen) this.initialConflict = true;
     // A resume's answer ends with conflict then flush. It is also the
@@ -2084,11 +2117,12 @@ export class DocSession {
         this.endAnswerTimeout();
         this.promoteIfChannelUp();
       }
-      // The answer is whole once this frame's own word on what the server
-      // holds unwritten is read, below: a save the promotion checked meanwhile
-      // waits for that.
+      // A resume's answer is the catch-up, the carets, then conflict and
+      // flush, sent together before anything else on the socket. It is whole
+      // once this frame's own word on what the server holds unwritten is
+      // read, below: a save the promotion checked meanwhile waits for that.
       this.resumedAnswerOpen = false;
-      this.resumeAnswerArriving = false;
+      this.lastWordOutdated = false;
     }
     switch (f.type) {
       case "snapshot":
@@ -2419,7 +2453,7 @@ export class DocSession {
     this.awaitingInitialSnapshot = false;
     this.awaitingAnswer = false;
     this.resumedAnswerOpen = false;
-    this.resumeAnswerArriving = false;
+    this.lastWordOutdated = false;
     this.answerTimedOut = false;
     this.needsSnapshot = false;
     this.clearAttachTimer();
@@ -2524,8 +2558,9 @@ export class DocSession {
   /// held for the text that goes is void, in every state: its shadow is
   /// of a document the server has just replaced, a choice between two
   /// texts has neither left, and what it kept of the old buffer (why a
-  /// choice was held, a batch sent from it or its fence, a hold or a
-  /// write error over it) must not be held against the text the tab takes. So the session
+  /// choice was held, a batch sent from it, a hold or a write error over
+  /// it) must not be held against the text the tab takes, except the doubt
+  /// over a push that can still land and write its text to the file. So the session
   /// gives all of that up and lets go of the editor before the
   /// replacement, which would otherwise be an edit of this tab's to push
   /// over the text the server took from the disk, and takes a snapshot
@@ -2543,15 +2578,24 @@ export class DocSession {
     // Nothing held for the buffer the person gave up takes part in the
     // judgment of the next snapshot, or of the next session's: not the
     // reasons a choice was held open for, not a batch sent from that
-    // buffer or the fence over one given up before, not doubt over its
-    // text (doubt that came with the tab included) or a write error. The
-    // reload moves the document's version only where the disk's text
-    // differs, so a batch still on its way can land afterwards: it then
-    // reaches this tab as the server's text, like any other writer's edit.
+    // buffer, not doubt over its text (doubt that came with the tab
+    // included) or a write error. A push that can still land is another
+    // matter: the reload moves the document's version only where the disk's
+    // text differs from the server's, so a push the shadow has not answered,
+    // or one given up before whose fence stands, can land after it and
+    // write its text to the file. Its doubt stays, as a fence at the version
+    // it can land at, and holds the classic save past this session's end,
+    // until the server's version leaves that one: the resolve route's
+    // answer, the next snapshot or an update. Landed, it reaches this tab as
+    // the server's text, like any other writer's edit.
+    const batch = this.batch;
+    const landable = this.discardedVersion !== null
+      ? { version: this.discardedVersion, epoch: this.shadowEpoch }
+      : batch !== null && !this.batchAnsweredByShadow() ? { version: batch.baseVersion, epoch: batch.baseEpoch } : null;
     this.firstAttachMustHold = false;
     this.firstAttachUnknownPush = false;
     this.choiceReason = "first_attach";
-    this.discardedVersion = null;
+    this.discardedVersion = landable?.version ?? null;
     this.batch = null;
     this.clearPushInFlight("settled");
     // The buffer that held edits no push carried goes, and so does the base
@@ -2575,9 +2619,28 @@ export class DocSession {
       // The resolution wrote the layout's copy. Under Hybrid Nav the person
       // sees, and the snapshot is judged from, the draft's, which would
       // otherwise keep the buffer the person gave up; with collab off, its
-      // editor follows the chosen text and sends nothing.
+      // editor follows the chosen text and sends nothing. The layout's copy
+      // now holds that text with its own base, and the draft's text is that
+      // text: the end of the mode carries from there, as from a naming.
       const shown = this.shownTab;
-      if (shown !== this.tab && shown.content !== this.tab.content) shown.content = this.tab.content;
+      if (shown !== this.tab) {
+        if (shown.content !== this.tab.content) shown.content = this.tab.content;
+        carriedAtPaneModeEnd.set(this.tabId, this.tab.content);
+      }
+      // The answer names the version the reload left the server at. Another
+      // object, or a version past the one the push can land at, says it
+      // cannot land there any more.
+      if (landable !== null && this.discardedVersion === landable.version) {
+        const version = this.tab.authorityVersion ?? null;
+        if (versionLineage(landable.epoch, this.tab.authorityEpoch) === "other" ||
+            (version !== null && version !== landable.version)) {
+          this.discardedVersion = null;
+          if (!this.batch && !this.pushInFlight) {
+            this.pushOutcomeUnresolved = false;
+            this.tab.unresolvedLivePush = false;
+          }
+        }
+      }
       this.firstAttachBase = lf(this.tab.saved);
       this.hardResync();
     });
@@ -2904,11 +2967,11 @@ export class DocSession {
     }
     // Flushed ends the unsaved mark as a text known written, so it is
     // answered only by the one test of that: a push still in doubt, with no
-    // editor bound to count it, waits for its answer. A resume is answered
-    // only at its closing flush, which says what the server holds now: a
-    // socket that opened, or the answer's first frame, says nothing of a
-    // conflict or a write since the last socket was lost.
-    if (this.resumedAnswerOpen || !this.textKnownWritten()) return;
+    // editor bound to count it, waits for its answer, and a save across a
+    // lost socket waits for the answer to come whole, which says what the
+    // server holds now: a socket that opened, or the answer's first frame,
+    // says nothing of a conflict or a write since the last socket was lost.
+    if (!this.textKnownWritten()) return;
     this.settleFlushWaiters("flushed");
   }
 
@@ -3019,6 +3082,7 @@ export function docSyncRosterChanged(): void {
 export function resetDocSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
+  writtenBeforeLoss.clear();
   serverSupportsDocSync = null;
 }
 

@@ -31,8 +31,8 @@ import {
 import {
   activeLayout, cancelPaneMode, clearRecentlyClosedTabsForTest, closeTab, commitPaneMode, conflictDialog,
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
-  liveFileTabById, overwriteConflictedTab, registerPendingEditFlush, rekeyTabsForRename, saveTab, scheduleAutosave, type FileTab,
-  type Tab,
+  liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, registerPendingEditFlush, rekeyTabsForRename, saveTab,
+  scheduleAutosave, type FileTab, type Tab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import * as notifications from "./notify.svelte";
@@ -106,6 +106,15 @@ class Authority {
   conflicted = false;
   /// Why the session's writes to disk fail, while they do.
   failing: string | null = null;
+  /// The writes that failed in a row. The server says why from the second
+  /// one on and says nothing of the first; a write that lands, or a reload
+  /// from the disk, starts the count again.
+  failures = 0;
+  /// Whether the first failure in a row is said too. A test that sets
+  /// `failing` and runs the flusher once stands for the server's retries up
+  /// to the failure it says, so this is on unless a test turns it off to meet
+  /// the first failure as the server keeps it.
+  saysFirstFailure = true;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -218,9 +227,11 @@ class Authority {
   flush() {
     if (!this.unflushed() || this.conflicted) return;
     if (this.failing !== null) {
-      this.broadcast({ type: "flush", dirty: true, error: this.failing });
+      this.failures += 1;
+      if (this.saysFirstFailure || this.failures >= 2) this.broadcast({ type: "flush", dirty: true, error: this.failing });
       return;
     }
+    this.failures = 0;
     this.dirty = false;
     this.disk = this.text.toString();
     this.broadcast({ type: "flush", dirty: false, mtime_ns: this.touch(), size: this.disk.length });
@@ -316,12 +327,26 @@ class Authority {
       this.version += 1;
     }
     this.dirty = false;
+    this.failures = 0;
     if (this.conflicted) this.conflict(false);
     this.broadcast(changed ? { type: "flush", dirty: false, mtime_ns: this.mtimeNs, size: taken.length } : this.snapshot());
     for (const socket of this.attachments) await socket.drain();
     return { path: "notes/a.md", content: taken, mtime: Number(this.mtimeNs) / 1e9, mtime_ns: this.mtimeNs,
       authority_version: this.version,
       authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
+  }
+  /// The resolve route's "overwrite", as chan-server's `overwrite_conflict`
+  /// makes it: the conflict ends, the server writes its text over the disk's
+  /// and fans a snapshot to every attachment, and the answer carries that
+  /// text.
+  async resolveOverwrite() {
+    this.conflict(false);
+    this.dirty = true;
+    this.flush();
+    this.broadcast(this.snapshot());
+    for (const socket of this.attachments) await socket.drain();
+    return { path: "notes/a.md", content: this.text.toString(), mtime: Number(this.mtimeNs) / 1e9, mtime_ns: this.mtimeNs,
+      authority_version: this.version, authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
   }
   /// The resolve route's "reload" pressed by anyone over a file that holds
   /// the text the session holds: nothing changes, and chan-server fans a
@@ -1037,6 +1062,180 @@ describe("text the server holds unwritten, heard of in a resume's answer or at a
     });
     converged(f, "hello");
   });
+
+  test("a disk conflict heard as it began, then ended by another window's Overwrite whose write fails, which the server does not say the first time: a save that waits on that write closes the silent socket at its quiet window and dials again, nothing goes over the files route, and the tab stays unsaved until the write lands", async () => {
+    const f = await setup();
+    f.authority.saysFirstFailure = false;
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    // Another window keeps the live text over the disk's: the conflict ends,
+    // and the server's write of that text fails with nothing said.
+    f.authority.failing = "disk full";
+    f.authority.conflict(false);
+    f.authority.flush();
+    await f.socket.drain(); await f.observerSocket.drain();
+    await save();
+    const silent = { writes: [...writes], socket: f.socket.readyState, mark: writer().unresolvedLiveSave === true, ...kept() };
+    // The redial is answered: the server still holds the text unwritten.
+    await redial(f);
+    const answered = kept();
+    f.authority.failing = null;
+    await f.authority.settle();
+    expect({ silent, answered, writes, ...clean() }).toEqual({
+      silent: { writes: [], socket: 3, mark: true, line: SENTENCES.timedOut, unsaved: true, pushUnanswered: false, held: true },
+      answered: { line: SENTENCES.waitingForDisk, unsaved: true, pushUnanswered: false, held: true },
+      writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello");
+  });
+});
+
+describe("a lost socket leaves the server's word unknown until it answers again", () => {
+  /// A clean tab's socket lost, and another program's write of the file made
+  /// a disk conflict meanwhile, which the lost socket hears nothing of. Where
+  /// `ended`, another window's Overwrite ended it: the server holds the
+  /// tab's text, not yet written over the disk's.
+  async function conflictWhileDown(f: Fixture, ended = false) {
+    f.authority.lose(f.socket); f.socket.drop();
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    if (ended) f.authority.conflict(false);
+    await f.observerSocket.drain();
+  }
+
+  test.each([
+    ["its dial still connecting", false, "dialing"],
+    ["its dial greeted", false, "greeted"],
+    ["the server's closed frame on its greeted dial", false, "closed"],
+    ["its dial greeted, the conflict ended by another window's Overwrite meanwhile", true, "greeted"],
+  ] as const)("a save held while a clean tab waits for its redial, a disk conflict made meanwhile, then the session's end at %s, before any frame of the answer: the tab stays unsaved and says why, and the files route's save meets what the server holds", async (_how, ended, end) => {
+    const f = await setup();
+    await conflictWhileDown(f, ended);
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    const held = kept();
+    const next = last();
+    expect(next.readyState).toBe(0);
+    if (end !== "dialing") { f.authority.open(next); await next.drain(); }
+    if (end === "closed") {
+      f.authority.closed = true;
+      next.inbound.push({ type: "closed", reason: "shutdown" });
+      await next.drain();
+    } else {
+      releaseDocSession("writer", { immediate: true });
+    }
+    const over = { mark: writer().unresolvedLiveSave === true, ...kept() };
+    await save();
+    expect({ held, over, saved: met(f) }).toEqual({
+      held: { line: SENTENCES.disconnected, unsaved: true, pushUnanswered: false, held: true },
+      over: { mark: true, line: SENTENCES.stoppedUnwritten, unsaved: true, pushUnanswered: false, held: false },
+      saved: ended
+        ? { dialog: false, tab: "hello", unsaved: false, server: "hello", disk: "hello", writes: ["hello"] }
+        : { dialog: true, tab: "hello", unsaved: true, server: "hello", disk: "from disk", writes: ["hello"] },
+    });
+  });
+
+  test.each([
+    ["a release before the redial's dial", "released"],
+    ["the redial refused for good, the server's session gone", "refused"],
+  ] as const)("a save waiting while a clean tab's socket is lost and another program writes the file, then %s: the save goes over the files route and meets the conflict, and the tab reads unsaved while its question is open", async (_how, end) => {
+    const f = await setup();
+    f.authority.lose(f.socket); f.socket.drop();
+    if (end === "refused") f.authority.closed = true;
+    f.authority.disk = "from disk";
+    if (end === "refused") f.authority.touch();
+    else f.authority.conflict(true);
+    await f.observerSocket.drain();
+    const saving = saveTab(writer());
+    await micro();
+    if (end === "released") {
+      releaseDocSession("writer", { immediate: true });
+    } else {
+      await vi.advanceTimersByTimeAsync(500);
+      const next = last();
+      f.authority.open(next);
+      next.inbound.push({ type: "error", reason: "attach-failed", message: "not found" });
+      await next.drain();
+    }
+    await saving;
+    expect({ dialog: conflictDialog.open, mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()),
+      line: writer().saveError ?? null, disk: f.authority.disk, writes }).toEqual({
+      dialog: true, mark: true, unsaved: true, line: SENTENCES.stoppedUnwritten, disk: "from disk", writes: ["hello"],
+    });
+  });
+
+  test("a frame the session cannot place, so it dials again for a snapshot, and a save held before that snapshot, then a release: the tab stays unsaved, and the files route's save writes its text once", async () => {
+    const f = await setup();
+    // An update that names a version the session has not reached.
+    f.socket.inbound.push({ type: "updates", version: 7, epoch: f.authority.epoch, updates: [] });
+    await f.socket.drain();
+    const next = last();
+    expect({ another: next !== f.socket, version: next.query("version") }).toEqual({ another: true, version: null });
+    f.authority.open(next); await next.drain();
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    const held = kept();
+    releaseDocSession("writer", { immediate: true });
+    const over = { mark: writer().unresolvedLiveSave === true, ...kept() };
+    await save();
+    expect({ held, over, saved: { mark: writer().unresolvedLiveSave === true, ...kept() }, writes,
+      disk: f.authority.disk }).toEqual({
+      held: { line: SENTENCES.disconnected, unsaved: true, pushUnanswered: false, held: true },
+      over: { mark: true, line: SENTENCES.stoppedUnwritten, unsaved: true, pushUnanswered: false, held: false },
+      saved: { mark: false, line: null, unsaved: false, pushUnanswered: false, held: false },
+      writes: ["hello"], disk: "hello",
+    });
+  });
+
+  test("a held save, then the redial to a server that names no object, as the previous release, whose answer opens with another writer's caret and is cut off there, a disk conflict made meanwhile, then a release: the tab stays unsaved", async () => {
+    const f = await setup("hello", false);
+    f.authority.lose(f.socket); f.socket.drop();
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    const next = last();
+    f.authority.attach(next);
+    // The answer opens with another writer's caret, after the greeting.
+    next.inbound.splice(1, 0, { type: "cursor", id: 9, w: "elsewhere", anchor: 0, head: 0, version: 0 });
+    next.deliver(); await micro();
+    next.deliver(); await micro();
+    f.authority.lose(next); next.drop();
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    releaseDocSession("writer", { immediate: true });
+    expect({ mark: writer().unresolvedLiveSave === true, ...kept() }).toEqual({
+      mark: true, line: SENTENCES.stoppedUnwritten, unsaved: true, pushUnanswered: false, held: false,
+    });
+  });
+
+  test.each([
+    ["greeted", false],
+    ["greeted and silent past the snapshot bound", true],
+  ] as const)("a held save's mark kept past the session's end only because the redial had not been answered, its dial %s, over a text the server had said it wrote, then a session that takes the tab again and finds another writer's edit: nothing is asked, the tab takes that edit, and the mark ends once the server writes it", async (_how, silent) => {
+    const f = await setup();
+    unmount(f);
+    f.authority.lose(f.socket); f.socket.drop();
+    await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
+    f.authority.open(last()); await last().drain();
+    if (silent) await vi.advanceTimersByTimeAsync(DOC_SNAPSHOT_TIMEOUT_MS + 1);
+    releaseDocSession("writer", { immediate: true });
+    const over = { mark: writer().unresolvedLiveSave === true, ...kept() };
+    // Another writer edits the document before the tab is taken again.
+    append(f.observer, "!"); await micro();
+    f.authority.process(f.observerSocket); await f.observerSocket.drain();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    f.view = mount(writer(), session);
+    await micro();
+    f.authority.attach(socket); await socket.drain();
+    f.socket = socket;
+    const taken = { choice: session.firstAttachChoicePending(), dialog: conflictDialog.open, editor: text(f.view),
+      mark: writer().unresolvedLiveSave === true };
+    await f.authority.settle();
+    expect({ over, taken, pushes: socket.pushes().length, ...clean() }).toEqual({
+      over: { mark: true, line: SENTENCES.stoppedUnwritten, unsaved: true, pushUnanswered: false, held: false },
+      taken: { choice: false, dialog: false, editor: "hello!", mark: true },
+      pushes: 0, line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello!");
+  });
 });
 
 describe("every caller of a save, while the session keeps it", () => {
@@ -1528,7 +1727,7 @@ describe("a session that stops for good hands the save to the files route", () =
     });
   });
 
-  test("a hold with nothing unwritten behind it ends with the session: a save held while a clean tab waited for its redial", async () => {
+  test("a save held while a clean tab waited for its redial, then the redial refused for good before its answer: the tab stays unsaved, since what the server did after the socket was lost is not known, and the files route's save writes the text once", async () => {
     const f = await setup();
     f.socket.drop();
     await vi.advanceTimersByTimeAsync(500);
@@ -1540,8 +1739,11 @@ describe("a session that stops for good hands the save to the files route", () =
     f.authority.closed = true;
     next.inbound.push({ type: "error", reason: "attach-failed", message: "not found" });
     await next.drain();
-    expect({ writes, ...clean() }).toEqual({
-      writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "degraded",
+    const stopped = { writes: [...writes], ...clean() };
+    await save();
+    expect({ stopped, saved: { writes, ...clean() } }).toEqual({
+      stopped: { writes: [], line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true, pushUnanswered: false, state: "degraded" },
+      saved: { writes: ["hello"], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "degraded" },
     });
   });
 
@@ -1741,6 +1943,69 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     });
   });
 
+  test("Y pushed and not yet read by the server, then Reload from disk over a file that holds the server's text, so the answer moves no version, then a release: the push stays in doubt, no save goes over the files route, the tab still reads unsaved when the push lands, and the next session asks", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    expect(f.socket.pushes().length).toBe(1);
+    resolving(f);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    resolveConfirm(true);
+    await reloading;
+    await micro();
+    follow(f.view, writer());
+    await micro();
+    releaseDocSession("writer", { immediate: true });
+    const released = { tab: writer().content, ...kept() };
+    await save();
+    const saved = { writes: [...writes], ...kept() };
+    // The server reads the old socket's push now, takes it and writes it.
+    f.authority.process(f.socket);
+    f.authority.flush();
+    const landed = { server: f.authority.text.toString(), disk: f.authority.disk, tab: writer().content, ...kept() };
+    // A session takes the tab again: its first snapshot finds the push's text.
+    unmount(f);
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    f.view = mount(writer(), session);
+    await micro();
+    f.authority.attach(socket); await socket.drain();
+    expect({ released, saved, landed, choice: session.firstAttachChoicePending(), editor: text(f.view),
+      pushes: socket.pushes().length, writes }).toEqual({
+      released: { tab: "hello", line: SENTENCES.stopped, unsaved: true, pushUnanswered: true, held: true },
+      saved: { writes: [], line: SENTENCES.stopped, unsaved: true, pushUnanswered: true, held: true },
+      landed: { server: "helloY", disk: "helloY", tab: "hello", line: SENTENCES.stopped, unsaved: true, pushUnanswered: true,
+        held: true },
+      choice: true, editor: "hello", pushes: 0, writes: [],
+    });
+  });
+
+  test.each([
+    ["a file another program changed, so the answer moves the version past the push's base", "from disk", false],
+    ["the path's session object replaced meanwhile, so the answer names another object", "hello", true],
+  ] as const)("Y pushed and its socket lost before the server read it, then Reload from disk over %s, then a release: the push cannot land, nothing holds the tab, and a save writes the disk's text", async (_how, disk, replaced) => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    f.authority.lose(f.socket); f.socket.drop();
+    if (replaced) server = f.authority = f.authority.replacedBy("hello");
+    f.authority.disk = disk;
+    resolving(f);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    resolveConfirm(true);
+    await reloading;
+    await micro();
+    follow(f.view, writer());
+    await micro();
+    releaseDocSession("writer", { immediate: true });
+    const released = { tab: writer().content, version: writer().authorityVersion ?? null, ...kept() };
+    await save();
+    expect({ released, saved: { writes: [...writes], disk: f.authority.disk, ...kept() } }).toEqual({
+      released: { tab: disk, version: replaced ? 0 : 1, line: null, unsaved: false, pushUnanswered: false, held: false },
+      saved: { writes: [disk], disk, line: null, unsaved: false, pushUnanswered: false, held: false },
+    });
+  });
+
   test("a write error over the old buffer is not held against the text the tab took", async () => {
     const f = await setup();
     await confirmed(f, "Y");
@@ -1766,7 +2031,8 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
       tab: "hello", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
     // The channel is lost, a save of the clean tab is held, and the server
-    // then refuses the attach for good: nothing is known unwritten.
+    // then refuses the attach for good: the write error is not said again,
+    // and what the server did after the socket was lost is not known.
     fresh.drop();
     await vi.advanceTimersByTimeAsync(500);
     const next = last();
@@ -1776,8 +2042,12 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     f.authority.closed = true;
     next.inbound.push({ type: "error", reason: "attach-failed", message: "not found" });
     await next.drain();
-    expect({ line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true }).toEqual({
-      line: null, unsaved: false, mark: false,
+    const stopped = { line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true };
+    await save();
+    expect({ stopped, saved: { line: writer().saveError ?? null, unsaved: isDirty(writer()),
+      mark: writer().unresolvedLiveSave === true, writes: [...writes] } }).toEqual({
+      stopped: { line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true },
+      saved: { line: null, unsaved: false, mark: false, writes: ["hello"] },
     });
   });
 
@@ -1886,7 +2156,7 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     });
   });
 
-  test("a batch of the old buffer that the server may still take leaves no fence and no mark: a save is the session's again", async () => {
+  test("a batch of the old buffer that the server may still take stays in doubt across a reload that moves no version: a save waits for the server's version to move, and the doubt holds the files route's save past the session's end", async () => {
     const f = await setup();
     append(f.view, "Y"); await micro();
     // The packet is on its way on a socket the page then loses.
@@ -1905,17 +2175,19 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     await saveTab(writer());
     expect({ tab: writer().content, fenced: f.session.isHoldingDiscardedBatch(), choice: f.session.firstAttachChoicePending(),
       dialog: conflictDialog.open, sent: fresh.pushes().length, writes, ...clean() }).toEqual({
-      tab: "hello", fenced: false, choice: false, dialog: false, sent: 0, writes: [],
-      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+      tab: "hello", fenced: true, choice: false, dialog: false, sent: 0, writes: [],
+      line: SENTENCES.discardedWaiting, unsaved: true, mark: true, pushUnanswered: true, state: "attached",
     });
-    // The session ends: the tab carries nothing of the batch it gave up.
+    // The session ends: the tab carries the doubt over the batch it gave up.
     releaseDocSession("writer", { immediate: true });
-    expect({ pushUnanswered: writer().unresolvedLivePush === true, held: isDocSavePaused(writer()), unsaved: isDirty(writer()) }).toEqual({
-      pushUnanswered: false, held: false, unsaved: false,
+    await save();
+    expect({ pushUnanswered: writer().unresolvedLivePush === true, held: isDocSavePaused(writer()), unsaved: isDirty(writer()),
+      writes }).toEqual({
+      pushUnanswered: true, held: true, unsaved: true, writes: [],
     });
   });
 
-  test("a fence over a batch given up before does not outlive the reload", async () => {
+  test("a fence over a batch given up before stands across a reload that moves no version: the batch can still land", async () => {
     const f = await setup();
     append(f.view, "Y"); await micro();
     f.authority.lose(f.socket);
@@ -1940,7 +2212,8 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     f.authority.attach(fresh); await fresh.drain();
     await saveTab(writer());
     expect({ fenced: f.session.isHoldingDiscardedBatch(), writes, ...clean() }).toEqual({
-      fenced: false, writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+      fenced: true, writes: [], line: SENTENCES.discardedWaiting, unsaved: true, mark: true, pushUnanswered: true,
+      state: "attached",
     });
   });
 
@@ -1986,7 +2259,8 @@ describe("a tab that takes the disk's text through a conflict's resolution", () 
     await micro();
     const fresh = last();
     f.authority.attach(fresh); await fresh.drain();
-    expect({ tab: writer().content, fenced: f.session.isHoldingDiscardedBatch() }).toEqual({ tab: "hello", fenced: false });
+    // The stranded packet can still land: the reload moved no version.
+    expect({ tab: writer().content, fenced: f.session.isHoldingDiscardedBatch() }).toEqual({ tab: "hello", fenced: true });
     // The server reads the stranded packet at the version it was sent for.
     f.authority.process(stranded);
     await fresh.drain(); await f.observerSocket.drain();
@@ -2235,7 +2509,8 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
 
   // After the first snapshot is judged, or the person has chosen, the mark
   // has no more say: a save held later, while the session waits for a
-  // redial, ends with the session where nothing is left unwritten.
+  // redial, keeps its own mark past the session's end, since what the
+  // server did after the socket was lost is not known.
   test.each([
     ["the server holds the tab's text", "helloY", async (_f: Marked) => {}],
     ["the person keeps the tab's text", "hello", async (f: Marked) => {
@@ -2261,7 +2536,7 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
       f.socket = last();
       f.authority.attach(f.socket); await f.socket.drain();
     }],
-  ] as const)("%s: the mark has no more say, and a save held later ends with the session", async (_how, initial, settleIt) => {
+  ] as const)("%s: the mark has no more say, and a save held later while the redial is unanswered keeps its own mark past the session's end", async (_how, initial, settleIt) => {
     const f = await marked(initial);
     await settleIt(f);
     await f.authority.settle();
@@ -2276,7 +2551,7 @@ describe("a tab that carries the unsaved mark an earlier session's held save lef
     expect(kept()).toEqual({ line: SENTENCES.disconnected, unsaved: true, pushUnanswered: false, held: true });
     releaseDocSession("writer", { immediate: true });
     expect({ line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true }).toEqual({
-      line: null, unsaved: false, mark: false,
+      line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true,
     });
   });
 
@@ -2896,6 +3171,40 @@ describe("one teardown for every end of a session, and the one test for a text k
     });
     return { authority, session, socket };
   }
+
+  test("a question open over equal texts, then the server's closed frame, another program's write of the file and a save that meets it over the files route, then a release: the release does not end the mark the stop left, so the tab reads unsaved while the conflict's question is open", async () => {
+    const { authority, socket } = await askedOverEqualTexts();
+    authority.closed = true;
+    socket.inbound.push({ type: "closed", reason: "shutdown" });
+    await socket.drain();
+    const stopped = marks();
+    authority.disk = "from disk";
+    authority.touch();
+    await save();
+    const met = { dialog: conflictDialog.open, disk: authority.disk, ...marks() };
+    releaseDocSession("writer", { immediate: true });
+    expect({ stopped, met, released: { dialog: conflictDialog.open, ...marks() } }).toEqual({
+      stopped: { writes: [], tab: "hello", line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true, push: false },
+      met: { dialog: true, disk: "from disk", writes: ["hello"], tab: "hello", line: SENTENCES.stoppedUnwritten, unsaved: true,
+        mark: true, push: false },
+      released: { dialog: true, writes: ["hello"], tab: "hello", line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true,
+        push: false },
+    });
+  });
+
+  test("a read-only tab's typed text held unsent at a save, then undone back to the server's written text, then a release: the end finds that text written and ends the mark", async () => {
+    const f = await setup();
+    writer().fsWritable = false;
+    append(f.view, "X"); await micro();
+    await save();
+    const held = { line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true };
+    undo(f.view); await micro();
+    releaseDocSession("writer", { immediate: true });
+    expect({ held, ...marks() }).toEqual({
+      held: { line: SENTENCES.readOnlyUnsent, unsaved: true, mark: true },
+      writes: [], tab: "hello", line: null, unsaved: false, mark: false, push: false,
+    });
+  });
 
   const ENDS: [name: string, end: (authority: Authority, socket: Socket) => Promise<void>][] = [
     ["the server's closed frame", async (authority, socket) => {
@@ -7092,6 +7401,128 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     });
     converged(f, "from disk!");
   });
+
+  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, another writer's edit heard and written, the server's closed frame, then another program writes the text the mode was entered with and the tab reloads it, then %s: the layout's copy keeps that text and its base, so no save writes the draft's text over it unasked", async (key, end) => {
+    const f = await twoWindows();
+    await diskTextChosenInTheMode(f);
+    await exclaimedOverTheDisksText(f);
+    await closedByServer(f);
+    f.authority.disk = "helloY";
+    const mtime = f.authority.touch();
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "helloY", mtime: Number(mtime) / 1e9,
+      mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    const reloaded = { draft: drafted().content, layout: writer().content, ...named() };
+    end();
+    handedTheShownCopy(f.view); await micro();
+    const ended = { tab: writer().content, editor: text(f.view), external: writer().externalChange === true };
+    await save();
+    expect({ reloaded, ended, saved: met(f) }).toEqual({
+      reloaded: { draft: "from disk!", layout: "helloY", saved: "helloY", version: null, epoch: null, mtime: "4000000000" },
+      ended: key === "Escape"
+        ? { tab: "helloY", editor: "helloY", external: false }
+        : { tab: "from disk!", editor: "from disk!", external: true },
+      saved: key === "Escape"
+        ? { dialog: false, tab: "helloY", unsaved: false, server: "from disk!", disk: "helloY", writes: ["helloY"] }
+        : { dialog: true, tab: "from disk!", unsaved: true, server: "from disk!", disk: "helloY", writes: ["from disk!"] },
+    });
+  });
+
+  test("another writer's edit heard in the mode, a disk conflict ended by Overwrite disk, whose answer gives the layout's copy the server's text, then another writer's edit heard, then Escape: the layout's copy takes the draft's text under the base named for it, so nothing pushes a removal of that edit", async () => {
+    const f = await twoWindows();
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    const overwriting = overwriteDiskConflict("writer");
+    await micro();
+    resolveConfirm(true);
+    await overwriting;
+    await micro();
+    const overwritten = { draft: drafted().content, layout: writer().content };
+    append(f.observer, "?"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    cancelPaneMode();
+    handedTheShownCopy(f.view); await micro();
+    await f.authority.settle();
+    expect({ overwritten, tab: writer().content, editor: text(f.view), pushes: f.socket.pushes().length }).toEqual({
+      overwritten: { draft: "hello!", layout: "hello!" }, tab: "hello!?", editor: "hello!?", pushes: 0,
+    });
+    converged(f, "hello!?");
+  });
+
+  test("another writer's edit heard and written in the mode, the server's closed frame, then the tab reloads the file, which holds that edit, then Enter: both copies hold that text, so the tab takes the load's base with no change from outside, and a save writes that text with nothing asked", async () => {
+    const f = await twoWindows();
+    enterPaneMode();
+    await exclaimedElsewhere(f);
+    f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
+    await closedByServer(f);
+    const mtime = f.authority.mtimeNs;
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "hello!", mtime: Number(mtime) / 1e9,
+      mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    commitPaneMode();
+    const committed = { tab: writer().content, external: writer().externalChange === true, ...named() };
+    await save();
+    expect({ committed, saved: met(f) }).toEqual({
+      committed: { tab: "hello!", external: false, saved: "hello!", version: null, epoch: null, mtime },
+      saved: { dialog: false, tab: "hello!", unsaved: false, server: "hello!", disk: "hello!", writes: ["hello!"] },
+    });
+  });
+
+  test.each([["Escape", cancelPaneMode], ["Enter", commitPaneMode]] as const)("Use disk text answered in the mode, then Z typed and another writer's edit taken before the redial's snapshot, which asks which text to keep, then %s: the tab keeps Z over the disk's text under the base the resolution gave it, with no change from outside, and Overwrite sends it", async (_key, end) => {
+    const f = await twoWindows();
+    await confirmed(f, "Y");
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    enterPaneMode();
+    // No working channel past the reconnect grace: still dialing.
+    f.socket.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    last().drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().drop();
+    f.authority.lose(f.socket);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveReload());
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    resolveConfirm(true);
+    await reloading;
+    await micro();
+    handedTheShownCopy(f.view); await micro();
+    const answered = { draft: drafted().content, layout: writer().content, ...named() };
+    append(f.view, "Z"); await micro();
+    await exclaimedElsewhere(f);
+    await redial(f);
+    const asked = { choice: f.session.firstAttachChoicePending(), draft: drafted().content, layout: writer().content };
+    end();
+    handedTheShownCopy(f.view); await micro();
+    const ended = { tab: writer().content, editor: text(f.view), external: writer().externalChange === true, ...named() };
+    expect(f.session.chooseFirstAttach("overwrite")).toBe(true);
+    await micro();
+    await f.authority.settle();
+    expect({ answered, asked, ended, server: f.authority.text.toString(), editor: text(f.view), ...clean() }).toEqual({
+      answered: { draft: "from disk", layout: "from disk", saved: "from disk", version: 2, epoch: f.authority.epoch,
+        mtime: "2000000000" },
+      asked: { choice: true, draft: "from diskZ", layout: "from disk" },
+      ended: { tab: "from diskZ", editor: "from diskZ", external: false, saved: "from disk", version: 2,
+        epoch: f.authority.epoch, mtime: "2000000000" },
+      server: "from diskZ", editor: "from diskZ",
+      line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
 });
 
 describe("a tmux window's commit, which keeps the layout as a cancel does", () => {
@@ -7584,6 +8015,28 @@ describe("another writer's same edit leaves the tab nothing to ask", () => {
     });
   });
 
+  test("Y on the wire and the editor unmounted, another writer's same Y heard, the server's write of it failing once and then landing, then Y's stale answer: the mark the write error left ends with that answer, so the tab reads saved", async () => {
+    const f = await setup();
+    append(f.view, "Y"); await micro();
+    unmount(f);
+    append(f.observer, "Y"); await micro();
+    f.authority.process(f.observerSocket);
+    await f.observerSocket.drain(); await f.socket.drain();
+    f.authority.failing = "disk full";
+    f.authority.flush(); await f.observerSocket.drain(); await f.socket.drain();
+    const failed = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true };
+    f.authority.failing = null;
+    f.authority.flush(); await f.observerSocket.drain(); await f.socket.drain();
+    const written = { line: writer().saveError ?? null, mark: writer().unresolvedLiveSave === true, disk: f.authority.disk };
+    f.authority.process(f.socket); await f.socket.drain();
+    expect({ failed, written, stale: f.authority.refused.length, choice: f.session.firstAttachChoicePending(), writes,
+      ...clean() }).toEqual({
+      failed: { line: "the server could not write it (disk full)", mark: true },
+      written: { line: null, mark: true, disk: "helloY" },
+      stale: 1, choice: false, writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+  });
+
   test("the same with Y's stale answer heard while the save waits: nothing is asked, and the save is answered with nothing written", async () => {
     const f = await setup();
     await sameEditWhileUnbound(f);
@@ -7597,17 +8050,21 @@ describe("another writer's same edit leaves the tab nothing to ask", () => {
     });
   });
 
-  test("the same, then the socket dropped before Y's answer: at the redial the tab reads saved, with nothing asked, before the server has answered it", async () => {
+  test("the same, then the socket dropped before Y's answer: at the redial nothing is asked and no push is in doubt, and the tab reads unsaved until the server's answer, which ends the mark", async () => {
     const f = await setup();
     await sameEditWhileUnbound(f);
     f.authority.lose(f.socket); f.socket.drop();
     const dropped = { mark: writer().unresolvedLiveSave === true, pushUnanswered: writer().unresolvedLivePush === true };
     await vi.advanceTimersByTimeAsync(500);
-    expect({ dropped, dialing: last() !== f.socket && last().readyState === 0, choice: f.session.firstAttachChoicePending(),
+    const dialing = { dialing: last() !== f.socket && last().readyState === 0, choice: f.session.firstAttachChoicePending(),
       line: writer().saveError ?? null, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true,
-      pushUnanswered: writer().unresolvedLivePush === true }).toEqual({
-      dropped: { mark: true, pushUnanswered: true }, dialing: true, choice: false,
-      line: null, unsaved: false, mark: false, pushUnanswered: false,
+      pushUnanswered: writer().unresolvedLivePush === true };
+    await redial(f);
+    await f.authority.settle();
+    expect({ dropped, dialing, writes, ...clean() }).toEqual({
+      dropped: { mark: true, pushUnanswered: true },
+      dialing: { dialing: true, choice: false, line: SENTENCES.disconnected, unsaved: true, mark: true, pushUnanswered: false },
+      writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
   });
 

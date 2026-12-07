@@ -5143,9 +5143,10 @@ const PANE_MODE_SESSION_FIELDS = [
 /// version", and the carry splits it, keeping the draft's `content` and
 /// taking the live tab's version.
 ///
-/// That split is sound only while the live tab's buffer is still the one the
-/// draft was cloned from, or the one a live session last named the live
-/// tab's base over while the mode was up. Then the live `saved` is bytes the
+/// That split is sound only while the live tab's buffer is still the one a
+/// live session last named the live tab's base over while the mode was up,
+/// or, where none was named, the one the draft was cloned from. Then the
+/// live `saved` is bytes the
 /// draft's buffer descends from: a save made during the mode wrote the
 /// buffer both trees started with, and a session names a base for the text
 /// of the copy the person sees, so the draft's later edits belong on top of
@@ -5199,14 +5200,16 @@ function notePaneModeEntryBuffers(): void {
   }
 }
 
-/// Whether the live tab's buffer is one the draft's descends from: the
-/// buffer the mode was entered with, or the one a live session last named
-/// the live tab's base over, for the draft's text, while the mode was up
-/// (`named`, from `paneModeCarried`). A writer that replaced it since (a
-/// load, a resolution, a sibling's save) moved its text and base together to
-/// bytes the draft never held.
+/// Whether the live tab's buffer is one the draft's descends from: the one
+/// a live session last named the live tab's base over, for the draft's
+/// text, while the mode was up (`named`, from `paneModeCarried`), or, where
+/// none was named, the buffer the mode was entered with. A writer that
+/// replaced it since (a load, a resolution, a sibling's save) moved its text
+/// and base together to bytes the draft never held, even where those bytes
+/// are the entry buffer's again: the base the live tab names then is that
+/// writer's, newer than the one named for the draft's text.
 function liveBufferKept(live: FileTab, named: string | null | undefined): boolean {
-  return live.content === paneModeEntryBuffers.get(live.id) || (typeof named === "string" && live.content === named);
+  return typeof named === "string" ? live.content === named : live.content === paneModeEntryBuffers.get(live.id);
 }
 
 /// Copy those fields from the tab the layout holds onto the tab that is
@@ -5315,10 +5318,10 @@ export function commitPaneMode(): void {
 /// At an end of the mode that keeps the layout (a cancel, or a commit in a
 /// tmux window), give the layout's copy of each tab a live session read and
 /// replaced on the draft's copy the draft's text, where that copy still holds
-/// the text the mode was entered with or the text a session last named its
-/// base over. One whose text another writer replaced since (a load, a
-/// resolution, a sibling's save) holds that writer's text and base together,
-/// and keeps them.
+/// the text a session last named its base over, or, where none was named,
+/// the text the mode was entered with. One whose text another writer replaced
+/// since (a load, a resolution, a sibling's save) holds that writer's text
+/// and base together, and keeps them.
 function carryDraftTextToLayout(draft: LayoutState): void {
   const carried = paneModeCarried();
   if (carried.size === 0) return;
