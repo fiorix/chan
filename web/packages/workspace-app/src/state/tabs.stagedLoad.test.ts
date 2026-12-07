@@ -18,6 +18,7 @@
 // by line by the test.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { ApiError } from "../api/errors";
 import {
   attemptInPlaceReopen,
   beginMissingFileReopen,
@@ -749,6 +750,56 @@ describe("a close while a load reads", () => {
     await reloading;
 
     expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: false, open: false });
+  });
+});
+
+describe("a close whose save is waiting when a load begins", () => {
+  /// A dirty tab whose write over the files route is on the wire, and a
+  /// Reload that begins to read over its unsaved text before the write is
+  /// answered. `answerWrite` then fails the write with `error`.
+  async function loadBegunWhileItsSaveWaits(leave: () => Promise<void>) {
+    resetLayout([heldTab({ unresolvedLiveSave: false, saveError: null, externalChange: false })]);
+    let answerWrite: (error: unknown) => void = () => {};
+    vi.spyOn(api, "write").mockImplementation(() => new Promise((_resolve, reject) => { answerWrite = reject; }));
+    const leaving = leave();
+    await settle();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    return { leaving, reloading, answerWrite: (error: unknown) => answerWrite(error) };
+  }
+
+  test("the save fails once the load reads: the close asks as it does over a load, and keeping the tab keeps its text", async () => {
+    const f = await loadBegunWhileItsSaveWaits(() => closeTab("pane-test", TAB));
+    f.answerWrite(new Error("network error"));
+    await settle();
+    const asked = { open: confirmState.open, title: confirmState.title };
+    if (confirmState.open) resolveConfirm(false);
+    await f.leaving;
+    const stays = readTab(TAB) !== undefined;
+    held!.drop();
+    await f.reloading;
+
+    expect({ asked, stays, content: readTab(TAB)?.content ?? null }).toEqual({
+      asked: { open: true, title: "Close without saving?" }, stays: true, content: "important",
+    });
+  });
+
+  test("the save meets the write conflict once the load reads: a move to another window keeps the tab in this window with its text, and says so", async () => {
+    const f = await loadBegunWhileItsSaveWaits(() => closeFileTabAfterMove("pane-test", TAB));
+    f.answerWrite(new ApiError(409, "file changed on disk since it was read", { code: "write_conflict", current_mtime: 2,
+      current_mtime_ns: "150", disk_conflicted: false }));
+    await settle();
+    await f.leaving;
+    const stays = readTab(TAB) !== undefined;
+    const said = notes.at(-1) ?? null;
+    held!.drop();
+    await f.reloading;
+
+    expect({ stays, content: readTab(TAB)?.content ?? null, said }).toEqual({
+      stays: true, content: "important",
+      said: "a.md was not saved because it is still loading from disk. It stays in this window.",
+    });
   });
 });
 

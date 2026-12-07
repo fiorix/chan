@@ -3696,6 +3696,13 @@ async function confirmCloseTabs(
       live.saveError = classicSaveFailure(e);
     }
     const live = liveFileTabById(tab.id) ?? tab;
+    // A load that began while the save waited holds the tab's text until its
+    // install, as one that was reading before the close does, and reads as
+    // not dirty meanwhile: the close asks of it the same way.
+    if (live.loading && holdsUnsavedText(live)) {
+      refused.push(live);
+      continue;
+    }
     if (!isDirty(live)) continue;
     // Still dirty with no refusal once the tab's save has ended: a conflict
     // opened its own dialog, a live session refused the buffer and wrote no
@@ -8937,6 +8944,13 @@ export async function closeFileTabAfterMove(
       return;
     }
     const live = liveFileTabById(tab.id) ?? tab;
+    // A load that began while the save waited holds the tab's text until its
+    // install and reads as not dirty meanwhile: the tab stays, as it does
+    // where the load was reading before the move.
+    if (live.loading && holdsUnsavedText(live)) {
+      notify(`${namedSaveError(live, "it is still loading from disk")} It stays in this window.`);
+      return;
+    }
     if (isDirty(live)) {
       if (live.saveError) notify(`${tabLabel(live)} was not saved and stays in this window.`);
       return;
