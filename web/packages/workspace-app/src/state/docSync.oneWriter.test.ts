@@ -8657,3 +8657,25 @@ describe("the carry where a load brought back the text the layout's copy held", 
     });
   });
 });
+
+describe("an unedited CRLF file", () => {
+  test("a tab read from a file with CRLF line ends attaches to the session's LF text: it reads saved, sends nothing, and its close asks nothing", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "a\r\nb", saved: "a\r\nb" })]);
+    const authority = new Authority("a\nb");
+    server = authority;
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    const attached = { unsaved: isDirty(writer()), tab: writer().content, saved: writer().saved, pushes: socket.pushes().length };
+    const closing = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    expect({ attached, asked, open: readTab("writer") !== undefined, writes }).toEqual({
+      attached: { unsaved: false, tab: "a\nb", saved: "a\nb", pushes: 0 }, asked: false, open: false, writes: [],
+    });
+  });
+});

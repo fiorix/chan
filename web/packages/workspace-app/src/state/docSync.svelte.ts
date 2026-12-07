@@ -1451,7 +1451,12 @@ export class DocSession {
     // text or an editor has taken it in.
     if (buffer === authority || buffer === base) {
       this.firstAttachBase = authority;
-      if (!this.view || this.view.state.doc.toString() !== buffer) {
+      // A tab read whole over the files route keeps a file's CRLF line ends,
+      // which the editor never shows and the server's text, LF throughout,
+      // lacks: a tab whose text is the server's but for them takes the
+      // server's, or it would read unsaved over line ends nobody typed.
+      if (!this.view || this.view.state.doc.toString() !== buffer ||
+          (buffer === authority && this.shownTab.content !== authority)) {
         this.shownTab.content = authority;
       }
       this.mirror();
