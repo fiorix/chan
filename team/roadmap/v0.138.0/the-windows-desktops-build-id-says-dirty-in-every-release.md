@@ -1,6 +1,6 @@
 # The Windows desktop's build id says dirty in every release
 
-Status: reviewed; release staging uses ignored target directories, and both Windows packaging workflows verify the installed executables against the clean release commit. Build-matrix, shell and workflow checks and verifier failure controls pass. Independent follow-up review accepts the change. The full gate and CI remain pending; the installed release reading waits for the next authorized release dry run or cut.
+Status: reviewed; release staging uses ignored target directories, and both Windows packaging workflows verify the installed executables against the clean release commit. Build-matrix, shell and workflow checks, verifier failure controls and independent follow-up review are recorded. Installed release verification remains due at the next authorized release dry run or cut.
 
 ## What exists
 
@@ -11,4 +11,4 @@ Status: reviewed; release staging uses ignored target directories, and both Wind
 - Stage the CLI zip and the installer outside the checkout (or ignore the two folders), so the desktop's build id is clean.
 - Read the published desktop's `--version` at the next release, on Windows or by extraction.
 
-Next: finish the full gate and CI; retain the installed executable reading from the next authorized release dry run or cut.
+Next: read installed chan.exe and chan-desktop.exe --version from the next authorized release dry run or cut; landing still requires the final-commit full gate and standard CI.

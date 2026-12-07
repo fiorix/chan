@@ -1,6 +1,6 @@
 # Starting the Windows desktop opens console windows for where.exe
 
-Status: built on `v0138/win-where`; direct shell lookup and shared background-command suppression have Linux library tests and mutation proofs. Native `where` readings establish current-directory and extensionless matches, absent/empty PATHEXT behavior, and the empty and quoted PATH cases corrected in the resolver. The correction passes scoped Linux tests, clippy and the canonical Windows compile check. The expanded native production-wrapper comparison, console readings, full gate, CI and independent re-review remain pending. The original symptom was seen in the v0.137.0 release smoke's screenshot on the Windows VM (PlatformA 342, 2026-12-03).
+Status: reviewed; direct shell lookup and shared background-command suppression have scoped regression and mutation proof. Native Windows production-wrapper and console controls, installed launch screenshots and process traces, and normal cleanup are recorded. The independent review's native verification conditions are satisfied; its original verdict is retained in the journal.
 
 ## What exists
 
@@ -12,4 +12,4 @@ About a second after the installed 0.137.0 desktop starts, the screen shows Wind
 - Find the other console children the desktop starts (the `git.exe` one) and treat them the same.
 - Read a launch on the VM with a screenshot before and after.
 
-Next: verify the Windows shell-lookup and console-allocation regressions on the corrected commit, read the before/after installed-desktop launch on the VM, complete the full gate and CI, and review before landing.
+Next: land after the full gate and standard CI pass on the final commit, with the owner's landing authorization.
