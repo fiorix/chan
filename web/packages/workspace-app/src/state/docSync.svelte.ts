@@ -38,9 +38,11 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// that id beside the shadow version, names it on a resume and on each
 /// push, and compares two versions only through `versionLineage`. While it
 /// holds an id it counts a socket as up when the server has answered the
-/// attach, not when the socket opens. A server that sends no id leaves it
-/// unknown, and the session then compares and dials as it does against the
-/// previous release.
+/// attach, not when the socket opens. A server that sends no id is of the
+/// previous release: a version it counts and one an id names are two
+/// objects', so a resume across a release is answered by a snapshot judged
+/// as another object's, and between two such servers the session compares
+/// and dials as it does against the previous release.
 ///
 /// Import cycle note: tabs.svelte.ts consumes this module only through the
 /// registered hooks at the bottom (save delegate + release hook), so the
@@ -258,12 +260,15 @@ function docWsUrl(path: string, version?: number, epoch?: string | null): string
 ///
 /// - `same`: both known and equal. One object, one history: the numbers
 ///   compare with their full meaning.
-/// - `other`: both known and different. Two objects whose numbers mean
-///   nothing to each other: an equal number is a coincidence, and nothing
-///   kept from the held one may be compared, waited on or resumed.
-/// - `unknown`: either is absent, as with a server that names no object.
-///   Nothing can be told, and the numbers are compared as they are against
-///   that server.
+/// - `other`: both known and different, or exactly one known. Two objects
+///   whose numbers mean nothing to each other: an equal number is a
+///   coincidence, and nothing kept from the held one may be compared, waited
+///   on or resumed. Only a server of this release names its object, so a
+///   version one side names and one the other does not come from servers of
+///   two releases, which a restart between them always separates.
+/// - `unknown`: both absent, as between a page and a server that name no
+///   object. Nothing can be told, and the numbers are compared as they are
+///   against that server.
 ///
 /// Every comparison of a held version with an answered one goes through
 /// here; a caller acts differently only on `other`.
@@ -271,7 +276,7 @@ export function versionLineage(
   held: string | null | undefined,
   answered: string | null | undefined,
 ): "same" | "other" | "unknown" {
-  if (held == null || answered == null) return "unknown";
+  if (held == null && answered == null) return "unknown";
   return held === answered ? "same" : "other";
 }
 
@@ -564,9 +569,7 @@ export class DocSession {
   /// and against a server that names no object.
   private shadowEpoch: string | null = null;
   /// The id the current socket's first versioned frame named (null when it
-  /// named none); undefined until that frame. Null too once the server has
-  /// answered a resume that named an object with no versioned frame. One
-  /// socket is one object.
+  /// named none); undefined until that frame. One socket is one object.
   private socketEpoch: string | null | undefined = undefined;
   private shadowMtimeNs: string | null = null;
   private shadowConflicted = false;
@@ -591,15 +594,17 @@ export class DocSession {
   /// where its text is the shadow's and asks where it is not.
   private awaitingInitialSnapshot = false;
   /// True from a dial made while the session holds the object's id until
-  /// the server has answered that attach: a snapshot adopted, the opening
-  /// `updates` frame of a resume judged, or a resume's conflict-and-flush
-  /// pair. Until then the socket does not count as up: nothing promotes the
-  /// session, resets the backoff or the reconnect grace, or pushes (the
-  /// dial sets `awaitingInitialSnapshot` with it), an open choice does not
-  /// take Overwrite, and the caret is not relayed. A session that holds no
-  /// id never sets it, since a server that names no object sends a resume
-  /// no frame to wait for. The snapshot bound closes a socket that is
-  /// still unanswered, so no answer is awaited past it.
+  /// the server has answered that attach: a snapshot adopted, or the opening
+  /// `updates` frame of a resume judged. A resume's conflict-and-flush pair
+  /// with no versioned frame before it answers nothing: a server that names
+  /// no object sent it, and the session takes a snapshot of that other
+  /// object instead. Until then the socket does not count as up: nothing
+  /// promotes the session, resets the backoff or the reconnect grace, or
+  /// pushes (the dial sets `awaitingInitialSnapshot` with it), an open
+  /// choice does not take Overwrite, and the caret is not relayed. A session
+  /// that holds no id never sets it, since a server that names no object
+  /// sends a resume no frame to wait for. The snapshot bound closes a socket
+  /// that is still unanswered, so no answer is awaited past it.
   private awaitingAnswer = false;
   /// The tab's saved text is held as not known written, and nothing says
   /// the server this session reaches holds it: the tab came to this
@@ -1990,27 +1995,17 @@ export class DocSession {
     this.mirror();
   }
 
-  /// The conflict-and-flush pair alone answered a resume that named an
-  /// object. A server that names its object answers such a resume with a
-  /// versioned frame first, so this one names none: the socket names none
-  /// from here, the session holds no id, and neither does the tab where
-  /// it names the shadow. A tab that names an older base, or one a choice
-  /// holds, keeps it whole until a bind, the choice or the end names it.
-  private onAnswerNamedNoObject(): void {
-    this.socketEpoch = null;
-    this.shadowEpoch = null;
-    this.renameShadow();
-  }
-
   /// One socket is attached to one server session object, so every
   /// versioned frame on it names the object its first one named, or none
   /// where that one named none. A resume's first versioned frame continues
   /// the shadow, so it must not name another object than the one the
-  /// shadow was read from. A snapshot replaces the shadow and is compared
-  /// in `onSnapshot`. False is a protocol error: the caller resyncs from a
-  /// snapshot. Passing this check moves nothing the session holds: the
-  /// shadow's id follows the socket's where a frame is applied to the
-  /// shadow, in `onUpdates` and `onSnapshot`, so a frame that is then
+  /// shadow was read from, nor be a frame of a server of the other release:
+  /// one that names none over a shadow an object named, or one that names
+  /// an object over a shadow none named. A snapshot replaces the shadow and
+  /// is compared in `onSnapshot`. False is a protocol error: the caller
+  /// resyncs from a snapshot. Passing this check moves nothing the session
+  /// holds: the shadow's id follows the socket's where a frame is applied to
+  /// the shadow, in `onUpdates` and `onSnapshot`, so a frame that is then
   /// rejected, ignored or held for a batch's judgment leaves it alone.
   private acceptsFrameEpoch(f: ServerFrame): boolean {
     if (f.type !== "snapshot" && f.type !== "updates" &&
@@ -2099,22 +2094,24 @@ export class DocSession {
     }
     if (this.judgment !== null && this.judgeFrame(f)) return;
     if (f.type === "conflict" && this.resumedAnswerOpen) this.initialConflict = true;
-    // A resume's answer ends with conflict then flush. It is also the
-    // whole answer of a server that names no object to a session that
-    // holds an id from before, which then waits on nothing else and holds
-    // no id from there.
+    // A resume's answer ends with conflict then flush. A server that names
+    // its object opens that answer with a versioned frame, which answers the
+    // attach a session that holds an id waits on. The pair alone is the
+    // whole answer of a server that names no object, of the other release:
+    // another object, whose catch-up says nothing of the one the shadow was
+    // read from, so the session takes its snapshot and judges it as another
+    // object's text.
     if (f.type === "flush" && this.resumedAnswerOpen && this.initialConflict &&
         (!this.awaitingInitialSnapshot || this.awaitingAnswer)) {
       this.initialConflict = false;
       if (this.awaitingAnswer) {
-        if (this.socketEpoch === undefined) this.onAnswerNamedNoObject();
-        this.onAttachAnswered();
-      } else {
-        this.clearAttachTimer();
-        this.onChannelUp();
-        this.endAnswerTimeout();
-        this.promoteIfChannelUp();
+        this.hardResync();
+        return;
       }
+      this.clearAttachTimer();
+      this.onChannelUp();
+      this.endAnswerTimeout();
+      this.promoteIfChannelUp();
       // A resume's answer is the catch-up, the carets, then conflict and
       // flush, sent together before anything else on the socket. It is whole
       // once this frame's own word on what the server holds unwritten is
@@ -2280,8 +2277,10 @@ export class DocSession {
     // the versions it is about to be compared with: the shadow's on a
     // redial, the tab's on a session's first snapshot. Every number kept
     // from that other object is void here. An unanswered batch is judged
-    // by text alone, and no wait on a version is kept or started.
-    const otherObject =
+    // by text alone, and no wait on a version is kept or started. A tab that
+    // holds no version (nothing read from a session) has none to compare.
+    const heldVersion = this.haveSnapshot ? this.shadowVersion : this.tab.authorityVersion ?? null;
+    const otherObject = heldVersion !== null &&
       versionLineage(this.haveSnapshot ? this.shadowEpoch : this.tab.authorityEpoch, epoch) === "other";
     if (f.doc.indexOf("\r") !== -1) {
       // CodeMirror normalizes CR/CRLF on input, so client-side UTF-16

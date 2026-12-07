@@ -112,15 +112,18 @@ class Authority {
     socket.open();
     socket.inbound.push({ type: "hello" });
   }
-  /// The attach's answer. A resume is incremental only inside the log and
-  /// only when it names this object or none; one that names this object
-  /// opens with an `updates` frame, empty when the page is current.
+  /// The attach's answer. A resume is incremental only inside the log and,
+  /// from a server that names its objects, only when it names this one: a
+  /// resume that names another object or none is answered with a snapshot.
+  /// One that names this object opens with an `updates` frame, empty when
+  /// the page is current. A server that names no object reads none a resume
+  /// names, and answers by number.
   answer(socket: Socket) {
     const raw = socket.query("version");
     const named = this.named ? socket.query("epoch") : null;
     const version = raw === null ? null : Number(raw);
     const logBase = this.version - this.log.length;
-    const incremental = version !== null && (named === null || named === this.epoch) &&
+    const incremental = version !== null && (!this.named || named === this.epoch) &&
       version >= logBase && version <= this.version;
     if (!incremental) {
       socket.inbound.push(this.snapshot());
@@ -364,11 +367,12 @@ describe("the one comparison of two versions' objects", () => {
   test.each([
     ["a", "a", "same"],
     ["a", "b", "other"],
-    ["a", null, "unknown"],
-    [null, "b", "unknown"],
-    [undefined, "b", "unknown"],
-    ["a", undefined, "unknown"],
+    ["a", null, "other"],
+    [null, "b", "other"],
+    [undefined, "b", "other"],
+    ["a", undefined, "other"],
     [null, null, "unknown"],
+    [undefined, null, "unknown"],
   ] as const)("held %s, answered %s: %s", (held, answered, lineage) => {
     expect(versionLineage(held, answered)).toBe(lineage);
   });
@@ -1066,14 +1070,40 @@ describe("the same object after a reconnect", () => {
 });
 
 describe("one release apart", () => {
-  test("a page that holds an id meets a server that names none: the conflict-and-flush pair answers, and the id is dropped", async () => {
-    const f = await setup();
-    const held = f.authority.epoch;
+  /// The writer's object replaced by one of a server of the previous release,
+  /// which names no object, and both tabs dialing again.
+  async function replacedByThePreviousRelease(f: Fixture) {
     const count = sockets.length;
     f.authority = f.authority.replacedBy("hello", 0, false);
     await vi.advanceTimersByTimeAsync(500);
     f.socket = sockets[count]!;
     f.observerSocket = sockets[count + 1]!;
+  }
+  /// The dial the writer made once the answer to its resume was not this
+  /// object's, the newest one: it names neither a version nor an object, and
+  /// the snapshot that answers it is attached.
+  async function snapshotAsked(f: Fixture) {
+    const fresh = last();
+    expect({ closed: f.socket.readyState, another: fresh !== f.socket, query: [fresh.query("version"), fresh.query("epoch")] })
+      .toEqual({ closed: 3, another: true, query: [null, null] });
+    f.authority.attach(fresh); await fresh.drain();
+    f.socket = fresh;
+  }
+  /// The other tab's resume answered by that server. It held an id too, so
+  /// the answer sends it for a snapshot, whose dial is attached.
+  async function attachObserver(f: Fixture) {
+    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
+    const fresh = last();
+    if (fresh !== f.observerSocket && fresh !== f.socket) {
+      f.authority.attach(fresh); await fresh.drain();
+      f.observerSocket = fresh;
+    }
+  }
+
+  test("a page that holds an id meets a server that names none: the conflict-and-flush pair answers no attach of this object, so the page takes a snapshot of the other one, which leaves it holding no id", async () => {
+    const f = await setup();
+    const held = f.authority.epoch;
+    await replacedByThePreviousRelease(f);
     expect([f.socket.query("version"), f.socket.query("epoch")]).toEqual(["0", held]);
     f.authority.open(f.socket); await f.socket.drain();
     expect(writer().doc?.state).toBe("reconnecting");
@@ -1081,11 +1111,11 @@ describe("one release apart", () => {
     // The previous release's whole answer to a current resume.
     expect(f.socket.inbound).toEqual([{ type: "conflict", active: false }, { type: "flush", dirty: false, mtime_ns: "1000000000" }]);
     await f.socket.drain();
-    // The answer named no object: the page holds none from here, before
-    // any versioned frame.
+    expect({ closed: f.socket.readyState, state: writer().doc?.state }).toEqual({ closed: 3, state: "reconnecting" });
+    await snapshotAsked(f);
     expect({ state: writer().doc?.state, version: writer().authorityVersion, epoch: writer().authorityEpoch ?? null })
       .toEqual({ state: "attached", version: 0, epoch: null });
-    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
+    await attachObserver(f);
     append(f.view, "A"); await micro();
     expect(f.socket.pushes()).toHaveLength(1);
     expect(f.socket.pushes()[0]).not.toHaveProperty("epoch");
@@ -1099,32 +1129,26 @@ describe("one release apart", () => {
     expect(writer().doc?.state).toBe("attached");
   });
 
-  test("a page that holds an id meets a server that names none and has no file time to name: the pair's flush carries no time, and the answer drops the id all the same", async () => {
+  test("a page that holds an id meets a server that names none and has no file time to name: the pair's flush carries no time, and the page takes a snapshot all the same", async () => {
     const f = await setup();
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
+    await replacedByThePreviousRelease(f);
     f.authority.open(f.socket); await f.socket.drain();
     f.authority.answer(f.socket);
     // chan-server leaves the time out of a flush frame where it holds none.
     f.socket.inbound = f.socket.inbound.map(frame => frame.type === "flush" ? { type: "flush", dirty: false } : frame);
     expect(f.socket.inbound).toEqual([{ type: "conflict", active: false }, { type: "flush", dirty: false }]);
     await f.socket.drain();
+    await snapshotAsked(f);
     expect({ state: writer().doc?.state, version: writer().authorityVersion, epoch: writer().authorityEpoch ?? null })
       .toEqual({ state: "attached", version: 0, epoch: null });
   });
 
-  test("a page that holds an id and is behind meets a server that names none: the updates frame that answers drops the id", async () => {
+  test("a page that holds an id and is behind meets a server that names none: the updates frame that answers names no object, so the page takes a snapshot, which leaves it holding no id", async () => {
     const f = await setup();
     const held = f.authority.epoch;
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
-    f.observerSocket = sockets[count + 1]!;
+    await replacedByThePreviousRelease(f);
     // The other tab attaches first and writes, so this one resumes behind.
-    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
+    await attachObserver(f);
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     f.authority.process(f.observerSocket); await f.observerSocket.drain();
     expect([f.socket.query("version"), f.socket.query("epoch")]).toEqual(["0", held]);
@@ -1132,6 +1156,7 @@ describe("one release apart", () => {
     expect(f.socket.inbound.slice(1)).toMatchObject([{ type: "updates", version: 0 }, { type: "conflict" }, { type: "flush" }]);
     expect(f.socket.inbound[1]).not.toHaveProperty("epoch");
     await f.socket.drain();
+    await snapshotAsked(f);
     expect({ text: text(f.view), state: writer().doc?.state, version: writer().authorityVersion, epoch: writer().authorityEpoch ?? null })
       .toEqual({ text: "Phello", state: "attached", version: 1, epoch: null });
     append(f.view, "A"); await micro();
@@ -1141,21 +1166,15 @@ describe("one release apart", () => {
     converged(f, "PhelloA");
   });
 
-  test("the answer alone drops the id: with nothing typed, the next resume names none, is up at open and pushes there", async () => {
+  test("the snapshot alone drops the id: with nothing typed, the next resume names none, is up at open and pushes there", async () => {
     const f = await setup();
-    const held = f.authority.epoch;
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
-    f.observerSocket = sockets[count + 1]!;
-    expect([f.socket.query("version"), f.socket.query("epoch")]).toEqual(["0", held]);
+    await replacedByThePreviousRelease(f);
     f.authority.attach(f.socket);
     expect(f.socket.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
     await f.socket.drain();
-    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
+    await snapshotAsked(f);
+    await attachObserver(f);
     const seen: Record<string, unknown> = { afterAnswer: writer().authorityEpoch ?? null };
-    // The socket drops before any versioned frame.
     const next = await drop(f.socket);
     seen.nextQuery = [next.query("version"), next.query("epoch")];
     next.open(); await micro();
@@ -1171,11 +1190,9 @@ describe("one release apart", () => {
 
   test("a write over HTTP after such an answer has the previous release's shape", async () => {
     const f = await setup();
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
+    await replacedByThePreviousRelease(f);
     f.authority.attach(f.socket); await f.socket.drain();
+    await snapshotAsked(f);
     // The server closes the session: the tab's saves are the files route's.
     f.socket.inbound.push({ type: "closed", reason: "reset" }); await f.socket.drain();
     append(f.view, "B"); await micro();
@@ -1187,11 +1204,9 @@ describe("one release apart", () => {
 
   test("a versioned frame that names an object after such an answer is a protocol error", async () => {
     const f = await setup();
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
+    await replacedByThePreviousRelease(f);
     f.authority.attach(f.socket); await f.socket.drain();
+    await snapshotAsked(f);
     expect(writer().doc?.state).toBe("attached");
     const before = sockets.length;
     f.socket.inbound.push({ type: "updates", version: 0, epoch: "another-object", updates: [] });
@@ -1200,26 +1215,31 @@ describe("one release apart", () => {
     expect([f.socket.readyState, last().query("version"), last().query("epoch")]).toEqual([3, null, null]);
   });
 
-  test("a choice open across such an answer: Overwrite's push names no object and the tab holds none after it", async () => {
+  test("a choice open across such an answer: the snapshot of the other object leaves the tab's pair whole, Overwrite's push names no object and the tab holds none after it", async () => {
     const f = await divergent();
     const held = f.authority.epoch;
     // The version and id read with the tab's saved text, which the choice holds.
     writer().authorityVersion = 2;
     writer().authorityEpoch = "saved-object";
+    const count = sockets.length;
     f.authority = f.authority.replacedBy("server", 0, false);
     await vi.advanceTimersByTimeAsync(500);
-    const next = last();
+    const next = sockets[count]!;
     expect([next.query("version"), next.query("epoch")]).toEqual(["0", held]);
     f.authority.attach(next);
     expect(next.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
     await next.drain();
-    // The answer leaves that pair whole: the choice replaces both.
-    expect({ choice: f.session.firstAttachChoicePending(), saveError: writer().saveError, pushes: next.pushes().length,
+    expect(sockets).toHaveLength(count + 2);
+    const fresh = last();
+    expect([fresh.query("version"), fresh.query("epoch")]).toEqual([null, null]);
+    f.authority.attach(fresh); await fresh.drain();
+    // The snapshot leaves that pair whole: the choice replaces both.
+    expect({ choice: f.session.firstAttachChoicePending(), saveError: writer().saveError, pushes: fresh.pushes().length,
       version: writer().authorityVersion, epoch: writer().authorityEpoch })
       .toEqual({ choice: true, saveError: DOC_SAVE_SENTENCES.choosing, pushes: 0, version: 2, epoch: "saved-object" });
     await overwriteConflictedTab(); await micro();
-    expect(next.pushes()).toHaveLength(1);
-    expect(next.pushes()[0]).not.toHaveProperty("epoch");
+    expect(fresh.pushes()).toHaveLength(1);
+    expect(fresh.pushes()[0]).not.toHaveProperty("epoch");
     await f.authority.settle();
     expect({ text: text(f.view), authority: f.authority.text.toString(), version: writer().authorityVersion,
       epoch: writer().authorityEpoch ?? null, dirty: isDirty(writer()) })
@@ -1232,25 +1252,22 @@ describe("one release apart", () => {
     const held = f.authority.epoch;
     f.socket.inbound.push({ type: "removed" });
     await f.socket.drain();
-    const count = sockets.length;
-    f.authority = f.authority.replacedBy("hello", 0, false);
-    await vi.advanceTimersByTimeAsync(500);
-    f.socket = sockets[count]!;
+    await replacedByThePreviousRelease(f);
     expect([f.socket.query("version"), f.socket.query("epoch")]).toEqual(["0", held]);
     f.authority.attach(f.socket);
     expect(f.socket.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
     await f.socket.drain();
+    await snapshotAsked(f);
     expect({ version: writer().authorityVersion ?? null, epoch: writer().authorityEpoch ?? null })
       .toEqual({ version: null, epoch: null });
   });
 
-  test("an updates frame that does not fit teaches no id: Use server text stamps the version with none", async () => {
+  test("a page that holds no id, with a choice open, resumes on a server that names its object: the answer is a snapshot of another object, the choice stays, and Use server text names that object", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "local", saved: "base" })]);
     let authority = new Authority("123456789", 0, false);
-    const tab = readTab("writer")!;
-    const session = acquireDocSession(tab)!;
+    const session = acquireDocSession(writer())!;
     const socket = last();
-    const view = mount(tab, session);
+    const view = mount(writer(), session);
     await micro();
     authority.attach(socket); await socket.drain();
     expect({ choice: session.firstAttachChoicePending(), dialog: conflictDialog.open }).toEqual({ choice: true, dialog: true });
@@ -1264,23 +1281,16 @@ describe("one release apart", () => {
     const resumed = last();
     expect([resumed.query("version"), resumed.query("epoch")]).toEqual(["0", null]);
     authority.attach(resumed);
-    expect(resumed.inbound.slice(1)).toMatchObject([{ type: "updates", version: 0, epoch: authority.epoch }, { type: "conflict" }, { type: "flush" }]);
+    expect(resumed.inbound.map(frame => frame.type)).toEqual(["hello", "snapshot"]);
     await resumed.drain();
-    // The update does not fit the nine characters held: a snapshot is asked for.
-    const fresh = last();
-    expect(fresh).not.toBe(resumed);
-    expect([fresh.query("version"), fresh.query("epoch")]).toEqual([null, null]);
+    expect(session.firstAttachChoicePending()).toBe(true);
     await reloadConflictedTab(); await micro();
-    expect({ saved: writer().saved, version: writer().authorityVersion, epoch: writer().authorityEpoch ?? null })
-      .toEqual({ saved: "123456789", version: 0, epoch: null });
-    // The snapshot is what names the object the tab then holds.
-    authority.attach(fresh); await fresh.drain();
     expect({ text: text(view), saved: writer().saved, version: writer().authorityVersion, epoch: writer().authorityEpoch })
       .toEqual({ text: "abcd!", saved: "abcd!", version: 1, epoch: authority.epoch });
     expect(api.write).not.toHaveBeenCalled();
   });
 
-  test("an updates frame held for a batch's judgment and rejected drops no id: the next object is still another", async () => {
+  test("an updates frame from a server that names no object, met by a page that holds an id while a batch waits, drops no id: the next object is still another", async () => {
     const f = await setup();
     await pending(f);
     const held = f.authority.epoch;
@@ -1292,14 +1302,14 @@ describe("one release apart", () => {
     const resumed = sockets[count]!;
     f.observerSocket = sockets[count + 1]!;
     expect([resumed.query("version"), resumed.query("epoch")]).toEqual(["0", held]);
-    f.authority.attach(f.observerSocket); await f.observerSocket.drain();
+    await attachObserver(f);
     f.observer.dispatch({ changes: { from: 0, insert: "P" } }); await micro();
     f.authority.process(f.observerSocket); await f.observerSocket.drain();
     f.authority.attach(resumed);
     expect(resumed.inbound.slice(1)).toMatchObject([{ type: "updates", version: 0 }, { type: "conflict" }, { type: "flush" }]);
     expect(resumed.inbound[1]).not.toHaveProperty("epoch");
     await resumed.drain();
-    // The frame does not prove the batch: a snapshot is asked for.
+    // The frame is another object's: a snapshot is asked for.
     const fresh = last();
     expect(fresh).not.toBe(resumed);
     expect([fresh.query("version"), fresh.query("epoch")]).toEqual([null, null]);
@@ -1316,7 +1326,7 @@ describe("one release apart", () => {
     expect(api.write).not.toHaveBeenCalled();
   });
 
-  test("a page that holds none meets a server that names its object: answered by number, and the id is learned", async () => {
+  test("a page that holds none meets a server that names its object: answered by a snapshot of another object, and the id is learned from it", async () => {
     resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: "hello", saved: "hello" })));
     let authority = new Authority("hello", 0, false);
     const tab = readTab("writer")!;
@@ -1335,11 +1345,11 @@ describe("one release apart", () => {
     expect(writer().doc?.state).toBe("attached");
     next.inbound.push({ type: "hello" });
     authority.answer(next);
-    // No opening frame for a resume that names no object.
-    expect(next.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
+    // A resume that names no object gets a snapshot.
+    expect(next.inbound.map(frame => frame.type)).toEqual(["hello", "snapshot"]);
     await next.drain();
     append(view, "A"); await micro();
-    expect(next.pushes()[0]).not.toHaveProperty("epoch");
+    expect(next.pushes()[0]).toMatchObject({ version: 0, epoch: authority.epoch });
     await authority.settle();
     expect({ text: text(view), authority: authority.text.toString(), version: writer().authorityVersion, epoch: writer().authorityEpoch })
       .toEqual({ text: "helloA", authority: "helloA", version: 1, epoch: authority.epoch });
@@ -1347,31 +1357,124 @@ describe("one release apart", () => {
     expect([again.query("version"), again.query("epoch")]).toEqual(["1", authority.epoch]);
   });
 
-  test.each(["push-ok", "push-stale"])("a %s that answers no push of this socket teaches no id", async type => {
+  test.each(["updates", "push-ok", "push-stale"])("a %s frame that names an object over a shadow no object named, on a socket whose answer was the pair alone, as a server that answered every resume by number sent it: nothing is applied or learned from it, and the page takes a snapshot, which names the object", async type => {
     resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: "hello", saved: "hello" })));
     let authority = new Authority("hello", 0, false);
-    const tab = readTab("writer")!;
-    const session = acquireDocSession(tab)!;
+    const session = acquireDocSession(writer())!;
     const socket = last();
-    const view = mount(tab, session);
+    const view = mount(writer(), session);
     await micro();
     authority.attach(socket); await socket.drain();
     authority = authority.replacedBy("hello", 0);
     await vi.advanceTimersByTimeAsync(500);
     const next = last();
-    authority.attach(next);
-    expect(next.inbound.map(frame => frame.type)).toEqual(["hello", "conflict", "flush"]);
+    expect([next.query("version"), next.query("epoch")]).toEqual(["0", null]);
+    authority.open(next);
+    next.inbound.push({ type: "conflict", active: false }, { type: "flush", dirty: false, mtime_ns: "1000000000" },
+      type === "updates" ? { type, version: 0, epoch: authority.epoch, updates: [] } : { type, version: 0, epoch: authority.epoch });
+    const before = sockets.length;
     await next.drain();
-    // No push is in flight, so the frame answers nothing and is not applied.
-    next.inbound.push({ type, version: 0, epoch: authority.epoch });
-    await next.drain();
+    const fresh = last();
+    expect({ dialed: sockets.length - before, query: [fresh.query("version"), fresh.query("epoch")], epoch: writer().authorityEpoch ?? null })
+      .toEqual({ dialed: 1, query: [null, null], epoch: null });
+    authority.attach(fresh); await fresh.drain();
     append(view, "A"); await micro();
-    expect(next.pushes()).toHaveLength(1);
-    expect(next.pushes()[0]).not.toHaveProperty("epoch");
-    // The update that carries the push is applied, and names the object.
+    expect(fresh.pushes()[0]).toMatchObject({ version: 0, epoch: authority.epoch });
     await authority.settle();
     expect({ text: text(view), authority: authority.text.toString(), version: writer().authorityVersion, epoch: writer().authorityEpoch })
       .toEqual({ text: "helloA", authority: "helloA", version: 1, epoch: authority.epoch });
+  });
+});
+
+describe("a server of the other release is another object", () => {
+  // A guard: only a version held beside an id, or held where the answer
+  // names one, can be another object's.
+  test("a tab whose file's removal took its version and id, with a push still in doubt, meets a first snapshot at the push's base text: holding no version it compares none, so the push may still land and the tab asks, sending nothing", async () => {
+    const f = await setup();
+    append(f.view, "A"); await micro();
+    expect(f.socket.pushes()).toHaveLength(1);
+    // The push is on the wire when the file goes: the removal takes the
+    // version and the id, and the session ends with the push unanswered.
+    f.socket.inbound.push({ type: "removed" });
+    await f.socket.drain();
+    releaseDocSession("writer", { immediate: true });
+    const ended = { push: writer().unresolvedLivePush === true, version: writer().authorityVersion ?? null,
+      epoch: writer().authorityEpoch ?? null };
+    // The file is back, and a session takes the tab again.
+    writer().fileMissing = null;
+    f.view.destroy(); editors.splice(editors.indexOf(f.view), 1);
+    f.session = acquireDocSession(writer())!;
+    f.socket = last();
+    f.view = mount(writer(), f.session); await micro();
+    f.authority.attach(f.socket); await f.socket.drain();
+    expect({ ended, choice: f.session.firstAttachChoicePending(), pushes: f.socket.pushes().length, editor: text(f.view) })
+      .toEqual({ ended: { push: true, version: null, epoch: null }, choice: true, pushes: 0, editor: "helloA" });
+  });
+
+  test("a page that holds an id over text the server could not write resumes on a server that names none, at its own version, whose file another writer changed: the answer is no catch-up of this object, so the page takes a snapshot, keeps its text and asks, and nothing it types reaches the other text", async () => {
+    const f = await setup();
+    append(f.view, "!"); await micro();
+    f.authority.process(f.socket); await f.socket.drain(); await f.observerSocket.drain();
+    // The server took "!" and could not write it.
+    f.socket.inbound.push({ type: "flush", dirty: true, error: "No space left on device" });
+    await f.socket.drain();
+    const held = f.authority.epoch;
+    const count = sockets.length;
+    // A server one release behind takes the path at the same version, from a
+    // file another writer left at hello?.
+    f.authority = f.authority.replacedBy("hello?", 1, false);
+    await vi.advanceTimersByTimeAsync(500);
+    f.socket = sockets[count]!;
+    const query = [f.socket.query("version"), f.socket.query("epoch")];
+    f.authority.attach(f.socket);
+    const answer = f.socket.inbound.map(frame => frame.type);
+    await f.socket.drain();
+    const atAnswer = { dials: sockets.length - count, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true };
+    if (sockets.length > count + 2) {
+      f.socket = last();
+      f.authority.attach(f.socket); await f.socket.drain();
+    }
+    const judged = { choice: f.session.firstAttachChoicePending(), line: writer().saveError ?? null };
+    append(f.view, "A"); await micro();
+    await f.authority.settle();
+    expect({ query, answer, atAnswer, judged, editor: text(f.view), unsaved: isDirty(writer()),
+      server: f.authority.text.toString(), disk: f.authority.disk }).toEqual({
+      query: ["1", held], answer: ["hello", "conflict", "flush"],
+      atAnswer: { dials: 3, unsaved: true, mark: true },
+      judged: { choice: true, line: DOC_SAVE_SENTENCES.choosing },
+      editor: "hello!A", unsaved: true, server: "hello?", disk: "hello?",
+    });
+    expect(api.write).not.toHaveBeenCalled();
+  });
+
+  test("a page that holds no id over text the server could not write meets a server that names its object, built again from the file without that text: the snapshot is another object's, so the tab keeps its text and asks", async () => {
+    resetLayout(["writer", "observer"].map(id => fileTab({ id, mode: "source", content: "hello", saved: "hello" })));
+    let authority = new Authority("hello", 0, false);
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(writer(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    append(view, "A"); await micro();
+    authority.process(socket); await socket.drain();
+    socket.inbound.push({ type: "flush", dirty: true, error: "No space left on device" });
+    await socket.drain();
+    const count = sockets.length;
+    // The server is upgraded and builds the session again from the file,
+    // which never took A.
+    authority = authority.replacedBy("hello", 0);
+    await vi.advanceTimersByTimeAsync(500);
+    const next = sockets[count]!;
+    const query = [next.query("version"), next.query("epoch")];
+    authority.attach(next);
+    const answer = next.inbound.map(frame => frame.type);
+    await next.drain();
+    expect({ query, answer, choice: session.firstAttachChoicePending(), editor: text(view), tab: writer().content,
+      unsaved: isDirty(writer()), line: writer().saveError ?? null }).toEqual({
+      query: ["1", null], answer: ["hello", "snapshot"], choice: true, editor: "helloA", tab: "helloA",
+      unsaved: true, line: DOC_SAVE_SENTENCES.choosing,
+    });
+    expect(api.write).not.toHaveBeenCalled();
   });
 });
 
