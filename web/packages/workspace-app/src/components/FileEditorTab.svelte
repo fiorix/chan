@@ -89,6 +89,7 @@
     isDocAttached,
     isClassicSaveRunning,
     isDirty,
+    holdsUnsavedText,
     openFind,
     overwriteDiskConflict,
     panesHaveSides,
@@ -1245,8 +1246,11 @@
   }
 
   /// A missing file's tab that still holds unsaved edits offers only choices
-  /// that keep them: both re-opens load another read over the buffer.
-  const missingHoldsEdits = $derived(tab.fileMissing !== null && isDirty(tab));
+  /// that keep them: both re-opens load another read over the buffer. A load
+  /// reading over the tab leaves its edits in place until its install, so the
+  /// panel asks whether it holds unsaved text, which a loading tab answers
+  /// too, not whether it reads dirty, which a loading tab never does.
+  const missingHoldsEdits = $derived(tab.fileMissing !== null && holdsUnsavedText(tab));
   /// Save here passes the gate every classic write passes, so where the gate
   /// holds (a push of the tab's last session has no answer, and no session
   /// takes a missing file to judge it) it writes nothing, and the state says

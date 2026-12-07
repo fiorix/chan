@@ -11,7 +11,8 @@
 //
 // The fetch below answers as the files route does, over the real stream
 // reader: a read streams its meta, its chunks and `done` as NDJSON, and a
-// write is judged by the time it names. A read a test holds is answered line
+// write is judged by the base hash it names (only where a test gives the page
+// WebCrypto), else by the time it names. A read a test holds is answered line
 // by line by the test.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -28,6 +29,7 @@ import {
   enterPaneMode,
   layout,
   openInPane,
+  overwriteConflictedTab,
   paneMode,
   rekeyTabsForRename,
   reloadTabFromDisk,
@@ -38,6 +40,18 @@ import {
 import { setNotifyHandler } from "./notify.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+
+// Node's WebCrypto and hash, typed here: the package declares no types for
+// Node's modules, and jsdom's `crypto` has no `subtle`.
+const { createHash, webcrypto } = await vi.importActual<{
+  createHash(algorithm: string): { update(text: string, encoding: string): { digest(encoding: string): string } };
+  webcrypto: Crypto;
+}>("node:crypto");
+
+/// The hash a write names as its base, as the server hashes the file.
+function sha256(text: string): string {
+  return createHash("sha256").update(text.replaceAll("\r\n", "\n").replaceAll("\r", "\n"), "utf8").digest("hex");
+}
 
 const TAB = "staged-tab";
 const PATH = "notes/a.md";
@@ -53,6 +67,8 @@ let writes: { token: string | null; body: string }[] = [];
 let puts: string[] = [];
 /// The path of every read, in order.
 let reads: string[] = [];
+/// The base hash every write names, in order (null where it names none).
+let bases: (string | null)[] = [];
 /// The read a test holds open, line by line.
 let held: HeldRead | null = null;
 /// How the next read is answered when no test holds it. `silent` is a
@@ -122,10 +138,15 @@ function serve(): void {
       return new Response(frames.map((f) => JSON.stringify(f) + "\n").join(""), { status: 200 });
     }
     const token = url.searchParams.get("expected_mtime_ns");
+    const base = url.searchParams.get("base_sha256");
     const body = String(init?.body ?? "");
     writes.push({ token, body });
     puts.push(url.pathname);
-    if (token !== null && token !== (file?.token ?? null)) {
+    bases.push(base);
+    const refused = base !== null
+      ? file === null || sha256(file.text) !== base
+      : token !== null && token !== (file?.token ?? null);
+    if (refused) {
       return json(409, {
         error: "file changed on disk since it was read",
         code: "write_conflict",
@@ -193,6 +214,7 @@ beforeEach(() => {
   writes = [];
   puts = [];
   reads = [];
+  bases = [];
   held = null;
   nextRead = "serve";
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
@@ -208,6 +230,7 @@ afterEach(() => {
   dismissConflict();
   clearRecentlyClosedTabsForTest();
   setNotifyHandler(() => {});
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/");
 });
@@ -875,6 +898,36 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       file: "theirs to",
     });
   });
+
+  test("and the live tab took the file's text over the marks of an unanswered push: the commit keeps the copy's buffer with its marks, so its save is held and its close asks", async () => {
+    resetLayout([heldTab({ content: "old", unresolvedLivePush: true, lastLivePushText: "old", externalChange: false })]);
+    enterPaneMode();
+    shownCopy().content = "old plus mine";
+    await reloadTabFromDisk(TAB);
+    commitPaneMode();
+    const t = readTab(TAB)!;
+    const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
+      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null,
+      banner: t.externalChange };
+    await saveTab(t);
+    const saved = [...writes];
+    // Typed back to the base: the mark still holds text the file is not
+    // known to have.
+    readTab(TAB)!.content = "old";
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
+      committed: { content: "old plus mine", saved: "old", token: "100", mark: true, push: true, sent: "old", line: LINE,
+        banner: true },
+      saved: [],
+      asked: true,
+      open: true,
+    });
+  });
 });
 
 describe("a tab that holds any part of a buffer keeps it when its Reload fails", () => {
@@ -1048,6 +1101,34 @@ describe("a missing file's re-open by a pick", () => {
     });
   });
 
+  test("whose tab's own path a folder rename moves while it reads: the re-open ends and the status says so, and the tab is read at its new path", async () => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = "hold";
+    const reopening = openInPane("pane-test", MOVED);
+    await settle();
+    const pick = held!;
+    file = null;
+    rekeyTabsForRename("notes", "archive");
+    await settle();
+    const picked = { text: "the picked file", token: "900" };
+    pick.meta(picked);
+    pick.finish(picked, 0);
+    await reopening;
+    await settle();
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, missing: t.fileMissing?.path ?? null, loading: t.loading, reads, notes })
+      .toEqual({
+        path: "archive/a.md",
+        content: "important",
+        missing: "archive/a.md",
+        loading: false,
+        reads: [`/api/fs/${MOVED}`, "/api/fs/archive/a.md"],
+        notes: [`Re-open of ${MOVED} ended: notes/a.md was renamed to archive/a.md.`],
+      });
+  });
+
   describe("and Hybrid Nav", () => {
     function shownCopy(): FileTab {
       const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
@@ -1121,6 +1202,37 @@ describe("a Reload's install over a push an ended session left in doubt", () => 
       installed: { push: false, sent: null },
       writes: [{ token: "150", body: "theirs to!" }],
     });
+  });
+});
+
+describe("an Overwrite chosen while a Reload reads", () => {
+  test("and a rename that ends that Reload: the next save names the base the text descends from and meets the file as the write conflict, not replaced", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    resetLayout([heldTab({ unresolvedLiveSave: false, saveError: null, externalChange: false })]);
+    await saveTab(readTab(TAB)!);
+    const asked = { open: conflictDialog.open, current: conflictDialog.currentMtimeNs };
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    // The click's save writes nothing over a load.
+    await overwriteConflictedTab();
+    rekeyTabsForRename(PATH, "notes/b.md");
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    await settle();
+    await saveTab(readTab(TAB)!);
+
+    expect({ asked, writes, bases, puts, file: file!.text, prompt: conflictDialog.open, content: readTab(TAB)!.content })
+      .toEqual({
+        asked: { open: true, current: "150" },
+        writes: [{ token: "100", body: "important" }, { token: "150", body: "important" }],
+        bases: [sha256("old"), sha256("old")],
+        puts: ["/api/fs/notes/a.md", "/api/fs/notes/b.md"],
+        file: "theirs to",
+        prompt: true,
+        content: "important",
+      });
   });
 });
 

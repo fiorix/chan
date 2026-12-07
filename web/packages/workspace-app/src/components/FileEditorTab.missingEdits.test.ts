@@ -4,7 +4,8 @@
 // choices that keep them: Save here writes them back to the tab's path,
 // recreating the file, and Find and Close stay. Both re-opens load another
 // read over the buffer, so they are offered only to a tab with nothing to
-// lose, as before.
+// lose, as before. A load reading over the tab leaves its edits in place
+// until its install, so the choices stay those that keep them while it reads.
 
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -14,7 +15,7 @@ import { api } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { dismissStatus, refreshWorkspace } from "../state/store.svelte";
-import { layout, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { layout, reloadTabFromDisk, type FileTab, type LeafNode } from "../state/tabs.svelte";
 
 class TestResizeObserver {
   observe() {}
@@ -138,6 +139,29 @@ describe("the missing state of a tab with unsaved edits", () => {
     expect(target.querySelector(".missing-file-state"), "the tab is the file's again").toBeNull();
     const tab = (layout.nodes[PANE] as LeafNode).tabs[0] as FileTab;
     expect(tab.saved).toBe(TYPED);
+  });
+
+  test("while a load reads over it, still offers Save here and no re-open, so no re-open replaces the edits", async () => {
+    let fail: (e: Error) => void = () => {};
+    vi.spyOn(api, "readStream").mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    const target = await host(missingTab(TYPED, "# Gone\n"));
+    const reloading = reloadTabFromDisk("gone-tab");
+    await settle();
+    const during = labels(target);
+    // Offered or not, the suggested re-open is what would replace the edits.
+    target.querySelector<HTMLButtonElement>(".suggest-reopen")?.click();
+    await settle();
+    fail(new Error("read failed"));
+    await reloading;
+    await settle();
+
+    const tab = (layout.nodes[PANE] as LeafNode).tabs[0] as FileTab;
+    expect({ during, path: tab.path, content: tab.content, loading: tab.loading }).toEqual({
+      during: ["Save here", "Find", "Close"],
+      path: GONE,
+      content: TYPED,
+      loading: false,
+    });
   });
 });
 

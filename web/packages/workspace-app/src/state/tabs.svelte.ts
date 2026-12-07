@@ -3772,6 +3772,9 @@ const tabLoadControllers = new Map<string, AbortController>();
 /// file; its `error` replaces the editor until a complete load gives it a
 /// buffer to show.
 const tabLoadFailures = new Set<string>();
+/// The file a running re-open by a pick reads, by tab id: what ends that
+/// load names it, where the tab's own path says nothing of it.
+const tabLoadReopens = new Map<string, string>();
 
 /// Whether `t` holds a buffer that a load must not touch before its read is
 /// whole: text, a saved text, a file token, the unsaved mark, a missing
@@ -3789,8 +3792,9 @@ function holdsBuffer(t: FileTab): boolean {
 /// loading. A loading tab holds its buffer until the load's install, so what
 /// would remove a tab or put a read over its text asks this too, loading or
 /// not: a close (a draft's included), a move to another window, a layout
-/// reconcile, a draft's promotion, a rename and a replace's reload.
-function holdsUnsavedText(t: FileTab): boolean {
+/// reconcile, a draft's promotion, a rename, a replace's reload, and the
+/// missing panel's choice between Save here and the re-opens.
+export function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
 
@@ -3832,6 +3836,7 @@ function endTabLoad(tabId: string): void {
   tabLoadControllers.get(tabId)?.abort();
   tabLoadControllers.delete(tabId);
   tabLoadFailures.delete(tabId);
+  tabLoadReopens.delete(tabId);
   tabLoadVersions.set(tabId, (tabLoadVersions.get(tabId) ?? 0) + 1);
 }
 
@@ -3865,6 +3870,8 @@ async function loadTabContent(
   const controller = new AbortController();
   tabLoadControllers.set(tabId, controller);
   tabLoadFailures.delete(tabId);
+  if (reopen) tabLoadReopens.set(tabId, path);
+  else tabLoadReopens.delete(tabId);
   // The load replaces the token an Overwrite adopted and the text it would
   // have written over, so a choice made before it ends here. One made while
   // it runs ends where the load does.
@@ -4038,6 +4045,7 @@ async function loadTabContent(
     clearTimeout(stallTimer);
     if (tabLoadVersions.get(tabId) === loadVersion) {
       tabLoadControllers.delete(tabId);
+      tabLoadReopens.delete(tabId);
       // An Overwrite clicked while the load ran marked a tab whose save
       // builds no write, and the text it chose to write over may not be what
       // the tab holds: the file's text, or a missing file. However the load
@@ -5322,7 +5330,10 @@ export function enterPaneMode(): void {
 /// stay mounted on the draft's tabs while the mode is up, so a remote edit
 /// applied then lives there and has to survive the commit. The path, kind
 /// and mode stay the draft's too, unless the live tab moved to another file
-/// during the mode (`carryLiveAuthorityState`).
+/// during the mode (`carryLiveAuthorityState`). And where the commit keeps
+/// the draft's own buffer and base over a live buffer another writer
+/// replaced, the marks of that buffer stay the draft's
+/// (`PANE_MODE_MARK_FIELDS`).
 const PANE_MODE_SESSION_FIELDS = [
   "diskConflicted",
   "externalChange",
@@ -5336,6 +5347,21 @@ const PANE_MODE_SESSION_FIELDS = [
   "unresolvedLiveSave",
   "loading",
   "loadProgress",
+] as const;
+
+/// The marks a tab's buffer carries: the save a session could not confirm,
+/// a push whose outcome is unknown and the text it sent, and the line that
+/// says why. They describe the buffer they were set over, so the commit takes
+/// the live tab's with the session fields where it takes the live tab's base
+/// or buffer, and keeps the draft's where the draft keeps its own: the live
+/// tab's then describe the buffer the writer that replaced it (a load's
+/// install, a sibling's save) put there, which the commit drops, and the
+/// draft's buffer still holds the text its own marks are about.
+const PANE_MODE_MARK_FIELDS = [
+  "saveError",
+  "unresolvedLivePush",
+  "lastLivePushText",
+  "unresolvedLiveSave",
 ] as const;
 
 /// The other half: the bytes the authority holds and the version that names
@@ -5447,6 +5473,7 @@ function carryLiveAuthorityState(next: LayoutState): void {
         t.fileKind = from.fileKind;
         t.mode = from.mode;
       }
+      const ownMarks = PANE_MODE_MARK_FIELDS.map((field) => t[field]);
       for (const field of PANE_MODE_SESSION_FIELDS) {
         (t as Record<string, unknown>)[field] = from[field];
       }
@@ -5481,6 +5508,11 @@ function carryLiveAuthorityState(next: LayoutState): void {
         }
         continue;
       }
+      // Both copies' texts moved: the draft keeps its buffer and base, and
+      // the marks that buffer carries.
+      PANE_MODE_MARK_FIELDS.forEach((field, i) => {
+        (t as Record<string, unknown>)[field] = ownMarks[i];
+      });
       t.externalChange = true;
     }
   }
@@ -10301,11 +10333,18 @@ export function rekeyTabsForRename(from: string, to: string): void {
 /// path the file left. A tab that holds unsaved text keeps it with the base
 /// it descends from, as after a read that failed, and the status line says
 /// so; any other tab (a clean buffer, a first open) is read again where the
-/// file now is, a load that supersedes the one reading `before`.
+/// file now is, a load that supersedes the one reading `before`. A re-open by
+/// a pick reads another file, and a rename of the tab's own path (its
+/// folder's) ends it the same way; the status line names the pick it ended.
 function followRenameWhileLoading(t: FileTab, before: string): void {
+  const picked = tabLoadReopens.get(t.id);
+  const ended = picked === undefined
+    ? `Reload of ${before} ended: the file was renamed to ${t.path}.`
+    : `Re-open of ${picked} ended: ${before} was renamed to ${t.path}.`;
   if (holdsUnsavedText(t)) {
-    endLoadKeepingText(t, `Reload of ${before} ended: the file was renamed to ${t.path}. The tab keeps its text.`);
+    endLoadKeepingText(t, `${ended} The tab keeps its text.`);
     return;
   }
+  if (picked !== undefined) notify(ended);
   void loadTabContent(t.id, t.path);
 }
