@@ -7459,7 +7459,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     });
   });
 
-  test("another writer's edit heard in the mode, a disk conflict ended by Overwrite disk, whose answer gives the layout's copy the server's text, then another writer's edit heard, then Escape: the layout's copy takes the draft's text under the base named for it, so nothing pushes a removal of that edit", async () => {
+  test("another writer's edit heard in the mode, a disk conflict ended by Overwrite disk, whose answer the session takes over the copies' texts and whose flush and snapshot name the server's text on the layout's copy, then another writer's edit heard, then Escape: the layout's copy takes the draft's text under the base named for it, so nothing pushes a removal of that edit", async () => {
     const f = await twoWindows();
     enterPaneMode();
     await exclaimedElsewhere(f);
@@ -7472,7 +7472,7 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     resolveConfirm(true);
     await overwriting;
     await micro();
-    const overwritten = { draft: drafted().content, layout: writer().content };
+    const overwritten = { draft: drafted().content, layout: writer().content, ...named() };
     append(f.observer, "?"); await micro();
     f.authority.process(f.observerSocket);
     await f.observerSocket.drain(); await f.socket.drain();
@@ -7480,7 +7480,9 @@ describe("a resolution answered while Hybrid Nav is up", () => {
     handedTheShownCopy(f.view); await micro();
     await f.authority.settle();
     expect({ overwritten, tab: writer().content, editor: text(f.view), pushes: f.socket.pushes().length }).toEqual({
-      overwritten: { draft: "hello!", layout: "hello!" }, tab: "hello!?", editor: "hello!?", pushes: 0,
+      overwritten: { draft: "hello!", layout: "hello", saved: "hello!", version: 1, epoch: f.authority.epoch,
+        mtime: "3000000000" },
+      tab: "hello!?", editor: "hello!?", pushes: 0,
     });
     converged(f, "hello!?");
   });
@@ -8313,7 +8315,7 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     expect({ conflicted: writer().diskConflicted, resolved: resolve.mock.calls.length }).toEqual({ conflicted: false, resolved: 0 });
   });
 
-  test("Overwrite disk over a save the conflict held, whose answer comes after the conflict's end and before the server's flush and snapshot: the unsaved mark ends at the answer, the tab's text being known written", async () => {
+  test("Overwrite disk over a save the conflict held, whose answer comes after the conflict's end and before the server's flush and snapshot: the unsaved mark stands at the answer, since a conflict's end says nothing of the disk, and ends at the server's flush", async () => {
     const f = await setup();
     f.authority.disk = "theirs";
     f.authority.conflict(true);
@@ -8334,8 +8336,17 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
         authority_version: a.version, authority_epoch: a.epoch, disk_conflicted: false, writable: true };
     });
     await overwriteDisk();
-    expect({ held, mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()) }).toEqual({
-      held: { line: SENTENCES.diskConflict, mark: true }, mark: false, unsaved: false,
+    const answered = { mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()) };
+    // The flush that wrote the server's text, then the snapshot, as
+    // chan-server's overwrite_conflict fans them.
+    const a = f.authority;
+    a.broadcast({ type: "flush", dirty: false, mtime_ns: a.mtimeNs, size: a.disk.length });
+    a.broadcast(a.snapshot());
+    for (const socket of a.attachments) await socket.drain();
+    expect({ held, answered, flushed: { mark: writer().unresolvedLiveSave === true, unsaved: isDirty(writer()) } }).toEqual({
+      held: { line: SENTENCES.diskConflict, mark: true },
+      answered: { mark: true, unsaved: true },
+      flushed: { mark: false, unsaved: false },
     });
   });
 
