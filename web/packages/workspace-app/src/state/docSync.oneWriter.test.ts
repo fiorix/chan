@@ -13,14 +13,6 @@
 // own edit as unconfirmed applies that update as another writer's, so a
 // write of the tab's text beside a live session is what doubles an edit.
 // Every write the page makes over the files route goes through that model.
-//
-// The tests marked `fails` state that the files route's save writes a tab's
-// text after its session ends over text a server object took and did not
-// write. Against chan-server it does not: the tab names that text as its
-// saved text, the save names its hash as the base it is made from
-// (`base_sha256`), and the files route, which decides by that hash alone
-// where no session holds the path, finds the file without that text and
-// refuses the save as the write conflict, both texts kept.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChangeSet, type Compartment, EditorState, StateEffect, Text, type TransactionSpec } from "@codemirror/state";
@@ -275,6 +267,34 @@ class Authority {
     this.disk = this.text.toString();
     this.broadcast({ type: "flush", dirty: false, mtime_ns: this.touch(), size: this.disk.length });
   }
+  /// The server closes the session (`close_sessions` in
+  /// doc_sessions/mod.rs, which a workspace-mode reset reaches through
+  /// `close_all`): a forced flush of what it holds comes first
+  /// (`flush_and_record`), which writes the file and says so with a flush
+  /// frame naming the file's new time (`finish_flush`), or says the write
+  /// failed (`note_flush_failure`), as a session in disk conflict says it
+  /// writes nothing; then `closed` to every attachment, after which the
+  /// object takes nothing and its attachments hear nothing more.
+  close(reason: string) {
+    if (this.conflicted) this.broadcast({ type: "flush", dirty: true, error: CONFLICT_FLUSH_ERROR });
+    else this.flush();
+    this.closed = true;
+    this.broadcast({ type: "closed", reason });
+    this.attachments.clear();
+  }
+  /// The session object a workspace-mode reset's refill of the workspace
+  /// builds from the record of text this object's close could not write
+  /// (`close_workspace_sessions` with `Keep::Nothing` in routes/metadata.rs,
+  /// then `load_editor_recoveries`): the same text, not written, under a new
+  /// object with its own count, over the file as it is.
+  fromRecord(): Authority {
+    const next = new Authority(this.text.toString(), 0, this.names);
+    next.disk = this.disk;
+    next.mtimeNs = this.mtimeNs;
+    next.dirty = true;
+    next.failing = this.failing;
+    return next;
+  }
   /// The disk conflict begins or ends, said once to every attachment. One
   /// begins where another program wrote the file.
   conflict(active: boolean) {
@@ -282,15 +302,20 @@ class Authority {
     this.broadcast({ type: "conflict", active, ...(active ? { disk_mtime_ns: this.touch() } : {}) });
   }
   /// A write of the whole text over the files route, as the session takes
-  /// it. A write of the text it holds is taken. Any other is judged in the
-  /// server's order: refused for another object's id, as missing its
-  /// precondition where it names no version, for another version, as missing
-  /// its precondition where it names no file time, and for another file time
-  /// than its last write's; else one `$http` update fanned to every
-  /// attachment, which reaches them before the request is answered. A
-  /// server that names no object reads none a write names, and names none
-  /// in its answers.
-  async http(content: string, version: number | null, epoch: string | null, mtimeNs: string | null, mtime: number | null) {
+  /// it (chan-server's `http_replace_refusal` and
+  /// `check_write_preconditions_based`). A write of the text it holds is
+  /// taken. One that names the hash of the text it is based on (`base`) is
+  /// missing its precondition where it names no version, and otherwise
+  /// judged by that hash alone, held against the session's text. Any other
+  /// is judged in the server's order: refused for another object's id, as
+  /// missing its precondition where it names no version, for another
+  /// version, as missing its precondition where it names no file time, and
+  /// for another file time than its last write's; else one `$http` update
+  /// fanned to every attachment, which reaches them before the request is
+  /// answered. A server that names no object reads none a write names, and
+  /// names none in its answers.
+  async http(content: string, version: number | null, epoch: string | null, mtimeNs: string | null, mtime: number | null,
+    base: string | null = null) {
     writes.push(content);
     const own = this.names ? this.epoch : null;
     const refusal = (status = 409) => new ApiError(status, "the file changed", { code: "write_conflict",
@@ -299,11 +324,16 @@ class Authority {
     // A session in disk conflict takes no write: the caller resolves it.
     if (this.conflicted) throw refusal();
     if (content !== this.text.toString()) {
-      if (own !== null && epoch !== null && epoch !== own) throw refusal();
-      if (version === null) throw refusal(428);
-      if (version !== this.version) throw refusal();
-      if (mtimeNs === null && mtime === null) throw refusal(428);
-      if (this.timeDiffers(mtimeNs, mtime)) throw refusal();
+      if (base !== null) {
+        if (version === null) throw refusal(428);
+        if (base !== sha256(this.text.toString())) throw refusal();
+      } else {
+        if (own !== null && epoch !== null && epoch !== own) throw refusal();
+        if (version === null) throw refusal(428);
+        if (version !== this.version) throw refusal();
+        if (mtimeNs === null && mtime === null) throw refusal(428);
+        if (this.timeDiffers(mtimeNs, mtime)) throw refusal();
+      }
       const changes = replace(this.text.toString(), content);
       this.text = Text.of(content.split("\n"));
       this.log.push({ clientID: "$http", changes });
@@ -463,6 +493,10 @@ class Authority {
 }
 
 const SENTENCES = DOC_SAVE_SENTENCES;
+/// What chan-server's flush says of a session in disk conflict
+/// (`CONFLICT_FLUSH_ERROR` in doc_sessions/mod.rs).
+const CONFLICT_FLUSH_ERROR =
+  "the file changed on disk and conflicts with this text; nothing is written until the conflict is resolved";
 /// Time past the quiet window that a page which waits on a sent push before
 /// writing the text over the files route would need to make that write. The
 /// tests advance past it, so such a write shows as a failure and not as a
@@ -600,7 +634,9 @@ beforeEach(() => {
   localStorage.setItem("chan.docsync", "1");
   setSocketFactory(url => new Socket(url) as unknown as WebSocket);
   vi.spyOn(api, "write").mockImplementation(async (_path, content, mtimeNs, mtime, version, loaded, epoch) => {
-    if (server !== null && !server.closed && !server.gone) return server.http(content, version ?? null, epoch ?? null, mtimeNs ?? null, mtime ?? null);
+    if (server !== null && !server.closed && !server.gone) {
+      return server.http(content, version ?? null, epoch ?? null, mtimeNs ?? null, mtime ?? null, baseSha256(loaded));
+    }
     // No session holds the path, or the one that does let its file go: the
     // route writes the file itself.
     if (server !== null) return server.diskWrite(content, mtimeNs ?? null, mtime ?? null, baseSha256(loaded));
@@ -1741,25 +1777,23 @@ describe("a redial of a session that holds a save over text not known written", 
 });
 
 describe("a session that stops for good hands the save to the files route", () => {
-  test.fails("the server closes the session while a save waits: the save is written in the same call", async () => {
+  test("the server closes the session while a save waits: its closing write, which it says, answers the save in the same call, and nothing goes over the files route", async () => {
     const f = await setup();
     await confirmed(f, "Y");
     let done = false;
     const saving = saveTab(writer()).then(() => { done = true; });
     await micro();
     const waiting = !done;
-    f.authority.closed = true;
-    f.socket.inbound.push({ type: "closed", reason: "reset" });
-    await f.socket.drain();
+    await closedByServer(f);
     await turns();
-    expect({ waiting, done, writes, ...clean() }).toEqual({
-      waiting: true, done: true, writes: ["helloY"],
+    expect({ waiting, done, writes, disk: f.authority.disk, ...clean() }).toEqual({
+      waiting: true, done: true, writes: [], disk: "helloY",
       line: null, unsaved: false, mark: false, pushUnanswered: false, state: "off",
     });
     await saving;
   });
 
-  test.fails("the server refuses the attach for good on a redial while a save waits: the save is written in the same call", async () => {
+  test("the server refuses the attach for good on a redial while a save waits: the save is written in the same call", async () => {
     const f = await setup();
     await confirmed(f, "Y");
     f.socket.drop();
@@ -1767,7 +1801,10 @@ describe("a session that stops for good hands the save to the files route", () =
     const saving = saveTab(writer()).then(() => { done = true; });
     await vi.advanceTimersByTimeAsync(500);
     const waiting = !done;
-    f.authority.closed = true;
+    // The server refuses an attach for good only where no live session holds
+    // the path, so the one that held Y was closed, after its closing write,
+    // which the lost socket did not hear.
+    await closedByServer(f);
     const next = last();
     next.open();
     next.inbound.push({ type: "hello" }, { type: "error", reason: "attach-failed", message: "not found" });
@@ -1814,26 +1851,24 @@ describe("a session that stops for good hands the save to the files route", () =
     await saving;
   });
 
-  test.fails("the server closes the session while a hold over text it has not written stands: the tab stays unsaved and the files route's save writes it", async () => {
+  test("the server closes the session while a hold over text it has not written stands: its closing write, which it says, ends the hold, and nothing goes over the files route", async () => {
     const f = await setup();
     await confirmed(f, "Y");
     await save();
     f.authority.lose(f.socket);
     // The redial is answered; the server still has not written the file.
-    const next = await redial(f);
+    await redial(f);
     expect({ state: writer().doc?.state, ...kept() }).toEqual({
       state: "attached", line: SENTENCES.waitingForDisk, unsaved: true, pushUnanswered: false, held: true,
     });
-    f.authority.closed = true;
-    next.inbound.push({ type: "closed", reason: "reset" });
-    await next.drain();
+    await closedByServer(f);
     expect({ writes, disk: f.authority.disk, ...clean() }).toEqual({
-      writes: [], disk: "hello", line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true, pushUnanswered: false, state: "off",
+      writes: [], disk: "helloY", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "off",
     });
     scheduleAutosave("pane-test", "writer");
     await vi.advanceTimersByTimeAsync(801);
     expect({ writes, disk: f.authority.disk, ...clean() }).toEqual({
-      writes: ["helloY"], disk: "helloY", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "off",
+      writes: [], disk: "helloY", line: null, unsaved: false, mark: false, pushUnanswered: false, state: "off",
     });
   });
 
@@ -2411,24 +2446,18 @@ describe("a session that ends while a held save's text is not known to be in the
   // Each way a session ends, and whether the server's session object is
   // still there to take the files route's write.
   const ENDINGS: [name: string, server: "gone" | "there", end: (f: Fixture) => Promise<void>][] = [
-    ["the server's closed frame", "gone", async f => {
-      f.authority.closed = true;
-      f.socket.inbound.push({ type: "closed", reason: "shutdown" });
-      await f.socket.drain();
-    }],
-    ["an attach the server refuses for good", "gone", async f => {
+    ["the server's closed frame", "there", closedByServer],
+    ["an attach the server refuses for good", "there", async f => {
       f.socket.drop();
       await vi.advanceTimersByTimeAsync(500);
-      f.authority.closed = true;
       const next = last();
       next.open();
       next.inbound.push({ type: "hello" }, { type: "error", reason: "attach-failed", message: "not found" });
       await next.drain();
     }],
-    ["a snapshot with CRLF line ends", "gone", async f => {
+    ["a snapshot with CRLF line ends", "there", async f => {
       f.socket.drop();
       await vi.advanceTimersByTimeAsync(500);
-      f.authority.closed = true;
       const next = last();
       next.open();
       next.inbound.push({ type: "hello" }, { ...f.authority.snapshot(), doc: "hello\r\n" });
@@ -2442,7 +2471,7 @@ describe("a session that ends while a held save's text is not known to be in the
     }],
   ];
 
-  async function endedThenSaved(serverIs: "gone" | "there", end: (f: Fixture) => Promise<void>) {
+  test.each(ENDINGS)("%s: the tab stays unsaved with its reason, and the files route's save is what writes it", async (_name, serverIs, end) => {
     const f = await heldUnwritten();
     await end(f);
     expect({ session: docSessionFor("writer")?.ownsSaves() ?? false, disk: f.authority.disk, ...left() }).toEqual({
@@ -2463,23 +2492,18 @@ describe("a session that ends while a held save's text is not known to be in the
     expect({ disk: f.authority.disk, ...left() }).toEqual({
       disk: "helloY", writes: ["helloY"], line: null, unsaved: false, mark: false, held: false,
     });
-  }
-  const SAVE_HAS_NO_SESSION = "%s: the tab stays unsaved with its reason, and the files route's save is what writes it";
-  test.each(ENDINGS.filter(([, serverIs]) => serverIs === "there"))(SAVE_HAS_NO_SESSION,
-    (_name, serverIs, end) => endedThenSaved(serverIs, end));
-  test.fails.each(ENDINGS.filter(([, serverIs]) => serverIs === "gone"))(SAVE_HAS_NO_SESSION,
-    (_name, serverIs, end) => endedThenSaved(serverIs, end));
+  });
 
-  test.fails("the close of such a tab runs the files route's save and closes on its answer, with no question", async () => {
+  test("the close of such a tab runs the files route's save and closes on its answer, with no question", async () => {
     const f = await heldUnwritten();
-    f.authority.closed = true;
-    f.socket.inbound.push({ type: "closed", reason: "shutdown" });
-    await f.socket.drain();
+    await closedByServer(f);
+    // The disk takes writes again.
+    f.authority.failing = null;
     await closeTab("pane-test", "writer");
     expect({ asked: confirmState.open, writes, disk: f.authority.disk, open: readTab("writer") !== undefined }).toEqual({
       asked: false, writes: ["helloY"], disk: "helloY", open: false,
     });
-  }, 2000);
+  });
 
   test("a tab closed over the held save asks first, and Close without saving is the person's answer", async () => {
     const f = await heldUnwritten();
@@ -2840,7 +2864,7 @@ describe("the unsaved mark ends only where the text is known written, the person
     return f;
   }
 
-  test.fails("a closed frame over a batch given up for the server's text, which the server holds unwritten: the tab stays unsaved, and the close's save writes it", async () => {
+  test("a closed frame over a batch given up for the server's text, which the server holds unwritten: the tab stays unsaved, and the close's save writes it", async () => {
     const f = await heldOnWriteError();
     // Z goes out and is lost with its socket; the editor is remounted, so the
     // redial's snapshot cannot prove the batch, and the person takes the
@@ -2858,17 +2882,17 @@ describe("the unsaved mark ends only where the text is known written, the person
     expect({ fenced: f.session.isHoldingDiscardedBatch(), ...marks() }).toEqual({
       fenced: true, writes: [], tab: "helloY", line: SENTENCES.discardedWaiting, unsaved: true, mark: true, push: true,
     });
-    f.authority.closed = true;
-    next.inbound.push({ type: "closed", reason: "shutdown" });
-    await next.drain();
+    await closedByServer(f);
     expect({ disk: f.authority.disk, ...marks() }).toEqual({
-      disk: "hello", writes: [], tab: "helloY", line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true, push: false,
+      disk: "hello", writes: [], tab: "helloY", line: WRITE_ERROR, unsaved: true, mark: true, push: false,
     });
+    // The disk takes writes again.
+    f.authority.failing = null;
     await closeTab("pane-test", "writer");
     expect({ asked: confirmState.open, writes, disk: f.authority.disk, open: readTab("writer") !== undefined }).toEqual({
       asked: false, writes: ["helloY"], disk: "helloY", open: false,
     });
-  }, 2000);
+  });
 
   /// Held over Y, which the server cannot write; Z sent and taken back out,
   /// so the tab's text is its saved text again; the server rebuilt from the
@@ -2961,22 +2985,20 @@ describe("the unsaved mark ends only where the text is known written, the person
     });
   });
 
-  test.fails("a save that waits when the server closes the session, whose files route write then fails: the tab stays unsaved, and the next save writes it", async () => {
+  test("a save that waits when the server closes the session: its closing write, which it says, answers the save, so no write goes over the files route, where one would have failed", async () => {
     const f = await setup();
     await confirmed(f, "Y");
     vi.mocked(api.write).mockRejectedValueOnce(new TypeError("Failed to fetch"));
     const saving = saveTab(writer()).then(() => null, (e: Error) => e.message);
     await micro();
-    f.authority.closed = true;
-    f.socket.inbound.push({ type: "closed", reason: "shutdown" });
-    await f.socket.drain();
-    expect(await saving).toBe("Failed to fetch");
+    await closedByServer(f);
+    expect(await saving).toBe(null);
     expect({ disk: f.authority.disk, ...marks() }).toEqual({
-      disk: "hello", writes: [], tab: "helloY", line: SENTENCES.stoppedUnwritten, unsaved: true, mark: true, push: false,
+      disk: "helloY", writes: [], tab: "helloY", line: null, unsaved: false, mark: false, push: false,
     });
     await autosave();
     expect({ disk: f.authority.disk, ...marks() }).toEqual({
-      disk: "helloY", writes: ["helloY"], tab: "helloY", line: null, unsaved: false, mark: false, push: false,
+      disk: "helloY", writes: [], tab: "helloY", line: null, unsaved: false, mark: false, push: false,
     });
   });
 
@@ -3972,14 +3994,14 @@ describe("a push on the wire when its session is released", () => {
     });
   });
 
-  test("the same, with the server writing the document between the release and the save, as it does when the last attachment leaves: the files route's save names a file time the server has moved past, and meets the conflict with nothing lost", async () => {
+  test("the same, with the server writing the document between the release and the save, as it does when the last attachment leaves: the files route's save names a file time the server has moved past and the text it wrote as its base, which the session takes, with nothing lost", async () => {
     const f = await setup();
     await echoedUnderAQuestion(f);
     append(f.view, "Z"); await micro();
     releaseDocSession("writer", { immediate: true });
     f.authority.flush();
     await save();
-    expect(met(f)).toEqual({ dialog: true, tab: "helloYZ", unsaved: true, server: "helloY", disk: "helloY", writes: ["helloYZ"] });
+    expect(met(f)).toEqual({ dialog: false, tab: "helloYZ", unsaved: false, server: "helloYZ", disk: "helloYZ", writes: ["helloYZ"] });
   });
 
   test("the editor remounted, a redial's snapshot opening a question over the push, then the push landing late, its echo heard and written, Z typed, and the socket lost and dialed again before a release: the redial names the text the push made, so the files route's save writes the tab's text once", async () => {
@@ -4436,7 +4458,7 @@ describe("an editor whose text collab did not carry while its push waited, met b
     });
   });
 
-  test.each([ENDS[0], ENDS[2]])("a question open over the push from a redial's snapshot, then another writer's edit and its undoing heard, then %s: the tab names the push's base, and its save is judged from it: the server's object, past that base, meets the save as the conflict, and a file the files route writes itself, which holds that base's text again, takes it with nothing lost", async (_how, end) => {
+  test.each([ENDS[0], ENDS[2]])("a question open over the push from a redial's snapshot, then another writer's edit and its undoing heard, then %s: the tab names the push's base, which the server's text is again, so its save is taken, by the server's object or by the files route writing the file itself, with nothing lost", async (_how, end) => {
     const f = await setup();
     append(f.view, "Y"); await micro();
     await remountView(f);
@@ -4450,15 +4472,12 @@ describe("an editor whose text collab did not carry while its push waited, met b
     await end(f);
     const ended = { saved: writer().saved ?? null, version: writer().authorityVersion ?? null };
     await save();
-    // The closed frame leaves no session to hold the path: the files route
-    // writes the file itself, judged by the base the save names.
+    // After the closed frame no session holds the path, and the files route
+    // writes the file itself.
     const closed = f.authority.closed;
-    if (!closed) f.authority.flush();
     expect({ ended, saved: met(f) }).toEqual({
       ended: { saved: "hello", version: 0 },
-      saved: closed
-        ? { dialog: false, tab: "helloY", unsaved: false, server: "hello", disk: "helloY", writes: ["helloY"] }
-        : { dialog: true, tab: "helloY", unsaved: true, server: "hello", disk: "hello", writes: ["helloY"] },
+      saved: { dialog: false, tab: "helloY", unsaved: false, server: closed ? "hello" : "helloY", disk: "helloY", writes: ["helloY"] },
     });
   });
 
@@ -5025,13 +5044,17 @@ describe("an editor between mounts with no push waiting, met by another writer's
 /// names: what its next classic write names as its precondition.
 const named = () => ({ saved: writer().saved ?? null, version: writer().authorityVersion ?? null,
   epoch: writer().authorityEpoch ?? null, mtime: writer().savedMtimeNs ?? null });
-/// The server's closed frame, after the server wrote what it held: the
-/// session stops for good and stays registered, and the files route writes
-/// the file itself.
+/// The server's closed frame at a workspace-mode reset: the server writes
+/// what the session holds and says so, then closes it (`Authority.close`),
+/// and the writer's session stops for good and stays registered. Where the
+/// closing write failed, the refilled workspace holds the text in a session
+/// built from its record (`Authority.fromRecord`), which a classic save
+/// then reaches; otherwise no session holds the path and the files route
+/// writes the file itself.
 async function closedByServer(f: Fixture) {
-  f.authority.closed = true;
-  f.socket.inbound.push({ type: "closed", reason: "shutdown" });
+  f.authority.close("reset");
   await f.socket.drain();
+  if (f.authority.disk !== f.authority.text.toString()) server = f.authority = f.authority.fromRecord();
 }
 /// The writer's editor destroyed with none in its place.
 function unmount(f: Fixture) {
@@ -6648,7 +6671,10 @@ describe("a tab no editor carries meets another server object without text the f
     });
   });
 
-  test.fails("the same with none in its place, then the server's closed frame: the tab stays unsaved with Y, and the files route's save writes it", async () => {
+  // The tab names Y, which the first object took and the server then lost,
+  // as its base: the file lacks it, so chan-server refuses the save by its
+  // base hash and the person chooses, with both texts kept.
+  test("the same with none in its place, then the server's closed frame: the tab stays unsaved with Y, and the files route's save meets the file without it as the write conflict", async () => {
     const f = await setup();
     await rebuiltWithoutY(f, UNBINDS[0]![1]);
     await closedByServer(f);
@@ -6656,7 +6682,7 @@ describe("a tab no editor carries meets another server object without text the f
     await save();
     expect({ ended, saved: met(f) }).toEqual({
       ended: { tab: "helloY", unsaved: true, mark: true },
-      saved: { dialog: false, tab: "helloY", unsaved: false, server: "hello", disk: "helloY", writes: ["helloY"] },
+      saved: { dialog: true, tab: "helloY", unsaved: true, server: "hello", disk: "hello", writes: ["helloY"] },
     });
   });
 
@@ -7788,7 +7814,7 @@ describe("no classic write while Hybrid Nav is up", () => {
 });
 
 describe("a save a session's end hands to the classic path while Hybrid Nav is up", () => {
-  async function snapshotJudgedThenEnded(end: (f: Fixture) => Promise<void>) {
+  test.each(SESSION_ENDS)("the first snapshot, holding another writer's edit, judged with no editor bound while the mode is up, a save waiting on the server's write, then %s before it lands: nothing goes over the files route while the mode is up, and after Enter the file holds the text the tab shows, which the server's closing write put there or the save writes", async (how, end) => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "hello", saved: "hello" })]);
     enterPaneMode();
     const authority = new Authority("hello");
@@ -7806,19 +7832,17 @@ describe("a save a session's end hands to the classic path while Hybrid Nav is u
     await saving;
     const during = { writes: [...writes], server: authority.text.toString(), disk: authority.disk,
       mark: writer().unresolvedLiveSave === true };
+    // The server's closed frame comes after its closing write, which answers
+    // the save; a release leaves the save to the files route.
+    const released = how === "a release";
     commitPaneMode();
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect({ during, tab: writer().content, unsaved: isDirty(writer()), writes, server: authority.text.toString(),
       disk: authority.disk }).toEqual({
-      during: { writes: [], server: "hello!", disk: "hello", mark: true },
-      tab: "hello!", unsaved: false, writes: ["hello!"], server: "hello!", disk: "hello!",
+      during: { writes: [], server: "hello!", disk: released ? "hello" : "hello!", mark: released },
+      tab: "hello!", unsaved: false, writes: released ? ["hello!"] : [], server: "hello!", disk: "hello!",
     });
-  }
-  const WRITTEN_AFTER_ENTER = "the first snapshot, holding another writer's edit, judged with no editor bound while the mode is up, a save waiting on the server's write, then %s before it lands: nothing is written while the mode is up, and after Enter the save writes the text the tab shows";
-  test.each(SESSION_ENDS.filter(([how]) => how === "a release"))(WRITTEN_AFTER_ENTER,
-    (_how, end) => snapshotJudgedThenEnded(end));
-  test.fails.each(SESSION_ENDS.filter(([how]) => how !== "a release"))(WRITTEN_AFTER_ENTER,
-    (_how, end) => snapshotJudgedThenEnded(end));
+  });
 
   test("Z typed while the socket was down in the mode and the editor swapped out, a save waiting, then a release: nothing is written while the mode is up and the mark stays, and after Enter the save writes Z, which ends the mark", async () => {
     const f = await setup();
