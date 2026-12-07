@@ -6903,13 +6903,18 @@ const saveAgainAfterCurrent = new Set<string>();
 /// bytes the tab did not load and names no hash of that text. The mark ends
 /// where the token and the loaded text agree again or the user is asked
 /// again: at an accepted write of the tab, at a conflict answered to a write
-/// built under it, and at a load, where it starts and where it ends, so a
-/// click made while the tab loads marks nothing past that load. A write that
-/// meets no answer and a save that builds no write leave it, or the next
-/// save would name the hash the user chose to write over and be refused for
-/// a file nobody changed since the click. It goes with the adopted token and
-/// so outlives a close: a reopened tab replays that token. It is kept by tab
-/// id: a move replaces the tab object between the click and the write.
+/// built under it, at a write a live session took and could not write to the
+/// file (503 `write_unflushed`) whose text and version the tab names, at a
+/// write built under it that was taken (accepted, or held unwritten by a
+/// session) while a rename moved the tab off its path, and at a load, where
+/// it starts and where it ends, so a click made while the tab loads marks
+/// nothing past that load. Past its end the next save names the tab's base,
+/// its hash included. A write that meets no answer and a save that builds no
+/// write leave it, or the next save would name the hash the user chose to
+/// write over and be refused for a file nobody changed since the click. It
+/// goes with the adopted token and so outlives a close: a reopened tab
+/// replays that token. It is kept by tab id: a move replaces the tab object
+/// between the click and the write.
 const overwritePending = new Set<string>();
 /// A live session named a base with a file's time on the tab, through its
 /// one gate: the tab names the file by that token now, so a Save here's
@@ -7830,6 +7835,11 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     // is on now: the tab keeps its text, base and mark, reads unsaved, and
     // its next save writes its own path.
     if (done.path !== path) {
+      // An Overwrite's choice this write was made under is answered, and the
+      // tab, which takes none of the answer, goes on naming the base its text
+      // descends from: its next save names that base at its own path, and the
+      // file there decides it, never the choice's token alone.
+      if (overwriting) overwritePending.delete(done.id);
       mirrorToSiblings(path, content, done.id);
       noteSavedStat(
         path,
@@ -7920,16 +7930,25 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     // tab names that text and version as its base, so its next save does not
     // meet its own write as the conflict, and stays marked unsaved, as the
     // file lacks the text. The save still failed, which the caller says.
+    //
+    // The answer carries out an Overwrite's choice the write was made under,
+    // wherever the tab is now, and a tab that names the text it sent names
+    // its base again: the choice ends either way, so the next save names the
+    // hash of the tab's base, not the choice's token alone, which a file
+    // another program wrote within one tick of that token would pass once
+    // the session is gone.
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
       const current = liveFileTabById(t.id) ?? live;
-      if (current.path === path && typeof data?.authority_version === "number") {
+      const named = current.path === path && typeof data?.authority_version === "number";
+      if (named) {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
         nameWrittenBaseOnShownCopy(current, generation);
         current.unresolvedLiveSave = true;
       }
+      if (overwriting || named) overwritePending.delete(current.id);
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
     // says so the way a tab whose file vanished does.

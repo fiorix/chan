@@ -98,8 +98,14 @@ let tokenless = false;
 /// file time it holds (null where it holds none: one an edit took after its
 /// file was removed, or one built again from a record, never written since).
 /// Its reads and refusals name the version and that time, and it judges a
-/// write as chan-server's session path does. `file` stands for its text.
-let session: { version: number; epoch: string; token: string | null } | null = null;
+/// write as chan-server's session path does. `file` stands for its text,
+/// unless `text` holds text it took and could not write to the file.
+let session: { version: number; epoch: string; token: string | null; text?: string } | null = null;
+/// The live session takes the next write it lets through and cannot write
+/// the file: it holds the write's text at the next version and answers 503
+/// `write_unflushed` naming that version and its object, and the file keeps
+/// its text.
+let unflushedNextPut = false;
 /// The authority version every write names, in order (null where none).
 let versions: (string | null)[] = [];
 /// The session object every write names, in order (null where none).
@@ -127,10 +133,11 @@ function read(stream: boolean): Response {
   const mtimeNs = tokenless ? null : session !== null ? session.token : file.token;
   const mtime = mtimeNs === null ? null : 1;
   const authority = session === null ? {} : { authority_version: session.version, authority_epoch: session.epoch };
-  if (!stream) return json(200, { path: PATH, content: file.text, mtime, mtime_ns: mtimeNs, writable: true, ...authority });
+  const content = session?.text ?? file.text;
+  if (!stream) return json(200, { path: PATH, content, mtime, mtime_ns: mtimeNs, writable: true, ...authority });
   const frames = [
-    { type: "meta", path: PATH, size: file.text.length, mtime, mtime_ns: mtimeNs, writable: true, ...authority },
-    { type: "chunk", content: file.text, bytes: file.text.length },
+    { type: "meta", path: PATH, size: content.length, mtime, mtime_ns: mtimeNs, writable: true, ...authority },
+    { type: "chunk", content, bytes: content.length },
     { type: "done" },
   ];
   return new Response(frames.map((f) => JSON.stringify(f) + "\n").join(""), { status: 200 });
@@ -146,7 +153,9 @@ function read(stream: boolean): Response {
 /// names a time is the conflict, one that names this object is judged by its
 /// version alone, and one that names no object misses its precondition, as
 /// its version could be another object's. A write taken is flushed, so the
-/// answer names the file's new time, which the session holds from then on.
+/// answer names the file's new time, which the session holds from then on;
+/// one whose flush fails (`unflushedNextPut`) is held at the next version and
+/// answered 503 `write_unflushed`.
 function sessionWrite(put: Put, version: string | null, epoch: string | null): Response {
   const held = session!;
   const answer = () => json(200, {
@@ -155,7 +164,8 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
     authority_version: held.version,
     authority_epoch: held.epoch,
   });
-  if (file !== null && put.body === file.text) return answer();
+  const text = held.text ?? file?.text ?? null;
+  if (text !== null && put.body === text) return answer();
   const refuse = (status = 409) => json(status, {
     error: "file changed on disk since it was read",
     code: "write_conflict",
@@ -168,7 +178,7 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
   if (put.ifAbsent !== null) return refuse();
   if (put.base !== null) {
     if (version === null) return refuse(428);
-    if (file === null || sha256(lf(file.text)) !== put.base) return refuse();
+    if (text === null || sha256(lf(text)) !== put.base) return refuse();
   } else {
     if (epoch !== null && epoch !== held.epoch) return refuse();
     if (version === null) return refuse(428);
@@ -181,9 +191,20 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
       if (put.token !== held.token) return refuse();
     }
   }
+  held.version += 1;
+  if (unflushedNextPut) {
+    unflushedNextPut = false;
+    held.text = put.body;
+    return json(503, {
+      error: "doc session accepted the write but the disk flush failed; retry",
+      code: "write_unflushed",
+      authority_version: held.version,
+      authority_epoch: held.epoch,
+    });
+  }
   file = { text: put.body, token: String(Number(file?.token ?? "0") + 1) };
   held.token = file.token;
-  held.version += 1;
+  delete held.text;
   return answer();
 }
 
@@ -291,6 +312,7 @@ beforeEach(() => {
   conflictedOnServer = false;
   tokenless = false;
   session = null;
+  unflushedNextPut = false;
   versions = [];
   epochs = [];
   deletes = [];
@@ -1087,6 +1109,9 @@ describe("a save's answer for the path its tab left while it saved", () => {
   /// Where the next write waits: before the server judges it, or once the
   /// server took it, before its answer reaches the page.
   let hold: { at: "judge" | "answer"; arrived: () => void; released: Promise<void> } | null = null;
+  /// A live session at the path takes the next write and cannot write the
+  /// file: the answer is 503 `write_unflushed`, and the file keeps its text.
+  let unflushed = false;
 
   /// Hold the next write at `at`. Resolves once it waits there, with the
   /// function that lets it go on.
@@ -1110,6 +1135,7 @@ describe("a save's answer for the path its tab left while it saved", () => {
     disk.set(PATH, { text: "loaded", token: "100" });
     notes = [];
     hold = null;
+    unflushed = false;
     setNotifyHandler((msg) => notes.push(msg));
     // A write is judged as `write` judges one, against the file at its own
     // path.
@@ -1134,7 +1160,11 @@ describe("a save's answer for the path its tab left while it saved", () => {
         await waiting.released;
       }
       file = disk.get(path) ?? null;
-      const answer = write(put);
+      const answer = unflushed
+        ? json(503, { error: "doc session accepted the write but the disk flush failed; retry", code: "write_unflushed",
+          authority_version: 9, authority_epoch: "object-1" })
+        : write(put);
+      unflushed = false;
       if (file !== null) disk.set(path, file);
       if (waiting?.at === "answer") {
         waiting.arrived();
@@ -1173,6 +1203,96 @@ describe("a save's answer for the path its tab left while it saved", () => {
       moved: "loaded and mine",
       after: false,
     });
+  });
+
+  test.each([
+    ["the server took it before the rename", false],
+    ["a live session at the old path took it before the rename and could not write the file (503 write_unflushed)", true],
+  ] as const)("an Overwrite's write answered after a rename moved its tab, where %s: the choice ends with the answer, so the tab's next save names its base at its new path, and the file there is met as the write conflict, not replaced", async (_when, unflushedAtOldPath) => {
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: "loaded and mine", saved: "loaded", savedMtime: 1,
+      savedMtimeNs: "100" })]);
+    disk.set(PATH, { text: "theirs", token: "150" });
+    await saveTab(readTab(TAB)!);
+    const asked = prompt();
+    unflushed = unflushedAtOldPath;
+    const waiting = holdNextWrite("answer");
+    const choosing = overwriteConflictedTab();
+    const release = await waiting;
+    rename(PATH, MOVED);
+    release();
+    await choosing;
+    const t = readTab(TAB)!;
+    const answered = { path: t.path, saved: t.saved, token: t.savedMtimeNs ?? null };
+    t.content = "loaded and mine, again";
+    await saveTab(t);
+
+    expect({ asked, answered, put: puts.at(-1), path: paths.at(-1), prompt: prompt(), moved: disk.get(MOVED)?.text })
+      .toEqual({
+        asked: { open: true, tab: TAB, current: "150" },
+        answered: { path: MOVED, saved: "loaded", token: "150" },
+        put: { token: "150", base: sha256("loaded"), ifAbsent: null, body: "loaded and mine, again" },
+        path: `/api/fs/${MOVED}`,
+        prompt: { open: true, tab: TAB, current: unflushedAtOldPath ? "150" : "151" },
+        moved: unflushedAtOldPath ? "theirs" : "loaded and mine",
+      });
+  });
+});
+
+describe("an Overwrite whose write a live session took and could not write to the file", () => {
+  /// A tab that read the file through a live session that holds its time,
+  /// whose save another writer's text refused, and whose Overwrite the
+  /// session took at the next version and could not write (503
+  /// `write_unflushed`): the file keeps the other writer's text.
+  async function overwriteUnflushed() {
+    file = { text: "loaded", token: "100" };
+    session = { version: 3, epoch: "object-1", token: "100" };
+    await loadedTab();
+    file = { text: "theirs", token: "150" };
+    session = { version: 4, epoch: "object-1", token: "150" };
+    readTab(TAB)!.content = "mine";
+    await saveTab(readTab(TAB)!);
+    const asked = prompt();
+    unflushedNextPut = true;
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+    return { asked, unflushed: { put: puts.at(-1), saved: t.saved, version: t.authorityVersion, unsaved: isDirty(t),
+      file: file.text } };
+  }
+  const UNFLUSHED = {
+    asked: { open: true, tab: TAB, current: "150" },
+    unflushed: { put: { token: "150", base: null, ifAbsent: null, body: "mine" }, saved: "mine", version: 5, unsaved: true,
+      file: "theirs" },
+  };
+
+  test("the session gone since, another program's write in the same tick of the file's time is met as the write conflict, not replaced: the choice ends with the answer, and the next save names the hash of the text the session took, with its version", async () => {
+    const { asked, unflushed } = await overwriteUnflushed();
+    session = null;
+    file = { text: "same-tick-theirs", token: "150" };
+    readTab(TAB)!.content = "mine2";
+    await saveTab(readTab(TAB)!);
+
+    expect({ asked, unflushed, put: puts.at(-1), version: versions.at(-1), file: file.text, prompt: prompt() }).toEqual({
+      ...UNFLUSHED,
+      put: { token: "150", base: sha256("mine"), ifAbsent: null, body: "mine2" },
+      version: "5",
+      file: "same-tick-theirs",
+      prompt: { open: true, tab: TAB, current: "150" },
+    });
+  });
+
+  test("the session still holding that text, the next save names it as its base and lands", async () => {
+    const { asked, unflushed } = await overwriteUnflushed();
+    readTab(TAB)!.content = "mine2";
+    await saveTab(readTab(TAB)!);
+
+    expect({ asked, unflushed, put: puts.at(-1), file: file?.text, prompt: prompt(), unsaved: isDirty(readTab(TAB)!) })
+      .toEqual({
+        ...UNFLUSHED,
+        put: { token: "150", base: sha256("mine"), ifAbsent: null, body: "mine2" },
+        file: "mine2",
+        prompt: { open: false, tab: null, current: null },
+        unsaved: false,
+      });
   });
 });
 
