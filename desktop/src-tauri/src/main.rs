@@ -3490,7 +3490,8 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
         } else {
             embedded
                 .close_workspace_root(Path::new(&key), false)
-                .await?
+                .await
+                .inspect_err(|_| drop_closed_serve(&app, &state, embedded, &stored))?
         };
         (stored, outcome)
     };
@@ -3510,11 +3511,12 @@ async fn close_workspace_from_handoff<R: tauri::Runtime>(
     Ok(outcome)
 }
 
-/// After a removal that failed, drop the serve of `stored` from the
-/// desktop's state when the host no longer has the workspace mounted: a
+/// After a close or a removal that failed, drop the serve of `stored` from
+/// the desktop's state when the host no longer has the workspace mounted: a
 /// removal refused once it had closed the workspace leaves it registered and
-/// off, and the desktop must not count it among its serves. One refused
-/// before it closed anything leaves the serve as it was.
+/// off, as a close whose teardown outlasted its bound leaves it off, and the
+/// desktop must not count it among its serves. One refused before it closed
+/// anything leaves the serve as it was.
 fn drop_closed_serve<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -15444,6 +15446,51 @@ mod tests {
             );
             assert!(
                 !desktop.served_keys().contains(&key),
+                "the desktop still counts a closed workspace among its serves"
+            );
+        }
+
+        /// A close handed to the desktop that fails once it has taken the
+        /// workspace down, as one whose teardown outlasts its bound while
+        /// something still holds the workspace, leaves the workspace closed,
+        /// so the desktop no longer counts it among its serves, as a removal
+        /// that fails after its close does.
+        #[cfg(unix)]
+        #[test]
+        fn a_handoff_close_that_fails_after_its_close_drops_the_serve() {
+            if !own_home("a_handoff_close_that_fails_after_its_close_drops_the_serve") {
+                return;
+            }
+            let desktop = Desktop::new();
+            let root = tempfile::tempdir().expect("root");
+            let stored = desktop.register(root.path());
+            desktop.restore(&stored);
+            let key = stored.to_string_lossy().into_owned();
+            assert!(
+                desktop.served_keys().contains(&key),
+                "fixture: the restore serves the workspace"
+            );
+            let held = desktop
+                .embedded()
+                .host_for_tests()
+                .live_workspace(&stored)
+                .expect("fixture: the mounted workspace");
+            let closed = desktop.runtime.block_on(close_workspace_from_handoff(
+                desktop.app.handle().clone(),
+                Arc::clone(&desktop.state),
+                stored.clone(),
+                false,
+                chan_workspace::UnsavedText::Refuse,
+            ));
+            let mounted = desktop.embedded().is_workspace_mounted_by_key(&stored);
+            let served = desktop.served_keys().contains(&key);
+            drop(held);
+            assert!(
+                closed.is_err() && !mounted,
+                "fixture: the close failed after it took the workspace down: {closed:?}"
+            );
+            assert!(
+                !served,
                 "the desktop still counts a closed workspace among its serves"
             );
         }
