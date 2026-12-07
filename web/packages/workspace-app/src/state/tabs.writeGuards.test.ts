@@ -824,26 +824,32 @@ describe("create-only through Hybrid Nav goes with the base the committed tab na
     });
   });
 
-  // Guards: where the committed tab takes the live tab's base, it takes
-  // create-only's end with it.
-  test("a write of the tab taken on the live tree during the mode, nothing typed into the shown copy: the committed tab names its token, not create-only", async () => {
+  // A classic write waits for the mode's end, so a save asked for during the
+  // mode writes nothing: the live tab names no token at the commit, and the
+  // committed tab stays create-only.
+  test("a save of the tab asked for during the mode is held to the mode's end, nothing typed into the shown copy: the committed tab stays create-only, and its write creates the file", async () => {
     resetLayout([missingTab()]);
     failNextPut = true;
     await saveMissingTabHere(TAB);
     enterPaneMode();
+    const before = puts.length;
     await saveTab(readTab(TAB)!);
+    const during = puts.length - before;
     commitPaneMode();
     const t = readTab(TAB)!;
     t.content = `${TYPED}!`;
     await saveTab(t);
 
-    expect({ put: puts.at(-1), prompt: conflictDialog.open, file: file?.text }).toEqual({
-      put: { token: "1", base: sha256(TYPED), ifAbsent: null, body: `${TYPED}!` },
+    expect({ during, put: puts.at(-1), prompt: conflictDialog.open, file: file?.text }).toEqual({
+      during: 0,
+      put: { token: null, base: null, ifAbsent: "1", body: `${TYPED}!` },
       prompt: false,
       file: `${TYPED}!`,
     });
   });
 
+  // Guards: where the committed tab takes the live tab's base, it takes
+  // create-only's end with it.
   test("a load gives the live tab the file's text and token, nothing typed into the shown copy: the committed tab names its token, not create-only", async () => {
     file = { text: "theirs", token: "300" };
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);

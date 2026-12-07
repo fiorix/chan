@@ -8431,4 +8431,40 @@ describe("Save here's create only and a session that names the file", () => {
       asked: true, named: { saved: "hello", version: 0, token: null }, createOnly: true, body: "hello!",
     });
   });
+
+  // A guard: a session names its bases on the layout's copy while Hybrid Nav
+  // is up, and the commit that takes that base takes create-only's end too.
+  test("Save here finds a file the tab holds no token for, Hybrid Nav entered, then a session takes the tab and names the server's text with its file time on the layout's copy, then Enter: the committed tab names that token, and its later saves create only no longer", async () => {
+    resetLayout([fileTab({ id: "writer", mode: "source", content: "helloZ", saved: "hello", savedMtime: null,
+      fileMissing: { path: "notes/a.md", fragment: null } })]);
+    const authority = new Authority("hello");
+    server = authority;
+    vi.spyOn(api, "read").mockImplementation(async () => ({ path: "notes/a.md", content: authority.text.toString(),
+      mtime: Number(authority.mtimeNs) / 1e9, mtime_ns: authority.mtimeNs, authority_version: authority.version,
+      authority_epoch: authority.epoch, disk_conflicted: false, writable: true }));
+    await saveMissingTabHere("writer");
+    const asked = conflictDialog.open;
+    dismissConflict();
+    enterPaneMode();
+    const session = acquireDocSession(writer())!;
+    const socket = last();
+    const view = mount(drafted(), session);
+    await micro();
+    authority.attach(socket); await socket.drain();
+    await authority.settle();
+    const named = { draft: drafted().createOnly === true, layout: writer().createOnly === true,
+      token: writer().savedMtimeNs != null, disk: authority.disk };
+    commitPaneMode();
+    const committed = { tab: writer().content, createOnly: writer().createOnly === true, token: writer().savedMtimeNs != null };
+    authority.closed = true;
+    socket.inbound.push({ type: "closed", reason: "reset" });
+    await socket.drain();
+    append(view, "!"); await micro();
+    await saveTab(writer());
+    const call = vi.mocked(api.write).mock.calls.at(-1)!;
+    expect({ asked, named, committed, createOnly: call[7] ?? false, body: call[1] }).toEqual({
+      asked: true, named: { draft: true, layout: false, token: true, disk: "helloZ" },
+      committed: { tab: "helloZ", createOnly: false, token: true }, createOnly: false, body: "helloZ!",
+    });
+  });
 });
