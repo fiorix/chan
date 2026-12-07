@@ -36,7 +36,7 @@ A path whose newest text exists only in a server session or its recovery record 
 - Lock order: the path lock, then `io_lock`, then the record lock, then the state lock; a push takes neither the path lock nor `io_lock`. List every site that writes or removes a record. Say how the map of path locks is bounded.
 - Records are read in their old shape, skipped markers included, and written in the new one.
 - Every new parameter and frame field is optional both ways. Against a page one release behind, behaviour is v0.137.0's except where a refusal is strictly safer, and each such case is stated.
-- Pushes acknowledged before their record is written are [a live push is acknowledged before its text is durable](a-live-push-is-acknowledged-before-its-text-is-durable.md), which builds on this item's record lock.
+- Pushes acknowledged before their record is written are [a live push is acknowledged before its text is durable](../v0.139.0/a-live-push-is-acknowledged-before-its-text-is-durable.md), which builds on this item's record lock.
 
 ## Acceptance
 

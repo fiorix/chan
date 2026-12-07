@@ -70,7 +70,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [winhandoffsid]: v0.138.0/the-windows-handoffs-account-check-reads-the-pipes-pid.md
 [docepoch]: v0.138.0/a-document-version-does-not-identify-which-server-incarnation-issued-it.md
 [degradedsave]: v0.138.0/an-ordinary-save-while-live-saving-is-degraded-can-double-an-edit.md
-[renameversions]: v0.138.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md
+[renameversions]: v0.139.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md
 [crosswinrecovery]: v0.138.0/a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy.md
 [windirtyid]: v0.138.0/the-windows-desktops-build-id-says-dirty-in-every-release.md
 [winwherewindows]: v0.138.0/starting-the-windows-desktop-opens-console-windows-for-where.md
@@ -85,11 +85,19 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [mobiletimeouts]: v0.138.0/mobile-tests-that-wait-on-a-tauri-listener-with-a-timeout-can-flake-under-load.md
 [testsockets]: v0.138.0/in-process-test-servers-bind-their-sockets-in-the-developers-real-socket-directory.md
 [unwrittenpath]: v0.138.0/the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md
-[durableack]: v0.138.0/a-live-push-is-acknowledged-before-its-text-is-durable.md
+[durableack]: v0.139.0/a-live-push-is-acknowledged-before-its-text-is-durable.md
 [savepaths]: v0.138.0/a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md
 [remountresume]: v0.138.0/a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent.md
 [classicorder]: v0.138.0/a-classic-save-whose-answer-was-lost-can-land-after-the-pages-later-requests.md
-[drawepoch]: v0.138.0/a-drawings-version-does-not-identify-which-session-issued-it.md
+[drawepoch]: v0.139.0/a-drawings-version-does-not-identify-which-session-issued-it.md
+[filesafety]: v0.139.0/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md
+[lineage]: v0.139.0/a-documents-version-and-id-end-with-its-server-object.md
+[settlement]: v0.139.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md
+[replica]: v0.139.0/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md
+[recoverycopy]: v0.139.0/two-unsaved-tabs-of-one-file-share-one-recovery-copy-and-a-failed-copy-says-so-only-on-the-console.md
+[latesave]: v0.139.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md
+[closeask]: v0.139.0/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md
+[pathgate]: v0.139.0/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -126,7 +134,6 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [the handoff's account check][winhandoffsid] | reviewed | land |
 | [the document epoch][docepoch] | landed | closed |
 | [a degraded save can double][degradedsave] | built, in review (`v0138/docs-degradedsave`) | review |
-| [rename compares two versions][renameversions] | not started | build |
 | [cross-window recovery copies][crosswinrecovery] | landed | closed |
 | [a sleeping page's discard][sleepdiscard] | reviewed | phone reading |
 | [native last-window closes][nativeclose] | reviewed | Mac reading |
@@ -141,19 +148,30 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [mobile listener timeouts][mobiletimeouts] | not started | build |
 | [test sockets in the real directory][testsockets] | not started | decide |
 | [a path with unwritten text is free][unwrittenpath] | built | review |
-| [a push acked before it is durable][durableack] | not started | measure |
 | [save paths and save states][savepaths] | designed | build |
 | [remounts and dead sockets][remountresume] | designed | build |
 | [late classic writes][classicorder] | designed | build |
-| [the drawing epoch][drawepoch] | built | review |
 
 ### v0.139.0
 
 Opened on 2026-12-05, when the owner moved program resume through OSC 7577 out of v0.138.0 before it started, beyond a partial reading of its baseline ("yes move to v0.139"), its state unchanged ([resume7577]).
 
+On 2026-12-06 the owner set the harmonised editing design as the plan for the text-safety rows ("well let's not stop them if the work they're doing is useful; let's carry on from this session and start building what fable has suggested"), its recommendations standing as working decisions unless he says otherwise. Under it v0.138.0 lands its text-safety candidate and names the defects it ships, and the rows that close them came in here the same day, not started unless stated, in the plan's build order: file safety for creates, draft promotions and uploads, part built on the unmerged rename branch ([filesafety]), with the rename row under it, moved from v0.138.0 and amended to carry a move as one durable transaction, which builds last ([renameversions]); the durable acknowledgement, moved from v0.138.0 and amended to a journal ([durableack]); a document's lineage that outlives its server object ([lineage]); a push numbered per client and settled by a receipt, with the HTTP sync route ([settlement]); the tab's replica, its mirrored views, its attach and pump, and its reset question ([replica]); a recovery copy per replica ([recoverycopy]); saves as flush requests with the states read from the replica ([latesave]); the close's drain and question on the desktop and the phones ([closeask]); and one gate per path ([pathgate]). The drawing row moved from v0.138.0 the same day as the one item for drawings, parked by the owner's word that day ("leave for later") until the document rows are done, since the roadmap has no place for later work ([drawepoch]).
+
 | Item | State | Next |
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
+| [creates and uploads that replace][filesafety] | part built | salvage |
+| [rename compares two versions][renameversions] | part built | build last |
+| [a push acked before it is durable][durableack] | not started | measure |
+| [version and id end with the object][lineage] | not started | build |
+| [lost answers settled by inference][settlement] | not started | build |
+| [edits live in an editor mount][replica] | not started | build, spike |
+| [one recovery copy per file][recoverycopy] | not started | measure |
+| [a late classic save doubles][latesave] | not started | build |
+| [closes do not ask the page][closeask] | not started | read |
+| [writers around a live session][pathgate] | not started | build |
+| [drawings on the envelope][drawepoch] | parked | after documents |
 
 
 ## Completed

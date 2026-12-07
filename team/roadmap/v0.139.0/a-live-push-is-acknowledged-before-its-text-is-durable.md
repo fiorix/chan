@@ -1,6 +1,6 @@
 # A live push is acknowledged before its text is durable
 
-Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); not landed.
+Status: accepted for v0.138.0 by the owner on 2026-12-05 (the text-safety rows); not started. Moved to v0.139.0 on 2026-12-06, when the owner set the harmonised editing design as the plan ("let's carry on from this session and start building what fable has suggested"), under which v0.138.0 builds none of it; in v0.139.0 it carries the durable acknowledgement for documents, and its drawing half goes to [a drawing's version does not identify which session issued it](a-drawings-version-does-not-identify-which-session-issued-it.md). Amended on 2026-12-07 with the plan's form of the contract: the original rationale stands, the section "Amended on 2026-12-07" holds where the two differ, and the acceptance there replaces the one above.
 
 ## What is there now
 
@@ -21,8 +21,8 @@ Nothing leaves the server as confirmed until it survives a crash, to the platfor
 ## Implementation boundaries
 
 - Measure before building: a record write on local disk for a small and a near-limit document, in a Linux guest and on the Windows test VM, and on macOS's full fsync through the owner if the Linux numbers are near the threshold. If one near-limit write takes more than about 20 ms, first write the baseline only when the file no longer holds it; an append-only journal per session is a separate proposal, reviewed before anything is built on it.
-- Lock order: `io_lock`, then the record lock, then the state lock; a push never takes `io_lock`. The decision to write or remove a record is made from the post-transition state under the record lock. The record lock and the removal rules come from [the server treats a path that holds unwritten authority text as free](the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md), which this item builds on.
-- The page's half builds on the save states and the stop of live editing in [a tab whose live session fails can be left unsavable](a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md).
+- Lock order: `io_lock`, then the record lock, then the state lock; a push never takes `io_lock`. The decision to write or remove a record is made from the post-transition state under the record lock. The record lock and the removal rules come from [the server treats a path that holds unwritten authority text as free](../v0.138.0/the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md), which this item builds on.
+- The page's half builds on the save states and the stop of live editing in [a tab whose live session fails can be left unsavable](../v0.138.0/a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md).
 - The two tests that pin the record off the acknowledgement path are inverted, not deleted.
 
 ## Acceptance
@@ -33,3 +33,31 @@ Nothing leaves the server as confirmed until it survives a crash, to the platfor
 4. Every mutation listed above commits only after its record; a mutation that commits first, or a record written outside the record lock, fails a test.
 5. A page one release behind holds its push on `push-failed` and loses nothing.
 6. The measured write times are recorded beside the shape chosen.
+
+## Amended on 2026-12-07: the journaled acknowledgement
+
+**What it closes.** v0.138.0 ships the gap this item names: an edit acknowledged in the 200 ms before a server crash or a power loss is lost, and the page showed it saved, though not at a stop, a restart or an upgrade, which write the records first. At `75d8cc3458c00964f9228328643d5e808d55b766` an ignored test states it (`crates/chan-server/src/doc_sessions/mod.rs:known_defect_a_push_acknowledged_before_its_recovery_record_is_lost_by_a_crash:10115`): a push is applied and acknowledged under the session's state lock (`DocAttachHandle::push:2735-2827`), and its record follows at the flusher's next tick (`FLUSH_TICK:171`). With [a document's version and id end with its server object](a-documents-version-and-id-end-with-its-server-object.md) it gives the parity case of a server that crashes: every tab resumes, nothing asked.
+
+**Contract.** Nothing leaves the server as confirmed before it survives a crash.
+
+- **Durable before acknowledged.** Every logged change of a document (a push, a whole-text write, a disk merge, a resolve, a link rewrite) is appended to the document's journal and synced before its echo, its acknowledgement, its fan-out and any read that serves it. An entry carries its version, its client id, its sequence number and its change set.
+- **The journal beside the record.** The journal is a file in the editor-session store's `v1/` tree beside the document's recovery record, there exactly while the document holds text its file lacks, so every rule of [the server treats a path that holds unwritten authority text as free](../v0.138.0/the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md) covers it unchanged. The recovery record stays on its tick as the journal's compaction.
+- **Order.** One record lock per session, taken on the runtime; `io_lock`, then the record lock, then the state lock; a change is captured, appended, synced and only then committed.
+- **Every push is answered within 2 s.** A change whose append has not landed by then is not committed and is answered with a `push-failed` frame that keeps the socket, sent only to an attachment that named a client. A torn last entry was never acknowledged and is dropped at load.
+- **The file follows.** A checkpoint appends a marker naming the version and content hash it is about to write, writes the file, writes the document's record and, when the head is still that version, removes the journal and the record. A load that finds a file whose hash is a marker's replays only the entries past that version, so chan's own interrupted flush is never read as an outside edit. A failed write is reported from the first failure.
+- **Saved means recorded.** A page reads a confirmed edit as saved because the server recorded it; the file follows within about a second, and a failed or late file write shows on the save line. No snapshot field and no offer to stop live editing are needed: every acknowledgement is durable by construction.
+
+**Boundaries.**
+
+- Server, with the page's handling of `push-failed` in [a tab's unconfirmed edits live in an editor mount and are rebuilt from text](a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md). Drawings are in [a drawing's version does not identify which session issued it](a-drawings-version-does-not-identify-which-session-issued-it.md).
+- Measured first: a synced append with an incompressible, changing text on Linux, macOS and Windows. The bench decides the sync policy: a synced append before each acknowledgement where the 99th percentile holds under 50 ms on all three; otherwise append, acknowledge and sync on a 100 ms timer, which loses nothing at a process crash and up to a tick at a power loss, where a page that still holds the text offers it back. The measured times are recorded beside the policy chosen.
+- A page of v0.138.0 is never sent `push-failed`: a push of its that cannot be recorded is not applied and its socket is closed, and it redials as after any unanswered push.
+- The two tests that pin the record off the acknowledgement path are inverted, not deleted. The lineage item builds on this one: an id may outlive its server object only once every acknowledged version is journaled.
+
+**Acceptance.**
+
+1. The ignored crash test runs and passes: a kill after an acknowledgement leaves that edit in the journal, and the next load serves it.
+2. A failed or a slow append applies nothing, answers `push-failed` within 2 s and keeps the socket; no attach, pull or HTTP read serves the refused text, and no restart brings it back.
+3. A kill at each step of a checkpoint loads the same text and reports no outside edit.
+4. A v0.138.0 page's push that cannot be recorded is not applied and its socket closes.
+5. Each rule has a test shown red with the rule removed.
