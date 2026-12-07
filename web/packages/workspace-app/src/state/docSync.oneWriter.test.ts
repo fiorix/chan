@@ -8899,22 +8899,25 @@ describe("Hybrid Nav's shown copy wherever the tab's text is judged", () => {
 
 describe("the carry where a load brought back the text the layout's copy held", () => {
   /// The writers that replace the layout's copy of the tab with the file's
-  /// text and base, the file being another program's hello at `mtime`: a
-  /// Reload's read, and the answer of a disk conflict's resolution the
-  /// classic dialog asked for, taken with no session to take it.
+  /// text and base and leave the draft's copy as it is, the file being
+  /// another program's hello at `mtime`: a Reload's read. The conflict
+  /// dialog's Reload, the person's choice of the file's text over the tab's
+  /// edits, gives the draft's copy that text too (below).
   const WRITERS: [name: string, write: (mtime: string) => Promise<void>][] = [
     ["a Reload's read", async (mtime) => {
       vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "hello", mtime: Number(mtime) / 1e9,
         mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
       await reloadTabFromDisk("writer");
     }],
-    ["a resolution's Reload", async (mtime) => {
-      vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello",
-        mtime: Number(mtime) / 1e9, mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
-      Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "writer", path: "notes/a.md", diskConflicted: true });
-      await reloadConflictedTab();
-    }],
   ];
+  /// The answer of a disk conflict's resolution the classic dialog asked for,
+  /// its Reload chosen, taken with no session to take it.
+  async function reloadChosenInTheDialog(mtime: string) {
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: "notes/a.md", content: "hello",
+      mtime: Number(mtime) / 1e9, mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.resolveSessionConflict>>);
+    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "writer", path: "notes/a.md", diskConflicted: true });
+    await reloadConflictedTab();
+  }
 
   /// Hybrid Nav entered over the writer, another writer's "!" heard in it,
   /// whose base the session names for the draft's text, the socket lost and Z
@@ -8970,6 +8973,34 @@ describe("the carry where a load brought back the text the layout's copy held", 
       pushes: f.socket.pushes().length, server: rebuilt.text.toString(), disk: rebuilt.disk }).toEqual({
       committed: { tab: "hello!Z", saved: "hello!", version: 1, epoch: first, mtime: "1000000000" },
       choice: true, tab: "hello!Z", editor: "hello!Z", pushes: 0, server: "hello", disk: "hello",
+    });
+  });
+
+  test("the same, taken by the conflict dialog's Reload, which discards the tab's edits: the draft's copy takes the file's text at once, the commit holds it at the file's time, and a session that takes the tab against a server object built from that file takes it with nothing asked or sent", async () => {
+    const f = await twoWindows();
+    let shownAtOnce: { tab: string; saved: string; mtime: string | null } | null = null;
+    const { heard, mtime } = await revertedUnderTheDraftThenCommitted(f, async (at) => {
+      await reloadChosenInTheDialog(at);
+      shownAtOnce = { tab: drafted().content, saved: drafted().saved, mtime: drafted().savedMtimeNs ?? null };
+    });
+    const committed = { tab: writer().content, saved: writer().saved, mtime: writer().savedMtimeNs ?? null,
+      banner: writer().externalChange === true };
+    const rebuilt = new Authority("hello");
+    rebuilt.mtimeNs = f.authority.mtimeNs;
+    server = f.authority = rebuilt;
+    unmount(f);
+    f.session = acquireDocSession(writer())!;
+    f.socket = last();
+    f.view = mount(writer(), f.session); await micro();
+    rebuilt.attach(f.socket); await f.socket.drain();
+    await rebuilt.settle();
+    expect({ heard, shownAtOnce, committed, choice: f.session.firstAttachChoicePending(), tab: writer().content,
+      editor: text(f.view), unsaved: isDirty(writer()), pushes: f.socket.pushes().length, server: rebuilt.text.toString(),
+      disk: rebuilt.disk }).toEqual({
+      heard: { draft: "hello!Z", layout: "hello", saved: "hello!" },
+      shownAtOnce: { tab: "hello", saved: "hello", mtime },
+      committed: { tab: "hello", saved: "hello", mtime, banner: false },
+      choice: false, tab: "hello", editor: "hello", unsaved: false, pushes: 0, server: "hello", disk: "hello",
     });
   });
 

@@ -7223,6 +7223,11 @@ export async function reloadConflictedTab(): Promise<void> {
   }
   const found = findFileTabById(tabId);
   if (!found) return;
+  // The Reload replaces the layout's copy. While Hybrid Nav is up the person
+  // sees the draft's copy, which takes what the Reload put there, as a Reload
+  // from disk gives it (`mirrorReloadToShownCopy`), counted from before the
+  // request: the mode can come up while it is out.
+  const generation = bufferGeneration(tabId);
   if (diskConflicted) {
     const path = found.tab.path;
     try {
@@ -7231,12 +7236,14 @@ export async function reloadConflictedTab(): Promise<void> {
       // tab and a rename can take it off the path the answer is for.
       const live = liveFileTabById(tabId);
       if (live && live.path === path) adoptDiskResolution(live, response);
+      mirrorReloadToShownCopy(tabId, generation);
     } catch (e) {
       // No session holds the path (404): the file decides, as for a tab
       // with no session. Any other refusal resolved nothing, and the
       // question is asked again.
       if (e instanceof ApiError && e.status === 404) {
         await loadWhereNoSessionResolved(tabId, path);
+        mirrorReloadToShownCopy(tabId, generation);
         return;
       }
       notify(`Reload failed: ${(e as Error).message}`);
@@ -7245,6 +7252,7 @@ export async function reloadConflictedTab(): Promise<void> {
     return;
   }
   await loadTabContent(found.tab.id, found.tab.path);
+  mirrorReloadToShownCopy(tabId, generation);
 }
 
 /// Open again a conflict's question whose resolution the server refused: the

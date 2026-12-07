@@ -24,6 +24,7 @@ import {
   overwriteConflictedTab,
   overwriteDiskConflict,
   reloadConflictedTab,
+  shownFileTabById,
   type FileTab,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -232,6 +233,53 @@ describe("a resolution's caller adopts the answer on the tab the layout holds af
     await reloading;
 
     expect(base(readTab(TAB)!)).toMatchObject({ content: "the disk's", saved: "the disk's", conflicted: false });
+  });
+});
+
+describe("the dialog's Reload answered while Hybrid Nav is up", () => {
+  // The mode is entered while the Reload's request is out: the shown copy is
+  // the tab as it was then, and the answer replaces the layout's copy. The
+  // person then sees the shown copy, and what they type goes there. A disk
+  // conflict's Reload goes through the resolve route, which answers with the
+  // file, or 404 where no session holds the path, so the file is read; a
+  // write conflict's Reload reads the file.
+  const RELOADS = [
+    ["a disk conflict's Reload, through the resolve route", true, "answers"],
+    ["a disk conflict's Reload the resolve route answers 404, by a read of the file", true, "404"],
+    ["a write conflict's Reload, by a read of the file", false, "unasked"],
+  ] as const;
+  const CASES = RELOADS.flatMap(([how, diskConflicted, route]) => ([
+    ["Enter", ""],
+    ["more typed, then Enter", " more"],
+  ] as const).map(([then, typed]) => [how, then, diskConflicted, route, typed] as const));
+
+  test.each(CASES)("%s, then %s: the shown copy takes the file's text at once, and the committed tab holds that text and its base, not the text the shown copy held", async (_how, _then, diskConflicted, route, typed) => {
+    const k = KINDS.document;
+    resetLayout([{ ...conflicted("document", k.mine), diskConflicted }]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      enterPaneMode();
+      if (route === "404") throw new ApiError(404, "path has no live document or scene session");
+      return answer("document", "the disk's");
+    });
+    vi.spyOn(api, "readStream").mockImplementation(async () => {
+      enterPaneMode();
+      return { path: k.path, content: "the disk's", mtime: 2, mtime_ns: "2000000000", writable: true } as Awaited<
+        ReturnType<typeof api.readStream>>;
+    });
+    dialogFor("document");
+    conflictDialog.diskConflicted = diskConflicted;
+    await reloadConflictedTab();
+    const shown = shownFileTabById(TAB)!;
+    const shownAtOnce = { content: shown.content, saved: shown.saved, token: shown.savedMtimeNs ?? null };
+    shown.content += typed;
+    commitPaneMode();
+
+    const answered = route === "answers";
+    expect({ shownAtOnce, committed: base(readTab(TAB)!) }).toEqual({
+      shownAtOnce: { content: "the disk's", saved: "the disk's", token: "2000000000" },
+      committed: { content: `the disk's${typed}`, saved: "the disk's", token: "2000000000", version: answered ? 4 : null,
+        epoch: answered ? "object-2" : null, conflicted: false, dirty: typed !== "" },
+    });
   });
 });
 
