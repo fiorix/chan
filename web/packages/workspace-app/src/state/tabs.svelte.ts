@@ -3639,13 +3639,13 @@ function endLoadKeepingText(t: FileTab, why: string): void {
 
 /// Follow a promoted draft's tab to `path`, the file the draft became: a
 /// clean buffer is read again from there, and one that holds unsaved text,
-/// loading or not, moves with that text (`followKeepingText`). The test runs
-/// before the first await, so a caller that loops over tabs decides each
-/// one as it calls.
+/// loading or not, on its own copy or on the one Hybrid Nav shows, moves
+/// with that text (`followKeepingText`). The test runs before the first
+/// await, so a caller that loops over tabs decides each one as it calls.
 async function reloadPromotedDraftTab(tab: FileTab, path: string): Promise<void> {
   const found = findFileTabById(tab.id);
   if (!found) return;
-  if (holdsUnsavedText(found.tab)) {
+  if (holdsUnsavedTextOnEitherCopy(found.tab)) {
     followKeepingText(found.tab, path);
     return;
   }
@@ -3723,12 +3723,19 @@ async function confirmCloseTabs(
     // A load reads into a buffer of its own, so a loading tab still holds
     // its text until the install, and a read that fails leaves it there. It
     // runs no save, since a save over a load writes nothing, and its close
-    // asks as for a save that left the tab unsaved.
+    // asks as for a save that left the tab unsaved. Text typed into Hybrid
+    // Nav's shown copy counts, which the layout's copy does not hold.
     if (tab.loading) {
-      if (holdsUnsavedText(tab)) refused.push(tab);
+      if (holdsUnsavedTextOnEitherCopy(tab)) refused.push(tab);
       continue;
     }
-    if (!isDirty(tab)) continue;
+    if (!isDirty(tab)) {
+      // Only the shown copy holds the typed text, and no save writes it
+      // while the mode is up: the close stops as for a save the mode held.
+      if (!shownCopyHoldsUnsavedText(tab)) continue;
+      notify(`${tabLabel(tab)} was not saved because ${unsavedReason("hybridNav")}.`);
+      return false;
+    }
     // The save takes a turn or more, so `tab` is not necessarily the object
     // the layout holds afterwards: a message written on the old one is never
     // shown, and the dirtiness re-read asks a copy the save never stamped.
@@ -3816,7 +3823,8 @@ function holdsBuffer(t: FileTab): boolean {
 /// would remove a tab or put a read over its text asks this too, loading or
 /// not: a close (a draft's included), a move to another window, a layout
 /// reconcile, a draft's promotion, a rename, a replace's reload, and the
-/// missing panel's choice between Save here and the re-opens.
+/// missing panel's choice between Save here and the re-opens. Those that can
+/// run while Hybrid Nav is up ask `holdsUnsavedTextOnEitherCopy`.
 export function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
@@ -3830,6 +3838,14 @@ export function holdsUnsavedText(t: FileTab): boolean {
 function shownCopyHoldsUnsavedText(t: FileTab): boolean {
   const seen = shownFileTabById(t.id);
   return seen !== null && seen !== t && (seen.content !== t.saved || seen.unresolvedLiveSave === true);
+}
+
+/// Whether `t` holds unsaved text on either copy: its own (`holdsUnsavedText`)
+/// or, while Hybrid Nav is up, the copy the person sees and types into. What
+/// would read over a tab's text, remove the tab or delete its file asks this,
+/// since typing during the mode leaves the layout's copy reading clean.
+export function holdsUnsavedTextOnEitherCopy(t: FileTab): boolean {
+  return holdsUnsavedText(t) || shownCopyHoldsUnsavedText(t);
 }
 
 /// How a load ended: it installed the file's text, found the file gone,
@@ -4638,8 +4654,9 @@ async function closeTabOnce(
       // The draft's file stays, so the draft flow has nothing to decide. A
       // load reading over text the tab has not saved holds that text until
       // its install, and a save over a load writes nothing: the close asks
-      // as it does of any loading tab that holds unsaved text.
-      if (tab.loading && holdsUnsavedText(tab) && !(await confirmCloseWithoutSaving([tab]))) return;
+      // as it does of any loading tab that holds unsaved text, Hybrid Nav's
+      // shown copy included.
+      if (tab.loading && holdsUnsavedTextOnEitherCopy(tab) && !(await confirmCloseWithoutSaving([tab]))) return;
     } else if (!(await handleDraftTabClose(tab))) return;
   } else if (
     !opts?.force &&
@@ -4877,7 +4894,8 @@ function unsavedReason(held: SaveHold): string {
 /// is empty now AND either dirty (the user emptied it) or it opened empty, so
 /// the close never autosaves an empty buffer to disk. A file that is mid-load,
 /// failed to load, or is missing is excluded (it may be non-empty on disk and
-/// merely shown blank). Synchronous so a terminal / non-empty file short-
+/// merely shown blank), and so is one whose Hybrid Nav shown copy holds text
+/// typed during the mode. Synchronous so a terminal / non-empty file short-
 /// circuits in the close branch BEFORE any await, preserving the same-tick
 /// confirm-dialog timing the close path relies on.
 function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
@@ -4887,7 +4905,8 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
     !tab.error &&
     !tab.fileMissing &&
     tab.content.trim().length === 0 &&
-    (isDirty(tab) || tab.openedEmpty === true)
+    (isDirty(tab) || tab.openedEmpty === true) &&
+    !shownCopyHoldsUnsavedText(tab)
   );
 }
 
@@ -7945,8 +7964,9 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // step, and a read that fails leaves it as it was, which a mirror
       // written meanwhile would not be.
       if (sib.loading) continue;
-      // Honor an unsaved buffer in the sibling; don't clobber.
-      if (sib.content !== sib.saved || sib.unresolvedLiveSave === true) continue;
+      // Honor an unsaved buffer in the sibling, on its own copy or on the
+      // one Hybrid Nav shows; don't clobber.
+      if (holdsUnsavedTextOnEitherCopy(sib)) continue;
       // Attached siblings get their sync as authority updates; a mirror
       // write here would fork them from their confirmed shadow.
       if (isDocAttached(sib)) continue;
@@ -9078,8 +9098,14 @@ export async function closeFileTabAfterMove(
   if (!node || node.kind !== "leaf") return;
   const tab = allPaneTabs(node).find((t) => t.id === tabId);
   if (tab?.kind === "file") pendingEditFlushes.get(tab.id)?.();
-  if (tab?.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
+  if (tab?.kind === "file" && tab.loading && holdsUnsavedTextOnEitherCopy(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
+    return;
+  }
+  // Text typed into Hybrid Nav's shown copy alone, which the target reads
+  // from no file and no save writes while the mode is up.
+  if (tab?.kind === "file" && !isDirty(tab) && shownCopyHoldsUnsavedText(tab)) {
+    notify(`${namedSaveError(tab, unsavedReason("hybridNav"))} It stays in this window.`);
     return;
   }
   if (tab?.kind === "file" && isDirty(tab)) {
@@ -10609,18 +10635,19 @@ export function rekeyTabsForRename(from: string, to: string): void {
 }
 
 /// End the load of a tab a rename moved from `before`: its read is of the
-/// path the file left. A tab that holds unsaved text keeps it with the base
-/// it descends from, as after a read that failed, and the status line says
-/// so; any other tab (a clean buffer, a first open) is read again where the
-/// file now is, a load that supersedes the one reading `before`. A re-open by
-/// a pick reads another file, and a rename of the tab's own path (its
-/// folder's) ends it the same way; the status line names the pick it ended.
+/// path the file left. A tab that holds unsaved text, on its own copy or on
+/// the one Hybrid Nav shows, keeps it with the base it descends from, as
+/// after a read that failed, and the status line says so; any other tab (a
+/// clean buffer, a first open) is read again where the file now is, a load
+/// that supersedes the one reading `before`. A re-open by a pick reads
+/// another file, and a rename of the tab's own path (its folder's) ends it
+/// the same way; the status line names the pick it ended.
 function followRenameWhileLoading(t: FileTab, before: string): void {
   const picked = tabLoadReopens.get(t.id);
   const ended = picked === undefined
     ? `Reload of ${before} ended: the file was renamed to ${t.path}.`
     : `Re-open of ${picked} ended: ${before} was renamed to ${t.path}.`;
-  if (holdsUnsavedText(t)) {
+  if (holdsUnsavedTextOnEitherCopy(t)) {
     endLoadKeepingText(t, `${ended} The tab keeps its text.`);
     return;
   }

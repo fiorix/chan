@@ -29,6 +29,8 @@ import {
   conflictDialog,
   dismissConflict,
   enterPaneMode,
+  followPromotedDraft,
+  forceReloadFromDisk,
   layout,
   openInPane,
   liveFileTabById,
@@ -47,6 +49,7 @@ import {
 import { setNotifyHandler } from "./notify.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { draftClientPath } from "../api/fileIdentity";
 
 // Node's WebCrypto and hash, typed here: the package declares no types for
 // Node's modules.
@@ -76,6 +79,10 @@ let puts: string[] = [];
 let reads: string[] = [];
 /// The base hash every write names, in order (null where it names none).
 let bases: (string | null)[] = [];
+/// The path of every delete, in order.
+let deletes: string[] = [];
+/// What the resolve route answers, where a test gives it an answer.
+let resolveAnswer: object | null = null;
 /// The read a test holds open, line by line.
 let held: HeldRead | null = null;
 /// How the next read is answered when no test holds it. `silent` is a
@@ -139,7 +146,18 @@ class HeldRead {
 function serve(): void {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input), window.location.origin);
+    if (url.pathname === "/api/session-conflicts/resolve" && resolveAnswer !== null) return json(200, resolveAnswer);
     if (!url.pathname.startsWith("/api/fs/")) return json(200, {});
+    // A delete that asks for an empty file keeps one that holds text.
+    if (init?.method === "DELETE") {
+      deletes.push(url.pathname);
+      if (file === null) return json(404, { error: `not found: ${PATH}` });
+      if (url.searchParams.get("if_empty") !== null && file.text !== "") {
+        return json(409, { error: "the file is not empty", code: "file_not_empty" });
+      }
+      file = null;
+      return json(200, {});
+    }
     if ((init?.method ?? "GET") === "GET") {
       reads.push(url.pathname);
       const how = nextRead;
@@ -236,6 +254,8 @@ beforeEach(() => {
   puts = [];
   reads = [];
   bases = [];
+  deletes = [];
+  resolveAnswer = null;
   held = null;
   nextRead = "serve";
   onRelease = null;
@@ -1076,6 +1096,198 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       saved: [],
       asked: true,
       open: true,
+    });
+  });
+});
+
+// While Hybrid Nav is up the person types into the shown copy alone, so the
+// layout's copy reads clean over text the person sees. Whatever starts,
+// ends or installs a load or a resolution on the tab, removes it, or
+// deletes its file judges the tab's text from both copies.
+describe("text typed into Hybrid Nav's shown copy alone", () => {
+  const CLEAN = { content: "important", saved: "important", unresolvedLiveSave: false, saveError: null, externalChange: false };
+  const TYPED = "important plus mine";
+  const DRAFT = draftClientPath({ path: "untitled/draft.md", draft_id: "v1:abc" });
+  const HELD = "a.md was not saved because Hybrid Nav is up; it saves when Hybrid Nav ends.";
+  function shownCopy(): FileTab {
+    const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
+    return node.tabs.find((t) => t.id === TAB) as FileTab;
+  }
+  let endCarry: (() => void) | null = null;
+  /// A document session held the tab during the mode or ended in it, as a
+  /// load's release or a rename ends it: the cancel gives the layout's copy
+  /// the shown copy's text where the layout's copy still holds the buffer the
+  /// mode was entered with.
+  function sessionDuringTheMode(): void {
+    endCarry = registerPaneModeCarry(() => new Map([[TAB, null]]));
+  }
+  afterEach(() => {
+    endCarry?.();
+    endCarry = null;
+  });
+
+  test("a rename while a Reload reads ends the read and reads nothing over the typed text, and Escape keeps that text on the new path", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    sessionDuringTheMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = TYPED;
+    rekeyTabsForRename(PATH, "notes/b.md");
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    await settle();
+    const live = readTab(TAB)!;
+    const before = { content: live.content, saved: live.saved, loading: live.loading };
+    cancelPaneMode();
+
+    const t = readTab(TAB)!;
+    expect({ before, path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, reads, notes }).toEqual({
+      before: { content: "important", saved: "important", loading: false },
+      path: "notes/b.md",
+      content: TYPED,
+      saved: "important",
+      token: "100",
+      reads: ["/api/fs/notes/a.md"],
+      notes: ["Reload of notes/a.md ended: the file was renamed to notes/b.md. The tab keeps its text."],
+    });
+  });
+
+  test("a draft saved to the workspace while the mode is up: the tab moves to the file with the typed text and reads nothing over it, and Enter keeps that text over the base it descends from", async () => {
+    resetLayout([heldTab({ ...CLEAN, path: DRAFT })]);
+    enterPaneMode();
+    shownCopy().content = TYPED;
+    followPromotedDraft(DRAFT, "notes/promoted.md");
+    await settle();
+    commitPaneMode();
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, banner: t.externalChange ?? false,
+      reads }).toEqual({
+      path: "notes/promoted.md", content: TYPED, saved: "important", token: "100", banner: false, reads: [],
+    });
+  });
+
+  test("a close while a Reload reads asks before it ends the read, and Keep editing keeps the typed text across Escape", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    sessionDuringTheMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = TYPED;
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open ? confirmState.message : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    cancelPaneMode();
+
+    expect({ asked, open: readTab(TAB) !== undefined, content: readTab(TAB)?.content ?? null }).toEqual({
+      asked: "a.md was not saved because it is still loading from disk. Its changes will be lost.",
+      open: true,
+      content: TYPED,
+    });
+  });
+
+  test("a draft's close while a Reload reads asks before it ends the read", async () => {
+    resetLayout([heldTab({ ...CLEAN, path: DRAFT })]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = TYPED;
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+
+    expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: true, open: true });
+  });
+
+  test("a move to another window while a Reload reads keeps the tab in this window and says so", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = TYPED;
+    await closeFileTabAfterMove("pane-test", TAB);
+    const open = readTab(TAB) !== undefined;
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+
+    expect({ open, said: notes[0] ?? null }).toEqual({
+      open: true,
+      said: "a.md was not saved because it is still loading from disk. It stays in this window.",
+    });
+  });
+
+  test("another tab's resolution mirrors nothing into this tab's layout copy, and Escape keeps the typed text over the base it descends from", async () => {
+    resetLayout([
+      heldTab(CLEAN),
+      fileTab({ id: "conflicted", path: PATH, mode: "source", content: "important", saved: "important", savedMtime: 1,
+        savedMtimeNs: "100", diskConflicted: true }),
+    ]);
+    enterPaneMode();
+    sessionDuringTheMode();
+    shownCopy().content = TYPED;
+    resolveAnswer = { path: PATH, content: "theirs to", mtime: 1, mtime_ns: "150", writable: true, authority_version: 2,
+      authority_epoch: "e1", disk_conflicted: false };
+    const reloading = forceReloadFromDisk("conflicted");
+    await settle();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    const resolved = readTab("conflicted")!.content;
+    cancelPaneMode();
+
+    const t = readTab(TAB)!;
+    expect({ resolved, content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null }).toEqual({
+      resolved: "theirs to", content: TYPED, saved: "important", token: "100",
+    });
+  });
+
+  test("a close of a tab that is not loading stops, writes nothing and says why", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    shownCopy().content = TYPED;
+    await closeTab("pane-test", TAB);
+
+    expect({ open: readTab(TAB) !== undefined, asked: confirmState.open, writes, notes }).toEqual({
+      open: true, asked: false, writes: [], notes: [HELD],
+    });
+  });
+
+  test("a move to another window of a tab that is not loading keeps it in this window and says why", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    shownCopy().content = TYPED;
+    await closeFileTabAfterMove("pane-test", TAB);
+
+    expect({ open: readTab(TAB) !== undefined, writes, notes }).toEqual({
+      open: true, writes: [], notes: [`${HELD} It stays in this window.`],
+    });
+  });
+
+  test("a close of a tab that opened empty deletes nothing, stops and says why", async () => {
+    file = { text: "", token: "100" };
+    resetLayout([heldTab({ ...CLEAN, content: "", saved: "", openedEmpty: true })]);
+    enterPaneMode();
+    shownCopy().content = "mine";
+    await closeTab("pane-test", TAB);
+
+    expect({ open: readTab(TAB) !== undefined, deletes, file: file?.text ?? null, notes }).toEqual({
+      open: true, deletes: [], file: "", notes: [HELD],
     });
   });
 });

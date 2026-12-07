@@ -13,8 +13,8 @@ import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { onWatchEvent } from "./store.svelte";
 import {
-  dirtyPaths, dismissConflict, forceReloadFromDisk, isDirty, reconcileLayout, refreshTabFromDisk, saveTab,
-  scheduleAutosave, scheduleMissingFileCheck, type SerNode,
+  cancelPaneMode, dirtyPaths, dismissConflict, enterPaneMode, forceReloadFromDisk, isDirty, paneMode, reconcileLayout,
+  refreshTabFromDisk, saveTab, scheduleAutosave, scheduleMissingFileCheck, type FileTab, type LeafNode, type SerNode,
 } from "./tabs.svelte";
 
 const PATH = "notes/a.md";
@@ -118,5 +118,24 @@ describe("a tab left unsaved by a session that ended, its buffer equal to its sa
     expect({ asked, content: tab().content }).toEqual({
       asked: { open: true, title: "Reload from disk?", reads: 0 }, content: "helloY",
     });
+  });
+});
+
+describe("text typed into Hybrid Nav's shown copy over a clean layout copy", () => {
+  test("an unforced pane close is blocked for the typed text, and a pane query reports the tab dirty", async () => {
+    resetLayout([left({ content: "hello", saved: "hello", unresolvedLiveSave: false, saveError: null })]);
+    enterPaneMode();
+    try {
+      const shown = (paneMode.draft!.nodes["pane-test"] as LeafNode).tabs.find((t) => t.id === "left") as FileTab;
+      shown.content = "hello plus mine";
+      const closed = await windowCommand("pane_exec", { kind: "close_tab", pane_id: "pane-test", tab_id: "left" });
+      const queried = await windowCommand("pane_query") as { panes: { sides: { a: { tabs: { id: string; dirty?: boolean }[] } } }[] };
+      expect({ ok: closed.ok, blocked: closed.blocked, open: readTab("left") !== undefined,
+        dirty: queried.panes[0]!.sides.a.tabs.find(t => t.id === "left")?.dirty }).toEqual({
+        ok: false, blocked: [{ tab: "a.md", reason: "unsaved changes" }], open: true, dirty: true,
+      });
+    } finally {
+      cancelPaneMode();
+    }
   });
 });
