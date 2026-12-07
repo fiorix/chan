@@ -1053,12 +1053,14 @@ describe("tab close confirmation", () => {
     });
   });
 
+  // The delete names the text the tab is based on, so the files route keeps
+  // a file another writer changed since (tabs.writeGuards pins the route).
   describe("auto-discard empty files on close", () => {
     test("discards an empty file even when its earlier save failed", async () => {
       const remove = vi.spyOn(api, "remove").mockResolvedValue(undefined);
       const pane = resetLayout([fileTab({ content: "", saved: "old", saveError: "the save request failed (disk full)" })]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", "old");
       expect(confirmState.open).toBe(false);
       expect(activePane().tabs).toHaveLength(0);
     });
@@ -1068,7 +1070,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "old", openedEmpty: false }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", "old");
       expect(activePane().tabs).toHaveLength(0);
     });
 
@@ -1078,7 +1080,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "", openedEmpty: true }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", "");
       expect(activePane().tabs).toHaveLength(0);
     });
 
@@ -1165,7 +1167,7 @@ describe("tab close confirmation", () => {
         fileTab({ path: "notes/a.md", content: "", saved: "had content" }),
       ]);
       await closeTab(pane.id, "file-1");
-      expect(remove).toHaveBeenCalledWith("notes/a.md");
+      expect(remove).toHaveBeenCalledWith("notes/a.md", "had content");
       remove.mockClear();
 
       reopenClosedTab();

@@ -4892,9 +4892,13 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
 /// Delete an empty editable file on close -- the generalization of the draft
 /// empty-discard above -- silently (no confirm prompt, a brief toast). Deletes
 /// via `api.remove` directly, not fileOps.remove (which prompts and recursively
-/// closes path-matching tabs). Returns true when it discarded -- the caller
-/// then skips confirmCloseTabs and removes the tab -- or false when the delete
-/// failed, so the close falls back to a normal path and the tab is not trapped.
+/// closes path-matching tabs). The delete names the text the tab's buffer is
+/// based on (the empty text of a file that opened empty, or the text a person
+/// emptied), so the files route keeps a file another writer filled or changed
+/// since and the close does not delete that writer's text. Returns true when
+/// it discarded -- the caller then skips confirmCloseTabs and removes the tab
+/// -- or false when the delete failed or was refused, so the close falls back
+/// to a normal path and the tab is not trapped.
 async function discardEmptyFileOnClose(tab: FileTab): Promise<boolean> {
   // Detach the doc session BEFORE the remove: a live session's detach
   // flush racing the delete could resurrect the file (the server's
@@ -4902,7 +4906,7 @@ async function discardEmptyFileOnClose(tab: FileTab): Promise<boolean> {
   // has landed by then).
   releaseDocSessionForTab(tab.id, true);
   try {
-    await api.remove(tab.path);
+    await api.remove(tab.path, tab.saved);
   } catch {
     return false;
   }
