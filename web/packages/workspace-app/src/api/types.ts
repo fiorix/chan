@@ -587,6 +587,10 @@ export type FileResponse = {
   /// True when the live authority retained divergent disk state and
   /// requires explicit conflict resolution.
   disk_conflicted?: boolean;
+  /// True on the resolve route's answer where its reload found the file
+  /// gone and the session let go of it: the answer names no file time, and
+  /// its text is in no file. Absent elsewhere.
+  removed?: boolean;
   path_class?: PathClass;
   /// Filesystem-level writability: true when the underlying file
   /// has user-write bits set on disk, false otherwise. Workspaces the

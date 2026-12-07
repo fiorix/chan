@@ -784,16 +784,19 @@ describe("a classic write that holds no token creates only, missing or not", () 
     vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: PATH, content: "server unflushed", mtime: null,
       mtime_ns: null, disk_conflicted: false, writable: true });
     await reloadConflictedTab();
+    // The answer met no file: the tab keeps its own text, token and base,
+    // missing its file and unsaved, and takes nothing of the answer's.
     const after = readTab(TAB)!;
-    const reloaded = { content: after.content, token: after.savedMtimeNs ?? null, missing: after.fileMissing };
+    const reloaded = { content: after.content, token: after.savedMtimeNs ?? null, missing: after.fileMissing !== null,
+      unsaved: isDirty(after) };
     file = { text: "brand new external file", token: "500" };
-    after.content = "server unflushed and mine";
+    after.content = "loaded and mine, again";
     await saveTab(after);
 
     expect({ asked, reloaded, put: puts.at(-1), file: file?.text, prompt: prompt() }).toEqual({
       asked: { open: true, tab: TAB, current: "150", disk: true },
-      reloaded: { content: "server unflushed", token: null, missing: null },
-      put: { token: null, base: null, ifAbsent: "1", body: "server unflushed and mine" },
+      reloaded: { content: "loaded and mine", token: "100", missing: true, unsaved: true },
+      put: { token: "100", base: sha256("loaded"), ifAbsent: null, body: "loaded and mine, again" },
       file: "brand new external file",
       prompt: { open: true, tab: TAB, current: "500" },
     });

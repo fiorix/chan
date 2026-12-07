@@ -7049,6 +7049,10 @@ export type ResolvedText = {
 /// layout's copy still holds the text and base the draft's descends from.
 function adoptConflictResolution(tab: FileTab, response: FileResponse, took: ResolutionTook): void {
   const live = liveFileTabById(tab.id) ?? tab;
+  if (resolutionMetNoFile(response)) {
+    keepTextOverGoneFile(live, took === "disk" ? "Reload" : "Overwrite");
+    return;
+  }
   const seen = shownFileTabById(live.id) ?? live;
   live.diskConflicted = response.disk_conflicted ?? false;
   live.fsWritable = response.writable;
@@ -7096,8 +7100,35 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// edit of the tab's, and its next snapshot must find nothing of the
 /// buffer that went.
 function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
-  for (const hook of docTookDiskHooks) hook(tab.id);
+  if (!resolutionMetNoFile(response)) {
+    for (const hook of docTookDiskHooks) hook(tab.id);
+  }
   adoptConflictResolution(tab, response, "disk");
+}
+
+/// Whether a resolution's answer met no file: it says the file is gone, or
+/// names no file time. A session whose reload found its file gone lets go
+/// of the file and of its text, and answers with that text, which no file
+/// and no record holds; an answer that names no file time names nothing the
+/// tab could take as its file.
+function resolutionMetNoFile(response: FileResponse): boolean {
+  return response.removed === true || !namesFileTime(response);
+}
+
+/// What the save line says of a tab whose text a resolution found no file
+/// for.
+const FILE_GONE_REASON = "the file was deleted before its text was written";
+
+/// A resolution met no file: the session that held the conflict let go of
+/// the file and of the text it held, so the tab holds the only copy of its
+/// text. It keeps that text and its base, its missing state, which nothing
+/// that names no file time ends, and is marked unsaved, so a close asks
+/// or saves and Save here writes the text again. The conflict is over.
+function keepTextOverGoneFile(live: FileTab, verb: string): void {
+  live.diskConflicted = false;
+  if (!live.fileMissing) markTabFileMissing(live.id);
+  withholdLiveSave(live, FILE_GONE_REASON);
+  notify(`${verb} found ${live.path} gone. The tab keeps its text.`);
 }
 
 /// Discard the in-memory buffer for the conflicted tab and re-fetch
@@ -10336,9 +10367,22 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
         notify(`Reload from disk failed: ${(e as Error).message}`);
         return;
       }
+      await loadWhereNoSessionResolved(t.id, path);
+      return;
     }
   }
   await loadTabContent(t.id, t.path);
+}
+
+/// A Reload whose resolve route found no session to resolve (404): the
+/// session went, or let go of its file and of the text it held, as the GET
+/// answers a session whose file went. The load reads the file, and one that
+/// finds it gone met no file: the tab keeps the text that session let go,
+/// unsaved and missing its file.
+async function loadWhereNoSessionResolved(tabId: string, path: string): Promise<void> {
+  if (await loadTabContent(tabId, path) !== "missing") return;
+  const live = liveFileTabById(tabId);
+  if (live && live.path === path) withholdLiveSave(live, FILE_GONE_REASON);
 }
 
 /// Resolve a retained session conflict in favor of the live authority:

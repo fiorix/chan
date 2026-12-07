@@ -8701,6 +8701,35 @@ describe("the carry where a load brought back the text the layout's copy held", 
   });
 });
 
+describe("a resolution whose answer names no file time", () => {
+  test.each(["named no time", "404"] as const)("text the server holds unwritten and the file deleted, met as a disk conflict, then Use disk text answered %s: the tab keeps its text, unsaved and missing its file, and a close leaves that text in the tab or the file", async (answer) => {
+    const f = await twoWindows();
+    await confirmed(f, "Y");
+    // Another program deleted the file; the session holds Y, which the disk lacks.
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() =>
+      f.authority.resolveReloadGone(answer) as ReturnType<typeof api.resolveSessionConflict>);
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found: notes/a.md"));
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await micro();
+    const after = { missing: writer().fileMissing !== null, tab: writer().content, unsaved: isDirty(writer()) };
+    releaseDocSession("writer", { immediate: true });
+    const closing = closeTab("pane-test", "writer");
+    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+    // Y is let go by the server: past the close it is in the tab, or in the
+    // file the close's save wrote again.
+    const kept = readTab("writer")?.content === "helloY" || f.authority.disk === "helloY";
+    expect({ asked, after, kept }).toEqual({ asked: true, after: { missing: true, tab: "helloY", unsaved: true }, kept: true });
+  });
+});
+
 describe("an unedited CRLF file", () => {
   test("a tab read from a file with CRLF line ends attaches to the session's LF text: it reads saved, sends nothing, and its close asks nothing", async () => {
     resetLayout([fileTab({ id: "writer", mode: "source", content: "a\r\nb", saved: "a\r\nb" })]);
