@@ -57,7 +57,7 @@ The server accepts either newline-delimited JSON-RPC or LSP-style `Content-Lengt
 
 ## Workspace ownership
 
-`mcp::Server` holds a workspace resolver rather than a workspace. `Server::new(Arc<Workspace>)` captures an owner for the standalone paths; the bridge uses `Server::from_resolver` with a lookup into the tenant's workspace cell, so a reset or a metadata import that replaces the workspace is seen by the next tool call. A tool body resolves the workspace only inside its blocking closure and drops the strong handle when it returns; waiting requests, idle sessions and stalled response writes retain nothing, and a cleared cell answers `workspace is closed`. Reads, writes, graph and search work run on the blocking pool, never on the async transport task.
+`mcp::Server` holds a workspace resolver rather than a workspace. `Server::new(Arc<Workspace>)` captures an owner for the standalone paths; the bridge uses `Server::from_async_resolver` with a lookup into the tenant's workspace cell, so a reset or a metadata import that replaces the workspace is seen by the next tool call. A tool resolves the workspace as it runs, in async code, and only then takes a thread of the blocking pool for its body, which drops the strong handle when it returns: a resolver that waits for a swap of the cell waits without a thread of the pool, so tools never fill the pool a swap's own work needs. Requests waiting in the resolver, idle sessions and stalled response writes retain nothing; a request queued for a thread of the pool holds the workspace it resolved, as a running body does; and a cleared cell answers `workspace is closed`. Reads, writes, graph and search work run on the blocking pool, never on the async transport task.
 
 ## Tools
 
