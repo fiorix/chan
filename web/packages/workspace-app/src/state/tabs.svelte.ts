@@ -10246,7 +10246,12 @@ export async function forceReloadFromDisk(tabId: string): Promise<void> {
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
-  if (t.content !== t.saved || t.unresolvedLiveSave === true || t.diskConflicted || isDocUnflushed(t.id)) {
+  // While Hybrid Nav is up the person sees, and types into, the draft's copy,
+  // whose text the layout's copy may lack and which a session that ended no
+  // longer reports; the load replaces the layout's.
+  const seen = shownFileTabById(t.id) ?? t;
+  if (t.content !== t.saved || seen.content !== t.saved || t.unresolvedLiveSave === true || t.diskConflicted ||
+      isDocUnflushed(t.id)) {
     const ok = await uiConfirm({
       title: "Reload from disk?",
       message: isDocAttached(t) || t.diskConflicted

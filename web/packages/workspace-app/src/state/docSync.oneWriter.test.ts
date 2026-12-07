@@ -8510,4 +8510,27 @@ describe("Hybrid Nav over a tab whose session has ended, with text typed into th
       saved: { dialog: true, tab: "helloZ", unsaved: true, server: "hello!", disk: "hello!", writes: ["helloZ"] },
     });
   });
+
+  test.each(CASES)("%s, Z typed, then Reload from disk of a file another program wrote, then %s: the Reload asks first, and declined it leaves Z", async (_name, _key, endSession, endMode) => {
+    const f = await twoWindows();
+    enterPaneMode();
+    f.authority.closed = true;
+    await endSession(f);
+    append(f.view, "Z"); await micro();
+    f.authority.disk = "theirs";
+    const mtime = f.authority.touch();
+    const read = vi.spyOn(api, "readStream").mockResolvedValue({ path: "notes/a.md", content: "theirs",
+      mtime: Number(mtime) / 1e9, mtime_ns: mtime, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await reloading;
+    await micro();
+    endMode();
+    handedTheShownCopy(f.view); await micro();
+    expect({ asked, reads: read.mock.calls.length, tab: writer().content, editor: text(f.view) }).toEqual({
+      asked: true, reads: 0, tab: "helloZ", editor: "helloZ",
+    });
+  });
 });
