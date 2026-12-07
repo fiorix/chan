@@ -3486,15 +3486,14 @@ pub async fn api_write_file(
                     );
                     let preconditions = preconditions.clone();
                     async move {
-                        let answer = write_via_scene_session(
+                        write_via_scene_session(
                             &state,
                             &workspace,
                             &session,
                             preconditions,
-                            &content,
+                            content,
                         )
-                        .await;
-                        (answer, content)
+                        .await
                     }
                 })
                 .await;
@@ -3913,37 +3912,48 @@ async fn write_via_session(
 /// answers 409 with the conflicting disk token; otherwise a body that
 /// is not a usable scene is a 400 and never touches the session. `None`
 /// when a close took the session first, or it turned removed, as for a
-/// document session.
+/// document session. The body's parse and the replace run on the pool,
+/// since both grow with the drawing; the body comes back beside the
+/// answer, for the caller to judge again on `None`.
 async fn write_via_scene_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<SceneSession>,
     preconditions: WritePreconditions,
-    content: &str,
-) -> Option<Response> {
-    let outcome =
-        match session.apply_http_replace(content, preconditions, state.scene_sessions.freezes()) {
-            Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return None,
-            Ok(outcome) => outcome,
-            Err(e) => {
-                return Some(match e {
-                    SceneError::Invalid(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
-                    SceneError::TooLarge { .. } => {
-                        err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
-                    }
-                });
-            }
-        };
+    content: String,
+) -> (Option<Response>, String) {
+    let replaced = run_blocking("scene write", {
+        let (state, session) = (Arc::clone(state), Arc::clone(session));
+        move || {
+            let outcome =
+                session.apply_http_replace(&content, preconditions, state.scene_sessions.freezes());
+            (outcome, content)
+        }
+    })
+    .await;
+    let (outcome, content) = match replaced {
+        Ok(replaced) => replaced,
+        Err(failed) => return (Some(failed.into_response()), String::new()),
+    };
+    let outcome = match outcome {
+        Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return (None, content),
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let response = match e {
+                SceneError::Invalid(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
+                SceneError::TooLarge { .. } => err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+            };
+            return (Some(response), content);
+        }
+    };
     let HttpReplaceOutcome::Applied { version: applied } = outcome else {
-        return session_replace_response(outcome, None, || session.http_write_view());
+        let response = session_replace_response(outcome, None, || session.http_write_view());
+        return (response, content);
     };
     let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
-    Some(session_write_flush_response(
-        flushed,
-        applied,
-        || session.http_write_view(),
-        "scene",
-    ))
+    let response =
+        session_write_flush_response(flushed, applied, || session.http_write_view(), "scene");
+    (Some(response), content)
 }
 
 pub(crate) fn parse_optional_mtime_ns(value: Option<&str>) -> Result<Option<i64>, String> {
@@ -15249,6 +15259,44 @@ mod text_safety_tests {
             ),
             (StatusCode::OK, true),
             "(the write's answer, the replacement took it)"
+        );
+    }
+
+    /// An attach builds a drawing's session on the blocking pool, its parse
+    /// and its record's size check included, and a classic write's body is
+    /// parsed there too: on a runtime whose only worker is the test's own
+    /// thread, both run on another.
+    #[tokio::test]
+    async fn a_drawings_build_and_a_classic_writes_parse_run_on_the_blocking_pool() {
+        let path = "parsed-on-the-pool.excalidraw";
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(path, BOARD).unwrap();
+        let worked = crate::collab_sessions::worked_on::watch(path);
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, path, "w1")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        let token = canvas.session().token().expect("a token");
+        let (status, body) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/{path}?authority_version=0&expected_mtime_ns={token}"),
+            &board_with("x"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "fixture: the classic write: {body}");
+        let here = std::thread::current().id();
+        let threads: Vec<_> = worked.try_iter().collect();
+        assert_eq!(
+            (
+                threads.len(),
+                threads.iter().filter(|thread| **thread == here).count()
+            ),
+            (2, 0),
+            "(the build and the parse, those on the runtime's worker)"
         );
     }
 

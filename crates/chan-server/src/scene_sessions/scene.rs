@@ -394,8 +394,17 @@ impl Scene {
         fresh_nonce: &mut dyn FnMut() -> u64,
         limit: u64,
     ) -> Result<Applied, SceneError> {
-        let incoming = Self::parse(text)?;
+        self.apply_parsed_replace_with_limit(Self::parse(text)?, fresh_nonce, limit)
+    }
 
+    /// [`Self::apply_replace_with_limit`] with the incoming scene already
+    /// parsed.
+    pub fn apply_parsed_replace_with_limit(
+        &mut self,
+        incoming: Self,
+        fresh_nonce: &mut dyn FnMut() -> u64,
+        limit: u64,
+    ) -> Result<Applied, SceneError> {
         let mut next: HashMap<String, StoredElement> =
             HashMap::with_capacity(self.elements.len().max(incoming.elements.len()));
         let mut changed: Vec<Value> = Vec::new();

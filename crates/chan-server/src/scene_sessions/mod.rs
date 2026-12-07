@@ -265,22 +265,57 @@ pub enum AttachError {
     RecordTooLarge,
 }
 
+/// What a scene session is built from ([`scene_seed_read`]): the disk, or
+/// the marker and token of a file present but unreadable, beside its usable
+/// recovery record.
+type SceneSeed = (
+    Option<(String, FileStat)>,
+    Option<(u64, Option<i64>)>,
+    Option<RecoveryRecord>,
+);
+
+/// The session a first attach of `path` builds from what its seed read
+/// ([`scene_seed_read`]): from its recovery record, or from the disk, whose
+/// drawing must fit its write budget and its record the record budget.
+/// Blocking.
+fn build_attached(
+    path: &str,
+    (disk, unreadable_disk, recovery): SceneSeed,
+) -> Result<SceneSession, AttachError> {
+    if let Some((text, stat)) = &disk {
+        let write_budget = semantic_write_budget(Some(stat.size));
+        if text.len() as u64 > write_budget {
+            return Err(AttachError::Scene(SceneError::TooLarge {
+                bytes: text.len() as u64,
+                limit: write_budget,
+            }));
+        }
+    }
+    match (recovery, disk) {
+        (Some(record), disk) => SceneSession::from_recovery(path, disk, unreadable_disk, record)
+            .map_err(AttachError::Task),
+        (None, Some((text, stat))) => {
+            let scene = Scene::parse(&text)?;
+            let session = SceneSession::new(path, &text, scene, &stat);
+            if !session.record_fits() {
+                return Err(AttachError::RecordTooLarge);
+            }
+            Ok(session)
+        }
+        (None, None) => Err(AttachError::Workspace(ChanError::NotFound(format!(
+            "not found: {path}"
+        )))),
+    }
+}
+
 /// What a scene session for `path` is built from, beside its usable
 /// `recovery` record: the disk, or the marker of a file present but
 /// unreadable. Blocking.
-#[allow(clippy::type_complexity)]
 fn scene_seed_read(
     ws: &Workspace,
     path: &str,
     recovery: Option<RecoveryRecord>,
-) -> Result<
-    (
-        Option<(String, FileStat)>,
-        Option<(u64, Option<i64>)>,
-        Option<RecoveryRecord>,
-    ),
-    ChanError,
-> {
+) -> Result<SceneSeed, ChanError> {
     // As the document seed read: beside a record, a path through a file
     // where a directory was names a gone file.
     let classified = if recovery.is_some() {
@@ -460,6 +495,8 @@ impl SceneState {
 
 impl SceneSession {
     fn new(path: &str, seed_text: &str, scene: Scene, stat: &FileStat) -> Self {
+        #[cfg(test)]
+        crate::collab_sessions::worked_on::note(path);
         // The seed is disk-adopted content: a stale read serving those
         // raw bytes back later must count as an echo, not an external
         // edit. The ring holds raw file text, not the serialize_file
@@ -523,6 +560,8 @@ impl SceneSession {
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        crate::collab_sessions::worked_on::note(path);
         let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
         session
             .state
@@ -1169,12 +1208,20 @@ impl SceneSession {
     /// without mutating authority. While the registry's `editors` are
     /// frozen nothing is applied, as for a document, and a session that
     /// turned removed takes nothing either: the write goes to the disk path.
+    ///
+    /// The body is parsed before the session's state lock is taken, since
+    /// the parse grows with the drawing and the lock serves every frame of
+    /// the session; its outcome is answered where it was before, after the
+    /// session's state. Blocking: the caller runs it on the pool.
     pub(crate) fn apply_http_replace(
         &self,
         body: &str,
         preconditions: WritePreconditions,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
+        let incoming = Scene::parse(body);
+        #[cfg(test)]
+        crate::collab_sessions::worked_on::note(&self.path);
         let mut st = self.lock_state();
         // Frozen first, as a document session's: a write met by a close
         // that holds the editors is refused, not judged again.
@@ -1191,7 +1238,8 @@ impl SceneSession {
         if let Some(disk_mtime_ns) = st.session_state.conflict_disk_mtime_ns() {
             return Ok(HttpReplaceOutcome::Conflicted { disk_mtime_ns });
         }
-        let content_equal = Scene::parse(body)?.file_content_eq(&st.scene);
+        let incoming = incoming?;
+        let content_equal = incoming.file_content_eq(&st.scene);
         match check_write_preconditions(
             st.flushed_mtime_ns,
             Some(LiveAuthority {
@@ -1215,16 +1263,23 @@ impl SceneSession {
                 });
             }
         }
-        self.apply_replace_locked(&mut st, body)?;
+        self.apply_parsed_locked(&mut st, incoming)?;
         Ok(HttpReplaceOutcome::Applied {
             version: st.version,
         })
     }
 
+    #[cfg(test)]
     fn apply_replace_locked(&self, st: &mut SceneState, body: &str) -> Result<(), SceneError> {
-        let applied = st
-            .scene
-            .apply_replace_with_limit(body, &mut fresh_nonce, st.write_budget)?;
+        self.apply_parsed_locked(st, Scene::parse(body)?)
+    }
+
+    fn apply_parsed_locked(&self, st: &mut SceneState, incoming: Scene) -> Result<(), SceneError> {
+        let applied = st.scene.apply_parsed_replace_with_limit(
+            incoming,
+            &mut fresh_nonce,
+            st.write_budget,
+        )?;
         if !applied.is_empty() {
             st.version += 1;
             let frame = update_frame(st.version, applied);
@@ -2063,60 +2118,33 @@ impl SceneRegistry {
             self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
-            let ((disk, unreadable_disk, recovery), set_aside) =
-                tokio::task::spawn_blocking(move || {
-                    let (recovery, mut set_aside) =
-                        recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
-                    // A record whose drawing this reader cannot read is set
-                    // aside as any record it cannot use.
-                    let recovery = match recovery
-                        .map(|record| usable_scene_record(&read_path, record))
-                    {
-                        Some(Ok(record)) => Some(record),
-                        Some(Err(reason)) => {
-                            set_aside =
-                                recovery::set_aside(&ws, RecoveryKind::Scene, &read_path, &reason)?;
-                            None
-                        }
-                        None => None,
-                    };
-                    scene_seed_read(&ws, &read_path, recovery).map(|seed| (seed, set_aside))
-                })
-                .await
-                .map_err(|e| AttachError::Task(e.to_string()))??;
+            // The session is built where the disk was read, on the pool, as a
+            // document's is: the parse, a record's merge and the record's
+            // size check grow with the drawing.
+            let (built, set_aside) = tokio::task::spawn_blocking(move || {
+                let (recovery, mut set_aside) =
+                    recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
+                // A record whose drawing this reader cannot read is set
+                // aside as any record it cannot use.
+                let recovery = match recovery.map(|record| usable_scene_record(&read_path, record))
+                {
+                    Some(Ok(record)) => Some(record),
+                    Some(Err(reason)) => {
+                        set_aside =
+                            recovery::set_aside(&ws, RecoveryKind::Scene, &read_path, &reason)?;
+                        None
+                    }
+                    None => None,
+                };
+                let seed = scene_seed_read(&ws, &read_path, recovery)?;
+                Ok::<_, ChanError>((build_attached(&read_path, seed), set_aside))
+            })
+            .await
+            .map_err(|e| AttachError::Task(e.to_string()))??;
             if let Some(aside) = set_aside {
                 self.keep_notices(vec![KeptNotice::of(aside.notice())]);
             }
-            if disk.is_none() && recovery.is_none() {
-                return Err(AttachError::Workspace(ChanError::NotFound(format!(
-                    "not found: {path}"
-                ))));
-            }
-            if let Some((text, stat)) = &disk {
-                let write_budget = semantic_write_budget(Some(stat.size));
-                if text.len() as u64 > write_budget {
-                    return Err(AttachError::Scene(SceneError::TooLarge {
-                        bytes: text.len() as u64,
-                        limit: write_budget,
-                    }));
-                }
-            }
-
-            let session = match (recovery, disk) {
-                (Some(record), disk) => {
-                    SceneSession::from_recovery(path, disk, unreadable_disk, record)
-                        .map_err(AttachError::Task)?
-                }
-                (None, Some((text, stat))) => {
-                    let scene = Scene::parse(&text)?;
-                    let session = SceneSession::new(path, &text, scene, &stat);
-                    if !session.record_fits() {
-                        return Err(AttachError::RecordTooLarge);
-                    }
-                    session
-                }
-                (None, None) => unreachable!("missing source handled before the build"),
-            };
+            let session = built?;
 
             let mut sessions = self.lock_sessions();
             match sessions.get(path) {
