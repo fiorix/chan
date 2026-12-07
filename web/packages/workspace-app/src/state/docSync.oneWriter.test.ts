@@ -104,17 +104,9 @@ class Authority {
   /// The disk holds another writer's bytes the session could not merge: it
   /// writes nothing until the conflict is resolved.
   conflicted = false;
-  /// Why the session's writes to disk fail, while they do.
+  /// Why the session's writes to disk fail, while they do. chan-server says
+  /// each failed write to every attachment, the first included.
   failing: string | null = null;
-  /// The writes that failed in a row. The server says why from the second
-  /// one on and says nothing of the first; a write that lands, or a reload
-  /// from the disk, starts the count again.
-  failures = 0;
-  /// Whether the first failure in a row is said too. A test that sets
-  /// `failing` and runs the flusher once stands for the server's retries up
-  /// to the failure it says, so this is on unless a test turns it off to meet
-  /// the first failure as the server keeps it.
-  saysFirstFailure = true;
   /// The file's time, which every write of the file moves: the token a
   /// write over the files route names and the disk path compares.
   mtimeNs = "1000000000";
@@ -227,11 +219,9 @@ class Authority {
   flush() {
     if (!this.unflushed() || this.conflicted) return;
     if (this.failing !== null) {
-      this.failures += 1;
-      if (this.saysFirstFailure || this.failures >= 2) this.broadcast({ type: "flush", dirty: true, error: this.failing });
+      this.broadcast({ type: "flush", dirty: true, error: this.failing });
       return;
     }
-    this.failures = 0;
     this.dirty = false;
     this.disk = this.text.toString();
     this.broadcast({ type: "flush", dirty: false, mtime_ns: this.touch(), size: this.disk.length });
@@ -327,7 +317,6 @@ class Authority {
       this.version += 1;
     }
     this.dirty = false;
-    this.failures = 0;
     if (this.conflicted) this.conflict(false);
     this.broadcast(changed ? { type: "flush", dirty: false, mtime_ns: this.mtimeNs, size: taken.length } : this.snapshot());
     for (const socket of this.attachments) await socket.drain();
@@ -336,13 +325,26 @@ class Authority {
       authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
   }
   /// The resolve route's "overwrite", as chan-server's `overwrite_conflict`
-  /// makes it: the conflict ends, the server writes its text over the disk's
-  /// and fans a snapshot to every attachment, and the answer carries that
-  /// text.
+  /// makes it: the conflict ends, then the server writes its text over the
+  /// disk's (`overwriteWrite`).
   async resolveOverwrite() {
     this.conflict(false);
+    return this.overwriteWrite();
+  }
+  /// The write of an overwrite whose conflict has ended. One that lands fans
+  /// a snapshot to every attachment, and the answer carries the text. One
+  /// that fails resolves nothing: the failure is said, the session holds the
+  /// conflict again over the disk side it held, told to every attachment
+  /// with no snapshot, and the route answers that it could not resolve it.
+  async overwriteWrite() {
     this.dirty = true;
     this.flush();
+    if (this.failing !== null) {
+      this.conflicted = true;
+      this.broadcast({ type: "conflict", active: true, disk_mtime_ns: this.mtimeNs });
+      for (const socket of this.attachments) await socket.drain();
+      throw new ApiError(409, "document session conflict could not be resolved");
+    }
     this.broadcast(this.snapshot());
     for (const socket of this.attachments) await socket.drain();
     return { path: "notes/a.md", content: this.text.toString(), mtime: Number(this.mtimeNs) / 1e9, mtime_ns: this.mtimeNs,
@@ -1063,28 +1065,48 @@ describe("text the server holds unwritten, heard of in a resume's answer or at a
     converged(f, "hello");
   });
 
-  test("a disk conflict heard as it began, then ended by another window's Overwrite whose write fails, which the server does not say the first time: a save that waits on that write closes the silent socket at its quiet window and dials again, nothing goes over the files route, and the tab stays unsaved until the write lands", async () => {
+  test("a disk conflict heard as it began, then ended by another window's Overwrite, and the socket lost before the server says its write landed: a save that waits on that write closes the silent socket at its quiet window and dials again, nothing goes over the files route, and the tab stays unsaved until the redial says the write landed", async () => {
     const f = await setup();
-    f.authority.saysFirstFailure = false;
     f.authority.disk = "from disk";
     f.authority.conflict(true);
     await f.socket.drain(); await f.observerSocket.drain();
-    // Another window keeps the live text over the disk's: the conflict ends,
-    // and the server's write of that text fails with nothing said.
-    f.authority.failing = "disk full";
+    // Another window keeps the live text over the disk's: this socket hears
+    // the conflict end and nothing after it, since the server lost it before
+    // its write of that text landed.
     f.authority.conflict(false);
-    f.authority.flush();
     await f.socket.drain(); await f.observerSocket.drain();
+    f.authority.lose(f.socket);
+    await f.authority.overwriteWrite();
     await save();
     const silent = { writes: [...writes], socket: f.socket.readyState, mark: writer().unresolvedLiveSave === true, ...kept() };
-    // The redial is answered: the server still holds the text unwritten.
     await redial(f);
-    const answered = kept();
-    f.authority.failing = null;
     await f.authority.settle();
-    expect({ silent, answered, writes, ...clean() }).toEqual({
+    expect({ silent, writes, ...clean() }).toEqual({
       silent: { writes: [], socket: 3, mark: true, line: SENTENCES.timedOut, unsaved: true, pushUnanswered: false, held: true },
-      answered: { line: SENTENCES.waitingForDisk, unsaved: true, pushUnanswered: false, held: true },
+      writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
+    });
+    converged(f, "hello");
+  });
+
+  test("a disk conflict heard as it began, then another window's Overwrite whose write fails, as chan-server answers it: the failure is said at once and the conflict held again, so a save is answered at once with the conflict, nothing goes over the files route, and the tab stays unsaved until an Overwrite's write lands", async () => {
+    const f = await setup();
+    f.authority.disk = "from disk";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    // Another window keeps the live text over the disk's, and the server's
+    // write of that text fails: it says so, holds the conflict again and
+    // refuses the resolution.
+    f.authority.failing = "disk full";
+    const refused = await f.authority.resolveOverwrite().then(() => null, (e: ApiError) => e.status);
+    await f.socket.drain(); await f.observerSocket.drain();
+    await save();
+    const failed = { refused, writes: [...writes], socket: f.socket.readyState, mark: writer().unresolvedLiveSave === true, ...kept() };
+    // Another Overwrite, whose write lands.
+    f.authority.failing = null;
+    await f.authority.resolveOverwrite();
+    await f.authority.settle();
+    expect({ failed, writes, ...clean() }).toEqual({
+      failed: { refused: 409, writes: [], socket: 1, mark: true, line: SENTENCES.diskConflict, unsaved: true, pushUnanswered: false, held: true },
       writes: [], line: null, unsaved: false, mark: false, pushUnanswered: false, state: "attached",
     });
     converged(f, "hello");
