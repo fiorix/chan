@@ -1698,8 +1698,9 @@ impl DocSession {
     ///
     /// The update is diffed off the state lock against the authority the
     /// write's preconditions were checked on, and everything is checked
-    /// again under the lock before it commits. A write names the version it
-    /// read, so an update that lands while it diffs makes it stale.
+    /// again under the lock before it commits. A write that names the version
+    /// it read is stale once an update lands while it diffs; one that names
+    /// its base hash is judged by the text alone, as at its first look.
     ///
     /// The attach fence: a changed write that reached the server before the
     /// last attach answered with a snapshot is refused as stale, whatever
@@ -1769,9 +1770,11 @@ impl DocSession {
         }
         let changes = match prepared {
             Some(prepared) if prepared.version == st.version => prepared.changes,
-            // Only when the blocking task failed (it panicked, or the runtime
-            // is shutting down): a write's preconditions name the version it
-            // read, so one whose version moved meanwhile is refused above.
+            // When the blocking task failed (it panicked, or the runtime is
+            // shutting down), or when the version moved and the write still
+            // passed above: only a base hash admits a write over another
+            // version, and only while the text is back at that base, so this
+            // diffs the text the write replaces.
             _ => synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock),
         };
         self.replace_locked(&mut st, client_id, new_text.to_owned(), changes);
@@ -5436,6 +5439,53 @@ mod tests {
             json!([4, [4, "two!", ""], 6, [0, "four", ""]])
         );
         assert_eq!(ha.session().lock_state().version, 2);
+    }
+
+    /// A write that names its base hash is judged by the text alone when it
+    /// is checked again after its off-lock diff, so it is taken where the
+    /// version moved meanwhile with the text back at its base (a peer's edit
+    /// and its undo), as at its first look. The update it logs turns the text
+    /// it replaces into the write's exactly.
+    #[tokio::test]
+    async fn a_base_hash_write_whose_version_moved_while_it_diffed_is_taken_exactly() {
+        let base = "one\ntwo\nthree\n";
+        let fx = fixture(&[("a.md", base)]);
+        let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rx);
+        let session = Arc::clone(ha.session());
+        let preconditions = WritePreconditions {
+            base_sha256: Some(chan_workspace::loaded_text_sha256(base)),
+            ..current_preconditions(&session)
+        };
+        let mut moved = false;
+        on_off_lock_diff(&session, move |session| {
+            if !std::mem::replace(&mut moved, true) {
+                session.apply_replace("peer", "one\nTWO\nthree\n").unwrap();
+                session.apply_replace("peer", base).unwrap();
+            }
+        });
+        let new = "one\ntwo\nthree\nfour\n";
+        let outcome = session
+            .apply_http_replace("$http", new, preconditions, &Freezes::default())
+            .await
+            .unwrap();
+        let st = session.lock_state();
+        let logged = st.log.back().expect("the write's update");
+        let replayed = changes::apply(base, changes::utf16_len(base), &logged.changes)
+            .map(|applied| applied.text)
+            .ok();
+        assert_eq!(
+            (
+                matches!(outcome, HttpReplaceOutcome::Applied),
+                st.version,
+                logged.client_id.as_str(),
+                replayed,
+                st.text.as_str(),
+            ),
+            (true, 3, "$http", Some(new.to_string()), new),
+            "(taken, the version after a peer's edit, its undo and the write, the author of the \
+             last update, that update applied to the text it replaced, the text)"
+        );
     }
 
     /// The preconditions of an HTTP write that read the session's current
