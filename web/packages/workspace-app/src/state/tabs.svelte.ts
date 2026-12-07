@@ -7603,6 +7603,29 @@ async function runSave(t: FileTab): Promise<SaveHold> {
   }
 }
 
+/// Give Hybrid Nav's shown copy of `live` the base a classic write's answer
+/// named on `live`, the layout's copy. The mode holds every classic write,
+/// so one answered while it is up was sent before it was entered, and where
+/// no other writer replaced the buffer between the write and the entry
+/// (`generation` counts the replacements when the write was made), the shown
+/// copy was cloned from the buffer the write was made from: its text is that
+/// text with what was typed since, and the answer's base is its base too. The
+/// commit keeps the shown copy's text with its own base where another writer
+/// replaced the layout's text during the mode, and an older base there would
+/// let its save be taken over a file another program put back to that older
+/// text. A shown copy marked missing names nothing, as a session names
+/// nothing on a missing tab.
+function nameWrittenBaseOnShownCopy(live: FileTab, generation: number): void {
+  if (!paneMode.active || paneModeEntryBuffers.get(live.id)?.generation !== generation) return;
+  const shown = shownFileTabById(live.id);
+  if (!shown || shown === live || shown.fileMissing) return;
+  shown.saved = live.saved;
+  shown.savedMtime = live.savedMtime;
+  shown.savedMtimeNs = live.savedMtimeNs;
+  shown.authorityVersion = live.authorityVersion;
+  shown.authorityEpoch = live.authorityEpoch;
+}
+
 async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   if (t.loading) {
     t.error = "file is still loading";
@@ -7750,6 +7773,8 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const creating = (!holdsToken && !overSession) || (live.createOnly === true && !overwriting);
   const loadedText =
     holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
+  // The buffer this write is made from, by its count of replacements.
+  const generation = bufferGeneration(live.id);
   try {
     // The loaded text is an argument only of a save that has one, and the
     // create only of one that asks for it, so every other save is the same
@@ -7794,6 +7819,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;
     done.authorityEpoch = r.authority_epoch ?? null;
+    nameWrittenBaseOnShownCopy(done, generation);
     done.diskConflicted = r.disk_conflicted ?? false;
     done.error = null;
     done.refusedUnwritten = false;
@@ -7873,6 +7899,7 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
+        nameWrittenBaseOnShownCopy(current, generation);
         current.unresolvedLiveSave = true;
       }
     }

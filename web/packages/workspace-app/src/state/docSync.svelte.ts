@@ -539,7 +539,8 @@ export class DocSession {
   /// held when the mode was entered. The session reads and replaces the
   /// tab's text here, and mirrors everything else (the marks, the save line,
   /// the base the tab names) onto `tab`, which the commit carries onto the
-  /// draft's copy.
+  /// draft's copy; the base it names here too, since it is the base of this
+  /// copy's text.
   private get shownTab(): FileTab {
     return shownFileTabById(this.tabId) ?? this.tab;
   }
@@ -1099,9 +1100,9 @@ export class DocSession {
   /// text already, it holds nothing of its own past the shadow, and the tab
   /// names the shadow, as a bind over it would. Under Hybrid Nav it names the
   /// shadow only where both copies of the tab show the server's text, and the
-  /// recorded base otherwise. Either goes on the layout's copy, which no
-  /// classic save writes while the mode is up: the commit carries it to the
-  /// draft's copy, and a cancel gives the layout's copy the draft's text
+  /// recorded base otherwise. Either goes on both copies, and no classic save
+  /// writes the layout's while the mode is up: the commit keeps it with the
+  /// draft's text, and a cancel gives the layout's copy the draft's text
   /// where nothing else replaced the layout's text in the mode, so the tab
   /// keeps the text that base was named for. A session that ends while the
   /// mode is up leaves its tab to that cancel even where it named nothing:
@@ -1218,29 +1219,49 @@ export class DocSession {
 
   /// The one writer of the base the tab names. A tab marked missing is named
   /// nothing: the `removed` frame took its version and time with the file.
+  /// Under Hybrid Nav the draft's copy names it too (`copiesNamingTheBase`).
   private writeTabBase(base: TextBase): void {
     if (this.tab.fileMissing) return;
     if (this.shownTab !== this.tab) {
       carriedAtPaneModeEnd.set(this.tabId, { text: this.tab.content, generation: bufferGeneration(this.tabId) });
     }
-    this.tab.saved = base.text;
-    this.tab.authorityVersion = base.version;
-    this.tab.authorityEpoch = base.version === null ? null : base.epoch;
-    this.tab.savedMtimeNs = base.mtimeNs;
-    const seconds = base.mtimeNs === null ? NaN : Number(base.mtimeNs) / 1e9;
-    this.tab.savedMtime = Number.isFinite(seconds) ? seconds : null;
+    for (const t of this.copiesNamingTheBase()) {
+      t.saved = base.text;
+      t.authorityVersion = base.version;
+      t.authorityEpoch = base.version === null ? null : base.epoch;
+      t.savedMtimeNs = base.mtimeNs;
+      const seconds = base.mtimeNs === null ? NaN : Number(base.mtimeNs) / 1e9;
+      t.savedMtime = Number.isFinite(seconds) ? seconds : null;
+    }
     // A base with the file's time names the file: a Save here's create only,
     // set while the tab could name no file, ends.
     if (base.mtimeNs !== null) endCreateOnly(this.tabId);
   }
 
+  /// The copies of the tab that name the base its text descends from: the
+  /// layout's, and under Hybrid Nav the draft's too, unless it is marked
+  /// missing. The session names its bases for the text of the draft's copy,
+  /// and the commit keeps that copy's text with its own base wherever another
+  /// writer replaced the layout's text during the mode; with an older base
+  /// there, a save would name text the file may hold again (another program
+  /// put it back), the files route would take it as based on the file, and a
+  /// later session's first snapshot would find the server at that base and
+  /// ask nothing, so the tab's text would replace that program's with no
+  /// question.
+  private copiesNamingTheBase(): FileTab[] {
+    const shown = this.shownTab;
+    return shown === this.tab || shown.fileMissing ? [this.tab] : [this.tab, shown];
+  }
+
   /// The file went: its version and time go with it, and the tab keeps its
   /// saved text for the classic recovery that takes it from here.
   private forgetFileTokens(): void {
-    this.tab.savedMtimeNs = null;
-    this.tab.savedMtime = null;
-    this.tab.authorityVersion = null;
-    this.tab.authorityEpoch = null;
+    for (const t of this.copiesNamingTheBase()) {
+      t.savedMtimeNs = null;
+      t.savedMtime = null;
+      t.authorityVersion = null;
+      t.authorityEpoch = null;
+    }
   }
 
   /// Whether the shadow moved past `base`, a text the tab's own descends
@@ -2632,8 +2653,9 @@ export class DocSession {
       // sees, and the snapshot is judged from, the draft's, which would
       // otherwise keep the buffer the person gave up; with collab off, its
       // editor follows the chosen text and sends nothing. The layout's copy
-      // now holds that text with its own base, and the draft's text is that
-      // text: the end of the mode carries from there, as from a naming.
+      // now holds that text with its own base, which `takeResolvedText` named
+      // on the draft's copy too, and the draft's text is that text: the end
+      // of the mode carries from there, as from a naming.
       const shown = this.shownTab;
       if (shown !== this.tab) {
         if (shown.content !== this.tab.content) shown.content = this.tab.content;
