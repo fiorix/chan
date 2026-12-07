@@ -219,11 +219,12 @@ function serve(): void {
     if (init?.method === "DELETE") {
       // The files route's delete. One that asks for an empty file removes a
       // regular file of size 0 only, keeps any other (409 file_not_empty),
-      // and finds a missing one gone (404).
+      // and finds a missing one gone (404). A server one release behind
+      // reads no such ask and deletes the file whatever it holds.
       const ifEmpty = url.searchParams.get("if_empty");
       deletes.push(ifEmpty);
       if (file === null) return json(404, { error: `io error: not found: ${PATH}` });
-      if (ifEmpty !== null && file.text !== "") {
+      if (ifEmpty !== null && server !== "older" && file.text !== "") {
         return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
       }
       file = null;
@@ -1283,12 +1284,52 @@ describe("the close's discard of an empty file", () => {
       .toEqual({ deletes: [], file: "theirs", open: true, prompt: true });
   });
 
-  test("a tab that read an empty file and holds a typed blank line is closed: the close saves it, as any dirty tab's close does, and deletes nothing", async () => {
+  // Whitespace is text: a tab that holds only spaces or line ends is never
+  // discarded as empty, and one that holds them typed is dirty.
+  const WHITESPACE = [["spaces", "  "], ["a lone newline", "\n"], ["CRLF", "\r\n"]] as const;
+
+  test.each(WHITESPACE)("a tab that read an empty file and holds typed %s is closed: the close saves it, as any dirty tab's close does, and deletes nothing", async (_what, typed) => {
     file = { text: "", token: "100" };
     await loadedTab();
-    readTab(TAB)!.content = "\n";
+    readTab(TAB)!.content = typed;
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined }).toEqual({ deletes: [], file: typed, open: false });
+  });
+
+  test.each(WHITESPACE)("a tab that read a file of %s, unedited, is closed: nothing is deleted and the tab closes", async (_what, text) => {
+    file = { text, token: "100" };
+    await loadedTab();
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, notes })
+      .toEqual({ deletes: [], file: text, open: false, notes: [] });
+  });
+
+  test.each(WHITESPACE)("a tab that read an empty file, typed %s and saved them, is closed: it holds text, so nothing is deleted", async (_what, typed) => {
+    file = { text: "", token: "100" };
+    await loadedTab();
+    readTab(TAB)!.content = typed;
+    await saveTab(readTab(TAB)!);
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined }).toEqual({ deletes: [], file: typed, open: false });
+  });
+
+  test("against a server one release behind, which reads no ask for an empty file, a tab that read a file of a lone newline, unedited, is closed: no delete is sent, so the file is kept", async () => {
+    server = "older";
+    file = { text: "\n", token: "100" };
+    await loadedTab();
     await closeTab("pane-test", TAB);
     expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined }).toEqual({ deletes: [], file: "\n", open: false });
+  });
+
+  test("a tab that read a lone newline, emptied it and saved, is closed: it held text, so nothing is deleted", async () => {
+    file = { text: "\n", token: "100" };
+    await loadedTab();
+    readTab(TAB)!.content = "";
+    await saveTab(readTab(TAB)!);
+    const saved = { file: file?.text ?? null, clean: readTab(TAB)!.saved === "" };
+    await closeTab("pane-test", TAB);
+    expect({ saved, deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined })
+      .toEqual({ saved: { file: "", clean: true }, deletes: [], file: "", open: false });
   });
 
   test("a tab that read an empty file another program deleted since is closed: the file is gone already, and the tab closes", async () => {

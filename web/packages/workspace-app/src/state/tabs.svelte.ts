@@ -537,11 +537,12 @@ export type FileTab = {
   /// written on every keystroke) so the consuming effect does not re-fire
   /// while typing. Never serialized (see serializeTab's field allowlist).
   caretCommand?: { from: number; to: number };
-  /// Whether the file was empty when its content last loaded. Drives the
+  /// Whether the file held no text at all, not even whitespace, when its
+  /// content last loaded or a resolution took the disk's. Drives the
   /// empty-file auto-discard on close: an editable file is deleted on close
-  /// only when it is empty now AND (the buffer is dirty OR it opened empty),
-  /// so a file that merely failed to load (non-empty on disk, shown blank) is
-  /// never deleted. Set by loadTabContent; transient, never serialized.
+  /// only when it opened empty and the tab is clean and empty now, so a file
+  /// that merely failed to load (non-empty on disk, shown blank) is never
+  /// deleted. Set by loadTabContent; transient, never serialized.
   openedEmpty?: boolean;
   /// Per-tab inspector and outline widths so two file tabs side by
   /// side carry independent inspector/outline sizes. Fall back to
@@ -4049,7 +4050,7 @@ async function loadTabContent(
     noteBufferReplaced(tabId);
     t.content = r.content;
     t.saved = r.content;
-    t.openedEmpty = r.content.trim().length === 0;
+    t.openedEmpty = r.content === "";
     t.savedMtime = r.mtime ?? null;
     t.savedMtimeNs = r.mtime_ns ?? null;
     t.authorityVersion = r.authority_version ?? null;
@@ -4892,7 +4893,9 @@ function unsavedReason(held: SaveHold): string {
 
 /// Whether closing `tab` should auto-discard it as an empty editable file: a
 /// tab that never held text, one that opened empty and is clean and empty
-/// now, so its saved text and its text are both empty. A tab the person
+/// now, so its saved text and its text are both the empty string. Whitespace
+/// is text: a file of spaces or line ends did not open empty, and a tab that
+/// holds only them is not empty. A tab the person
 /// emptied holds text the file is not known to have, empty as it is: it is
 /// dirty, and its close saves it as any dirty tab's does, so a file another
 /// writer changed since meets that save as the write conflict and is never
@@ -4909,7 +4912,7 @@ function shouldDiscardEmptyFileOnClose(tab: Tab): tab is FileTab {
     !tab.error &&
     !tab.fileMissing &&
     tab.openedEmpty === true &&
-    tab.content.trim().length === 0 &&
+    tab.content === "" &&
     !holdsUnsavedTextOnEitherCopy(tab)
   );
 }
@@ -7107,12 +7110,12 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
   // session records its naming of that text after this.
   if (took === "disk") noteBufferReplaced(live.id);
   if (docResolutionHooks.some((take) => take(live.id, answer, took))) {
-    if (took === "disk") live.openedEmpty = response.content.trim().length === 0;
+    if (took === "disk") live.openedEmpty = response.content === "";
   } else if (took === "disk" || seen.content === live.saved || seen.content === response.content) {
     if (took !== "disk") noteBufferReplaced(live.id);
     live.content = response.content;
     live.saved = response.content;
-    live.openedEmpty = response.content.trim().length === 0;
+    live.openedEmpty = response.content === "";
     live.savedMtime = response.mtime ?? null;
     live.savedMtimeNs = response.mtime_ns ?? null;
     live.authorityVersion = response.authority_version ?? null;
