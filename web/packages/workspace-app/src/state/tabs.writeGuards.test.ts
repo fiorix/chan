@@ -34,6 +34,7 @@ import { ApiError } from "../api/errors";
 import {
   beginMissingFileReopen,
   cancelPaneMode,
+  clearRecentlyClosedTabsForTest,
   clearTabError,
   closeTab,
   commitPaneMode,
@@ -47,6 +48,7 @@ import {
   reloadConflictedTab,
   rekeyTabsForRename,
   reloadTabFromDisk,
+  reopenClosedTab,
   saveMissingTabHere,
   saveTab,
   saveTabEdits,
@@ -336,10 +338,22 @@ function serve(): void {
       // it aside, so one filled meanwhile goes back to its name, or, where
       // another file took the name, is kept beside it under the first free
       // `<stem> copy<ext>` name, which the refusal names (`kept_as`). A
-      // server one release behind reads no such ask and deletes the file
-      // whatever it holds.
+      // live session that holds empty text writes it first, so the file is
+      // judged by the text the session writes; one that holds text keeps
+      // the file. A server one release behind reads no such ask and deletes
+      // the file whatever it holds.
       const ifEmpty = url.searchParams.get("if_empty");
       deletes.push(ifEmpty);
+      if (ifEmpty !== null && server !== "older" && session !== null) {
+        if (session.text === "") {
+          file = { text: "", token: String(Number(file?.token ?? "0") + 1) };
+          session.token = file.token;
+          delete session.text;
+        }
+        if ((session.text ?? file?.text ?? "") !== "") {
+          return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
+        }
+      }
       if (file === null) return json(404, { error: `io error: not found: ${PATH}` });
       if (ifEmpty !== null && server !== "older" && file.text !== "") {
         return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
@@ -1698,6 +1712,20 @@ describe("the close's discard of an empty file", () => {
       .toEqual({
         deletes: ["1"], file: "another", beside: "theirs", open: false,
         notes: [`Closed a.md without deleting the file: it is not empty, and another file took its name, so it is kept as ${BESIDE}`],
+      });
+  });
+
+  test("a tab that read a live session's empty text, which the session has not written over the file's text yet, is closed: the session writes it first, so the delete removes the file, and the tab closes as discarded, with nothing to reopen", async () => {
+    clearRecentlyClosedTabsForTest();
+    file = { text: "hello", token: "100" };
+    session = { version: 4, epoch: "object-1", token: "100", text: "" };
+    const t = await loadedTab();
+    const read = { content: t.content, version: t.authorityVersion ?? null };
+    await closeTab("pane-test", TAB);
+    expect({ read, deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, notes, reopened: reopenClosedTab() })
+      .toEqual({
+        read: { content: "", version: 4 }, deletes: ["1"], file: null, open: false, notes: ["Discarded empty file a.md"],
+        reopened: false,
       });
   });
 
