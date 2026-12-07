@@ -14185,6 +14185,103 @@ mod text_safety_tests {
         );
     }
 
+    /// The names in `dir` the atomic writer reserves for its temporaries.
+    fn write_temporaries(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".chan-write-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `dir` holds a temporary of the atomic writer with bytes in
+    /// it: a staged body, not the empty probe a writability check makes and
+    /// removes in the same folder.
+    fn holds_a_staged_body(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".chan-write-")
+                    && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+            })
+        })
+    }
+
+    /// A disk-path write commits only into the folder it was judged in. Its
+    /// body is staged beside the file before the path's lock is taken; if
+    /// the file's folder is rotated meanwhile (moved aside, a new one with
+    /// the file put at its path) or moved out of the workspace, the write
+    /// answers the write conflict naming the file at the path now, the file
+    /// at the path keeps its text, nothing is written into the moved folder
+    /// or outside the workspace, and the temporary is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_write_whose_folder_moved_commits_nothing() {
+        for outside in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("notes/a.md", "base").unwrap();
+            let away = tempfile::TempDir::new().unwrap();
+            let notes = root.path().join("notes");
+            let moved = if outside {
+                away.path().join("moved")
+            } else {
+                root.path().join("notes_bak")
+            };
+            let judged = super::early_judgment_hold::watch(workspace.root(), "notes/a.md");
+            let (tx, put) = put_arriving(&state, "/api/fs/notes/a.md".to_string(), "new ".into());
+            tokio::time::timeout(std::time::Duration::from_secs(10), judged)
+                .await
+                .expect("fixture: the write judged the file at its start")
+                .expect("fixture: the judgment's signal");
+            // The body's temporary, its first chunk in it.
+            let staged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !holds_a_staged_body(&notes) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                staged.is_ok(),
+                "fixture: the body's temporary in the folder"
+            );
+            std::fs::rename(&notes, &moved).unwrap();
+            if !outside {
+                std::fs::create_dir(&notes).unwrap();
+                std::fs::write(notes.join("a.md"), "base").unwrap();
+            }
+            tx.send(Ok(Bytes::from_static(b"text"))).unwrap();
+            drop(tx);
+            let status = put_answered(put).await;
+            assert_eq!(
+                (
+                    status,
+                    std::fs::read_to_string(notes.join("a.md")).ok(),
+                    std::fs::read_to_string(moved.join("a.md")).unwrap(),
+                    write_temporaries(&moved),
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    (!outside).then(|| "base".to_string()),
+                    "base".to_string(),
+                    Vec::<String>::new(),
+                ),
+                "(the answer, the file at the path, the file in the moved folder, temporaries \
+                 left there) after a write whose folder was {} while its body arrived",
+                if outside {
+                    "moved out of the workspace"
+                } else {
+                    "rotated"
+                }
+            );
+        }
+    }
+
     /// A drawing session in the removed state serves no read either.
     #[tokio::test]
     async fn a_read_of_a_removed_drawing_session_goes_to_the_disk() {

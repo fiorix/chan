@@ -538,12 +538,25 @@ impl RootedFs {
 
     /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
     /// staged, and stat the file it became, as
-    /// [`write_atomic_stream`](Self::write_atomic_stream) ends.
+    /// [`write_atomic_stream`](Self::write_atomic_stream) ends, only into the
+    /// folder its path names now. A folder moved or replaced since the body
+    /// was staged publishes nothing, neither where the folder went nor at the
+    /// path: the write conflict, naming the time of the file at the path now,
+    /// since the path no longer names the file the body was staged beside.
     pub(crate) fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
         let StagedWrite { rel, stream } = staged;
-        if let Err(error) = stream.commit() {
-            self.ensure_root_available()?;
-            return Err(error);
+        let (dir, _) = self.resolve_io(&rel)?;
+        match stream.commit_in(&dir) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.ensure_root_available()?;
+                let current_mtime_ns = self.stat(&rel).ok().and_then(|stat| stat.mtime_ns);
+                return Err(ChanError::WriteConflict { current_mtime_ns });
+            }
+            Err(error) => {
+                self.ensure_root_available()?;
+                return Err(error);
+            }
         }
         self.ensure_root_available()?;
         self.stat(&rel)
@@ -1835,7 +1848,8 @@ pub fn loaded_text_sha256(text: &str) -> [u8; 32] {
 /// [`Workspace::stage_atomic_stream`](crate::Workspace::stage_atomic_stream):
 /// its body is in a temporary beside its target, and nothing is published
 /// until [`Workspace::commit_staged`](crate::Workspace::commit_staged) takes
-/// it. Dropping it removes the temporary, which asks the workspace's
+/// it, which publishes it only while the target's folder is the one it was
+/// staged in. Dropping it removes the temporary, which asks the workspace's
 /// filesystem, so a caller on an async runtime drops it where it may block.
 pub struct StagedWrite {
     rel: String,

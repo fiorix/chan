@@ -2195,7 +2195,10 @@ impl Workspace {
     }
 
     /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
-    /// staged over its file, and stat the file.
+    /// staged over its file, and stat the file. A write whose folder was
+    /// renamed aside, replaced or moved out of the root since it was staged
+    /// publishes nothing and is [`ChanError::WriteConflict`], naming the
+    /// time of the file at its path now.
     pub fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
         self.fs.commit_staged(staged)
     }

@@ -1664,7 +1664,8 @@ where
     }
     let preserved = capture_metadata_in(dir, rel);
     // The temporary owns its parent's handle, so publication renames it in
-    // the directory it was made in, whatever the path names by then.
+    // the directory it was made in, and only while the path still names
+    // that directory ([`StagedStream::commit_in`]).
     let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(p) => dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?,
         None => dir.try_clone().map_err(|e| map_cap_err(e, rel))?,
@@ -1684,24 +1685,85 @@ where
 }
 
 impl StagedStream {
-    /// Publish the staged temporary over its target: its metadata, fsync,
-    /// the rename and the directory's fsync, as [`atomic_write_stream_in`]
-    /// ends.
-    pub(crate) fn commit(self) -> Result<()> {
+    /// Publish the staged temporary over its target, as
+    /// [`atomic_write_stream_in`] ends (its metadata, fsync, the rename and
+    /// the directory's fsync), when the folder it was made in is the folder
+    /// the target's path names under `dir` now: the folder a caller judged
+    /// the write in, under its lock, just before. A folder moved or replaced
+    /// since the body was staged (renamed aside with another put at its
+    /// path, moved out of the root, removed) publishes nothing and answers
+    /// `Ok(false)`; the dropped temporary is removed where it is.
+    pub(crate) fn commit_in(self, dir: &cap_std::fs::Dir) -> Result<bool> {
         let Self {
             tmp,
             rel,
             leaf,
             preserved,
         } = self;
+        let named = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let named = match named {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(map_cap_err(error, &rel)),
+        };
+        if !same_dir(tmp.parent(), &named).map_err(|e| map_cap_err(e, &rel))? {
+            return Ok(false);
+        }
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
         tmp.replace(&leaf).map_err(|e| map_cap_err(e, &rel))?;
-        sync_dir_handle(&parent)
+        sync_dir_handle(&parent)?;
+        Ok(true)
     }
+}
+
+/// Whether `a` and `b` are handles of one directory: one device and inode,
+/// or on Windows one volume and file index.
+fn same_dir(a: &cap_std::fs::Dir, b: &cap_std::fs::Dir) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        let (a, b) = (a.dir_metadata()?, b.dir_metadata()?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(dir_file_id(a)? == dir_file_id(b)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        Ok(true)
+    }
+}
+
+/// The volume serial number and file index of an open directory.
+#[cfg(windows)]
+fn dir_file_id(dir: &cap_std::fs::Dir) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value of
+    // the plain-data struct the call fills.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the borrow of `dir`, and `info` is
+    // writable for the call.
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 /// Map a `std::io::Error` returned by a cap-std op into our error
