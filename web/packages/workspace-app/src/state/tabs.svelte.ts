@@ -3929,8 +3929,13 @@ async function loadTabContent(
       // what its end leaves on the tab (the marks of a push it sent, the text
       // that push carried, its line) is what a read that fails leaves, and
       // what the install replaces; nothing re-marks the text the load brings.
-      // A drawing's session is released by its mount, with the linger.
-      if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
+      // During Hybrid Nav the shown copy takes those marks too, since the
+      // push may be of its text. A drawing's session is released by its
+      // mount, with the linger.
+      if (!isExcalidraw(start.path)) {
+        releaseDocSessionForTab(tabId, true);
+        carryReleaseMarksToShownCopy(tabId);
+      }
       kept = holdsBuffer(start);
       began = start.content;
       start.loading = true;
@@ -5514,6 +5519,35 @@ function carryLiveAuthorityState(next: LayoutState): void {
         (t as Record<string, unknown>)[field] = ownMarks[i];
       });
       t.externalChange = true;
+    }
+  }
+}
+
+/// Copy onto the shown copy of `tabId` the marks a release of its session
+/// left on the tab the layout holds, while Hybrid Nav is up. The shown
+/// copy's editor pushes through the tab's session, which marks the layout's
+/// tab, the live tree's: a push of the shown copy's text that the release
+/// leaves in doubt is marked there alone, and a load's install then ends
+/// those marks with the live buffer it replaces. Taken here first, they stay
+/// with the shown copy's text where the commit keeps it, and a commit that
+/// takes the live buffer takes the live tab's marks with it. They are only
+/// added: the sent text goes with the push's mark, and the line with either
+/// mark.
+function carryReleaseMarksToShownCopy(tabId: string): void {
+  const draft = paneMode.active ? paneMode.draft : null;
+  const from = liveFileTabById(tabId);
+  if (!draft || !from) return;
+  if (from.unresolvedLivePush !== true && from.unresolvedLiveSave !== true) return;
+  for (const node of Object.values(draft.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of allPaneTabs(node)) {
+      if (t.kind !== "file" || t.id !== tabId) continue;
+      if (from.unresolvedLivePush === true) {
+        t.unresolvedLivePush = true;
+        t.lastLivePushText = from.lastLivePushText;
+      }
+      if (from.unresolvedLiveSave === true) t.unresolvedLiveSave = true;
+      t.saveError = from.saveError ?? t.saveError;
     }
   }
 }

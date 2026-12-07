@@ -31,11 +31,15 @@ import {
   enterPaneMode,
   layout,
   openInPane,
+  liveFileTabById,
   overwriteConflictedTab,
   paneMode,
+  registerLiveSessionKind,
   rekeyTabsForRename,
   reloadTabFromDisk,
   saveTab,
+  UNRESOLVED_LIVE_PUSH_REASON,
+  withholdUnresolvedLiveSave,
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
@@ -76,6 +80,20 @@ let held: HeldRead | null = null;
 /// How the next read is answered when no test holds it. `silent` is a
 /// server that never answers the request at all.
 let nextRead: "serve" | "hold" | "silent" | { status: number; error: string } = "serve";
+/// What a document session's release leaves on the tab the layout holds,
+/// where a test gives the tab a session; otherwise a release does nothing. A
+/// session writes its marks through the layout's tab, which during Hybrid Nav
+/// is the live tree's and not the shown copy.
+let onRelease: ((tabId: string) => void) | null = null;
+registerLiveSessionKind({
+  save: async () => "classic",
+  release: (tabId) => onRelease?.(tabId),
+  savePaused: () => false,
+  unflushed: () => false,
+  fallbackSaved: () => {},
+  tookDisk: () => {},
+  tookResolution: () => false,
+});
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -219,6 +237,7 @@ beforeEach(() => {
   bases = [];
   held = null;
   nextRead = "serve";
+  onRelease = null;
   // No WebCrypto: a write names no base hash and is judged by its time. Ids
   // still draw on the page's random values.
   vi.stubGlobal("crypto", { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) });
@@ -503,6 +522,26 @@ describe("a Reload during Hybrid Nav", () => {
       progress: undefined,
       content: "old",
       saved: "old",
+    });
+  });
+
+  // A guard: with nothing typed into the shown copy, the commit takes the
+  // live buffer whole, and the marks the install ended with the buffer they
+  // were about.
+  test("over the marks of an unanswered push, with nothing typed into the shown copy: the commit takes the file's text without those marks, so its save goes out", async () => {
+    resetLayout([heldTab({ unresolvedLivePush: true, lastLivePushText: "importantY" })]);
+    enterPaneMode();
+    await reloadTabFromDisk(TAB);
+    commitPaneMode();
+    const t = readTab(TAB)!;
+    const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
+      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null };
+    t.content = "theirs to!";
+    await saveTab(t);
+
+    expect({ committed, writes }).toEqual({
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null },
+      writes: [{ token: "150", body: "theirs to!" }],
     });
   });
 });
@@ -955,6 +994,44 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
     expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
       committed: { content: "old plus mine", saved: "old", token: "100", mark: true, push: true, sent: "old", line: LINE,
         banner: true },
+      saved: [],
+      asked: true,
+      open: true,
+    });
+  });
+
+  test("and pushed through the tab's session, whose release by the load left that push in doubt: the commit keeps the push's marks on the copy's buffer, so its save is held and its close asks", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    shownCopy().content = "important plus mine";
+    // The shown copy's editor pushed its text through the tab's session,
+    // which marks the tab the layout holds; the load's release ends the
+    // session with that push unanswered, as a session's end does.
+    onRelease = (id) => {
+      const live = liveFileTabById(id)!;
+      live.lastLivePushText = "important plus mine";
+      withholdUnresolvedLiveSave(live);
+    };
+    await reloadTabFromDisk(TAB);
+    onRelease = null;
+    commitPaneMode();
+    const t = readTab(TAB)!;
+    const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
+      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null };
+    await saveTab(t);
+    const saved = [...writes];
+    // Typed back to the base: the marks still hold text the file is not
+    // known to have.
+    readTab(TAB)!.content = "important";
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
+      committed: { content: "important plus mine", saved: "important", token: "100", mark: true, push: true,
+        sent: "important plus mine", line: UNRESOLVED_LIVE_PUSH_REASON },
       saved: [],
       asked: true,
       open: true,
