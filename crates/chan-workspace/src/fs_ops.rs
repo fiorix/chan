@@ -1639,7 +1639,6 @@ pub(crate) struct StagedStream {
     tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
     rel: PathBuf,
     leaf: std::ffi::OsString,
-    preserved: Option<PreservedMeta>,
 }
 
 /// Stream `feed` into a temporary beside `rel` under `dir`, as
@@ -1662,7 +1661,6 @@ where
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    let preserved = capture_metadata_in(dir, rel);
     // The temporary owns its parent's handle, so publication renames it in
     // the directory it was made in, and only while the path still names
     // that directory ([`StagedStream::commit_in`]).
@@ -1680,7 +1678,6 @@ where
         tmp: sink.take_temp(),
         rel: rel.to_path_buf(),
         leaf,
-        preserved,
     })
 }
 
@@ -1692,14 +1689,12 @@ impl StagedStream {
     /// the write in, under its lock, just before. A folder moved or replaced
     /// since the body was staged (renamed aside with another put at its
     /// path, moved out of the root, removed) publishes nothing and answers
-    /// `Ok(false)`; the dropped temporary is removed where it is.
+    /// `Ok(false)`; the dropped temporary is removed where it is. The
+    /// target's mode and extended attributes are read here, from the file
+    /// the commit replaces, so a change to them while the body streamed is
+    /// kept.
     pub(crate) fn commit_in(self, dir: &cap_std::fs::Dir) -> Result<bool> {
-        let Self {
-            tmp,
-            rel,
-            leaf,
-            preserved,
-        } = self;
+        let Self { tmp, rel, leaf } = self;
         let named = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => dir.open_dir(parent),
             None => dir.try_clone(),
@@ -1712,6 +1707,7 @@ impl StagedStream {
         if !same_dir(tmp.parent(), &named).map_err(|e| map_cap_err(e, &rel))? {
             return Ok(false);
         }
+        let preserved = capture_metadata_in(&named, Path::new(&leaf));
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
             .sync_all()
@@ -2488,6 +2484,42 @@ mod tests {
         atomic_write(&p, b"v2").unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "mode dropped on overwrite");
+    }
+
+    /// A staged write keeps the mode its target has when the write commits,
+    /// not the mode it had when the body began: a chmod while the body
+    /// streams is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_write_keeps_the_mode_its_target_has_at_the_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("note.md");
+        std::fs::write(&path, "before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let staged = stage_atomic_stream_in(
+            &dir,
+            Path::new("note.md"),
+            AtomicWriteDestination::Replace,
+            AtomicWriteKind::Text,
+            1024,
+            true,
+            |sink| {
+                sink.write_chunk(b"after ")?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                sink.write_chunk(b"the chmod")
+            },
+        )
+        .unwrap();
+        assert!(staged.commit_in(&dir).unwrap(), "the write commits");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (std::fs::read_to_string(&path).unwrap(), format!("{mode:o}")),
+            ("after the chmod".to_string(), "600".to_string()),
+            "(text, mode) after a chmod while the body streamed"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
