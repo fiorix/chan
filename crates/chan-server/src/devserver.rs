@@ -1350,46 +1350,51 @@ impl Drop for WorkspaceOffSettlement<'_> {
         if !self.armed {
             return;
         }
-        {
-            let mut workspaces = self
-                .state
-                .workspaces
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // A refused close leaves the tenant mounted with its desired-on
-            // state intact.
-            if self.state.host.is_canonical_root_mounted(self.root) {
-                return;
-            }
-            match workspaces.get_mut(self.prefix) {
-                // A newer intent owns its own settlement.
-                Some(record)
-                    if record.generation != self.generation
-                        || record.root.as_path() != self.root =>
-                {
-                    return;
-                }
-                Some(record) => {
-                    record.turn_off();
-                }
-                None => {
-                    workspaces.insert(
-                        self.prefix.to_string(),
-                        WorkspaceRecord::prepared(
-                            self.root.to_path_buf(),
-                            self.prefix.to_string(),
-                            false,
-                            1,
-                            self.registration_created_at,
-                        ),
-                    );
-                }
-            }
+        // As an off that ends records it: a mount at the prefix (the one a
+        // refused close left, or a replacement) or a newer intent keeps the
+        // row as it is.
+        if self.state.record_off_unless_replaced(
+            self.prefix,
+            self.root,
+            self.generation,
+            self.registration_created_at,
+        ) {
+            return;
         }
         if !self.keep_row {
             self.state.host.clear_canonical_root_lifecycle(self.root);
         }
         self.state.persist_state();
+    }
+}
+
+/// Turn the record at `prefix` off: the record of the registration made at
+/// `registration_created_at`, or, where the record is another
+/// registration's or there is none, a new off record for `root` under it.
+fn turn_off_record_in(
+    workspaces: &mut HashMap<String, WorkspaceRecord>,
+    prefix: &str,
+    root: &Path,
+    registration_created_at: Option<DateTime<Utc>>,
+) {
+    match workspaces.get_mut(prefix) {
+        Some(record)
+            if record.registration_created_at.as_ref() == registration_created_at.as_ref() =>
+        {
+            record.turn_off();
+        }
+        Some(_) | None => {
+            workspaces.insert(
+                prefix.to_string(),
+                WorkspaceRecord::prepared(
+                    root.to_path_buf(),
+                    prefix.to_string(),
+                    false,
+                    1,
+                    registration_created_at,
+                ),
+            );
+        }
     }
 }
 
@@ -2040,35 +2045,18 @@ impl DevserverState {
             if phase != MountPhase::Mounted && self.is_left_by_a_dropped_row(&root) {
                 return Ok(SetWorkspaceOnResult::Updated(None));
             }
-            let turn_off_record_in = |workspaces: &mut HashMap<String, WorkspaceRecord>| {
-                match workspaces.get_mut(prefix) {
-                    Some(record)
-                        if record.registration_created_at.as_ref()
-                            == registration_created_at.as_ref() =>
-                    {
-                        record.turn_off();
-                    }
-                    Some(_) | None => {
-                        workspaces.insert(
-                            prefix.to_string(),
-                            WorkspaceRecord::prepared(
-                                root.clone(),
-                                prefix.to_string(),
-                                false,
-                                1,
-                                registration_created_at,
-                            ),
-                        );
-                    }
-                }
-            };
             // The newer off intent supersedes a pending attempt's record: the
             // attempt can still publish a tenant, so the off intent is saved
             // and the caller retries after the attempt settles.
             let attempt_running =
                 phase != MountPhase::Mounted && self.mount_attempt_locks.try_lock(prefix).is_none();
             if attempt_running {
-                turn_off_record_in(&mut self.workspaces.lock().unwrap_or_else(|e| e.into_inner()));
+                turn_off_record_in(
+                    &mut self.workspaces.lock().unwrap_or_else(|e| e.into_inner()),
+                    prefix,
+                    &root,
+                    registration_created_at,
+                );
                 self.persist_state();
                 return Err(Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen));
             }
@@ -2100,29 +2088,9 @@ impl DevserverState {
                     return Err(error);
                 }
             }
-            // The close took down the mount it held, or found it gone. If
-            // another mount serves the row's prefix now, a newer on intent
-            // owns the row, or the row is another root's, the off is not
-            // recorded over it: the row stays as it is, and the caller
-            // retries, which closes what serves then. The prefix, not the
-            // root: a mount elsewhere that goes by the same root is no
-            // replacement of this row's, and a retry would never close it.
-            // Looked at under the records' lock, where an on intent begins
-            // and an attempt that publishes a mount settles its record, with
-            // the turn-off.
-            let replaced = {
-                let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
-                let replaced = self.host.is_prefix_mounted(prefix)
-                    || workspaces.get(prefix).is_some_and(|record| {
-                        record.root != root
-                            || (record.generation != generation
-                                && record.desired == DesiredMount::On)
-                    });
-                if !replaced {
-                    turn_off_record_in(&mut workspaces);
-                }
-                replaced
-            };
+            // The close took down the mount it held, or found it gone.
+            let replaced =
+                self.record_off_unless_replaced(prefix, &root, generation, registration_created_at);
             settlement.armed = false;
             if replaced {
                 return Err(Error::Core(chan_workspace::ChanError::WorkspaceAlreadyOpen));
@@ -2144,6 +2112,36 @@ impl DevserverState {
             self.entry_for(&answered)
                 .or_else(|| self.library_off_entry(&answered)),
         ))
+    }
+
+    /// Record the row at `prefix`, for `root` at `generation`, off once a
+    /// close took down what served it, and answer whether it was replaced
+    /// instead, which leaves the row as it is. A mount at the prefix, a newer
+    /// on intent at the row or a row of another root is a replacement: the
+    /// caller retries, which closes what serves then. The prefix, not the
+    /// root: a mount elsewhere that goes by the same root is no replacement
+    /// of this row's, and a retry would never close it. Looked at under the
+    /// records' lock, where an on intent begins and an attempt that publishes
+    /// a mount settles its record, with the turn-off
+    /// ([`turn_off_record_in`]). An off that ends and an off whose request
+    /// ends first ([`WorkspaceOffSettlement`]) both record through here.
+    fn record_off_unless_replaced(
+        &self,
+        prefix: &str,
+        root: &Path,
+        generation: u64,
+        registration_created_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        let replaced = self.host.is_prefix_mounted(prefix)
+            || workspaces.get(prefix).is_some_and(|record| {
+                record.root != root
+                    || (record.generation != generation && record.desired == DesiredMount::On)
+            });
+        if !replaced {
+            turn_off_record_in(&mut workspaces, prefix, root, registration_created_at);
+        }
+        replaced
     }
 
     /// Whether `root`, a record's root, is what a dropped registry row left
@@ -17681,13 +17679,17 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         let (state, prefix, stored, kept, closing) =
             held_close_for_devserver_clear(home.path(), root.path()).await;
-        let generation = state.workspaces.lock().unwrap()[&prefix].generation;
+        let (generation, registration_created_at) = {
+            let records = state.workspaces.lock().unwrap();
+            let record = &records[&prefix];
+            (record.generation, record.registration_created_at)
+        };
         drop(WorkspaceOffSettlement {
             state: &state,
             prefix: &prefix,
             root: &stored,
             generation,
-            registration_created_at: None,
+            registration_created_at,
             armed: true,
             keep_row: false,
         });
@@ -17718,6 +17720,77 @@ mod tests {
         );
         drop(kept);
         held_close_completed(closing).await;
+    }
+
+    /// An off settlement settles its record as an off that ends does: by the
+    /// prefix and the row's registration. A record whose prefix serves
+    /// nothing is turned off though its root is mounted at another prefix,
+    /// and a record an earlier registration of the row left is replaced by
+    /// one under the row's registration. This guard is built by hand, as the
+    /// test above builds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_off_settlement_settles_by_the_prefix_and_the_registration() {
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().expect("home");
+        let root = tempfile::tempdir().expect("workspace");
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let prefix = state.register_workspace(root.path()).await.expect("mount");
+        let row = state.host.library().list_workspaces()[0].clone();
+        let registered = Some(row.created_at);
+        let settle = |prefix: &str, generation: u64| {
+            drop(WorkspaceOffSettlement {
+                state: &state,
+                prefix,
+                root: &row.root_path,
+                generation,
+                registration_created_at: registered,
+                armed: true,
+                keep_row: true,
+            });
+        };
+        let settled = |prefix: &str| {
+            let records = state.workspaces.lock().unwrap();
+            records.get(prefix).map(|record| {
+                (
+                    record.desired,
+                    record.phase.clone(),
+                    record.registration_created_at,
+                )
+            })
+        };
+
+        // The root is mounted at its own prefix, and a record at another
+        // prefix, which serves nothing, says on.
+        let elsewhere = "/elsewhere";
+        state.workspaces.lock().unwrap().insert(
+            elsewhere.into(),
+            WorkspaceRecord::prepared(row.root_path.clone(), elsewhere.into(), true, 7, registered),
+        );
+        settle(elsewhere, 7);
+        let beside_a_mount = settled(elsewhere);
+
+        // With nothing mounted, a record an earlier registration left.
+        within("the off", state.set_workspace_on(&prefix, false, false))
+            .await
+            .expect("off");
+        let earlier = row.created_at - chrono::Duration::days(1);
+        let before = "/before";
+        state.workspaces.lock().unwrap().insert(
+            before.into(),
+            WorkspaceRecord::prepared(row.root_path.clone(), before.into(), true, 3, Some(earlier)),
+        );
+        settle(before, 3);
+        let after_another_registration = settled(before);
+
+        assert_eq!(
+            (beside_a_mount, after_another_registration),
+            (
+                Some((DesiredMount::Off, MountPhase::Stopped, registered)),
+                Some((DesiredMount::Off, MountPhase::Stopped, registered)),
+            ),
+            "(a record whose prefix serves nothing beside its root's mount, a record of an \
+             earlier registration) after its off settled"
+        );
     }
 
     /// A devserver off of a mounted workspace whose teardown is still held
