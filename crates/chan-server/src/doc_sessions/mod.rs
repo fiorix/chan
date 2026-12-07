@@ -107,6 +107,24 @@ const HUNKS_COST_FACTOR: usize = 2;
 #[cfg(test)]
 type OffLockProbe = Box<dyn FnMut(&DocSession) + Send>;
 
+/// Holds a replacement's diff inside its blocking task: the task says it
+/// has started, then waits to be let go.
+#[cfg(test)]
+struct OffLockPause {
+    started: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl OffLockPause {
+    fn hold(self) {
+        let _ = self.started.send(());
+        // A test that never lets go fails on its own timeout first; this one
+        // keeps the blocking thread from outliving it.
+        let _ = self.resume.recv_timeout(Duration::from_secs(60));
+    }
+}
+
 /// Debounce between a session turning dirty and its disk flush; parity
 /// with the SPA's classic autosave debounce.
 const DOC_FLUSH_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -184,6 +202,8 @@ pub struct DocSession {
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
     off_lock_probe: std::sync::Mutex<Option<OffLockProbe>>,
+    #[cfg(test)]
+    off_lock_pause: std::sync::Mutex<Option<OffLockPause>>,
 }
 
 struct AttachSink {
@@ -710,6 +730,8 @@ impl DocSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            off_lock_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -886,6 +908,8 @@ impl DocSession {
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
             off_lock_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            off_lock_pause: std::sync::Mutex::new(None),
         })
     }
 
@@ -1193,7 +1217,17 @@ impl DocSession {
         client_id: &str,
     ) -> Option<Prepared> {
         let client_id = client_id.to_owned();
+        #[cfg(test)]
+        let pause = self
+            .off_lock_pause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         let changes = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                pause.hold();
+            }
             synthetic_changes(&authority, &new, &client_id, DiffBudget::OffLock)
         })
         .await
@@ -3529,25 +3563,59 @@ mod tests {
         (runs, probe)
     }
 
+    /// Hold the next replacement's diff inside its blocking task. The
+    /// receiver hears when the task has started, and the sender lets it go.
+    fn pause_off_lock_diff(
+        session: &DocSession,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        *session
+            .off_lock_pause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(OffLockPause {
+            started: started_tx,
+            resume: resume_rx,
+        });
+        (started, resume)
+    }
+
+    /// The diff runs in its own task while the state lock is free: held
+    /// inside that task, the lock can be taken, and once let go the write
+    /// commits.
     #[tokio::test]
     async fn an_http_replacement_diffs_off_the_state_lock() {
         let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
-        let (runs, probe) = counting_probe(|_, _| {});
-        on_off_lock_diff(ha.session(), probe);
+        let (started, resume) = pause_off_lock_diff(ha.session());
+        let session = Arc::clone(ha.session());
+        let preconditions = current_preconditions(&session);
+        let mut write = tokio::spawn(async move {
+            session
+                .apply_http_replace("$http", "one\nTWO\nthree\n", preconditions)
+                .await
+        });
 
-        let outcome = ha
-            .session()
-            .apply_http_replace(
-                "$http",
-                "one\nTWO\nthree\n",
-                current_preconditions(ha.session()),
-            )
+        tokio::select! {
+            started = started => started.expect("the diff task starts"),
+            _ = &mut write => panic!("the write committed without diffing in its own task"),
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the diff never started"),
+        }
+        assert!(
+            ha.session().state.try_lock().is_ok(),
+            "the state lock is held while the replacement diffs"
+        );
+        resume.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), write)
             .await
+            .expect("the write settles")
+            .expect("the write task")
             .unwrap();
         assert!(matches!(outcome, HttpReplaceOutcome::Applied));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
         let frames = drain(&mut rx);
         assert_eq!(frames.len(), 1, "{frames:?}");
         assert_eq!(
