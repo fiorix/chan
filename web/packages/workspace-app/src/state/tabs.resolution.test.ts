@@ -24,6 +24,7 @@ import {
   overwriteConflictedTab,
   overwriteDiskConflict,
   paneMode,
+  registerLiveSessionKind,
   reloadConflictedTab,
   type FileTab,
   type LeafNode,
@@ -94,6 +95,19 @@ function base(t: FileTab) {
 
 let notes: string[] = [];
 
+/// The tabs a live session holds, for a test that needs one: the session
+/// says it holds their saves and takes no answer itself.
+const sessionHeld = new Set<string>();
+registerLiveSessionKind({
+  save: async () => "classic",
+  release: () => {},
+  savePaused: (tabId) => sessionHeld.has(tabId),
+  unflushed: () => false,
+  fallbackSaved: () => {},
+  tookDisk: () => {},
+  tookResolution: () => false,
+});
+
 beforeEach(() => {
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
@@ -101,6 +115,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  sessionHeld.clear();
   setNotifyHandler(() => {});
   if (confirmState.open) resolveConfirm(false);
   cancelPaneMode();
@@ -316,5 +331,101 @@ describe("a Reload the resolve route answers 404 over a file another program del
     const t = readTab(TAB)!;
     expect({ missing: t.fileMissing !== null, content: t.content, conflicted: t.diskConflicted ?? false, dirty: isDirty(t) })
       .toEqual({ missing: true, content: k.mine, conflicted: false, dirty: true });
+  });
+});
+
+describe("a Reload's answer over text typed while its request was out", () => {
+  // The resolve route's request leaves the editor writable, where a load
+  // makes it read-only, so text can reach the tab between the Reload and its
+  // answer. That text is not the text the person chose to give up.
+  const k = KINDS.document;
+  const SINCE = `${k.mine} and typed since`;
+  const NOT_APPLIED = `Reload of ${k.path} was not applied: the tab was edited while it read. The tab keeps its text.`;
+  const RELOADS = [
+    ["the dialog's Reload", async () => {
+      dialogFor("document");
+      await reloadConflictedTab();
+    }],
+    ["Reload from disk", async () => {
+      const reloading = forceReloadFromDisk(TAB);
+      await vi.waitFor(() => expect(confirmState.open).toBe(true));
+      resolveConfirm(true);
+      await reloading;
+    }],
+  ] as const;
+  const seen = () => {
+    const t = readTab(TAB)!;
+    return { ...base(t), banner: t.externalChange === true, notes };
+  };
+
+  test.each(RELOADS)("%s: text typed while the resolve route answers stays in the tab under the base it had, the conflict ends, the banner says the file changed and the status line says the reload was not applied", async (_button, press) => {
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      readTab(TAB)!.content = SINCE;
+      return answer("document", "the disk's");
+    });
+    await press();
+
+    expect(seen()).toEqual({
+      content: SINCE, saved: k.base, token: "100", version: 3, epoch: "object-1", conflicted: false, dirty: true,
+      banner: true, notes: [NOT_APPLIED],
+    });
+  });
+
+  test("Reload from disk of a tab a live session holds, whose text and disk conflict the session's frames changed while the resolve route answered: the answer is older than those frames, replaces nothing and leaves the conflict the session reported", async () => {
+    resetLayout([{ ...conflicted("document", k.base), diskConflicted: false }]);
+    sessionHeld.add(TAB);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      const t = readTab(TAB)!;
+      t.content = "another writer's";
+      t.saved = "another writer's";
+      t.diskConflicted = true;
+      return answer("document", "the disk's");
+    });
+    await forceReloadFromDisk(TAB);
+
+    expect(seen()).toEqual({
+      content: "another writer's", saved: "another writer's", token: "100", version: 3, epoch: "object-1", conflicted: true,
+      dirty: false, banner: false, notes: [NOT_APPLIED],
+    });
+  });
+
+  test.each(RELOADS)("%s: a tab whose text became the answer's while the resolve route answered takes the answer", async (_button, press) => {
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      readTab(TAB)!.content = "the disk's";
+      return answer("document", "the disk's");
+    });
+    await press();
+
+    expect(seen()).toEqual({
+      content: "the disk's", saved: "the disk's", token: "2000000000", version: 4, epoch: "object-2", conflicted: false,
+      dirty: false, banner: false, notes: [],
+    });
+  });
+
+  test.each(RELOADS)("%s whose route finds no session to resolve: the load that reads the file instead installs nothing over text typed since the Reload was asked for", async (_button, press) => {
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(async () => {
+      readTab(TAB)!.content = SINCE;
+      throw new ApiError(404, "path has no live document or scene session");
+    });
+    const read = vi.spyOn(api, "readStream").mockResolvedValue({ path: k.path, content: "the disk's", mtime: 2,
+      mtime_ns: "2000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await press();
+
+    expect({ reads: read.mock.calls.length, ...seen() }).toMatchObject({
+      reads: 1, content: SINCE, saved: k.base, token: "100", dirty: true, banner: true, notes: [NOT_APPLIED],
+    });
+  });
+
+  test.each(RELOADS)("%s whose route finds no session to resolve, nothing typed since: the load installs the file's text", async (_button, press) => {
+    resetLayout([conflicted("document", k.mine)]);
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "path has no live document or scene session"));
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: k.path, content: "the disk's", mtime: 2,
+      mtime_ns: "2000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await press();
+
+    expect(seen()).toMatchObject({ content: "the disk's", saved: "the disk's", token: "2000000000", dirty: false, notes: [] });
   });
 });

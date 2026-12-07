@@ -3832,10 +3832,17 @@ function endTabLoad(tabId: string): void {
 /// moves it to `path` in the same step as the text, so a load that
 /// supersedes this one reads the tab's own path, and one that installs
 /// nothing leaves the tab where it was.
+///
+/// `askedOver` is the text the load was asked over where that is not the
+/// tab's text as the load begins: a Reload that first asked the resolve
+/// route left the editor writable while that request was out, and what was
+/// typed then is text past the tab's base, which this load's install must
+/// not replace.
 async function loadTabContent(
   tabId: string,
   path: string,
   reopen?: LoadReopen,
+  askedOver?: string,
 ): Promise<LoadEnd> {
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
@@ -3871,7 +3878,8 @@ async function loadTabContent(
   // complete then leaves it and says so, where a tab with none shows the
   // error in place of the editor.
   let kept = false;
-  // The tab's text when the load began.
+  // The text the load was asked over: the tab's when the load began, or the
+  // earlier text its caller names.
   let began: string | undefined;
   // What the status line calls this load.
   const verb = reopen ? "Re-open" : "Reload";
@@ -3905,7 +3913,7 @@ async function loadTabContent(
       // A drawing's session is released by its mount, with the linger.
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
-      began = start.content;
+      began = askedOver ?? start.content;
       start.loading = true;
       start.loadProgress = { loadedBytes: 0, totalBytes: null };
       start.error = null;
@@ -6845,7 +6853,30 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// document session lets go of the editor first, so the answer is not an
 /// edit of the tab's, and its next snapshot must find nothing of the
 /// buffer that went.
-function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
+///
+/// `over` is the tab's text when the Reload was asked for. The editor stays
+/// writable while the request is out, and text that reached the tab since
+/// (typed, or another writer's through the tab's session) is not the text
+/// the person chose to give up, so an answer that would replace it replaces
+/// nothing: the tab keeps its text and its base, and the status line says
+/// the reload was not applied. The server's document is the file's all the
+/// same. A live session brings that to the editor as another writer's
+/// change, under what was typed, and has said on its own socket what the
+/// server holds since the answer was made, so nothing of the answer is
+/// written over what the session mirrors, its word of the disk conflict
+/// included. A tab with no session has only the answer: it takes the
+/// conflict's end from it and is told by the changed-on-disk banner, and
+/// its next save meets the file as a write or the conflict.
+function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string): void {
+  const asked = liveFileTabById(tab.id) ?? tab;
+  if (!resolutionMetNoFile(response) && editedSince(asked, over, response.content)) {
+    if (!docSavePausedQueries.some((q) => q(asked.id))) {
+      asked.diskConflicted = response.disk_conflicted ?? false;
+      if (response.content !== asked.saved) asked.externalChange = true;
+    }
+    notify(`Reload of ${asked.path} was not applied: the tab was edited while it read. The tab keeps its text.`);
+    return;
+  }
   if (!resolutionMetNoFile(response)) {
     if (response.authority_version == null) {
       // An answer that names the file's time and no session's version read a
@@ -6868,6 +6899,13 @@ function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
     }
   }
   adoptConflictResolution(tab, response, "disk");
+}
+
+/// Whether `t`'s text changed since a request was made over `over`, to text
+/// other than the `answer` that request brought.
+function editedSince(t: FileTab, over: string, answer: string): boolean {
+  flushTabEdits([t]);
+  return t.content !== over && t.content !== answer;
 }
 
 /// Whether a resolution's answer met no file: it says the file is gone, or
@@ -6913,18 +6951,20 @@ export async function reloadConflictedTab(): Promise<void> {
   if (!found) return;
   if (diskConflicted) {
     const path = found.tab.path;
+    flushTabEdits([found.tab]);
+    const over = found.tab.content;
     try {
       const response = await api.resolveSessionConflict(path, "reload");
       // Resolved again after the round trip, in which a move can replace the
       // tab and a rename can take it off the path the answer is for.
       const live = liveFileTabById(tabId);
-      if (live && live.path === path) adoptDiskResolution(live, response);
+      if (live && live.path === path) adoptDiskResolution(live, response, over);
     } catch (e) {
       // No session holds the path (404): the file decides, as for a tab
       // with no session. Any other refusal resolved nothing, and the
       // question is asked again.
       if (e instanceof ApiError && e.status === 404) {
-        await loadWhereNoSessionResolved(tabId, path);
+        await loadWhereNoSessionResolved(tabId, path, over);
         return;
       }
       notify(`Reload failed: ${(e as Error).message}`);
@@ -10237,10 +10277,11 @@ function sessionReloads(t: FileTab): boolean {
 async function takeDiskText(t: FileTab): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
+    const over = t.content;
     try {
       const response = await api.resolveSessionConflict(path, "reload");
       const live = liveFileTabById(t.id);
-      if (live && live.path === path) adoptDiskResolution(live, response);
+      if (live && live.path === path) adoptDiskResolution(live, response, over);
       return;
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is
@@ -10252,7 +10293,7 @@ async function takeDiskText(t: FileTab): Promise<void> {
         notify(`Reload from disk failed: ${(e as Error).message}`);
         return;
       }
-      await loadWhereNoSessionResolved(t.id, path);
+      await loadWhereNoSessionResolved(t.id, path, over);
       return;
     }
   }
@@ -10266,8 +10307,8 @@ async function takeDiskText(t: FileTab): Promise<void> {
 /// unsaved and missing its file, and the conflict is over, as where a
 /// resolution's answer met no file (`keepTextOverGoneFile`), since no session
 /// holds one.
-async function loadWhereNoSessionResolved(tabId: string, path: string): Promise<void> {
-  if (await loadTabContent(tabId, path) !== "missing") return;
+async function loadWhereNoSessionResolved(tabId: string, path: string, over: string): Promise<void> {
+  if (await loadTabContent(tabId, path, undefined, over) !== "missing") return;
   const live = liveFileTabById(tabId);
   if (!live || live.path !== path) return;
   live.diskConflicted = false;
