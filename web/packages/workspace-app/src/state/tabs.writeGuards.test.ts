@@ -9,16 +9,21 @@
 // create-only through a held or failed Save here, through Hybrid Nav,
 // through a rename (and a rename back) and through any answer that names no
 // file time, until the tab takes a token for the file (a write of it taken,
-// a load, a resolution's adoption) or the person chooses Overwrite of a
+// a load, a resolution's adoption), a session's 503 write_unflushed names the
+// version it holds the tab's text at, or the person chooses Overwrite of a
 // refusal that names one. Every other write that holds a file token names
 // the hash of the text it is based on (`base_sha256`, the saved text with
 // its line ends as LF), so another program's write in the same tick of the
-// file's time is refused, not replaced. A save's answer is the tab's only
-// while the tab is at the path the save wrote.
+// file's time is refused, not replaced, and so does a write that holds a
+// live session's version and no file time, which does not create only. A
+// save's answer is the tab's only while the tab is at the path the save
+// wrote.
 //
 // The fetch answers as the files route's disk path judges a write: a body
-// equal to the file is taken; then create-only refuses a file that is there;
-// then a named base hash decides alone; then the file time. `older` is a
+// equal to the file is taken; then create-only refuses a file that is there,
+// and a write that names a session's version or object and nothing of the
+// file (no time, no base hash) is create-only there, since no session takes
+// it; then a named base hash decides alone; then the file time. `older` is a
 // server one release behind, which reads neither of the two fields and
 // judges by the time alone.
 
@@ -208,10 +213,17 @@ function sessionWrite(put: Put, version: string | null, epoch: string | null): R
   return answer();
 }
 
-function write(put: Put): Response {
+/// A write no live session takes. `version` and `epoch` are the session's
+/// version and object it names, and `timed` whether it names a file time.
+/// One that names a version or an object and nothing of the file (no time,
+/// no base hash) creates only, as chan-server judges it: nothing it names
+/// says which file it would replace, so a file there refuses it with that
+/// file's time and no session's version, and with no file it is written.
+function write(put: Put, version: string | null = null, epoch: string | null = null, timed = put.token !== null): Response {
   if (file !== null && put.body === file.text) return json(200, { mtime: 1, mtime_ns: file.token });
   if (server === "durable") {
-    if (file !== null && put.ifAbsent !== null) return refusal();
+    const namesOnlyASession = (version !== null || epoch !== null) && !timed && put.base === null;
+    if (file !== null && (put.ifAbsent !== null || namesOnlyASession)) return refusal();
     if (put.base !== null) {
       if (file === null || sha256(lf(file.text)) !== put.base) return refusal();
       return take(put);
@@ -265,9 +277,10 @@ function serve(): void {
       failNextPut = false;
       throw new TypeError("network error");
     }
-    const answer = session !== null
-      ? sessionWrite(put, url.searchParams.get("authority_version"), url.searchParams.get("authority_epoch"))
-      : write(put);
+    const version = url.searchParams.get("authority_version");
+    const epoch = url.searchParams.get("authority_epoch");
+    const timed = put.token !== null || url.searchParams.get("expected_mtime") !== null;
+    const answer = session !== null ? sessionWrite(put, version, epoch) : write(put, version, epoch, timed);
     const then = afterPut;
     afterPut = null;
     then?.();
@@ -414,6 +427,29 @@ describe("Save here on a missing file creates only", () => {
       file: "theirs",
       prompt: { open: true, tab: TAB, current: "300" },
       put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+    });
+  });
+
+  // A guard: the gate keeps the version a held Save here's tab names, and the
+  // write it holds still creates only, as a tab that names no version does.
+  test.each([
+    ["the file still gone: the write creates it", null, { file: TYPED, missing: false, prompt: { open: false, tab: null, current: null } }],
+    ["a file that took the name meanwhile: it is met as the write conflict, not replaced", { text: "theirs", token: "300" },
+      { file: "theirs", missing: false, prompt: { open: true, tab: TAB, current: "300" } }],
+  ] as const)("a Save here the gate holds over a tab that names a live session's version and no file time, once its saves go through, creates only, with %s", async (_with, then, met) => {
+    resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null, authorityVersion: 3, authorityEpoch: "object-1",
+      unresolvedLivePush: true })]);
+    await saveMissingTabHere(TAB);
+    const held = { puts: puts.length, missing: readTab(TAB)!.fileMissing !== null, version: readTab(TAB)!.authorityVersion };
+    readTab(TAB)!.unresolvedLivePush = false;
+    file = then === null ? null : { ...then };
+    await saveTab(readTab(TAB)!);
+    const t = readTab(TAB)!;
+
+    expect({ held, put: puts.at(-1), file: file?.text ?? null, missing: t.fileMissing !== null, prompt: prompt() }).toEqual({
+      held: { puts: 0, missing: true, version: 3 },
+      put: { token: null, base: null, ifAbsent: "1", body: TYPED },
+      ...met,
     });
   });
 
@@ -1163,7 +1199,8 @@ describe("a save's answer for the path its tab left while it saved", () => {
       const answer = unflushed
         ? json(503, { error: "doc session accepted the write but the disk flush failed; retry", code: "write_unflushed",
           authority_version: 9, authority_epoch: "object-1" })
-        : write(put);
+        : write(put, url.searchParams.get("authority_version"), url.searchParams.get("authority_epoch"),
+          put.token !== null || url.searchParams.get("expected_mtime") !== null);
       unflushed = false;
       if (file !== null) disk.set(path, file);
       if (waiting?.at === "answer") {
@@ -1297,13 +1334,21 @@ describe("an Overwrite whose write a live session took and could not write to th
 });
 
 describe("Overwrite of a refusal by a live session that names its version and no file time", () => {
-  test("a tab that holds no token saves into a session that holds the path with no file time: the refusal's Overwrite names that version and object, creates only no longer, and lands, and the next save lands with the time it took", async () => {
+  const CLOSED = { open: false, tab: null, current: null };
+
+  /// A tab that never read the file, holding typed text, saves into a live
+  /// session that holds the path with no file time: the save creates only,
+  /// and the session refuses it, naming its version and object.
+  async function refusedBySession() {
     file = { text: "server", token: "100" };
     session = { version: 3, epoch: "object-1", token: null };
-    await loadedTab();
-    readTab(TAB)!.content = TYPED;
+    resetLayout([fileTab({ id: TAB, path: PATH, mode: "source", content: TYPED, saved: "", savedMtime: null })]);
     await saveTab(readTab(TAB)!);
-    const refused = { ...prompt(), version: conflictDialog.currentAuthorityVersion };
+    return { ...prompt(), version: conflictDialog.currentAuthorityVersion };
+  }
+
+  test("a tab that holds no token saves into a session that holds the path with no file time: the refusal's Overwrite names that version and object, creates only no longer, and lands, and the next save lands with the time it took", async () => {
+    const refused = await refusedBySession();
     await overwriteConflictedTab();
     const t = readTab(TAB)!;
     const landed = { after: prompt(), file: file?.text, saved: t.saved, token: t.savedMtimeNs, dirty: isDirty(t) };
@@ -1312,9 +1357,90 @@ describe("Overwrite of a refusal by a live session that names its version and no
     expect({ refused, landed, ifAbsent: puts.map((p) => p.ifAbsent), versions, epochs, next: prompt(),
       file: file?.text, dirty: isDirty(readTab(TAB)!) }).toEqual({
       refused: { open: true, tab: TAB, current: null, version: 3 },
-      landed: { after: { open: false, tab: null, current: null }, file: TYPED, saved: TYPED, token: "101", dirty: false },
-      ifAbsent: ["1", null, null], versions: ["3", "3", "4"], epochs: ["object-1", "object-1", "object-1"],
-      next: { open: false, tab: null, current: null }, file: `${TYPED}!`, dirty: false,
+      landed: { after: CLOSED, file: TYPED, saved: TYPED, token: "101", dirty: false },
+      ifAbsent: ["1", null, null], versions: [null, "3", "4"], epochs: [null, "object-1", "object-1"],
+      next: CLOSED, file: `${TYPED}!`, dirty: false,
+    });
+  });
+
+  test("the session gone before the Overwrite's write lands, and another program's file at the path: that write, naming the session's version and object and nothing of the file, is refused as the write conflict with that file's time, so the file is kept and the tab asks again with its text", async () => {
+    const refused = await refusedBySession();
+    session = null;
+    file = { text: "theirs", token: "300" };
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+
+    expect({ refused, ifAbsent: puts.map((p) => p.ifAbsent), versions, epochs, sent: { token: puts.at(-1)!.token,
+      base: puts.at(-1)!.base }, asked: { ...prompt(), version: conflictDialog.currentAuthorityVersion,
+      epoch: conflictDialog.currentAuthorityEpoch, disk: conflictDialog.diskConflicted }, file: file.text,
+      content: t.content, unsaved: isDirty(t) }).toEqual({
+      refused: { open: true, tab: TAB, current: null, version: 3 },
+      ifAbsent: ["1", null], versions: [null, "3"], epochs: [null, "object-1"], sent: { token: null, base: null },
+      asked: { open: true, tab: TAB, current: "300", version: null, epoch: null, disk: false },
+      file: "theirs", content: TYPED, unsaved: true,
+    });
+  });
+
+  test("the session gone before the Overwrite's write lands, and no file at the path: that write is written, as the session's own flush would have written it", async () => {
+    await refusedBySession();
+    session = null;
+    file = null;
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+
+    expect({ put: puts.at(-1), version: versions.at(-1), file: (file as ServedFile | null)?.text, asked: prompt(),
+      saved: t.saved, unsaved: isDirty(t) }).toEqual({
+      put: { token: null, base: null, ifAbsent: null, body: TYPED }, version: "3", file: TYPED, asked: CLOSED,
+      saved: TYPED, unsaved: false,
+    });
+  });
+
+  test("the session took the Overwrite's write and could not write the file (503 write_unflushed): the next save names the hash of that text with the version the answer named, not create-only, and the session that holds it takes it", async () => {
+    await refusedBySession();
+    unflushedNextPut = true;
+    await overwriteConflictedTab();
+    const t = readTab(TAB)!;
+    const unflushed = { saved: t.saved, version: t.authorityVersion, unsaved: isDirty(t), file: file?.text };
+    t.content = `${TYPED}!`;
+    await saveTab(t);
+
+    expect({ unflushed, put: puts.at(-1), version: versions.at(-1), asked: prompt(), file: file?.text,
+      unsaved: isDirty(readTab(TAB)!) }).toEqual({
+      unflushed: { saved: TYPED, version: 4, unsaved: true, file: "server" },
+      put: { token: null, base: sha256(TYPED), ifAbsent: null, body: `${TYPED}!` },
+      version: "4", asked: CLOSED, file: `${TYPED}!`, unsaved: false,
+    });
+  });
+});
+
+describe("a tab that read a live session's text with its version and no file time", () => {
+  test.each([
+    ["the session still holds that text: it takes the write, with nothing asked", () => {},
+      { file: TYPED, asked: { open: false, tab: null, current: null }, missing: false, unsaved: false }],
+    ["the session is gone, and the file holds that text, which the session wrote: the write is taken, with nothing asked",
+      () => { session = null; file = { text: "server", token: "200" }; },
+      { file: TYPED, asked: { open: false, tab: null, current: null }, missing: false, unsaved: false }],
+    ["the session is gone, and another program's text is in the file: the write is the conflict, and the file is kept",
+      () => { session = null; file = { text: "theirs", token: "300" }; },
+      { file: "theirs", asked: { open: true, tab: TAB, current: "300" }, missing: false, unsaved: true }],
+    ["the session is gone, and no file is there: no file holds the base the write names, so the tab is missing its file and keeps its text",
+      () => { session = null; file = null; },
+      { file: null, asked: { open: false, tab: null, current: null }, missing: true, unsaved: true }],
+  ] as const)("its save names the hash of that text with the version and object, and does not create only, where %s", async (_where, then, met) => {
+    file = { text: "server", token: "100" };
+    session = { version: 3, epoch: "object-1", token: null };
+    const t = await loadedTab();
+    const read = { token: t.savedMtimeNs ?? null, version: t.authorityVersion };
+    t.content = TYPED;
+    then();
+    await saveTab(readTab(TAB)!);
+    const after = readTab(TAB)!;
+
+    expect({ read, put: puts.at(-1), version: versions.at(-1), epoch: epochs.at(-1), file: file?.text ?? null,
+      asked: prompt(), missing: after.fileMissing !== null, unsaved: isDirty(after) }).toEqual({
+      read: { token: null, version: 3 },
+      put: { token: null, base: sha256("server"), ifAbsent: null, body: TYPED },
+      version: "3", epoch: "object-1", ...met,
     });
   });
 });

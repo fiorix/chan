@@ -440,17 +440,20 @@ export type FileTab = {
   /// program put there, which the server then refuses as the write conflict
   /// and the person meets as one. Save here sets it where the file is gone,
   /// and where its read finds a file the tab holds no token to name by; any
-  /// other classic write that holds no token sets it too, missing or not. It
-  /// stands in for the token the tab lacks, so it goes with the base the tab
-  /// names (Hybrid Nav carries it with the saved text and tokens) and with
-  /// the tab to another path (a rename, a rename back, a promotion, a
-  /// re-open): the file there is one the tab holds no token for either. It
-  /// stays through a Save here the gate holds or refuses and through any
-  /// answer that names no file time. It ends only where the tab takes a token
-  /// for the file (an accepted write, a load's install, a resolution's
-  /// adoption, a live session's base with the file's time) or the person
-  /// chooses Overwrite of a refusal that names the file's time, which its
-  /// write then names. Not persisted.
+  /// other classic write that holds no token sets it too, missing or not,
+  /// except one that names a live session's version, by which the tab names
+  /// its base with the hash of its text. It stands in for the token the tab
+  /// lacks, so it goes with the base the tab names (Hybrid Nav carries it
+  /// with the saved text and tokens) and with the tab to another path (a
+  /// rename, a rename back, a promotion, a re-open): the file there is one
+  /// the tab holds no token for either. It stays through a Save here the gate
+  /// holds or refuses and through any answer that names no file time. It ends
+  /// only where the tab takes a token for the file (an accepted write, a
+  /// load's install, a resolution's adoption, a live session's base with the
+  /// file's time), where a 503 `write_unflushed` names the version a session
+  /// holds the tab's text at, or where the person chooses Overwrite of a
+  /// refusal that names the file's time, which its write then names. Not
+  /// persisted.
   createOnly?: boolean;
   /// Structured recovery state for an open file whose backing path
   /// disappeared. Kept separate from `error` so the UI can offer
@@ -7786,14 +7789,27 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // older token wherever the other tab's write moved the file's time, and a
   // workspace's route takes a write whose base is the file's text whatever
   // time it names. Nothing is handed where nothing was loaded (the tab holds
-  // no token), for a write under Overwrite's choice, or for a drawing in a
-  // workspace window, from which the route expects no hash.
+  // no token and no session's version), for a write under Overwrite's choice,
+  // or for a drawing in a workspace window, from which the route expects no
+  // hash.
   const overwriting = overwritePending.has(live.id);
   const holdsToken = expectedMtimeNs !== null || expectedMtime !== null;
-  // A write that holds no token for the file can name nothing of the file it
-  // would replace, so it writes by Save here's rule whatever asks for it (a
-  // close's save before it asks, Cmd+S, autosave, Overwrite of a refusal that
-  // named no file time) and whether or not the tab is still missing its
+  const hashable = !overwriting && (usesStandaloneFiles() || !isExcalidraw(path));
+  // A tab that holds a live session's version and no file time read the text
+  // that session held where it held none, or took the version a session's
+  // 503 write_unflushed named for the tab's own text. It names that text by
+  // its hash with the version and object: a session judges the hash against
+  // its own text, whatever file time it holds by then, and where no session
+  // holds the path any more the files route judges it against the file, so
+  // the file's own text takes the write and any other text, or no file, is
+  // the write conflict. It does not create only, which a session refuses
+  // whatever the write names. A tab already create-only stays so, as Save
+  // here's write over a file that went must create it.
+  const namesVersionBase = !holdsToken && authorityVersion !== null && hashable && live.createOnly !== true;
+  // Any other write that holds no token for the file can name nothing of the
+  // file it would replace, so it writes by Save here's rule whatever asks for
+  // it (a close's save before it asks, Cmd+S, autosave, Overwrite of a refusal
+  // that named no file time) and whether or not the tab is still missing its
   // file: create only, so a file that is there is met as the write conflict,
   // not replaced, and the tab stays create-only past it. Only Overwrite of a
   // refusal that named the file's time writes over a file, by that time, and
@@ -7802,10 +7818,9 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   // write names that version, which says what it replaces, and a session
   // refuses every create only, so asking for one would refuse it for good.
   const overSession = overwriting && !holdsToken && authorityVersion !== null;
-  if (!holdsToken && !overSession) live.createOnly = true;
-  const creating = (!holdsToken && !overSession) || (live.createOnly === true && !overwriting);
-  const loadedText =
-    holdsToken && !overwriting && (usesStandaloneFiles() || !isExcalidraw(path)) ? live.saved : null;
+  if (!holdsToken && !overSession && !namesVersionBase) live.createOnly = true;
+  const creating = (!holdsToken && !overSession && !namesVersionBase) || (live.createOnly === true && !overwriting);
+  const loadedText = (holdsToken || namesVersionBase) && hashable ? live.saved : null;
   // The buffer this write is made from, by its count of replacements.
   const generation = bufferGeneration(live.id);
   try {
@@ -7947,6 +7962,11 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
         current.authorityEpoch = data.authority_epoch ?? null;
         nameWrittenBaseOnShownCopy(current, generation);
         current.unresolvedLiveSave = true;
+        // The session holds the path and the tab's text at that version: a
+        // create only, which a session refuses whatever it names, would meet
+        // the tab's own write. The tab names that text by its version and
+        // object from here, which stands in for the token it lacks.
+        current.createOnly = false;
       }
       if (overwriting || named) overwritePending.delete(current.id);
     }
