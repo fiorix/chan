@@ -354,10 +354,12 @@ class Authority {
   /// The resolve route's "reload" over a file another program deleted, as
   /// chan-server's `reload_locked` makes it: the conflict ends, the session
   /// lets go of the file and of its text's record and says `removed` to
-  /// every attachment. The answer is `answer`: a 200 that carries the text
-  /// let go and names no file time (as at the candidate), or the 404 the GET
-  /// gives a removed session.
-  async resolveReloadGone(answer: "named no time" | "404") {
+  /// every attachment. The route then answers as the GET reads the disk:
+  /// 404 for the file gone, or, where another program put `recreated` at
+  /// the path meanwhile, that file with its own time and no session's
+  /// version. "named no time" is the answer before the server half of this
+  /// rule, a 200 that carries the text let go and names no file time.
+  async resolveReloadGone(answer: "named no time" | "404" | "recreated", recreated = "") {
     if (this.conflicted) {
       this.conflicted = false;
       this.broadcast({ type: "conflict", active: false });
@@ -367,7 +369,13 @@ class Authority {
     this.lastFlushError = null;
     this.broadcast({ type: "removed" });
     for (const socket of this.attachments) await socket.drain();
-    if (answer === "404") throw new ApiError(404, "not found: notes/a.md");
+    if (answer === "404") throw new ApiError(404, "io error: not found: notes/a.md");
+    if (answer === "recreated") {
+      this.disk = recreated;
+      const mtimeNs = this.touch();
+      return { path: "notes/a.md", content: recreated, mtime: Number(mtimeNs) / 1e9, mtime_ns: mtimeNs,
+        authority_version: null, authority_epoch: null, disk_conflicted: false, writable: true };
+    }
     return { path: "notes/a.md", content: this.text.toString(), mtime: null, mtime_ns: null,
       authority_version: this.version, authority_epoch: this.names ? this.epoch : null, disk_conflicted: false, writable: true };
   }
@@ -8778,6 +8786,29 @@ describe("a resolution whose answer names no file time", () => {
     // file the close's save wrote again.
     const kept = readTab("writer")?.content === "helloY" || f.authority.disk === "helloY";
     expect({ asked, after, kept }).toEqual({ asked: true, after: { missing: true, tab: "helloY", unsaved: true }, kept: true });
+  });
+});
+
+describe("a resolution answered by the file another program put at the path", () => {
+  test("text the server holds unwritten and the file deleted, met as a disk conflict, then Use disk text answered with a file another program put there since: the tab takes that file as a load would, and its session lets go", async () => {
+    const f = await twoWindows();
+    await confirmed(f, "Y");
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() =>
+      f.authority.resolveReloadGone("recreated", "theirs") as ReturnType<typeof api.resolveSessionConflict>);
+    const before = sockets.length;
+    const reloading = forceReloadFromDisk("writer");
+    await micro();
+    if (confirmState.open) resolveConfirm(true);
+    await reloading;
+    await micro();
+    expect({ tab: writer().content, saved: writer().saved, mtime: writer().savedMtimeNs ?? null,
+      version: writer().authorityVersion ?? null, epoch: writer().authorityEpoch ?? null, missing: writer().fileMissing !== null,
+      unsaved: isDirty(writer()), session: docSessionFor("writer") !== undefined, dials: sockets.length - before }).toEqual({
+      tab: "theirs", saved: "theirs", mtime: f.authority.mtimeNs, version: null, epoch: null, missing: false,
+      unsaved: false, session: false, dials: 0,
+    });
   });
 });
 

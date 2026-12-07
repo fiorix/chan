@@ -7116,7 +7116,14 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// buffer that went.
 function adoptDiskResolution(tab: FileTab, response: FileResponse): void {
   if (!resolutionMetNoFile(response)) {
-    for (const hook of docTookDiskHooks) hook(tab.id);
+    // An answer that names the file's time and no session's version read a
+    // file no session holds: the session let go of the file it resolved, and
+    // another program put this one at the path since. The tab takes it as a
+    // load takes a file: its document session is released first, so nothing
+    // of that session judges the text, and the install below takes the text
+    // and the file's tokens. A drawing's session is released by its mount.
+    if (response.authority_version == null && !isExcalidraw(tab.path)) releaseDocSessionForTab(tab.id, true);
+    else for (const hook of docTookDiskHooks) hook(tab.id);
   }
   adoptConflictResolution(tab, response, "disk");
 }
