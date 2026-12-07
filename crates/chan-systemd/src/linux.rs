@@ -302,6 +302,9 @@ pub fn pty_master_has_live_slave(fd: BorrowedFd<'_>) -> Result<bool> {
         return Ok(true);
     };
     let slave = PathBuf::from(format!("/dev/pts/{tty_index}"));
+    let slave_id = std::fs::metadata(&slave)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
     for proc_entry in std::fs::read_dir("/proc")? {
         let Ok(proc_entry) = proc_entry else {
             continue;
@@ -320,12 +323,38 @@ pub fn pty_master_has_live_slave(fd: BorrowedFd<'_>) -> Result<bool> {
             let Ok(fd) = fd else {
                 continue;
             };
-            if std::fs::read_link(fd.path()).is_ok_and(|path| path == slave) {
+            let fd_path = fd.path();
+            let Ok(link) = std::fs::read_link(&fd_path) else {
+                continue;
+            };
+            if proc_fd_matches_slave(&link, &slave, slave_id, || {
+                let meta = std::fs::metadata(&fd_path)?;
+                Ok((meta.dev(), meta.ino()))
+            }) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn proc_fd_matches_slave(
+    link: &Path,
+    slave: &Path,
+    slave_id: Option<(u64, u64)>,
+    fd_meta: impl FnOnce() -> Result<(u64, u64)>,
+) -> bool {
+    if link != slave {
+        return false;
+    }
+    let Some(expected) = slave_id else {
+        return true;
+    };
+    match fd_meta() {
+        Ok(actual) => actual == expected,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn fdstore_remove(name: &str) -> Result<()> {
@@ -1365,6 +1394,35 @@ mod tests {
             Some(12)
         );
         assert_eq!(parse_pty_master_tty_index("pos:\t0\n"), None);
+    }
+
+    #[test]
+    fn proc_fd_matches_slave_requires_matching_devpts_identity() {
+        let slave = Path::new("/dev/pts/1");
+        assert!(proc_fd_matches_slave(slave, slave, Some((140, 4)), || Ok(
+            (140, 4)
+        )));
+        assert!(!proc_fd_matches_slave(slave, slave, Some((140, 4)), || Ok(
+            (31, 4)
+        )));
+        assert!(!proc_fd_matches_slave(
+            Path::new("/dev/pts/2"),
+            slave,
+            Some((140, 4)),
+            || panic!("non-matching link must not stat fd")
+        ));
+        assert!(!proc_fd_matches_slave(
+            slave,
+            slave,
+            Some((140, 4)),
+            || Err(std::io::Error::from(ErrorKind::NotFound))
+        ));
+        assert!(proc_fd_matches_slave(slave, slave, Some((140, 4)), || Err(
+            std::io::Error::from(ErrorKind::PermissionDenied)
+        )));
+        assert!(proc_fd_matches_slave(slave, slave, None, || panic!(
+            "absent slave identity falls back to path match"
+        )));
     }
 
     fn systemd_fdstore_e2e_store(state: &Path) {
