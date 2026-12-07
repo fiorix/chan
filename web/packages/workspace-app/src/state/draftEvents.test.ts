@@ -15,11 +15,12 @@ import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
 import type { DraftList } from "../api/types";
 import { refreshDrafts, resetDraftsForTests } from "./drafts.svelte";
-import { noteDraftCreated, onWatchEvent, resyncDrafts } from "./store.svelte";
+import { noteDraftCreated, onWatchEvent, pathPromptState, resolvePathPrompt, resyncDrafts } from "./store.svelte";
 import {
   closeTab,
   draftCloseState,
   forceReloadFromDisk,
+  reloadTabFromDisk,
   saveDraftTabToWorkspace,
   saveTab,
 } from "./tabs.svelte";
@@ -302,6 +303,67 @@ describe("a gap in what the window heard", () => {
     await settle();
 
     expect(list).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a draft saved to the workspace while its tab's Reload reads over what was typed", () => {
+  const FINAL = "notes/final.md";
+
+  /// Reads that each wait for the test, answering the draft's text or the
+  /// promoted file's by the path read.
+  function parkedReads() {
+    const releases: (() => void)[] = [];
+    const read = vi.spyOn(api, "readStream").mockImplementation(async (path) => {
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return path === DRAFT ? onDisk("as saved") : onDisk("promoted", FINAL);
+    });
+    return { read, releaseAll: () => releases.splice(0).forEach((release) => release()) };
+  }
+
+  function typed() {
+    return fileTab({ id: "primary", path: DRAFT, content: "typed", saved: "as saved", savedMtime: 7, savedMtimeNs: "7" });
+  }
+
+  test("in another window: the tab follows the file with what was typed, and nothing read replaces it", async () => {
+    resetLayout([typed()]);
+    vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
+    const { read, releaseAll } = parkedReads();
+    const reloading = reloadTabFromDisk("primary");
+    await settle();
+
+    draftFrame("promoted", { destination: { root: "workspace", path: FINAL } });
+    await settle();
+    releaseAll();
+    await reloading;
+    await settle();
+
+    expect.soft(read.mock.calls.map((call) => call[0])).toEqual([DRAFT]);
+    expect.soft(readTab("primary")).toMatchObject({ path: FINAL, content: "typed", saved: "as saved", loading: false,
+      fileMissing: null });
+  });
+
+  test("by Save to the workspace here: the tab follows the file with what was typed, and nothing read replaces it", async () => {
+    resetLayout([typed()]);
+    vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
+    vi.spyOn(api, "inspectDraft").mockResolvedValue({ path: DRAFT, name: "untitled", file_count: 1, dir_count: 0,
+      total_size: 8, has_attachments: false });
+    vi.spyOn(api, "promoteDraft").mockResolvedValue({ path: FINAL, name: "final", mode: "file" });
+    const { read, releaseAll } = parkedReads();
+    const reloading = reloadTabFromDisk("primary");
+    await settle();
+
+    const saving = saveDraftTabToWorkspace(readTab("primary")!);
+    await vi.waitFor(() => expect(pathPromptState.open).toBe(true));
+    resolvePathPrompt(FINAL);
+    await settle();
+    releaseAll();
+    await saving;
+    await reloading;
+    await settle();
+
+    expect.soft(read.mock.calls.map((call) => call[0])).toEqual([DRAFT]);
+    expect.soft(readTab("primary")).toMatchObject({ path: FINAL, content: "typed", saved: "as saved", loading: false,
+      fileMissing: null });
   });
 });
 

@@ -3568,9 +3568,39 @@ function promotedDestination(promoted: DraftPromoteResponse): string {
   return promoted.target ?? promoted.path;
 }
 
+/// Move a tab that holds text past its base, or the unsaved mark, to `path`,
+/// where its draft was saved, keeping that text: nothing is read over it, and
+/// its next save meets the file that is there now. A Reload still reading the
+/// draft ends here, since its install would put the draft's text over the
+/// tab's and name the draft's file on a tab no longer on it; the tab keeps
+/// its text, as after a read that failed, and the status line says so.
+function followKeepingText(t: FileTab, path: string): void {
+  if (t.loading) {
+    endTabLoad(t.id);
+    // A choice of Overwrite made while the load ran ends where the load
+    // does, as the load's own end would have ended it.
+    overwritePending.delete(t.id);
+    t.loading = false;
+    t.loadProgress = undefined;
+    notify(`Reload of ${t.path} ended: the draft was saved to ${path}. The tab keeps its text.`);
+  }
+  t.path = path;
+  t.fileMissing = null;
+  t.error = null;
+}
+
+/// Follow a promoted draft's tab to `path`, the file the draft became: a
+/// clean buffer is read again from there, and one that holds unsaved text,
+/// loading or not, moves with that text (`followKeepingText`). The test runs
+/// before the first await, so a caller that loops over tabs decides each
+/// one as it calls.
 async function reloadPromotedDraftTab(tab: FileTab, path: string): Promise<void> {
   const found = findFileTabById(tab.id);
   if (!found) return;
+  if (holdsUnsavedText(found.tab)) {
+    followKeepingText(found.tab, path);
+    return;
+  }
   const pathKind = classifyPath(path);
   found.tab.fileKind =
     pathKind === "document" || pathKind === "text" ? pathKind : "document";
@@ -3607,6 +3637,17 @@ function notSavedSentence(refused: FileTab[]): string {
   const names = refused.map((t) => tabLabel(t));
   const last = names.pop()!;
   return `${refused.length} files were not saved: ${names.join(", ")} and ${last}. Their changes will be lost.`;
+}
+
+/// Ask whether to throw away the text of tabs whose save left them unsaved.
+function confirmCloseWithoutSaving(refused: FileTab[]): Promise<boolean> {
+  return uiConfirm({
+    title: "Close without saving?",
+    message: notSavedSentence(refused),
+    confirmLabel: "Close without saving",
+    cancelLabel: "Keep editing",
+    destructive: true,
+  });
 }
 
 const CLASSIC_SAVE_FAILURE_PREFIX = "the save request failed (";
@@ -3686,15 +3727,7 @@ async function confirmCloseTabs(
       destructive: true,
     });
   }
-  if (refused.length > 0) {
-    return uiConfirm({
-      title: "Close without saving?",
-      message: notSavedSentence(refused),
-      confirmLabel: "Close without saving",
-      cancelLabel: "Keep editing",
-      destructive: true,
-    });
-  }
+  if (refused.length > 0) return confirmCloseWithoutSaving(refused);
   return uiConfirm({
     title: "Close tab?",
     message: `${parts.join(" and ")}. Close anyway?`,
@@ -3746,6 +3779,11 @@ export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "ended";
 /// keeps arriving is not cut off.
 export const TAB_LOAD_STALL_MS = 30_000;
 
+/// A load that re-opens a missing file's tab on another file, the one a pick
+/// chose: the path it reads is not the tab's own until its install moves the
+/// tab there, with this kind and mode.
+type LoadReopen = { fileKind: FileKind; mode: Mode };
+
 /// End the load running for `tabId`, because its tab has left the layout.
 ///
 /// Removal is the only thing that can decide this. The load itself finds out
@@ -3759,6 +3797,9 @@ export const TAB_LOAD_STALL_MS = 30_000;
 /// forward rather than being deleted: a later load for the same id counts up
 /// from here, so it can never land on the number a parked read is still
 /// carrying.
+///
+/// A tab that follows its draft to the file it was saved as, with text the
+/// load must not replace, ends its load here too (`followKeepingText`).
 function endTabLoad(tabId: string): void {
   tabLoadControllers.get(tabId)?.abort();
   tabLoadControllers.delete(tabId);
@@ -3779,9 +3820,16 @@ function endTabLoad(tabId: string): void {
 /// changed while it read, to text past the base it names (typed into Hybrid
 /// Nav's shown copy and committed), takes nothing either: that text descends
 /// from the tab's base, not from the read.
+///
+/// A re-open (`reopen`) reads another path than the tab's: the tab keeps its
+/// own path, kind, mode and missing state while it reads, and the install
+/// moves it to `path` in the same step as the text, so a load that
+/// supersedes this one reads the tab's own path, and one that installs
+/// nothing leaves the tab where it was.
 async function loadTabContent(
   tabId: string,
   path: string,
+  reopen?: LoadReopen,
 ): Promise<LoadEnd> {
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
@@ -3817,6 +3865,14 @@ async function loadTabContent(
   let kept = false;
   // The text the tab held when the load began.
   let began: string | undefined;
+  // What the status line calls this load.
+  const verb = reopen ? "Re-open" : "Reload";
+  // Set once this load has ended, whichever way. A transport that ignores
+  // the abort goes on calling back after that, as it does after a newer load
+  // superseded this one (which `live` refuses): those calls write nothing
+  // and start no bound, so the bound, cleared at the end, never fires for a
+  // load that is over.
+  let over = false;
   // The stall bound fails the load itself rather than waiting for the abort
   // to end the read, which a transport that ignores the signal never does.
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3853,24 +3909,24 @@ async function loadTabContent(
     const r = await Promise.race([stall, decidingStale(path, () => api.readStream(path, {
       signal: controller.signal,
       onMeta(meta) {
-        progressed();
-        const t = live();
+        const t = over ? undefined : live();
         if (!t) {
           controller.abort();
           return;
         }
+        progressed();
         t.loadProgress = {
           loadedBytes: 0,
           totalBytes: meta.size ?? null,
         };
       },
       onChunk(_chunk, progress) {
-        progressed();
-        const t = live();
+        const t = over ? undefined : live();
         if (!t) {
           controller.abort();
           return;
         }
+        progressed();
         t.loadProgress = progress;
       },
     }))]);
@@ -3882,10 +3938,16 @@ async function loadTabContent(
       // from that base, not from the read, so nothing is installed: the tab
       // keeps its text and base, the banner says the file changed where the
       // read found other text, and the next save meets that file as a write
-      // or a conflict.
-      if (r.content !== t.saved) t.externalChange = true;
-      notify(`Reload of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
+      // or a conflict. A re-open read another file than the tab's, which
+      // says nothing of the tab's own.
+      if (!reopen && r.content !== t.saved) t.externalChange = true;
+      notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
       return "edited";
+    }
+    if (reopen) {
+      t.path = path;
+      t.fileKind = reopen.fileKind;
+      t.mode = reopen.mode;
     }
     t.content = r.content;
     t.saved = r.content;
@@ -3918,7 +3980,10 @@ async function loadTabContent(
     const t = live();
     if (!t) return "ended";
     if (isMissingFileError(e)) {
-      markFileMissing(t);
+      // The file a re-open picked is gone too; the tab is missing its own
+      // already, and stays as it was.
+      if (reopen) notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
+      else markFileMissing(t);
       return "missing";
     }
     const reason = (e as Error).message;
@@ -3926,13 +3991,14 @@ async function loadTabContent(
       // The editor goes on showing the text the tab had, and a save during
       // the read ("file is still loading") left nothing to say once it ends.
       t.error = null;
-      notify(`Reload of ${path} failed: ${reason}. The tab keeps the text it had.`);
+      notify(`${verb} of ${path} failed: ${reason}. The tab keeps the text it had.`);
     } else {
       t.error = reason;
       tabLoadFailures.add(tabId);
     }
     return "failed";
   } finally {
+    over = true;
     clearTimeout(stallTimer);
     if (tabLoadVersions.get(tabId) === loadVersion) {
       tabLoadControllers.delete(tabId);
@@ -4020,28 +4086,18 @@ export async function openInPane(
         );
   if (pendingReopen) {
     pendingMissingFileReopen = null;
-    // The tab's buffer is the only copy of the missing file's text, so the
-    // re-open leaves it to the load, which replaces it only with a whole
-    // read of the picked file. A read that installs nothing puts the tab
-    // back on its own path with its missing state.
-    const before = {
-      path: pendingReopen.path,
-      fileKind: pendingReopen.fileKind,
-      mode: pendingReopen.mode,
-      fileMissing: pendingReopen.fileMissing,
-      fsWritable: pendingReopen.fsWritable,
-    };
+    // The tab's buffer is the only copy of the missing file's text, and its
+    // path is where that text belongs, so the re-open leaves both to the
+    // load: the tab stays on its own path, missing, while the picked file is
+    // read, and the install moves it to the picked file with that file's
+    // text in one step. A load that supersedes this one reads the tab's own
+    // path, and a read that installs nothing leaves the tab as it was.
     const pathKind = classifyPath(path);
     // A non-extension-editable file that passed the content peek is source-like
     // (an odd suffix, not markdown), so it opens in source mode, not wysiwyg.
-    pendingReopen.fileKind =
-      pathKind === "document" || pathKind === "text" ? pathKind : "text";
-    pendingReopen.path = path;
-    pendingReopen.mode = defaultModeForPath(path, pendingReopen.fileKind);
+    const fileKind: FileKind = pathKind === "document" || pathKind === "text" ? pathKind : "text";
     pendingReopen.loading = true;
     pendingReopen.error = null;
-    pendingReopen.fileMissing = null;
-    pendingReopen.fsWritable = true;
     if (opts.landAtTop) issueCaretCommand(pendingReopen, 0, 0);
     else if (opts.initialSelection)
       pendingReopen.caret = { ...opts.initialSelection };
@@ -4051,15 +4107,7 @@ export async function openInPane(
       layout.activePaneId = paneId;
       bumpTabFocusPulse();
     }
-    const reopenedId = pendingReopen.id;
-    const ended = await loadTabContent(reopenedId, path);
-    const after = ended === "installed" || ended === "ended" ? null : liveFileTabById(reopenedId);
-    if (after) {
-      Object.assign(after, before);
-      after.error = null;
-      tabLoadFailures.delete(reopenedId);
-      if (ended === "missing") notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
-    }
+    await loadTabContent(pendingReopen.id, path, { fileKind, mode: defaultModeForPath(path, fileKind) });
     return;
   }
   const existing = tabs.find(
@@ -4496,7 +4544,13 @@ async function closeTabOnce(
     ? draftFileStays(tab) && opts.file !== "gone"
     : isDraftTab(tab) && closeKeepsDraftFile(tab);
   if (isDraftTab(tab) && !opts?.force) {
-    if (!keptDraft && !(await handleDraftTabClose(tab))) return;
+    if (keptDraft) {
+      // The draft's file stays, so the draft flow has nothing to decide. A
+      // load reading over text the tab has not saved holds that text until
+      // its install, and a save over a load writes nothing: the close asks
+      // as it does of any loading tab that holds unsaved text.
+      if (tab.loading && holdsUnsavedText(tab) && !(await confirmCloseWithoutSaving([tab]))) return;
+    } else if (!(await handleDraftTabClose(tab))) return;
   } else if (
     !opts?.force &&
     shouldDiscardEmptyFileOnClose(tab) &&
@@ -4608,11 +4662,13 @@ const NEW_DIAGRAM_SEED =
 
 /// Whether a draft's close leaves its file as it is: its load is running, or
 /// its last read failed and nothing has been typed over what arrived. Either
-/// way the buffer is not the file, so an empty buffer is not an empty draft,
-/// and a discard or a promote decided from it would act on text the user has
-/// not seen. A loading tab is never dirty, and its editor is read-only. A
-/// failed read's tab takes typing only once a sibling's save has replaced its
-/// buffer, and the ordinary close saves that typing.
+/// way the buffer is not known to be the file (a load's tab holds what it
+/// held before the read, or nothing on a first open), so an empty buffer is
+/// not an empty draft, and a discard or a promote decided from it would act
+/// on text the user has not seen. A loading tab is never dirty, and its
+/// editor is read-only; one that holds unsaved text is asked about by the
+/// close. A failed read's tab takes typing only once a sibling's save has
+/// replaced its buffer, and the ordinary close saves that typing.
 function closeKeepsDraftFile(tab: FileTab): boolean {
   return tab.loading || (tabLoadFailures.has(tab.id) && !isDirty(tab));
 }
@@ -8685,7 +8741,10 @@ function restoreExtensionTabFromSer(sertab: SerTab): ExtensionTab | null {
 /// beside the window that holds it.
 ///
 /// A save that fails leaves the tab open HERE, accepting a tab visible in both
-/// windows over destroying a buffer that never reached disk.
+/// windows over destroying a buffer that never reached disk. So does a load
+/// that reads over unsaved text: the tab holds that text until the load's
+/// install, a save over a load writes nothing, and the target window reads
+/// the file from disk, which lacks it.
 export async function closeFileTabAfterMove(
   paneId: string,
   tabId: string,
@@ -8694,6 +8753,10 @@ export async function closeFileTabAfterMove(
   if (!node || node.kind !== "leaf") return;
   const tab = allPaneTabs(node).find((t) => t.id === tabId);
   if (tab?.kind === "file") pendingEditFlushes.get(tab.id)?.();
+  if (tab?.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
+    notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
+    return;
+  }
   if (tab?.kind === "file" && isDirty(tab)) {
     try {
       await performSave(tab);
@@ -9218,12 +9281,14 @@ type TabMatch = {
 
 /// Flush pending editor edits before checking whether a file tab has
 /// unsaved content or a write in flight and must survive reconciliation.
-/// The flush can update the buffer and send live scene deltas.
+/// The flush can update the buffer and send live scene deltas. A loading
+/// tab holds its text until its load's install, so text it holds past its
+/// base, or its unsaved mark, protects it as a dirty tab's does.
 function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || isDirty(t))
+    (savingTabs.has(t.id) || holdsUnsavedText(t))
   );
 }
 
@@ -9688,20 +9753,15 @@ export function hasWorkspaceDraftTab(): boolean {
 /// on its primary follows the file to `destination`. A tab already marked
 /// missing follows too and loses the mark, since the list and the news of
 /// the promotion arrive in either order. A clean buffer is read again from
-/// the new path. A dirty one is kept as typed, and its next save meets the
-/// file that is there now.
+/// the new path. One that holds unsaved text, loading or not, is kept as
+/// typed, and its next save meets the file that is there now
+/// (`reloadPromotedDraftTab`).
 export function followPromotedDraft(source: string, destination: string): void {
   for (const node of Object.values(layout.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {
       if (t.kind !== "file" || t.path !== source) continue;
-      if (isDirty(t) && !t.loading) {
-        t.path = destination;
-        t.fileMissing = null;
-        t.error = null;
-      } else {
-        void reloadPromotedDraftTab(t, destination);
-      }
+      void reloadPromotedDraftTab(t, destination);
     }
   }
 }

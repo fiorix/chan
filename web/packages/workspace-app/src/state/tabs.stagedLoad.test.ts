@@ -19,6 +19,7 @@ import {
   beginMissingFileReopen,
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
+  closeFileTabAfterMove,
   closeTab,
   commitPaneMode,
   conflictDialog,
@@ -46,10 +47,13 @@ type ServedFile = { text: string; token: string };
 let file: ServedFile | null = null;
 let notes: string[] = [];
 let writes: { token: string | null; body: string }[] = [];
+/// The path of every write, in order.
+let puts: string[] = [];
 /// The read a test holds open, line by line.
 let held: HeldRead | null = null;
-/// How the next read is answered when no test holds it.
-let nextRead: "serve" | "hold" | { status: number; error: string } = "serve";
+/// How the next read is answered when no test holds it. `silent` is a
+/// server that never answers the request at all.
+let nextRead: "serve" | "hold" | "silent" | { status: number; error: string } = "serve";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -102,6 +106,7 @@ function serve(): void {
         held = new HeldRead();
         return held.response;
       }
+      if (how === "silent") return new Promise<Response>(() => {});
       if (how !== "serve") return json(how.status, { error: how.error });
       if (file === null) return json(404, { error: `not found: ${PATH}` });
       const frames = [
@@ -114,6 +119,7 @@ function serve(): void {
     const token = url.searchParams.get("expected_mtime_ns");
     const body = String(init?.body ?? "");
     writes.push({ token, body });
+    puts.push(url.pathname);
     if (token !== null && token !== (file?.token ?? null)) {
       return json(409, {
         error: "file changed on disk since it was read",
@@ -180,6 +186,7 @@ beforeEach(() => {
   file = { text: "theirs to", token: "150" };
   notes = [];
   writes = [];
+  puts = [];
   held = null;
   nextRead = "serve";
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
@@ -458,6 +465,96 @@ describe("a read that stalls", () => {
       notes: ["Reload of notes/a.md failed: the server sent nothing for 30 s. The tab keeps the text it had."],
     });
   });
+
+  test("from a server that never answers the request: the read fails at the bound and the tab keeps its text", async () => {
+    vi.useFakeTimers();
+    resetLayout([heldTab()]);
+    nextRead = "silent";
+    const reloading = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(STALL_MS - 1);
+    const before = readTab(TAB)!.loading;
+    await vi.advanceTimersByTimeAsync(1);
+    await reloading;
+
+    expect({ before, after: what(readTab(TAB)!), notes }).toEqual({
+      before: true,
+      after: KEPT,
+      notes: ["Reload of notes/a.md failed: the server sent nothing for 30 s. The tab keeps the text it had."],
+    });
+  });
+
+  // A guard: each line that arrives starts the bound again, so a read that
+  // takes longer than the bound in all is not cut off while it arrives.
+  test("whose chunks arrive 20 s apart, past the bound in all: the read completes and installs", async () => {
+    vi.useFakeTimers();
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    held!.meta(file!);
+    await vi.advanceTimersByTimeAsync(20_000);
+    held!.chunk("the", 3);
+    await vi.advanceTimersByTimeAsync(20_000);
+    held!.chunk("irs", 3);
+    await vi.advanceTimersByTimeAsync(20_000);
+    held!.finish(file!, 6);
+    await vi.advanceTimersByTimeAsync(0);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ content: t.content, token: t.savedMtimeNs, loading: t.loading, notes }).toEqual({
+      content: "theirs to", token: "150", loading: false, notes: [],
+    });
+  });
+
+  test("and then sends a line once it has failed: the tab's progress is not touched and no bound is started again", async () => {
+    vi.useFakeTimers();
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    held!.meta(file!);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(STALL_MS);
+    await reloading;
+    const timers = vi.getTimerCount();
+    held!.meta(file!);
+    held!.chunk("par", 3);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const t = readTab(TAB)!;
+    expect({ progress: t.loadProgress, loading: t.loading, started: vi.getTimerCount() - timers, kept: what(t) }).toEqual({
+      progress: undefined, loading: false, started: 0, kept: KEPT,
+    });
+  });
+
+  // A guard: a read a newer load superseded writes nothing on the tab.
+  test("superseded by a newer Reload, whose lines then arrive: the newer load's progress is its own", async () => {
+    vi.useFakeTimers();
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const first = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    const older = held!;
+    nextRead = "hold";
+    const second = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    held!.meta(file!);
+    await vi.advanceTimersByTimeAsync(0);
+    older.meta({ text: "older text", token: "120" });
+    older.chunk("older", 5);
+    await vi.advanceTimersByTimeAsync(0);
+    const progress = readTab(TAB)!.loadProgress;
+    older.close();
+    held!.finish(file!, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    await first;
+    await second;
+
+    expect({ progress, content: readTab(TAB)!.content }).toEqual({
+      progress: { loadedBytes: 0, totalBytes: 9 }, content: "theirs to",
+    });
+  });
 });
 
 describe("a close while a load reads", () => {
@@ -488,6 +585,26 @@ describe("a close while a load reads", () => {
     });
   });
 
+  test.each([
+    ["text past its base and no mark", { unresolvedLiveSave: false, saveError: null }],
+    ["the unsaved mark over text equal to its base", { content: "old" }],
+  ] as const)("over a tab that holds only %s asks too", async (_what, over) => {
+    resetLayout([heldTab(over)]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = confirmState.open ? confirmState.title : null;
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+    const stays = readTab(TAB) !== undefined;
+    held!.close();
+    await reloading;
+
+    expect({ asked, stays }).toEqual({ asked: "Close without saving?", stays: true });
+  });
+
   // A guard: a tab that holds nothing unsaved loses nothing at its close.
   test.each([
     ["a first open", { content: "", saved: "", savedMtime: null, savedMtimeNs: null, unresolvedLiveSave: false, saveError: null }],
@@ -503,6 +620,41 @@ describe("a close while a load reads", () => {
     await reloading;
 
     expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: false, open: false });
+  });
+});
+
+describe("a move to another window while a load reads", () => {
+  test("over a tab that holds unsaved text keeps the tab in this window, says so, and the read that fails leaves the text", async () => {
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    await settle();
+    await closeFileTabAfterMove("pane-test", TAB);
+    const stays = readTab(TAB) !== undefined;
+    held!.drop();
+    await reloading;
+
+    expect({ stays, kept: readTab(TAB) ? what(readTab(TAB)!) : null, said: notes[0] ?? null }).toEqual({
+      stays: true,
+      kept: KEPT,
+      said: "a.md was not saved because it is still loading from disk. It stays in this window.",
+    });
+  });
+
+  // A guard: a tab that holds nothing unsaved leaves this window.
+  test("over a clean tab closes the tab here", async () => {
+    resetLayout([heldTab({ content: "old", unresolvedLiveSave: false, saveError: null })]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    await closeFileTabAfterMove("pane-test", TAB);
+    const stays = readTab(TAB) !== undefined;
+    held!.close();
+    await reloading;
+
+    expect({ stays, notes }).toEqual({ stays: false, notes: [] });
   });
 });
 
@@ -539,6 +691,27 @@ describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
       missing: null,
       banner: true,
       notes: ["Reload of notes/a.md was not applied: the tab was edited while it read. The tab keeps its text."],
+    });
+  });
+
+  // A guard: text typed back to the base holds nothing past it, so the
+  // install goes through.
+  test("typed back to the tab's base and committed before the read completes: the install takes the file's text", async () => {
+    resetLayout([heldTab({ unresolvedLiveSave: false, saveError: null, externalChange: false })]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    await settle();
+    shownCopy().content = "old";
+    commitPaneMode();
+    held!.finish(file!, 0);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ content: t.content, saved: t.saved, token: t.savedMtimeNs, notes }).toEqual({
+      content: "theirs to", saved: "theirs to", token: "150", notes: [],
     });
   });
 
@@ -608,9 +781,9 @@ describe("a missing file's re-open by a pick", () => {
   }
 
   test.each([
-    ["fails", { status: 500, error: "read failed" }],
-    ["finds the picked file gone too", { status: 404, error: `not found: ${MOVED}` }],
-  ] as const)("whose read %s keeps the tab's text, path and missing state", async (_what, answer) => {
+    ["fails", { status: 500, error: "read failed" }, "read failed"],
+    ["finds the picked file gone too", { status: 404, error: `not found: ${MOVED}` }, "not found"],
+  ] as const)("whose read %s keeps the tab's text, path and missing state, and the status names the re-open", async (_what, answer, why) => {
     resetLayout([missing()]);
     beginMissingFileReopen(TAB, "open");
     nextRead = answer;
@@ -618,8 +791,77 @@ describe("a missing file's re-open by a pick", () => {
 
     const t = readTab(TAB)!;
     expect({ path: t.path, content: t.content, saved: t.saved, missing: t.fileMissing?.path ?? null, error: t.error,
-      loading: t.loading, said: notes.length }).toEqual({
-      path: PATH, content: "important", saved: "important", missing: PATH, error: null, loading: false, said: 1,
+      loading: t.loading, notes }).toEqual({
+      path: PATH, content: "important", saved: "important", missing: PATH, error: null, loading: false,
+      notes: [`Re-open of ${MOVED} failed: ${why}. The tab keeps the text it had.`],
+    });
+  });
+
+  test("superseded by a Reload whose read fails: the tab stays on its own path and missing, with its text, and nothing is written to the picked file", async () => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = "hold";
+    const reopening = openInPane("pane-test", MOVED);
+    await settle();
+    const reading = { path: readTab(TAB)!.path, missing: readTab(TAB)!.fileMissing?.path ?? null };
+    nextRead = { status: 500, error: "read failed" };
+    await reloadTabFromDisk(TAB);
+    held!.close();
+    await reopening;
+    const t = readTab(TAB)!;
+    const after = { path: t.path, content: t.content, missing: t.fileMissing?.path ?? null, token: t.savedMtimeNs ?? null,
+      loading: t.loading };
+    t.content = "important plus mine";
+    await saveTab(t);
+
+    expect({ reading, after, picked: puts.filter((p) => p === `/api/fs/${MOVED}`), notes }).toEqual({
+      reading: { path: PATH, missing: PATH },
+      after: { path: PATH, content: "important", missing: PATH, token: null, loading: false },
+      picked: [],
+      notes: ["Reload of notes/a.md failed: read failed. The tab keeps the text it had."],
+    });
+  });
+
+  // A guard: the Reload that supersedes reads the tab's own path, and a read
+  // there that completes installs its text there.
+  test("superseded by a Reload whose read completes: the tab takes its own file's text on its own path, and the pick's read installs nothing", async () => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = "hold";
+    const reopening = openInPane("pane-test", MOVED);
+    await settle();
+    const pick = held!;
+    await reloadTabFromDisk(TAB);
+    const picked = { text: "the picked file", token: "900" };
+    pick.meta(picked);
+    pick.finish(picked, 0);
+    await reopening;
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, token: t.savedMtimeNs, missing: t.fileMissing }).toEqual({
+      path: PATH, content: "theirs to", saved: "theirs to", token: "150", missing: null,
+    });
+  });
+
+  test("while another tab on the picked file saves, and then the read fails: the tab keeps its own text", async () => {
+    resetLayout([
+      missing(),
+      fileTab({ id: "picked-sibling", path: MOVED, mode: "source", content: "theirs to", saved: "theirs to", savedMtime: 1,
+        savedMtimeNs: "150" }),
+    ]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = "hold";
+    const reopening = openInPane("pane-test", MOVED);
+    await settle();
+    const sibling = readTab("picked-sibling")!;
+    sibling.content = "sibling edit";
+    await saveTab(sibling);
+    held!.drop();
+    await reopening;
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, missing: t.fileMissing?.path ?? null }).toEqual({
+      path: PATH, content: "important", saved: "important", missing: PATH,
     });
   });
 

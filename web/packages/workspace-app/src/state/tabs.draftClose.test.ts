@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 //
-// A draft whose buffer is not its file closes with its file left in the
-// drafts. That is a draft whose load is still running, or whose last read
-// failed: the buffer holds at most the bytes that had arrived, so an empty
-// buffer does not mean an empty draft, and a discard or a promote decided
-// from it would act on text the user has not seen. The reopen then opens that
+// A draft whose buffer is not known to be its file closes with its file left
+// in the drafts. That is a draft whose load is still running, or whose last
+// read failed: the buffer holds what the tab held before the read, or nothing
+// of the file, so an empty buffer does not mean an empty draft, and a discard
+// or a promote decided from it would act on text the user has not seen. A
+// draft whose load reads over text it has not saved asks before it closes,
+// as any loading tab that holds unsaved text does. The reopen then opens that
 // same draft by its path and loads it, rather than minting a new one.
 //
 // The other half is what the keep must never do: drop typing. A draft that
@@ -368,6 +370,56 @@ function openWhole(content = WHOLE, saved = WHOLE): string {
   });
   return "draft-whole";
 }
+
+describe("a draft whose Reload reads over text it has not saved", () => {
+  /// The draft holding typing over its file, with a Reload parked after its
+  /// meta.
+  async function reloadingTyped(): Promise<{ tabId: string; read: ReturnType<typeof parkedRead>; reloading: Promise<void> }> {
+    const tabId = openWhole(WHOLE + "typed\n", WHOLE);
+    const read = parkedRead();
+    const reloading = reloadTabFromDisk(tabId);
+    await vi.waitFor(() => expect(liveTab(tabId)?.loadProgress?.totalBytes).toBe(WHOLE.length));
+    return { tabId, read, reloading };
+  }
+
+  test("asks before it closes, as for a dirty tab, and keeping it keeps the text", async () => {
+    const routes = draftRoutes();
+    const { tabId, read, reloading } = await reloadingTyped();
+    const close = closeTab(PANE_ID, tabId);
+    await Promise.race([close, new Promise((resolve) => setTimeout(resolve, 50))]);
+    const asked = confirmState.open ? { title: confirmState.title, message: confirmState.message } : null;
+    if (confirmState.open) resolveConfirm(false);
+    await close;
+    const kept = liveTab(tabId)?.content ?? null;
+    read.release();
+    await reloading;
+
+    expect({ asked, kept, inspected: routes.inspect.mock.calls.length, discarded: routes.discard.mock.calls.length }).toEqual({
+      asked: {
+        title: "Close without saving?",
+        message: "draft.md was not saved because it is still loading from disk. Its changes will be lost.",
+      },
+      kept: WHOLE + "typed\n",
+      inspected: 0,
+      discarded: 0,
+    });
+  });
+
+  // A guard: the person's answer closes it, and the draft's file stays.
+  test("closed without saving, it leaves the draft's file", async () => {
+    const routes = draftRoutes();
+    const { tabId, read, reloading } = await reloadingTyped();
+    const close = closeTab(PANE_ID, tabId);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await close;
+    read.release();
+    await reloading;
+
+    expect({ open: liveTab(tabId) !== undefined, inspected: routes.inspect.mock.calls.length,
+      discarded: routes.discard.mock.calls.length }).toEqual({ open: false, inspected: 0, discarded: 0 });
+  });
+});
 
 /// Run a `cs pane` operation as the window does: the command the server
 /// relays, answered through the window's reply.

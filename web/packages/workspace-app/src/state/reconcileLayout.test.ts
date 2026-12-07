@@ -455,6 +455,40 @@ describe("reconcileLayout protection rules", () => {
     expect(pane.tabs.map((t) => t.id)).toEqual(["file-1", "file-dirty"]);
   });
 
+  test("a file tab whose load reads over unsaved text, closed by the peer, survives in its pane and flags divergence", () => {
+    const loading = fileTab({
+      id: "file-loading",
+      path: "notes/loading.md",
+      content: "unsaved edits",
+      saved: "old",
+      loading: true,
+    });
+    const pane = resetLayout([fileTab(), loading]);
+
+    expect(reconcileLayout({ k: "l", t: [{ p: "notes/a.md" }] })).toBe(
+      "diverged",
+    );
+    expect(pane.tabs.map((t) => t.id)).toEqual(["file-1", "file-loading"]);
+  });
+
+  // A guard: a first open holds nothing yet, so the peer's close takes it.
+  test("a file tab on its first open, closed by the peer, goes", () => {
+    const opening = fileTab({
+      id: "file-opening",
+      path: "notes/opening.md",
+      content: "",
+      saved: "",
+      savedMtime: null,
+      loading: true,
+    });
+    const pane = resetLayout([fileTab(), opening]);
+
+    expect(reconcileLayout({ k: "l", t: [{ p: "notes/a.md" }] })).toBe(
+      "applied",
+    );
+    expect(pane.tabs.map((t) => t.id)).toEqual(["file-1"]);
+  });
+
   test("a dirty tab whose pane was rebuilt away parks in the focused pane", () => {
     const dirty = fileTab({
       id: "file-dirty",
