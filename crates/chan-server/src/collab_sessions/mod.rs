@@ -1,5 +1,24 @@
 use std::time::Instant;
 
+/// The guard of a session's `io_lock`, owned so that the blocking job of a
+/// flush's file write can keep it until the session has taken in the write.
+pub(crate) type IoGuard = tokio::sync::OwnedMutexGuard<()>;
+
+/// What the blocking job of a flush's file write did, its part of the
+/// session's bookkeeping done under the io lock it owned.
+pub(crate) enum FlushWrite {
+    /// The file holds the text, and the session took in the write: its token,
+    /// its baseline and its echo, and its dirty mark cleared when no edit
+    /// landed meanwhile.
+    Written,
+    /// The file changed since the session's token and nothing was written:
+    /// the caller reconciles, and may write once more.
+    Conflict { current_mtime_ns: Option<i64> },
+    /// The write failed, or the stat after it did once the file held the text
+    /// (`committed`); the failure was fanned to the session's attachments.
+    Failed { committed: bool },
+}
+
 use crate::self_writes::LiveAuthority;
 
 #[derive(Debug)]

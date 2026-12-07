@@ -4546,11 +4546,14 @@ async fn handle_open(
 /// lock another process holds answers as that delete does too: 409 and the
 /// sentence of
 /// [`workspace_open_elsewhere`](crate::error::workspace_open_elsewhere).
-/// While the workspace's editor recovery store holds a record, the removal,
-/// which wipes it, refuses once it has closed the workspace: 409
+/// While the workspace's editor recovery store holds a record, or its drafts
+/// a draft that holds text, the removal, which wipes them, refuses: 409
 /// `unsaved_documents` naming the store, what it holds and the discard
-/// ([`held_records_refusal`](crate::routes::held_records_refusal)), with the
-/// workspace registered and off. Before it closes anything, a removal whose
+/// ([`held_records_refusal`](crate::routes::held_records_refusal)), a mounted
+/// workspace before it lets it go, mounted, registered and on, and one the
+/// store gains during the close with the workspace registered and off. The
+/// removal runs as a task of its own, so a request dropped meanwhile leaves
+/// it to finish. Before it closes anything, a removal whose
 /// editors hold text that reached neither its file nor its record answers
 /// 409 `unsaved_documents` with the paths
 /// ([`unwritten_text_refusal`](crate::routes::unwritten_text_refusal)), and
@@ -4565,7 +4568,17 @@ async fn handle_forget(
     // The wildcard captures the prefix without its leading slash (the
     // client appends the prefix value verbatim to the route base).
     let prefix = format!("/{}", prefix_tail.trim_start_matches('/'));
-    match state.forget_workspace(&prefix, query.force).await {
+    // The forget runs as a task of its own: a request dropped meanwhile drops
+    // only its wait, and the removal goes on past the hold it was waiting for.
+    let forgetting = crate::routes::run_to_end("removal", {
+        let (state, prefix, force) = (Arc::clone(&state), prefix.clone(), query.force);
+        async move { state.forget_workspace(&prefix, force).await }
+    });
+    let forgotten = match forgetting.await {
+        Ok(forgotten) => forgotten,
+        Err(failed) => return failed.into_response(),
+    };
+    match forgotten {
         Ok(WorkspaceLifecycleOutcome::Completed) => StatusCode::NO_CONTENT.into_response(),
         Ok(WorkspaceLifecycleOutcome::NotFound) => {
             crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into())
@@ -4641,7 +4654,20 @@ async fn handle_set_workspace_on(
             return crate::error::live_terminals_refusal(active);
         }
     }
-    match state.set_workspace_on(&prefix, req.on, req.force).await {
+    // A turn-off runs as a task of its own, as the forget does.
+    let set = if req.on {
+        state.set_workspace_on(&prefix, true, req.force).await
+    } else {
+        let turning_off = crate::routes::run_to_end("turn-off", {
+            let (state, prefix, force) = (Arc::clone(&state), prefix.clone(), req.force);
+            async move { state.set_workspace_on(&prefix, false, force).await }
+        });
+        match turning_off.await {
+            Ok(set) => set,
+            Err(failed) => return failed.into_response(),
+        }
+    };
+    match set {
         Ok(SetWorkspaceOnResult::Updated(Some(entry))) => Json(entry).into_response(),
         Ok(SetWorkspaceOnResult::Updated(None)) => {
             crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into())
@@ -6145,13 +6171,15 @@ mod tests {
         );
     }
 
-    /// A removal of a mounted workspace closes its tenant first, so text its
-    /// close cannot write is in the record store when the removal looks: the
-    /// removal refuses, and the workspace stays registered, closed, with its
-    /// record, which its next open loads.
+    /// A removal of a mounted workspace whose text no write reaches the file
+    /// with, the text safe in its record, refuses before it lets the
+    /// workspace go: the hold writes the record, the look before the close
+    /// finds it, and the workspace stays mounted and registered, its session
+    /// holding the text and its record kept.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_removal_of_a_mounted_workspace_refuses_over_text_its_close_cannot_write() {
+    async fn a_removal_of_a_mounted_workspace_refuses_before_its_close_over_text_only_a_record_holds(
+    ) {
         use std::os::unix::fs::PermissionsExt;
         let _env = chan_home_env_read();
         let config = tempfile::tempdir().expect("config");
@@ -6196,7 +6224,6 @@ mod tests {
             .expect("dirty document");
         drop(attachment);
         drop(workspace);
-        drop(state);
 
         let removed = host.remove_workspace_for_root(root.path(), false).await;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))
@@ -6215,23 +6242,19 @@ mod tests {
         );
         assert!(record.is_file(), "the refused removal wiped the record");
         assert_eq!(library.list_workspaces().len(), 1, "the row stays");
-        assert!(
-            !host.is_root_mounted(root.path()),
-            "the refused removal left the workspace mounted"
-        );
-        let workspace = library.open_workspace(root.path()).expect("open again");
-        let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
-        let loader = {
-            let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
-            tokio::spawn(async move { registry.load_recoveries(&workspace).await })
-        };
-        loader.await.expect("load");
         assert_eq!(
-            registry
-                .get("note.md")
-                .map(|session| session.http_read_view().content),
-            Some("unwritten text".to_string()),
-            "the next open loads the text the refused removal kept"
+            (
+                host.mounted_prefixes().unwrap(),
+                state
+                    .doc_sessions
+                    .get("note.md")
+                    .map(|session| session.http_read_view().content)
+            ),
+            (
+                vec!["/held-text".to_string()],
+                Some("unwritten text".to_string())
+            ),
+            "(mounted, the session's text) after the refused removal"
         );
     }
 
@@ -6336,6 +6359,184 @@ mod tests {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         }]
+    }
+
+    /// A turn-off or a removal whose launcher request is dropped (a closed
+    /// tab, the page's deadline, an ended tunnel substream) while its hold
+    /// writes the editors runs to its end: the workspace is closed, and the
+    /// removal's row gone, as for a caller that waited. Cut short there, the
+    /// close never runs: the hold ends in its own task and thaws the
+    /// editors, and the workspace stays mounted, though the person asked for
+    /// it to close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_off_or_removal_whose_request_is_dropped_mid_hold_runs_to_its_end() {
+        use tower::ServiceExt;
+        let _env = chan_home_env_read();
+        for remove in [false, true] {
+            let config = tempfile::tempdir().expect("config");
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+            let (host, state) = mounted_with_state(config.path(), root.path(), "/dropped").await;
+            let workspace = state.try_workspace().expect("live workspace");
+            let mut attachment = state
+                .doc_sessions
+                .attach(&workspace, "note.md", "window-1", None)
+                .await
+                .expect("attach document");
+            let _frames = attachment.take_frames();
+            attachment
+                .push(0, None, doc_edit(5, " edited"))
+                .expect("edit");
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            attachment
+                .session()
+                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            drop(workspace);
+            let stored = host.library().list_workspaces()[0].root_path.clone();
+            let id = registered_workspace_prefix(&stored)
+                .unwrap()
+                .trim_start_matches('/')
+                .to_string();
+            let serve_addr = Arc::new(std::sync::OnceLock::new());
+            serve_addr.set("127.0.0.1:0".parse().unwrap()).unwrap();
+            let router = crate::routes::installed_launcher_router(
+                &host,
+                None,
+                Some(serve_addr),
+                None,
+                None,
+                None,
+            );
+            let (method, uri) = if remove {
+                ("DELETE", format!("/api/library/workspaces/{id}"))
+            } else {
+                ("POST", format!("/api/library/workspaces/{id}/off"))
+            };
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let sent = tokio::spawn(router.oneshot(request));
+            tokio::time::timeout(Duration::from_secs(10), entered)
+                .await
+                .expect("fixture: the hold reached the document's write")
+                .unwrap();
+            sent.abort();
+            let _ = sent.await;
+            let _ = release.send(());
+            // The runtime map, not the cell, which the hold's write guard
+            // keeps from a reader while it writes.
+            let closed = tokio::time::timeout(Duration::from_secs(20), async {
+                while !host.mounted_prefixes().unwrap().is_empty()
+                    || (remove && !host.library().list_workspaces().is_empty())
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok();
+            let registered = !host.library().list_workspaces().is_empty();
+            let on_disk = std::fs::read_to_string(root.path().join("note.md")).unwrap();
+            assert_eq!(
+                (closed, registered, on_disk.as_str()),
+                (true, !remove, "hello edited"),
+                "(closed, registered, the file) after a dropped {}",
+                if remove { "removal" } else { "turn-off" }
+            );
+        }
+    }
+
+    /// The devserver's own turn-off and forget, whose management request is
+    /// dropped while the hold writes the editors, run to their end as the
+    /// launcher's do: the workspace is closed, and for the forget no longer
+    /// registered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_devserver_turn_off_or_forget_whose_request_is_dropped_mid_hold_runs_to_its_end() {
+        use tower::ServiceExt;
+        let _env = chan_home_env_read();
+        for forget in [false, true] {
+            let home = tempfile::tempdir().expect("home");
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
+            let (state_tx, state_rx) = tokio::sync::oneshot::channel();
+            let state = test_state_with_builder(
+                home.path(),
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(ShutdownProbeBuilder {
+                    state_tx: Mutex::new(Some(state_tx)),
+                }),
+            );
+            let prefix = state.register_workspace(root.path()).await.expect("mount");
+            let tenant = state_rx.await.expect("the tenant's state");
+            let workspace = tenant.try_workspace().expect("live workspace");
+            let mut attachment = tenant
+                .doc_sessions
+                .attach(&workspace, "note.md", "window-1", None)
+                .await
+                .expect("attach document");
+            let _frames = attachment.take_frames();
+            attachment
+                .push(0, None, doc_edit(5, " edited"))
+                .expect("edit");
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            attachment
+                .session()
+                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            drop(workspace);
+            let request = if forget {
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/devserver/workspaces{prefix}"))
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap()
+            } else {
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/devserver/workspaces{prefix}/on"))
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"on":false,"force":false}"#))
+                    .unwrap()
+            };
+            let (app, _) = build_devserver_app(state.clone(), state.host.clone());
+            let sent = tokio::spawn(app.oneshot(request));
+            tokio::time::timeout(Duration::from_secs(10), entered)
+                .await
+                .expect("fixture: the hold reached the document's write")
+                .unwrap();
+            sent.abort();
+            let _ = sent.await;
+            let _ = release.send(());
+            // The runtime map, not the cell, which the hold's write guard
+            // keeps from a reader while it writes.
+            let closed = tokio::time::timeout(Duration::from_secs(20), async {
+                while !state.host.mounted_prefixes().unwrap().is_empty()
+                    || (forget && !state.host.library().list_workspaces().is_empty())
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok();
+            let registered = !state.host.library().list_workspaces().is_empty();
+            let on_disk = std::fs::read_to_string(root.path().join("note.md")).unwrap();
+            assert_eq!(
+                (closed, registered, on_disk.as_str()),
+                (true, !forget, "hello edited"),
+                "(closed, registered, the file) after a dropped {}",
+                if forget { "forget" } else { "turn-off" }
+            );
+        }
     }
 
     // Read only by the unix tests that make a folder read-only.
@@ -24203,13 +24404,16 @@ mod tests {
         assert!(state.host.library().list_workspaces().is_empty());
     }
 
-    /// A mounted workspace's forget closes it first, so its close's own
-    /// records are in the store when the removal looks, and then refuses
-    /// over unsaved text there as an unmounted one's does: the workspace
-    /// stays registered, off, with its record, through the devserver's
-    /// management route and the launcher's delete alike.
+    /// A mounted workspace's forget refuses over unsaved text in its record
+    /// store before it lets the workspace go: the workspace stays mounted,
+    /// registered and on, its writer lock held, with its record, through the
+    /// devserver's management route, the launcher's delete and the control
+    /// socket alike. A CLI one release behind that hears the control
+    /// socket's refusal unregisters the workspace and deletes its metadata
+    /// directory itself once the writer lock is free; it finds the lock held
+    /// and stops.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_mounted_workspaces_forget_closes_it_and_refuses_over_unsaved_text() {
+    async fn a_mounted_workspaces_forget_refuses_over_unsaved_text_before_it_lets_it_go() {
         let _env = chan_home_env_read();
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -24218,41 +24422,71 @@ mod tests {
         let prefix = state.register_workspace(root.path()).await.expect("mount");
         // A record the mounted tenant's sessions do not hold, as one an open
         // that could not look at its file leaves.
-        let record = crate::doc_sessions::leave_dirty_record_in(
-            &state.host.live_workspace(root.path()).expect("mounted"),
-            "a.md",
-            serde_json::json!([5, [0, "Y"]]),
-        )
-        .await;
+        let (record, lock) = {
+            let workspace = state.host.live_workspace(root.path()).expect("mounted");
+            let record = crate::doc_sessions::leave_dirty_record_in(
+                &workspace,
+                "a.md",
+                serde_json::json!([5, [0, "Y"]]),
+            )
+            .await;
+            (record, workspace.paths().lock.clone())
+        };
         let app = devserver_app_with_a_mutable_launcher(&state);
+        let stored = state.host.library().list_workspaces()[0].root_path.clone();
+        let control: Arc<dyn chan_library::HostControl> = state.host.clone();
+        let scope = chan_library::UnserveScope::Host(Arc::downgrade(&control));
 
-        for (route, (status, _, body)) in [
-            (
-                "the management route",
-                forget_over_the_router(app.clone(), prefix.clone()).await,
-            ),
-            (
-                "the launcher's delete",
-                launcher_delete_over_the_router(app.clone(), prefix.clone()).await,
-            ),
-        ] {
-            assert_eq!(
-                (status, body["code"].clone(), body["paths"].clone()),
-                (
+        let mut answers = Vec::new();
+        for route in ["the management route", "the launcher's delete"] {
+            let (status, _, body) = if route == "the management route" {
+                forget_over_the_router(app.clone(), prefix.clone()).await
+            } else {
+                launcher_delete_over_the_router(app.clone(), prefix.clone()).await
+            };
+            let unsaved = (status, body["code"].clone(), body["paths"].clone())
+                == (
                     StatusCode::CONFLICT,
                     serde_json::json!("unsaved_documents"),
-                    serde_json::json!(["a.md"])
-                ),
-                "{route}: {body}"
-            );
+                    serde_json::json!(["a.md"]),
+                );
+            answers.push((route, unsaved, !chan_workspace::lock::is_free(&lock)));
         }
+        let control_answer = crate::control_socket::handle_unserve(
+            &scope,
+            &stored,
+            true,
+            chan_workspace::UnsavedText::Refuse,
+        )
+        .await;
+        answers.push((
+            "the control socket",
+            matches!(
+                &control_answer,
+                chan_shell::ControlResponse::Error { message }
+                    if crate::routes::answers_unsaved_text(message)
+            ),
+            !chan_workspace::lock::is_free(&lock),
+        ));
         assert_eq!(
-            state.host.mounted_prefixes().unwrap(),
-            Vec::<String>::new(),
-            "the refused forget left the workspace closed"
+            answers,
+            vec![
+                ("the management route", true, true),
+                ("the launcher's delete", true, true),
+                ("the control socket", true, true),
+            ],
+            "(the route, refused over unsaved text, writer lock held after its answer); the \
+             control socket answered {control_answer:?}"
         );
-        assert_eq!(state.host.library().list_workspaces().len(), 1);
-        assert!(record.is_file());
+        assert_eq!(
+            (
+                state.host.mounted_prefixes().unwrap(),
+                state.host.library().list_workspaces().len(),
+                record.is_file()
+            ),
+            (vec![prefix], 1, true),
+            "(mounted, registered rows, the record kept) after the refused forgets"
+        );
     }
 
     /// A forget looks at the record store of the row it removes. A root

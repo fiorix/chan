@@ -2841,7 +2841,7 @@ fn workspace_off_error(error: crate::Error, root: &Path) -> Response {
 /// `POST /api/library/workspaces/{id}/off`: unmount (release the per-workspace
 /// flock), keep the registration, and persist off. Live terminal sessions return [`live_terminals_refusal`] unless the optional JSON body sets `force: true`. Requires a mutable launcher.
 ///
-/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns. Before it closes anything the off holds the workspace's editors, and while a session's text reached neither its file nor its record it answers 409 `unsaved_documents` with the paths, the workspace mounted and every session open, whether or not the body sets `force`, which closes over live terminals alone; a hold that does not answer within its bound answers 503 with words that say editing resumes when the hold ends.
+/// An off whose teardown has not let the workspace go at the close's bound answers 503, `Retry-After: 1` and the words `workspace is still releasing; retry`, and so does every off of that workspace while the teardown still runs. The workspace is off and unmounted behind that answer, and its row reads the words until the teardown returns. Before it closes anything the off holds the workspace's editors, and while a session's text reached neither its file nor its record it answers 409 `unsaved_documents` with the paths, the workspace mounted and every session open, whether or not the body sets `force`, which closes over live terminals alone; a hold that does not answer within its bound answers 503 with words that say editing resumes when the hold ends. The close runs as a task of its own, so a request dropped meanwhile leaves it to finish.
 async fn handle_workspace_off(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2861,7 +2861,17 @@ async fn handle_workspace_off(
     let Some((_allocated, root)) = resolve_workspace(&host, &id) else {
         return crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into());
     };
-    match host.close_workspace_for_root(&root, force).await {
+    // The close runs as a task of its own: a request dropped meanwhile drops
+    // only its wait, and the close goes on past the hold it was waiting for.
+    let closing = crate::routes::run_to_end("turn-off", {
+        let (host, root) = (Arc::clone(&host), root.clone());
+        async move { host.close_workspace_for_root(&root, force).await }
+    });
+    let closed = match closing.await {
+        Ok(closed) => closed,
+        Err(failed) => return failed.into_response(),
+    };
+    match closed {
         Ok(WorkspaceLifecycleOutcome::Completed | WorkspaceLifecycleOutcome::NotFound) => {
             StatusCode::NO_CONTENT.into_response()
         }
@@ -2885,10 +2895,13 @@ async fn handle_workspace_off(
 /// removal, and answers what it returns the same way.
 ///
 /// The removal wipes the workspace's editor recovery records and drafts, so
-/// while its record store holds a record it refuses once it has closed the
-/// workspace: 409 `unsaved_documents` naming the store, what it holds and the
-/// discard ([`held_records_refusal`](crate::routes::held_records_refusal)),
-/// with the workspace registered and off. This route offers no discard.
+/// while its record store holds a record, or its drafts a draft that holds
+/// text, it refuses: 409 `unsaved_documents` naming the store, what it holds
+/// and the discard ([`held_records_refusal`](crate::routes::held_records_refusal)),
+/// a mounted workspace before it lets it go, mounted, registered and on, and
+/// one the store gains during the close with the workspace registered and
+/// off. This route offers no discard. The removal runs as a task of its own,
+/// so a request dropped meanwhile leaves it to finish.
 async fn handle_remove_workspace(
     Host(host): Host,
     State(state): State<Arc<LauncherState>>,
@@ -2904,9 +2917,17 @@ async fn handle_remove_workspace(
     let Some((prefix, root)) = resolve_workspace(&host, &id) else {
         return crate::error::err(StatusCode::NOT_FOUND, "workspace not found".into());
     };
-    let removed = match &state.removal {
-        Some(removal) => removal(prefix, query.force).await,
-        None => host.remove_workspace_for_root(&root, query.force).await,
+    // The removal runs as a task of its own, as a turn-off's close does.
+    let removal: futures::future::BoxFuture<'static, _> = match &state.removal {
+        Some(removal) => removal(prefix, query.force),
+        None => {
+            let (host, root, force) = (Arc::clone(&host), root.clone(), query.force);
+            Box::pin(async move { host.remove_workspace_for_root(&root, force).await })
+        }
+    };
+    let removed = match crate::routes::run_to_end("removal", removal).await {
+        Ok(removed) => removed,
+        Err(failed) => return failed.into_response(),
     };
     match removed {
         Ok(WorkspaceLifecycleOutcome::Completed) => StatusCode::NO_CONTENT.into_response(),

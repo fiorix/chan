@@ -717,8 +717,9 @@ async fn perform_metadata_import_with(
     // lock as Busy (503 with Retry-After) for the life of the drain,
     // extraction, and reopen; releasing the guard around the empty slot
     // would instead read as Missing, a permanent-looking 500 for a window
-    // that clears in seconds. Missing is what a reopen that fails leaves
-    // behind: its error returns below with the slot still empty.
+    // that clears in seconds. A reopen that fails leaves the slot empty: its
+    // error returns below, and the tenant asks for its workspace again
+    // ([`owe_a_reopen`]), answering that it is being reopened meanwhile.
     let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
     let Some(cell) = cell_guard.take() else {
         return Err(MetadataImportError::Busy);
@@ -733,7 +734,7 @@ async fn perform_metadata_import_with(
         drain_bound,
     );
     if !drained(&workspace_strong, drain_bound).await {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(MetadataImportError::Busy);
     }
     // As a reset: no push changes a document or a drawing from here on, and
@@ -743,7 +744,7 @@ async fn perform_metadata_import_with(
     let unwritten =
         close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten).await;
     if !unwritten.paths.is_empty() {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(MetadataImportError::Unwritten(unwritten));
     }
     let released = Arc::downgrade(&workspace_strong);
@@ -769,12 +770,26 @@ async fn perform_metadata_import_with(
         })
         .await
     };
-    let reopened = reopen_released(IMPORT_DRAIN_DEADLINE, &lock_dir, || {
+    let reopened = match reopen_released(IMPORT_DRAIN_DEADLINE, &lock_dir, || {
         let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
         on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
     })
     .await
-    .map_err(MetadataImportError::Core)?;
+    {
+        Ok(reopened) => reopened,
+        Err(error) => {
+            let open: Reopen = Arc::new(move |state: &AppState| ops.open_workspace(state));
+            owe_a_reopen(
+                state,
+                &error,
+                IMPORT_DRAIN_DEADLINE,
+                lock_dir,
+                open,
+                search_aggression,
+            );
+            return Err(MetadataImportError::Core(error));
+        }
+    };
     install_workspace_cell(
         state,
         &mut cell_guard,
@@ -793,6 +808,134 @@ async fn perform_metadata_import_with(
         (Err(error), _) if releasing && lock_still_held(&error) => Err(MetadataImportError::Busy),
         (Err(error), _) | (Ok(_), Some(error)) => Err(MetadataImportError::Core(error)),
         (Ok(report), None) => Ok(report),
+    }
+}
+
+/// How long a tenant waits before it first asks again for the workspace a
+/// reset or an import let go and could not reopen, and the most it waits
+/// between two asks.
+#[cfg(not(test))]
+const REOPEN_ASK_FIRST: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const REOPEN_ASK_MOST: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REOPEN_ASK_FIRST: Duration = Duration::from_millis(50);
+#[cfg(test)]
+const REOPEN_ASK_MOST: Duration = Duration::from_millis(400);
+
+/// How a tenant asks for its workspace again: the open its reset or import
+/// made, run on the blocking pool.
+pub(super) type Reopen =
+    Arc<dyn Fn(&AppState) -> chan_workspace::Result<Arc<Workspace>> + Send + Sync>;
+
+/// A reset's or an import's reopen failed with `error`, its old workspace let
+/// go and the cell empty: unless the workspace is no longer registered, which
+/// no reopen mends, the tenant owes its cell a workspace. Requests that find
+/// the cell empty then answer that it is being reopened (503 with
+/// `Retry-After`) rather than that it is missing, and a task asks for it
+/// again after [`REOPEN_ASK_FIRST`], then at twice the last wait up to
+/// [`REOPEN_ASK_MOST`], each ask the reopen the swap made within `bound`,
+/// with the cell's write guard held, until one fills the cell
+/// ([`install_workspace_cell`]). The asks end at the tenant's stop and once
+/// the tenant is dropped; the task holds the tenant only for an ask.
+///
+/// Called with the swap's write guard still held, so no request sees the cell
+/// empty before the tenant owes it.
+pub(super) fn owe_a_reopen(
+    state: &Arc<AppState>,
+    error: &chan_workspace::ChanError,
+    bound: Duration,
+    lock_dir: std::path::PathBuf,
+    open: Reopen,
+    search_aggression: SearchAggression,
+) {
+    if matches!(error, chan_workspace::ChanError::WorkspaceNotRegistered(_)) {
+        return;
+    }
+    state
+        .reopen_owed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let tenant = Arc::downgrade(state);
+    let mut stop = state.shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut wait = REOPEN_ASK_FIRST;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = stopped(&mut stop) => return,
+            }
+            let Some(state) = tenant.upgrade() else {
+                return;
+            };
+            if ask_for_the_workspace(&state, bound, &lock_dir, &open, search_aggression).await {
+                return;
+            }
+            wait = (wait * 2).min(REOPEN_ASK_MOST);
+        }
+    });
+}
+
+/// Once the tenant is told to stop. A stop signal whose sender is gone never
+/// resolves: the tenant's state is gone with it, which ends the asks.
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// One ask of [`owe_a_reopen`]: whether the tenant is done asking, the cell
+/// filled (by this ask, or another fill), the workspace no longer registered,
+/// or the tenant stopping.
+async fn ask_for_the_workspace(
+    state: &Arc<AppState>,
+    bound: Duration,
+    lock_dir: &Path,
+    open: &Reopen,
+    search_aggression: SearchAggression,
+) -> bool {
+    let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+    if cell.is_some() {
+        state
+            .reopen_owed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        return true;
+    }
+    if *state.shutdown_rx.borrow() {
+        return true;
+    }
+    let reopened = reopen_released(bound, lock_dir, || {
+        let (state, open) = (Arc::clone(state), Arc::clone(open));
+        on_the_pool("reopen the workspace", move || open(state.as_ref()))
+    })
+    .await;
+    match reopened {
+        Ok(reopened) => {
+            install_workspace_cell(state, &mut cell, reopened.workspace, search_aggression).await;
+            state
+                .reopen_owed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            tracing::info!(
+                root = %state.workspace_root.display(),
+                "reopened the workspace a reset or an import could not"
+            );
+            true
+        }
+        Err(chan_workspace::ChanError::WorkspaceNotRegistered(_)) => {
+            state
+                .reopen_owed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                root = %state.workspace_root.display(),
+                %error,
+                "the workspace a reset or an import let go is still not reopened; asking again"
+            );
+            false
+        }
     }
 }
 
@@ -1500,35 +1643,6 @@ async fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) 
     unwritten
 }
 
-/// Fill the cell again with the workspace a route's first wait found another
-/// owner of, and stand in for the flushers of a tenant told to stop.
-///
-/// The route has closed no session by then: it closes them only past
-/// admission. A flusher told to stop flushes them once it can read the cell,
-/// but the tenant's task owner aborts a flusher that has not ended by the
-/// end of its shutdown grace, and a hold that begins as the stop lands, or
-/// after it, can last past that. So at a stop the route flushes and closes the
-/// document and drawing sessions itself, as a stopped flusher does, and
-/// leaves the terminals to the tenant's teardown.
-///
-/// The stop signal is read last, with the cell filled and its write guard
-/// still held. A stop that lands after that read finds a cell its flushers
-/// can read at their next look, with their whole grace ahead of them. The
-/// signal's value is all that is read: the task owner sends it before every
-/// abort it makes, so a tenant whose signal reads false has aborted nothing.
-pub(super) async fn restore_busy_workspace(
-    state: &AppState,
-    cell_slot: &mut Option<WorkspaceCell>,
-    workspace: Arc<Workspace>,
-    search_aggression: SearchAggression,
-) {
-    install_workspace_cell(state, cell_slot, workspace.clone(), search_aggression).await;
-    let stopped = *state.shutdown_rx.borrow();
-    if stopped {
-        close_editors_at_shutdown(state, &workspace).await;
-    }
-}
-
 /// A route's close of a stopped tenant's editors, as its flushers would
 /// close them: both registries frozen and the record of every session of
 /// both kinds written before either kind is written to its file, then both
@@ -1594,6 +1708,25 @@ async fn load_editor_recoveries_with(
         .await;
 }
 
+/// Fill the cell with `workspace`, whose recovery records are loaded into the
+/// registries first, and stand in for the flushers of a tenant told to stop:
+/// every fill a route makes, its swap's end, its busy restore and the restore
+/// after a refusal, and the tenant's own later ask for a workspace a swap
+/// could not reopen.
+///
+/// A flusher told to stop closes the sessions once it can read the cell, but
+/// the tenant's task owner aborts a flusher that has not ended by the end of
+/// its shutdown grace, and a swap or a hold that begins as the stop lands, or
+/// after it, can last past that. So at a stop the fill flushes and closes the
+/// document and drawing sessions itself, those it loaded from records and
+/// those a close kept included, as a stopped flusher does, and leaves the
+/// terminals to the tenant's teardown.
+///
+/// The stop signal is read last, with the cell filled and its write guard
+/// still held. A stop that lands after that read finds a cell its flushers
+/// can read at their next look, with their whole grace ahead of them. The
+/// signal's value is all that is read: the task owner sends it before every
+/// abort it makes, so a tenant whose signal reads false has aborted nothing.
 pub(super) async fn install_workspace_cell(
     state: &AppState,
     cell_slot: &mut Option<WorkspaceCell>,
@@ -1652,10 +1785,14 @@ pub(super) async fn install_workspace_cell(
     .await
     .expect("starting the workspace's watcher and indexer");
     *cell_slot = Some(WorkspaceCell {
-        workspace,
+        workspace: Arc::clone(&workspace),
         watch_handle,
         indexer,
     });
+    let stopped = *state.shutdown_rx.borrow();
+    if stopped {
+        close_editors_at_shutdown(state, &workspace).await;
+    }
 }
 
 fn register_workspace_watch(
@@ -2386,7 +2523,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_import_beside_a_lock_held_past_its_reopens_bound_answers_that_lock_with_no_cell() {
+    async fn an_import_beside_a_lock_held_past_its_reopens_bound_answers_that_lock_and_reopens_later(
+    ) {
         let test = import_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_rescan(LetsGo::PastTheBound);
 
@@ -2415,13 +2553,32 @@ mod tests {
             "the import gave up on another process's lock after {took:?}, inside its \
              reopen's bound of {IMPORT_DRAIN_DEADLINE:?}"
         );
-        assert!(
-            matches!(
-                test.state.try_workspace(),
-                Err(crate::state::StateAccessError::Missing)
+        // Until the other process lets go, a request is told to come back;
+        // once it has, the tenant's own ask fills the cell.
+        let meanwhile = crate::error::err_state(
+            &test
+                .state
+                .try_workspace()
+                .expect_err("no workspace while the other process holds the lock"),
+        );
+        let filled = tokio::time::timeout(IMPORT_DRAIN_DEADLINE * 10, async {
+            while test.state.try_workspace().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (
+                meanwhile.status(),
+                meanwhile
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .is_some(),
+                filled
             ),
-            "an import whose reopen was refused to the end of its bound has no workspace \
-             to fill its cell with"
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, true, true),
+            "(the answer meanwhile, Retry-After, the cell filled once the lock was let go)"
         );
     }
 }

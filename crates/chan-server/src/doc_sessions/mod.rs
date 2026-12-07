@@ -44,7 +44,10 @@
 //! commit), acquired before any state lock and held across those
 //! awaits; without it a reconcile can classify the disk between a
 //! flush's write and its token commit and mistake the flush's own
-//! echo for an external edit.
+//! echo for an external edit. A flush's write of the file hands the lock's
+//! guard to the blocking job that writes, which takes in the write (token,
+//! baseline, echo) before it lets go, so a caller dropped mid-write cannot
+//! split the write from what the session knows of it.
 //!
 //! Every write and removal of a session's recovery record runs under the
 //! session's async `record_lock`, which also covers the capture that decides
@@ -87,6 +90,7 @@ use crate::collab_sessions::{
     keep_notices, ClosedSessions, DurableBaseline, FreezeHold, Freezes, HttpReadView,
     HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict, SessionState,
 };
+use crate::collab_sessions::{FlushWrite, IoGuard};
 pub(crate) use crate::collab_sessions::{HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
@@ -230,8 +234,10 @@ pub struct DocSession {
     /// Serializes this session's disk IO: a flush (token capture
     /// through commit) and a reconcile (stat through merge) never
     /// interleave. Acquired before any state lock, held across the
-    /// blocking-IO awaits; see the module doc.
-    io_lock: tokio::sync::Mutex<()>,
+    /// blocking-IO awaits; see the module doc. Shared so that the blocking
+    /// job of a flush's file write owns its guard until the session has
+    /// taken in the write.
+    io_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes this session's recovery record: each write or removal and
     /// the capture that decides it. Taken after `io_lock` when both are held
     /// and before the state lock; see the module doc. Shared so that the
@@ -249,6 +255,8 @@ pub struct DocSession {
     store_gate: Mutex<Option<StoreGate>>,
     #[cfg(test)]
     resolve_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    file_write_gate: Mutex<Option<StoreGate>>,
 }
 
 /// A test's hold on one step: the next record write or removal, between the
@@ -284,6 +292,102 @@ impl StoreGate {
     /// Inside the blocking job, once its IO has landed.
     pub(crate) fn landed(&self) {
         let _ = self.landed.send(());
+    }
+}
+
+/// A test's ends of a [`StoreGate`] inside the next write of a session's
+/// file: the write says it is there, waits for its release, and says when
+/// its job has ended. Its waits block the calling worker, so a test that
+/// uses it runs on a multi-threaded runtime.
+#[cfg(test)]
+pub(crate) struct HeldWrite {
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    landed: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl HeldWrite {
+    pub(crate) fn new() -> (Self, StoreGate) {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (landed_tx, landed) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered,
+                release,
+                landed,
+            },
+            StoreGate {
+                entered: entered_tx,
+                release: release_rx,
+                landed: landed_tx,
+            },
+        )
+    }
+
+    /// Whether the write reached its gate within ten seconds.
+    pub(crate) fn entered(&self) -> bool {
+        tokio::task::block_in_place(|| self.entered.recv_timeout(Duration::from_secs(10)).is_ok())
+    }
+
+    /// Let the write go, and say whether its job ended within ten seconds.
+    pub(crate) fn release_and_end(&self) -> bool {
+        let _ = self.release.send(());
+        tokio::task::block_in_place(|| self.landed.recv_timeout(Duration::from_secs(10)).is_ok())
+    }
+}
+
+/// Whether `lock` is free within five seconds: a job that owns its guard
+/// keeps it until the job's output is dropped.
+#[cfg(test)]
+pub(crate) async fn io_free(lock: &tokio::sync::Mutex<()>) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lock.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A session's `io_lock`, for a test outside this module that waits for it.
+#[cfg(test)]
+impl DocSession {
+    pub(crate) fn test_io_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.io_lock
+    }
+}
+
+/// Flush `session` until it holds no unwritten text, folding in a disk
+/// observation as soon as it is seen, as the flusher and the reconciler do
+/// over their ticks: what a session's next flush comes to. A conflicted
+/// session writes nothing, so it stays as it is.
+#[cfg(test)]
+pub(crate) async fn settle(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+) {
+    for _ in 0..4 {
+        let observed = {
+            let mut st = session.lock_state();
+            st.session_state
+                .content_observation_mut()
+                .map(|seen| {
+                    *seen = Instant::now()
+                        .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                        .unwrap();
+                })
+                .is_some()
+        };
+        if observed {
+            reconcile_session(session, workspace).await;
+        }
+        if !session.holds_unwritten_text() {
+            return;
+        }
+        flush_session(session, workspace, self_writes).await;
     }
 }
 
@@ -862,7 +966,7 @@ impl DocSession {
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
-            io_lock: tokio::sync::Mutex::new(()),
+            io_lock: Arc::new(tokio::sync::Mutex::new(())),
             record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
@@ -876,6 +980,8 @@ impl DocSession {
             store_gate: Mutex::new(None),
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
+            #[cfg(test)]
+            file_write_gate: Mutex::new(None),
         }
     }
 
@@ -1163,7 +1269,7 @@ impl DocSession {
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
-            io_lock: tokio::sync::Mutex::new(()),
+            io_lock: Arc::new(tokio::sync::Mutex::new(())),
             record_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
@@ -1177,6 +1283,8 @@ impl DocSession {
             store_gate: Mutex::new(None),
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
+            #[cfg(test)]
+            file_write_gate: Mutex::new(None),
         }
     }
 
@@ -1365,6 +1473,17 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
+    /// Hold this session's next write of its file inside the blocking job
+    /// that does it, once the file holds the text and before the session
+    /// takes in what the write left; the job says when it has ended.
+    #[cfg(test)]
+    pub(crate) fn test_hold_in_next_write(&self, gate: StoreGate) {
+        *self
+            .file_write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
     /// Mark this session's record as not holding its state, as a record
     /// write or removal that failed leaves it.
     #[cfg(test)]
@@ -1420,6 +1539,12 @@ impl DocSession {
                 "document recovery persistence degraded"
             );
         }
+    }
+
+    /// Take this session's io lock, for as long as the caller, or a blocking
+    /// job it hands the guard to, keeps the guard.
+    async fn lock_io(&self) -> IoGuard {
+        Arc::clone(&self.io_lock).lock_owned().await
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, DocState> {
@@ -2240,7 +2365,7 @@ impl DocSession {
         self_writes: &SelfWrites,
         editors: &Freezes,
     ) -> Resolution {
-        let _io = self.io_lock.lock().await;
+        let io = self.lock_io().await;
         let (conflict, flushed_mtime_ns, flushed_size, verbatim) = {
             let mut st = self.lock_state();
             if editors.held() {
@@ -2270,7 +2395,7 @@ impl DocSession {
             st.fan(&frame);
             (conflict, kept.0, kept.1, kept.2)
         };
-        let written = flush_session_locked(self, workspace, self_writes).await;
+        let (written, _io) = flush_session_locked(self, workspace, self_writes, io).await;
         if !written {
             let mut st = self.lock_state();
             // Dirty still, or observing the disk the failed write met (a
@@ -3374,8 +3499,8 @@ impl DocRegistry {
         let mut closed = ClosedSessions::default();
         for session in sessions {
             let failures_before = session.lock_state().flush_failures;
-            let _io = session.io_lock.lock().await;
-            let recorded = flush_and_record(&session, workspace, self_writes).await;
+            let (recorded, _io) =
+                flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
             // `closed` is set under the record lock, after the close's last
             // record write: a record write of the session that was waiting
             // for the lock finds it closed and writes nothing.
@@ -3453,8 +3578,8 @@ impl DocRegistry {
     ) -> Vec<String> {
         let mut unrecorded = Vec::new();
         for session in self.sessions_snapshot() {
-            let _io = session.io_lock.lock().await;
-            let recorded = flush_and_record(&session, workspace, self_writes).await;
+            let (recorded, _io) =
+                flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
             let st = session.lock_state();
             if st.session_state.is_dirty() && (!recorded || st.recovery_pending) {
                 unrecorded.push(session.path.clone());
@@ -3693,8 +3818,8 @@ pub(crate) async fn flush_session(
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
 ) -> bool {
-    let _io = session.io_lock.lock().await;
-    let durable = flush_session_locked(session, workspace, self_writes).await;
+    let io = session.lock_io().await;
+    let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
     if let Err(error) = session.persist_record(workspace).await {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
@@ -3716,11 +3841,12 @@ async fn record_each(sessions: &[Arc<DocSession>], workspace: &Arc<Workspace>) {
 /// hold and the session still took newer text after them.
 const CLOSE_WRITE_ROUNDS: usize = 3;
 
-/// With `session.io_lock` held by the caller: flush the session to
-/// `workspace` now, then write or remove its record for the state that
-/// leaves, and answer whether that record write held. With no workspace
-/// nothing is written, and the record holds the state only as far as the
-/// last write left it, which `recovery_pending` tells.
+/// With the session's io lock held by the caller, whose guard it takes and
+/// answers back: flush the session to `workspace` now, then write or remove
+/// its record for the state that leaves, and answer whether that record
+/// write held. With no workspace nothing is written, and the record holds the
+/// state only as far as the last write left it, which `recovery_pending`
+/// tells.
 ///
 /// A record write that held while the session still holds newer text than
 /// it captured (`recovery_pending`, a change after the capture) runs again,
@@ -3731,30 +3857,47 @@ async fn flush_and_record(
     session: &Arc<DocSession>,
     workspace: Option<&Arc<Workspace>>,
     self_writes: &SelfWrites,
-) -> bool {
+    mut io: IoGuard,
+) -> (bool, IoGuard) {
     let Some(workspace) = workspace else {
-        return true;
+        return (true, io);
     };
     for _ in 0..CLOSE_WRITE_ROUNDS {
         session.lock_state().flush_now = true;
-        flush_session_locked(session, workspace, self_writes).await;
+        io = flush_session_locked(session, workspace, self_writes, io)
+            .await
+            .1;
         if let Err(error) = session.persist_record(workspace).await {
             tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
-            return false;
+            return (false, io);
         }
         let st = session.lock_state();
         if !(st.session_state.is_dirty() && st.recovery_pending) {
             break;
         }
     }
-    true
+    (true, io)
 }
 
+/// With the session's io lock held by the caller, whose guard it takes and
+/// answers back: flush the session to `workspace` now, and say whether the
+/// state it captured settled durably (as [`flush_session`] does).
+///
+/// The write of the file and what the session takes in from it are one job
+/// of the blocking pool, which owns the guard for that job: a caller dropped
+/// while the write runs (a cancelled request, a socket task or a flusher
+/// aborted at a grace's end) can neither let a reconcile read the file
+/// between the write and that bookkeeping, nor leave the session holding the
+/// token, baseline and echo of the file the write replaced, which would make
+/// its next flush meet its own write as an outside edit and merge against a
+/// baseline the file has moved past. Only a job that never ran, or panicked,
+/// gives its guard back by losing it, and the guard is then taken again.
 async fn flush_session_locked(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
-) -> bool {
+    mut io: IoGuard,
+) -> (bool, IoGuard) {
     for attempt in 0..2u32 {
         let Some(job) = session.begin_flush() else {
             let conflicted = session
@@ -3767,7 +3910,7 @@ async fn flush_session_locked(
                 // write that did not happen: say so like any other.
                 session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
             }
-            return !conflicted;
+            return (!conflicted, io);
         };
         #[cfg(test)]
         session.wait_at_write_gate().await;
@@ -3780,48 +3923,81 @@ async fn flush_session_locked(
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 session.note_flush_failure(e.to_string());
-                return false;
+                return (false, io);
             }
             Err(join) => {
                 session.note_flush_failure(join.to_string());
-                return false;
+                return (false, io);
             }
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
-        let flushed_content = job.text.clone();
         let ws = Arc::clone(workspace);
         let path = session.path.clone();
-        let epoch = job.epoch;
         let expected_mtime_ns = job.expected_mtime_ns;
+        let writer = Arc::clone(session);
         #[cfg(test)]
-        let test_session = Arc::clone(session);
-        let result = tokio::task::spawn_blocking(move || {
+        let file_write_gate = session
+            .file_write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        // `io` moves into the job, which answers it back once the session
+        // has taken in what the write left.
+        let written = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            if test_session
-                .fail_after_preflight
-                .swap(false, Ordering::Relaxed)
-            {
+            if writer.fail_after_preflight.swap(false, Ordering::Relaxed) {
                 let target = ws.root().join(&path);
                 let _ = std::fs::remove_file(&target);
                 let _ = std::fs::create_dir(&target);
             }
-            match ws.write_text_if_unchanged(
+            let written = match ws.write_text_if_unchanged(
                 &path,
                 job.expected_mtime_ns,
                 job.expected_disk.as_deref(),
                 &job.text,
             ) {
-                Ok(()) => (true, ws.stat(&path)),
-                Err(e) => (false, Err(e)),
+                Ok(()) => {
+                    let stat = ws.stat(&path);
+                    #[cfg(test)]
+                    if let Some(gate) = &file_write_gate {
+                        gate.hold();
+                    }
+                    match stat {
+                        Ok(stat) => {
+                            writer.finish_flush(job.epoch, &stat, &job.text);
+                            FlushWrite::Written
+                        }
+                        Err(e) => {
+                            writer.note_flush_failure(e.to_string());
+                            FlushWrite::Failed { committed: true }
+                        }
+                    }
+                }
+                Err(ChanError::WriteConflict { current_mtime_ns }) if attempt == 0 => {
+                    FlushWrite::Conflict { current_mtime_ns }
+                }
+                Err(e) => {
+                    writer.note_flush_failure(e.to_string());
+                    FlushWrite::Failed { committed: false }
+                }
+            };
+            #[cfg(test)]
+            if let Some(gate) = &file_write_gate {
+                gate.landed();
             }
+            (written, io)
         })
         .await;
-        match result {
-            Ok((_, Ok(stat))) => {
-                session.finish_flush(epoch, &stat, &flushed_content);
-                return true;
+        match written {
+            Ok((FlushWrite::Written, io)) => return (true, io),
+            Ok((FlushWrite::Failed { committed }, io)) => {
+                if !committed {
+                    self_writes.cancel(self_write);
+                }
+                return (false, io);
             }
-            Ok((false, Err(ChanError::WriteConflict { current_mtime_ns }))) if attempt == 0 => {
+            Ok((FlushWrite::Conflict { current_mtime_ns }, back)) => {
+                io = back;
                 self_writes.cancel(self_write);
                 // Disk changed since our token: reconcile it, then
                 // retry only if the state machine remains flushable.
@@ -3845,26 +4021,21 @@ async fn flush_session_locked(
                 let force_read = current_mtime_ns == expected_mtime_ns;
                 reconcile_session_locked(session, workspace, force_read).await;
                 if session.lock_state().session_state.has_observation() {
-                    return false;
+                    return (false, io);
                 }
-            }
-            Ok((write_committed, Err(e))) => {
-                if !write_committed {
-                    self_writes.cancel(self_write);
-                }
-                session.note_flush_failure(e.to_string());
-                return false;
             }
             Err(join) => {
+                // The job panicked, or a stopping runtime cancelled it
+                // before it ran: its guard went with it.
                 self_writes.cancel(self_write);
                 session.note_flush_failure(join.to_string());
-                return false;
+                return (false, session.lock_io().await);
             }
         }
     }
     // Unreachable: attempt 1 exits through an arm above (a second
-    // consecutive WriteConflict takes the generic-failure arm).
-    false
+    // consecutive WriteConflict takes the failure arm).
+    (false, io)
 }
 
 /// Bring one session in line with the disk: an unchanged token or a
@@ -4027,7 +4198,10 @@ async fn reconcile_session_locked(
             reconcile_conflicted_locked(&mut st, disk_text, &disk_stat, hash, disk_verbatim);
             return;
         }
-        if st.disk_echo.contains(hash) {
+        // A file back at a removed session's path is the person's (Save here,
+        // a checkout), even when it holds the bytes of the session's last
+        // flush: never an echo, so it folds the session back to clean below.
+        if !matches!(st.session_state, SessionState::Removed) && st.disk_echo.contains(hash) {
             // Our own bytes under a re-stamped mtime (async-committing
             // fs) or a stale read serving a recent flush back: adopt
             // the token so the next CAS write succeeds and keep the
@@ -8359,6 +8533,129 @@ mod tests {
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), "fresh");
+    }
+
+    /// A file that comes back after its session turned removed, holding the
+    /// bytes of that session's last flush (Save here of the page's own text,
+    /// a checkout of the last commit), is the person's file, not an echo of
+    /// the session's own write: the session folds back to clean over it, so
+    /// it serves reads and takes writes again and a page that attaches hears
+    /// no `removed`, however long after.
+    #[tokio::test]
+    async fn a_file_recreated_with_its_last_flushs_bytes_brings_a_removed_session_back() {
+        let fx = fixture(&[("a.md", "base\n")]);
+        let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rxa);
+        ha.push(0, None, vec![update("c1", json!([5, [0, "more\n"]]))])
+            .unwrap();
+        backdate_dirty(ha.session());
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        let flushed = fx.workspace.read_text("a.md").unwrap();
+        assert_eq!(flushed, "base\nmore\n");
+
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        let event =
+            |kind| WatchEvent::file(kind, "a.md", chan_workspace::WorkspaceGeneration::default());
+        fx.registry
+            .reconcile_event(&fx.workspace, event(WatchKind::Removed))
+            .await;
+        backdate_pending_removal(ha.session());
+        fx.registry.reconcile_pending(&fx.workspace).await;
+        assert!(ha.session().is_removed(), "fixture: the removal is held");
+
+        std::fs::write(fx.root.path().join("a.md"), &flushed).unwrap();
+        fx.registry
+            .reconcile_event(&fx.workspace, event(WatchKind::Created))
+            .await;
+        // Every later look at the file, the flusher's included.
+        fx.registry.reconcile_all(&fx.workspace).await;
+        fx.registry.reconcile_pending(&fx.workspace).await;
+
+        let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+        let heard_removed = drain(&mut rxb)
+            .iter()
+            .any(|frame| frame["type"] == "removed");
+        assert_eq!(
+            (
+                ha.session().is_removed(),
+                heard_removed,
+                ha.session().diverts_http_write()
+            ),
+            (false, false, true),
+            "(still removed, a new attach heard removed, diverts a classic write)"
+        );
+    }
+
+    /// A flush whose caller is gone while its write runs (a request dropped,
+    /// a socket task or a flusher aborted at a grace's end) still leaves the
+    /// session knowing what it wrote: the token, the baseline and the echo
+    /// of that write, and its dirty mark cleared. The next edit then flushes
+    /// over that write as over any of its own. Taken in by no one, the write
+    /// is a stranger's to the session, and the next edit's flush meets it as
+    /// an external edit and merges against a baseline the file has moved
+    /// past: here that merge undoes the page's revert of line one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_whose_caller_is_dropped_mid_write_still_takes_in_its_write() {
+        let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
+        let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rxa);
+        let session = Arc::clone(ha.session());
+        session
+            .apply_replace("writer", "alpha-http\nbeta\n")
+            .unwrap();
+        let (held, gate) = HeldWrite::new();
+        session.test_hold_in_next_write(gate);
+        let flushing = {
+            let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+            tokio::spawn(
+                async move { flush_session(&session, &workspace, &SelfWrites::new()).await },
+            )
+        };
+        assert!(held.entered(), "fixture: the flush reached its write");
+        flushing.abort();
+        let _ = flushing.await;
+        // The write's job holds the io lock past its caller, until it has
+        // taken in what it wrote: no reconcile reads the file in between.
+        let held_by_the_job = session.io_lock.try_lock().is_err();
+        assert!(held.release_and_end(), "the write's job ended");
+        assert!(
+            io_free(&session.io_lock).await,
+            "the write's job let go of the io lock"
+        );
+        assert_eq!(
+            fx.workspace.read_text("a.md").unwrap(),
+            "alpha-http\nbeta\n",
+            "fixture: the write landed"
+        );
+        let taken_in = {
+            let st = session.lock_state();
+            (
+                st.session_state.is_dirty(),
+                st.flushed_mtime_ns == fx.workspace.stat("a.md").unwrap().mtime_ns,
+                st.baseline.content.clone(),
+            )
+        };
+
+        session
+            .apply_replace("writer", "alpha\nbeta-live\n")
+            .unwrap();
+        settle(&session, &fx.workspace, &fx.self_writes).await;
+        assert_eq!(
+            (
+                held_by_the_job,
+                taken_in,
+                session.authority_view().0,
+                fx.workspace.read_text("a.md").unwrap()
+            ),
+            (
+                true,
+                (false, true, "alpha-http\nbeta\n".to_string()),
+                "alpha\nbeta-live\n".to_string(),
+                "alpha\nbeta-live\n".to_string()
+            ),
+            "(the io lock held by the write's job once its caller was gone, (dirty, token is the \
+             file's, baseline) after the dropped flush, the text, the file)"
+        );
     }
 
     #[tokio::test]

@@ -1851,20 +1851,39 @@ pub async fn api_resolve_session_conflict(
     // changes no session, as a push or a classic write does not: 503 with
     // `Retry-After`, and the page asks again once the workspace is open.
     if let Some(session) = state.doc_sessions.get(&path) {
-        let editors = state.doc_sessions.freezes();
-        let resolved = match body.action {
-            // Reload deliberately works in EVERY session state, not
-            // just conflicts: it is the editor's "force reload from
-            // disk", and it must adopt the live disk rather than a
-            // retained capture that may lag further external writes.
-            // The reload records the state it leaves itself, before the
-            // reaper may close the session.
-            ConflictResolutionAction::Reload => session.reload_from_disk(&workspace, editors).await,
-            ConflictResolutionAction::Overwrite => {
-                session
-                    .overwrite_conflict(&workspace, &state.self_writes, editors)
-                    .await
+        // The resolve runs as a task of its own: a request dropped meanwhile
+        // drops only its wait, so an overwrite whose write fails still puts
+        // its conflict back, and a reload still records the state it leaves.
+        let resolving = crate::routes::run_to_end("resolution", {
+            let (state, workspace, session) = (
+                Arc::clone(&state),
+                Arc::clone(&workspace),
+                Arc::clone(&session),
+            );
+            let action = body.action;
+            async move {
+                let editors = state.doc_sessions.freezes();
+                match action {
+                    // Reload deliberately works in EVERY session state, not
+                    // just conflicts: it is the editor's "force reload from
+                    // disk", and it must adopt the live disk rather than a
+                    // retained capture that may lag further external writes.
+                    // The reload records the state it leaves itself, before
+                    // the reaper may close the session.
+                    ConflictResolutionAction::Reload => {
+                        session.reload_from_disk(&workspace, editors).await
+                    }
+                    ConflictResolutionAction::Overwrite => {
+                        session
+                            .overwrite_conflict(&workspace, &state.self_writes, editors)
+                            .await
+                    }
+                }
             }
+        });
+        let resolved = match resolving.await {
+            Ok(resolved) => resolved,
+            Err(failed) => return failed.into_response(),
         };
         match resolved {
             Resolution::Resolved => {}
@@ -1887,14 +1906,30 @@ pub async fn api_resolve_session_conflict(
     }
 
     if let Some(session) = state.scene_sessions.get(&path) {
-        let editors = state.scene_sessions.freezes();
-        let resolved = match body.action {
-            ConflictResolutionAction::Reload => session.reload_conflict(&workspace, editors).await,
-            ConflictResolutionAction::Overwrite => {
-                session
-                    .overwrite_conflict(&workspace, &state.self_writes, editors)
-                    .await
+        let resolving = crate::routes::run_to_end("resolution", {
+            let (state, workspace, session) = (
+                Arc::clone(&state),
+                Arc::clone(&workspace),
+                Arc::clone(&session),
+            );
+            let action = body.action;
+            async move {
+                let editors = state.scene_sessions.freezes();
+                match action {
+                    ConflictResolutionAction::Reload => {
+                        session.reload_conflict(&workspace, editors).await
+                    }
+                    ConflictResolutionAction::Overwrite => {
+                        session
+                            .overwrite_conflict(&workspace, &state.self_writes, editors)
+                            .await
+                    }
+                }
             }
+        });
+        let resolved = match resolving.await {
+            Ok(resolved) => resolved,
+            Err(failed) => return failed.into_response(),
         };
         match resolved {
             Resolution::Resolved => {}
@@ -3349,15 +3384,34 @@ pub async fn api_write_file(
                     Ok(content) => content,
                     Err(response) => return response,
                 };
-                match write_via_session(
-                    &state,
-                    &workspace,
-                    &session,
-                    preconditions.clone(),
-                    &content,
-                )
-                .await
-                {
+                // The session's change and the flush that answers it run as
+                // a task of their own: a request dropped meanwhile drops only
+                // its wait, never the flush's bookkeeping or its record.
+                let applied = crate::routes::run_to_end("write", {
+                    let (state, workspace, session) = (
+                        Arc::clone(&state),
+                        Arc::clone(&workspace),
+                        Arc::clone(&session),
+                    );
+                    let preconditions = preconditions.clone();
+                    async move {
+                        let answer = write_via_session(
+                            &state,
+                            &workspace,
+                            &session,
+                            preconditions,
+                            &content,
+                        )
+                        .await;
+                        (answer, content)
+                    }
+                })
+                .await;
+                let (answer, content) = match applied {
+                    Ok(applied) => applied,
+                    Err(failed) => return failed.into_response(),
+                };
+                match answer {
                     Some(response) => return response,
                     None => {
                         #[cfg(test)]
@@ -3398,15 +3452,34 @@ pub async fn api_write_file(
                     Ok(content) => content,
                     Err(response) => return response,
                 };
-                match write_via_scene_session(
-                    &state,
-                    &workspace,
-                    &session,
-                    preconditions.clone(),
-                    &content,
-                )
-                .await
-                {
+                // The session's change and the flush that answers it run as
+                // a task of their own: a request dropped meanwhile drops only
+                // its wait, never the flush's bookkeeping or its record.
+                let applied = crate::routes::run_to_end("write", {
+                    let (state, workspace, session) = (
+                        Arc::clone(&state),
+                        Arc::clone(&workspace),
+                        Arc::clone(&session),
+                    );
+                    let preconditions = preconditions.clone();
+                    async move {
+                        let answer = write_via_scene_session(
+                            &state,
+                            &workspace,
+                            &session,
+                            preconditions,
+                            &content,
+                        )
+                        .await;
+                        (answer, content)
+                    }
+                })
+                .await;
+                let (answer, content) = match applied {
+                    Ok(applied) => applied,
+                    Err(failed) => return failed.into_response(),
+                };
+                match answer {
                     Some(response) => return response,
                     None => {
                         #[cfg(test)]
@@ -14828,22 +14901,35 @@ mod text_safety_tests {
     /// and sends it again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_commits_nothing_once_the_editors_freeze_or_the_process_stops() {
-        for stopping in [false, true] {
+        /// What lands after the write's last look at the file.
+        #[derive(Clone, Copy, Debug)]
+        enum Lands {
+            /// A close's freeze of both registries.
+            BothFrozen,
+            /// The drawing registry's freeze alone, as its own close takes.
+            DrawingsFrozen,
+            /// The process's stop.
+            Stop,
+        }
+        for lands in [Lands::BothFrozen, Lands::DrawingsFrozen, Lands::Stop] {
             let (_cfg, _root, state, stop) = stoppable_app();
             let workspace = state.try_workspace().unwrap();
             workspace.write_text("a.md", "base").unwrap();
-            let frozen = Arc::new(std::sync::Mutex::new(None));
+            let frozen: Arc<std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>> =
+                Arc::new(std::sync::Mutex::new(None));
             {
                 let (state, frozen) = (state.clone(), Arc::clone(&frozen));
                 super::after_preflight_hold::set(
                     workspace.root(),
                     "a.md",
-                    Box::new(move || {
-                        if stopping {
-                            stop.send(true).unwrap();
-                        } else {
+                    Box::new(move || match lands {
+                        Lands::Stop => stop.send(true).unwrap(),
+                        Lands::BothFrozen => {
                             *frozen.lock().unwrap() =
-                                Some(crate::routes::metadata::EditorFreeze::new(&state));
+                                Some(Box::new(crate::routes::metadata::EditorFreeze::new(&state)));
+                        }
+                        Lands::DrawingsFrozen => {
+                            *frozen.lock().unwrap() = Some(Box::new(state.scene_sessions.freeze()));
                         }
                     }),
                 );
@@ -14854,12 +14940,260 @@ mod text_safety_tests {
             assert_eq!(
                 (status, on_disk.as_str()),
                 (StatusCode::SERVICE_UNAVAILABLE, "base"),
-                "(the write's answer, the file) when {} after the write's last look at the file",
-                if stopping {
-                    "the process stopped"
+                "(the write's answer, the file) when {lands:?} landed after the write's last look \
+                 at the file"
+            );
+        }
+    }
+
+    /// The flush a request's change to a live session ends with, and the
+    /// session's own bookkeeping of it, are not cut short when the request
+    /// is dropped (a closed tab, the page's deadline, an ended tunnel
+    /// substream).
+    ///
+    /// A classic write diverted into a document session, dropped while its
+    /// flush writes the file: the session still knows what it wrote, so the
+    /// page's next edit, which reverts line one and changes line two, lands
+    /// as typed. Cut short, the write is a stranger's to the session, and
+    /// the next flush merges against a baseline the file has moved past,
+    /// undoing the revert.
+    ///
+    /// A "keep mine" resolve, dropped before its flush writes, while the file
+    /// changed again after the conflict was taken: the overwrite still meets
+    /// that change and the session stays in conflict over it. Cut short, the
+    /// session is left dirty against the conflict's old token, and the
+    /// flusher merges the newer file in and writes over it, a choice the
+    /// person never made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_write_or_resolve_runs_its_session_change_to_its_end() {
+        use crate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let advance = |path: &str| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.path().join(path))
+                .unwrap();
+            let later =
+                file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+            file.set_times(std::fs::FileTimes::new().set_modified(later))
+                .unwrap();
+        };
+
+        // A classic write dropped while its flush writes the file.
+        workspace.write_text("a.md", "alpha\nbeta\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        let session = Arc::clone(page.session());
+        let (held, gate) = HeldWrite::new();
+        session.test_hold_in_next_write(gate);
+        // A changed write to a session names the token and the version it
+        // was based on.
+        let view = session.http_write_view();
+        let uri = format!(
+            "/api/fs/a.md?expected_mtime_ns={}&authority_version={}",
+            view.disk_mtime_ns.unwrap(),
+            view.authority_version
+        );
+        let put = {
+            let state = state.clone();
+            tokio::spawn(async move { http(&state, "PUT", &uri, "alpha-http\nbeta\n").await })
+        };
+        assert!(
+            held.entered(),
+            "fixture: the write's flush reached its write"
+        );
+        put.abort();
+        let _ = put.await;
+        assert!(held.release_and_end(), "the write's job ended");
+        assert!(
+            io_free(session.test_io_lock()).await,
+            "the write let go of the session"
+        );
+        assert_eq!(
+            workspace.read_text("a.md").unwrap(),
+            "alpha-http\nbeta\n",
+            "fixture: the write landed"
+        );
+        session
+            .apply_replace("writer", "alpha\nbeta-live\n")
+            .unwrap();
+        settle(&session, &workspace, &state.self_writes).await;
+        let written = (
+            session.http_read_view().content,
+            workspace.read_text("a.md").unwrap(),
+        );
+
+        // A "keep mine" resolve dropped before its flush writes.
+        workspace.write_text("b.md", "alpha\nbeta\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "b.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        let session = Arc::clone(page.session());
+        session
+            .apply_replace("writer", "alpha local\nbeta\n")
+            .unwrap();
+        workspace.write_text("b.md", "alpha disk\nbeta\n").unwrap();
+        advance("b.md");
+        session.test_force_conflict(
+            "alpha disk\nbeta\n".into(),
+            &workspace.stat("b.md").unwrap(),
+        );
+        assert!(
+            session.http_read_view().disk_conflicted,
+            "fixture: the session is in conflict"
+        );
+        workspace.write_text("b.md", "alpha\nbeta disk2\n").unwrap();
+        advance("b.md");
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        session.test_hold_next_write(RecordGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let resolve = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/session-conflicts/resolve",
+                    r#"{"path":"b.md","action":"overwrite"}"#,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("fixture: the resolve's flush reached its write")
+            .unwrap();
+        resolve.abort();
+        let _ = resolve.await;
+        let _ = release.send(());
+        assert!(
+            io_free(session.test_io_lock()).await,
+            "the resolve let go of the session"
+        );
+        settle(&session, &workspace, &state.self_writes).await;
+        let resolved = (
+            session.http_read_view().disk_conflicted,
+            workspace.read_text("b.md").unwrap(),
+        );
+
+        assert_eq!(
+            (written, resolved),
+            (
+                (
+                    "alpha\nbeta-live\n".to_string(),
+                    "alpha\nbeta-live\n".to_string()
+                ),
+                (true, "alpha\nbeta disk2\n".to_string())
+            ),
+            "((the text, the file) after a dropped write and the next edit, (in conflict, the \
+             file) after a dropped resolve and the flusher's ticks)"
+        );
+    }
+
+    /// A classic write to a live document or drawing whose request is
+    /// dropped before its flush writes still reaches the file: the request's
+    /// work runs as a task of its own, so its answer, had it been read,
+    /// would have told the truth.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_write_to_a_live_session_still_reaches_its_file() {
+        use crate::doc_sessions::RecordGate;
+        for drawing in [false, true] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (path, seed, body) = if drawing {
+                ("b.excalidraw", BOARD.to_string(), board_with("put"))
+            } else {
+                ("a.md", "one\n".to_string(), "one\ntwo\n".to_string())
+            };
+            workspace.write_text(path, &seed).unwrap();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            let gate = RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            };
+            // A changed write to a session names the token and the version it
+            // was based on.
+            let based;
+            let (page, io): (Box<dyn std::any::Any + Send>, Box<dyn Fn() -> bool + Send>) =
+                if drawing {
+                    let mut canvas = state
+                        .scene_sessions
+                        .attach(&workspace, path, "w1")
+                        .await
+                        .unwrap();
+                    let frames = canvas.take_frames();
+                    canvas.session().test_hold_next_write(gate);
+                    let session = Arc::clone(canvas.session());
+                    let view = session.http_write_view();
+                    based = (view.disk_mtime_ns.unwrap(), view.authority_version);
+                    (
+                        Box::new((canvas, frames)),
+                        Box::new(move || session.test_io_lock().try_lock().is_ok()),
+                    )
                 } else {
-                    "the editors froze"
+                    let mut page = state
+                        .doc_sessions
+                        .attach(&workspace, path, "w1", None)
+                        .await
+                        .unwrap();
+                    let frames = page.take_frames();
+                    page.session().test_hold_next_write(gate);
+                    let session = Arc::clone(page.session());
+                    let view = session.http_write_view();
+                    based = (view.disk_mtime_ns.unwrap(), view.authority_version);
+                    (
+                        Box::new((page, frames)),
+                        Box::new(move || session.test_io_lock().try_lock().is_ok()),
+                    )
+                };
+            let put = {
+                let (state, uri, body) = (
+                    state.clone(),
+                    format!(
+                        "/api/fs/{path}?expected_mtime_ns={}&authority_version={}",
+                        based.0, based.1
+                    ),
+                    body.clone(),
+                );
+                tokio::spawn(async move { http(&state, "PUT", &uri, &body).await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                .await
+                .expect("fixture: the write's flush reached its write")
+                .unwrap();
+            put.abort();
+            let _ = put.await;
+            let _ = release.send(());
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !io() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
+            })
+            .await
+            .is_ok();
+            let on_disk = workspace.read_text(path).unwrap();
+            drop(page);
+            assert!(ended, "the write let go of the session");
+            assert!(
+                if drawing {
+                    on_disk.contains("\"put\"")
+                } else {
+                    on_disk == body
+                },
+                "a dropped write to a live {} left the file {on_disk:?}",
+                if drawing { "drawing" } else { "document" }
             );
         }
     }

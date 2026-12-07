@@ -186,15 +186,23 @@ pub fn mount_timed_out(root: &std::path::Path) -> String {
 pub(crate) const WORKSPACE_BUSY: &str =
     "workspace busy: workspace state is temporarily unavailable; retry in a moment";
 
+/// What a caller that needs the workspace is told while the tenant asks for
+/// it again, a reset or an import having let it go and failed to reopen it.
+pub(crate) const WORKSPACE_REOPENING: &str =
+    "workspace is being reopened: a reset or an import could not reopen it, and it is asked for \
+     again; retry in a moment";
+
 pub fn err_state(e: &StateAccessError) -> Response {
+    let unavailable = |sentence: &str| {
+        let mut response = err(StatusCode::SERVICE_UNAVAILABLE, sentence.into());
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        response
+    };
     match e {
-        StateAccessError::Busy => {
-            let mut response = err(StatusCode::SERVICE_UNAVAILABLE, WORKSPACE_BUSY.into());
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
-            response
-        }
+        StateAccessError::Busy => unavailable(WORKSPACE_BUSY),
+        StateAccessError::Reopening => unavailable(WORKSPACE_REOPENING),
         StateAccessError::Missing => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

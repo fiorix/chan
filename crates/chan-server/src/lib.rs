@@ -1293,6 +1293,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+        reopen_owed: std::sync::atomic::AtomicBool::new(false),
     });
     // A standalone serve's close holds this tenant's editors through the
     // cell, as a host's close holds them through the tenant's artifacts.

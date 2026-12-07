@@ -2103,10 +2103,13 @@ fn host_unserve_bound() -> std::time::Duration {
 /// `remove` carries `chan workspace forget` through to a HOST: it then also
 /// UNREGISTERS the workspace from its library + overlay (so a devserver-served
 /// workspace disappears from the launcher and does not survive a restart), not
-/// just unmounts it. The host's removal closes the workspace and then refuses,
-/// keeping the registration, while the workspace's editor recovery store holds
-/// a record or its drafts a draft that holds text, unless `unsaved` discards
-/// that text; the answer names the store, what it holds and the discard.
+/// just unmounts it. The host's removal refuses, keeping the registration,
+/// while the workspace's editor recovery store holds a record or its drafts a
+/// draft that holds text, unless `unsaved` discards that text; the answer
+/// names the store, what it holds and the discard. A mounted workspace's
+/// removal refuses before it lets the workspace go, so a CLI one release
+/// behind, which deletes the workspace's metadata itself after a refusal once
+/// the writer lock is free, finds the lock held and stops.
 /// Before either closes anything, the editors' hold refuses while a session's
 /// text reached neither its file nor its record. A standalone serve holds its
 /// editors the same way, refusing over such text unless a forget discards it,
@@ -2118,7 +2121,7 @@ fn host_unserve_bound() -> std::time::Duration {
 /// the same retry answer as a still-releasing workspace. Key resolution, a
 /// blocking lookup or unregister, and a mounted close's teardown hop already
 /// started by the host can finish after that answer.
-async fn handle_unserve(
+pub(crate) async fn handle_unserve(
     scope: &UnserveScope,
     path: &Path,
     remove: bool,
@@ -4688,6 +4691,7 @@ fn workspace_from_cell(
     try_workspace_from_cell(workspace_cell).map_err(|error| match error {
         StateAccessError::Busy => crate::error::WORKSPACE_BUSY.to_string(),
         StateAccessError::Missing => "workspace cell unavailable".to_string(),
+        StateAccessError::Reopening => crate::error::WORKSPACE_REOPENING.to_string(),
     })
 }
 

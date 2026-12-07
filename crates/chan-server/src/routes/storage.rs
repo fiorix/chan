@@ -25,9 +25,9 @@ use crate::state::AppState;
 
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
-    let_the_cell_go, lock_still_held, on_the_pool, reopen_released, restore_busy_workspace,
+    let_the_cell_go, lock_still_held, on_the_pool, owe_a_reopen, reopen_released,
     unsaved_text_refusal, workspace_search_aggression, EditorFreeze, Keep, KeptDraft, Release,
-    WorkspaceCellInstallError, UNSETTLED_WHY,
+    Reopen, WorkspaceCellInstallError, UNSETTLED_WHY,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -167,12 +167,14 @@ fn err_from_reset(e: &ResetError) -> Response {
 /// the old-workspace to new-workspace transition, and do not observe the
 /// `None` middle state of a swap that ends with a workspace in the cell.
 ///
-/// One ending leaves the cell empty: a reopen that fails past its one retry,
-/// or that is still refused over the writer lock when its bound runs out,
-/// returns its error with nothing to put back. Handlers then read a missing
-/// workspace, a permanent fault: this route and the metadata import are the
-/// only code that fills the cell, and both start from a cell that holds a
-/// workspace.
+/// One ending leaves the cell empty for a while: a reopen that fails past its
+/// one retry, or that is still refused over the writer lock when its bound
+/// runs out, returns its error with nothing to put back, and the tenant asks
+/// for its workspace again on a timer until a reopen fills the cell
+/// ([`owe_a_reopen`]). Handlers meanwhile answer that the workspace is being
+/// reopened, 503 with `Retry-After`. A workspace no longer registered (an
+/// Everything reset drops its row) is not asked for again, and handlers read
+/// it as missing.
 ///
 /// Drain protocol: we keep one strong `Arc<Workspace>` aside (`workspace_strong`)
 /// after taking the cell out, then poll `Arc::strong_count` until only
@@ -197,7 +199,7 @@ fn err_from_reset(e: &ResetError) -> Response {
 /// tenant has been told to stop by then: its task owner may abort the
 /// flushers before they can read the cell again, so the route flushes and
 /// closes the document and drawing sessions before it lets the cell go
-/// ([`restore_busy_workspace`]).
+/// ([`install_workspace_cell`]).
 ///
 /// A workspace that no owner holds cannot be put back. When its lock is
 /// still held at the end of that wait, chan-workspace refuses the reset, the
@@ -277,7 +279,7 @@ async fn perform_reset_with(
         // caller retries the reset. Reusing `workspace_strong` instead
         // of reopening sidesteps chan-workspace's per-workspace flock (which
         // a lingering Arc still holds).
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(ResetError::Busy);
     }
     // From here to the end no push changes a document or a drawing: what the
@@ -301,7 +303,7 @@ async fn perform_reset_with(
     };
     let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep).await;
     if wipes_records && !unwritten.is_empty() {
-        restore_busy_workspace(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
         let drafts = kept_drafts(state, &unwritten.paths);
@@ -339,12 +341,26 @@ async fn perform_reset_with(
         state.doc_sessions.clear_recovery_notices();
         state.scene_sessions.clear_recovery_notices();
     }
-    let reopened = reopen_released(RESET_DRAIN_DEADLINE, &lock_dir, || {
+    let reopened = match reopen_released(RESET_DRAIN_DEADLINE, &lock_dir, || {
         let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
         on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
     })
     .await
-    .map_err(ResetError::Core)?;
+    {
+        Ok(reopened) => reopened,
+        Err(error) => {
+            let open: Reopen = Arc::new(move |state: &AppState| ops.open_workspace(state));
+            owe_a_reopen(
+                state,
+                &error,
+                RESET_DRAIN_DEADLINE,
+                lock_dir,
+                open,
+                search_aggression,
+            );
+            return Err(ResetError::Core(error));
+        }
+    };
     install_workspace_cell(
         state,
         &mut cell_guard,
@@ -430,6 +446,8 @@ mod tests {
         fail_reset: bool,
         open_failures_remaining: AtomicUsize,
         open_calls: AtomicUsize,
+        /// Every open answers that the workspace is not registered.
+        unregistered: bool,
     }
 
     impl FaultingResetWorkspaceOps {
@@ -438,22 +456,30 @@ mod tests {
                 fail_reset: true,
                 open_failures_remaining: AtomicUsize::new(0),
                 open_calls: AtomicUsize::new(0),
+                unregistered: false,
             })
         }
 
         fn failing_open_once() -> Arc<Self> {
+            Self::failing_open(1)
+        }
+
+        /// The first `failures` opens fail, the rest open the workspace.
+        fn failing_open(failures: usize) -> Arc<Self> {
             Arc::new(Self {
                 fail_reset: false,
-                open_failures_remaining: AtomicUsize::new(1),
+                open_failures_remaining: AtomicUsize::new(failures),
                 open_calls: AtomicUsize::new(0),
+                unregistered: false,
             })
         }
 
-        fn failing_open_twice() -> Arc<Self> {
+        fn unregistered() -> Arc<Self> {
             Arc::new(Self {
                 fail_reset: false,
-                open_failures_remaining: AtomicUsize::new(2),
+                open_failures_remaining: AtomicUsize::new(0),
                 open_calls: AtomicUsize::new(0),
+                unregistered: true,
             })
         }
     }
@@ -474,6 +500,11 @@ mod tests {
 
         fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
             self.open_calls.fetch_add(1, Ordering::SeqCst);
+            if self.unregistered {
+                return Err(chan_workspace::ChanError::WorkspaceNotRegistered(
+                    state.workspace_root.clone(),
+                ));
+            }
             let failures = self.open_failures_remaining.load(Ordering::SeqCst);
             if failures > 0 {
                 self.open_failures_remaining
@@ -1352,26 +1383,155 @@ mod tests {
             .expect("reopen recovery must reinstall the workspace");
     }
 
+    /// A reopen that fails past its retry, with the old workspace let go,
+    /// leaves the cell empty for a while, not until the process restarts:
+    /// requests answer a retryable 503 meanwhile, and the tenant asks for
+    /// its workspace again on a timer until a reopen fills the cell, here at
+    /// the second ask after the reset's own two.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persistent_open_failure_is_permanent_not_retryable() {
+    async fn a_reopen_that_fails_past_its_retry_is_asked_again_until_it_fills_the_cell() {
         let test = reset_test_state();
-        let ops = FaultingResetWorkspaceOps::failing_open_twice();
+        let ops = FaultingResetWorkspaceOps::failing_open(3);
 
         let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
 
-        assert!(matches!(
-            result,
-            Err(ResetError::Core(chan_workspace::ChanError::Io(message)))
-                if message == "injected open failure"
-        ));
-        assert_eq!(ops.open_calls.load(Ordering::SeqCst), 2);
-        let access_error = test
-            .state
-            .try_workspace()
-            .expect_err("both reopen attempts failed");
-        let response = err_state(&access_error);
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(response.headers().get(RETRY_AFTER).is_none());
+        assert!(
+            matches!(
+                &result,
+                Err(ResetError::Core(chan_workspace::ChanError::Io(message)))
+                    if message == "injected open failure"
+            ),
+            "{:?}",
+            result.as_ref().err()
+        );
+        let meanwhile = err_state(
+            &test
+                .state
+                .try_workspace()
+                .expect_err("both of the reset's reopens failed"),
+        );
+        let answered = (
+            meanwhile.status(),
+            meanwhile.headers().get(RETRY_AFTER).is_some(),
+        );
+        let filled = tokio::time::timeout(Duration::from_secs(20), async {
+            while test.state.try_workspace().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (answered, filled, ops.open_calls.load(Ordering::SeqCst)),
+            ((StatusCode::SERVICE_UNAVAILABLE, true), true, 4),
+            "((the answer meanwhile, Retry-After), the cell filled, opens asked)"
+        );
+    }
+
+    /// A reopen refused because the workspace is no longer registered (an
+    /// Everything reset dropped its row, or another process forgot it) is
+    /// not asked again: no later reopen can fill the cell, and a request
+    /// answers the missing workspace as the server fault it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_of_a_workspace_no_longer_registered_is_not_asked_again() {
+        let test = reset_test_state();
+        let ops = FaultingResetWorkspaceOps::unregistered();
+
+        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        // Past several of a retry's waits.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(ResetError::Core(
+                    chan_workspace::ChanError::WorkspaceNotRegistered(_)
+                ))
+            ),
+            "{:?}",
+            result.as_ref().err()
+        );
+        let response = err_state(
+            &test
+                .state
+                .try_workspace()
+                .expect_err("no workspace fills the cell"),
+        );
+        assert_eq!(
+            (
+                response.status(),
+                response.headers().get(RETRY_AFTER).is_none(),
+                ops.open_calls.load(Ordering::SeqCst)
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, true, 2),
+            "(the answer, no Retry-After, opens asked)"
+        );
+    }
+
+    /// A swap that ends after its tenant was told to stop fills the cell
+    /// with editors no flusher will close: the tenant's task owner aborts the
+    /// flushers at the end of their grace, which a swap can outlast. So the
+    /// fill reads the stop once the cell is filled and closes the editors as
+    /// a stopped flusher would: the session it loaded from a record is
+    /// written to its file and closed. With no stop the fill leaves that
+    /// session to the flushers. A reset and an import, each done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swap_that_ends_after_its_tenants_stop_closes_the_editors_it_fills() {
+        for import in [false, true] {
+            for stopped in [false, true] {
+                let (stop, stop_rx) = tokio::sync::watch::channel(false);
+                let test = reset_test_state_stopped_by(Some(stop_rx));
+                let state = test.state.clone();
+                let archive_dir = tempfile::tempdir().unwrap();
+                let archive = {
+                    let workspace = state.try_workspace().unwrap();
+                    workspace.write_text("a.md", "base").unwrap();
+                    crate::doc_sessions::leave_dirty_record_in(
+                        &workspace,
+                        "a.md",
+                        serde_json::json!([4, [0, " recovered"]]),
+                    )
+                    .await;
+                    import.then(|| {
+                        let path = archive_dir.path().join("metadata.tar.zst");
+                        state
+                            .library
+                            .export_metadata_archive(
+                                &state.workspace_root,
+                                &path,
+                                chan_workspace::MetadataExportOptions {
+                                    chan_version: "test".into(),
+                                },
+                            )
+                            .unwrap();
+                        std::fs::read(path).unwrap()
+                    })
+                };
+                if stopped {
+                    stop.send(true).unwrap();
+                }
+                let status = session_operation(state.clone(), archive.as_deref())
+                    .await
+                    .status();
+                let loaded = state.doc_sessions.get("a.md").is_some();
+                let on_disk = state.try_workspace().unwrap().read_text("a.md").unwrap();
+                assert_eq!(
+                    (status, loaded, on_disk.as_str()),
+                    (
+                        StatusCode::OK,
+                        !stopped,
+                        if stopped { "base recovered" } else { "base" }
+                    ),
+                    "(the answer, the record's session loaded, the file) after {} {} a stop",
+                    if import { "an import" } else { "a reset" },
+                    if stopped {
+                        "that ended after"
+                    } else {
+                        "with no"
+                    }
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2094,7 +2254,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reset_beside_a_lock_held_past_its_reopens_bound_answers_that_lock_with_no_cell() {
+    async fn a_reset_beside_a_lock_held_past_its_reopens_bound_answers_that_lock_and_reopens_later()
+    {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::PastTheBound);
 
@@ -2121,13 +2282,29 @@ mod tests {
             "the reset gave up on another process's lock after {took:?}, inside its \
              reopen's bound of {RESET_DRAIN_DEADLINE:?}"
         );
-        assert!(
-            matches!(
-                test.state.try_workspace(),
-                Err(crate::state::StateAccessError::Missing)
+        // Until the other process lets go, a request is told to come back;
+        // once it has, the tenant's own ask fills the cell.
+        let meanwhile = err_state(
+            &test
+                .state
+                .try_workspace()
+                .expect_err("no workspace while the other process holds the lock"),
+        );
+        let filled = tokio::time::timeout(RESET_DRAIN_DEADLINE * 10, async {
+            while test.state.try_workspace().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (
+                meanwhile.status(),
+                meanwhile.headers().get(RETRY_AFTER).is_some(),
+                filled
             ),
-            "a reset whose reopen was refused to the end of its bound has no workspace \
-             to fill its cell with"
+            (StatusCode::SERVICE_UNAVAILABLE, true, true),
+            "(the answer meanwhile, Retry-After, the cell filled once the lock was let go)"
         );
     }
 
@@ -3440,7 +3617,7 @@ mod tests {
                     let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
                     let workspace = cell.take().expect("a filled cell").workspace;
                     let aggression = workspace_search_aggression(&state).unwrap();
-                    restore_busy_workspace(&state, &mut cell, workspace, aggression).await;
+                    install_workspace_cell(&state, &mut cell, workspace, aggression).await;
                 })
             },
         )

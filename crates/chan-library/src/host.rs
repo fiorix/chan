@@ -1393,9 +1393,10 @@ impl PreparedWorkspaceRemoval<'_> {
                 // stop taking edits and write what they hold. Text that
                 // reached neither its file nor its record refuses the
                 // removal here, with every session open, unless the removal
-                // discards it. The hold keeps the editors frozen through the
-                // close, so no edit enters a session between this look and
-                // its close.
+                // discards it, and so does text in the record store or the
+                // drafts, below. The hold keeps the editors frozen through
+                // the close, so no edit enters a session between this look
+                // and its close.
                 let named = CloseOf::Named(&selected.identity);
                 let refuse = matches!(unsaved, UnsavedText::Refuse);
                 let (_editors, held) = match host
@@ -1410,6 +1411,27 @@ impl PreparedWorkspaceRemoval<'_> {
                         return Ok(WorkspaceLifecycleOutcome::Refused { active_terminals });
                     }
                 };
+                // What the unregister's guard would refuse over refuses the
+                // removal here, before the workspace is let go, its editors
+                // thawed as the hold's own refusal leaves them: a CLI one
+                // release behind that hears a refusal unregisters the
+                // workspace and deletes its metadata directory itself once
+                // the writer lock is free, and stops while it is held. The
+                // guard at the wipe still looks, for what reaches the store
+                // or the drafts after this look.
+                if matches!(unsaved, UnsavedText::Refuse) {
+                    if let Some(row) = self.claim.row() {
+                        let paths = host.library.workspace_paths_for_row(row);
+                        host.off_runtime(move || {
+                            chan_workspace::sidecar_store::refuse_over_unsaved_text(
+                                &paths.editor_sessions,
+                                Some(&paths.drafts),
+                            )
+                        })
+                        .await?
+                        .map_err(Error::Core)?;
+                    }
+                }
                 let runtime = match host.detach_runtime(&selected.prefix, force, named, &held)? {
                     Detached::NotFound => {
                         return Err(Error::Core(ChanError::WorkspaceAlreadyOpen));
@@ -5482,15 +5504,20 @@ impl WorkspaceHost {
     /// `unsaved` deciding the workspace's editor recovery records, text that
     /// may be in no file, which the unregister wipes.
     ///
-    /// The unregister's wipe looks at the row's recovery store under the
-    /// row's writer lock, after the close: a mounted workspace's close
-    /// flushes and closes its sessions first, so a record that close wrote
-    /// for text it could not write is in the store when the wipe looks.
-    /// With [`UnsavedText::Refuse`] a store that holds a record, or a part
-    /// of it that cannot be read, refuses the removal with
-    /// [`ChanError::UnsavedRecoveryText`]: the workspace stays registered,
-    /// closed and recorded off, with its records, which its next open
-    /// loads. [`UnsavedText::Discard`] wipes them with the rest, for a
+    /// With [`UnsavedText::Refuse`] a recovery store that holds a record, or
+    /// a part of it that cannot be read, or drafts that hold text, refuse
+    /// the removal with [`ChanError::UnsavedRecoveryText`], and the removal
+    /// looks twice. A mounted workspace's removal looks once its hold has
+    /// written every record and flushed every session, before it lets the
+    /// workspace go: refused there, the workspace stays mounted, registered
+    /// and on, its writer lock held, its editors thawed. A CLI one release
+    /// behind that hears a refusal goes on to unregister the workspace and
+    /// delete its metadata directory itself once that lock is free, and
+    /// stops while it is held. The unregister's wipe looks again under the
+    /// row's writer lock, after the close, so a record the close wrote for
+    /// text it could not write is seen: refused there, the workspace stays
+    /// registered, closed and recorded off, with its records, which its next
+    /// open loads. [`UnsavedText::Discard`] wipes them with the rest, for a
     /// person who accepts losing that text.
     pub async fn remove_workspace_for_root_with(
         &self,
@@ -20769,6 +20796,60 @@ mod tests {
             (1, 0, Some(true)),
             "(taken, held, held at clear)"
         );
+    }
+
+    /// A removal of a mounted workspace whose editor recovery store holds a
+    /// record, or whose drafts hold text, refuses before it lets the
+    /// workspace go: it stays mounted and registered, its writer lock held,
+    /// its editors thawed. A CLI one release behind, told of a refusal, goes
+    /// on to unregister the workspace and delete its metadata directory
+    /// itself once the writer lock is free, and stops while it is held. A
+    /// removal that discards that text goes ahead.
+    #[tokio::test]
+    async fn a_mounted_removal_refuses_over_recovery_text_before_it_lets_the_workspace_go() {
+        for held in ["record", "draft"] {
+            let (_cfg, root, host, seen) = holding_host(&[]).await;
+            let paths = host
+                .library()
+                .workspace_paths_for(root.path())
+                .expect("registered");
+            let text = if held == "record" {
+                paths.editor_sessions.join("v1/documents/a.md.json")
+            } else {
+                paths.drafts.join("kept/draft.md")
+            };
+            std::fs::create_dir_all(text.parent().unwrap()).unwrap();
+            std::fs::write(&text, b"text in no file").unwrap();
+
+            let removed = host.remove_workspace_for_root(root.path(), false).await;
+            let lock_held = !chan_workspace::lock::is_free(&paths.lock);
+            assert!(
+                matches!(
+                    &removed,
+                    Err(Error::Core(ChanError::UnsavedRecoveryText { .. }))
+                ),
+                "the removal over a {held} answered {removed:?}"
+            );
+            assert_eq!(
+                (
+                    host.is_root_mounted(root.path()),
+                    lock_held,
+                    holds(&seen),
+                    host.library().list_workspaces().len(),
+                    text.is_file()
+                ),
+                (true, true, (1, 0, None), 1, true),
+                "(mounted, writer lock held, (taken, held, held at clear), registered rows, the \
+                 text kept) after the removal refused over a {held}"
+            );
+            assert_eq!(
+                host.remove_workspace_for_root_with(root.path(), false, UnsavedText::Discard)
+                    .await
+                    .expect("the removal that discards"),
+                WorkspaceLifecycleOutcome::Completed
+            );
+            assert!(host.library().list_workspaces().is_empty());
+        }
     }
 
     /// A removal and a turn-off that would refuse over live terminals look at

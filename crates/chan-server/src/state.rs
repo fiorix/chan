@@ -216,6 +216,13 @@ pub struct AppState {
     /// is in flight (`routes::HoldClaim`): one runs at a time, and a close
     /// that comes meanwhile is answered at once.
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
+    /// Set while the tenant owes its cell a workspace: a reset or an import
+    /// let the workspace go and could not reopen it, and the tenant asks for
+    /// it again on a timer (`routes::metadata::owe_a_reopen`). A request
+    /// that finds the cell empty meanwhile is told to retry
+    /// ([`StateAccessError::Reopening`]) rather than that the workspace is
+    /// missing.
+    pub(crate) reopen_owed: std::sync::atomic::AtomicBool,
 }
 
 /// Everything the standalone filesystem surface owns beyond the plain
@@ -276,6 +283,9 @@ pub enum StateAccessError {
     Busy,
     #[error("workspace cell missing outside a reset or import window")]
     Missing,
+    /// The cell is empty and the tenant is asking for its workspace again.
+    #[error("workspace is being reopened")]
+    Reopening,
 }
 
 impl AppState {
@@ -295,7 +305,7 @@ impl AppState {
     pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
         let cell = self.try_workspace_cell()?;
         let Some(cell) = cell.as_ref() else {
-            return Err(StateAccessError::Missing);
+            return Err(self.empty_cell());
         };
         Ok(cell.workspace.clone())
     }
@@ -304,9 +314,19 @@ impl AppState {
     pub fn try_indexer(&self) -> Result<Arc<indexer::Indexer>, StateAccessError> {
         let cell = self.try_workspace_cell()?;
         let Some(cell) = cell.as_ref() else {
-            return Err(StateAccessError::Missing);
+            return Err(self.empty_cell());
         };
         Ok(cell.indexer.clone())
+    }
+
+    /// What an empty cell is: a workspace being reopened while the tenant
+    /// owes it one, else missing.
+    fn empty_cell(&self) -> StateAccessError {
+        if self.reopen_owed.load(std::sync::atomic::Ordering::SeqCst) {
+            StateAccessError::Reopening
+        } else {
+            StateAccessError::Missing
+        }
     }
 }
 
@@ -504,6 +524,7 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+            reopen_owed: std::sync::atomic::AtomicBool::new(false),
             standalone_files: None,
         }
     }

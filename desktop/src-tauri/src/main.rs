@@ -15388,7 +15388,10 @@ mod tests {
 
         /// A forget handed to the desktop that the host refuses once it has
         /// closed the workspace leaves the workspace closed, so the desktop
-        /// no longer counts it among its serves.
+        /// no longer counts it among its serves. A record in the store before
+        /// the forget refuses it before the close; this one reaches the store
+        /// during the removal, past its close and before its wipe, which the
+        /// stall of its unregister holds.
         #[cfg(unix)]
         #[test]
         fn a_handoff_forget_refused_after_its_close_drops_the_serve() {
@@ -15410,16 +15413,26 @@ mod tests {
                 .expect("registered")
                 .editor_sessions
                 .join("v1/documents/a.md.json");
-            std::fs::create_dir_all(record.parent().unwrap()).expect("record dir");
-            std::fs::write(&record, b"recovery record").expect("record");
-
-            let refused = desktop.runtime.block_on(close_workspace_from_handoff(
+            let stall = chan_workspace::paths::root_stall::stall_matching(
+                &stored,
+                &[chan_workspace::paths::root_stall::UNREGISTER_WORKSPACE],
+            );
+            let forget = desktop.runtime.spawn(close_workspace_from_handoff(
                 desktop.app.handle().clone(),
                 Arc::clone(&desktop.state),
                 stored.clone(),
                 true,
                 chan_workspace::UnsavedText::Refuse,
             ));
+            assert!(
+                stall.wait_entered(std::time::Duration::from_secs(10)),
+                "fixture: the forget reached its unregister"
+            );
+            std::fs::create_dir_all(record.parent().unwrap()).expect("record dir");
+            std::fs::write(&record, b"recovery record").expect("record");
+            // The step asks the root more than once: end the stall whole.
+            drop(stall);
+            let refused = desktop.runtime.block_on(forget).expect("the forget's task");
             assert!(
                 matches!(&refused, Err(message) if chan_server::answers_unsaved_text(message)),
                 "the CLI would not read the refusal as one over unsaved text: {refused:?}"
