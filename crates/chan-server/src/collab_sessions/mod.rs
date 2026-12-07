@@ -114,8 +114,9 @@ pub(crate) enum RecoveryNotice {
 /// A recovery notice as a registry keeps it. A conflict's notice lasts while
 /// the session at its path holds the conflict it was loaded in, whose
 /// baseline does not move until the conflict is resolved: a session that is
-/// resolved, turns clean or is removed ends it. An unusable record's lasts
-/// while its file is there.
+/// resolved, turns clean or is removed ends it. A draft's lasts while that
+/// draft is at its name, and an unusable record's while its file is there,
+/// which a look on the disk tells ([`RecoveryNotice::is_gone`]).
 #[derive(Clone, Debug)]
 pub(crate) struct KeptNotice {
     pub(crate) notice: RecoveryNotice,
@@ -132,19 +133,37 @@ impl KeptNotice {
         }
     }
 
-    /// Whether the notice still holds, given `conflict_now`: the baseline of
-    /// the conflict the session at a path holds now, if it holds one.
+    /// Whether the notice still holds by what the registry knows, given
+    /// `conflict_now`: the baseline of the conflict the session at a path
+    /// holds now, if it holds one. A draft's and an unusable record's hold
+    /// here; the disk tells when they end.
     pub(crate) fn holds(&self, conflict_now: impl Fn(&str) -> Option<u64>) -> bool {
         match (&self.notice, self.conflict_baseline) {
             (RecoveryNotice::Conflict { path }, Some(baseline)) => {
                 conflict_now(path) == Some(baseline)
             }
-            (RecoveryNotice::Unusable { record, .. }, _) => {
-                std::fs::symlink_metadata(record).is_ok()
-            }
             _ => true,
         }
     }
+}
+
+/// Of `listed`, the notices a registry keeps in `kept`, those whose draft or
+/// set-aside record is still there, as the disk of `workspace` tells; those
+/// known gone are dropped from `kept` too. Blocking.
+pub(crate) fn notices_still_there(
+    kept: &std::sync::Mutex<Vec<KeptNotice>>,
+    listed: Vec<RecoveryNotice>,
+    workspace: &chan_workspace::Workspace,
+) -> Vec<RecoveryNotice> {
+    let (gone, there): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|notice| notice.is_gone(workspace));
+    if !gone.is_empty() {
+        kept.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|kept| !gone.contains(&kept.notice));
+    }
+    there
 }
 
 /// Add the notices of an open to those `kept`: one that tells what a kept
@@ -159,6 +178,29 @@ pub(crate) fn keep_notices(kept: &mut Vec<KeptNotice>, fresh: Vec<KeptNotice>) {
 }
 
 impl RecoveryNotice {
+    /// Whether what the notice tells of is known gone from the disk of
+    /// `workspace`: a draft no longer at its name, or a draft of another
+    /// lifetime there; a set-aside record no longer at its place. What cannot
+    /// be looked at (a folder that cannot be searched, a store that does not
+    /// answer) is not known gone, and its notice stays. A conflict's notice
+    /// is never ended here. Blocking.
+    pub(crate) fn is_gone(&self, workspace: &chan_workspace::Workspace) -> bool {
+        match self {
+            Self::Conflict { .. } => false,
+            Self::Draft {
+                draft, draft_id, ..
+            } => match workspace.draft_id(draft) {
+                Ok(id) => id != *draft_id,
+                Err(chan_workspace::ChanError::NotFound(_)) => true,
+                Err(_) => false,
+            },
+            Self::Unusable { record, .. } => matches!(
+                std::fs::symlink_metadata(record),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+        }
+    }
+
     /// Whether `other` tells of what this notice does: the same set-aside
     /// file, or the same thing in the same words.
     fn tells_of(&self, other: &Self) -> bool {

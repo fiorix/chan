@@ -136,7 +136,7 @@ fn workspace_info(
         preferences: preferences_view(state).map_err(|e| e.to_string())?,
         warnings: workspace_warnings(workspace)
             .into_iter()
-            .chain(recovery_warnings(state))
+            .chain(recovery_warnings(state, workspace))
             .collect(),
     })
 }
@@ -148,13 +148,18 @@ fn workspace_info(
 /// `recovered_draft`, naming the draft as its source), or that is in a
 /// record this reader cannot use, set aside in the chan home (kind
 /// `unusable_recovery`, its message naming that file and why). A client
-/// that knows none of these kinds shows them as any other warning.
-pub(crate) fn recovery_warnings(state: &AppState) -> Vec<WorkspaceWarning> {
+/// that knows none of these kinds shows them as any other warning. A
+/// warning lasts while what it tells of is there: a draft the person deleted
+/// warns no more. Blocking: it looks at the disk of `workspace`.
+pub(crate) fn recovery_warnings(
+    state: &AppState,
+    workspace: &chan_workspace::Workspace,
+) -> Vec<WorkspaceWarning> {
     state
         .doc_sessions
-        .recovery_notices()
+        .recovery_notices_on_disk(workspace)
         .into_iter()
-        .chain(state.scene_sessions.recovery_notices())
+        .chain(state.scene_sessions.recovery_notices_on_disk(workspace))
         .map(|notice| match notice {
             RecoveryNotice::Conflict { path } => WorkspaceWarning {
                 kind: "recovered_conflict",
@@ -259,7 +264,7 @@ mod tests {
 
     /// The warnings a page reads from `GET /api/workspace` include what the
     /// open-time loads of both registries recovered as a conflict or a
-    /// draft.
+    /// draft, while each draft is there.
     #[tokio::test]
     async fn recoveries_that_became_a_conflict_or_a_draft_are_warnings() {
         use tower::ServiceExt;
@@ -268,6 +273,11 @@ mod tests {
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
+        for name in ["recovered-gone-b.md", "recovered-gone-c"] {
+            workspace.create_draft(name, "draft.md", "kept").unwrap();
+        }
+        let id_b = workspace.draft_id("recovered-gone-b.md").unwrap();
+        let id_c = workspace.draft_id("recovered-gone-c").unwrap();
         let state = std::sync::Arc::new(crate::state::test_support::workspace_app_state(
             lib,
             root.path().to_path_buf(),
@@ -283,14 +293,14 @@ mod tests {
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/b.md".into(),
                 draft: "recovered-gone-b.md".into(),
-                draft_id: "id-1".into(),
+                draft_id: id_b,
             });
         state
             .scene_sessions
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/c.excalidraw".into(),
                 draft: "recovered-gone-c".into(),
-                draft_id: "id-2".into(),
+                draft_id: id_c,
             });
         let response = crate::router(state.clone())
             .oneshot(
@@ -343,7 +353,7 @@ mod tests {
             ],
             "{info}"
         );
-        let warnings = recovery_warnings(&state);
+        let warnings = recovery_warnings(&state, &state.try_workspace().unwrap());
         assert!(warnings[1].message.contains("gone/b.md"));
     }
 
@@ -428,5 +438,90 @@ mod tests {
         assert_eq!(warnings[0].path, canonical_sidecar.to_string_lossy());
         assert!(warnings[0].message.contains("draft store unavailable"));
         assert!(warnings[0].source.is_none());
+    }
+
+    /// A recovery warning lasts while what it tells of is there: a recovered
+    /// draft's warning ends once the draft is gone, and a set-aside copy that
+    /// cannot be looked at, as under a folder that cannot be searched, keeps
+    /// its warning, since it is not known gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovered_drafts_warning_ends_with_its_draft() {
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt;
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        workspace
+            .create_draft("recovered-a.md", "a.md", "kept text")
+            .unwrap();
+        let draft_id = workspace.draft_id("recovered-a.md").unwrap();
+        let drafts = workspace.drafts_dir().to_path_buf();
+        let state = std::sync::Arc::new(crate::state::test_support::workspace_app_state(
+            lib,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        state
+            .doc_sessions
+            .test_note_recovery(RecoveryNotice::Draft {
+                path: "a.md".into(),
+                draft: "recovered-a.md".into(),
+                draft_id,
+            });
+        let sealed = cfg.path().join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::write(sealed.join("b.md.json"), "{}").unwrap();
+        state
+            .doc_sessions
+            .test_note_recovery(RecoveryNotice::Unusable {
+                path: "b.md".into(),
+                record: sealed.join("b.md.json").to_string_lossy().into_owned(),
+                reason: "not a record".into(),
+            });
+        let warned = || {
+            let state = state.clone();
+            async move {
+                let response = crate::router(state)
+                    .oneshot(
+                        axum::http::Request::get("/api/workspace")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                info["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|warning| {
+                        (
+                            warning["kind"].as_str().unwrap().to_string(),
+                            warning["path"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let with_the_draft = warned().await;
+        std::fs::remove_dir_all(drafts.join("recovered-a.md")).unwrap();
+        let without_it = warned().await;
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let both = vec![
+            ("recovered_draft".to_string(), "a.md".to_string()),
+            ("unusable_recovery".to_string(), "b.md".to_string()),
+        ];
+        assert_eq!(
+            (with_the_draft, without_it),
+            (both.clone(), both[1..].to_vec()),
+            "(the warnings with the draft there, once it is gone)"
+        );
     }
 }

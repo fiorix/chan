@@ -1970,6 +1970,17 @@ impl SceneRegistry {
         kept.iter().map(|kept| kept.notice.clone()).collect()
     }
 
+    /// [`Self::recovery_notices`], after a look on the disk of `workspace`
+    /// at what each tells of: a notice whose draft or set-aside record is
+    /// gone ends. Blocking.
+    pub(crate) fn recovery_notices_on_disk(&self, workspace: &Workspace) -> Vec<RecoveryNotice> {
+        crate::collab_sessions::notices_still_there(
+            &self.notices,
+            self.recovery_notices(),
+            workspace,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn test_note_recovery(&self, notice: RecoveryNotice) {
         self.notices

@@ -3148,6 +3148,17 @@ impl DocRegistry {
         kept.iter().map(|kept| kept.notice.clone()).collect()
     }
 
+    /// [`Self::recovery_notices`], after a look on the disk of `workspace`
+    /// at what each tells of: a notice whose draft or set-aside record is
+    /// gone ends. Blocking.
+    pub(crate) fn recovery_notices_on_disk(&self, workspace: &Workspace) -> Vec<RecoveryNotice> {
+        crate::collab_sessions::notices_still_there(
+            &self.notices,
+            self.recovery_notices(),
+            workspace,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn test_note_recovery(&self, notice: RecoveryNotice) {
         self.notices
@@ -10434,11 +10445,16 @@ mod tests {
             (path.as_str(), std::path::Path::new(record)),
             ("corrupt.md", aside.as_path())
         );
-        // A later open tells of it again, and no more once it is removed.
+        // A later open tells of it again, and a look at the disk no more once
+        // it is removed.
         let restarted = Arc::new(DocRegistry::new());
         load_on_blocking(&restarted, &fx.workspace).await;
-        assert_eq!(restarted.recovery_notices(), notices);
+        assert_eq!(restarted.recovery_notices_on_disk(&fx.workspace), notices);
         std::fs::remove_file(&aside).unwrap();
+        assert_eq!(
+            restarted.recovery_notices_on_disk(&fx.workspace),
+            Vec::new()
+        );
         assert_eq!(restarted.recovery_notices(), Vec::new());
     }
 

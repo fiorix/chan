@@ -21,7 +21,7 @@ use crate::collab_sessions::RecoveryNotice;
 use crate::doc_sessions::recovery::Unsettled;
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
-use crate::state::AppState;
+use crate::state::{AppState, WorkspaceCell};
 
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
@@ -306,7 +306,7 @@ async fn perform_reset_with(
         install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
-        let drafts = kept_drafts(state, &unwritten.paths);
+        let drafts = kept_drafts(state, cell_guard.as_ref(), &unwritten.paths).await;
         return Err(ResetError::Unwritten(unwritten, drafts));
     }
     // Drop our reference, then wait for the workspace's last owner to let it
@@ -378,7 +378,7 @@ async fn perform_reset_with(
         // answer: a reset that was done answers success over the workspace
         // it reopened.
         (Err(error), _) if releasing && lock_still_held(&error) => Err(ResetError::Busy),
-        (Err(error), _) => Err(refused_at_wipe(state, error)),
+        (Err(error), _) => Err(refused_at_wipe(state, cell_guard.as_ref(), error).await),
         (Ok(_), Some(error)) => Err(ResetError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
@@ -387,7 +387,11 @@ async fn perform_reset_with(
 /// The error of a reset chan-workspace refused. A refusal of the guard at
 /// the wipe names, as the scan's refusal does, the drafts the reopen that
 /// followed it keeps the text of a refused record whose file is gone in.
-fn refused_at_wipe(state: &AppState, error: chan_workspace::ChanError) -> ResetError {
+async fn refused_at_wipe(
+    state: &Arc<AppState>,
+    cell: Option<&WorkspaceCell>,
+    error: chan_workspace::ChanError,
+) -> ResetError {
     let paths = match &error {
         chan_workspace::ChanError::UnsavedRecoveryText {
             records,
@@ -396,18 +400,39 @@ fn refused_at_wipe(state: &AppState, error: chan_workspace::ChanError) -> ResetE
         } => crate::doc_sessions::recovery::held_paths(records, unreadable),
         _ => return ResetError::Core(error),
     };
-    let drafts = kept_drafts(state, &paths);
+    let drafts = kept_drafts(state, cell, &paths).await;
     ResetError::Held(Box::new(error), drafts)
 }
 
 /// The drafts the registries' notices say hold the text of `paths`, whose
-/// files are gone, documents and drawings.
-fn kept_drafts(state: &AppState, paths: &[String]) -> Vec<KeptDraft> {
-    state
-        .doc_sessions
-        .recovery_notices()
+/// files are gone, documents and drawings: those still at their names in the
+/// workspace `cell` holds, looked at on the pool, or every one the notices
+/// name where no cell is there to look in or the look failed.
+async fn kept_drafts(
+    state: &Arc<AppState>,
+    cell: Option<&WorkspaceCell>,
+    paths: &[String],
+) -> Vec<KeptDraft> {
+    let looked = match cell {
+        Some(cell) => {
+            let (state, workspace) = (Arc::clone(state), Arc::clone(&cell.workspace));
+            super::run_blocking("look at recovered drafts", move || {
+                let mut notices = state.doc_sessions.recovery_notices_on_disk(&workspace);
+                notices.extend(state.scene_sessions.recovery_notices_on_disk(&workspace));
+                notices
+            })
+            .await
+            .ok()
+        }
+        None => None,
+    };
+    let notices = looked.unwrap_or_else(|| {
+        let mut notices = state.doc_sessions.recovery_notices();
+        notices.extend(state.scene_sessions.recovery_notices());
+        notices
+    });
+    notices
         .into_iter()
-        .chain(state.scene_sessions.recovery_notices())
         .filter_map(|notice| match notice {
             RecoveryNotice::Draft { path, draft, .. } if paths.contains(&path) => {
                 Some(KeptDraft { path, draft })
@@ -3012,7 +3037,8 @@ mod tests {
             sentence.contains(place.to_str().unwrap()) && sentence.contains("remove"),
             "{sentence}"
         );
-        let warnings: Vec<_> = super::super::workspace::recovery_warnings(&state)
+        let workspace = state.try_workspace().unwrap();
+        let warnings: Vec<_> = super::super::workspace::recovery_warnings(&state, &workspace)
             .into_iter()
             .map(|warning| (warning.kind, warning.path))
             .collect();
