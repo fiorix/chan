@@ -286,8 +286,13 @@ class Authority {
     this.flush();
     for (const socket of this.attachments) await socket.drain();
     // The answer waits for the forced flush, and 200 means the bytes are in
-    // the file: a flush that failed answers 503 with the text kept.
-    if (this.unflushed()) throw new ApiError(503, "doc session accepted the write but the disk flush failed; retry");
+    // the file: a flush that failed answers 503 with the text kept, naming
+    // the version the session holds it at.
+    if (this.unflushed()) {
+      throw new ApiError(503, "doc session accepted the write but the disk flush failed; retry", {
+        error: "doc session accepted the write but the disk flush failed; retry", code: "write_unflushed",
+        authority_version: this.version, ...(own === null ? {} : { authority_epoch: own }) });
+    }
     return { mtime: Number(this.mtimeNs) / 1e9, mtime_ns: this.mtimeNs, authority_version: this.version,
       authority_epoch: own, disk_conflicted: this.conflicted };
   }
@@ -8857,6 +8862,29 @@ describe("what a session's attach answer says again after it", () => {
         ? ["hello", "updates", "conflict", "flush", "removed"]
         : ["hello", "snapshot", "removed"],
       missing: true, mark: true, tab: "helloY", unsaved: true,
+    });
+  });
+});
+
+describe("a write the session took and could not flush", () => {
+  test("a tab with no session saves into a session whose flush fails, then saves again once the disk takes writes: the 503 names the version the session holds the sent text at, so the next save lands and is not met as the tab's own conflict", async () => {
+    const f = await setup();
+    // The page's session for the writer ends; the server's goes on, for the
+    // observer.
+    releaseDocSession("writer", { immediate: true });
+    f.authority.failing = "No space left on device";
+    writer().content = "helloY";
+    const first = await saveTab(writer()).then(() => "saved", (e: Error) => e.message);
+    const after = { saved: writer().saved, version: writer().authorityVersion ?? null, mark: writer().unresolvedLiveSave === true,
+      unsaved: isDirty(writer()) };
+    f.authority.failing = null;
+    writer().content = "helloYZ";
+    const second = await saveTab(writer()).then(() => "saved", (e: Error) => e.message);
+    expect({ first, after, second, dialog: conflictDialog.open, server: f.authority.text.toString(), disk: f.authority.disk,
+      writes, unsaved: isDirty(writer()), mark: writer().unresolvedLiveSave === true }).toEqual({
+      first: "doc session accepted the write but the disk flush failed; retry",
+      after: { saved: "helloY", version: 1, mark: true, unsaved: true }, second: "saved",
+      dialog: false, server: "helloYZ", disk: "helloYZ", writes: ["helloY", "helloYZ"], unsaved: false, mark: false,
     });
   });
 });

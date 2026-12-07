@@ -7828,6 +7828,21 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       });
       return null;
     }
+    // A live session took the write and could not write the file (503
+    // write_unflushed): it holds the sent text at the version it names. The
+    // tab names that text and version as its base, so its next save does not
+    // meet its own write as the conflict, and stays marked unsaved, as the
+    // file lacks the text. The save still failed, which the caller says.
+    if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
+      const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
+      const current = liveFileTabById(t.id) ?? live;
+      if (current.path === path && typeof data?.authority_version === "number") {
+        current.saved = content;
+        current.authorityVersion = data.authority_version;
+        current.authorityEpoch = data.authority_epoch ?? null;
+        current.unresolvedLiveSave = true;
+      }
+    }
     // The draft is gone: the tab holds the only copy of what was typed, and
     // says so the way a tab whose file vanished does.
     if (e instanceof DraftGoneError) markFileMissing(liveFileTabById(t.id) ?? live);
