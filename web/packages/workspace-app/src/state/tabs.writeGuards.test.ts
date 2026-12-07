@@ -130,6 +130,12 @@ let epochs: (string | null)[] = [];
 /// What every delete asks of the file (`if_empty`), in order (null where it
 /// asks nothing).
 let deletes: (string | null)[] = [];
+/// Another program writes `fill` into the empty file the next delete has
+/// moved aside, and puts `taker` at its name meanwhile.
+let whileAside: { fill: string; taker: ServedFile } | null = null;
+/// The file a delete kept beside its name, at `BESIDE`, where it kept one.
+let beside: ServedFile | null = null;
+const BESIDE = "notes/a copy.md";
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -326,13 +332,27 @@ function serve(): void {
     if (init?.method === "DELETE") {
       // The files route's delete. One that asks for an empty file removes a
       // regular file of size 0 only, keeps any other (409 file_not_empty),
-      // and finds a missing one gone (404). A server one release behind
-      // reads no such ask and deletes the file whatever it holds.
+      // and finds a missing one gone (404). It judges the file after moving
+      // it aside, so one filled meanwhile goes back to its name, or, where
+      // another file took the name, is kept beside it under the first free
+      // `<stem> copy<ext>` name, which the refusal names (`kept_as`). A
+      // server one release behind reads no such ask and deletes the file
+      // whatever it holds.
       const ifEmpty = url.searchParams.get("if_empty");
       deletes.push(ifEmpty);
       if (file === null) return json(404, { error: `io error: not found: ${PATH}` });
       if (ifEmpty !== null && server !== "older" && file.text !== "") {
         return json(409, { error: "the file is not empty, so it was kept", code: "file_not_empty" });
+      }
+      if (ifEmpty !== null && server !== "older" && whileAside !== null) {
+        beside = { text: whileAside.fill, token: String(Number(file.token) + 1) };
+        file = whileAside.taker;
+        whileAside = null;
+        return json(409, {
+          error: `the file is not empty, so it was kept, as ${BESIDE}: another file took its name`,
+          code: "file_not_empty",
+          kept_as: BESIDE,
+        });
       }
       file = null;
       return new Response(null, { status: 204 });
@@ -406,6 +426,8 @@ beforeEach(() => {
   versions = [];
   epochs = [];
   deletes = [];
+  whileAside = null;
+  beside = null;
   window.history.replaceState(null, "", "/?t=token&w=w-ws");
   vi.stubGlobal("crypto", webcrypto);
   serve();
@@ -1665,6 +1687,18 @@ describe("the close's discard of an empty file", () => {
     await closeTab("pane-test", TAB);
     expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, notes })
       .toEqual({ deletes: ["1"], file: "theirs", open: false, notes: ["Closed a.md without deleting the file: it is not empty"] });
+  });
+
+  test("a tab that read an empty file is closed while another program fills the file the delete moved aside and puts another file at its name: the filled file is kept beside that name, the tab closes and the status line names the path it is kept at", async () => {
+    file = { text: "", token: "100" };
+    await loadedTab();
+    whileAside = { fill: "theirs", taker: { text: "another", token: "200" } };
+    await closeTab("pane-test", TAB);
+    expect({ deletes, file: file?.text ?? null, beside: beside?.text ?? null, open: readTab(TAB) !== undefined, notes })
+      .toEqual({
+        deletes: ["1"], file: "another", beside: "theirs", open: false,
+        notes: [`Closed a.md without deleting the file: it is not empty, and another file took its name, so it is kept as ${BESIDE}`],
+      });
   });
 
   test("a tab that read an empty file still empty is closed: the delete asks for an empty file and removes it", async () => {

@@ -4954,7 +4954,16 @@ async function discardEmptyFileOnClose(tab: FileTab): Promise<EmptyFileDiscard> 
     await api.remove(tab.path, { ifEmpty: true });
   } catch (e) {
     if (e instanceof ApiError && e.status === 409 && apiErrorCode(e) === "file_not_empty") {
-      notify(`Closed ${name} without deleting the file: it is not empty`);
+      // The route judges the file after moving it aside, so a file filled
+      // meanwhile whose name another file took is kept beside that name,
+      // at the root-relative path the refusal names: the tab's path now
+      // holds the other file, and the line says where this one went.
+      const data = e.data as { kept_as?: string | null } | null;
+      notify(
+        typeof data?.kept_as === "string"
+          ? `Closed ${name} without deleting the file: it is not empty, and another file took its name, so it is kept as ${data.kept_as}`
+          : `Closed ${name} without deleting the file: it is not empty`,
+      );
       return "kept";
     }
     // A file already gone is as discarded.
