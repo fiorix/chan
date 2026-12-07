@@ -158,10 +158,14 @@ function elem(id: string, version = 1, extra: Record<string, unknown> = {}): Wir
   };
 }
 
+/// A snapshot as chan-server sends it (`ServerFrame::Snapshot` in
+/// routes/scene.rs), which always says whether the authority holds a disk
+/// conflict.
 function snap(
   elements: WireElement[] = [],
   extra: Partial<{
     dirty: boolean;
+    conflicted: boolean;
     mtime_ns: string | null;
     cursors: unknown[];
     appState: WireAppState;
@@ -176,6 +180,7 @@ function snap(
     appState: {},
     files: {},
     dirty: false,
+    conflicted: false,
     mtime_ns: MTIME,
     cursors: [],
     ...extra,
@@ -1304,7 +1309,7 @@ describe("lifecycle", () => {
     session.bindCanvas(binding);
     sock.open();
     // The authority holds a disk conflict: another program deleted the file.
-    sock.frame({ ...snap([]), conflicted: true });
+    sock.frame(snap([], { conflicted: true }));
     // The reload finds the file gone and says so to every attachment, then
     // the route reads the file another program put at the path since, which
     // no session holds: its own time, and no session's version.
@@ -1323,6 +1328,45 @@ describe("lifecycle", () => {
       conflicted: tab!.diskConflicted ?? false, session: sceneSessionFor(tab!.id) === undefined,
       detached: sock.closedByClient }).toEqual({
       missing: false, content: RECREATED, mtimeNs: "3000000000", conflicted: false, session: true, detached: true,
+    });
+  });
+});
+
+describe("a snapshot's word of a disk conflict", () => {
+  /// A session for `tab` with a canvas bound and its socket open, waiting
+  /// for its first snapshot.
+  function opened(tab: FileTab): FakeSocket {
+    const session = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    sock.open();
+    return sock;
+  }
+
+  test("an attach answered by an authority that holds a conflict marks the tab conflicted, so its question shows at once", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const sock = opened(tab!);
+    const before = tab!.diskConflicted ?? false;
+    sock.frame(snap([], { conflicted: true }));
+
+    expect({ before, after: tab!.diskConflicted ?? false, state: tab!.doc?.state }).toEqual({
+      before: false, after: true, state: "attached",
+    });
+  });
+
+  test("the snapshot the authority sends every attachment once a peer's Overwrite resolved the conflict clears the mark the tab's read left", () => {
+    // The read said the session holds a conflict, and so does the attach.
+    const [tab] = installTabs([sceneTab({ diskConflicted: true })]);
+    const sock = opened(tab!);
+    sock.frame(snap([], { conflicted: true }));
+    const atAttach = tab!.diskConflicted ?? false;
+    // Another window's Overwrite wrote the authority's scene over the disk.
+    sock.frame(snap([], { mtime_ns: "2000000000" }));
+
+    expect({ atAttach, resolved: tab!.diskConflicted ?? false, mtimeNs: tab!.savedMtimeNs ?? null }).toEqual({
+      atAttach: true, resolved: false, mtimeNs: "2000000000",
     });
   });
 });

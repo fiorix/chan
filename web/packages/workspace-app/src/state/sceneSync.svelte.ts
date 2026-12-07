@@ -1347,6 +1347,12 @@ export class SceneSession {
     // A conflicted authority's token and size are those of its last flush,
     // not of the disk the conflict found.
     if (!f.conflicted) noteSavedStat(this.path, f.mtime_ns, f.size);
+    // Every snapshot says whether the authority holds a disk conflict, a
+    // socket's first and the one the authority sends every attachment once
+    // an Overwrite of the disk resolved it alike. The tab's conflict mark,
+    // which the conflict's question and the resolve route key on, follows it
+    // either way, over what a read or an earlier snapshot left.
+    this.tab.diskConflicted = f.conflicted === true;
     this.cursors.clear();
     for (const c of f.cursors) {
       this.cursors.set(c.id, { w: c.w, x: c.x, y: c.y, tool: c.tool, selected: c.selected });
