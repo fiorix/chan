@@ -1589,6 +1589,20 @@ describe("recovering unsaved work from an earlier page load", () => {
     );
   });
 
+  test("a write queued just before a load began is not cancelled when the tab unmounts while the load reads", async () => {
+    const tab = seat(fileTab());
+    await render(tab);
+    tab.content = "# Plan\n\nUnsaved edit.\n";
+    await settle(2);
+    // A Reload starts inside the write's debounce: the load reads into its
+    // own buffer and the tab's text stays the only copy of the edit.
+    tab.loading = true;
+    await settle(2);
+    unmount(mounted.pop()!);
+    flushPendingBufferWrites();
+    expect(readEditorBuffer("notes/plan.md")?.content).toBe("# Plan\n\nUnsaved edit.\n");
+  });
+
   // When the earlier page load stamped its buffer, and the mtime of a file
   // written a minute after that.
   const STAMPED_MS = 1_700_000_000_000;

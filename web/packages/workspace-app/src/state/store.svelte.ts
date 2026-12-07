@@ -191,6 +191,7 @@ import {
   followPromotedDraft,
   hasWorkspaceDraftTab,
   refreshTabFromDisk,
+  type LoadEnd,
   rekeyTabsForRename,
   setTerminalBroadcastBySession,
   tabsForPath,
@@ -2188,14 +2189,29 @@ async function raiseDesktopReplacePicker(targetPath: string): Promise<void> {
     );
     if (uploaded.length === 0) return;
     await refreshTreeForPath(targetPath);
-    for (const tab of tabsForPath(targetPath)) {
-      await refreshTabFromDisk(tab.tabId);
-    }
+    const ends = await refreshReplacedTabs(targetPath);
     revealAndSelect(targetPath, selection);
-    setTransientStatus(`Replaced '${targetPath}'`);
+    setTransientStatus(replacedStatus(targetPath, ends));
   } catch (err) {
     reportDesktopUploadError(err);
   }
+}
+
+/// Reload every clean tab open on a replaced file, one after another, and
+/// answer how each load ended.
+async function refreshReplacedTabs(targetPath: string): Promise<(LoadEnd | null)[]> {
+  const ends: (LoadEnd | null)[] = [];
+  for (const tab of tabsForPath(targetPath)) ends.push(await refreshTabFromDisk(tab.tabId));
+  return ends;
+}
+
+/// What a replace says once its open tabs reloaded: a tab whose reload took
+/// nothing keeps the text it had, which the line says over the replace.
+function replacedStatus(targetPath: string, ends: readonly (LoadEnd | null)[], how = ""): string {
+  const replaced = `Replaced '${targetPath}'${how}`;
+  return ends.some((end) => end === "failed" || end === "missing" || end === "edited")
+    ? `${replaced}; reloading its open tab failed, and the tab keeps the text it had`
+    : replaced;
 }
 
 /// A desktop upload's cancel reads as a browser upload's: the transient
@@ -7331,23 +7347,19 @@ export const fileOps = {
         },
       });
       await refreshTreeForPath(targetPath);
-      for (const tab of tabsForPath(targetPath)) {
-        await refreshTabFromDisk(tab.tabId);
-      }
+      const ends = await refreshReplacedTabs(targetPath);
       finishTransfer(xferId);
       revealAndSelect(targetPath, selection);
-      setTransientStatus(`Replaced '${targetPath}'`);
+      setTransientStatus(replacedStatus(targetPath, ends));
     } catch (e) {
       if ((e as Error).name === "AbortError") {
         cancelTransfer(xferId);
         setTransientStatus("Upload cancelled");
         whenCancelLost(e, async () => {
           await refreshTreeForPath(targetPath);
-          for (const tab of tabsForPath(targetPath)) {
-            await refreshTabFromDisk(tab.tabId);
-          }
+          const ends = await refreshReplacedTabs(targetPath);
           transferFinishedBeforeCancel(xferId, targetPath.split("/").pop() || targetPath, true);
-          setTransientStatus(`Replaced '${targetPath}': it finished before the cancel`);
+          setTransientStatus(replacedStatus(targetPath, ends, ": it finished before the cancel"));
         });
       } else {
         failTransfer(xferId, (e as Error).message);

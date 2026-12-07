@@ -16,8 +16,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   attemptInPlaceReopen,
+  beginMissingFileReopen,
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
+  closeTab,
   commitPaneMode,
   conflictDialog,
   dismissConflict,
@@ -31,6 +33,7 @@ import {
   type LeafNode,
 } from "./tabs.svelte";
 import { setNotifyHandler } from "./notify.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 const TAB = "staged-tab";
@@ -186,6 +189,8 @@ beforeEach(() => {
 
 afterEach(() => {
   held?.close();
+  if (confirmState.open) resolveConfirm(false);
+  vi.useRealTimers();
   cancelPaneMode();
   dismissConflict();
   clearRecentlyClosedTabsForTest();
@@ -423,6 +428,227 @@ describe("a Reload during Hybrid Nav", () => {
       progress: undefined,
       content: "old",
       saved: "old",
+    });
+  });
+});
+
+describe("a read that stalls", () => {
+  // The page's bound on a read that receives nothing.
+  const STALL_MS = 30_000;
+
+  test("after its meta and a chunk, nothing more for the bound: the read fails as a failed read, the tab keeps its text, and the status says why", async () => {
+    vi.useFakeTimers();
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await vi.advanceTimersByTimeAsync(0);
+    held!.meta(file!);
+    held!.chunk("par", 3);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(STALL_MS - 1);
+    const before = readTab(TAB)!.loading;
+    await vi.advanceTimersByTimeAsync(1);
+    const after = what(readTab(TAB)!);
+    held!.close();
+    await reloading;
+
+    expect({ before, after, notes }).toEqual({
+      before: true,
+      after: KEPT,
+      notes: ["Reload of notes/a.md failed: the server sent nothing for 30 s. The tab keeps the text it had."],
+    });
+  });
+});
+
+describe("a close while a load reads", () => {
+  test("over a tab that holds unsaved text asks as it does for a dirty tab, and keeping the tab keeps its text", async () => {
+    resetLayout([heldTab()]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    await settle();
+    const closing = closeTab("pane-test", TAB);
+    await settle();
+    const asked = { open: confirmState.open, title: confirmState.title, message: confirmState.message };
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+    const stays = readTab(TAB) !== undefined;
+    held!.drop();
+    await reloading;
+
+    expect({ asked, stays, content: readTab(TAB)?.content ?? null }).toEqual({
+      asked: {
+        open: true,
+        title: "Close without saving?",
+        message: "a.md was not saved because it is still loading from disk. Its changes will be lost.",
+      },
+      stays: true,
+      content: "important",
+    });
+  });
+
+  // A guard: a tab that holds nothing unsaved loses nothing at its close.
+  test.each([
+    ["a first open", { content: "", saved: "", savedMtime: null, savedMtimeNs: null, unresolvedLiveSave: false, saveError: null }],
+    ["a clean tab", { content: "old", saved: "old", unresolvedLiveSave: false, saveError: null }],
+  ] as const)("over %s closes with nothing asked", async (_what, over) => {
+    resetLayout([heldTab(over)]);
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    await closeTab("pane-test", TAB);
+    const asked = confirmState.open;
+    held!.close();
+    await reloading;
+
+    expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: false, open: false });
+  });
+});
+
+describe("text typed into Hybrid Nav's shown copy while a load reads", () => {
+  function shownCopy(): FileTab {
+    const node = paneMode.draft!.nodes["pane-test"] as LeafNode;
+    return node.tabs.find((t) => t.id === TAB) as FileTab;
+  }
+  const CLEAN = { content: "important", saved: "important", unresolvedLiveSave: false, saveError: null, externalChange: false };
+
+  test("committed before the read completes: the install keeps the typed text on the base it descends from, raises the changed-on-disk banner and says so", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    held!.meta(file!);
+    held!.chunk("the", 3);
+    await settle();
+    shownCopy().content = "important plus mine";
+    commitPaneMode();
+    held!.finish(file!, 3);
+    await reloading;
+
+    const t = readTab(TAB)!;
+    expect({ ...what(t), banner: t.externalChange, notes }).toEqual({
+      content: "important plus mine",
+      saved: "important",
+      token: "100",
+      mark: false,
+      line: null,
+      loading: false,
+      error: null,
+      missing: null,
+      banner: true,
+      notes: ["Reload of notes/a.md was not applied: the tab was edited while it read. The tab keeps its text."],
+    });
+  });
+
+  // A guard: the commit after the install keeps the typing the same way.
+  test("committed after the read completes: the commit keeps the typed text on the base it descends from and raises the banner", async () => {
+    resetLayout([heldTab(CLEAN)]);
+    enterPaneMode();
+    nextRead = "hold";
+    const reloading = reloadTabFromDisk(TAB);
+    await settle();
+    shownCopy().content = "important plus mine";
+    held!.meta(file!);
+    held!.finish(file!, 0);
+    await reloading;
+    commitPaneMode();
+
+    const t = readTab(TAB)!;
+    expect({ content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, loading: t.loading, banner: t.externalChange }).toEqual({
+      content: "important plus mine",
+      saved: "important",
+      token: "100",
+      loading: false,
+      banner: true,
+    });
+  });
+});
+
+describe("a tab that holds any part of a buffer keeps it when its Reload fails", () => {
+  const NOTHING = { content: "", saved: "", savedMtime: null, savedMtimeNs: null, unresolvedLiveSave: false, saveError: null,
+    externalChange: false };
+  test.each([
+    ["text", { content: "typed" }],
+    ["a saved text", { saved: "typed" }],
+    ["a file time", { savedMtimeNs: "100" }],
+    ["a file time in seconds", { savedMtime: 1 }],
+    ["a version", { authorityVersion: 3 }],
+    ["the unsaved mark", { unresolvedLiveSave: true }],
+    ["a missing state", { fileMissing: { path: PATH, fragment: null } }],
+    ["a load's text, empty", { openedEmpty: true }],
+  ] as const)("holding only %s: the editor stays and the status says the reload failed", async (_what, over) => {
+    resetLayout([heldTab({ ...NOTHING, ...over })]);
+    nextRead = { status: 500, error: "read failed" };
+    await reloadTabFromDisk(TAB);
+
+    const t = readTab(TAB)!;
+    expect({ error: t.error, loading: t.loading, notes }).toEqual({
+      error: null,
+      loading: false,
+      notes: ["Reload of notes/a.md failed: read failed. The tab keeps the text it had."],
+    });
+  });
+});
+
+describe("a missing file's re-open by a pick", () => {
+  const MOVED = "moved/a.md";
+  function missing(): FileTab {
+    return heldTab({
+      content: "important",
+      saved: "important",
+      savedMtime: null,
+      savedMtimeNs: null,
+      unresolvedLiveSave: false,
+      saveError: null,
+      externalChange: false,
+      fileMissing: { path: PATH, fragment: "important" },
+    });
+  }
+
+  test.each([
+    ["fails", { status: 500, error: "read failed" }],
+    ["finds the picked file gone too", { status: 404, error: `not found: ${MOVED}` }],
+  ] as const)("whose read %s keeps the tab's text, path and missing state", async (_what, answer) => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    nextRead = answer;
+    await openInPane("pane-test", MOVED);
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, missing: t.fileMissing?.path ?? null, error: t.error,
+      loading: t.loading, said: notes.length }).toEqual({
+      path: PATH, content: "important", saved: "important", missing: PATH, error: null, loading: false, said: 1,
+    });
+  });
+
+  // A guard: a read that completes re-opens the tab on the picked file.
+  test("whose read completes takes the picked file's path and text", async () => {
+    resetLayout([missing()]);
+    beginMissingFileReopen(TAB, "open");
+    await openInPane("pane-test", MOVED);
+
+    const t = readTab(TAB)!;
+    expect({ path: t.path, content: t.content, saved: t.saved, missing: t.fileMissing, token: t.savedMtimeNs }).toEqual({
+      path: MOVED, content: "theirs to", saved: "theirs to", missing: null, token: "150",
+    });
+  });
+});
+
+describe("a Reload's install over a push an ended session left in doubt", () => {
+  // A guard: the install ends the push's mark with the buffer it replaces.
+  test("ends the mark of the push, so the tab's next save is not held for it", async () => {
+    resetLayout([heldTab({ unresolvedLivePush: true, lastLivePushText: "importantY" })]);
+    await reloadTabFromDisk(TAB);
+    const t = readTab(TAB)!;
+    const installed = { push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null };
+    t.content = "theirs to!";
+    await saveTab(t);
+
+    expect({ installed, writes }).toEqual({
+      installed: { push: false, sent: null },
+      writes: [{ token: "150", body: "theirs to!" }],
     });
   });
 });

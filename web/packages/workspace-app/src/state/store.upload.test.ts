@@ -18,6 +18,7 @@ import { demoData } from "../__tests__/app";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { browserSelection, fileOps, loadTreeDir, raiseReplacePicker, raiseUploadPicker, tree, ui } from "./store.svelte";
 import { transfers, restoreTransfers } from "./transfers.svelte";
+import { fileTab, resetLayout } from "../__tests__/tabs";
 
 beforeEach(async () => {
   installDemoWorkspace(
@@ -516,6 +517,18 @@ describe("replacing a file", () => {
     await fileOps.replaceFileAt("a.md", new File(["new body"], "other.md"));
 
     expect(transfers.items).toMatchObject([{ kind: "upload", filename: "a.md", state: "done" }]);
+  });
+
+  test("whose open tab's reload fails says so, not only that the file was replaced", async () => {
+    resetLayout([fileTab({ id: "replaced-tab", path: "a.md", content: "old body", saved: "old body" })]);
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("read failed"));
+    try {
+      await fileOps.replaceFileAt("a.md", new File(["new body"], "other.md"));
+      expect(ui.status).toBe("Replaced 'a.md'; reloading its open tab failed, and the tab keeps the text it had");
+    } finally {
+      resetLayout([]);
+      vi.restoreAllMocks();
+    }
   });
 });
 

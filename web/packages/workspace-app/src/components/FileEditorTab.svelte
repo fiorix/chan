@@ -465,11 +465,14 @@
   $effect(() => {
     // Cancel this mount's pending debounced write when the tab unmounts
     // gracefully (Cmd+W close / tab swap). Force-reload doesn't reach
-    // this path; App.svelte's unload listeners flush instead.
+    // this path; App.svelte's unload listeners flush instead. While the tab
+    // loads, the effect below writes nothing, so a write queued before the
+    // load began holds the last of the text the tab keeps until the load's
+    // install: it is left to land.
     const path = tab.path;
     return () => {
       setBufferOwnerContent(path, bufferOwner, null);
-      cancelPendingBufferWrite(path, bufferOwner);
+      if (!tab.loading) cancelPendingBufferWrite(path, bufferOwner);
     };
   });
 
